@@ -1,5 +1,5 @@
 // The playlist form, shared by the Playlists page and the details drawer.
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 
 type PlaylistItem = Playlist['items'][number];
 import { Check } from 'lucide-react';
@@ -62,6 +62,14 @@ export const PlaylistEditor: React.FC<{
   // lifted by the Playlists host so it survives leaving the tab; the drawer host keeps
   // the local ref below.
   const stashRef = useRef<PlaylistModeStash | null>(null);
+  // Photos-per-round text is held LOCALLY while typing and committed only
+  // on blur/Enter: committing per keystroke turned clearing the field
+  // into `Number('') || 0` = 0, silently dropping every photo pick
+  // mid-edit. `null` = not editing (shows the committed count); an
+  // invalid/empty intermediate is held uncommitted (blur reverts the
+  // display, Enter keeps editing) instead of committing a destructive 0.
+  const [photoDrawsText, setPhotoDrawsText] = useState<string | null>(null);
+  useEffect(() => { setPhotoDrawsText(null); }, [draft.playlistId, draft.mode]);
   const itemsSignature = (items: PlaylistItem[]) => JSON.stringify(items.map((i) => (i.kind === 'workshop' ? i.wallpaperId : null)));
   // Signature of the items internal edits (toggle / mode switch / photos-per-round)
   // are about to push through onChange: those already commit the stash, so a
@@ -302,6 +310,44 @@ export const PlaylistEditor: React.FC<{
     onChange({ ...draft, mode, items: cappedItems });
   };
 
+  // Commit the held photos-per-round text (blur/Enter only — see the
+  // local-text state above). Returns true when a value was committed.
+  // An empty/invalid intermediate is NEVER committed: blur reverts the
+  // display to the committed count, Enter keeps the text held for fixing.
+  const commitPhotosPerRound = (rawText: string, fromEnter: boolean): boolean => {
+    const trimmed = rawText.trim();
+    const parsed = trimmed === '' ? NaN : Number(trimmed);
+    if (!Number.isFinite(parsed)) {
+      if (!fromEnter) setPhotoDrawsText(null);
+      return false;
+    }
+    if (disabled) { setPhotoDrawsText(null); return false; }
+    const wanted = Math.max(0, Math.min(10, parsed));
+    // Rebuild from the FULL stash workshop list (not the capped
+    // view prefix): committing from the view alone would destroy
+    // past-cap items, and the combined cap must be measured
+    // against the full list the rebuild starts from.
+    const workshop = fullList(draft.items.filter((i) => i.kind === 'workshop'), stash.workshop);
+    // At/past the cap on the full workshop list there is no
+    // room for any positive photo count: rebuilding to
+    // n=0 would silently destroy the existing photo picks
+    // on any commit. Refuse the commit while past-cap instead
+    // (revert + hint), preserving the picks.
+    if (workshop.length >= MAX_PLAYLIST_ITEMS) { setLimitHit(true); setPhotoDrawsText(null); return false; }
+    // Cap the combined total at the backend limit, with the hint.
+    const n = Math.min(wanted, Math.max(0, MAX_PLAYLIST_ITEMS - workshop.length));
+    const photos = Array.from({ length: n }, () => ({ kind: 'photo_api_draw' as const }));
+    // Keep the stash current: a later mode switch must restore these picks.
+    // Even 0 is explicit: mark it so a later mixed switch keeps 0 draws.
+    commitStash(workshop, photos, true);
+    const items = capItems([...photos, ...workshop]);
+    if (n < wanted) setLimitHit(true);
+    noteInternalItems(items);
+    setPhotoDrawsText(null);
+    onChange({ ...draft, items });
+    return true;
+  };
+
   return (
     <div className={`playlist-editor${compact ? ' is-compact' : ''}`}>
       <label className="settings-field">
@@ -344,31 +390,14 @@ export const PlaylistEditor: React.FC<{
         {draft.mode === 'mixed' && (
           <label className="settings-field">
             <span>Photos per round</span>
-            <input type="number" className="text-input" min={0} max={10} value={photoDraws} aria-label="Photos per round" disabled={disabled}
-              onChange={(e) => {
-                const wanted = Math.max(0, Math.min(10, Number(e.target.value) || 0));
-                // Rebuild from the FULL stash workshop list (not the capped
-                // view prefix): committing from the view alone would destroy
-                // past-cap items, and the combined cap must be measured
-                // against the full list the rebuild starts from.
-                const workshop = fullList(draft.items.filter((i) => i.kind === 'workshop'), stash.workshop);
-                // At/past the cap on the full workshop list there is no
-                // room for any positive photo count: rebuilding to
-                // n=0 would silently destroy the existing photo picks
-                // on any edit. Refuse the edit while past-cap instead
-                // (no-op + hint), preserving the picks.
-                if (workshop.length >= MAX_PLAYLIST_ITEMS) { setLimitHit(true); return; }
-                // Cap the combined total at the backend limit, with the hint.
-                const n = Math.min(wanted, Math.max(0, MAX_PLAYLIST_ITEMS - workshop.length));
-                const photos = Array.from({ length: n }, () => ({ kind: 'photo_api_draw' as const }));
-                // Keep the stash current: a later mode switch must restore these picks.
-                // Even 0 is explicit: mark it so a later mixed switch keeps 0 draws.
-                commitStash(workshop, photos, true);
-                const items = capItems([...photos, ...workshop]);
-                if (n < wanted) setLimitHit(true);
-                noteInternalItems(items);
-                onChange({ ...draft, items });
-              }} />
+            <input type="number" className="text-input" min={0} max={10} value={photoDrawsText ?? photoDraws} aria-label="Photos per round" disabled={disabled}
+              onChange={(e) => setPhotoDrawsText(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key !== 'Enter') return;
+                e.preventDefault();
+                if (commitPhotosPerRound(e.currentTarget.value, true)) e.currentTarget.blur();
+              }}
+              onBlur={(e) => { if (photoDrawsText !== null) commitPhotosPerRound(e.currentTarget.value, false); }} />
           </label>
         )}
       </div>

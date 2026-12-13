@@ -267,7 +267,10 @@ function pointerInsideElement(el: HTMLElement, point: { x: number; y: number } |
     if (at && at !== document.documentElement && at !== document.body && !at.contains(el)) return false;
     // null / html / body / ancestor of el: inconclusive, bounds decide.
   } catch { /* elementFromPoint unavailable: bounds decide */ }
-  const rect = el.getBoundingClientRect?.();
+  // Guarded rect read: a throwing getBoundingClientRect (revoked/hostile
+  // element) must not escape into hover sampling — treat as not inside.
+  let rect: ReturnType<HTMLElement['getBoundingClientRect']> | undefined;
+  try { rect = el.getBoundingClientRect?.(); } catch { return false; }
   if (!rect || !(rect.width > 0 || rect.height > 0)) return fallback;
   if (x < rect.left || x >= rect.right || y < rect.top || y >= rect.bottom) return false;
   let radius = 8;
@@ -486,6 +489,37 @@ const capturedConfirmOccupant = (): unknown => {
   try { return safeFeedbackState()?.confirm; } catch { return undefined; }
 };
 
+/** Cross-mount double-click guard factory (confirm + trust twins): a
+ *  double-click's second click lands on the SUCCESSOR dialog/prompt
+ *  (remounted per token at the same position) and would answer it
+ *  unseen. A per-mount latch alone resets on that successor, so the
+ *  window is module-level — but a pure timestamp window also blocks
+ *  DELIBERATE sequential answers (measured 4–13ms apart in tests, and a
+ *  human can legitimately re-click a fresh prompt quickly), so within
+ *  the 350ms window the guard only fires on double-click EVIDENCE: the
+ *  click's `detail >= 2` (a real double-click's second landing), or a
+ *  same-task re-click (no microtask boundary since the last answer —
+ *  the same-tick synthetic double-click). A deliberate click after any
+ *  await/task boundary with detail 1 always lands. */
+const makeDoubleClickGuard = () => {
+  let lastAt = 0;
+  let lastTaskSeq = -1;
+  let taskSeq = 0;
+  return (detail = 0): boolean => {
+    const now = Date.now();
+    const withinWindow = now - lastAt < 350;
+    const sameTask = lastTaskSeq === taskSeq;
+    if (withinWindow && (detail >= 2 || sameTask)) return true;
+    lastAt = now;
+    lastTaskSeq = taskSeq;
+    const bumpTask = () => { taskSeq += 1; };
+    if (typeof queueMicrotask === 'function') queueMicrotask(bumpTask);
+    else void Promise.resolve().then(bumpTask);
+    return false;
+  };
+};
+const confirmAnswerGuarded = makeDoubleClickGuard();
+
 const ConfirmDialogContent: React.FC<{ request: ConfirmRequest }> = ({ request }) => {
   // Seeded-store guard: read `answer` fresh through guarded getState() (never
   // a direct selector deref of a possibly-throwing slot), and never let a
@@ -495,7 +529,16 @@ const ConfirmDialogContent: React.FC<{ request: ConfirmRequest }> = ({ request }
   // setState dismissal of THIS prompt (id-matched, like ToastItem's splice).
   const requestRef = useRef(request);
   requestRef.current = request;
-  const answer = useCallback((ok: boolean, id: number) => {
+  // Per-mount latch: this mount answers at most once (a second click
+  // before the re-render/unmount lands is ignored outright).
+  const answeredRef = useRef(false);
+  const answer = useCallback((ok: boolean, id: number, detail = 0) => {
+    if (answeredRef.current) return;
+    // Cross-mount double-click window (see makeDoubleClickGuard): the
+    // successor this answer promotes must not be answered by the same
+    // physical double-click's second landing within the guard window.
+    if (confirmAnswerGuarded(detail)) return;
+    answeredRef.current = true;
     // Token captured BEFORE dispatch: the raw occupant object and the
     // rendered request's resolve function identify THIS ask. A foreign
     // answer that evicts it and promotes a successor reusing the same
@@ -632,18 +675,18 @@ const ConfirmDialogContent: React.FC<{ request: ConfirmRequest }> = ({ request }
     <div className="modal-backdrop"
       onPointerDown={(e) => { backdropPressRef.current = e.target === e.currentTarget; }}
       onMouseDown={(e) => { backdropPressRef.current = e.target === e.currentTarget; }}
-      onClick={() => {
+      onClick={(e) => {
         const onBackdrop = backdropPressRef.current;
         backdropPressRef.current = null;
-        if (onBackdrop !== false) answer(false, request.id);
+        if (onBackdrop !== false) answer(false, request.id, e.detail);
       }}>
       <div ref={dialogRef} className="panel confirm-dialog" role="alertdialog" aria-modal="true" aria-labelledby="confirm-title"
         aria-describedby={request.message ? 'confirm-message' : undefined} onClick={(e) => { backdropPressRef.current = null; e.stopPropagation(); }}>
         <h3 id="confirm-title">{request.title}</h3>
         {request.message && <p id="confirm-message">{request.message}</p>}
         <div className="confirm-actions">
-          <button type="button" ref={cancelRef} className="button" onClick={() => answer(false, request.id)}>Cancel</button>
-          <button type="button" className="button button-danger" onClick={() => answer(true, request.id)}>{request.confirmLabel}</button>
+          <button type="button" ref={cancelRef} className="button" onClick={(e) => answer(false, request.id, e.detail)}>Cancel</button>
+          <button type="button" className="button button-danger" onClick={(e) => answer(true, request.id, e.detail)}>{request.confirmLabel}</button>
         </div>
       </div>
     </div>
@@ -743,6 +786,14 @@ const ConfirmDialog: React.FC = () => {
  * `pendingUntrustedApplication` (a direct apply the backend refused until trusted).
  * "Trust and run" records trust through the store and replays the apply; Cancel drops it.
  */
+/** Cross-mount double-click guard for trust actions (the ConfirmDialog
+ *  twin, see makeDoubleClickGuard): a double-click's second click lands
+ *  on the successor prompt (the next queued park remounts at the same
+ *  position) and would trust or dismiss it unseen — within the 350ms
+ *  window, ignore a second trust/dismiss carrying double-click
+ *  evidence (detail >= 2 or same-task), module-wide. */
+const trustActionGuarded = makeDoubleClickGuard();
+
 const trustIdentity = (p: PendingUntrustedApplication): string => {
   // Safe reads: a foreign slot entry (null source, throwing getters) must
   // never throw into the prompt's identity comparisons.
@@ -881,8 +932,9 @@ const UntrustedApplicationPromptContent: React.FC<{
   }, [busy]);
   // Dismiss only this prompt: clear the wrapper-held copy, and clear the store slot only
   // when it still holds this item (a newer park must not be dropped by an old cancel).
-  const handleDismiss = () => {
+  const handleDismiss = (detail = 0) => {
     if (busy) return;
+    if (trustActionGuarded(detail)) return;
     onHeldClear();
     const slot = safePendingSlot();
     if (slot && trustIdentity(slot) !== trustIdentity(pending)) return;
@@ -945,8 +997,9 @@ const UntrustedApplicationPromptContent: React.FC<{
   // place before the backend work it started has settled.
   useModalFocus(true, dialogRef, handleDismiss, initialFocusProxy);
   const name = title ?? 'Application wallpaper';
-  const run = () => {
+  const run = (detail = 0) => {
     if (busy) return;
+    if (trustActionGuarded(detail)) return;
     // Don't direct-replay over a waiting park for a different item: that park is
     // queued behind this held prompt, and a direct apply could re-park (fingerprint
     // changed) and overwrite it. Keep this prompt held with an explanation; cancelling
@@ -1060,10 +1113,10 @@ const UntrustedApplicationPromptContent: React.FC<{
     <div className="modal-backdrop"
       onPointerDown={(e) => { backdropPressRef.current = e.target === e.currentTarget; }}
       onMouseDown={(e) => { backdropPressRef.current = e.target === e.currentTarget; }}
-      onClick={() => {
+      onClick={(e) => {
         const onBackdrop = backdropPressRef.current;
         backdropPressRef.current = null;
-        if (onBackdrop !== false) handleDismiss();
+        if (onBackdrop !== false) handleDismiss(e.detail);
       }}>
       <div ref={dialogRef} className="panel confirm-dialog" role="alertdialog" aria-modal="true" aria-labelledby="trust-title"
         aria-describedby="trust-message" onClick={(e) => { backdropPressRef.current = null; e.stopPropagation(); }}>
@@ -1074,8 +1127,8 @@ const UntrustedApplicationPromptContent: React.FC<{
         </p>
         {errorText && <p role="alert" style={{ color: 'var(--danger-text)', fontSize: 12 }}>{errorText}</p>}
         <div className="confirm-actions">
-          <button type="button" ref={cancelRef} className="button" disabled={busy} onClick={handleDismiss}>Cancel</button>
-          <button type="button" className="button button-primary" disabled={busy} onClick={run}>
+          <button type="button" ref={cancelRef} className="button" disabled={busy} onClick={(e) => handleDismiss(e.detail)}>Cancel</button>
+          <button type="button" className="button button-primary" disabled={busy} onClick={(e) => run(e.detail)}>
             {busy ? 'Running…' : 'Trust and run'}
           </button>
         </div>
@@ -1628,12 +1681,20 @@ export const StatusBanner: React.FC = () => {
     }
     return () => window.clearTimeout(settleTimer);
   }, [shown?.id, resampleBannerHover]);
+  // Primitive deps (ToastItem parity): depending on the whole `shown`
+  // object re-armed the FULL dismiss duration on every store churn that
+  // recreated the object, so a busy store could keep a banner alive (or
+  // postpone it) indefinitely. id/tone/undo primitives re-arm only for a
+  // genuinely new banner (or a real tone/undo change).
+  const shownBannerId = shown?.id;
+  const shownBannerTone = shown?.tone;
+  const shownBannerUndo = shown?.undo;
   useEffect(() => {
     // Pause dismissal while an Undo is in flight (see ToastItem), while hovered,
     // or while keyboard focus is inside the banner (focus sits on Undo/Dismiss).
-    if (!shown || undoing) return;
-    const shownIdNow = shown.id;
-    const duration = shown.tone === 'error' ? TOAST_ERROR_MS : shown.undo ? TOAST_MS : STATUS_MS;
+    if (shownBannerId === undefined || shownBannerId === null || undoing) return;
+    const shownIdNow = shownBannerId;
+    const duration = shownBannerTone === 'error' ? TOAST_ERROR_MS : shownBannerUndo ? TOAST_MS : STATUS_MS;
     let timer: number;
     const arm = (delay: number = duration) => {
       timer = window.setTimeout(() => {
@@ -1645,7 +1706,7 @@ export const StatusBanner: React.FC = () => {
     };
     arm();
     return () => window.clearTimeout(timer);
-  }, [shown, dismiss, undoing]);
+  }, [shownBannerId, shownBannerTone, shownBannerUndo, dismiss, undoing]);
   return (
     <div className="status-banner-slot" aria-live="polite">
       {shown && (

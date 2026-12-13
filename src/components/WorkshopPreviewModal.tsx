@@ -167,6 +167,12 @@ const setApplyingEntry = (workshopId: string, applying: boolean): void => {
 };
 const useApplyingById = (): ReadonlySet<string> =>
   useSyncExternalStore(subscribeApplying, getApplyingSnapshot, getApplyingSnapshot);
+/** Whether a preview Apply flight for this workshop id is currently in
+ *  flight (shared check for other surfaces, e.g. the details drawer's
+ *  Remove race guard): guarded read of the module applying set. */
+export const isWorkshopPreviewApplyInFlight = (workshopId: string): boolean => {
+  try { return !!workshopId && applyingSnapshot.has(workshopId); } catch { return false; }
+};
 
 /** Stale guest-availability statuses retained while a recheck runs, keyed by
  *  workshop id in a module store so they survive the boundary remount on
@@ -872,7 +878,20 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
           ? useAppStore.getState().wallpapers.some((w) => w.workshopId === previewWorkshopId)
           : false;
         if (!installedNow && previewWorkshopId) downloadFinishedAwaitingInstallRef.current = previewWorkshopId;
-        refocusAfterModalSettle(true, originForPreview ? originStillCurrent : undefined, originForPreview?.el ?? undefined, originForPreview?.source ?? 'steam');
+        // Origin fallback chain: the recorded modal origin, then the
+        // LIVE external attempt source (a GG-started external attempt
+        // that reached this settle without a recorded origin button:
+        // its starting record, the store's per-id source record, or the
+        // progress payload's own source), then Steam — never a bare
+        // hardcoded 'steam' that refocused the wrong download button.
+        // `lastStartSourceByWorkshop` is deliberately NOT consulted: it
+        // also holds a FAILED modal start's source, which would pose
+        // as the external attempt's source after that start settled.
+        const externalLiveSource = (previewWorkshopId ? startingById.get(previewWorkshopId) : undefined)
+          ?? (previewWorkshopId ? storeDownloadSourceFor(previewWorkshopId, storeDownloadSources) : null)
+          ?? entrySource
+          ?? undefined;
+        refocusAfterModalSettle(true, originForPreview ? originStillCurrent : undefined, originForPreview?.el ?? undefined, originForPreview?.source ?? externalLiveSource ?? 'steam');
       }
       // The downloading→finished settle consumes the focus origin.
       if (originForPreview && downloadFocusOriginRef.current === originForPreview) downloadFocusOriginRef.current = null;
@@ -924,10 +943,13 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
           aria-modal="true"
           aria-label="Workshop Preview"
           onPointerDown={(event) => { backdropPressRef.current = event.target === event.currentTarget; }}
+          onPointerCancel={() => { backdropPressRef.current = null; }}
           onMouseDown={(event) => {
             // Left button only: a middle/right mousedown on the backdrop
-            // must not close the preview.
-            if (event.button !== 0) return;
+            // must not close the preview — and must CLEAR any stale press
+            // record (a right-press pointerdown left it set, poisoning
+            // the next synthetic/left click's backdrop verdict).
+            if (event.button !== 0) { backdropPressRef.current = null; return; }
             const onBackdropPress = backdropPressRef.current;
             backdropPressRef.current = null;
             if (event.target === event.currentTarget && onBackdropPress !== false) closeWorkshopPreview();

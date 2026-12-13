@@ -167,25 +167,28 @@ jobs:
           # looking unsigned release). PR builds are unsigned by design
           # (createUpdaterArtifacts=false), so the .sig absence is only
           # an error on signed runs — fail THIS step instead.
+          # Round-40 #45: `-s` (exists AND non-empty), not `-f`: a zero-byte
+          # .sig (truncated signing output) collected as "signed" would
+          # fail only later at manifest composition — require content here.
           signed=0
           if [ "$GITHUB_EVENT_NAME" != "pull_request" ]; then signed=1; fi
           if [ "$RUNNER_OS" = "macOS" ]; then
             cp "$b"/dmg/*.dmg release-assets/TruongPaper-macOS.dmg
-            if [ -f "$b/macos/TruongPaper.app.tar.gz.sig" ]; then
+            if [ -s "$b/macos/TruongPaper.app.tar.gz.sig" ]; then
               cp "$b/macos/TruongPaper.app.tar.gz" release-assets/TruongPaper-macOS.app.tar.gz
               cp "$b/macos/TruongPaper.app.tar.gz.sig" release-assets/TruongPaper-macOS.app.tar.gz.sig
             elif [ "$signed" = "1" ]; then
-              echo "::error::Signed macOS build produced no updater signature ($b/macos/TruongPaper.app.tar.gz.sig missing); refusing to collect an unsigned updater artifact."
+              echo "::error::Signed macOS build produced no (or an empty) updater signature ($b/macos/TruongPaper.app.tar.gz.sig missing/empty); refusing to collect an unsigned updater artifact."
               exit 1
             fi
           else
             installers=("$b"/nsis/*-setup.exe)
             setup="${installers[0]}"
             cp "$setup" release-assets/TruongPaper-Windows-Setup.exe
-            if [ -f "$setup.sig" ]; then
+            if [ -s "$setup.sig" ]; then
               cp "$setup.sig" release-assets/TruongPaper-Windows-Setup.exe.sig
             elif [ "$signed" = "1" ]; then
-              echo "::error::Signed Windows build produced no updater signature ($setup.sig missing); refusing to collect an unsigned updater artifact."
+              echo "::error::Signed Windows build produced no (or an empty) updater signature ($setup.sig missing/empty); refusing to collect an unsigned updater artifact."
               exit 1
             fi
           fi

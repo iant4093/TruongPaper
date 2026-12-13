@@ -72,7 +72,10 @@ pub(crate) const MIN_WINDOW_AREA: i128 = MIN_WINDOW_WIDTH as i128 * MIN_WINDOW_H
 
 /// Whether a visible, unowned, job-owned top-level window's observed
 /// geometry is plausible as the wallpaper window (round-34): the rect
-/// query succeeded, it is not a tool window, it meets the minimum
+/// query succeeded, it is not a tool window, it is not DWM-cloaked
+/// (round-40: a cloaked window is not presented on this desktop, so
+/// even the largest cloaked surface must never be adopted over the
+/// real window), it meets the minimum
 /// size above, and — per known target-screen dimension — it is not
 /// absurdly larger than that screen (generous headroom: up to twice
 /// the screen in each known dimension, so a startup window spanning more
@@ -86,10 +89,11 @@ pub(crate) fn window_candidate_plausible(
     width: i64,
     height: i64,
     tool_window: bool,
+    cloaked: bool,
     screen_width: i64,
     screen_height: i64,
 ) -> bool {
-    if !rect_ok || tool_window {
+    if !rect_ok || tool_window || cloaked {
         return false;
     }
     if width < MIN_WINDOW_WIDTH || height < MIN_WINDOW_HEIGHT {
@@ -133,12 +137,17 @@ pub(crate) fn window_candidate_plausible(
 ///
 /// The minimum-size, rect-query and (for windows we did not attach)
 /// tool-window/upper-bound requirements are unchanged, so a
-/// splash/helper adopted early is still not kept permanently.
+/// splash/helper adopted early is still not kept permanently. Cloaked
+/// is never waived (round-40): we never cloak our own window, and a
+/// cloaked window is not presented on this desktop — the stored
+/// shortcut must not adopt it even when tracked; the tracked slot is
+/// still preserved by `current_window` for a later uncloaked retry.
 pub(crate) fn stored_window_candidate_plausible(
     rect_ok: bool,
     width: i64,
     height: i64,
     tool_window: bool,
+    cloaked: bool,
     attached_by_us: bool,
     screen_width: i64,
     screen_height: i64,
@@ -154,6 +163,7 @@ pub(crate) fn stored_window_candidate_plausible(
         width,
         height,
         tool_window,
+        cloaked,
         screen_width,
         screen_height,
     )
@@ -550,13 +560,17 @@ mod imp {
             if tool_window {
                 return BOOL(1);
             }
+            // DWM-cloaked windows are not presented on this desktop
+            // (round-40): never adopt one as the largest plausible
+            // candidate, and never rank one as the failed-rect fallback.
+            let cloaked = window_is_cloaked(hwnd);
             let mut r = RECT::default();
             let rect_ok = GetWindowRect(hwnd, &mut r).is_ok();
             if !rect_ok {
                 // Rank last: remember as fallback only, never let the
                 // defaulted 0-area rect compete with (or, as the sole
                 // candidate, end the spawn search like) a real rect.
-                if ctx.fallback.is_none() {
+                if ctx.fallback.is_none() && !cloaked {
                     ctx.fallback = Some(hwnd);
                 }
                 return BOOL(1);
@@ -568,6 +582,7 @@ mod imp {
                 width,
                 height,
                 tool_window,
+                cloaked,
                 ctx.screen_width,
                 ctx.screen_height,
             ) {
@@ -610,6 +625,30 @@ mod imp {
     fn find_window_of(pids: &[u32], screen_width: i64, screen_height: i64) -> Option<HWND> {
         find_window_candidate(pids, screen_width, screen_height)
             .and_then(|c| c.plausible.then_some(c.hwnd))
+    }
+
+    /// Whether `hwnd` is DWM-cloaked (`DWMWA_CLOAKED != 0`, round-40):
+    /// not presented on this desktop (another virtual desktop /
+    /// suspended), so it must never be adopted as the wallpaper
+    /// window. A failed attribute query reads as not cloaked (the
+    /// remaining candidate checks still apply).
+    ///
+    /// # Safety
+    /// `hwnd` must be a window handle value; read-only query only.
+    unsafe fn window_is_cloaked(hwnd: HWND) -> bool {
+        use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+        let mut cloaked: u32 = 0;
+        // SAFETY: `cloaked` outlives the call and is sized to the attribute.
+        unsafe {
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED,
+                &mut cloaked as *mut u32 as *mut _,
+                std::mem::size_of::<u32>() as u32,
+            )
+        }
+        .is_ok()
+            && cloaked != 0
     }
 
     /// Whether `hwnd` already looks like a window *we* attached:
@@ -671,6 +710,11 @@ mod imp {
         // attached gets none.
         let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
         let tool_window = ex_style & WS_EX_TOOLWINDOW.0 != 0;
+        // Stored-shortcut recheck (round-40): a cloaked stored window
+        // is not presented here and must not pass the shortcut (or
+        // the attach eligibility recheck) even when tracked — at
+        // most it is preserved untouched for a later retry.
+        let cloaked = window_is_cloaked(hwnd);
         let mut r = RECT::default();
         let rect_ok = GetWindowRect(hwnd, &mut r).is_ok();
         let width = i64::from(r.right) - i64::from(r.left);
@@ -680,6 +724,7 @@ mod imp {
             width,
             height,
             tool_window,
+            cloaked,
             attached_by_us,
             screen_width,
             screen_height,
@@ -1058,9 +1103,10 @@ mod imp {
             *self.attached_hwnd.lock() = Some(hwnd.0 as isize);
         }
 
-        /// Forget the tracked attached HWND when it is `hwnd` (composed
-        /// clears: proven-foreign/gone windows, a failed attach that no
-        /// longer looks attached).
+        /// Forget the tracked attached HWND when it is `hwnd`. Callers
+        /// use this only for proven-foreign/gone windows (round-40:
+        /// `window_ownership == Some(false)`); a failed attach that
+        /// merely no longer *looks* attached never clears it.
         fn clear_attached_if(&self, hwnd: HWND) {
             let mut slot = self.attached_hwnd.lock();
             if *slot == Some(hwnd.0 as isize) {
@@ -1121,6 +1167,10 @@ mod imp {
             // A visible-but-implausible stored window to preserve if the
             // fresh search below finds nothing (round-35, see there).
             let mut implausible_stored: Option<HWND> = None;
+            // A tracked stored window proven still ours (round-40,
+            // transient implausibility): preserved below on top of
+            // `implausible_stored` — see the chosen-slot comment there.
+            let mut tracked_stored: Option<HWND> = None;
             if let Some(h) = stored {
                 let hwnd = HWND(h as *mut _);
                 // SAFETY: `IsWindow`/`IsWindowVisible` accept any value.
@@ -1145,6 +1195,9 @@ mod imp {
                     // job ownership) plus this tracked slot is what
                     // re-finds it, with visibility waived below.
                     let tracked_attached = self.is_tracked_attached(hwnd);
+                    if tracked_attached {
+                        tracked_stored = Some(hwnd);
+                    }
                     if unsafe { IsWindowVisible(hwnd) }.as_bool() {
                         // Visible shortcut, revalidated (round-34):
                         // only a *plausible* stored window is reused
@@ -1171,11 +1224,18 @@ mod imp {
                             return (Some(hwnd), false);
                         }
                         // Fallback preservation only for a window verified
-                        // attached by us (round-38): a never-attached
+                        // attached by us (round-38) or tracked-attached
+                        // (round-40): a tracked window that no longer
+                        // *looks* attached (tool bit retained by our
+                        // strip, top-level after a failed-attach
+                        // rollback) is unfindable by `EnumWindows`, so
+                        // dropping it here would forget it permanently;
+                        // the direct stored-HWND recheck above (still
+                        // ours) already re-found it. A never-attached
                         // implausible stored window is not adopted — the
                         // fresh search below must find a plausible
                         // candidate before anything is stripped.
-                        if attached_by_us {
+                        if attached_by_us || tracked_attached {
                             implausible_stored = Some(hwnd);
                         }
                     } else {
@@ -1243,7 +1303,22 @@ mod imp {
             // implausible/hidden stored window, a missing/gone/foreign
             // stored window may clear the slot: the window (if any)
             // stays enumerable top-level for a later plausible search.
-            let chosen = found.or(implausible_stored);
+            //
+            // Round-40 (transient implausibility of a tracked window):
+            // a tracked HWND proven still ours above (`IsWindow` +
+            // job pid) is preserved in BOTH slots even when it fails
+            // plausibility this pass (rect/small/tool/cloaked — any
+            // of which may be transient mid-reparent). Clearing the
+            // stored/tracked slots here for such a window would lose
+            // the only handle `EnumWindows` cannot re-find (tool-bit
+            // retained top-level, or an attached child); preserving
+            // it lets the direct stored-HWND recheck above re-find
+            // it next pass. A plausible fresh `found` still wins and
+            // replaces it (a real replacement window); clearing only
+            // happens then, or when the window is proven gone/foreign
+            // (never entering this preservation) — never on
+            // implausibility/"no longer looks attached" alone.
+            let chosen = found.or(implausible_stored).or(tracked_stored);
             *self.hwnd.lock() = chosen.map(|h| h.0 as isize);
             self.clear_attached_unless(chosen);
             (chosen, false)
@@ -1434,31 +1509,42 @@ mod imp {
                 ok
             };
             self.reattach_pending.store(!attached, Ordering::Release);
-            // Track attached-by-us (round-38): only a successful attach
-            // that still looks attached (desktop `WS_CHILD`) earns the
-            // waivers/fallback; a failed attach that no longer looks
-            // attached forgets any previous tracked value for it.
+            // Track attached-by-us (round-38/40): every successful
+            // attach records the tracked HWND, including one that no
+            // longer *looks* attached — the tracked slot is what
+            // earns the stored-plausibility waivers and the direct
+            // stored-HWND recheck on the retry (re-pended below), so
+            // a transient looks-detached result cannot strand a
+            // tool-bit window `EnumWindows` cannot re-find. A failed
+            // attach likewise NEVER clears the tracked HWND on
+            // looks-detached alone (round-40): tracked + stored are
+            // retained for rediscovery via that direct recheck, and
+            // the tracked value is forgotten only when the window is
+            // proven foreign/dead (`window_ownership == Some(false)`:
+            // `IsWindow` false, or a successful job-pid query that
+            // does not contain its owner). Unknown ownership (`None`,
+            // failed/overflowing pid query) also retains it.
             // SAFETY: read-only queries on `hwnd`.
             let looks_attached = unsafe { window_looks_attached_by_us(hwnd) };
             if attached {
-                if looks_attached {
-                    self.mark_attached(hwnd);
-                } else {
+                self.mark_attached(hwnd);
+                if !looks_attached {
                     // Successful attach that no longer looks attached
-                    // (round-39): `reattach_pending` was just cleared
-                    // from `!attached`, and neither marking nor a
-                    // re-pend happened — yet `true` was returned, so no
+                    // (round-39/40): `reattach_pending` was just cleared
+                    // from `!attached`, yet `true` is returned, so no
                     // recovery would ever re-run. Re-pend here (the
                     // return stays `true`: the attach itself succeeded,
                     // but the pending flag drives the recovery pass
-                    // that re-verifies/repairs placement).
+                    // that re-verifies/repairs placement) — and the
+                    // mark above means that pass applies the tracked
+                    // waivers + direct recheck to this HWND.
                     self.reattach_pending.store(true, Ordering::Release);
                 }
                 tracing::info!(
                     "application wallpaper window {:?} attached at {rect:?}",
                     hwnd.0
                 );
-            } else if self.is_tracked_attached(hwnd) && !looks_attached {
+            } else if self.window_ownership(hwnd) == Some(false) {
                 self.clear_attached_if(hwnd);
             }
             // A suspend/resume requested while this attach pass held the lock
@@ -2064,63 +2150,80 @@ mod tests {
     fn window_candidate_plausibility_requires_a_real_sized_non_tool_rect() {
         // A monitor-sized window on a known screen is plausible.
         assert!(window_candidate_plausible(
-            true, 1920, 1080, false, 1920, 1080
+            true, 1920, 1080, false, false, 1920, 1080
         ));
         // Generous headroom over the target screen (a startup window
         // larger than its target monitor) still qualifies.
         assert!(window_candidate_plausible(
-            true, 2560, 1440, false, 1920, 1080
+            true, 2560, 1440, false, false, 1920, 1080
         ));
         // Failed rect query: implausible (the search ranks it last as
         // a fallback instead of adopting its default 0-area rect).
         assert!(!window_candidate_plausible(
-            false, 1920, 1080, false, 1920, 1080
+            false, 1920, 1080, false, false, 1920, 1080
         ));
-        assert!(!window_candidate_plausible(false, 0, 0, false, 1920, 1080));
+        assert!(!window_candidate_plausible(
+            false, 0, 0, false, false, 1920, 1080
+        ));
         // Tool windows (splashes/helpers) are excluded outright.
         assert!(!window_candidate_plausible(
-            true, 1920, 1080, true, 1920, 1080
+            true, 1920, 1080, true, false, 1920, 1080
+        ));
+        // DWM-cloaked windows (round-40) are excluded outright too,
+        // however large/plausible their rect is.
+        assert!(!window_candidate_plausible(
+            true, 1920, 1080, false, true, 1920, 1080
         ));
         assert!(!window_candidate_plausible(
-            true, 640, 480, true, 1920, 1080
+            true, 640, 480, true, false, 1920, 1080
         ));
         // Below the minimum size, zero/negative spans included.
-        assert!(!window_candidate_plausible(true, 50, 50, false, 1920, 1080));
         assert!(!window_candidate_plausible(
-            true, 99, 1080, false, 1920, 1080
+            true, 50, 50, false, false, 1920, 1080
         ));
         assert!(!window_candidate_plausible(
-            true, 1920, 99, false, 1920, 1080
+            true, 99, 1080, false, false, 1920, 1080
         ));
         assert!(!window_candidate_plausible(
-            true, 0, 1080, false, 1920, 1080
+            true, 1920, 99, false, false, 1920, 1080
         ));
         assert!(!window_candidate_plausible(
-            true, -1920, 1080, false, 1920, 1080
+            true, 0, 1080, false, false, 1920, 1080
+        ));
+        assert!(!window_candidate_plausible(
+            true, -1920, 1080, false, false, 1920, 1080
         ));
         // Absurdly larger than the target screen (an extreme foreign
         // rect) cannot outrank the real window by area.
         let span = i64::from(i32::MAX) - i64::from(i32::MIN);
         assert!(!window_candidate_plausible(
-            true, span, span, false, 1920, 1080
+            true, span, span, false, false, 1920, 1080
         ));
         assert!(!window_candidate_plausible(
-            true, 5120, 1080, false, 1920, 1080
+            true, 5120, 1080, false, false, 1920, 1080
         ));
         // One unknown (`0`) screen dimension does not waive the bound
         // on the known dimension (round-38): absurd width fails even
         // with screen_height unknown, and vice versa; sane sizes pass.
         assert!(!window_candidate_plausible(
-            true, 8000, 1080, false, 1920, 0
+            true, 8000, 1080, false, false, 1920, 0
         ));
         assert!(!window_candidate_plausible(
-            true, 1920, 8000, false, 0, 1080
+            true, 1920, 8000, false, false, 0, 1080
         ));
-        assert!(window_candidate_plausible(true, 1920, 1080, false, 1920, 0));
-        assert!(window_candidate_plausible(true, 1920, 1080, false, 0, 1080));
+        assert!(window_candidate_plausible(
+            true, 1920, 1080, false, false, 1920, 0
+        ));
+        assert!(window_candidate_plausible(
+            true, 1920, 1080, false, false, 0, 1080
+        ));
         // Unknown screen size: no upper bound, minimums still apply.
-        assert!(window_candidate_plausible(true, 8000, 8000, false, 0, 0));
-        assert!(!window_candidate_plausible(true, 10, 10, false, 0, 0));
+        assert!(window_candidate_plausible(
+            true, 8000, 8000, false, false, 0, 0
+        ));
+        assert!(!window_candidate_plausible(
+            true, 10, 10, false, false, 0, 0
+        ));
     }
 
     #[test]
@@ -2130,27 +2233,36 @@ mod tests {
         // monitor): both waivers apply, so it is kept and re-attached
         // instead of being forgotten (EnumWindows cannot find a WS_CHILD).
         assert!(stored_window_candidate_plausible(
-            true, 3840, 2160, true, true, 1920, 1080
+            true, 3840, 2160, true, false, true, 1920, 1080
         ));
         let span = i64::from(i32::MAX) - i64::from(i32::MIN);
         assert!(stored_window_candidate_plausible(
-            true, span, span, true, true, 1920, 1080
+            true, span, span, true, false, true, 1920, 1080
         ));
         // The same window not attached by us gets no waiver: tool bit and
         // absurd size both remain disqualifying.
         assert!(!stored_window_candidate_plausible(
-            true, 3840, 2160, true, false, 1920, 1080
+            true, 3840, 2160, true, false, false, 1920, 1080
         ));
         assert!(!stored_window_candidate_plausible(
-            true, span, span, false, false, 1920, 1080
+            true, span, span, false, false, false, 1920, 1080
         ));
         // Waivers do not rescue a failed rect or a below-minimum window,
         // even for our own attached window.
         assert!(!stored_window_candidate_plausible(
-            false, 1920, 1080, true, true, 1920, 1080
+            false, 1920, 1080, true, false, true, 1920, 1080
         ));
         assert!(!stored_window_candidate_plausible(
-            true, 50, 50, true, true, 1920, 1080
+            true, 50, 50, true, false, true, 1920, 1080
+        ));
+        // Cloaked is never waived (round-40): even our attached
+        // window fails the stored shortcut while cloaked (the
+        // tracked slot itself is preserved in `current_window`).
+        assert!(!stored_window_candidate_plausible(
+            true, 1920, 1080, true, true, true, 1920, 1080
+        ));
+        assert!(!stored_window_candidate_plausible(
+            true, 1920, 1080, false, true, false, 1920, 1080
         ));
     }
 

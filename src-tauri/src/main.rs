@@ -135,11 +135,15 @@ fn trim_punctuation_padding(directive: &str) -> String {
     let mut in_quote = false;
     let mut escaped = false;
     let mut stack: Vec<Frame> = Vec::new();
-    // Parallel stack of just the brace frames' in-value flags, kept in
+    // Parallel stack of just the brace frames' in-value state, kept in
     // sync on every push/pop/`=`/`,` below: the top is the nearest
     // enclosing brace's state, so a whitespace run reads it in O(1)
-    // instead of rescanning the whole typed stack per run.
-    let mut brace_in_values: Vec<bool> = Vec::new();
+    // instead of rescanning the whole typed stack per run. Each entry
+    // also carries that frame's own stack depth (the `stack.len()` with
+    // the frame on top): boundary punctuation only counts at the field
+    // frame's depth — a `,` inside a nested `[...]`/`{...}` value is
+    // value content, not the field separator.
+    let mut brace_in_values: Vec<(bool, usize)> = Vec::new();
     // Previous significant char for the quote check, tracked explicitly:
     // an escaped char (`\a`, `\{`) is pushed verbatim to `out` but must
     // NOT become prev — deriving prev by scanning `out` backwards found
@@ -198,7 +202,10 @@ fn trim_punctuation_padding(directive: &str) -> String {
             while j < chars.len() && chars[j].is_whitespace() {
                 j += 1;
             }
-            let in_value = brace_in_values.last().copied().unwrap_or(false);
+            let (in_value, field_depth) = brace_in_values
+                .last()
+                .copied()
+                .unwrap_or((false, usize::MAX));
             let prev = out.chars().last();
             // An escaped char is content, never structure: `\{`/`\=`/`\,`
             // in a regex value does not hug a boundary, so a whitespace
@@ -225,9 +232,14 @@ fn trim_punctuation_padding(directive: &str) -> String {
                 // except a run hugging the value's boundaries (`=` on
                 // the left, `,`/`}` on the right) — that is padding
                 // around a structural char, not value content.
-                let boundary = (!prev_escaped
-                    && prev.is_some_and(|p| matches!(p, '{' | '=' | ',')))
-                    || next.is_some_and(|n| matches!(n, ',' | '}'));
+                // Boundary only at the field frame's own depth: a `,`
+                // (or `}`/`=`/`{`) inside a nested bracket/brace of the
+                // value is content, and whitespace hugging it is value
+                // whitespace, not padding.
+                let at_field_depth = stack.len() == field_depth;
+                let boundary = at_field_depth
+                    && ((!prev_escaped && prev.is_some_and(|p| matches!(p, '{' | '=' | ',')))
+                        || next.is_some_and(|n| matches!(n, ',' | '}')));
                 if !boundary {
                     out.extend(&chars[i..j]);
                 }
@@ -258,7 +270,7 @@ fn trim_punctuation_padding(directive: &str) -> String {
             '[' => stack.push(Frame::Bracket),
             '{' => {
                 stack.push(Frame::Brace);
-                brace_in_values.push(false);
+                brace_in_values.push((false, stack.len()));
             }
             ']' => {
                 if matches!(stack.last(), Some(Frame::Bracket)) {
@@ -274,14 +286,14 @@ fn trim_punctuation_padding(directive: &str) -> String {
             '=' => {
                 if matches!(stack.last(), Some(Frame::Brace)) {
                     if let Some(top) = brace_in_values.last_mut() {
-                        *top = true;
+                        top.0 = true;
                     }
                 }
             }
             ',' => {
                 if matches!(stack.last(), Some(Frame::Brace)) {
                     if let Some(top) = brace_in_values.last_mut() {
-                        *top = false;
+                        top.0 = false;
                     }
                 }
             }
@@ -903,6 +915,12 @@ mod tests {
         assert_eq!(
             normalize_directive("t[{msg=a  b}] = debug"),
             "t[{msg=a  b}]=debug"
+        );
+        // A comma inside a nested `[...]` of the value is content, not
+        // the field separator: whitespace hugging it stays verbatim.
+        assert_eq!(
+            normalize_directive("t[{msg=a[ , b]}] = debug"),
+            "t[{msg=a[ , b]}]=debug"
         );
         assert_eq!(normalize_directive("=debug"), "debug");
         assert_eq!(normalize_directive("truongpaper="), "truongpaper");

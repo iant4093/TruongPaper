@@ -1293,14 +1293,11 @@ describe('<SteamAuthModal />', () => {
     }
   });
 
-  it('credentials path: a credentials attempt SUPERSEDED during the cancel window returns null at its guard — it never publishes or invokes when the cancel settles', async () => {
-    // Null-guard variant of the cancel-window pin above (mirroring the QR
-    // supersede pin): attempt 2 is submitted while the previous attempt's
-    // cancellation is still pending, then attempt 3 supersedes it BEFORE
-    // the cancel settles. When the cancel finally settles, attempt 2's
-    // beginSteamLoginAttempt must come back null (run moved) and the
-    // credentials path must return silently — publishing attempt 2 (or
-    // invoking with its pw2 password) would resurrect a dead attempt.
+  it('credentials path: during the cancel window the form is disabled and attempt 2 proceeds with its captured credentials when the cancel settles', async () => {
+    // Round-40: inputs + submit are disabled while startingAttempt (the
+    // cancel-await window), so attempt 2 cannot be superseded from the
+    // form mid-window; it publishes and invokes with the pw2 captured at
+    // its submit once the cancel settles.
     const unlisten = await initStoreListeners();
     try {
       await act(async () => {
@@ -1332,22 +1329,24 @@ describe('<SteamAuthModal />', () => {
       expect(useAppStore.getState().steamSigningIn).toBe(false);
       expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'steam_login_credentials')).toHaveLength(1);
       const attempt2Token = useAppStore.getState().steamLoginAttempt;
-      // SUPERSEDE attempt 2 while it awaits: the form is live again
-      // (signingIn reads false), so a fresh submit with pw3 starts attempt 3
-      // and bumps the run past attempt 2's token.
+      // During the cancel-await window the form is disabled (round-40):
+      // editing/submitting cannot supersede attempt 2 from the form.
+      expect(screen.getByPlaceholderText('Steam Username')).toHaveProperty('disabled', true);
+      expect(screen.getByPlaceholderText('Steam Password')).toHaveProperty('disabled', true);
+      expect(screen.getByText('Sign In')).toHaveProperty('disabled', true);
       fireEvent.change(screen.getByPlaceholderText('Steam Password'), { target: { value: 'pw3' } });
       await act(async () => { fireEvent.click(screen.getByText('Sign In')); });
-      expect(useAppStore.getState().steamLoginAttempt).not.toBe(attempt2Token);
+      expect(useAppStore.getState().steamLoginAttempt).toBe(attempt2Token);
       expect(useAppStore.getState().steamSigningIn).toBe(false);
       expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'steam_login_credentials')).toHaveLength(1);
-      // The cancel settles: attempt 2 must return null at its guard (no
-      // publish, no pw2 invoke); only attempt 3 publishes and invokes.
+      // The cancel settles: attempt 2 publishes and invokes with the pw2
+      // captured at its submit (not the later-typed pw3).
       await act(async () => { releaseCancel(); });
       await vi.waitFor(() => expect(useAppStore.getState().steamSigningIn).toBe(true));
       const credentialPasswords = invokeMock.mock.calls
         .filter(([cmd]) => cmd === 'steam_login_credentials')
         .map(([, args]) => (args as { password?: string }).password);
-      expect(credentialPasswords).toEqual(['pw', 'pw3']);
+      expect(credentialPasswords).toEqual(['pw', 'pw2']);
       expect(useAppStore.getState().steamAccount).toBeNull();
     } finally {
       unlisten();

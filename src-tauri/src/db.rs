@@ -107,27 +107,95 @@ impl WallpaperRow {
 /// Largest accepted `project.json` (the local importer enforces the same cap).
 pub const MAX_PROJECT_JSON_BYTES: u64 = 1024 * 1024;
 
-/// Whether two metadata values prove the same filesystem object (Unix
-/// `(dev, ino)`; Windows volume/file-index where exposed; length+mtime
-/// elsewhere). Mirrors the Steam scanner's identity checks.
-fn same_project_file_identity(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+/// Identity of one filesystem object for the open-side `project.json`
+/// checks below (Unix `(dev, ino)`; Windows volume serial + file index
+/// read from an open handle; length+mtime everywhere). Mirrors the Steam
+/// scanner's identity checks. `std::os::windows::fs::MetadataExt` is NOT
+/// used for the Windows pair: `file_index`/`volume_serial_number` live
+/// behind the unstable `windows_by_handle` feature and do not compile on
+/// stable Windows — `GetFileInformationByHandle` via the `windows` crate
+/// is the stable route (see [`windows_by_handle`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProjectFileIdentity {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        (a.dev(), a.ino()) == (b.dev(), b.ino())
-    }
+    dev_ino: (u64, u64),
     #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        match (a.file_index(), b.file_index()) {
-            (Some(x), Some(y)) => a.volume_serial_number() == b.volume_serial_number() && x == y,
-            _ => a.len() == b.len() && a.modified().ok() == b.modified().ok(),
-        }
+    vol_idx: Option<(u32, u64)>,
+}
+
+/// `(volume serial, file index)` of an opened file on Windows, from its
+/// handle via the stable `windows` crate (`BY_HANDLE_FILE_INFORMATION`).
+#[cfg(windows)]
+fn windows_by_handle(file: &std::fs::File) -> Option<(u32, u64)> {
+    use std::os::windows::io::AsRawHandle;
+    let mut info = windows::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `file` is a live opened handle owned by this scope; `info`
+    // is a valid writable buffer for the call.
+    unsafe {
+        windows::Win32::Storage::FileSystem::GetFileInformationByHandle(
+            windows::Win32::Foundation::HANDLE(file.as_raw_handle()),
+            &mut info,
+        )
     }
-    #[cfg(not(any(unix, windows)))]
-    {
-        a.len() == b.len() && a.modified().ok() == b.modified().ok()
+    .ok()?;
+    let index = ((u64::from(info.nFileIndexHigh)) << 32) | u64::from(info.nFileIndexLow);
+    Some((info.dwVolumeSerialNumber, index))
+}
+
+/// Windows `(volume serial, file index)` for the object at `path`, read
+/// from a freshly opened handle (directories need
+/// `FILE_FLAG_BACKUP_SEMANTICS` — a plain `File::open` cannot open one).
+/// Callers pass a path already checked non-symlink; this is only the
+/// identity probe, never a read.
+#[cfg(windows)]
+fn windows_vol_idx_for_path(path: &Path, is_dir: bool) -> Option<(u32, u64)> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    if is_dir {
+        options.custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
     }
+    let file = options.open(path).ok()?;
+    windows_by_handle(&file)
+}
+
+/// Identity of one side of the open-side checks: from `meta`, refined on
+/// Windows by the handle's `(volume serial, file index)` when a handle
+/// is at hand, else by opening `path` for the same pair.
+fn project_file_identity(
+    meta: &std::fs::Metadata,
+    handle: Option<&std::fs::File>,
+    path: Option<&Path>,
+    is_dir: bool,
+) -> ProjectFileIdentity {
+    #[cfg(windows)]
+    let vol_idx = match handle {
+        Some(file) => windows_by_handle(file),
+        None => path.and_then(|p| windows_vol_idx_for_path(p, is_dir)),
+    };
+    #[cfg(unix)]
+    let dev_ino = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino())
+    };
+    let _ = (handle, path, is_dir);
+    ProjectFileIdentity {
+        len: meta.len(),
+        modified: meta.modified().ok(),
+        #[cfg(unix)]
+        dev_ino,
+        #[cfg(windows)]
+        vol_idx,
+    }
+}
+
+/// Whether two identities prove the same filesystem object (see
+/// [`ProjectFileIdentity`]).
+fn same_project_file_identity(a: &ProjectFileIdentity, b: &ProjectFileIdentity) -> bool {
+    a == b
 }
 
 /// Opens `<install_dir>/project.json` only as a regular, non-symlink file
@@ -165,9 +233,18 @@ fn open_project_json_no_follow(path: &Path, install_dir: &Path) -> Option<std::f
                 .open(path)
                 .ok()?
         }
+        // Other Unix (BSDs): same no-follow/non-blocking discipline with
+        // the BSD flag values — a plain `File::open` fallback would block
+        // forever opening a swapped-in FIFO here.
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
-            std::fs::File::open(path).ok()?
+            use std::os::unix::fs::OpenOptionsExt;
+            let (nofollow, nonblock) = (0x0100, 0x0004);
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(nofollow | nonblock)
+                .open(path)
+                .ok()?
         }
     };
     #[cfg(not(unix))]
@@ -180,15 +257,20 @@ fn open_project_json_no_follow(path: &Path, install_dir: &Path) -> Option<std::f
     if post_meta.file_type().is_symlink() || !post_meta.is_file() {
         return None;
     }
-    if !same_project_file_identity(&pre_meta, &post_meta)
-        || !same_project_file_identity(&handle_meta, &post_meta)
+    let pre_id = project_file_identity(&pre_meta, None, Some(path), false);
+    let handle_id = project_file_identity(&handle_meta, Some(&file), None, false);
+    let post_id = project_file_identity(&post_meta, None, Some(path), false);
+    if !same_project_file_identity(&pre_id, &post_id)
+        || !same_project_file_identity(&handle_id, &post_id)
     {
         return None;
     }
     let dir_post = std::fs::symlink_metadata(install_dir).ok()?;
+    let dir_pre_id = project_file_identity(&dir_pre, None, Some(install_dir), true);
+    let dir_post_id = project_file_identity(&dir_post, None, Some(install_dir), true);
     if dir_post.file_type().is_symlink()
         || !dir_post.is_dir()
-        || !same_project_file_identity(&dir_pre, &dir_post)
+        || !same_project_file_identity(&dir_pre_id, &dir_post_id)
     {
         return None;
     }
@@ -553,7 +635,7 @@ pub fn apply_preset(conn: &Connection, wallpaper_id: &str, preset_id: &str) -> D
     // The wallpaper row must exist (a preset orphaned by a manual/corrupt
     // delete must not read as a successful apply); the UPDATE rowcount
     // below is the second line of that check.
-    require_wallpaper(conn, wallpaper_id)?;
+    let row = require_wallpaper(conn, wallpaper_id)?;
     let found: Option<(String, String)> = conn
         .query_row(
             "SELECT user_properties_json, adjustments_json FROM wallpaper_presets
@@ -565,6 +647,38 @@ pub fn apply_preset(conn: &Connection, wallpaper_id: &str, preset_id: &str) -> D
         .map_err(e)?;
     let (props, adjustments) =
         found.ok_or_else(|| format!("Preset '{preset_id}' not found for '{wallpaper_id}'"))?;
+    // Apply the salvaged/canonical forms, not the verbatim stored blobs:
+    // a preset saved from a corrupt/legacy blob (overflowing literal,
+    // deep subtree, out-of-range adjustment) copied verbatim would poison
+    // the live row the same way. Properties go through the same tolerant
+    // per-field salvage as the live reader; adjustments through
+    // `from_stored_json` (+ sanitize), with a missing/invalid preset fit
+    // falling back to the wallpaper's current fit rather than a global
+    // default the preset never named.
+    let clean_props: Map<String, Value> = match crate::models::tolerant_json_value(&props) {
+        Some(Value::Object(props)) => props,
+        Some(_) => {
+            tracing::warn!(
+                wallpaper_id = %wallpaper_id,
+                preset_id = %preset_id,
+                "stored preset properties are not an object; applying an empty set"
+            );
+            Map::new()
+        }
+        None => {
+            tracing::warn!(
+                wallpaper_id = %wallpaper_id,
+                preset_id = %preset_id,
+                "stored preset properties do not parse; applying an empty set"
+            );
+            Map::new()
+        }
+    };
+    let props = serde_json::to_string(&clean_props).map_err(e)?;
+    let current_fit = row.adjustments(IpcFitMode::Fill).fit_mode;
+    let clean_adjustments =
+        UniversalAdjustments::from_stored_json(&adjustments, current_fit).sanitized();
+    let adjustments = serde_json::to_string(&clean_adjustments).map_err(e)?;
     let updated = conn
         .execute(
             "UPDATE wallpaper_configs
@@ -592,6 +706,41 @@ pub const MAX_PLAYLIST_ITEMS: usize = 1000;
 /// Largest accepted playlist / workshop item id (characters). Generated ids are a few
 /// dozen characters; local-import ids embed a folder name, so this stays generous.
 pub const MAX_PLAYLIST_ID_LEN: usize = 512;
+
+/// Stored playlist ids that are trim-equivalent to `trimmed` (already
+/// trimmed by the caller), exact spelling first. Read-sanitizing returns
+/// the trimmed id (`playlist_from_row`), so every primary-key operation
+/// must resolve through this canonical-equivalent scan instead of an
+/// exact `playlist_id = ?` — a legacy padded row (`'  pl-1  '`) otherwise
+/// stayed invisible to get/save/delete while the editor showed its
+/// trimmed id. SQLite's `trim(x, chars)` folds the ASCII whitespace a
+/// padded row can carry; ordering prefers the exact stored spelling when
+/// both an exact and a padded row exist.
+fn stored_playlist_ids_trim_eq(conn: &Connection, trimmed: &str) -> DbResult<Vec<String>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT playlist_id FROM playlists
+             WHERE trim(playlist_id, char(9, 10, 11, 12, 13, 32)) = ?1
+             ORDER BY CASE WHEN playlist_id = ?1 THEN 0 ELSE 1 END,
+                      LENGTH(playlist_id), playlist_id",
+        )
+        .map_err(e)?;
+    let ids = stmt
+        .query_map(params![trimmed], |r| r.get::<_, String>(0))
+        .map_err(e)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(e)?;
+    Ok(ids)
+}
+
+/// The stored spelling `playlist_id` resolves to (trimmed input,
+/// trim-equivalent stored row), or `None` — see
+/// [`stored_playlist_ids_trim_eq`].
+fn resolve_stored_playlist_id(conn: &Connection, playlist_id: &str) -> DbResult<Option<String>> {
+    Ok(stored_playlist_ids_trim_eq(conn, playlist_id.trim())?
+        .into_iter()
+        .next())
+}
 
 /// One `playlists` row mapped to a [`Playlist`], with the same read-time
 /// sanitizing [`list_playlists`] applies (shared so [`get_playlist`] parses
@@ -807,11 +956,18 @@ pub fn list_playlists(conn: &Connection) -> DbResult<Vec<Playlist>> {
 /// just to find one row. Only the matching row is read and sanitized
 /// (via [`playlist_from_row`], exactly as [`list_playlists`] does).
 pub fn get_playlist(conn: &Connection, playlist_id: &str) -> DbResult<Option<Playlist>> {
+    // Canonical-equivalent resolution (see `stored_playlist_ids_trim_eq`):
+    // the input is trimmed and matched against trim-equivalent stored
+    // ids, exact spelling winning — an exact-PK lookup missed legacy
+    // padded rows the read-sanitized listing hands back trimmed.
+    let Some(stored_id) = resolve_stored_playlist_id(conn, playlist_id)? else {
+        return Ok(None);
+    };
     let row = conn
         .query_row(
             "SELECT playlist_id, name, mode, interval_seconds, items_json, transition_json
              FROM playlists WHERE playlist_id = ?1",
-            params![playlist_id],
+            params![stored_id],
             |r| {
                 Ok((
                     r.get::<_, String>(0)?,
@@ -897,27 +1053,62 @@ pub fn save_playlist(conn: &Connection, mut playlist: Playlist) -> DbResult<Play
         None => String::new(),
     };
     let mode = serde_json::to_value(playlist.mode).map_err(e)?;
-    conn.execute(
-        "INSERT INTO playlists (playlist_id, name, mode, interval_seconds, items_json, updated_at, transition_json)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-         ON CONFLICT(playlist_id) DO UPDATE SET
-            name = excluded.name,
-            mode = excluded.mode,
-            interval_seconds = excluded.interval_seconds,
-            items_json = excluded.items_json,
-            updated_at = excluded.updated_at,
-            transition_json = excluded.transition_json",
-        params![
-            playlist.playlist_id,
-            playlist.name,
-            mode.as_str().unwrap_or("mixed"),
-            playlist.interval_seconds.min(i64::MAX as u64) as i64,
-            serde_json::to_string(&playlist.items).map_err(e)?,
-            now_ms(),
-            transition_json,
-        ],
-    )
-    .map_err(e)?;
+    // Canonical-equivalent migration together with the upsert: a legacy
+    // padded row for this (trimmed) id must be folded into the trimmed
+    // row instead of surviving as a duplicate the upsert's exact-PK
+    // conflict never touches. Positions pointing at a padded spelling
+    // migrate to the trimmed id with it. In autocommit the batch runs in
+    // its own transaction; inside a caller's transaction (backup import)
+    // it joins that transaction instead of failing to BEGIN again inside
+    // one — the caller's commit/rollback still decides atomicity.
+    let items_json = serde_json::to_string(&playlist.items).map_err(e)?;
+    let write = |conn: &Connection| -> DbResult<()> {
+        for stored_id in stored_playlist_ids_trim_eq(conn, &playlist.playlist_id)? {
+            if stored_id != playlist.playlist_id {
+                conn.execute(
+                    "DELETE FROM playlists WHERE playlist_id = ?1",
+                    params![stored_id],
+                )
+                .map_err(e)?;
+            }
+        }
+        conn.execute(
+            "UPDATE playlist_positions
+             SET playlist_id = ?1
+             WHERE trim(playlist_id, char(9, 10, 11, 12, 13, 32)) = ?1",
+            params![playlist.playlist_id],
+        )
+        .map_err(e)?;
+        conn.execute(
+            "INSERT INTO playlists (playlist_id, name, mode, interval_seconds, items_json, updated_at, transition_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(playlist_id) DO UPDATE SET
+                name = excluded.name,
+                mode = excluded.mode,
+                interval_seconds = excluded.interval_seconds,
+                items_json = excluded.items_json,
+                updated_at = excluded.updated_at,
+                transition_json = excluded.transition_json",
+            params![
+                playlist.playlist_id,
+                playlist.name,
+                mode.as_str().unwrap_or("mixed"),
+                playlist.interval_seconds.min(i64::MAX as u64) as i64,
+                items_json,
+                now_ms(),
+                transition_json,
+            ],
+        )
+        .map_err(e)?;
+        Ok(())
+    };
+    if conn.is_autocommit() {
+        let tx = conn.unchecked_transaction().map_err(e)?;
+        write(&tx)?;
+        tx.commit().map_err(e)?;
+    } else {
+        write(conn)?;
+    }
     Ok(playlist)
 }
 
@@ -965,28 +1156,35 @@ pub fn scrub_wallpaper_from_playlists(
                 .iter()
                 .any(|item| crate::scheduler::playlist_item_allowed(playlist.mode, item));
         if unplayable {
+            // Trim-equivalent matching throughout (see
+            // `stored_playlist_ids_trim_eq`): `playlist.playlist_id` is
+            // the read-sanitized trimmed id, while the stored row,
+            // positions, and monitor sources may carry padded spellings.
             for (monitor_id, source) in &sources {
                 if matches!(
                     source,
                     WallpaperSource::Playlist { playlist_id: id }
-                    if *id == playlist.playlist_id
+                    if id.trim() == playlist.playlist_id
                 ) {
                     set_monitor_source(&tx, monitor_id, &WallpaperSource::PhotoApi)?;
                 }
             }
             tx.execute(
-                "DELETE FROM playlist_positions WHERE playlist_id = ?1",
+                "DELETE FROM playlist_positions
+                 WHERE trim(playlist_id, char(9, 10, 11, 12, 13, 32)) = ?1",
                 params![playlist.playlist_id],
             )
             .map_err(e)?;
             tx.execute(
-                "DELETE FROM playlists WHERE playlist_id = ?1",
+                "DELETE FROM playlists
+                 WHERE trim(playlist_id, char(9, 10, 11, 12, 13, 32)) = ?1",
                 params![playlist.playlist_id],
             )
             .map_err(e)?;
         } else {
             tx.execute(
-                "UPDATE playlists SET items_json = ?1, updated_at = ?2 WHERE playlist_id = ?3",
+                "UPDATE playlists SET items_json = ?1, updated_at = ?2
+                 WHERE trim(playlist_id, char(9, 10, 11, 12, 13, 32)) = ?3",
                 params![
                     serde_json::to_string(&playlist.items).map_err(e)?,
                     now_ms(),
@@ -1003,10 +1201,17 @@ pub fn scrub_wallpaper_from_playlists(
 /// Deletes a playlist. Monitors using it fall back to the Photo API (their persisted source is
 /// rewritten); returns their ids so the caller can refresh what they show.
 pub fn delete_playlist(conn: &Connection, playlist_id: &str) -> DbResult<Vec<String>> {
+    // Canonical-equivalent: trim the input and match padded stored
+    // spellings in monitor sources, positions, and the row itself (see
+    // `stored_playlist_ids_trim_eq`).
+    let playlist_id = playlist_id.trim();
     let affected: Vec<String> = monitor_sources(conn)?
         .into_iter()
         .filter(|(_, src)| {
-            matches!(src, WallpaperSource::Playlist { playlist_id: id } if id == playlist_id)
+            matches!(
+                src,
+                WallpaperSource::Playlist { playlist_id: id } if id.trim() == playlist_id
+            )
         })
         .map(|(id, _)| id)
         .collect();
@@ -1017,12 +1222,14 @@ pub fn delete_playlist(conn: &Connection, playlist_id: &str) -> DbResult<Vec<Str
         set_monitor_source(&tx, id, &WallpaperSource::PhotoApi)?;
     }
     tx.execute(
-        "DELETE FROM playlist_positions WHERE playlist_id = ?1",
+        "DELETE FROM playlist_positions
+         WHERE trim(playlist_id, char(9, 10, 11, 12, 13, 32)) = ?1",
         params![playlist_id],
     )
     .map_err(e)?;
     tx.execute(
-        "DELETE FROM playlists WHERE playlist_id = ?1",
+        "DELETE FROM playlists
+         WHERE trim(playlist_id, char(9, 10, 11, 12, 13, 32)) = ?1",
         params![playlist_id],
     )
     .map_err(e)?;
@@ -1052,7 +1259,10 @@ pub fn load_playlist_positions(conn: &Connection) -> DbResult<HashMap<String, (S
         .map_err(e)?;
     Ok(rows
         .into_iter()
-        .map(|(m, p, i)| (m, (p, i.max(0) as usize)))
+        // Canonical trimmed id, matching the read-sanitized playlist id
+        // callers compare positions against (see
+        // `stored_playlist_ids_trim_eq`).
+        .map(|(m, p, i)| (m, (p.trim().to_string(), i.max(0) as usize)))
         .collect())
 }
 
@@ -1062,6 +1272,7 @@ pub fn save_playlist_position(
     playlist_id: &str,
     index: usize,
 ) -> DbResult<()> {
+    let playlist_id = playlist_id.trim();
     conn.execute(
         "INSERT INTO playlist_positions (monitor_id, playlist_id, item_index, updated_at)
          VALUES (?1, ?2, ?3, ?4)
@@ -1260,6 +1471,68 @@ mod tests {
             again.items = vec![PlaylistItem::PhotoApiDraw];
             save_playlist(&conn, again).unwrap();
         }
+    }
+
+    #[test]
+    fn padded_playlist_id_resolves_trim_equivalent_in_get_save_delete() {
+        let conn = test_db();
+        conn.execute(
+            "INSERT INTO playlists (playlist_id, name, mode, interval_seconds, items_json, updated_at, transition_json)
+             VALUES ('  pad-id  ', 'Padded', 'mixed', 60, '[{\"kind\":\"photo_api_draw\"}]', 1, '')",
+            [],
+        )
+        .unwrap();
+        save_playlist_position(&conn, "M1", "  pad-id  ", 0).unwrap();
+        // Trimmed and padded lookups both resolve the padded stored row.
+        for probe in ["pad-id", "  pad-id "] {
+            let got = get_playlist(&conn, probe).unwrap().unwrap();
+            assert_eq!(got.playlist_id, "pad-id");
+        }
+        // Saving the read-sanitized (trimmed) playlist migrates the
+        // padded row instead of duplicating it.
+        let mut again = get_playlist(&conn, "pad-id").unwrap().unwrap();
+        again.name = "Renamed".into();
+        save_playlist(&conn, again).unwrap();
+        let all = list_playlists(&conn).unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].playlist_id, "pad-id");
+        assert_eq!(all[0].name, "Renamed");
+        assert_eq!(
+            load_playlist_positions(&conn).unwrap()["M1"].0,
+            "pad-id",
+            "position migrated to the trimmed id"
+        );
+        // Delete by a padded spelling removes the row and its position.
+        delete_playlist(&conn, " pad-id ").unwrap();
+        assert!(list_playlists(&conn).unwrap().is_empty());
+        assert!(load_playlist_positions(&conn).unwrap().is_empty());
+    }
+
+    #[test]
+    fn apply_preset_salvages_corrupt_blobs_instead_of_copying_verbatim() {
+        let conn = test_db();
+        let dir = TempDir::new("preset-salvage");
+        upsert_discovered(&conn, &discovered("8", &dir.0)).unwrap();
+        conn.execute(
+            "INSERT INTO wallpaper_presets
+                 (preset_id, wallpaper_id, preset_name, user_properties_json, adjustments_json, created_at)
+             VALUES ('p-bad', 'workshop:8', 'Bad', ?1, ?2, 1)",
+            [
+                r#"{"color":"1 0 0","speed":1e999}"#.to_string(),
+                r#"{"volume":9.0,"zoom":-5.0,"fitMode":"nonsense"}"#.to_string(),
+            ],
+        )
+        .unwrap();
+        apply_preset(&conn, "workshop:8", "p-bad").unwrap();
+        let row = get_wallpaper(&conn, "workshop:8").unwrap().unwrap();
+        // Stored live row is the canonical salvaged form, not the corrupt
+        // verbatim blobs.
+        assert!(row.user_properties_json.contains("\"color\""));
+        let props: Value = serde_json::from_str(&row.user_properties_json).unwrap();
+        assert!(props.is_object());
+        let adj: Value = serde_json::from_str(&row.adjustments_json).unwrap();
+        assert_eq!(adj["volume"], json!(1.0), "volume clamped into range");
+        assert_eq!(adj["zoom"], json!(0.5), "zoom clamped into range");
     }
 
     #[cfg(unix)]

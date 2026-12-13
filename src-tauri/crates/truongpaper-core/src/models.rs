@@ -43,8 +43,15 @@ pub fn parse_album_slug(input: &str) -> Option<String> {
     // `/album/` segment (or any further path segment after the slug)
     // overrides nothing — a slug followed by more path is not a slug
     // URL at all and fails, instead of the last segment silently
-    // winning over the real one.
-    let slug = if let Some(idx) = path.find("/album/") {
+    // winning over the real one. The marker search is case-insensitive
+    // (an `/ALBUM/` extra-path URL must reject too, not fall through to
+    // last-segment acceptance); the slug slice itself is taken as
+    // spelled (ASCII-case search only, no whole-path lowercasing).
+    let album_marker = path
+        .as_bytes()
+        .windows("/album/".len())
+        .position(|w| w.eq_ignore_ascii_case(b"/album/"));
+    let slug = if let Some(idx) = album_marker {
         let after = &path[idx + "/album/".len()..];
         if after.contains('/') {
             return None;
@@ -507,6 +514,17 @@ mod tests {
         assert_eq!(
             parse_album_slug("https://iantruongphotography.com/album/real/extra"),
             None
+        );
+        // The `/album/` marker is case-insensitive: an uppercase marker
+        // with extra path rejects (never last-segment-accepts), and an
+        // uppercase marker alone still parses its slug.
+        assert_eq!(
+            parse_album_slug("https://iantruongphotography.com/ALBUM/real/extra"),
+            None
+        );
+        assert_eq!(
+            parse_album_slug("https://iantruongphotography.com/Album/Real-Slug"),
+            Some("real-slug".into())
         );
         // Edge/consecutive hyphens, underscores and overlong slugs fail.
         assert_eq!(parse_album_slug("-leading"), None);

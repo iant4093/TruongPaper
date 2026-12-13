@@ -594,7 +594,12 @@ const BackupSection: React.FC<{ disabled?: boolean }> = ({ disabled = false }) =
     : [];
 
   const doExport = async () => {
-    if (downloadingMissing || disabled || playlistsBusyAny || isAnyPlaylistsBusy()) return;
+    // Synchronous re-entry recheck against the live registry (like
+    // downloadMissing): the rendered busy flags can lag a first click that
+    // has already claimed an action in the same tick, and a second
+    // activation in that window must not start a duplicate export.
+    const liveBusyExport = getSettingsBusyState();
+    if (downloadingMissing || disabled || playlistsBusyAny || isAnyPlaylistsBusy() || liveBusyExport.downloadingMissing || liveBusyExport.backupAction !== null) return;
     setBusyAction('export');
     // Hold the shared playlists-busy registry for the whole export (dialog +
     // write), like a restore: a playlist save/import/delete started mid-export
@@ -613,7 +618,11 @@ const BackupSection: React.FC<{ disabled?: boolean }> = ({ disabled = false }) =
     // playlist save/import/delete is in flight, and hold the shared
     // playlists-busy registry for the whole restore (dialog + confirm +
     // import) so none can start mid-restore and race it.
-    if (downloadingMissing || disabled || playlistsBusyAny || isAnyPlaylistsBusy()) return;
+    // Synchronous re-entry recheck against the live registry (like
+    // downloadMissing): a same-tick second activation whose rendered flags
+    // still lag the first claim must not start a duplicate restore.
+    const liveBusyImport = getSettingsBusyState();
+    if (downloadingMissing || disabled || playlistsBusyAny || isAnyPlaylistsBusy() || liveBusyImport.downloadingMissing || liveBusyImport.backupAction !== null) return;
     setBusyAction('import');
     setPlaylistsBusy({ importingPlaylists: true });
     try {
@@ -879,6 +888,13 @@ export const SettingsView: React.FC = () => {
   };
 
   const runInstall = async () => {
+    // In-handler busy guard (the Install button is not disabled by every
+    // busy kind — e.g. a settings save): recheck the live registry
+    // synchronously at entry and refuse while a backup action, a
+    // download-missing batch, an ordinary save, or an install already in
+    // flight (same-tick duplicate) is running.
+    const liveBusyInstall = getSettingsBusyState();
+    if (liveBusyInstall.backupAction !== null || liveBusyInstall.downloadingMissing || liveBusyInstall.savingCount > 0 || liveBusyInstall.installing) return;
     updateCheckSeqRef.current += 1;
     setInstalling(true);
     setSettingsBusy({ checking: false, updateMsg: 'Downloading update…' });
@@ -887,6 +903,10 @@ export const SettingsView: React.FC = () => {
     } catch (err) {
       setSettingsBusy({ updateMsg: err instanceof Error ? err.message : String(err), progress: null });
     } finally {
+      // Clear progress on success too (not only in the catch): a resolved
+      // install that is about to restart must not leave a stale progress
+      // value behind disabling the Install button (progress disables it).
+      setSettingsBusy({ progress: null });
       setInstalling(false);
     }
   };

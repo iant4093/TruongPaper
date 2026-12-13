@@ -320,10 +320,20 @@ const __tpSanitizeLone = (s) => {
     }
     return out;
 };
+// Round-40 #2: holder for the capped BigInt.prototype.toString wrapper
+// installed in the BigInt block below (inner bootstrap scope). Declared
+// here in the outer bootstrap scope so outer helpers (`__tpSafeStr`,
+// console.log) and inner ones (`__stringPrim40`, JSON, __reToStringOnce)
+// can route a BigInt PRIMITIVE through the 1M-bit hex pre-check instead
+// of the abstract String() conversion (`JS_ToStringInternal` ->
+// `js_bigint_to_string` in C), which bypasses the prototype wrapper
+// entirely. Null until the BigInt block runs (bootstrap-internal calls
+// before that point only ever pass bootstrap-controlled values).
+let __cappedBigIntToString40 = null;
 // Safe stringification for host-side logging: never invokes a script-controlled
 // toString/Symbol.toPrimitive unguarded, and never throws into a host catch block.
 const __tpSafeStr = (v) => {
-    try { return __tpSanitizeLone(typeof v === 'string' ? v : __StringFn(v)); }
+    try { return __tpSanitizeLone(typeof v === 'string' ? v : (typeof v === 'bigint' && __cappedBigIntToString40 ? __cappedBigIntToString40.call(v, undefined) : __StringFn(v))); }
     catch { return '<unprintable>'; }
 };
 // The runtime script (evaluated right after this bootstrap, before any user
@@ -439,6 +449,13 @@ globalThis.__WEColor = {
     const __reflectApply = Reflect.apply, __reflectConstruct = Reflect.construct;
     const __callVia = (fn, thisArg, args) => __reflectApply(__fnCall, fn, [thisArg, ...args]);
     const __applyVia = (fn, thisArg, args) => __reflectApply(__fnApply, fn, [thisArg, args]);
+    // Round-40 #2: single-conversion stringification of a PRIMITIVE:
+    // a BigInt primitive goes through the capped prototype wrapper
+    // (hex-length pre-check, RangeError past 1M bits) instead of the
+    // abstract ToString the captured String constructor performs in C
+    // with no size check and no interrupt poll. Every other primitive
+    // delegates to the captured String constructor exactly as before.
+    const __stringPrim40 = (v) => (typeof v === 'bigint' && __cappedBigIntToString40 ? __callVia(__cappedBigIntToString40, v, [undefined]) : __StringFn(v));
     const __MapProtoGet = Map.prototype.get, __MapProtoSet = Map.prototype.set, __MapProtoHas = Map.prototype.has, __MapProtoDelete = Map.prototype.delete, __MapProtoEntries = Map.prototype.entries, __MapProtoClear = Map.prototype.clear;
     const __MapSizeGet = Object.getOwnPropertyDescriptor(Map.prototype, 'size').get;
     const __mapGet = (m, k) => __reflectApply(__MapProtoGet, m, [k]);
@@ -472,7 +489,7 @@ globalThis.__WEColor = {
         get(k) { return __objGetOwnPropertyDescriptor(store, k) !== undefined ? store[k] : undefined; },
         set(k, v) { __objDefineProperty(store, k, { value: v, writable: true, enumerable: true, configurable: true }); },
         getItem(k) { const d = __objGetOwnPropertyDescriptor(store, k); return d !== undefined ? d.value : null; },
-        setItem(k, v) { __objDefineProperty(store, k, { value: __StringFn(v), writable: true, enumerable: true, configurable: true }); },
+        setItem(k, v) { __objDefineProperty(store, k, { value: __stringPrim40(v), writable: true, enumerable: true, configurable: true }); },
         removeItem(k) { delete store[k]; },
         clear() { for (const k of __objKeys(store)) delete store[k]; },
     };
@@ -1011,7 +1028,7 @@ globalThis.__WEColor = {
     };
     __objDefineProperty(JSON, 'parse', {
         value: function (text, reviver) {
-            const s = typeof text === 'string' ? text : __StringFn(text);
+            const s = typeof text === 'string' ? text : __stringPrim40(text);
             if (jsonTextDepthReject(s)) throw new RangeError('JSON.parse: nesting too deep');
             return __applyVia(__origJSONParse, JSON, [s, reviver]);
         },
@@ -1048,7 +1065,7 @@ globalThis.__WEColor = {
                         // consulted by the native filter; every other
                         // element type is ignored without conversion.
                         if (typeof __rel36 === 'string') __setAdd(__allowed36, __rel36);
-                        else if (typeof __rel36 === 'number' || typeof __rel36 === 'bigint') __setAdd(__allowed36, __StringFn(__rel36));
+                        else if (typeof __rel36 === 'number' || typeof __rel36 === 'bigint') __setAdd(__allowed36, __stringPrim40(__rel36));
                     }
                 }
             }
@@ -1125,7 +1142,8 @@ globalThis.__WEColor = {
         const tv = typeof v;
         if (tv === 'string') return v;
         if (tv === 'symbol') throw new TypeError('Cannot convert a Symbol value to a string');
-        if (v === null || tv === 'undefined' || tv === 'number' || tv === 'boolean' || tv === 'bigint') return __StringFn(v);
+        if (tv === 'bigint') return __stringPrim40(v);
+        if (v === null || tv === 'undefined' || tv === 'number' || tv === 'boolean') return __StringFn(v);
         const exotic = v[__symToPrimitive];
         let prim;
         let foundPrim = false;
@@ -1145,7 +1163,7 @@ globalThis.__WEColor = {
         if (!foundPrim) throw new TypeError('Cannot convert object to primitive value');
         if (typeof prim === 'string') return prim;
         if (typeof prim === 'symbol') throw new TypeError('Cannot convert a Symbol value to a string');
-        return __StringFn(prim);
+        return __stringPrim40(prim);
     };
     const __reCheckCatastrophic = (src, unicode, icase, dotAll) => {
         const stack = [{ unb: false, nested: false, alt: false, varWidth: false, fixed: false, assert: false, fixedToks: [], varToks: [], dotAll: dotAll === true, consume: { neg: false, ranges: [] }, prevQuant: null, branchMin: false, altMin: true }];
@@ -2426,6 +2444,36 @@ globalThis.__WEColor = {
     // bounded only by the 64 MiB runtime memory limit (allocation failure
     // inside the operation) and the interrupt deadline polled between VM
     // instructions.
+    // Round-40 #2 investigated the abstract-ToString bypass on top of
+    // that arithmetic residual: `String(bigint)`, template literals,
+    // `bigint + ''`, `[bigint].join()` etc. convert a BigInt PRIMITIVE
+    // through `JS_ToStringInternal` -> `js_bigint_to_string` in C
+    // (bf_ftoa decimal conversion, superlinear and never polling),
+    // never through the `BigInt.prototype.toString` wrapper below, so
+    // a >1M-bit result of arithmetic (e.g. `1n << 30000000n`) could be
+    // stringified uncapped. There is NO engine-level hook to close
+    // this in the vendored build: `quickjs.h`/`quickjs.c` in
+    // rquickjs-sys 0.8.1 export no `JS_SetMaxBigIntLen` (or any BigInt
+    // size limit — only `JS_SetMemoryLimit`/`JS_SetMaxStackSize`,
+    // already applied at runtime creation), and the rquickjs `qjs`
+    // sys bindings likewise expose no such symbol. The Rust interrupt
+    // handler cannot help either: QuickJS polls it only at branch
+    // opcodes (`js_poll_interrupts` at goto/if) with no operand/stack
+    // access, never inside `bf_*` arithmetic or `bf_ftoa`. Partial JS
+    // guards therefore cover the conversion sites the sandbox itself
+    // controls: the global `String` constructor wrapper (bootstrap,
+    // end of the inner IIFE — it must precede the runtime lockdown's
+    // global-binding lock) pre-measures a BigInt primitive — or
+    // an object converted ONCE to one — before any native conversion,
+    // and every sandbox-internal primitive stringification
+    // (`__reToStringOnce`, JSON parse/replacer prescan, localStorage,
+    // console logging via `__tpSafeStr`) routes BigInt primitives
+    // through `__stringPrim40`/`__cappedBigIntToString40` below. The
+    // honest residual: script-level abstract conversions that JS
+    // cannot intercept (template literals, `+` concatenation, Array
+    // join/toString on primitives, and any other intrinsic that calls
+    // `JS_ToString` internally) plus the arithmetic creation itself
+    // remain bounded only by the 64 MiB memory limit.
     if (typeof globalThis.BigInt === 'function') {
         const __origBigInt = globalThis.BigInt;
         const __origBigIntToString = __origBigInt.prototype ? __origBigInt.prototype.toString : undefined;
@@ -2435,24 +2483,29 @@ globalThis.__WEColor = {
             catch { return Infinity; }
         };
         if (typeof __origBigIntToString === 'function') {
+            const __wrappedBigIntToString40 = function (radix) {
+                // Any radix serializes the same magnitude: cap on the
+                // hex length (a linear-time conversion) BEFORE paying
+                // for a quadratic decimal conversion of a huge value.
+                // A hex conversion that THROWS (wrong receiver type)
+                // delegates to the native call so the proper native
+                // error surfaces instead of our RangeError.
+                let hexLen;
+                try { hexLen = __callVia(__origBigIntToString, this, [16]).length; }
+                catch { return __callVia(__origBigIntToString, this, [radix]); }
+                if (hexLen > __MAX_BIGINT_HEX_DIGITS) {
+                    throw new RangeError('BigInt too large');
+                }
+                return __callVia(__origBigIntToString, this, [radix]);
+            };
             __objDefineProperty(__origBigInt.prototype, 'toString', {
-                value: function (radix) {
-                    // Any radix serializes the same magnitude: cap on the
-                    // hex length (a linear-time conversion) BEFORE paying
-                    // for a quadratic decimal conversion of a huge value.
-                    // A hex conversion that THROWS (wrong receiver type)
-                    // delegates to the native call so the proper native
-                    // error surfaces instead of our RangeError.
-                    let hexLen;
-                    try { hexLen = __callVia(__origBigIntToString, this, [16]).length; }
-                    catch { return __callVia(__origBigIntToString, this, [radix]); }
-                    if (hexLen > __MAX_BIGINT_HEX_DIGITS) {
-                        throw new RangeError('BigInt too large');
-                    }
-                    return __callVia(__origBigIntToString, this, [radix]);
-                },
+                value: __wrappedBigIntToString40,
                 writable: true, configurable: true, enumerable: false,
             });
+            // Round-40 #2: publish the capped wrapper for the sandbox's
+            // own primitive stringifications (see the holder comment
+            // at `__tpSafeStr`).
+            __cappedBigIntToString40 = __wrappedBigIntToString40;
         }
         // Radix-aware digit pre-check on a PRIMITIVE string, measured with
         // the captured String.prototype methods (a script-replaced
@@ -4304,6 +4357,203 @@ globalThis.__WEColor = {
     globalThis.engine.isRunningInEditor = function () { return false; };
     globalThis.engine.isPortrait = function () { return false; };
     globalThis.engine.isLandscape = function () { return true; };
+    // Round-40 #2/#3 (bootstrap placement is load-bearing): the global
+    // Proxy and String wrappers must be installed HERE, before the
+    // runtime lockdown locks the intrinsic global bindings
+    // non-writable/non-configurable (runtime IIFE, lock loop over
+    // 'String'/'Proxy'/...), after which no replacement is possible.
+    // Full rationale in the runtime round-40 block comment (#1 there
+    // covers the lazy Iterator helpers, whose installs are prototype
+    // methods and unaffected by the global lock).
+    const __MAX_PROXY_KEYS40 = 4096;
+    const __isObject40 = (v40) => v40 !== null && (typeof v40 === 'object' || typeof v40 === 'function');
+    const __reflectConstruct40 = __reflectConstruct;
+    const __reflectOwnKeys40 = (() => { try { const d = __objGetOwnPropertyDescriptor(Reflect, 'ownKeys'); return d ? d.value : undefined; } catch { return undefined; } })();
+    const __origOf40 = (target40, name40) => { try { const d = target40 ? __objGetOwnPropertyDescriptor(target40, name40) : undefined; return d ? d.value : undefined; } catch { return undefined; } };
+    const __rfGet40 = __origOf40(Reflect, 'get');
+    const __rfSet40 = __origOf40(Reflect, 'set');
+    const __rfHas40 = __origOf40(Reflect, 'has');
+    const __rfDelete40 = __origOf40(Reflect, 'deleteProperty');
+    const __rfDefine40 = __origOf40(Reflect, 'defineProperty');
+    const __rfGetOwnDesc40 = __origOf40(Reflect, 'getOwnPropertyDescriptor');
+    const __rfGetProto40 = __origOf40(Reflect, 'getPrototypeOf');
+    const __rfSetProto40 = __origOf40(Reflect, 'setPrototypeOf');
+    const __rfIsExt40 = __origOf40(Reflect, 'isExtensible');
+    const __rfPreventExt40 = __origOf40(Reflect, 'preventExtensions');
+    const __rfApply40 = __origOf40(Reflect, 'apply');
+    // #3: Proxy constructor wrapper with a capped ownKeys shim. The
+    // shim forwards EVERY trap to the real handler (dynamic lookup,
+    // `this` = the real handler, absent/null trap emulated with the
+    // matching Reflect operation on the target, exactly the native
+    // default forwarding) — a shim defining only ownKeys would hide
+    // the user's other traps behind the native default-to-target
+    // path and silently disable them.
+    const __origProxy40 = (() => { try { const d = __objGetOwnPropertyDescriptor(globalThis, 'Proxy'); return d ? d.value : undefined; } catch { return undefined; } })();
+    if (typeof __origProxy40 === 'function' && typeof __reflectConstruct40 === 'function') {
+        const __wrapProxyHandler40 = (handler40) => ({
+            get(target40, prop40, receiver40) {
+                const trap40 = handler40.get;
+                if (trap40 === undefined || trap40 === null) return __callVia(__rfGet40, undefined, [target40, prop40, receiver40]);
+                if (typeof trap40 !== 'function') throw new TypeError('proxy get trap is not callable');
+                return __callVia(trap40, handler40, [target40, prop40, receiver40]);
+            },
+            set(target40, prop40, value40, receiver40) {
+                const trap40 = handler40.set;
+                if (trap40 === undefined || trap40 === null) return __callVia(__rfSet40, undefined, [target40, prop40, value40, receiver40]);
+                if (typeof trap40 !== 'function') throw new TypeError('proxy set trap is not callable');
+                return __callVia(trap40, handler40, [target40, prop40, value40, receiver40]);
+            },
+            has(target40, prop40) {
+                const trap40 = handler40.has;
+                if (trap40 === undefined || trap40 === null) return __callVia(__rfHas40, undefined, [target40, prop40]);
+                if (typeof trap40 !== 'function') throw new TypeError('proxy has trap is not callable');
+                return __callVia(trap40, handler40, [target40, prop40]);
+            },
+            deleteProperty(target40, prop40) {
+                const trap40 = handler40.deleteProperty;
+                if (trap40 === undefined || trap40 === null) return __callVia(__rfDelete40, undefined, [target40, prop40]);
+                if (typeof trap40 !== 'function') throw new TypeError('proxy deleteProperty trap is not callable');
+                return __callVia(trap40, handler40, [target40, prop40]);
+            },
+            defineProperty(target40, prop40, desc40) {
+                const trap40 = handler40.defineProperty;
+                if (trap40 === undefined || trap40 === null) return __callVia(__rfDefine40, undefined, [target40, prop40, desc40]);
+                if (typeof trap40 !== 'function') throw new TypeError('proxy defineProperty trap is not callable');
+                return __callVia(trap40, handler40, [target40, prop40, desc40]);
+            },
+            getOwnPropertyDescriptor(target40, prop40) {
+                const trap40 = handler40.getOwnPropertyDescriptor;
+                if (trap40 === undefined || trap40 === null) return __callVia(__rfGetOwnDesc40, undefined, [target40, prop40]);
+                if (typeof trap40 !== 'function') throw new TypeError('proxy getOwnPropertyDescriptor trap is not callable');
+                return __callVia(trap40, handler40, [target40, prop40]);
+            },
+            getPrototypeOf(target40) {
+                const trap40 = handler40.getPrototypeOf;
+                if (trap40 === undefined || trap40 === null) return __callVia(__rfGetProto40, undefined, [target40]);
+                if (typeof trap40 !== 'function') throw new TypeError('proxy getPrototypeOf trap is not callable');
+                return __callVia(trap40, handler40, [target40]);
+            },
+            setPrototypeOf(target40, proto40) {
+                const trap40 = handler40.setPrototypeOf;
+                if (trap40 === undefined || trap40 === null) return __callVia(__rfSetProto40, undefined, [target40, proto40]);
+                if (typeof trap40 !== 'function') throw new TypeError('proxy setPrototypeOf trap is not callable');
+                return __callVia(trap40, handler40, [target40, proto40]);
+            },
+            isExtensible(target40) {
+                const trap40 = handler40.isExtensible;
+                if (trap40 === undefined || trap40 === null) return __callVia(__rfIsExt40, undefined, [target40]);
+                if (typeof trap40 !== 'function') throw new TypeError('proxy isExtensible trap is not callable');
+                return __callVia(trap40, handler40, [target40]);
+            },
+            preventExtensions(target40) {
+                const trap40 = handler40.preventExtensions;
+                if (trap40 === undefined || trap40 === null) return __callVia(__rfPreventExt40, undefined, [target40]);
+                if (typeof trap40 !== 'function') throw new TypeError('proxy preventExtensions trap is not callable');
+                return __callVia(trap40, handler40, [target40]);
+            },
+            apply(target40, thisArg40, args40) {
+                const trap40 = handler40.apply;
+                if (trap40 === undefined || trap40 === null) return __callVia(__rfApply40, undefined, [target40, thisArg40, args40]);
+                if (typeof trap40 !== 'function') throw new TypeError('proxy apply trap is not callable');
+                return __callVia(trap40, handler40, [target40, thisArg40, args40]);
+            },
+            construct(target40, args40, newTarget40) {
+                const trap40 = handler40.construct;
+                if (trap40 === undefined || trap40 === null) return __reflectConstruct40(target40, args40, newTarget40);
+                if (typeof trap40 !== 'function') throw new TypeError('proxy construct trap is not callable');
+                return __callVia(trap40, handler40, [target40, args40, newTarget40]);
+            },
+            ownKeys(target40) {
+                const trap40 = handler40.ownKeys;
+                if (trap40 === undefined || trap40 === null) {
+                    const keys40 = __callVia(__reflectOwnKeys40, undefined, [target40]);
+                    if (keys40.length > __MAX_PROXY_KEYS40) throw new RangeError('Proxy keys too large');
+                    return keys40;
+                }
+                if (typeof trap40 !== 'function') throw new TypeError('proxy ownKeys trap is not callable');
+                const result40 = __callVia(trap40, handler40, [target40]);
+                if (!__isObject40(result40)) {
+                    if (typeof result40 === 'string' && result40.length > __MAX_PROXY_KEYS40) throw new RangeError('Proxy keys too large');
+                    return result40;
+                }
+                const len40 = result40.length >>> 0;
+                if (len40 > __MAX_PROXY_KEYS40) throw new RangeError('Proxy keys too large');
+                const fresh40 = [];
+                for (let i40 = 0; i40 < len40; i40++) {
+                    const v40 = result40[i40];
+                    if (typeof v40 !== 'string' && typeof v40 !== 'symbol') throw new TypeError('proxy: properties must be strings or symbols');
+                    fresh40.push(v40);
+                }
+                return fresh40;
+            },
+        });
+        const __ProxyWrapper40 = function (target40, handler40) {
+            if (new.target === undefined) throw new TypeError('must be called with new');
+            const nt40 = new.target === __ProxyWrapper40 ? __origProxy40 : new.target;
+            return __reflectConstruct40(__origProxy40, [target40, __isObject40(handler40) ? __wrapProxyHandler40(handler40) : handler40], nt40);
+        };
+        try { __objDefineProperty(__ProxyWrapper40, 'name', { value: 'Proxy' }); } catch {}
+        try { __objDefineProperty(__ProxyWrapper40, 'length', { value: 2 }); } catch {}
+        try { __objDefineProperty(__ProxyWrapper40, 'prototype', { value: undefined, writable: true, configurable: false, enumerable: false }); } catch {}
+        const __origRevocable40 = __origOf40(__origProxy40, 'revocable');
+        if (typeof __origRevocable40 === 'function') {
+            const __wrappedRevocable40 = function (target40, handler40) {
+                return __callVia(__origRevocable40, __origProxy40, [target40, __isObject40(handler40) ? __wrapProxyHandler40(handler40) : handler40]);
+            };
+            try { __objDefineProperty(__wrappedRevocable40, 'name', { value: 'revocable' }); } catch {}
+            try { __objDefineProperty(__wrappedRevocable40, 'length', { value: 2 }); } catch {}
+            try { __objDefineProperty(__ProxyWrapper40, 'revocable', { value: __wrappedRevocable40, writable: true, configurable: true, enumerable: false }); } catch {}
+        }
+        __objDefineProperty(globalThis, 'Proxy', { value: __ProxyWrapper40, writable: true, configurable: true, enumerable: false });
+    }
+    // #2: String constructor wrapper (BigInt prims measured first).
+    const __origString40 = __StringFn;
+    if (typeof __origString40 === 'function' && __cappedBigIntToString40 !== null && typeof __cappedBigIntToString40 === 'function' && typeof __reflectConstruct40 === 'function' && __origString40.prototype) {
+        const __symToPrimitive40 = __symToPrimitive;
+        const __StringWrapper40 = function (value40) {
+            let prim40 = value40;
+            if (__isObject40(value40)) {
+                let found40 = false;
+                const exotic40 = __symToPrimitive40 !== undefined ? value40[__symToPrimitive40] : undefined;
+                if (exotic40 !== undefined && exotic40 !== null) {
+                    if (typeof exotic40 !== 'function') throw new TypeError('Cannot convert object to primitive value');
+                    prim40 = __callVia(exotic40, value40, ['string']);
+                    if (__isObject40(prim40)) throw new TypeError('Cannot convert object to primitive value');
+                    found40 = true;
+                } else {
+                    for (const m40 of ['toString', 'valueOf']) {
+                        const fn40 = value40[m40];
+                        if (typeof fn40 !== 'function') continue;
+                        const r40 = __callVia(fn40, value40, []);
+                        if (!__isObject40(r40)) { prim40 = r40; found40 = true; break; }
+                    }
+                }
+                if (!found40) throw new TypeError('Cannot convert object to primitive value');
+            }
+            let str40;
+            if (typeof prim40 === 'string') str40 = prim40;
+            else if (typeof prim40 === 'bigint') str40 = __callVia(__cappedBigIntToString40, prim40, [undefined]);
+            else str40 = __callVia(__origString40, undefined, [prim40]);
+            if (new.target !== undefined) return __reflectConstruct40(__origString40, [str40], new.target);
+            return str40;
+        };
+        try { __objDefineProperty(__StringWrapper40, 'name', { value: 'String' }); } catch {}
+        try { __objDefineProperty(__StringWrapper40, 'length', { value: 1 }); } catch {}
+        try {
+            for (const k40 of __objGetOwnPropertyNames(__origString40)) {
+                if (k40 === 'length' || k40 === 'name' || k40 === 'prototype') continue;
+                const d40 = __objGetOwnPropertyDescriptor(__origString40, k40);
+                if (d40) { try { __objDefineProperty(__StringWrapper40, k40, d40); } catch {} }
+            }
+            for (const ks40 of __objGetOwnPropertySymbols(__origString40)) {
+                const ds40 = __objGetOwnPropertyDescriptor(__origString40, ks40);
+                if (ds40) { try { __objDefineProperty(__StringWrapper40, ks40, ds40); } catch {} }
+            }
+        } catch {}
+        try { __objDefineProperty(__StringWrapper40, 'prototype', { value: __origString40.prototype, writable: false, configurable: false, enumerable: false }); } catch {}
+        try { __objDefineProperty(__origString40.prototype, 'constructor', { value: __StringWrapper40, writable: true, configurable: true, enumerable: false }); } catch {}
+        __objDefineProperty(globalThis, 'String', { value: __StringWrapper40, writable: true, configurable: true, enumerable: false });
+    }
 })();
 
 
@@ -8444,6 +8694,372 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
                 }
             }
         }
+    }
+    // Round-40 #1-#3: the lazy Iterator helpers drop/filter/flatMap,
+    // the Proxy ownKeys quadratic, and the String() BigInt conversion.
+    // #1 is installed HERE, before the prototype/constructor freezes;
+    // #2/#3 install in the bootstrap (see the pointer at the end of
+    // this block) because the runtime lockdown has already locked
+    // the global String/Proxy bindings by the time this block runs.
+    //
+    // #1 (#8391): js_iterator_helper_next in C loops over the
+    // underlying iterator inside a SINGLE next() call for drop
+    // (skipping `limit` items), filter (until the callback accepts)
+    // and flatMap (until an inner iterator yields) — with a native
+    // leaf underlying iterator (array/string/TypedArray/Map/Set) no
+    // VM branch ever executes, so the interrupt handler never polls
+    // and drop(3e7).next() / filter(()=>false) over an infinite
+    // consumer stall the frame forever. drop/filter/flatMap are
+    // therefore reimplemented in JS below: the returned helper's
+    // next() is a JS loop (branch opcodes poll the deadline) over a
+    // single captured `next`, counting every non-done item pulled
+    // from the underlying iterator and throwing RangeError (closing
+    // the underlying iterator suppressing close errors, exactly once)
+    // past 1<<20 total pulls. Audit of the sibling lazy helpers in
+    // the vendored js_iterator_proto_funcs list: map and take pull
+    // AT MOST ONE underlying item per next() (the C code has no loop
+    // for them), so they keep delegating to the native helper, but
+    // over a counting self-iterator proxy (the round-37 toArray
+    // pattern, with the callable check deferred to first pull to
+    // preserve the native creation-time leniency: QuickJS captures
+    // `next` once at creation without checking callability), so
+    // their total consumption is capped at 1<<20 however they are
+    // driven; take's limit is validated/measured once here (single
+    // ToNumber, native order: after the receiver check, before the
+    // `next` read) and the measured primitive is fed to the native
+    // helper so a flipping limit object cannot re-convert.
+    // Iterator.from's native wrap pulls 1:1 per next() with no loop
+    // and needs no wrapper. The JS helpers preserve the native
+    // shapes: single captured `next` read at creation (callability
+    // checked at first pull, as native), result done/value single
+    // reads (value unread when done or when the cap trips), callback
+    // indices from 0, an executing guard (reentrant next/return
+    // throws TypeError like the C `executing` flag — which also
+    // fixes a native crash: js_iterator_helper_next dereferences a
+    // null helper on an incompatible receiver), no `throw` method
+    // (helpers inherit none, as native), and IteratorClose semantics
+    // on return()/error paths (fresh `return` read, at most one
+    // close per iterator, close errors suppressed only when an
+    // error is already propagating; flatMap closes an exhausted
+    // inner iterator suppressing errors, preserving the native
+    // JS_IteratorClose count there). Helper objects are created on
+    // the native %IteratorHelperPrototype% (probed from a native
+    // map helper at install time), so `instanceof Iterator`,
+    // Object.prototype.toString's "[object Iterator Helper]" tag
+    // and getPrototypeOf identity match the native helpers; the
+    // shared JS next/return live as own properties (the one
+    // observable deviation: native carries them on the prototype).
+    // State is keyed by a closure WeakMap, so an extracted or
+    // foreign-receiver next/return throws TypeError.
+    //
+    // #3 (#8584): js_proxy_get_own_property_names in C calls the
+    // ownKeys trap, reads the whole result array, then duplicate-
+    // checks it with find_prop_key (O(n^2) int compares, NO
+    // js_poll_interrupts anywhere in the function) — measured on
+    // this vendored build: `Object.keys(proxy)` over 4096 distinct
+    // trap keys ~=12ms of pure native dedup, 16384 ~=150ms, 65536
+    // ~=3.3s, and every enumeration entry point (Object.keys/
+    // getOwnPropertyNames/values/entries, Object.assign, spread,
+    // for-in, Reflect.ownKeys, the JSON prescan's captured
+    // Object.keys) funnels through that one C function. No
+    // enumeration-entry wrapper can preempt it (Reflect.ownKeys
+    // first triggers the same dedup; there is no JS proxy-detection
+    // intrinsic and no enumeration-limit API in quickjs.h), so the
+    // cap is installed at the only JS-visible point BEFORE the
+    // native validation: the global Proxy constructor is wrapped
+    // (like RegExp/BigInt/Map/Set above) and every script-created
+    // proxy gets a handler shim that forwards EVERY trap to the real
+    // handler (dynamic lookup, `this` = the real handler, absent/
+    // null trap emulated with the matching Reflect operation —
+    // a shim defining only ownKeys would shadow the user's other
+    // traps behind native default-to-target forwarding and disable
+    // them), reads
+    // the trap result's length ONCE (ToUint32 conversion, errors as
+    // native), throws RangeError past 4096 keys before the array
+    // reaches native code (4096 keeps the worst native dedup at
+    // roughly one frame), and otherwise materializes a fresh data
+    // array reading each index once and validating string/symbol
+    // inline (same stop-at-first-invalid order as native) — so a
+    // flipping length/index getter is read exactly once total.
+    // Every other trap forwards (or Reflect-emulates the absent
+    // default), so native invariant checks on trap results apply
+    // exactly as before. Residuals, stated plainly:
+    // proxies NOT created through the wrapped global (the
+    // bootstrap's own internal surrogates, captured against the
+    // original constructor earlier in the bootstrap) are not
+    // shimmed — their handlers define no ownKeys trap, so the C
+    // default path enumerates the target in O(n) with no dedup
+    // loop; the second native quadratic phase
+    // (per non-configurable/non-extensible TARGET property a
+    // find_prop_key scan of the trap list) is bounded by the same
+    // 4096 cap on the trap list (a matching prefix costs at most
+    // ~4096^2 compares before the first missing key throws).
+    // Plain-object enumeration has no quadratic phase (shape walk +
+    // atom allocation, bounded by the memory limit) and stays
+    // uncapped, as before.
+    //
+    // #2 (#2438): see the round-40 note in the BigInt block of the
+    // bootstrap for the full investigation (no JS_SetMaxBigIntLen
+    // in the vendored quickjs.h/rquickjs sys bindings; the Rust
+    // interrupt handler polls only at branches and cannot inspect
+    // operands). The installable part (in the bootstrap, before the
+    // global lock): the global String
+    // constructor is wrapped (identity preserved like BigInt: the
+    // wrapper's `prototype` IS String.prototype, its `constructor`
+    // slot repointed at the wrapper — configurable in this engine —
+    // statics copied by descriptor) so String(value) /
+    // new String(value) converts an object value exactly once
+    // (string-hint ToPrimitive), and a BigInt primitive result is
+    // measured through the capped BigInt.prototype.toString
+    // (RangeError past 1M bits) BEFORE the native abstract
+    // conversion that bf_ftoa performs uncapped in C. Internal
+    // sandbox stringifications route through the same capped
+    // wrapper via `__stringPrim40` in the bootstrap.
+    {
+        const __MAX_ITERABLE40 = 1 << 20;
+        const __mathTrunc40 = (() => { try { const d = __objGetOwnPropertyDescriptor(g.Math, 'trunc'); return d ? d.value : undefined; } catch { return undefined; } })();
+        const __origOf40 = (target40, name40) => { try { const d = target40 ? __objGetOwnPropertyDescriptor(target40, name40) : undefined; return d ? d.value : undefined; } catch { return undefined; } };
+        const __installWrapped40 = (target40, name40, orig40, wrapped40) => {
+            try { __objDefineProperty(wrapped40, 'name', { value: orig40.name }); } catch {}
+            try { __objDefineProperty(wrapped40, 'length', { value: orig40.length }); } catch {}
+            try { __objDefineProperty(target40, name40, { value: wrapped40, writable: true, configurable: true, enumerable: false }); } catch {}
+        };
+        const __isObject40 = (v40) => v40 !== null && (typeof v40 === 'object' || typeof v40 === 'function');
+        const __parseIteratorLimit40 = (limit40) => {
+            const num40 = +limit40;
+            if (num40 !== num40) throw new RangeError('must be positive');
+            if (num40 === Infinity) return Infinity;
+            if (num40 === -Infinity) throw new RangeError('must be positive');
+            const int40 = __mathTrunc40 ? __callVia(__mathTrunc40, undefined, [num40]) : (num40 < 0 ? -((-num40) - ((-num40) % 1)) : num40 - (num40 % 1));
+            if (int40 < 0) throw new RangeError('must be positive');
+            return int40;
+        };
+        const __iterProto40 = g.Iterator ? g.Iterator.prototype : undefined;
+        const __origDrop40 = __origOf40(__iterProto40, 'drop');
+        const __origFilter40 = __origOf40(__iterProto40, 'filter');
+        const __origFlatMap40 = __origOf40(__iterProto40, 'flatMap');
+        const __origMap40 = __origOf40(__iterProto40, 'map');
+        const __origTake40 = __origOf40(__iterProto40, 'take');
+        // #1: JS drop/filter/flatMap helpers over WeakMap-keyed state.
+        const __iterHelperProto40 = (() => {
+            try {
+                if (typeof __origMap40 !== 'function' || typeof __arrIteratorFn !== 'function') return undefined;
+                const __probeIter40 = __callVia(__arrIteratorFn, [], []);
+                const __probeHelper40 = __callVia(__origMap40, __probeIter40, [(x40) => x40]);
+                return __objGetPrototypeOf(__probeHelper40);
+            } catch { return undefined; }
+        })();
+        const __helperStateMap40 = (() => { try { return new g.WeakMap(); } catch { return undefined; } })();
+        const __wmGet40 = __origOf40(g.WeakMap ? g.WeakMap.prototype : undefined, 'get');
+        const __wmSet40 = __origOf40(g.WeakMap ? g.WeakMap.prototype : undefined, 'set');
+        if (__helperStateMap40 && typeof __wmGet40 === 'function' && typeof __wmSet40 === 'function') {
+            const __stateOf40 = (receiver40) => {
+                if (!__isObject40(receiver40)) return undefined;
+                return __callVia(__wmGet40, __helperStateMap40, [receiver40]);
+            };
+            const __closeTarget40 = (st40, targetKey40, suppress40) => {
+                const target40 = st40[targetKey40];
+                if (target40 === null || target40 === undefined) return;
+                const closedKey40 = targetKey40 === 'inner' ? 'innerClosed' : 'closed';
+                if (st40[closedKey40]) return;
+                st40[closedKey40] = true;
+                try {
+                    const ret40 = target40.return;
+                    if (ret40 === undefined) return;
+                    if (typeof ret40 !== 'function') throw new TypeError('Iterator return is not a function');
+                    const res40 = __callVia(ret40, target40, []);
+                    if (!suppress40 && !__isObject40(res40)) throw new TypeError('Iterator result is not an object');
+                } catch (err40) {
+                    if (!suppress40) throw err40;
+                }
+            };
+            const __stepFrom40 = (st40, target40, nextFn40, count40) => {
+                if (typeof nextFn40 !== 'function') throw new TypeError('not a function');
+                const res40 = __callVia(nextFn40, target40, []);
+                if (!__isObject40(res40)) throw new TypeError('Iterator result is not an object');
+                if (res40.done) return { done: true, value: undefined };
+                if (count40) {
+                    st40.count++;
+                    if (st40.count > __MAX_ITERABLE40) throw new RangeError('Iterable too large');
+                }
+                return { done: false, value: res40.value };
+            };
+            const __acquireInner40 = (mapped40) => {
+                if (mapped40 === null || mapped40 === undefined) throw new TypeError('not an object');
+                const method40 = mapped40[__symbolIterator];
+                if (method40 === undefined || method40 === null) {
+                    if (!__isObject40(mapped40)) throw new TypeError('not an object');
+                    return { obj: mapped40, nextFn: mapped40.next };
+                }
+                if (typeof method40 !== 'function') throw new TypeError('flatMap result is not iterable');
+                const inner40 = __callVia(method40, mapped40, []);
+                if (!__isObject40(inner40)) throw new TypeError('Iterator is not an object');
+                return { obj: inner40, nextFn: inner40.next };
+            };
+            const __helperNext40 = function () {
+                const st40 = __stateOf40(this);
+                if (!st40) throw new TypeError('Iterator helper called on incompatible receiver');
+                if (st40.executing) throw new TypeError('cannot invoke a running iterator');
+                if (st40.done) return { done: true, value: undefined };
+                st40.executing = true;
+                try {
+                    if (st40.kind === 'drop') {
+                        while (st40.remaining > 0) {
+                            const skipped40 = __stepFrom40(st40, st40.obj, st40.nextFn, true);
+                            if (skipped40.done) { st40.done = true; return { done: true, value: undefined }; }
+                            st40.remaining--;
+                        }
+                        const yielded40 = __stepFrom40(st40, st40.obj, st40.nextFn, true);
+                        if (yielded40.done) { st40.done = true; return { done: true, value: undefined }; }
+                        return { done: false, value: yielded40.value };
+                    }
+                    if (st40.kind === 'filter') {
+                        while (true) {
+                            const item40 = __stepFrom40(st40, st40.obj, st40.nextFn, true);
+                            if (item40.done) { st40.done = true; return { done: true, value: undefined }; }
+                            const idx40 = st40.index++;
+                            if (__callVia(st40.func, undefined, [item40.value, idx40])) return { done: false, value: item40.value };
+                        }
+                    }
+                    while (true) {
+                        if (st40.inner === null) {
+                            const outer40 = __stepFrom40(st40, st40.obj, st40.nextFn, true);
+                            if (outer40.done) { st40.done = true; return { done: true, value: undefined }; }
+                            const idx40 = st40.index++;
+                            const mapped40 = __callVia(st40.func, undefined, [outer40.value, idx40]);
+                            const innerInfo40 = __acquireInner40(mapped40);
+                            st40.inner = innerInfo40.obj;
+                            st40.innerNextFn = innerInfo40.nextFn;
+                            st40.innerClosed = false;
+                        }
+                        const innerStep40 = __stepFrom40(st40, st40.inner, st40.innerNextFn, false);
+                        if (innerStep40.done) {
+                            try { __closeTarget40(st40, 'inner', true); } catch {}
+                            st40.inner = null;
+                            st40.innerNextFn = null;
+                            continue;
+                        }
+                        return { done: false, value: innerStep40.value };
+                    }
+                } catch (err40) {
+                    try { __closeTarget40(st40, 'inner', true); } catch {}
+                    try { __closeTarget40(st40, 'obj', true); } catch {}
+                    st40.done = true;
+                    throw err40;
+                } finally {
+                    st40.executing = false;
+                }
+            };
+            const __helperReturn40 = function (value40) {
+                const st40 = __stateOf40(this);
+                if (!st40) throw new TypeError('Iterator helper called on incompatible receiver');
+                if (st40.executing) throw new TypeError('cannot invoke a running iterator');
+                if (st40.done) return { done: true, value: value40 };
+                st40.executing = true;
+                try {
+                    let pending40;
+                    let hasPending40 = false;
+                    try { __closeTarget40(st40, 'inner', false); } catch (err40) { pending40 = err40; hasPending40 = true; }
+                    if (hasPending40) {
+                        try { __closeTarget40(st40, 'obj', true); } catch {}
+                    } else {
+                        __closeTarget40(st40, 'obj', false);
+                    }
+                    if (hasPending40) throw pending40;
+                    return { done: true, value: value40 };
+                } finally {
+                    st40.done = true;
+                    st40.executing = false;
+                }
+            };
+            const __makeIteratorHelper40 = (kind40, obj40, nextFn40, func40, remaining40) => {
+                const st40 = { kind: kind40, obj: obj40, nextFn: nextFn40, func: func40, remaining: remaining40, index: 0, count: 0, inner: null, innerNextFn: null, innerClosed: false, closed: false, done: false, executing: false };
+                const helper40 = __objCreate(__iterHelperProto40 || __iterProto40);
+                __callVia(__wmSet40, __helperStateMap40, [helper40, st40]);
+                try { __objDefineProperty(helper40, 'next', { value: __helperNext40, writable: true, configurable: true, enumerable: false }); } catch {}
+                try { __objDefineProperty(helper40, 'return', { value: __helperReturn40, writable: true, configurable: true, enumerable: false }); } catch {}
+                return helper40;
+            };
+            if (typeof __origDrop40 === 'function') {
+                const __wrappedDrop40 = function (limit40) {
+                    const self40 = this;
+                    if (!__isObject40(self40)) throw new TypeError('Iterator.prototype.drop called on non-object');
+                    const remaining40 = __parseIteratorLimit40(limit40);
+                    const nextFn40 = self40.next;
+                    return __makeIteratorHelper40('drop', self40, nextFn40, undefined, remaining40);
+                };
+                __installWrapped40(__iterProto40, 'drop', __origDrop40, __wrappedDrop40);
+            }
+            const __makeCallbackHelperWrapper40 = (kind40) => function (func40) {
+                const self40 = this;
+                if (!__isObject40(self40)) throw new TypeError('Iterator.prototype.' + kind40 + ' called on non-object');
+                if (typeof func40 !== 'function') throw new TypeError('not a function');
+                const nextFn40 = self40.next;
+                return __makeIteratorHelper40(kind40, self40, nextFn40, func40, 0);
+            };
+            if (typeof __origFilter40 === 'function') __installWrapped40(__iterProto40, 'filter', __origFilter40, __makeCallbackHelperWrapper40('filter'));
+            if (typeof __origFlatMap40 === 'function') __installWrapped40(__iterProto40, 'flatMap', __origFlatMap40, __makeCallbackHelperWrapper40('flatMap'));
+        }
+        // #1 audit: map/take pull once per next() natively — delegate
+        // over a counting proxy (callability checked at first pull,
+        // preserving the native deferred check; `next` itself is
+        // captured once when the proxy is built, after take's limit
+        // conversion above, matching the native read order).
+        const __countedProxy40 = (iterator40) => {
+            const nextFn40 = iterator40.next;
+            let count40 = 0;
+            let closed40 = false;
+            const closeOnce40 = () => {
+                if (closed40) return;
+                closed40 = true;
+                try { const ret40 = iterator40.return; if (typeof ret40 === 'function') __callVia(ret40, iterator40, []); } catch {}
+            };
+            return {
+                next() {
+                    if (typeof nextFn40 !== 'function') throw new TypeError('not a function');
+                    const res40 = __callVia(nextFn40, iterator40, []);
+                    if (!__isObject40(res40)) throw new TypeError('Iterator result is not an object');
+                    if (res40.done) return { done: true, value: undefined };
+                    count40++;
+                    if (count40 > __MAX_ITERABLE40) { closeOnce40(); throw new RangeError('Iterable too large'); }
+                    return { done: false, value: res40.value };
+                },
+                'return'(...a40) {
+                    if (closed40) return { done: true, value: undefined };
+                    closed40 = true;
+                    const ret40 = iterator40.return;
+                    if (typeof ret40 === 'function') return __callVia(ret40, iterator40, a40);
+                    return { done: true, value: undefined };
+                },
+                'throw'(...a40) { const th40 = iterator40.throw; if (typeof th40 === 'function') return __callVia(th40, iterator40, a40); throw new TypeError('Iterator throw is not a function'); },
+            };
+        };
+        if (typeof __origMap40 === 'function') {
+            const __wrappedMap40 = function (func40) {
+                const self40 = this;
+                if (!__isObject40(self40)) return __callVia(__origMap40, self40, [func40]);
+                if (typeof func40 !== 'function') return __callVia(__origMap40, self40, [func40]);
+                const proxy40 = __countedProxy40(self40);
+                return __callVia(__origMap40, proxy40, [func40]);
+            };
+            __installWrapped40(__iterProto40, 'map', __origMap40, __wrappedMap40);
+        }
+        if (typeof __origTake40 === 'function') {
+            const __wrappedTake40 = function (limit40) {
+                const self40 = this;
+                if (!__isObject40(self40)) return __callVia(__origTake40, self40, [limit40]);
+                const intLimit40 = __parseIteratorLimit40(limit40);
+                const proxy40 = __countedProxy40(self40);
+                return __callVia(__origTake40, proxy40, [intLimit40]);
+            };
+            __installWrapped40(__iterProto40, 'take', __origTake40, __wrappedTake40);
+        }
+        // #2/#3 wrapper installs live in the bootstrap IIFE (end of
+        // the inner timers scope, just before its closing): the
+        // runtime lockdown above has already locked the global
+        // String/Proxy bindings by the time this block runs, so a
+        // replacement attempted here would silently fail. See the
+        // bootstrap round-40 comment there.
     }
     // Freeze the intrinsic prototypes (captured at runtime start, before
     // any script ran): their methods — `Object.prototype.*`,
@@ -18600,6 +19216,167 @@ export function update(v) { return v; }",
         assert_eq!(
             out,
             r#"{"a":1,"b":2}|9|XTypeError|XTypeError|XTypeError|XTypeError|XTypeError|{"k":3}:1|4:gc=1|7:1|1|XRangeError:nx=1048577:ret=1|XError:nx=2:ret=1|XError:ret=1|XTypeError:ret=1|XTypeError:ret=1|1:vc=0|XRangeError|XRangeError|XRangeError|fromEntries:1|16|6|5|XTypeError|u|1,2,3|true:nx=1:ret=1|false:nx=1:ret=1|2|undefined|XError:nx=1:ret=1|XError:nx=2:ret=1|true:fin=1|XRangeError:nx=1048577:ret=1|XError:nx=2:ret=1|XTypeError:ret=1|5:vc=0|1,2:gc=1|7,8:gc=0|XTypeError,XTypeError,XTypeError,XTypeError,XTypeError,XTypeError|forEach:1,reduce:1,some:1,every:1,find:1|odd,even:1,3:2,4|true:2:1,3:2|k0,k1,k2|0|XTypeError:gc=0|XTypeError|XTypeError|XTypeError|XTypeError|a,a:b|iter,next,cb1,next,cb2,next:1,2|XError:nx=2:ret=0|XRangeError:nx=1048577:ret=1|XError:ret=0|5:vc=0|XRangeError|1,2|groupBy:2,groupBy:2|true|[object Promise]|XTypeError|[object Promise]|XTypeError|XTypeError:gc=0|true,true|XRangeError:nx=1048577:ret=1|XError:nx=2:ret=1|XError:ret=1|true:vc=0|true:1|true:gc=1|XRangeError|XRangeError|XRangeError|all:1,allSettled:1,any:1,race:1|forEach,every,some,map,filter,reduce,reduceRight,find,findLast,findIndex,findLastIndex,indexOf,lastIndexOf,includes|309|true,true|3,2,0,2|6,2,4:true:3,2|16:213|5|XTypeError|1,3,3,true,false|1,true,1|13,11,12|XError|true:2,3|XTypeError,XTypeError,XTypeError,XTypeError,XTypeError,XTypeError,XTypeError,XTypeError|XTypeError,XTypeError,XTypeError,XTypeError|XRangeError,XRangeError,XRangeError,XRangeError,XRangeError,XRangeError,XRangeError,XRangeError,XRangeError,XRangeError,XRangeError,XRangeError,XRangeError,XRangeError|XTypeError,XTypeError,XTypeError|XTypeError,XTypeError|1:1"#
+        );
+    }
+
+    #[test]
+    fn round40_lazy_iterators_proxy_ownkeys_and_string_bigint_caps_preserve_legit() {
+        // Round-40 #1: drop/filter/flatMap reimplemented in JS (the
+        // native C helpers loop inside one next() with no interrupt
+        // poll over leaf iterators), capped at 1<<20 total pulls;
+        // map/take delegate natively over a counting proxy (one pull
+        // per next() natively). #3: script-created proxies get a
+        // capped ownKeys shim at construction (native dedup is
+        // O(n^2) in C with no poll; cap 4096). #2: String() measures
+        // BigInt primitives through the capped prototype toString
+        // before the abstract conversion (no JS_SetMaxBigIntLen in
+        // the vendored build — see the bootstrap BigInt note).
+        // Legit semantics (laziness, indices, close counts, getter
+        // counts, prototype/tag identity) stay native under the caps.
+        let e = engine();
+        e.set_frame_budget(Duration::from_secs(60));
+        let out = run(
+            &e,
+            "r",
+            "L",
+            r#"export function update(v) {
+                 const parts = [];
+                 const att = (f) => { try { return f(); } catch (err) { return 'X' + err.name; } };
+                 parts.push(Iterator.from([1, 2, 3, 4]).drop(2).toArray().join(','));
+                 parts.push(Iterator.from([1, 2, 3, 4]).filter((x) => x % 2 === 0).toArray().join(','));
+                 parts.push(Iterator.from([1, 2]).flatMap((x) => [x, x * 10]).toArray().join(','));
+                 parts.push(Iterator.from([1, 2, 3]).map((x) => x * 2).toArray().join(','));
+                 parts.push(Iterator.from([1, 2, 3, 4]).take(2).toArray().join(','));
+                 parts.push(Iterator.from([1, 2, 3, 4, 5]).drop(1).map((x) => x * 2).filter((x) => x > 4).take(2).toArray().join(','));
+                 { let nx = 0; const o = { next() { nx++; return { done: false, value: nx }; }, 'return'() { return { done: true }; } };
+                   const d = Iterator.prototype.drop.call(o, 3); const f = Iterator.prototype.filter.call(o, (x) => true); const fm = Iterator.prototype.flatMap.call(o, (x) => [x]); const m = Iterator.prototype.map.call(o, (x) => x); const t = Iterator.prototype.take.call(o, 2);
+                   parts.push(nx + ':' + d.next().value + ':' + nx); }
+                 { let gc = 0; const o = {}; Object.defineProperty(o, 'next', { configurable: true, get() { gc++; return () => ({ done: true }); } });
+                   Iterator.prototype.drop.call(o, 1); Iterator.prototype.filter.call(o, (x) => true); Iterator.prototype.flatMap.call(o, (x) => [x]); Iterator.prototype.map.call(o, (x) => x); Iterator.prototype.take.call(o, 1);
+                   parts.push('gc=' + gc); }
+                 parts.push(att(() => Iterator.prototype.drop.call({ next() { return { done: true }; } }, -1)));
+                 parts.push(att(() => Iterator.prototype.drop.call({ next() { return { done: true }; } }, NaN)));
+                 parts.push(att(() => Iterator.prototype.take.call({ next() { return { done: true }; } }, -1)));
+                 parts.push(att(() => Iterator.prototype.drop.call(123, 1)));
+                 parts.push(att(() => Iterator.prototype.filter.call({ next() { return { done: true }; } }, 123)));
+                 parts.push(att(() => Iterator.prototype.flatMap.call(null, (x) => x)));
+                 parts.push(att(() => Iterator.prototype.drop.call({ next() { return { done: true }; } }, 1n)));
+                 parts.push(att(() => Iterator.prototype.take.call({ next() { return { done: true }; } }, Symbol())));
+                 { const log = []; const recv = { get next() { log.push('next'); return () => ({ done: true }); } };
+                   Iterator.prototype.drop.call(recv, { valueOf() { log.push('limit'); return 1; } });
+                   Iterator.prototype.take.call(recv, { valueOf() { log.push('limit'); return 1; } });
+                   parts.push(log.join(',')); }
+                 { let created = 'no'; try { const h = Iterator.prototype.drop.call({ next: 123 }, 1); created = 'yes'; h.next(); } catch (err) { parts.push(created + ':X' + err.name); } }
+                 { let created = 'no'; try { const h = Iterator.prototype.map.call({ next: 123 }, (x) => x); created = 'yes'; h.next(); } catch (err) { parts.push(created + ':X' + err.name); } }
+                 { let created = 'no'; try { const h = Iterator.prototype.take.call({ next: 123 }, 1); created = 'yes'; h.next(); } catch (err) { parts.push(created + ':X' + err.name); } }
+                 parts.push(String(Iterator.from([1, 2, 3]).drop(1.9).next().value));
+                 parts.push(String(Iterator.from([1, 2, 3]).drop(5).next().done));
+                 parts.push(String(Iterator.from([]).drop(0).next().done));
+                 { let vc = 0; const src = { n: 0, next() { const v = ++this.n; return { done: false, get value() { vc++; return v; } }; } };
+                   const dv = Iterator.prototype.drop.call(src, 2).next().value; parts.push(dv + ':vc=' + vc); }
+                 { const seen = []; const r = Iterator.from([5, 6, 7]).filter((v, i) => { seen.push(v + ':' + i); return v !== 6; }).toArray(); parts.push(r.join(',') + ':' + seen.join(',')); }
+                 { const seen = []; const r = Iterator.from([5, 6]).flatMap((v, i) => { seen.push(v + ':' + i); return [v, v]; }).toArray(); parts.push(r.join(',') + ':' + seen.join(',')); }
+                 parts.push(Iterator.from([1]).flatMap(() => 'ab').toArray().join(','));
+                 { const r = Iterator.from([9]).flatMap(() => { let n = 0; return { next() { return ++n <= 2 ? { done: false, value: n } : { done: true }; } }; }).toArray(); parts.push(r.join(',')); }
+                 { let nx = 0, ret = 0; const o = { next() { nx++; if (nx === 2) throw new Error('boom'); return { done: false, value: nx }; }, 'return'() { ret++; return { done: true }; } };
+                   parts.push(att(() => Iterator.prototype.filter.call(o, (x) => true).toArray()) + ':nx=' + nx + ':ret=' + ret); }
+                 { let nx = 0, ret = 0; const o = { next() { nx++; return { done: false, value: nx }; }, 'return'() { ret++; return { done: true }; } };
+                   const f = Iterator.prototype.filter.call(o, () => { throw new Error('cb'); });
+                   parts.push(att(() => f.next()) + ':nx=' + nx + ':ret=' + ret + ':' + JSON.stringify(f.next())); }
+                 { let nx = 0, ret = 0; const o = { next() { nx++; return { done: false, value: nx }; }, 'return'() { ret++; return { done: true }; } };
+                   const d = Iterator.prototype.drop.call(o, 3000000);
+                   parts.push(att(() => d.next()) + ':nx=' + nx + ':ret=' + ret); }
+                 { let nx = 0, ret = 0, cb = 0; const o = { next() { nx++; return { done: false, value: nx }; }, 'return'() { ret++; return { done: true }; } };
+                   const f = Iterator.prototype.filter.call(o, () => { cb++; return false; });
+                   parts.push(att(() => f.next()) + ':nx=' + nx + ':ret=' + ret + ':cb=' + cb); }
+                 { let nx = 0, ret = 0, cb = 0; const o = { next() { nx++; return { done: false, value: nx }; }, 'return'() { ret++; return { done: true }; } };
+                   const fm = Iterator.prototype.flatMap.call(o, () => { cb++; return []; });
+                   parts.push(att(() => fm.next()) + ':nx=' + nx + ':ret=' + ret + ':cb=' + cb); }
+                 parts.push(Iterator.from([1]).flatMap(() => (function* () { let n = 0; while (true) yield ++n; })()).take(3).toArray().join(','));
+                 { let nx = 0, ret = 0; const o = { next() { nx++; return { done: false, value: nx }; }, 'return'() { ret++; return { done: true }; } };
+                   parts.push(att(() => Iterator.prototype.map.call(o, (x) => x).toArray()) + ':nx=' + nx + ':ret=' + ret); }
+                 { let nx = 0, ret = 0; const o = { next() { nx++; return { done: false, value: nx }; }, 'return'() { ret++; return { done: true }; } };
+                   parts.push(Iterator.prototype.take.call(o, 2).toArray().join(',') + ':nx=' + nx + ':ret=' + ret); }
+                 { let nx = 0, ret = 0; const o = { next() { nx++; return { done: false, value: nx }; }, 'return'() { ret++; return { done: true }; } };
+                   const t = Iterator.prototype.take.call(o, 0); const r = t.next(); parts.push(r.done + ':nx=' + nx + ':ret=' + ret); }
+                 { let nx = 0, ret = 0, retArgs = -1; const o = { next() { nx++; return { done: false, value: nx }; }, 'return'(...a) { ret++; retArgs = a.length; return { done: true, value: 'R' }; } };
+                   const d = Iterator.prototype.drop.call(o, 1); d.next();
+                   const r = d.return(99); parts.push(JSON.stringify(r) + ':nx=' + nx + ':ret=' + ret + ':args=' + retArgs + ':' + JSON.stringify(d.next()) + ':' + JSON.stringify(d.return(7))); }
+                 { const log = []; const inner = { n: 0, next() { return { done: false, value: ++this.n }; }, 'return'() { log.push('inner'); return { done: true }; } };
+                   const outer = { n: 0, next() { return ++this.n === 1 ? { done: false, value: inner } : { done: true }; }, 'return'() { log.push('outer'); return { done: true }; } };
+                   const fm = Iterator.prototype.flatMap.call(outer, (x) => x); fm.next();
+                   const r = fm.return(5); parts.push(JSON.stringify(r) + ':' + log.join(',')); }
+                 { let iret = 0, oret = 0; const inner = { n: 0, next() { return ++this.n <= 2 ? { done: false, value: this.n } : { done: true }; }, 'return'() { iret++; return { done: true }; } };
+                   const outer = { n: 0, next() { return ++this.n === 1 ? { done: false, value: inner } : { done: true }; }, 'return'() { oret++; return { done: true }; } };
+                   const fm = Iterator.prototype.flatMap.call(outer, (x) => x);
+                   const vals = [fm.next().value, fm.next().value, fm.next().done];
+                   parts.push(vals.join(',') + ':iret=' + iret + ':oret=' + oret); }
+                 { let caught = ''; const o = { next() { return { done: false, value: 1 }; } };
+                   const f = Iterator.prototype.filter.call(o, (v) => { try { f.next(); } catch (err) { caught = err.name; } return true; });
+                   const r = f.next(); parts.push(caught + ':' + r.value); }
+                 parts.push(att(() => { const h = Iterator.from([1]).drop(0); return h.next.call({}); }));
+                 parts.push(att(() => { const h = Iterator.from([1]).filter((x) => true); const n = h.next; return n(); }));
+                 parts.push(att(() => { const h = Iterator.from([1]).flatMap((x) => [x]); return h.return.call({}, 1); }));
+                 parts.push(String(Iterator.from([1]).drop(0) instanceof Iterator) + ':' + Object.prototype.toString.call(Iterator.from([1]).filter((x) => true)) + ':' + String(Object.getPrototypeOf(Iterator.from([1]).drop(0)) === Object.getPrototypeOf(Iterator.from([1]).map((x) => x))));
+                 parts.push(['drop', 'filter', 'flatMap', 'map', 'take'].map((n) => Iterator.prototype[n].name + ':' + Iterator.prototype[n].length).join(','));
+                 parts.push(att(() => String(1n << 2000000n)));
+                 parts.push(att(() => String({ [Symbol.toPrimitive]() { return 1n << 2000000n; } })));
+                 parts.push(String(2n ** 64n) === (2n ** 64n).toString() ? 'eq' : 'ne');
+                 parts.push(String(Object(42n)));
+                 { class S extends String {} const s = new S(42n); parts.push(String(s instanceof S) + ':' + String(s instanceof String) + ':' + String(s) + ':' + s.length); }
+                 parts.push(att(() => new String(1n << 2000000n)));
+                 parts.push(String.prototype.constructor === String ? 'ctorEq' : 'ctorNe');
+                 parts.push(String.fromCharCode(65) + ':' + String.name + ':' + String.length);
+                 parts.push(att(() => 'a'.replace('a', 1n << 2000000n)));
+                 parts.push(att(() => JSON.stringify({ a: 1 }, [1n << 2000000n])));
+                 parts.push(String(__tpSafeStr(1n << 2000000n)));
+                 { const t = { a: 1, b: 2 }; const p = new Proxy(t, { ownKeys() { return ['b', 'a']; } });
+                   parts.push(Object.keys(p).join(','));
+                   parts.push(Reflect.ownKeys(p).join(','));
+                   parts.push(Object.assign({}, p).a + ':' + Object.assign({}, p).b); }
+                 { const keys = []; for (let i = 0; i < 5000; i++) keys.push('k' + i);
+                   const t = {}; for (const k of keys) t[k] = 1;
+                   const p = new Proxy(t, { ownKeys() { return keys; } });
+                   parts.push(att(() => Object.keys(p)));
+                   parts.push(att(() => Reflect.ownKeys(p)));
+                   parts.push(att(() => Object.assign({}, p)));
+                   parts.push(att(() => { const o = { ...p }; return String(Object.keys(o).length); }));
+                   parts.push(att(() => { for (const k in p) { return 'iter:' + k; } return 'noiter'; }));
+                   parts.push(att(() => JSON.stringify(p))); }
+                 { const keys = []; for (let i = 0; i < 4096; i++) keys.push('k' + i);
+                   const t = {}; for (const k of keys) t[k] = 1;
+                   const p = new Proxy(t, { ownKeys() { return keys; } });
+                   parts.push(String(Object.keys(p).length)); }
+                 parts.push(Object.keys(new Proxy({ x: 1, y: 2 }, {})).join(','));
+                 { const t = {}; for (let i = 0; i < 5000; i++) t['k' + i] = 1;
+                   parts.push(att(() => Object.keys(new Proxy(t, {})))); }
+                 parts.push(att(() => Object.keys(new Proxy({ a: 1 }, { ownKeys: 123 }))));
+                 parts.push(att(() => Object.keys(new Proxy({ a: 1 }, { ownKeys() { return [42]; } }))));
+                 parts.push(att(() => Object.keys(new Proxy({ a: 1 }, { ownKeys() { return ['a', 'a']; } }))));
+                 parts.push(Object.keys(new Proxy({ a: 1, b: 2 }, { ownKeys() { return { length: 2, 0: 'a', 1: 'b' }; } })).join(','));
+                 { let lc = 0; const res = { 0: 'a', 1: 'b' }; Object.defineProperty(res, 'length', { configurable: true, get() { lc++; return lc === 1 ? 2 : 99999; } });
+                   const p = new Proxy({ a: 1, b: 2 }, { ownKeys() { return res; } });
+                   parts.push(Object.keys(p).join(',') + ':lc=' + lc); }
+                 { const h = { ownKeys() { return this === h ? ['a'] : ['z']; } }; const p = new Proxy({ a: 1 }, h);
+                   const first = Object.keys(p).join(',');
+                   h.ownKeys = () => { const ks = []; for (let i = 0; i < 5000; i++) ks.push('k' + i); return ks; };
+                   parts.push(first + ':' + att(() => Object.keys(p))); }
+                 parts.push(String(Reflect.ownKeys(new Proxy({ a: 1 }, { ownKeys() { return [Symbol('s'), 'a']; } })).length));
+                 { const r = Proxy.revocable({ a: 1 }, { ownKeys() { return ['a']; } }); const before = Object.keys(r.proxy).join(','); r.revoke(); parts.push(before + ':' + att(() => Object.keys(r.proxy))); }
+                 parts.push(att(() => Proxy({}, {})));
+                 parts.push(String(Reflect.ownKeys(Reflect.construct(Proxy, [{ a: 1 }, { ownKeys() { return ['a']; } }])).length));
+                 parts.push(Proxy.name + ':' + Proxy.length + ':' + String(Proxy.prototype));
+                 parts.push(JSON.stringify(new Proxy({ a: 1 }, { get(t, p, r) { return Reflect.get(t, p, r); } })));
+                 { const p = new Proxy({ a: 1 }, { get(t, p2) { return p2 === 'a' ? 99 : Reflect.get(t, p2); } }); parts.push(String(p.a)); }
+                 { const fn = function (x) { return x * 2; }; const p = new Proxy(fn, { apply(t, th, args) { return Reflect.apply(t, th, args) + 1; } }); parts.push(String(p(20))); }
+                 { const fn = function () {}; const p = new Proxy(fn, { construct(t, args) { return { made: args[0] }; } }); parts.push(String(new p(7).made)); }
+                 { let seen = ''; const p = new Proxy({ a: 1 }, { set(t, p2, v) { seen = p2 + '=' + v; return Reflect.set(t, p2, v); } }); p.a = 5; parts.push(seen + ':' + p.a); }
+                 return parts.join('|');
+               }"#,
+        );
+        assert_eq!(
+            out,
+            r#"3,4|2,4|1,10,2,20|2,4,6|1,2|6,8|0:4:4|gc=5|XRangeError|XRangeError|XRangeError|XTypeError|XTypeError|XTypeError|XTypeError|XTypeError|limit,next,limit,next|yes:XTypeError|yes:XTypeError|yes:XTypeError|2|true|true|3:vc=3|5,7:5:0,6:1,7:2|5,5,6,6:5:0,6:1|a,b|1,2|XError:nx=2:ret=1|XError:nx=1:ret=1:{"done":true}|XRangeError:nx=1048577:ret=1|XRangeError:nx=1048577:ret=1:cb=1048576|XRangeError:nx=1048577:ret=1:cb=1048576|1,2,3|XRangeError:nx=1048577:ret=1|1,2:nx=2:ret=1|true:nx=0:ret=1|{"done":true,"value":99}:nx=2:ret=1:args=0:{"done":true}:{"done":true,"value":7}|{"done":true,"value":5}:inner,outer|1,2,true:iret=1:oret=0|TypeError:1|XTypeError|XTypeError|XTypeError|true:[object Iterator Helper]:true|drop:1,filter:1,flatMap:1,map:1,take:1|XRangeError|XRangeError|eq|42|true:true:42:2|XRangeError|ctorEq|A:String:1|XRangeError|XRangeError|<unprintable>|b,a|b,a|1:2|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|4096|x,y|XRangeError|XTypeError|XTypeError|XTypeError|a,b|a,b:lc=1|a:XRangeError|2|a:XTypeError|XTypeError|1|Proxy:2:undefined|{"a":1}|99|41|7|a=5:5"#
         );
     }
 }

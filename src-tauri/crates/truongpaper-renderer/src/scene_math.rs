@@ -176,6 +176,41 @@ pub struct PassMatrices {
     pub capture: Mat4,
 }
 
+/// `m.inverse()` sanitised: a finite inverse with a nonzero entry, else
+/// the f64 recomputation (where the determinant of even an
+/// f32::MAX-entry matrix stays finite and cofactors cannot overflow
+/// the quotient), else identity. The f32 inverse of an overflow-scale
+/// matrix otherwise came back as an all-zero *finite* matrix (its f32
+/// determinant overflowed to infinity, so every cofactor/det quotient
+/// rounded to 0), which a finiteness-only check passed through as a
+/// bogus zero inverse. A zero/non-finite f64 determinant is genuinely
+/// singular here and keeps the identity fallback.
+pub fn finite_inverse(m: &Mat4) -> Mat4 {
+    let inv = m.inverse();
+    if inv.is_finite() && inv.to_cols_array().iter().any(|v| *v != 0.0) {
+        return inv;
+    }
+    let m64 = DMat4::from_cols_array(&m.to_cols_array().map(|v| v as f64));
+    let det64 = m64.determinant();
+    if !det64.is_finite() || det64 == 0.0 {
+        return Mat4::IDENTITY;
+    }
+    let inv64 = m64.inverse();
+    if !inv64.is_finite() {
+        return Mat4::IDENTITY;
+    }
+    let mut out = [0.0f32; 16];
+    for (i, v) in inv64.to_cols_array().iter().enumerate() {
+        out[i] = v.clamp(f32::MIN as f64, f32::MAX as f64) as f32;
+    }
+    let inv = Mat4::from_cols_array(&out);
+    if inv.is_finite() {
+        inv
+    } else {
+        Mat4::IDENTITY
+    }
+}
+
 /// Builds every matrix uniform for a layer pass.
 pub fn build_pass_matrices(
     scene_size: Vec2,
@@ -187,47 +222,11 @@ pub fn build_pass_matrices(
     let view_projection = mat4_mul_sane(projection, view);
     let model = layer_model_matrix(layer);
     let mvp = mat4_mul_sane(view_projection, model);
-    // Sanitise the inverses at the source: a singular/huge layer transform
-    // inverts to inf/NaN entries, which uploaded as poisoned uniforms for
-    // every direct caller of this builder (not just the scene-graph path
-    // that re-checked finiteness afterwards). Identity is the finite fallback.
-    let finite_inverse = |m: &Mat4| {
-        let inv = m.inverse();
-        // Fast path: a finite inverse with a nonzero entry. The f32
-        // inverse of an overflow-scale matrix (entries near f32::MAX)
-        // instead came back as an all-zero finite matrix — its f32
-        // determinant overflowed to infinity, so every cofactor/det
-        // quotient rounded to 0 — which the old finite check passed
-        // through as a bogus zero inverse. An all-zero inverse on a
-        // nonzero-determinant matrix falls through to the f64 path.
-        if inv.is_finite() && inv.to_cols_array().iter().any(|v| *v != 0.0) {
-            return inv;
-        }
-        // f64 det guard + scaled-inverse computation: recompute in f64,
-        // where the determinant of even an f32::MAX-entry matrix
-        // (~1e153) stays finite and the cofactors cannot overflow the
-        // quotient. A zero/non-finite f64 determinant is genuinely
-        // singular for our purposes and keeps the identity fallback.
-        let m64 = DMat4::from_cols_array(&m.to_cols_array().map(|v| v as f64));
-        let det64 = m64.determinant();
-        if !det64.is_finite() || det64 == 0.0 {
-            return Mat4::IDENTITY;
-        }
-        let inv64 = m64.inverse();
-        if !inv64.is_finite() {
-            return Mat4::IDENTITY;
-        }
-        let mut out = [0.0f32; 16];
-        for (i, v) in inv64.to_cols_array().iter().enumerate() {
-            out[i] = v.clamp(f32::MIN as f64, f32::MAX as f64) as f32;
-        }
-        let inv = Mat4::from_cols_array(&out);
-        if inv.is_finite() {
-            inv
-        } else {
-            Mat4::IDENTITY
-        }
-    };
+    // Sanitise the inverses at the source (shared f64-guarded helper):
+    // a singular/huge layer transform inverts to inf/NaN entries, which
+    // uploaded as poisoned uniforms for every direct caller of this
+    // builder (not just the scene-graph path that re-checked
+    // finiteness afterwards). Identity is the finite fallback.
     PassMatrices {
         model_view_projection: mvp,
         model_view_projection_inverse: finite_inverse(&mvp),
@@ -276,6 +275,24 @@ mod tests {
         assert_eq!(alignment_offset(&long, size), Vec2::ZERO);
         let padded = format!("{}top-left{}", " ".repeat(1000), " ".repeat(1000));
         assert_eq!(alignment_offset(&padded, size), Vec2::new(100.0, -50.0));
+    }
+
+    #[test]
+    fn round40_finite_inverse_recovers_overflow_scale_zero_inverse() {
+        // f32 det overflows (1e76) so the f32 inverse is all-zero finite;
+        // the f64 path must recover the true tiny inverse, not pass the
+        // zero matrix (or identity) through.
+        let m = Mat4::from_scale(Vec3::new(1e38, 1e38, 1.0));
+        let inv = finite_inverse(&m);
+        assert!(inv.is_finite());
+        assert_ne!(inv, Mat4::IDENTITY);
+        assert!((inv.x_axis.x - 1e-38).abs() < 1e-44, "{inv}");
+        assert!((inv.y_axis.y - 1e-38).abs() < 1e-44, "{inv}");
+        // Genuinely singular keeps identity.
+        assert_eq!(
+            finite_inverse(&Mat4::from_scale(Vec3::ZERO)),
+            Mat4::IDENTITY
+        );
     }
 
     #[test]

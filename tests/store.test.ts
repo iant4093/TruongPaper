@@ -6088,19 +6088,57 @@ describe('round-9 landing/tombstone race pins', () => {
       { M1: { time: new Boolean(true), album: new Boolean(false), exif: false } },
       { M1: { time: true, album: false, exif: false } },
     );
-    // Leg G — UNSERIALIZABLE fallback (circular): JSON.stringify throws,
-    // so the canonicalizer falls back to the PRE-round-trip entries —
-    // the part's real boolean fields still decide (extra `self` ignored),
-    // and the landed write resolves instead of throwing false-failure.
+    // Legs G/H — REFRAMED (round-40 #2): the old legs drove these
+    // unserializable patches through a mock `settings_update` that
+    // ACCEPTED them (landed-resolve) — a shape production can never
+    // reach, because Tauri's invoke JSON-serializes the patch BEFORE
+    // the backend sees it: a circular part (or a throwing `toJSON`)
+    // fails serialization at the invoke boundary and NEVER lands.
+    // The mock never serializes, so the landed-resolve shape was
+    // unreachable-in-prod and only proved the canonicalizer's fallback
+    // against a backend that could not exist. The prod-reachable shape
+    // is simulated instead: the invoke REJECTS with a
+    // serialization-shaped error, and the write must reject with that
+    // error and publish NOTHING (no-landed: the pre-write confirmed
+    // map stands, never the intended patch).
+    const runSerializeRejectLeg = async (patchCaptions: unknown, expectedMessage: RegExp) => {
+      invokeMock.mockClear();
+      useAppStore.setState({
+        settings: { fpsCap: 30, photoCaptionByMonitor: { M9: { time: true, album: false, exif: false } } } as never,
+      });
+      let updateAttempts = 0;
+      invokeMock.mockImplementation(async (cmd: string) => {
+        if (cmd === 'settings_update') {
+          updateAttempts += 1;
+          // The invoke-boundary serialization failure production
+          // surfaces before anything reaches the backend.
+          throw new Error('Failed to serialize settings patch for invoke');
+        }
+        if (cmd === 'settings_get') {
+          return { fpsCap: 30, photoCaptionByMonitor: { M9: { time: true, album: false, exif: false } } };
+        }
+        return null;
+      });
+      await expect(useAppStore.getState().updateSettings({ photoCaptionByMonitor: patchCaptions } as never))
+        .rejects.toThrow(expectedMessage);
+      expect(updateAttempts).toBe(1);
+      // No-landed: the published map is the pre-write confirmed one —
+      // the intended M1 patch never landed or published.
+      expect(useAppStore.getState().settings?.photoCaptionByMonitor).toEqual({
+        M9: { time: true, album: false, exif: false },
+      });
+    };
+    // Leg G — circular part: unserializable before the backend; the
+    // invoke rejects at the boundary and the write rejects no-landed.
     const circularPart: Record<string, unknown> = { time: true, album: true, exif: false };
     circularPart.self = circularPart;
-    await runLeg({ M1: circularPart }, { M1: { time: true, album: true, exif: false } });
-    // Leg H — UNSERIALIZABLE fallback (throwing `toJSON` on an EXTRA
-    // field): stringify throws, the fallback reads the part's real
-    // fields verbatim, and the landed write resolves.
-    await runLeg(
+    await runSerializeRejectLeg({ M1: circularPart }, /serialize settings patch/);
+    // Leg H — throwing `toJSON` on an EXTRA field: stringify throws at
+    // the invoke boundary in prod, so the write rejects no-landed
+    // instead of resolving against a backend map that never received it.
+    await runSerializeRejectLeg(
       { M1: { time: true, album: false, exif: true, bogus: { toJSON: () => { throw new Error('toJSON boom'); } } } },
-      { M1: { time: true, album: false, exif: true } },
+      /serialize settings patch/,
     );
   });
 
@@ -6395,16 +6433,20 @@ it('round-39 #27 (slice96): settings.rs caption-refresh STRUCTURAL pin — gate 
   // (relative to THIS test file, never cwd), blanks comments/strings
   // (offsets/newlines preserved), and asserts the actual structure:
   //  1. exactly one refresh call in production code;
-  //  2. exactly one gate line whose TRIMMED line STARTS with
-  //     `if overlay_applied && !updater_shutdown()` (not `} else if`,
-  //     not a comment — comments are blanked before this check);
+  //  2. exactly one gate line whose TRIMMED text EQUALS
+  //     `if overlay_applied && !updater_shutdown() {` exactly (round-40
+  //     #3: not `} else if`, not a comment, not a `|| true`-appended or
+  //     inverted widening — comments are blanked before this check);
   //  3. the next non-empty statement line after the gate IS the refresh
   //     call (comments between gate and call don't count as statements);
   //  4. brace-depth: the innermost block enclosing the refresh call is
   //     the gate's own block (its `{` sits on the gate line and its
   //     header carries the latch recheck) — never a `.lock()` header,
-  //     so an in-lock move fails here; and the refresh sits AFTER the
-  //     lock closure that publishes `*guard = after.clone()`.
+  //     so an in-lock move fails here; and NO ancestor block of the
+  //     refresh carries a `.lock()` header either (round-40 #1: every
+  //     enclosing block is checked, not just the innermost); and the
+  //     refresh sits AFTER the lock closure that publishes
+  //     `*guard = after.clone()`.
   // jsdom makes import.meta.url an http URL (unusable for fs): the
   // vite-node filesystem dirname is the reliable anchor (uiFeatures pin).
   const testDir = (import.meta as unknown as { dirname?: string }).dirname
@@ -6472,18 +6514,27 @@ it('round-39 #27 (slice96): settings.rs caption-refresh STRUCTURAL pin — gate 
   const refreshHits = [...stripped.matchAll(refreshRe)];
   expect(refreshHits).toHaveLength(1);
   const refreshOffset = refreshHits[0].index;
-  // (2) Exactly one gate line BEGINNING (trimmed) with the latch recheck.
+  // (2) Exactly one gate line whose TRIMMED TEXT EQUALS the gate exactly
+  // (round-40 #3: exact equality, not startsWith — a `|| true` / trailing-
+  // condition append would satisfy startsWith and invert the latch gate
+  // while passing; exact trimmed equality pins
+  // `if overlay_applied && !updater_shutdown() {` verbatim, so the gate
+  // cannot be inverted or widened). NOTE: the Rust-side twin pin
+  // (settings.rs `caption_refresh_rechecks_updater_shutdown...`, ~:511)
+  // still uses a substring `find` — strengthening THAT one is the backend
+  // owner's fix; this JS pin is the exact-match twin.
   const gateLineIdxs = lines
     .map((line, idx) => ({ line: line.trim(), idx }))
-    .filter(({ line }) => line.startsWith('if overlay_applied && !updater_shutdown()'))
+    .filter(({ line }) => line === 'if overlay_applied && !updater_shutdown() {')
     .map(({ idx }) => idx);
   expect(gateLineIdxs).toHaveLength(1);
   const gateLineIdx = gateLineIdxs[0];
   expect(refreshOffset).toBeGreaterThan(lineStartOffsets[gateLineIdx]);
-  // (3) The next non-empty statement line after the gate IS the refresh.
+  // (3) The next non-empty statement line after the gate IS the refresh
+  // (exact trimmed equality, same no-append rule as the gate line).
   let nextStmtIdx = gateLineIdx + 1;
   while (nextStmtIdx < lines.length && lines[nextStmtIdx].trim() === '') nextStmtIdx += 1;
-  expect(lines[nextStmtIdx].trim().startsWith('crate::commands::photo::refresh_photo_captions(&app);')).toBe(true);
+  expect(lines[nextStmtIdx].trim()).toBe('crate::commands::photo::refresh_photo_captions(&app);');
   // (4) Brace-depth: innermost enclosing block of the refresh is the gate block.
   const pairs: Array<{ open: number; close: number }> = [];
   {
@@ -6516,9 +6567,34 @@ it('round-39 #27 (slice96): settings.rs caption-refresh STRUCTURAL pin — gate 
     stripped.lastIndexOf('}', innermost.open - 1),
   ) + 1;
   const header = stripped.slice(headerStart, innermost.open).trim();
-  expect(header.startsWith('if overlay_applied && !updater_shutdown()')).toBe(true);
+  // Exact header equality (round-40 #3): the gate condition verbatim —
+  // `overlay_applied && !updater_shutdown()`, never inverted
+  // (`!overlay_applied || updater_shutdown()`), widened, or appended to.
+  expect(header).toBe('if overlay_applied && !updater_shutdown()');
   expect(header).not.toContain('settings.lock()');
   expect(header).not.toContain('.lock()');
+  // Round-40 #1: EVERY enclosing block (not just the innermost) is
+  // lock-free — the refresh must not sit inside ANY `.lock()` closure
+  // anywhere up the ancestor chain. Track the header of every block
+  // enclosing the refresh (fn body, gate block, …) and fail if any
+  // ancestor header carries a lock acquisition: moving the refresh
+  // inside the settings-lock closure (or wrapping the gate block in a
+  // locked scope) previously escaped the innermost-only check whenever
+  // an inner non-lock block intervened. Exactly one ancestor is the
+  // gate itself (the innermost, pinned above).
+  const ancestorHeaders = enclosing.map(({ open }) => {
+    const start = Math.max(
+      stripped.lastIndexOf(';', open - 1),
+      stripped.lastIndexOf('{', open - 1),
+      stripped.lastIndexOf('}', open - 1),
+    ) + 1;
+    return stripped.slice(start, open).trim();
+  });
+  for (const ancestorHeader of ancestorHeaders) {
+    expect(ancestorHeader).not.toContain('.lock()');
+    expect(ancestorHeader).not.toContain('settings.lock');
+  }
+  expect(ancestorHeaders.filter((h) => h === 'if overlay_applied && !updater_shutdown()')).toHaveLength(1);
   // And the refresh is AFTER the settings-lock closure that publishes
   // the new settings (the lock release the recheck exists for).
   const lockPublish = stripped.indexOf('*guard = after.clone();');

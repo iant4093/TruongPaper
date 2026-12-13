@@ -1520,6 +1520,33 @@ mod tests {
     }
 
     #[test]
+    fn round40_material_floats_accept_array_bool_and_comma_spellings() {
+        // (26) `floats()` delegates to the canonical
+        // `scene_renderer::json_value_floats`: numeric arrays, booleans
+        // and comma-separated strings all parse like the layer path.
+        let m = ModelMaterial::from_pass(&pass(
+            r#"{
+            "shader": "generic4",
+            "constantshadervalues": {
+                "brightness": true,
+                "color": [0.5, 0.25, 1.0],
+                "emissivecolor": "1, 0, 0",
+                "emissivebrightness": [2]
+            } }"#,
+        ));
+        assert_eq!(m.brightness, 1.0);
+        assert_eq!(m.color, Vec3::new(0.5, 0.25, 1.0));
+        assert_eq!(m.emissive, Vec3::new(2.0, 0.0, 0.0));
+        let m = ModelMaterial::from_pass(&pass(
+            r#"{
+            "shader": "generic4",
+            "constantshadervalues": { "brightness": false, "color": "0.5,0.25,1.0" } }"#,
+        ));
+        assert_eq!(m.brightness, 0.0);
+        assert_eq!(m.color, Vec3::new(0.5, 0.25, 1.0));
+    }
+
+    #[test]
     fn non_finite_material_constants_fall_back_to_defaults() {
         let m = ModelMaterial::from_pass(&pass(
             r#"{

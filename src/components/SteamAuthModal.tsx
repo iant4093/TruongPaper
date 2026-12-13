@@ -365,8 +365,9 @@ export const SteamAuthModal: React.FC = () => {
                 onFocusCapture={() => { passwordHadFocusRef.current = true; }}
                 onBlurCapture={(e) => {
                   // The disable-blur at signing-in start must keep the record
-                  // (the heading-fallback effect above consumes it).
-                  if (steamSigningIn) return;
+                  // (the heading-fallback effect above consumes it) —
+                  // including the cancel-await window (startingAttempt).
+                  if (steamSigningIn || startingAttempt) return;
                   const next = e.relatedTarget as Node | null;
                   if (!(next instanceof Node && e.currentTarget.contains(next))) passwordHadFocusRef.current = false;
                 }}
@@ -383,7 +384,7 @@ export const SteamAuthModal: React.FC = () => {
                   placeholder="Steam Username"
                   aria-label="Steam username"
                   autoComplete="username"
-                  disabled={steamSigningIn}
+                  disabled={tabsDisabled}
                   value={username}
                   onChange={(e) => setUsername(e.target.value)}
                   className="button"
@@ -396,14 +397,14 @@ export const SteamAuthModal: React.FC = () => {
                   placeholder="Steam Password"
                   aria-label="Steam password"
                   autoComplete="current-password"
-                  disabled={steamSigningIn}
+                  disabled={tabsDisabled}
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   className="button"
                   style={{ width: '100%', textAlign: 'left', cursor: 'text' }}
                   required
                 />
-                <button type="submit" className="button button-primary" disabled={steamSigningIn}>
+                <button type="submit" className="button button-primary" disabled={tabsDisabled}>
                   {steamSigningIn ? 'Signing in…' : 'Sign In'}
                 </button>
               </form>

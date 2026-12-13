@@ -754,6 +754,23 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
                       if (genNow === flightGen) {
                         recoverFocus(hadFocusAtInitiation, d.workshopId);
                       }
+                      // Mutual-deferral guard (AllWallpapersView parity): when
+                      // THIS settle owns the flight, clear the cancelling mark
+                      // synchronously BEFORE the end-flight check below. The
+                      // cancel settle (found-running) defers its flight-end
+                      // to this retry while the retrying mark stands, and its
+                      // cancelling mark is normally cleared by the
+                      // downloadsById effect — but a retry that rejects before
+                      // that effect fires (no state change, or the view
+                      // unmounted) would then defer to a cancel that already
+                      // settled, stranding the shared in-flight record (and
+                      // the "Cancelling…" mark) forever. Owning the flight
+                      // (generation unchanged, or the dismiss-handled
+                      // generation) means no newer flight owns that mark, so
+                      // this settle ends the shared record itself; a
+                      // superseded settle (ownsFlight false) leaves both the
+                      // mark and the flight to the newer cancel, as before.
+                      if (ownsFlight) clearDownloadCancelling(d.workshopId);
                       if (!isDownloadCancelling(d.workshopId) && ownsFlight) endDownloadFlight(d.workshopId);
                     });
                 }}>{retrying.has(d.workshopId) ? 'Retrying…' : 'Retry'}</button>

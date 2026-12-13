@@ -26,12 +26,23 @@ import { CaptionControls, PhotosApiView } from '../src/components/views/PhotosAp
 import { ALL_DISPLAYS, captionFor, captionPatch, followDefaultCaptionPatch, hasOwnCaption } from '../src/lib/photoCaption';
 import { useAppStore } from '../src/store/useAppStore';
 import { useFeedback } from '../src/store/feedback';
-import { setSettingsBusy } from '../src/components/settingsBusy';
+import { getSettingsBusyState, setSettingsBusy } from '../src/components/settingsBusy';
 import type { AppSettings, MonitorInfo } from '../src/types/ipc';
 
 const initialAppState = useAppStore.getState();
+const initialBusyState = getSettingsBusyState();
 
-afterEach(cleanup);
+// Round-40 #41: full harness reset (confirmQueue + store/busy/
+// localStorage), mirroring the improvements/views/libraryDownloads
+// resets — a queued confirm, busy flag, or storage leak from one test
+// must not strand the next (orphan-promote / gated controls).
+afterEach(() => {
+  cleanup();
+  localStorage.clear();
+  useFeedback.setState({ toasts: [], confirm: null, confirmQueue: [] });
+  useAppStore.setState(initialAppState, true);
+  setSettingsBusy({ ...initialBusyState });
+});
 
 const monitor = (monitorId: string, name: string): MonitorInfo => ({
   monitorId, name, width: 1920, height: 1080, scaleFactor: 1, refreshRateHz: 60, isPrimary: monitorId === 'A',

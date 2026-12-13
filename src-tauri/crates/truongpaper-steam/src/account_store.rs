@@ -260,38 +260,150 @@ fn deflate(raw: &[u8]) -> std::io::Result<Vec<u8>> {
     encoder.finish()
 }
 
-/// Home-directory candidates for the Unix IsolatedStorage roots, std-only
-/// (no libc `getpwuid`, no `dirs` dependency):
+/// The passwd entry for the effective UID via `getpwuid_r` (NSS /
+/// OpenDirectory on macOS, NSS on Linux), as `(uid, name, home)`:
+/// users that exist only in NSS/OD have no `/etc/passwd` line, so the
+/// file parse in [`home_dir_candidates`] misses them when `$HOME` is
+/// unset. The kernel credential cannot be spoofed by env vars, so this
+/// entry is authoritative when it resolves. Layouts are the platform
+/// `struct passwd` definitions (BSD/macOS and glibc differ past
+/// `pw_gid`); other Unix targets return `None` rather than guessing.
+#[cfg(unix)]
+#[cfg(any(target_os = "macos", target_os = "freebsd"))]
+#[repr(C)]
+struct PasswdEntry {
+    pw_name: *const std::ffi::c_char,
+    pw_passwd: *const std::ffi::c_char,
+    pw_uid: u32,
+    pw_gid: u32,
+    pw_change: i64,
+    pw_class: *const std::ffi::c_char,
+    pw_gecos: *const std::ffi::c_char,
+    pw_dir: *const std::ffi::c_char,
+    pw_shell: *const std::ffi::c_char,
+}
+
+#[cfg(unix)]
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct PasswdEntry {
+    pw_name: *const std::ffi::c_char,
+    pw_passwd: *const std::ffi::c_char,
+    pw_uid: u32,
+    pw_gid: u32,
+    pw_gecos: *const std::ffi::c_char,
+    pw_dir: *const std::ffi::c_char,
+    pw_shell: *const std::ffi::c_char,
+}
+
+#[cfg(unix)]
+fn euid_passwd_entry() -> Option<(u32, String, PathBuf)> {
+    #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "linux"))]
+    {
+        extern "C" {
+            fn geteuid() -> u32;
+            fn getpwuid_r(
+                uid: u32,
+                pwd: *mut PasswdEntry,
+                buf: *mut std::ffi::c_char,
+                buflen: usize,
+                result: *mut *mut PasswdEntry,
+            ) -> std::ffi::c_int;
+        }
+        unsafe {
+            let uid = geteuid();
+            let mut entry = std::mem::zeroed::<PasswdEntry>();
+            let mut buf = vec![0u8; 4096];
+            let mut result: *mut PasswdEntry = std::ptr::null_mut();
+            let rc = getpwuid_r(
+                uid,
+                &mut entry,
+                buf.as_mut_ptr().cast::<std::ffi::c_char>(),
+                buf.len(),
+                &mut result,
+            );
+            if rc != 0
+                || result.is_null()
+                || entry.pw_uid != uid
+                || entry.pw_name.is_null()
+                || entry.pw_dir.is_null()
+            {
+                None
+            } else {
+                let name = std::ffi::CStr::from_ptr(entry.pw_name)
+                    .to_string_lossy()
+                    .into_owned();
+                let dir = std::ffi::CStr::from_ptr(entry.pw_dir)
+                    .to_string_lossy()
+                    .into_owned();
+                if dir.is_empty() {
+                    None
+                } else {
+                    Some((uid, name, PathBuf::from(dir)))
+                }
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "freebsd", target_os = "linux")))]
+    {
+        None
+    }
+}
+
+/// Home-directory candidates for the Unix IsolatedStorage roots:
 /// 1. `$HOME` when set, non-empty and absolute. A relative (non-empty)
 ///    HOME yields NO candidates at all (fail closed, like a UID
 ///    mismatch): .NET would use it verbatim as a CWD-relative root,
 ///    so a passwd/conventional home could be the wrong user's store.
 ///    An EMPTY HOME falls through to the candidates below.
-/// 2. Otherwise the passwd entry: `/etc/passwd` is parsed for the entry
+/// 2. The effective-UID passwd entry via `getpwuid_r` (NSS/OD aware —
+///    see [`euid_passwd_entry`]). On macOS this is UNIONED with an
+///    absolute `$HOME` (`.NET`'s getpwuid home can differ from an
+///    overridden `$HOME`, and a store under either root must be
+///    found; the roots dedupe canonically in
+///    [`isolated_storage_roots`]); elsewhere it is used when `$HOME`
+///    is unset/empty. When it resolves absolutely it is authoritative
+///    and the fallbacks below are skipped.
+/// 3. Otherwise the passwd entry: `/etc/passwd` is parsed for the entry
 ///    whose UID matches `$UID` (when set) or whose name matches `$USER`,
 ///    and its home field (field 6) is used when absolute.
-/// 3. Otherwise the conventional dirs-equivalent path — `/Users/<USER>` on
+/// 4. Otherwise the conventional dirs-equivalent path — `/Users/<USER>` on
 ///    macOS, `/home/<USER>` on Linux — but only when `$USER` is a plain
 ///    single path component and that directory actually exists.
 fn home_dir_candidates() -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
+    let mut home_env_absolute = false;
     if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
         let home = PathBuf::from(home);
-        if home.is_absolute() {
-            out.push(home);
+        if !home.is_absolute() {
+            // Relative (non-empty) HOME: fail closed with NO candidates,
+            // exactly like a UID mismatch below. .NET uses a relative HOME
+            // verbatim (a CWD-relative root this scan must never adopt),
+            // while the passwd/conventional fallbacks would resolve some
+            // OTHER home and could miss (or worse, rewrite) the store
+            // under the relative root .NET actually uses — so no candidate
+            // is proven, and callers treat the scan as incomplete.
             return out;
         }
-        // Relative (non-empty) HOME: fail closed with NO candidates,
-        // exactly like a UID mismatch below. .NET uses a relative HOME
-        // verbatim (a CWD-relative root this scan must never adopt),
-        // while the passwd/conventional fallbacks would resolve some
-        // OTHER home and could miss (or worse, rewrite) the store
-        // under the relative root .NET actually uses — so no candidate
-        // is proven, and callers treat the scan as incomplete.
-        return out;
+        home_env_absolute = true;
+        out.push(home);
     }
     #[cfg(unix)]
     {
+        // NSS/OD-aware effective-UID entry, consulted before the
+        // `/etc/passwd` file parse below (an OD-only user has no passwd
+        // line). An absolute entry is authoritative for this process:
+        // union it with an absolute `$HOME` on macOS, use it alone when
+        // `$HOME` is unset/empty, and keep `$HOME` alone elsewhere
+        // (the pre-existing behaviour there).
+        if let Some((_, _, euid_home)) =
+            euid_passwd_entry().filter(|(_, _, home)| home.is_absolute())
+        {
+            if (!home_env_absolute || cfg!(target_os = "macos")) && !out.contains(&euid_home) {
+                out.push(euid_home);
+            }
+            return out;
+        }
         // `UID` gets the same empty-filtering as `USER` (an empty UID must
         // behave as unset, not as a uid that can never match), and a UID
         // passwd match additionally requires the env value to PARSE as a
@@ -388,28 +500,32 @@ fn home_dir_candidates() -> Vec<PathBuf> {
             return out;
         }
         if let Some(home) = matched_home {
-            out.push(home);
+            if !out.contains(&home) {
+                out.push(home);
+            }
             return out;
         }
-        if let Some(user) = user {
-            // Single-component sanity: the conventional path is built by
-            // joining the username, so separators/dots must never let it
-            // escape the conventional parent.
-            let plain = !user.is_empty()
-                && user != "."
-                && user != ".."
-                && user
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
-            if plain {
-                #[cfg(target_os = "macos")]
-                let candidate = PathBuf::from(format!("/Users/{user}"));
-                #[cfg(target_os = "linux")]
-                let candidate = PathBuf::from(format!("/home/{user}"));
-                #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-                let candidate = PathBuf::from(format!("/home/{user}"));
-                if candidate.is_dir() {
-                    out.push(candidate);
+        if out.is_empty() {
+            if let Some(user) = user {
+                // Single-component sanity: the conventional path is built by
+                // joining the username, so separators/dots must never let it
+                // escape the conventional parent.
+                let plain = !user.is_empty()
+                    && user != "."
+                    && user != ".."
+                    && user
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+                if plain {
+                    #[cfg(target_os = "macos")]
+                    let candidate = PathBuf::from(format!("/Users/{user}"));
+                    #[cfg(target_os = "linux")]
+                    let candidate = PathBuf::from(format!("/home/{user}"));
+                    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+                    let candidate = PathBuf::from(format!("/home/{user}"));
+                    if candidate.is_dir() {
+                        out.push(candidate);
+                    }
                 }
             }
         }
@@ -417,19 +533,49 @@ fn home_dir_candidates() -> Vec<PathBuf> {
     out
 }
 
+/// The `FOLDERID_LocalAppData` known-folder path via
+/// `SHGetKnownFolderPath` — the resolution `.NET` itself uses on
+/// Windows, which can disagree with BOTH env-derived roots when the
+/// shell folders are redirected (env values stale/cleared,
+/// `%USERPROFILE%` overridden) while the known-folder registry value
+/// still points at the real per-user folder. `None` on any failure
+/// (callers keep the env-derived roots).
+#[cfg(windows)]
+fn windows_known_folder_local_app_data() -> Option<PathBuf> {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{FOLDERID_LocalAppData, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
+    let pwstr =
+        unsafe { SHGetKnownFolderPath(&FOLDERID_LocalAppData, KF_FLAG_DEFAULT, None).ok()? };
+    let raw = pwstr.0;
+    let text = unsafe { pwstr.to_string().ok() };
+    // The returned PWSTR is CoTaskMem-allocated: freed exactly once here,
+    // whether or not the UTF-16 conversion succeeded.
+    unsafe { CoTaskMemFree(Some(raw.cast::<std::ffi::c_void>())) };
+    let text = text?;
+    if text.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(text);
+    path.is_absolute().then_some(path)
+}
+
 /// Folders .NET may use as the per-user IsolatedStorage root. Empty or
 /// relative env values never produce a root (they would be CWD-relative):
-/// on Windows BOTH the `LOCALAPPDATA` root and the
-/// `%USERPROFILE%\AppData\Local` root are scanned (`.NET`'s
-/// known-folder resolution, SHGetKnownFolderPath, can disagree with a
-/// redirected/stale `LOCALAPPDATA` env value, and a store under either
-/// root must be found — duplicates collapse canonically below); on
-/// Unix an unset/empty `HOME` falls back per [`home_dir_candidates`]
+/// on Windows the `FOLDERID_LocalAppData` known-folder root AND both the
+/// `LOCALAPPDATA` root and the `%USERPROFILE%\AppData\Local` root are
+/// scanned (`.NET`'s known-folder resolution, SHGetKnownFolderPath, can
+/// disagree with a redirected/stale env value, and a store under any of
+/// these roots must be found — duplicates collapse canonically below);
+/// on Unix an unset/empty `HOME` falls back per [`home_dir_candidates`]
 /// and a relative `HOME` yields no HOME-derived root at all.
 fn isolated_storage_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
     if cfg!(windows) {
         let mut locals: Vec<PathBuf> = Vec::new();
+        #[cfg(windows)]
+        if let Some(known) = windows_known_folder_local_app_data() {
+            locals.push(known);
+        }
         if let Some(local) = std::env::var_os("LOCALAPPDATA")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
@@ -1034,6 +1180,20 @@ mod tests {
             .filter(|f| f.number == number)
             .filter_map(|f| entry_key(&s[f.body.unwrap()]))
             .collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn euid_passwd_entry_resolves_absolute_home_when_present() {
+        // On macOS/Linux CI the effective user has an NSS/passwd entry:
+        // getpwuid_r must return it with an absolute home. On targets
+        // where the FFI layout is not assumed the helper returns None
+        // and the passwd-file fallback applies instead.
+        if let Some((uid, name, home)) = euid_passwd_entry() {
+            assert!(home.is_absolute(), "euid home {home:?} must be absolute");
+            assert!(!name.is_empty());
+            let _ = uid;
+        }
     }
 
     #[test]

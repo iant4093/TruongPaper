@@ -592,12 +592,17 @@ impl<'a> FontMetrics<'a> {
         let contents_hash = match contents_hash {
             Some(h) => h,
             None => {
-                let h = font_contents_hash_memoized(data);
+                let (h, fingerprint_bytes) = font_contents_hash_memoized_with_work(data);
                 // The one-time hashing for this face identity, charged
                 // to this instance's scan-work budget (whole-buffer
                 // contents hash plus the directory-record scan the
-                // memoised dir hash computes on its miss).
-                self.charge_scan((data.len() as u64).saturating_add(font_dir_records_bytes(data)));
+                // memoised dir hash computes on its miss, plus the
+                // bounded gvar fingerprint bytes the key read).
+                self.charge_scan(
+                    (data.len() as u64)
+                        .saturating_add(font_dir_records_bytes(data))
+                        .saturating_add(fingerprint_bytes),
+                );
                 self.gvar_contents_hashes
                     .borrow_mut()
                     .insert(id, (sample, h));
@@ -877,21 +882,30 @@ fn font_contents_hash(data: &[u8]) -> u64 {
 /// on dir+gvar hashes alone); the memo is bounded like the other
 /// per-face caches.
 fn font_contents_hash_memoized(data: &[u8]) -> u64 {
+    font_contents_hash_memoized_with_work(data).0
+}
+
+/// [`font_contents_hash_memoized`] plus the fingerprint bytes the
+/// key computation read this call (the bounded `gvar` fingerprint —
+/// on a global memo hit those bytes are still read to form the key),
+/// for the per-instance `scan_work` charge.
+fn font_contents_hash_memoized_with_work(data: &[u8]) -> (u64, u64) {
+    let (gvar_hash, fingerprint_bytes) = font_gvar_bytes_hash(data);
     let key = (
         data.as_ptr() as usize,
         data.len(),
         font_dir_hash_memoized(data),
-        font_gvar_bytes_hash(data),
+        gvar_hash,
         font_key_tables_hash(data),
     );
     if let Some(h) = FACE_CONTENTS_HASH_CACHE.with(|c| c.borrow().get(&key).copied()) {
-        return h;
+        return (h, fingerprint_bytes);
     }
     let h = font_contents_hash(data);
     FACE_CONTENTS_HASH_CACHE.with(|c| {
         cache_insert_bounded(&mut c.borrow_mut(), key, h);
     });
-    h
+    (h, fingerprint_bytes)
 }
 
 // Memoised `gvar` bytes hash per face identity (pointer + length +
@@ -913,12 +927,21 @@ thread_local! {
 /// hashed bytes are capped (beyond the cap a head/strided/tail
 /// sample covers each range, like [`font_key_tables_hash`]), and the
 /// result is memoised per directory hash.
-fn font_gvar_bytes_hash(data: &[u8]) -> u64 {
+/// Returns the hash plus the fingerprint bytes read to key it
+/// (charged once per instance by the caller).
+fn font_gvar_bytes_hash(data: &[u8]) -> (u64, u64) {
     const MAX_GVAR_HASH_BYTES: usize = 8 << 20;
     const FULL_HASH_RANGE_BYTES: usize = 1 << 18;
     const HEAD_SAMPLE_BYTES: usize = 4096;
     const BLOCK_SAMPLE_BYTES: usize = 1024;
     const STRIDE_BLOCKS: usize = 64;
+    // Total fingerprint byte budget across ALL ranges: the per-range
+    // head+tail sample alone was uncapped (8 KiB × ranges — a crafted
+    // directory with ~64k distinct `gvar` records read ~0.5 GiB per
+    // key computation). Each range's share is `budget / ranges`
+    // (head/tail split proportionally), so every range keeps some
+    // sampled coverage instead of the budget dying on early ranges.
+    const FINGERPRINT_BUDGET_BYTES: usize = 1 << 20;
     // Dedup identical ranges before hashing (sort + dedup keeps the
     // result order-stable regardless of directory record order).
     let mut ranges: Vec<(usize, usize)> = gvar_table_ranges(data).iter().copied().collect();
@@ -933,17 +956,35 @@ fn font_gvar_bytes_hash(data: &[u8]) -> u64 {
     // fingerprint miss.
     let mut fingerprint: u64 = 0xcbf2_9ce4_8422_2325;
     fnv1a_update(&mut fingerprint, &(ranges.len() as u64).to_le_bytes());
+    let per_range = (FINGERPRINT_BUDGET_BYTES / ranges.len().max(1)).max(1);
+    let mut fingerprint_budget = FINGERPRINT_BUDGET_BYTES;
+    let mut fingerprint_bytes: u64 = 0;
     for &(off, len) in &ranges {
         fnv1a_update(&mut fingerprint, &(off as u64).to_le_bytes());
         fnv1a_update(&mut fingerprint, &(len as u64).to_le_bytes());
         let table = &data[off..off + len];
-        let head = HEAD_SAMPLE_BYTES.min(len);
+        // Head/tail takes within this range's share and the shared
+        // remaining budget (rounding backstop: total reads never pass
+        // the budget even when shares round up).
+        let head = HEAD_SAMPLE_BYTES
+            .min(len)
+            .min(per_range.div_ceil(2))
+            .min(fingerprint_budget);
         fnv1a_update(&mut fingerprint, &table[..head]);
+        fingerprint_budget -= head;
+        fingerprint_bytes += head as u64;
         if len > head {
-            let tail_len = HEAD_SAMPLE_BYTES.min(len);
-            let tail_at = len - tail_len;
-            fnv1a_update(&mut fingerprint, &(tail_at as u64).to_le_bytes());
-            fnv1a_update(&mut fingerprint, &table[tail_at..]);
+            let tail_take = HEAD_SAMPLE_BYTES
+                .min(len)
+                .min(per_range.saturating_sub(head.min(per_range)))
+                .min(fingerprint_budget);
+            if tail_take > 0 {
+                let tail_at = len - tail_take;
+                fnv1a_update(&mut fingerprint, &(tail_at as u64).to_le_bytes());
+                fnv1a_update(&mut fingerprint, &table[tail_at..]);
+                fingerprint_budget -= tail_take;
+                fingerprint_bytes += tail_take as u64;
+            }
         }
     }
     let key = (
@@ -953,7 +994,7 @@ fn font_gvar_bytes_hash(data: &[u8]) -> u64 {
         fingerprint,
     );
     if let Some(hit) = FACE_GVAR_BYTES_HASH_CACHE.with(|c| c.borrow().get(&key).copied()) {
-        return hit;
+        return (hit, fingerprint_bytes);
     }
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mut budget = MAX_GVAR_HASH_BYTES;
@@ -999,7 +1040,7 @@ fn font_gvar_bytes_hash(data: &[u8]) -> u64 {
     FACE_GVAR_BYTES_HASH_CACHE.with(|c| {
         cache_insert_bounded(&mut c.borrow_mut(), key, h);
     });
-    h
+    (h, fingerprint_bytes)
 }
 
 /// Table tags whose contents participate in the contents-hash memo
@@ -1134,10 +1175,20 @@ fn font_dir_sample_hash(data: &[u8]) -> u64 {
     const SAMPLE_BUDGET: usize = 4096;
     const HEAD_SAMPLE_BYTES: usize = 1024;
     const TAIL_SAMPLE_BYTES: usize = 1024;
+    // Minimum sampled bytes guaranteed to every face: with a single
+    // shared sequential budget, early TTC faces exhausted the 4 KiB
+    // and later faces sampled nothing (two TTCs differing only in a
+    // later face's records collided on the memo key).
+    const MIN_PER_FACE_BYTES: usize = 256;
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     fnv1a_update(&mut h, &(data.len() as u64).to_le_bytes());
-    let mut budget = SAMPLE_BUDGET;
-    for &base in &font_face_bases(data) {
+    let bases = font_face_bases(data);
+    // Per-face allocation: the shared budget divided by face count,
+    // floored at the per-face minimum (face count is capped at 64
+    // for TTCs, so the total sampled stays ≤ ~16 KiB worst case).
+    let per_face_budget = (SAMPLE_BUDGET / bases.len().max(1)).max(MIN_PER_FACE_BYTES);
+    for &base in &bases {
+        let mut budget = per_face_budget;
         fnv1a_update(&mut h, &(base as u64).to_le_bytes());
         match sfnt_be_u16(data, base + 4) {
             Some(num_tables) => {
@@ -1149,6 +1200,11 @@ fn font_dir_sample_hash(data: &[u8]) -> u64 {
                 fnv1a_update(&mut h, &(total_dir_len as u64).to_le_bytes());
                 let first = base + 12;
                 let dir_len = total_dir_len.min(data.len().saturating_sub(first));
+                // Full-record count/lengths in the sample key for EVERY
+                // face (not only budget-starved ones): record count and
+                // the in-buffer record bytes hashed unconditionally, so
+                // a later face's directory shape always distinguishes.
+                fnv1a_update(&mut h, &(dir_len as u64).to_le_bytes());
                 if dir_len == 0 || budget == 0 {
                     if total_dir_len > 0 && dir_len < total_dir_len {
                         fnv1a_update(&mut h, &[0xff]);
@@ -7148,8 +7204,8 @@ mod tests {
         b[32] = 2;
         assert_eq!(font_dir_hash(&a), font_dir_hash(&b), "same directory");
         assert_ne!(
-            font_gvar_bytes_hash(&a),
-            font_gvar_bytes_hash(&b),
+            font_gvar_bytes_hash(&a).0,
+            font_gvar_bytes_hash(&b).0,
             "different gvar bytes must separate the contents memo key"
         );
         // Memoized directory hash agrees with the direct scan and is
@@ -7195,6 +7251,49 @@ mod tests {
             font_key_tables_hash(&build_sfnt(&[(b"glyf", vec![0u8; 20_000])])),
             font_key_tables_hash(&build_sfnt(&[(b"glyf", glyf_b)])),
             "mid-table bytes past the old 4096-byte head must hash"
+        );
+    }
+
+    #[test]
+    fn round40_text_fingerprint_and_dir_sample_budgets() {
+        // (21) The gvar fingerprint reads are bounded in total across
+        // ranges, however many distinct `gvar` records the directory
+        // declares (2000 here — the old per-range head+tail read 16 MiB).
+        let mut data = vec![0u8; 1 << 20];
+        data[4..6].copy_from_slice(&2000u16.to_be_bytes());
+        for rec in 0..2000usize {
+            let at = 12 + rec * 16;
+            data[at..at + 4].copy_from_slice(b"gvar");
+            data[at + 8..at + 12].copy_from_slice(&(rec as u32 * 512).to_be_bytes());
+            data[at + 12..at + 16].copy_from_slice(&512u32.to_be_bytes());
+        }
+        let (_, fingerprint_bytes) = font_gvar_bytes_hash(&data);
+        assert!(
+            fingerprint_bytes <= (1 << 20),
+            "fingerprint bytes {fingerprint_bytes} exceed the 1 MiB budget"
+        );
+        assert!(fingerprint_bytes > 0);
+        // (22) TTC dir sample: a difference in the SECOND face's
+        // directory records must change the sample even when the first
+        // face's directory is large enough to exhaust a shared budget.
+        let make_ttc = |second_tag: &[u8; 4]| -> Vec<u8> {
+            let mut d = vec![0u8; 40_000];
+            d[0..4].copy_from_slice(b"ttcf");
+            d[8..12].copy_from_slice(&2u32.to_be_bytes());
+            let face0 = 100usize;
+            let face1 = face0 + 12 + 200 * 16 + 100;
+            d[12..16].copy_from_slice(&(face0 as u32).to_be_bytes());
+            d[16..20].copy_from_slice(&(face1 as u32).to_be_bytes());
+            for (base, tag) in [(face0, b"AAAA".as_slice()), (face1, second_tag.as_slice())] {
+                d[base + 4..base + 6].copy_from_slice(&200u16.to_be_bytes());
+                d[base + 12..base + 16].copy_from_slice(tag);
+            }
+            d
+        };
+        assert_ne!(
+            font_dir_sample_hash(&make_ttc(b"XXXX")),
+            font_dir_sample_hash(&make_ttc(b"YYYY")),
+            "later TTC face records must be sampled"
         );
     }
 }

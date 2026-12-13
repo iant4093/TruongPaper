@@ -312,9 +312,10 @@ pub fn parse_mdl(bytes: &[u8], layer_size: [f32; 2]) -> IoResult<ParsedMdlMesh> 
         }
         Some((v_start, v_bytes, i_bytes, layout))
     };
-    // Global scan budget across every limit/layout pass (total offset
-    // examinations, marker-word reads included): a crafted file cannot
-    // multiply the scan work by the attempt/pass count. The cap scales
+    // Global scan budget across every limit/layout pass (cache-miss
+    // offset examinations; memo hits and pass-0 marker misses are free
+    // — see the scan loop): a crafted file cannot multiply the charged
+    // scan work by the attempt/pass count. The cap scales
     // with the input (a legitimate walk scans each offset at most once
     // per pass before memoization short-circuits the repeats).
     let scan_budget = std::cell::Cell::new(bytes.len().saturating_mul(4).saturating_add(1 << 20));
@@ -326,25 +327,34 @@ pub fn parse_mdl(bytes: &[u8], layer_size: [f32; 2]) -> IoResult<ParsedMdlMesh> 
                 break 'outer;
             }
             found_block = offsets.clone().find_map(|offset| {
-                if scan_budget.get() == 0 {
-                    return None;
-                }
-                scan_budget.set(scan_budget.get() - 1);
-                match pass {
-                    0 => {
-                        let layout = match read_u32(bytes, offset)? {
-                            STANDARD_MESH_MARKER => VertexLayout::Standard,
-                            EXTENDED_MESH_MARKER => VertexLayout::Extended,
-                            WIDE_MESH_MARKER => VertexLayout::Wide,
-                            FLAT_MESH_MARKER => VertexLayout::Flat,
-                            _ => return None,
-                        };
-                        find_block(offset, layout, limit)
+                let layout = match pass {
+                    0 => match read_u32(bytes, offset)? {
+                        STANDARD_MESH_MARKER => VertexLayout::Standard,
+                        EXTENDED_MESH_MARKER => VertexLayout::Extended,
+                        WIDE_MESH_MARKER => VertexLayout::Wide,
+                        FLAT_MESH_MARKER => VertexLayout::Flat,
+                        _ => return None,
+                    },
+                    1 => VertexLayout::Padded,
+                    2 => VertexLayout::Standard,
+                    _ => VertexLayout::Wide,
+                };
+                // Memo first, budget second: an offset whose index verdict
+                // is already memoized (repeat limit/layout passes over the
+                // same lookalikes) is a cache hit and must be FREE — the
+                // old charge-before-lookup let repeat passes over
+                // lookalike offsets exhaust the global scan budget before
+                // the search ever reached later offsets. Only a cache
+                // miss (a fresh examination, marker-word read included)
+                // charges the budget.
+                let cache_hit = block_cache.borrow().contains_key(&(offset, layout));
+                if !cache_hit {
+                    if scan_budget.get() == 0 {
+                        return None;
                     }
-                    1 => find_block(offset, VertexLayout::Padded, limit),
-                    2 => find_block(offset, VertexLayout::Standard, limit),
-                    _ => find_block(offset, VertexLayout::Wide, limit),
+                    scan_budget.set(scan_budget.get() - 1);
                 }
+                find_block(offset, layout, limit)
             });
             if found_block.is_some() {
                 break 'outer;

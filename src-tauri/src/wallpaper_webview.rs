@@ -52,6 +52,16 @@ const GEOMETRY_REFRESH: Duration = Duration::from_secs(5);
 /// handler's token/script retries run on the same clock), destroying a
 /// load that would have finished inside its gate.
 const HOME_LOAD_GRACE: Duration = Duration::from_secs(12);
+/// Consecutive bridge `eval` failures on a *loaded* page that warrant a
+/// crash probe (see the bridge's loaded-crash step): below this count a
+/// failure is treated as transient (the existing dirty-retry re-dispatches
+/// next pass); at it, one probe eval decides — a failed probe marks the
+/// page not loaded so the home-retry path re-navigates it.
+const LOADED_EVAL_CRASH_THRESHOLD: u32 = 3;
+/// Harmless probe script for the loaded-crash check: no page state, no
+/// token gate (wrapped like every bridge script), success only proves the
+/// content process is alive and evaluating.
+const CRASH_PROBE_JS: &str = "void 0;";
 #[cfg(target_os = "macos")]
 const REVEAL_DURATION: Duration = Duration::from_millis(210);
 #[cfg(target_os = "macos")]
@@ -831,6 +841,18 @@ struct WebWindow {
     /// load): bridge sent-state recorded against an older generation must not
     /// land on the new page (the reset wins).
     load_generation: u64,
+    /// Load generation `eval_failures` counts consecutive bridge `eval`
+    /// failures for: a load-generation bump (every reset site) implicitly
+    /// zeroes the streak on the next recorded outcome, so no reset site
+    /// needs to touch it. A loaded page whose content process died fails
+    /// every eval while staying `loaded`, which the home predicates
+    /// (`!loaded`) can never recover — the bridge probes such a page at
+    /// `LOADED_EVAL_CRASH_THRESHOLD` and marks it not loaded on a failed
+    /// probe (see the bridge's loaded-crash step).
+    eval_failure_generation: u64,
+    /// Consecutive failed bridge `eval`s for `eval_failure_generation`
+    /// (reset by any successful eval).
+    eval_failures: u32,
     /// The OS webview is suspended (covered / hidden only, see [`os_suspend_wanted`]).
     os_suspended: bool,
     /// Last volume / mute script sent to the page (`None` = never sent since load).
@@ -939,9 +961,59 @@ fn eval_window(window: &tauri::WebviewWindow, js: &str) -> bool {
     }
 }
 
+/// The `(generation, consecutive-failure count)` after one recorded bridge
+/// eval outcome: a generation mismatch (the page reloaded/reset since the
+/// streak was counted) restarts the count from this outcome alone; a
+/// success clears it. Pure; unit tested.
+fn next_eval_failure_streak(
+    tracked_generation: u64,
+    failures: u32,
+    generation: u64,
+    ok: bool,
+) -> (u64, u32) {
+    if tracked_generation != generation {
+        return (generation, if ok { 0 } else { 1 });
+    }
+    (generation, if ok { 0 } else { failures.saturating_add(1) })
+}
+
+/// Whether a registered window is a loaded-crash probe candidate: still
+/// loaded, its failure streak counted against its current load generation,
+/// and at the threshold. Pure; unit tested.
+fn loaded_eval_crash_candidate(
+    loaded: bool,
+    tracked_generation: u64,
+    generation: u64,
+    failures: u32,
+) -> bool {
+    loaded && tracked_generation == generation && failures >= LOADED_EVAL_CRASH_THRESHOLD
+}
+
+/// Records one bridge `eval` outcome on the window's failure streak (see
+/// `WebWindow::eval_failures`). Deliberately only in `eval` (the bridge /
+/// forward dispatch path), not `eval_window`: load-handler evals already
+/// recover through `home_after_finished_failure`, and counting them here
+/// would strand a fresh page's streak from its token/script retries.
+fn record_eval_outcome(label: &str, ok: bool) {
+    let mut windows = WINDOWS.lock();
+    if let Some(w) = windows.values_mut().find(|w| w.label == label) {
+        let (generation, failures) = next_eval_failure_streak(
+            w.eval_failure_generation,
+            w.eval_failures,
+            w.load_generation,
+            ok,
+        );
+        w.eval_failure_generation = generation;
+        w.eval_failures = failures;
+    }
+}
+
 fn eval(app: &AppHandle, label: &str, js: &str) -> bool {
-    app.get_webview_window(label)
-        .is_some_and(|window| eval_window(&window, js))
+    let ok = app
+        .get_webview_window(label)
+        .is_some_and(|window| eval_window(&window, js));
+    record_eval_outcome(label, ok);
+    ok
 }
 
 /// Load-time eval with one immediate retry: at page-load finish the origin check can
@@ -2057,6 +2129,8 @@ pub async fn show(
             preview_ready_at,
             paused_sent: None,
             load_generation: 0,
+            eval_failure_generation: 0,
+            eval_failures: 0,
             os_suspended: false,
             audio_sent: None,
             logical: (lx, ly, lw, lh),
@@ -2499,9 +2573,26 @@ fn attached_to_desktop(hwnd: windows::Win32::Foundation::HWND) -> bool {
         let Ok(progman) = progman else {
             return false;
         };
-        return !progman.0.is_null()
-            && window_exstyle(progman)
-                .is_some_and(|style| style & WS_EX_NOREDIRECTIONBITMAP.0 == 0);
+        if progman.0.is_null() {
+            return false;
+        }
+        let Some(style) = window_exstyle(progman) else {
+            return false;
+        };
+        if style & WS_EX_NOREDIRECTIONBITMAP.0 != 0 {
+            return false;
+        }
+        // Revalidate after the bit read (the platform twin's
+        // death-between-find-and-read guard): Explorer restarting in the
+        // window above can kill this Progman and recycle its HWND, and
+        // trusting the single find+read would false-attach to a handle
+        // that is no longer the classic desktop's Progman. Only the same
+        // HWND still classed `Progman` on a fresh find counts.
+        let reprogman = unsafe { FindWindowW(w!("Progman"), windows::core::PCWSTR::null()) };
+        let Ok(reprogman) = reprogman else {
+            return false;
+        };
+        return reprogman == progman && window_class_is(progman, "Progman");
     }
     if !window_class_is(parent, "Progman") {
         return false;
@@ -3165,7 +3256,63 @@ fn bridge_main(app: AppHandle, host: Arc<WallpaperHost>) {
                 }
             }
 
-            // 1c. Re-dispatch reveal for loaded windows whose stage cover
+            // 1c. Loaded-page crash recovery: a page whose content
+            // process died stays `loaded` (no load handler fires for a
+            // dead renderer), so the home predicates above (`!loaded`)
+            // never re-navigate it and every bridge dispatch keeps
+            // failing into the void. Tauri exposes no content-process-
+            // terminated callback, so detect it from the eval streak
+            // `eval` records: at `LOADED_EVAL_CRASH_THRESHOLD`
+            // consecutive failures on the current load generation, one
+            // probe eval decides — a failed probe marks the page not
+            // loaded (`mark_not_loaded`: fresh-page sent-state reset +
+            // `awaiting_home`), and the 1b home retry re-navigates it
+            // next pass; a successful probe already cleared the streak
+            // (the failures were transient) and the page stays loaded.
+            {
+                let candidates: Vec<(String, String, u64)> = WINDOWS
+                    .lock()
+                    .values()
+                    .filter(|w| {
+                        loaded_eval_crash_candidate(
+                            w.loaded,
+                            w.eval_failure_generation,
+                            w.load_generation,
+                            w.eval_failures,
+                        )
+                    })
+                    .map(|w| (w.label.clone(), w.host_token.clone(), w.load_generation))
+                    .collect();
+                for (label, token, generation) in candidates {
+                    // Currency recheck (same snapshot-token discipline as
+                    // 1b): a replacement/reloaded window is not ours.
+                    let current = WINDOWS
+                        .lock()
+                        .values()
+                        .find(|w| w.label == label)
+                        .map(|w| (w.host_token.clone(), w.load_generation, w.loaded));
+                    if current != Some((token.clone(), generation, true)) {
+                        continue;
+                    }
+                    if eval(&app, &label, CRASH_PROBE_JS) {
+                        continue;
+                    }
+                    let still_current = WINDOWS
+                        .lock()
+                        .values()
+                        .find(|w| w.label == label)
+                        .map(|w| (w.host_token.clone(), w.load_generation, w.loaded));
+                    if still_current == Some((token, generation, true)) {
+                        tracing::warn!(
+                            "wallpaper window {label} failed repeated evals and a liveness probe; \
+                             marking it not loaded so it reloads home"
+                        );
+                        mark_not_loaded(&label);
+                    }
+                }
+            }
+
+            // 1d. Re-dispatch reveal for loaded windows whose stage cover
             // never came down (a one-shot reveal eval failed at build /
             // recovery / reuse time): checked eval with retry, recorded
             // generation-tagged; a failure dirties the next pass.
@@ -3484,6 +3631,53 @@ fn bridge_main(app: AppHandle, host: Arc<WallpaperHost>) {
 mod tests {
     use super::*;
     use crate::models::UniversalAdjustments;
+
+    #[test]
+    fn eval_failure_streak_counts_per_load_generation_and_resets_on_success() {
+        // Same generation: failures accumulate, a success clears.
+        assert_eq!(next_eval_failure_streak(5, 0, 5, false), (5, 1));
+        assert_eq!(next_eval_failure_streak(5, 1, 5, false), (5, 2));
+        assert_eq!(next_eval_failure_streak(5, 2, 5, true), (5, 0));
+        // A new load generation restarts the count from this outcome alone
+        // (the bump sites never touch the streak fields).
+        assert_eq!(next_eval_failure_streak(5, 9, 6, false), (6, 1));
+        assert_eq!(next_eval_failure_streak(5, 9, 6, true), (6, 0));
+        // Saturation cannot wrap into a fresh page.
+        assert_eq!(
+            next_eval_failure_streak(5, u32::MAX, 5, false),
+            (5, u32::MAX)
+        );
+    }
+
+    #[test]
+    fn loaded_crash_candidate_requires_loaded_current_generation_at_threshold() {
+        assert!(loaded_eval_crash_candidate(
+            true,
+            5,
+            5,
+            LOADED_EVAL_CRASH_THRESHOLD
+        ));
+        assert!(!loaded_eval_crash_candidate(
+            true,
+            5,
+            5,
+            LOADED_EVAL_CRASH_THRESHOLD - 1
+        ));
+        // Not loaded: the home predicates own that window already.
+        assert!(!loaded_eval_crash_candidate(
+            false,
+            5,
+            5,
+            LOADED_EVAL_CRASH_THRESHOLD + 10
+        ));
+        // A stale-generation streak never condemns the fresh page.
+        assert!(!loaded_eval_crash_candidate(
+            true,
+            4,
+            5,
+            LOADED_EVAL_CRASH_THRESHOLD + 10
+        ));
+    }
 
     #[test]
     fn data_keys_are_stable_and_per_wallpaper() {
@@ -3941,6 +4135,8 @@ mod tests {
             preview_ready_at: Instant::now(),
             paused_sent: None,
             load_generation: 0,
+            eval_failure_generation: 0,
+            eval_failures: 0,
             os_suspended: false,
             audio_sent: None,
             logical: (0.0, 0.0, 100.0, 100.0),

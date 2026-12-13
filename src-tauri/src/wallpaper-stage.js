@@ -55,6 +55,31 @@
     window.location.href = 'wpe://localhost/__truongpaper_ready__';
     sent = true;
   };
+  // Armed send attempts not yet exhausted (round-40): each armed leg
+  // (fallback timer / double-rAF) is one attempt. `scheduled` is
+  // cleared only once every armed attempt has run and none sent, so
+  // a host re-signal can re-arm — previously `scheduled` stayed
+  // latched after both legs' `href` writes threw, and every retry
+  // no-opped behind it with `sent` still false. A failure still
+  // propagates to the leg's caller exactly as before.
+  let pendingAttempts = 0;
+  const noteAttemptExhausted = () => {
+    pendingAttempts = Math.max(0, pendingAttempts - 1);
+    if (!sent && pendingAttempts === 0) scheduled = false;
+  };
+  const attemptSendReady = () => {
+    if (sent) {
+      noteAttemptExhausted();
+      return;
+    }
+    try {
+      sendReady();
+    } catch (err) {
+      noteAttemptExhausted();
+      throw err;
+    }
+    noteAttemptExhausted();
+  };
   window.__truongpaper_signal_ready = () => {
     if (scheduled) return;
     // Each leg attempted independently (round-33, item 9): a throwing
@@ -65,25 +90,42 @@
     let firstError;
     let hasError = false;
     let armed = false;
+    pendingAttempts += 1;
     try {
-      setTimeout(sendReady, 200);
+      setTimeout(attemptSendReady, 200);
       armed = true;
     } catch (err) {
+      pendingAttempts = Math.max(0, pendingAttempts - 1);
       if (!hasError) { firstError = err; hasError = true; }
     }
+    pendingAttempts += 1;
     try {
-      requestAnimationFrame(() => requestAnimationFrame(sendReady));
+      requestAnimationFrame(() => {
+        // The inner request is this leg's send attempt: if it throws,
+        // the leg is exhausted unsent (round-40, via
+        // `noteAttemptExhausted` in the catch) and the error still
+        // propagates to the frame caller.
+        try {
+          requestAnimationFrame(attemptSendReady);
+        } catch (err) {
+          noteAttemptExhausted();
+          throw err;
+        }
+      });
       armed = true;
     } catch (err) {
+      pendingAttempts = Math.max(0, pendingAttempts - 1);
       if (!hasError) { firstError = err; hasError = true; }
     }
     // Latch only after BOTH legs were attempted, and only when at
     // least one actually armed: with a leg armed the handshake will
     // complete without a retry; with neither armed there is nothing
     // to latch behind, so the error propagates and the host's retry
-    // re-runs both legs.
+    // re-runs both legs. The latch is also cleared again once every
+    // armed attempt has run unsent (see `noteAttemptExhausted`), so
+    // that exhausted state stays re-armable with `sent` false.
     if (!armed) throw firstError;
-    scheduled = true;
+    scheduled = sent || pendingAttempts > 0;
   };
   // Once per document (like `__truongpaper_signal_ready`'s `scheduled`):
   // the host has several reveal paths, and dispatching twice restarted

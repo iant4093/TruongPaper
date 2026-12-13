@@ -780,6 +780,32 @@ fn surviving_sibling_bytes(full_path: &Path) -> u64 {
 /// consistently — the strict `get_setting` read silently dropped every
 /// pending id in such a blob at upsert/blacklist time). A missing blob
 /// is an empty list that may be overwritten.
+/// Sanitizes salvaged pending-favorite ids: trimmed, empty/control/
+/// overlong dropped, deduped (first occurrence wins), capped at
+/// [`MAX_PENDING_FAVORITES`]. Verbatim junk (`" id "`, duplicates) read
+/// back untouched never matched the exact-id consume/purge lookups and
+/// crowded the cap ahead of real pendings.
+fn sanitize_pending_favorite_ids(ids: Vec<String>) -> Vec<String> {
+    const MAX_PENDING_FAVORITE_ID_CHARS: usize = 256;
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out: Vec<String> = Vec::new();
+    for raw in ids {
+        let id = raw.trim();
+        if id.is_empty()
+            || id.chars().count() > MAX_PENDING_FAVORITE_ID_CHARS
+            || id.chars().any(char::is_control)
+            || !seen.insert(id.to_string())
+        {
+            continue;
+        }
+        out.push(id.to_string());
+        if out.len() >= MAX_PENDING_FAVORITES {
+            break;
+        }
+    }
+    out
+}
+
 fn pending_favorites_salvaged(conn: &Connection) -> CoreResult<(Vec<String>, bool)> {
     let raw_pending: Option<String> = conn
         .query_row(
@@ -791,13 +817,15 @@ fn pending_favorites_salvaged(conn: &Connection) -> CoreResult<(Vec<String>, boo
     Ok(match &raw_pending {
         None => (Vec::new(), true),
         Some(raw) => match serde_json::from_str::<Vec<String>>(raw) {
-            Ok(v) => (v, true),
+            Ok(v) => (sanitize_pending_favorite_ids(v), true),
             Err(_) => match serde_json::from_str::<serde_json::Value>(raw) {
                 Ok(serde_json::Value::Array(items)) => (
-                    items
-                        .iter()
-                        .filter_map(|item| item.as_str().map(String::from))
-                        .collect(),
+                    sanitize_pending_favorite_ids(
+                        items
+                            .iter()
+                            .filter_map(|item| item.as_str().map(String::from))
+                            .collect(),
+                    ),
                     true,
                 ),
                 _ => (Vec::new(), false),
@@ -846,7 +874,7 @@ pub fn upsert_cached_photo(conn: &Connection, photo: &NewCachedPhoto) -> CoreRes
         ],
     )?;
     let (mut pending, pending_overwrite_ok) = pending_favorites_salvaged(&tx)?;
-    if let Some(at) = pending.iter().position(|id| *id == photo.id) {
+    if pending.iter().any(|id| *id == photo.id) {
         // A blacklist landing since the pending favorite was recorded
         // wins over the consume: never favorite a blacklisted row (the
         // row above just (re)inserted it present). The pending id is
@@ -860,7 +888,12 @@ pub fn upsert_cached_photo(conn: &Connection, photo: &NewCachedPhoto) -> CoreRes
         if !blacklisted {
             set_favorite(&tx, &photo.id, true)?;
         }
-        pending.swap_remove(at);
+        // Purge *every* occurrence (a legacy verbatim blob could carry
+        // duplicates the sanitized read now dedupes, but a consume must
+        // never leave a twin behind to fire again).
+        while let Some(at) = pending.iter().position(|id| *id == photo.id) {
+            pending.swap_remove(at);
+        }
         if pending_overwrite_ok {
             set_setting(&tx, SETTING_PENDING_FAVORITES, &pending)?;
         }
@@ -905,7 +938,7 @@ pub fn restore_favorites(conn: &Connection, photo_ids: &[String]) -> CoreResult<
             // leaving it would let a later download consume it into a
             // favorite (the upsert recheck is the backstop, not the
             // primary cleanup).
-            if let Some(at) = pending.iter().position(|id| id == photo_id) {
+            while let Some(at) = pending.iter().position(|id| id == photo_id) {
                 pending.swap_remove(at);
                 pending_dirty = true;
             }
@@ -915,11 +948,18 @@ pub fn restore_favorites(conn: &Connection, photo_ids: &[String]) -> CoreResult<
             "UPDATE photos_cache SET is_favorite = 1 WHERE id = ?1",
             params![photo_id],
         )?;
+        // Store the sanitized spelling (trimmed; junk ids skipped) so
+        // the writeback round-trips through the same rules the reader
+        // applies in `sanitize_pending_favorite_ids`.
+        let pending_id = photo_id.trim();
         if updated == 0
-            && !pending.iter().any(|id| id == photo_id)
+            && !pending_id.is_empty()
+            && pending_id.chars().count() <= 256
+            && !pending_id.chars().any(char::is_control)
+            && !pending.iter().any(|id| id == pending_id)
             && pending.len() < MAX_PENDING_FAVORITES
         {
-            pending.push(photo_id.clone());
+            pending.push(pending_id.to_string());
             pending_dirty = true;
         }
     }
@@ -2221,8 +2261,10 @@ pub fn blacklist_photo(
     // a later download of the blacklisted photo must not consume it
     // into a favorite.
     let (mut pending, pending_overwrite_ok) = pending_favorites_salvaged(&tx)?;
-    if let Some(at) = pending.iter().position(|id| id == photo_id) {
-        pending.swap_remove(at);
+    if pending.iter().any(|id| id == photo_id) {
+        while let Some(at) = pending.iter().position(|id| id == photo_id) {
+            pending.swap_remove(at);
+        }
         if pending_overwrite_ok {
             set_setting(&tx, SETTING_PENDING_FAVORITES, &pending)?;
         }

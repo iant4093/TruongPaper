@@ -464,6 +464,12 @@ export function createMockBackend(
   shownPool.set(current2.id, current2);
   let queue: PhotoItem[] = Array.from({ length: 5 }, () => makePhoto());
   let currentByMonitor: Record<string, PhotoItem | null> = { 'DISPLAY-1': current1, 'DISPLAY-2': null };
+  /** Own-property read of the current photo for a monitor: absent reads
+   *  `null`, NEVER an inherited member (`__proto__`/`constructor`/`toString`
+   *  on `Object.prototype`) — an inherited function/object would be
+   *  "remembered" into `shownPool` under an undefined id. */
+  const currentPhotoForMonitor = (monitorId: string): PhotoItem | null =>
+    (Object.hasOwn(currentByMonitor, monitorId) ? currentByMonitor[monitorId] : null) ?? null;
   let filterMode: FilterMode = 'featured';
   let featuredOnly = true;
   // Shown-photo history per album (the backend resets it per album or all at once).
@@ -991,10 +997,12 @@ export function createMockBackend(
     // fixtures' differing rates (DISPLAY-2's 75) must normalize to the
     // primary's (60) on read — the internal fixture values stay untouched.
     const primaryRefreshRateHz = (monitors.find((m) => m.isPrimary) ?? monitors[0])?.refreshRateHz;
+    const spanSourceId = monitors.map((m) => routedDrawId(m.monitorId)).find((id) => id !== undefined && monitors.some((x) => x.monitorId === id && routedDrawId(x.monitorId) === x.monitorId && monitors.some((y) => y.monitorId !== x.monitorId && routedDrawId(y.monitorId) === x.monitorId)));
     return monitors.map((m) => {
-      const base = primaryRefreshRateHz !== undefined && m.refreshRateHz !== primaryRefreshRateHz
+      const base0 = primaryRefreshRateHz !== undefined && m.refreshRateHz !== primaryRefreshRateHz
         ? { ...m, refreshRateHz: primaryRefreshRateHz }
         : m;
+      const base = spanSourceId ? { ...base0, spanSourceId } : base0;
       const routedId = routedDrawId(m.monitorId);
       if (routedId === m.monitorId) return base;
       const source = monitors.find((x) => x.monitorId === routedId);
@@ -1088,7 +1096,7 @@ export function createMockBackend(
   const rememberShownPhoto = (photo: PhotoItem | null | undefined) => {
     if (photo && !blacklistedIds.has(photo.id)) shownPool.set(photo.id, photo);
   };
-  const retireDisplayPhoto = (monitorId: string) => rememberShownPhoto(currentByMonitor[monitorId] ?? null);
+  const retireDisplayPhoto = (monitorId: string) => rememberShownPhoto(currentPhotoForMonitor(monitorId));
 
   /** Backend `download_budget`: daily limit (`0` = unlimited), but always enough to
    *  have 3 photos cached. Cached counts only photos matching the filter
@@ -1558,7 +1566,7 @@ export function createMockBackend(
     // routed span-source entry the runtime installs on. Keying the landed
     // entry left a secondary-targeted span draw invisible to the
     // secondary's own status row (stale until the source itself rotated).
-    const previousCurrent = currentByMonitor[monitorId] ?? null;
+    const previousCurrent = currentPhotoForMonitor(monitorId);
     if (previousCurrent && previousCurrent.id !== next.id) rememberShownPhoto(previousCurrent);
     shownPool.delete(next.id);
     const shown = { ...next, lastShownAt: Date.now() };
@@ -1611,19 +1619,30 @@ export function createMockBackend(
    *  Rust-trim (NOT JS trim: U+0085 is trimmed, U+FEFF is not), cut the
    *  query/fragment FIRST (a `/album/<other>` inside `?…`/`#…` must not
    *  override the real slug, and a trailing slash before `?…` still trims),
-   *  drop trailing slashes, take the segment after the last `/album/` (else
-   *  last `/`), Rust-trim + lowercase, and reject empty, the literal
-   *  `album` segment (an empty-slug URL's last component), and anything
-   *  beyond ASCII letters/digits/`-`. */
+   *  drop trailing slashes, take the segment after the FIRST `/album/`
+   *  (else last `/`) — any further path segment after that first slug
+   *  segment rejects — Rust-trim + lowercase, and reject empty, the
+   *  literal `album` segment (an empty-slug URL's last component),
+   *  over-256-char, leading/trailing/consecutive-hyphen, and anything
+   *  beyond ASCII letters/digits/`-`. Kept in sync with the store and
+   *  importLinks copies. */
   const parseAlbumSlug = (input: string): string | null => {
     const path = rustTrim(input).split(/[?#]/)[0].replace(/\/+$/, '');
     if (!path) return null;
-    const afterAlbum = path.lastIndexOf('/album/');
-    const tail = afterAlbum >= 0
-      ? path.slice(afterAlbum + '/album/'.length)
-      : path.includes('/') ? path.slice(path.lastIndexOf('/') + 1) : path;
+    const afterAlbum = path.indexOf('/album/');
+    let tail: string;
+    if (afterAlbum >= 0) {
+      const after = path.slice(afterAlbum + '/album/'.length);
+      if (after.includes('/')) return null;
+      tail = after;
+    } else if (path.includes('/')) {
+      tail = path.slice(path.lastIndexOf('/') + 1);
+    } else {
+      tail = path;
+    }
     const slug = rustTrim(tail).toLowerCase();
     if (!slug || slug === 'album') return null;
+    if ([...slug].length > 256 || slug.startsWith('-') || slug.endsWith('-') || slug.includes('--')) return null;
     return /^[a-z0-9-]+$/.test(slug) ? slug : null;
   };
 
@@ -3240,6 +3259,15 @@ export function createMockBackend(
       // distinct sources onto one id (presets/monitors cross-attaching).
       const hash = importHash128(canonicalPath);
       const wallpaperId = `local:${slug}-${hash}`;
+      // Backend `sanitize_discovered_title` (db.rs): Rust-trim the stem and
+      // cap at 128 chars; a whitespace-only stem falls back to the install
+      // folder name (`<slug>-<hash>` here), then "Untitled".
+      const title = ((): string => {
+        const capped = [...rustTrim(stem)].slice(0, 128).join('');
+        if (capped) return capped;
+        const folder = [...rustTrim(`${slug}-${hash}`)].slice(0, 128).join('');
+        return folder || 'Untitled';
+      })();
       // Rust `upsert_discovered` ON CONFLICT refreshes metadata only: the
       // stored user properties, adjustments and favorite flag survive a
       // re-import of the same id. A fresh {} / default-adjustments /
@@ -3247,7 +3275,7 @@ export function createMockBackend(
       const existing = wallpapers.find((w) => w.wallpaperId === wallpaperId);
       const item: WallpaperItem = {
         wallpaperId,
-        title: stem,
+        title,
         type: isVideo ? 'video' : 'scene',
         previewPath: svgThumb('#0ea5e9', '#0f172a', stem.slice(0, 12)),
         installDir: `/mock/TruongPaper/local/${slug}-${hash}`,
@@ -4042,7 +4070,9 @@ export function createMockBackend(
         .sort(comparePlaylistsForRead);
       return playlist;
     },
-    settings_get: () => settings,
+    // IPC-style copy: callers must never alias (and mutate) the live
+    // backend settings object through the returned reference.
+    settings_get: () => structuredClone(settings),
     settings_update: (args) => {
       // Mirror merge_settings_patch + sanitize_settings: unknown keys ignored, wrong
       // types rejected, overlong/duplicate/invalid hotkeys reject the whole update.
@@ -4065,14 +4095,13 @@ export function createMockBackend(
           // and `sanitize_settings` maps anything but 30/60/120/'display_native'
           // to 60. Never reject bool/null/object/array here.
         } else if (key === 'photoCaptionByMonitor') {
-          // Backend deserializer (`deserialize_any`): an explicit null reads as
-          // an empty map instead of rejecting the whole settings object.
-          if (value === null) {
+          // Backend deserializer (`deserialize_any`): null, scalar and
+          // array forms all read as an empty map (the seq/scalar visitor
+          // arms drain to `BTreeMap::new()`) instead of rejecting the
+          // whole settings object.
+          if (value === null || !value || typeof value !== 'object' || Array.isArray(value)) {
             (merged as unknown as Record<string, unknown>)[key] = {};
             continue;
-          }
-          if (!value || typeof value !== 'object' || Array.isArray(value)) {
-            throw new Error('Invalid settings: photoCaptionByMonitor must be an object');
           }
           // Backend `PhotoCaptionParts` fields are `#[serde(default)]`: a missing part
           // defaults to false (unknown parts are dropped); a present non-boolean
@@ -4520,18 +4549,28 @@ export function installBrowserPreviewMocksIfNeeded(): void {
   // Minimal event bus (instead of mockIPC's `shouldMockEvents`, whose unlisten
   // leaves stale handler ids behind and logs "Couldn't find callback id").
   const eventHandlers = new Map<string, number[]>();
+  /** Guarded `console.error`: a logging failure (or a throwing spy/console)
+   *  must never break dispatch isolation below. */
+  const safeConsoleError = (...args: unknown[]): void => {
+    try { console.error(...args); } catch { /* logging never breaks dispatch */ }
+  };
   const dispatch = (event: string, payload: unknown) => {
     // Per-handler isolation: one listener throwing (including a hostile
     // `runCallback`) must not abort delivery to the remaining listeners —
     // and must never reject back into the emitting command (a
     // `settings_update` that already persisted would otherwise reject its
-    // invoke because a listener threw on the emit that follows it).
+    // invoke because a listener threw on the emit that follows it). The
+    // failure is LOGGED (guarded), never swallowed silently: tests and
+    // devtools can see which listener failed while the rest still receive
+    // the event.
     for (const id of [...(eventHandlers.get(event) ?? [])]) {
       try {
         const internals = (window as unknown as { __TAURI_INTERNALS__: { runCallback: (id: number, data: unknown) => void } })
           .__TAURI_INTERNALS__;
         internals.runCallback(id, { event, id, payload });
-      } catch { /* one bad listener never blocks the rest or the emitter */ }
+      } catch (error) {
+        safeConsoleError(`[mockTauri] listener for "${event}" threw`, error);
+      }
     }
   };
 

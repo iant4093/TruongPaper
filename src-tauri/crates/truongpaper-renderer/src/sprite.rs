@@ -77,22 +77,54 @@ impl SpriteSheet {
                 // the same way: clamping it to the boundary left a
                 // degenerate rect on the texture edge — a one-texel
                 // streak sampled along the whole quad edge.
-                let corners_x = [
-                    origin_raw.x,
-                    (origin_raw + v_axis_raw).x,
-                    (origin_raw + u_axis_raw).x,
-                    (origin_raw + v_axis_raw + u_axis_raw).x,
+                let corners = [
+                    origin_raw,
+                    origin_raw + v_axis_raw,
+                    origin_raw + u_axis_raw,
+                    origin_raw + v_axis_raw + u_axis_raw,
                 ];
-                let corners_y = [
-                    origin_raw.y,
-                    (origin_raw + v_axis_raw).y,
-                    (origin_raw + u_axis_raw).y,
-                    (origin_raw + v_axis_raw + u_axis_raw).y,
-                ];
-                let wholly_outside = corners_x.iter().copied().fold(f32::MIN, f32::max) <= 0.0
-                    || corners_x.iter().copied().fold(f32::MAX, f32::min) >= bounds.x
-                    || corners_y.iter().copied().fold(f32::MIN, f32::max) <= 0.0
-                    || corners_y.iter().copied().fold(f32::MAX, f32::min) >= bounds.y;
+                // Separating-axis test of the frame parallelogram vs the
+                // texture rect: separated on ANY axis (x, y, or either
+                // edge normal) means wholly outside — the diagonal case
+                // (a sliver past a texture corner whose bounding box
+                // still overlaps the texture) slipped the old axis-only
+                // folds and streaked along the edge. Touching counts as
+                // outside (zero-area intersection), mirroring the folds.
+                let wholly_outside = {
+                    let rect_corners = [
+                        Vec2::ZERO,
+                        Vec2::new(bounds.x, 0.0),
+                        Vec2::new(0.0, bounds.y),
+                        bounds,
+                    ];
+                    let mut outside = false;
+                    for axis in [
+                        Vec2::X,
+                        Vec2::Y,
+                        Vec2::new(-u_axis_raw.y, u_axis_raw.x),
+                        Vec2::new(-v_axis_raw.x, v_axis_raw.y),
+                    ] {
+                        if axis == Vec2::ZERO {
+                            continue;
+                        }
+                        let proj = |p: Vec2| p.x * axis.x + p.y * axis.y;
+                        let q_min = corners.iter().map(|&c| proj(c)).fold(f32::MAX, f32::min);
+                        let q_max = corners.iter().map(|&c| proj(c)).fold(f32::MIN, f32::max);
+                        let r_min = rect_corners
+                            .iter()
+                            .map(|&c| proj(c))
+                            .fold(f32::MAX, f32::min);
+                        let r_max = rect_corners
+                            .iter()
+                            .map(|&c| proj(c))
+                            .fold(f32::MIN, f32::max);
+                        if q_max <= r_min || r_max <= q_min {
+                            outside = true;
+                            break;
+                        }
+                    }
+                    outside
+                };
                 let (origin, u_axis, v_axis) =
                     if wholly_outside || (u_axis_raw == Vec2::ZERO && v_axis_raw == Vec2::ZERO) {
                         (Vec2::ZERO, Vec2::ZERO, Vec2::ZERO)
@@ -597,6 +629,41 @@ mod tests {
         assert_eq!(at_10, [1.0, 0.5]);
         let at_11 = s.map_uv(0, [1.0, 1.0]);
         assert!(at_11[0] >= 0.0 && at_11[0] <= 1.0 && at_11[1] >= 0.0 && at_11[1] <= 1.0);
+    }
+
+    #[test]
+    fn round40_wholly_outside_diagonal_frame_collapses() {
+        // Parallelogram past the texture's top-right corner along the
+        // `x - y = 270 > 256` diagonal: its bounding box overlaps the
+        // 256x256 texture, but the rect itself is wholly outside, so it
+        // collapses zero-area instead of streaking along the edge.
+        let sliver = TexFrameInfo {
+            image_id: 0,
+            frametime: 1.0,
+            x: 250.0,
+            y: -20.0,
+            width: 100.0,
+            width_y: 100.0,
+            height_x: -20.0,
+            height: -20.0,
+        };
+        let s = SpriteSheet::new(&[sliver, frame(0.0, 0.0, 4.0, 4.0, 1.0)], 256, 256).unwrap();
+        let (rot, tr) = s.frame_uniforms(0);
+        assert_eq!(
+            rot,
+            Vec4::ZERO,
+            "diagonal wholly-outside frame must collapse"
+        );
+        assert_eq!(tr, Vec2::ZERO);
+        // Axis-wholly-outside still collapses the same way.
+        let right = TexFrameInfo {
+            x: 300.0,
+            ..frame(0.0, 0.0, 8.0, 8.0, 1.0)
+        };
+        let s = SpriteSheet::new(&[right, frame(0.0, 0.0, 4.0, 4.0, 1.0)], 256, 256).unwrap();
+        let (rot, tr) = s.frame_uniforms(0);
+        assert_eq!(rot, Vec4::ZERO);
+        assert_eq!(tr, Vec2::ZERO);
     }
 
     #[test]

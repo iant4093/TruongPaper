@@ -821,9 +821,21 @@ export const PlaylistsView: React.FC<{
   // a null/stale-playlist stash is that derived seed (no recorded changes).
   const draftDirty = ((): boolean => {
     if (!draft || !draftOriginal) return false;
-    if (JSON.stringify(draft) !== JSON.stringify(draftOriginal)) return true;
+    // Guarded stringify (a circular/throwing-getter draft must never throw
+    // out of render): an unstringifiable side can never read as unchanged,
+    // so it counts dirty (the safe direction: discard prompts still fire).
+    const draftJson = safeJsonStringify(draft);
+    const originalJson = safeJsonStringify(draftOriginal);
+    if (draftJson === undefined || originalJson === undefined) return true;
+    if (draftJson !== originalJson) return true;
     if (!draftStash || draftStash.playlistId !== draftOriginal.playlistId) return false;
-    const derivedPhotosExplicit = draftOriginal.items.some((i) => i.kind === 'photo_api_draw') || draftOriginal.mode === 'mixed';
+    // Guarded items access: a non-array/malformed items list cannot prove
+    // the stash clean against a derived seed, so it reads dirty (with a
+    // stash present) instead of throwing `.some`/`.filter` in render.
+    const originalItems: unknown = draftOriginal.items;
+    if (!Array.isArray(originalItems)) return true;
+    const itemKind = (i: unknown): unknown => { try { return (i as { kind?: unknown } | null)?.kind; } catch { return undefined; } };
+    const derivedPhotosExplicit = originalItems.some((i) => itemKind(i) === 'photo_api_draw') || draftOriginal.mode === 'mixed';
     // Normalize a lone synthetic fallback draw out of BOTH sides: going
     // workshop_only -> mixed inserts one forced draw (no real pick), and
     // returning mixed -> workshop_only captures that draw into the stash
@@ -834,19 +846,25 @@ export const PlaylistsView: React.FC<{
     // An explicit-zero stash ([] / explicit) stays distinct from the
     // normalized lone draw ([] / not explicit).
     const norm = (workshop: Playlist['items'], photos: Playlist['items'], photosExplicit: boolean | undefined) => {
-      const loneDraw = photos.length === 1 && photos[0].kind === 'photo_api_draw';
-      return JSON.stringify({
-        workshop,
-        photos: loneDraw ? [] : photos,
+      // Non-array stash lists read as empty (never throw on `.length`/
+      // index reads in render); stringify guarded like the draft compare.
+      const safeWorkshop = Array.isArray(workshop) ? workshop : [];
+      const safePhotos = Array.isArray(photos) ? photos : [];
+      const loneDraw = safePhotos.length === 1 && itemKind(safePhotos[0]) === 'photo_api_draw';
+      return safeJsonStringify({
+        workshop: safeWorkshop,
+        photos: loneDraw ? [] : safePhotos,
         photosExplicit: loneDraw ? false : (photosExplicit ?? derivedPhotosExplicit),
       });
     };
-    return norm(draftStash.workshop ?? [], draftStash.photos ?? [], draftStash.photosExplicit)
-      !== norm(
-        draftOriginal.items.filter((i) => i.kind === 'workshop'),
-        draftOriginal.items.filter((i) => i.kind === 'photo_api_draw'),
-        derivedPhotosExplicit,
-      );
+    const stashNorm = norm(draftStash.workshop ?? [], draftStash.photos ?? [], draftStash.photosExplicit);
+    const derivedNorm = norm(
+      originalItems.filter((i) => itemKind(i) === 'workshop') as Playlist['items'],
+      originalItems.filter((i) => itemKind(i) === 'photo_api_draw') as Playlist['items'],
+      derivedPhotosExplicit,
+    );
+    // An unstringifiable side can never prove the stash clean: dirty.
+    return stashNorm === undefined || derivedNorm === undefined || stashNorm !== derivedNorm;
   })();
   const confirmDiscardDraft = () =>
     confirmAction('Discard unsaved changes?', 'Discard changes', 'Your edits to this playlist will be lost.');
@@ -931,6 +949,11 @@ export const PlaylistsView: React.FC<{
   const saveDraft = async () => {
     // Mutual exclusion with an import/delete: neither may write while another runs.
     if (!draft || anyPlaylistsBusy()) return;
+    // Live load gate (edit/delete parity): saving from a stale/unloaded/
+    // failed list would overwrite backend changes the snapshot never saw.
+    // The Save button is disabled in this state too; the live recheck
+    // covers a dispatched click on it.
+    if (!playlistsLoadGateOk()) return;
     // Reconcile with the store first: the same playlist may have been edited in the
     // details drawer (or elsewhere) since this draft was opened. If the store copy no
     // longer matches the draft's base, refresh the draft from the store and abort —
@@ -964,6 +987,10 @@ export const PlaylistsView: React.FC<{
       toast.error(new Error('This playlist was deleted elsewhere, so this draft was closed instead of being saved again. Your unsaved edits were not saved.'), 'Playlist deleted elsewhere');
       return;
     }
+    // Post-reconcile load-gate recheck (the edit/delete post-confirm
+    // mirror): a refresh failing while this save was being prepared
+    // must stop the stale draft from proceeding to the write.
+    if (!playlistsLoadGateOk()) return;
     const draftAtStart = draft;
     setSavingDraft(true);
     try {
@@ -1313,14 +1340,23 @@ export const PlaylistsView: React.FC<{
    *  restore that should simply have proceeded (or skipped cleanly). */
   const presetNameAlreadySaved = (wallpaperId: string, name: string): boolean => {
     try {
+      // Trim BOTH sides (Rust trim, guarded): the stored name may carry
+      // surrounding whitespace the trimmed import name does not, and an
+      // exact-string compare would then restore a duplicate preset.
+      let targetName: unknown = name;
+      try { targetName = typeof name === 'string' ? rustTrim(name) : name; } catch { targetName = name; }
       const lists = useAppStore.getState().presetsByWallpaper as unknown;
       if (!lists || typeof lists !== 'object') return false;
       const list = (lists as Record<string, unknown>)[wallpaperId];
       if (!Array.isArray(list)) return false;
       return list.some((entry) => {
         try {
-          return !!entry && typeof entry === 'object'
-            && (entry as { name?: unknown }).name === name;
+          if (!entry || typeof entry !== 'object') return false;
+          const entryName = (entry as { name?: unknown }).name;
+          if (typeof entryName !== 'string') return false;
+          let trimmedEntryName: string;
+          try { trimmedEntryName = rustTrim(entryName); } catch { return false; }
+          return trimmedEntryName === targetName;
         } catch { return false; }
       });
     } catch { return false; }
@@ -2154,7 +2190,7 @@ export const PlaylistsView: React.FC<{
               type="button"
               ref={draftSaveBtnRef}
               className="button button-primary"
-              disabled={!playlistIsValid(draft) || savingDraft || importingPlaylists || deletingPlaylist}
+              disabled={!playlistsLoaded || loadFailed || !playlistIsValid(draft) || savingDraft || importingPlaylists || deletingPlaylist}
               onFocus={() => { draftSaveHadFocusRef.current = true; }}
               onBlur={(event) => {
                 if (draftBusyRenderRef.current) return;

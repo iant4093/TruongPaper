@@ -4,7 +4,7 @@ import { expect, it, vi } from 'vitest';
 
 const stage = readFileSync(new URL('../src-tauri/src/wallpaper-stage.js', import.meta.url), 'utf8');
 
-function page(opts: { nullRootAtLoad?: boolean; reducedMotion?: boolean; computedOpacity?: string; computedOpacityThrows?: boolean; throwingStyleGetter?: boolean; throwingDisplaySetter?: boolean; throwingDisplayGetter?: boolean; throwingDisabledSetter?: boolean; throwingDisabledGetter?: boolean; rafThrowsOnce?: boolean; timerThrows?: boolean; throwingEventConstructor?: boolean; throwingHrefSetter?: boolean } = {}) {
+function page(opts: { nullRootAtLoad?: boolean; reducedMotion?: boolean; computedOpacity?: string; computedOpacityThrows?: boolean; throwingStyleGetter?: boolean; throwingDisplaySetter?: boolean; throwingDisplayGetter?: boolean; throwingDisabledSetter?: boolean; throwingDisabledGetter?: boolean; rafThrowsOnce?: boolean; timerThrows?: boolean; throwingEventConstructor?: boolean; throwingHrefSetter?: boolean; parentMode?: 'absent' | 'self' | 'other' | 'throwing'; coverParentRig?: boolean } = {}) {
   // Stateful cover presence (round-28 #3): the conceal CSS zeroes the
   // root's opacity while the cover is appended AND ACTIVE, so a
   // faithful getComputedStyle fake must return 0 in exactly that
@@ -128,6 +128,37 @@ function page(opts: { nullRootAtLoad?: boolean; reducedMotion?: boolean; compute
       return true;
     },
   };
+  // Round-40 #27: top-frame gate rig — `window.parent` shape at eval:
+  // 'absent' (default: no parent info → treated as top frame),
+  // 'self' (parent === window: top frame), 'other' (parent !== window:
+  // subframe), 'throwing' (cross-origin-feeling throwing getter →
+  // fail-safe subframe skip). Set BEFORE runInNewContext below.
+  if (opts.parentMode === 'self') {
+    win.parent = win;
+  } else if (opts.parentMode === 'other') {
+    win.parent = {};
+  } else if (opts.parentMode === 'throwing') {
+    Object.defineProperty(win, 'parent', {
+      configurable: true,
+      get: () => { throw new Error('parent access exploded (cross-origin)'); },
+    });
+  }
+  // Round-40 #28: cover re-append rig — a fake PARENT for the cover
+  // carrying parentNode/nextSibling + insertBefore (which re-appends:
+  // flips the covered state back on, like a real DOM insertion).
+  const coverNextSibling = { marker: 'next-sibling-40' };
+  const coverParentInsertBefore = vi.fn((el: unknown, _ref: unknown) => {
+    if (el === cover) coverAppended = true;
+    return el;
+  });
+  const coverParent = {
+    insertBefore: coverParentInsertBefore,
+    append: vi.fn((el: unknown) => { if (el === cover) coverAppended = true; }),
+  };
+  if (opts.coverParentRig) {
+    (cover as unknown as Record<string, unknown>).parentNode = coverParent;
+    (cover as unknown as Record<string, unknown>).nextSibling = coverNextSibling;
+  }
   // Recorded createElement tags: a tag-ignoring fake let a wrong-tag cover
   // (anything but the <style> the conceal CSS needs) pass silently.
   const createdTags: string[] = [];
@@ -208,7 +239,7 @@ function page(opts: { nullRootAtLoad?: boolean; reducedMotion?: boolean; compute
   const signalReady = win.__truongpaper_signal_ready as (() => void) | undefined;
   const stepRaf = () => { const cb = rafQueue.shift(); if (cb) cb(0); };
   const fireTimers = () => { for (const timer of timers.splice(0)) timer.cb(); };
-  return { cover, root, win, document, matchMedia, getComputedStyle, dispatched, reveal, observers, rafQueue, timers, signalReady, stepRaf, fireTimers, createdTags, disabledDuringReads, displayDuringReads, disabledSets, clockFaults, eventFaults, hrefFaults, readyHrefSets: () => hrefSets };
+  return { cover, root, win, document, matchMedia, getComputedStyle, dispatched, reveal, observers, rafQueue, timers, signalReady, stepRaf, fireTimers, createdTags, disabledDuringReads, displayDuringReads, disabledSets, clockFaults, eventFaults, hrefFaults, readyHrefSets: () => hrefSets, coverParent, coverParentInsertBefore, coverNextSibling };
 }
 
 it('round-26: normal load conceals IMMEDIATELY (cover appended before any reveal) as a <style> carrying the opacity CSS', () => {
@@ -934,4 +965,138 @@ it('round-34: ready handshake — a THROWING location.href setter does not consu
   p.signalReady!();
   p.stepRaf();
   expect(p.readyHrefSets()).toBe(2);
+});
+
+it('round-40 #27: top-frame gate — parent===window proceeds to conceal; parent!==window skips conceal (incl. the null-root observer); throwing parent getter fail-safe skips; absent parent treated as top', () => {
+  // parent === window (top frame): conceal proceeds exactly like the
+  // legacy absent-parent shape.
+  const top = page({ parentMode: 'self' });
+  expect(top.root.append).toHaveBeenCalledTimes(1);
+  expect(top.root.append).toHaveBeenCalledWith(top.cover);
+  expect(top.observers).toHaveLength(0);
+
+  // parent !== window (subframe): NO conceal append — the host reveals
+  // only the top document, so a concealed subframe would stay at
+  // opacity 0 forever. Reveal still runs harmlessly (its remove is a
+  // no-op on the never-appended cover; the dispatch still lands).
+  const sub = page({ parentMode: 'other' });
+  expect(sub.root.append).not.toHaveBeenCalled();
+  expect(sub.observers).toHaveLength(0);
+  sub.reveal();
+  expect(sub.dispatched).toEqual(['truongpaper:revealed']);
+
+  // Subframe + null root at load: the conceal-retry observer is ALSO
+  // gated (registering it in a subframe would conceal the subframe
+  // when <html> arrives — the forever-hidden bug the gate exists for).
+  const subNull = page({ parentMode: 'other', nullRootAtLoad: true });
+  expect(subNull.root.append).not.toHaveBeenCalled();
+  expect(subNull.observers).toHaveLength(0);
+
+  // Throwing parent getter (cross-origin-feeling access): eval must
+  // NOT throw, and the fail-safe is the subframe skip (never risk an
+  // unrevealed forever-hidden frame) — again incl. no observer.
+  const throwing = page({ parentMode: 'throwing', nullRootAtLoad: true });
+  expect(throwing.root.append).not.toHaveBeenCalled();
+  expect(throwing.observers).toHaveLength(0);
+  const throwingRoot = page({ parentMode: 'throwing' });
+  expect(throwingRoot.root.append).not.toHaveBeenCalled();
+
+  // Absent parent (the pre-gate fake shape every leg above relies on):
+  // cannot prove a subframe, so it is treated as top and conceals.
+  const absent = page({ parentMode: 'absent' });
+  expect(absent.root.append).toHaveBeenCalledTimes(1);
+});
+
+it('round-40 #28: cover RE-APPEND on dispatch throw — captured parent insertBefore(cover, nextSibling) restores concealment for the retry', () => {
+  const p = page({ coverParentRig: true });
+  p.cover.style.display = 'block'; // non-default prior (restore pin)
+  const origDispatch = p.win.dispatchEvent as (event: { type: string }) => boolean;
+  let armed = true;
+  p.win.dispatchEvent = ((event: { type: string }) => {
+    if (armed) { armed = false; throw new Error('dispatch exploded'); }
+    return origDispatch(event);
+  }) as never;
+  expect(() => p.reveal()).toThrow(/dispatch exploded/);
+  expect(p.dispatched).toEqual([]);
+  // The cover removal LANDED before the throwing dispatch, so the
+  // catch must RE-APPEND it at the captured position — via the
+  // captured parentNode's insertBefore with the captured nextSibling,
+  // NOT a blind root append.
+  expect(p.coverParentInsertBefore).toHaveBeenCalledTimes(1);
+  expect(p.coverParentInsertBefore).toHaveBeenCalledWith(p.cover, p.coverNextSibling);
+  expect(p.coverParent.append).not.toHaveBeenCalled();
+  // Concealed-for-retry state actually restored: display/disabled back
+  // to priors AND the cover present again (covered read = opacity 0).
+  expect(p.cover.style.display).toBe('block');
+  expect(p.cover.disabled).toBe(false);
+  expect(p.getComputedStyle(p.root)).toEqual({ opacity: '0' });
+  // Heal + retry: whole reveal re-runs, remove lands again, dispatch
+  // succeeds once, and NO further re-append happens on success.
+  p.reveal();
+  expect(p.cover.remove).toHaveBeenCalledTimes(2);
+  expect(p.coverParentInsertBefore).toHaveBeenCalledTimes(1);
+  expect(p.dispatched).toEqual(['truongpaper:revealed']);
+});
+
+it('round-40 #28: cover re-append FALLBACK — no captured parent: root.append restores concealment on dispatch throw', () => {
+  const p = page();
+  expect(p.root.append).toHaveBeenCalledTimes(1); // conceal only
+  const origDispatch = p.win.dispatchEvent as (event: { type: string }) => boolean;
+  let armed = true;
+  p.win.dispatchEvent = ((event: { type: string }) => {
+    if (armed) { armed = false; throw new Error('dispatch exploded'); }
+    return origDispatch(event);
+  }) as never;
+  expect(() => p.reveal()).toThrow(/dispatch exploded/);
+  // Fallback leg (no parentNode/nextSibling on this fake): re-appended
+  // to the reveal root — concealed again for the host retry.
+  expect(p.root.append).toHaveBeenCalledTimes(2);
+  expect(p.root.append).toHaveBeenLastCalledWith(p.cover);
+  expect(p.getComputedStyle(p.root)).toEqual({ opacity: '0' });
+  p.reveal();
+  expect(p.dispatched).toEqual(['truongpaper:revealed']);
+  expect(p.root.append).toHaveBeenCalledTimes(2); // success path appends nothing
+});
+
+it('round-40 #28: cover.remove() THROWING → NO re-append (removal never landed; a double-append would duplicate the cover)', () => {
+  const p = page({ coverParentRig: true });
+  p.cover.style.display = 'block';
+  p.cover.remove.mockImplementationOnce(() => { throw new Error('remove exploded'); });
+  expect(() => p.reveal()).toThrow(/remove exploded/);
+  // coverRemoved stayed false (the remove itself threw), so the catch
+  // must NOT re-append: insertBefore untouched, root append still the
+  // single conceal call — and the cover never left, so still covered.
+  expect(p.coverParentInsertBefore).not.toHaveBeenCalled();
+  expect(p.root.append).toHaveBeenCalledTimes(1);
+  expect(p.cover.style.display).toBe('block');
+  expect(p.cover.disabled).toBe(false);
+  expect(p.getComputedStyle(p.root)).toEqual({ opacity: '0' });
+  expect(p.dispatched).toEqual([]);
+  // Retry succeeds whole; still no re-append on the success path.
+  p.reveal();
+  expect(p.cover.remove).toHaveBeenCalledTimes(2);
+  expect(p.coverParentInsertBefore).not.toHaveBeenCalled();
+  expect(p.dispatched).toEqual(['truongpaper:revealed']);
+});
+
+it('round-40 #28: cover re-append when the captured parent insertBefore THROWS → root.append fallback still restores concealment (original dispatch error propagates)', () => {
+  const p = page({ coverParentRig: true });
+  const origDispatch = p.win.dispatchEvent as (event: { type: string }) => boolean;
+  let armed = true;
+  p.win.dispatchEvent = ((event: { type: string }) => {
+    if (armed) { armed = false; throw new Error('dispatch exploded'); }
+    return origDispatch(event);
+  }) as never;
+  p.coverParentInsertBefore.mockImplementationOnce(() => { throw new Error('insertBefore exploded'); });
+  // The DISPATCH error is the one that propagates (the re-append's own
+  // throw is contained by its fallback), and concealment is restored
+  // via the root-append fallback leg.
+  expect(() => p.reveal()).toThrow(/dispatch exploded/);
+  expect(p.coverParentInsertBefore).toHaveBeenCalledTimes(1);
+  expect(p.root.append).toHaveBeenCalledTimes(2); // conceal + fallback re-append
+  expect(p.root.append).toHaveBeenLastCalledWith(p.cover);
+  expect(p.getComputedStyle(p.root)).toEqual({ opacity: '0' });
+  expect(p.dispatched).toEqual([]);
+  p.reveal();
+  expect(p.dispatched).toEqual(['truongpaper:revealed']);
 });

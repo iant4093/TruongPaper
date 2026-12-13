@@ -95,6 +95,17 @@ pub const MAX_DECODED_PLAN_BYTES: u64 = 512 * 1024 * 1024;
 /// `f32` x2, regardless of the container's channel count).
 const DECODED_FRAME_BYTES: u64 = 8;
 
+/// Largest accepted WAV `block_align` (fmt gate in
+/// `wav_any_fmt_zero_rate`). The field is a `u16`, so symphonia's
+/// packetizer can allocate up to 1152 × block_align (~75 MiB at the
+/// u16 max) per packet; every format symphonia's riff reader supports
+/// (PCM/float frames ≤ 32ch × 8 B, ADPCM blocks) sits far below this.
+const MAX_WAV_BLOCK_ALIGN: u16 = 16_384;
+/// Symphonia riff `MAX_FRAMES_PER_PACKET`: the packetizer reads at most
+/// this many frames' worth of blocks into one packet buffer
+/// (`1152 × block_align` bytes for non-block formats).
+const RIFF_MAX_FRAMES_PER_PACKET: u64 = 1152;
+
 fn le32(b: &[u8]) -> u32 {
     u32::from_le_bytes([b[0], b[1], b[2], b[3]])
 }
@@ -346,6 +357,19 @@ fn wav_any_fmt_zero_rate(bytes: &[u8]) -> bool {
             }
             if let Some(rate) = bytes.get(pos + 12..pos + 16) {
                 if le32(rate) == 0 {
+                    return true;
+                }
+            }
+            // Block-align sanity gate (fmt-data offset 12): symphonia's
+            // packetizer allocates up to 1152 × block_align per packet
+            // (see `wav_decoded_bound`, which charges that packet buffer
+            // in the decoded bound); an align past the sane bound is
+            // refused pre-probe outright instead of relying on the
+            // charge alone. (The u16 field caps at 65535, so a 64 KiB
+            // gate would never fire; 16 KiB is far above every format
+            // symphonia's riff reader supports.)
+            if let Some(align) = bytes.get(pos + 8 + 12..pos + 8 + 14) {
+                if le16(align) > MAX_WAV_BLOCK_ALIGN {
                     return true;
                 }
             }
@@ -691,15 +715,19 @@ fn wav_decoded_bound(bytes: &[u8]) -> Option<u64> {
                     // otherwise halve the frame count / bound).
                     // WAVE_FORMAT_EXTENSIBLE (0xFFFE) with an A-law/µ-law
                     // SubFormat GUID (the GUID's first field, at fmt-data
-                    // offset 24, is the subtype tag 6/7) decodes the same
-                    // way in symphonia — 1 byte/channel — so the subtype
-                    // must be consulted here too, not just the outer tag.
-                    // (The remaining GUID tail bytes are not re-validated:
-                    // honouring a claimed 6/7 subtype only ever RAISES
-                    // the frame count, the safe direction for a bound.)
+                    // offset 24, is the KSDATAFORMAT subtype Data1:
+                    // symphonia's riff reader matches A-law = 6 and
+                    // µ-law = 4 — NOT the bare WAVE_FORMAT tags 6/7,
+                    // whose µ-law value 7 matches no GUID subtype there)
+                    // decodes the same way in symphonia — 1 byte/channel
+                    // — so the subtype must be consulted here too, not
+                    // just the outer tag. (The remaining GUID tail bytes
+                    // are not re-validated: honouring a claimed 4/6
+                    // subtype only ever RAISES the frame count, the safe
+                    // direction for a bound.)
                     let extensible_alaw_mulaw = audio_format == 0xFFFE
                         && chunk_len >= 40
-                        && matches!(data.get(24..28).map(le32), Some(6 | 7));
+                        && matches!(data.get(24..28).map(le32), Some(6 | 4));
                     let alaw_mulaw =
                         matches!(audio_format, 0x0006 | 0x0007) || extensible_alaw_mulaw;
                     if channels > 0 && (bits_per_sample > 0 || alaw_mulaw) {
@@ -747,7 +775,26 @@ fn wav_decoded_bound(bytes: &[u8]) -> Option<u64> {
                 } else {
                     avail / block_align
                 };
-                return Some(frames.saturating_mul(DECODED_FRAME_BYTES));
+                // Charge symphonia's packet buffer alongside the decoded
+                // frames: its riff packetizer reads up to
+                // `RIFF_MAX_FRAMES_PER_PACKET` blocks per packet
+                // (`1152 × block_align` bytes, uncharged until now — at
+                // the u16 max that is ~75 MiB of transient allocation
+                // beside the decoded output). The packet actually read
+                // can never exceed the available data bytes, so the
+                // charge is capped there.
+                let packet_charge = if block_align > 0 {
+                    RIFF_MAX_FRAMES_PER_PACKET
+                        .saturating_mul(block_align)
+                        .min(avail)
+                } else {
+                    0
+                };
+                return Some(
+                    frames
+                        .saturating_mul(DECODED_FRAME_BYTES)
+                        .saturating_add(packet_charge),
+                );
             }
             _ => {}
         }
@@ -1520,6 +1567,17 @@ struct OggPage {
     body_start: usize,
 }
 
+/// Most distinct stream serials one Ogg walk tracks in its per-serial
+/// maps (partials/idents/flags): a real sound is one stream (chained
+/// streams reuse serials), so thousands of distinct serials is a
+/// crafted multiplex meant to grow those maps without bound. Past the
+/// cap the walk fails closed (dangerous).
+const MAX_OGG_SERIALS: usize = 4096;
+/// Most spans kept in the CRC cache: past it, spans simply are not
+/// memoized (recomputed under the same byte budget on a revisit)
+/// instead of growing the cache without bound.
+const MAX_OGG_CRC_CACHE_ENTRIES: usize = 4096;
+
 /// Total CRC work budget for one Ogg page walk, plus a negative cache
 /// of already-CRC'd page spans. Without a budget, a crafted file with
 /// invalid `OggS` headers every ~282 bytes forces a fresh ~65 KiB CRC
@@ -1632,7 +1690,9 @@ fn ogg_next_valid_page_budgeted(
                 }
                 budget.remaining -= cost;
                 let ok = ogg_page_crc(bytes, cand, body_end) == stored;
-                budget.crc_cache.insert((cand, body_end), ok);
+                if budget.crc_cache.len() < MAX_OGG_CRC_CACHE_ENTRIES {
+                    budget.crc_cache.insert((cand, body_end), ok);
+                }
                 ok
             }
         };
@@ -1731,8 +1791,15 @@ fn ogg_metadata_lengths_dangerous(slice: &[u8]) -> bool {
     let mut flac_by_serial: std::collections::HashMap<u32, bool> = std::collections::HashMap::new();
     let mut first_by_serial: std::collections::HashMap<u32, bool> =
         std::collections::HashMap::new();
+    let mut serials_seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
     while let Some(page) = ogg_next_valid_page_budgeted(slice, &mut pos, &mut scan_budget) {
         let serial = page.serial;
+        if !serials_seen.contains(&serial) {
+            if serials_seen.len() >= MAX_OGG_SERIALS {
+                return true;
+            }
+            serials_seen.insert(serial);
+        }
         if page.flags & 0x02 != 0 {
             // BOS: a new (chained) stream starts here.
             flac_by_serial.insert(serial, false);
@@ -2193,8 +2260,15 @@ fn ogg_declared_zero_rate(bytes: &[u8]) -> bool {
     let mut partials: std::collections::HashMap<u32, Vec<u8>> = std::collections::HashMap::new();
     let mut abandon_by_serial: std::collections::HashMap<u32, bool> =
         std::collections::HashMap::new();
+    let mut serials_seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
     while let Some(page) = ogg_next_valid_page_budgeted(bytes, &mut pos, &mut scan_budget) {
         let serial = page.serial;
+        if !serials_seen.contains(&serial) {
+            if serials_seen.len() >= MAX_OGG_SERIALS {
+                return true;
+            }
+            serials_seen.insert(serial);
+        }
         if !page.continued {
             partials.insert(serial, Vec::new());
             abandon_by_serial.insert(serial, false);
@@ -2327,8 +2401,15 @@ fn ogg_any_setup_packet_dangerous(bytes: &[u8], max_alloc: u64) -> bool {
     let mut bos_ident_consumed_by_serial: std::collections::HashSet<u32> =
         std::collections::HashSet::new();
     let mut setup_packets = 0usize;
+    let mut serials_seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
     while let Some(page) = ogg_next_valid_page_budgeted(bytes, &mut pos, &mut scan_budget) {
         let serial = page.serial;
+        if !serials_seen.contains(&serial) {
+            if serials_seen.len() >= MAX_OGG_SERIALS {
+                return true;
+            }
+            serials_seen.insert(serial);
+        }
         let page_is_bos = page.flags & 0x02 != 0;
         if page_is_bos {
             // BOS: a new (chained) stream starts here. Drop any partial
@@ -3131,7 +3212,6 @@ fn ogg_decoded_bound(bytes: &[u8]) -> Option<u64> {
     // at least the format's minimum block output regardless of its
     // granule claims (see the floor charge below).
     let mut packet_count: u64 = 0;
-    let mut channels: u64 = 0;
     let mut is_opus = false;
     // Vorbis ident blocksize exponents (byte 28: low nibble bs0, high
     // nibble bs1): the smallest decodable block determines the
@@ -3168,7 +3248,6 @@ fn ogg_decoded_bound(bytes: &[u8]) -> Option<u64> {
             let body = &bytes[body_start..];
             if body.starts_with(b"\x01vorbis") && body.len() >= 16 {
                 sample_rate = u64::from(le32(&body[12..16]));
-                channels = u64::from(body[11]);
                 if body.len() >= 29 {
                     // Blocksize byte: exps 6..=13 are the valid ident
                     // range (bs0 <= bs1), so the smallest block is
@@ -3187,7 +3266,6 @@ fn ogg_decoded_bound(bytes: &[u8]) -> Option<u64> {
             } else if body.starts_with(b"OpusHead") && body.len() >= 16 {
                 let sr = u64::from(le32(&body[12..16]));
                 sample_rate = if sr == 0 { 48_000 } else { sr };
-                channels = u64::from(body[9]);
                 is_opus = true;
             }
         }
@@ -3213,7 +3291,10 @@ fn ogg_decoded_bound(bytes: &[u8]) -> Option<u64> {
     // short block up to 4096 for a 8192-sample minimum block, instead
     // of the old flat 32 that undercharged streams whose ident
     // declares only long blocks), Opus 2.5 ms (120 frames at 48 kHz) —
-    // times the channel count at 4 B/sample. Header packets
+    // at 8 B/frame regardless of channel count: the decoded-frame unit
+    // everywhere in this bound (and in kira's always-stereo `Frame`)
+    // is 8 B/frame, so a mono stream charged at channels×4 undercounted
+    // its floor by 2×. Header packets
     // (ident/comment/setup) are counted too; there are only a handful
     // per stream.
     let min_block_frames: u64 = if is_opus {
@@ -3239,8 +3320,7 @@ fn ogg_decoded_bound(bytes: &[u8]) -> Option<u64> {
     };
     let packet_floor = packet_count
         .saturating_mul(min_block_frames)
-        .saturating_mul(channels.max(1))
-        .saturating_mul(4);
+        .saturating_mul(DECODED_FRAME_BYTES);
     // Budget exhaustion is not a clean end-of-stream: a partial granule
     // scan is not a trusted bound — fail closed (`None` → cap at caller).
     if scan_budget.exhausted {
@@ -5200,24 +5280,31 @@ mod tests {
             b.extend(vec![0u8; data_len]);
             b
         }
-        // 4000 data bytes: 1000 spec frames * 8, whatever block_align lies.
+        // 4000 data bytes: 1000 spec frames * 8 (whatever block_align
+        // lies about the frame size), plus the packet-buffer charge
+        // min(1152 × block_align, data) — the packet buffer grows with
+        // the declared align even though the frame count does not.
         assert_eq!(
             decoded_size_bound(&wav_with_block_align(1024, 4000)),
-            1000 * 8,
+            1000 * 8 + 4000,
             "oversized block_align must not undercount emitted frames"
         );
         assert_eq!(
             decoded_size_bound(&wav_with_block_align(1, 4000)),
-            1000 * 8,
+            1000 * 8 + 1152,
             "undersized block_align must not overcount emitted frames"
         );
-        assert_eq!(decoded_size_bound(&wav_with_block_align(4, 4000)), 1000 * 8);
+        assert_eq!(
+            decoded_size_bound(&wav_with_block_align(4, 4000)),
+            1000 * 8 + 4000
+        );
     }
 
     #[test]
     fn decoded_bound_estimates_wav_mp3_and_flac_before_decode() {
-        // WAV: exact frames (8000) * 8 B/frame.
-        assert_eq!(decoded_size_bound(&wav_bytes(8000)), 8000 * 8);
+        // WAV: exact frames (8000) * 8 B/frame + the packet buffer
+        // (1152 × block_align 2 = 2304, capped by the data present).
+        assert_eq!(decoded_size_bound(&wav_bytes(8000)), 8000 * 8 + 2304);
         // A-law with a lying 16-bit declaration: symphonia codes
         // 1 byte/sample, so 8000 data bytes at 2 channels are 4000
         // frames (not 2000 at the declared 2 bytes/sample).
@@ -5239,17 +5326,22 @@ mod tests {
             alaw.extend_from_slice(&vec![0u8; 8000]);
             assert_eq!(
                 wav_decoded_bound(&alaw),
-                Some(4000 * DECODED_FRAME_BYTES),
+                // 4000 frames * 8 + packet buffer min(1152 × align 2, 8000).
+                Some(4000 * DECODED_FRAME_BYTES + 2304),
                 "tag {tag:#x} must use 1 byte/sample"
             );
         }
-        // WAVE_FORMAT_EXTENSIBLE with an A-law SubFormat GUID: the
-        // OUTER tag is 0xFFFE, but symphonia decodes the GUID subtype
-        // (6 = A-law) at 1 byte/sample like the bare tag, so 8000 data
-        // bytes at 2 channels are 4000 frames — not 2000 at the
-        // declared 16 bits/sample. The same file with a PCM GUID (1)
-        // keeps the declared 2 bytes/sample.
-        for (subtype, expected_frames) in [(6u32, 4000u64), (7, 4000), (1, 2000)] {
+        // WAVE_FORMAT_EXTENSIBLE with an A-law/µ-law SubFormat GUID:
+        // the OUTER tag is 0xFFFE, but symphonia decodes the GUID
+        // subtype (6 = A-law, 4 = µ-law) at 1 byte/sample like the
+        // bare tags, so 8000 data bytes at 2 channels are 4000 frames
+        // — not 2000 at the declared 16 bits/sample. The same file
+        // with a PCM GUID (1) keeps the declared 2 bytes/sample.
+        // Subtype Data1 values mirror symphonia's KSDATAFORMAT GUIDs:
+        // A-law = 6, µ-law = 4 (both 1 byte/sample); 7 is the bare
+        // WAVE_FORMAT_MULAW tag and matches NO extensible GUID subtype
+        // there, so it keeps the declared 16-bit frame size (2000).
+        for (subtype, expected_frames) in [(6u32, 4000u64), (4, 4000), (7, 2000), (1, 2000)] {
             let mut ext = Vec::new();
             ext.extend_from_slice(b"RIFF");
             ext.extend((4 + 8 + 40 + 8 + 8000u32).to_le_bytes());
@@ -5273,7 +5365,8 @@ mod tests {
             ext.extend_from_slice(&vec![0u8; 8000]);
             assert_eq!(
                 wav_decoded_bound(&ext),
-                Some(expected_frames * DECODED_FRAME_BYTES),
+                // Frames * 8 + packet buffer min(1152 × align 4, 8000) = 4608.
+                Some(expected_frames * DECODED_FRAME_BYTES + 4608),
                 "extensible subtype {subtype} spec frame"
             );
         }
@@ -5649,8 +5742,12 @@ mod tests {
         let mut body = ident.clone();
         body.extend_from_slice(&vec![0u8; 100]);
         let page = ogg_page_with_segments(&segments, &body, 0);
-        // 101 packets * 4096 frames * 2ch * 4 B/sample.
-        assert_eq!(ogg_decoded_bound(&page), Some(101 * 4096 * 2 * 4));
+        // 101 packets * 4096 frames * 8 B/frame (the stereo frame unit,
+        // charged regardless of the declared channel count).
+        assert_eq!(
+            ogg_decoded_bound(&page),
+            Some(101 * 4096 * DECODED_FRAME_BYTES)
+        );
 
         // OggFLAC: three constant-subframe-style frames whose headers
         // declare 4096 samples each (tiny payloads) must charge the
@@ -5908,7 +6005,8 @@ mod tests {
         assert!(declared_zero_sample_rate(&odd), "rate-0 fmt after odd LIST");
         // Same odd LIST with a normal-rate fmt: no false positive, and
         // the decoded bound still finds the data chunk (4 B / 2 B = 2
-        // frames * 8 B/frame = 16).
+        // frames * 8 B/frame = 16, plus the packet-buffer charge
+        // min(1152 × block_align, 4 data bytes) = 4).
         let ok_fmt = fmt_data(0x0001, 16, 16, 8000);
         let mut odd_ok = b"RIFF".to_vec();
         odd_ok.extend_from_slice(&0u32.to_le_bytes());
@@ -5920,7 +6018,7 @@ mod tests {
         let odd_ok_size = (odd_ok.len() - 8) as u32;
         odd_ok[4..8].copy_from_slice(&odd_ok_size.to_le_bytes());
         assert!(!declared_zero_sample_rate(&odd_ok));
-        assert_eq!(decoded_size_bound(&odd_ok), 16);
+        assert_eq!(decoded_size_bound(&odd_ok), 20);
     }
 
     #[test]

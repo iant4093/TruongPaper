@@ -2900,6 +2900,16 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
             }
             let is_heading = matches!(tag, "h1" | "h2" | "h3" | "h4" | "h5" | "h6");
             let rpos_fresh = |counts: &NameIndex, name: &str| counts.rposition_from(name, base);
+            // In-select pop-through stop (mirrors `pop_through_html_ancestor`'s
+            // `select_blocked` for ancestors below a foreign root): an end
+            // tag naming an element BELOW an open `select` must not pop
+            // through the select (`</select>` itself is exempt). Callers
+            // that reach this handler without the ordinary-stack in-select
+            // end gate (the foreign breakout `</p>` fallback, the template
+            // twins) rely on this check to keep the select open.
+            let select_blocked = |counts: &NameIndex, pos: usize| {
+                tag != "select" && rpos_fresh(counts, "select").is_some_and(|sel_pos| sel_pos > pos)
+            };
             // `td`/`th` join via the in-cell rule (table scope, pop
             // through SPECIAL elements), not the any-other walk below.
             if SPECIFIC.contains(&tag) || is_heading || tag == "dt" || matches!(tag, "td" | "th") {
@@ -2915,7 +2925,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                         .filter_map(|h| rpos_fresh(counts, h))
                         .max();
                     let Some(pos) = pos else { return false };
-                    if scope_blocked(counts, pos) {
+                    if scope_blocked(counts, pos) || select_blocked(counts, pos) {
                         return false;
                     }
                     html_ancestor_pop_implied(stack, counts, seqs, base, None);
@@ -2935,7 +2945,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                 let Some(pos) = rpos_fresh(counts, tag) else {
                     return false;
                 };
-                if scope_blocked(counts, pos) {
+                if scope_blocked(counts, pos) || select_blocked(counts, pos) {
                     return false;
                 }
                 let exclude = if matches!(tag, "li" | "dd" | "dt" | "p" | "button") {
@@ -2963,9 +2973,10 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
             let Some(pos) = rpos_fresh(counts, tag) else {
                 return false;
             };
-            if special
-                .iter()
-                .any(|name| counts.rposition_from(name, pos + 1).is_some())
+            if select_blocked(counts, pos)
+                || special
+                    .iter()
+                    .any(|name| counts.rposition_from(name, pos + 1).is_some())
             {
                 return false;
             }
@@ -4008,7 +4019,34 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                                 && !(cur_kind == 2
                                                     && (tname == "mglyph"
                                                         || tname == "malignmark")));
-                                        if html_inserted {
+                                        // In-select mode inside foreign
+                                        // content in the template (mirror
+                                        // of the main scanner's foreign
+                                        // gate): most start tags are
+                                        // ignored outright (no HTML
+                                        // insertion, no foreign element,
+                                        // no breakout pop, no raw-text
+                                        // entry) while a `select` is open
+                                        // in this segment; the
+                                        // select-content and
+                                        // select-popping starters still
+                                        // process normally.
+                                        let in_select_ignored_tpl = foreign_html_stack
+                                            .seg_has(foreign_stack.len(), "select")
+                                            && !matches!(
+                                                tname.as_str(),
+                                                "html"
+                                                    | "option"
+                                                    | "optgroup"
+                                                    | "hr"
+                                                    | "script"
+                                                    | "template"
+                                                    | "textarea"
+                                                    | "input"
+                                                    | "keygen"
+                                                    | "select"
+                                            );
+                                        if html_inserted && !in_select_ignored_tpl {
                                             // Breakout pop + start-tag
                                             // auto-close (mirrors the main
                                             // scanner): a breakout pops plain
@@ -4085,7 +4123,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                                     );
                                                 }
                                             }
-                                        } else if !self_closing {
+                                        } else if !in_select_ignored_tpl && !self_closing {
                                             // FIRST `encoding` attribute only
                                             // (the tokenizer drops duplicates):
                                             // a later HTML encoding cannot
@@ -4148,7 +4186,33 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                             | "noscript"
                                             | "plaintext"
                                     ) {
-                                        template_nested = tname;
+                                        // In-select mode inside the template
+                                        // (mirror of the main scanner's raw
+                                        // entry): raw-text/RCDATA/plaintext
+                                        // starters are ignored while a
+                                        // `select` opened inside this
+                                        // template is open — no nested
+                                        // raw-text state — except the
+                                        // select-popping `textarea`, which
+                                        // pops through the select first and
+                                        // is then processed as RCDATA.
+                                        let raw_anc_base =
+                                            template_html_base.min(html_ancestor_stack.len());
+                                        let raw_in_select = html_ancestor_counts
+                                            .rposition_from("select", raw_anc_base)
+                                            .is_some();
+                                        if raw_in_select && tname == "textarea" {
+                                            html_ancestor_close_in(
+                                                &mut html_ancestor_stack,
+                                                &mut html_ancestor_counts,
+                                                &mut html_ancestor_seqs,
+                                                raw_anc_base,
+                                                "select",
+                                            );
+                                            template_nested = tname;
+                                        } else if !raw_in_select {
+                                            template_nested = tname;
+                                        }
                                     } else {
                                         // Ordinary HTML ancestor inside the
                                         // template (mirror of the main
@@ -4169,12 +4233,27 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                         // tags other than the select-content
                                         // tags are ignored while a `select`
                                         // opened inside this template is open.
+                                        // The allowed list mirrors the main
+                                        // scanner's foreign gate, including
+                                        // the select-popping starters
+                                        // (`input`/`keygen`/`textarea` pop
+                                        // the select in the auto-close below
+                                        // and are then processed).
                                         let in_select_ignored = html_ancestor_counts
                                             .rposition_from("select", anc_base)
                                             .is_some()
                                             && !matches!(
                                                 eff_name,
-                                                "option" | "optgroup" | "select"
+                                                "html"
+                                                    | "option"
+                                                    | "optgroup"
+                                                    | "hr"
+                                                    | "script"
+                                                    | "template"
+                                                    | "textarea"
+                                                    | "input"
+                                                    | "keygen"
+                                                    | "select"
                                             );
                                         let should_push = !in_select_ignored
                                             && html_ancestor_auto_close(
@@ -4475,7 +4554,15 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                         i += 7;
                         continue;
                     }
-                    if foreign_stack.is_empty() && end_tag_at(i, b"<style") {
+                    // `<style>` is not a select-content token: while a
+                    // `select` opened inside this template is open it is
+                    // ignored and must not enter nested raw-text state
+                    // (the `<script>`/`<template>` recognitions above and
+                    // below ARE select-content tokens and still fire).
+                    let style_in_select = html_ancestor_counts
+                        .rposition_from("select", template_html_base.min(html_ancestor_stack.len()))
+                        .is_some();
+                    if foreign_stack.is_empty() && !style_in_select && end_tag_at(i, b"<style") {
                         template_nested = "style".to_string();
                         i += 6;
                         continue;
@@ -5095,14 +5182,31 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                         // than the select-content tags are ignored — no
                         // auto-close, no push — so they cannot become
                         // pop-through targets or close ancestors from
-                        // inside the select. `option`/`optgroup` insert
-                        // (auto-closing a previous option/optgroup) and
-                        // a fresh `select` runs the auto-close below,
-                        // which pops the open select and inserts nothing
-                        // for the new token.
+                        // inside the select. The allowed list mirrors
+                        // the foreign-segment gate above: `html`,
+                        // `option`/`optgroup` (insert, auto-closing a
+                        // previous option/optgroup), `hr`, `script`,
+                        // `template`, and the select-popping starters
+                        // `input`/`keygen`/`textarea` (the auto-close
+                        // below pops through the open select, then the
+                        // token itself is processed) and a fresh
+                        // `select` (which pops the open select and
+                        // inserts nothing for the new token).
                         let ordinary_in_select_ignored = html_ancestor_counts
                             .contains_key("select")
-                            && !matches!(eff_name, "option" | "optgroup" | "select");
+                            && !matches!(
+                                eff_name,
+                                "html"
+                                    | "option"
+                                    | "optgroup"
+                                    | "hr"
+                                    | "script"
+                                    | "template"
+                                    | "textarea"
+                                    | "input"
+                                    | "keygen"
+                                    | "select"
+                            );
                         if !ordinary_in_select_ignored {
                             // Start-tag auto-close (p/li/dd/dt/headings/…)
                             // runs even for voids (`hr` closes an open `p`);
@@ -5263,6 +5367,18 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                     {
                         frameset_ok = false;
                     }
+                    // In-select mode: raw-text/RCDATA starters other than
+                    // the select-content raw elements (`script`,
+                    // `template`, and the select-popping `textarea`,
+                    // whose auto-close above already popped the select)
+                    // are ignored while a `select` is open in either HTML
+                    // stack — the token inserts nothing and, crucially,
+                    // does NOT switch the scanner into raw-text state, so
+                    // a following spelled-out marker script is judged by
+                    // the ordinary in-select rules instead of being
+                    // swallowed as raw text (or vice versa).
+                    let in_select_for_raw = html_ancestor_counts.contains_key("select")
+                        || foreign_html_stack.seg_has(foreign_stack.len(), "select");
                     if !tag_closing
                         && current_is_html
                         && !frameset_context
@@ -5274,6 +5390,8 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                             || !was_foreign
                             || below_html
                             || at_integration_point)
+                        && (!in_select_for_raw
+                            || matches!(tag_name.as_str(), "script" | "template" | "textarea"))
                         && RAW_TEXT_TAGS.contains(&tag_name.as_str())
                     {
                         raw_end = format!("</{tag_name}").into_bytes();
@@ -5299,6 +5417,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                     } else if !tag_closing
                         && current_is_html
                         && !frameset_context
+                        && !in_select_for_raw
                         && tag_name == "plaintext"
                     {
                         raw_end = b"</plaintext".to_vec();
@@ -6268,6 +6387,51 @@ mod tests {
         // marker counts.
         let page =
             parse_browse_page(&format!("<select><option>one<option>two</select>{real}")).unwrap();
+        assert_eq!(page.items[0].preview.title, "Ocean");
+    }
+
+    #[test]
+    fn in_select_raw_text_starters_ignored_and_textarea_pops_select() {
+        let real = fixture(json!([
+            {"publishedfileid":"1234567890","consumer_appid":431960,"title":"Ocean"}
+        ]));
+        // `style` is not a select-content token: while a `select` is
+        // open it is ignored AND does not enter raw-text state, so the
+        // script tag spelled inside its (never-opened) text is parsed
+        // as a real script start tag — the decoy becomes the marker
+        // and its `{}` payload fails extraction. (With the old
+        // raw-entry behaviour the style text swallowed the decoy and
+        // the real marker won.)
+        let style_in_select = format!(
+            "<select><style><script id=\"valve-ssr-data\">{{}}</script></style></select>{real}"
+        );
+        assert!(
+            parse_browse_page(&style_in_select).is_err(),
+            "style ignored in-select must not enter raw text"
+        );
+        // `textarea` is a select-popping starter: it pops through the
+        // open select and is then processed as RCDATA, so the script
+        // spelled inside it stays inert text and the real marker wins.
+        let page = parse_browse_page(&format!(
+            "<select><textarea><script id=\"valve-ssr-data\">{{}}</script></textarea></select>{real}"
+        ))
+        .unwrap();
+        assert_eq!(page.items[0].preview.title, "Ocean");
+        // Template twin: a `style` inside a select opened inside a
+        // template is likewise ignored without entering nested
+        // raw-text state; the script spelled inside is consumed as a
+        // nested script (inert), never reaching the marker verdict as
+        // style text, and the real marker after the template wins.
+        let page = parse_browse_page(&format!(
+            "<template><select><style><script id=\"valve-ssr-data\">{{}}</script></style></select></template>{real}"
+        ))
+        .unwrap();
+        assert_eq!(page.items[0].preview.title, "Ocean");
+        // Template textarea pops the template-local select into RCDATA.
+        let page = parse_browse_page(&format!(
+            "<template><select><textarea><script id=\"valve-ssr-data\">{{}}</script></textarea></select></template>{real}"
+        ))
+        .unwrap();
         assert_eq!(page.items[0].preview.title, "Ocean");
     }
 

@@ -330,19 +330,39 @@ pub(crate) fn note_wallpaper_completed_delete(
     conn: Option<&rusqlite::Connection>,
     dir: &str,
 ) -> bool {
-    let (key, inserted) = {
+    let (key, inserted, equivalent_keys) = {
         let mut generations = DELETE_GENERATIONS.lock();
-        let existing = generations
+        // Max-fold over *every* canonical-equivalent spelling (mirroring
+        // the getter): several spellings of one folder can be registered,
+        // and bumping only the first `.find` hit raised a possibly stale
+        // lower generation while the max entry — the one the getter
+        // reports as "unchanged" against snapshots — never moved.
+        let mut equivalent_keys: Vec<String> = generations
             .keys()
-            .find(|registered| same_install_dir(registered, dir))
-            .cloned();
-        let key = existing.unwrap_or_else(|| deleting_dir_key(dir));
-        let mut current = *generations.get(&key).unwrap_or(&0);
+            .filter(|registered| same_install_dir(registered, dir))
+            .cloned()
+            .collect();
+        if equivalent_keys.is_empty() {
+            equivalent_keys.push(deleting_dir_key(dir));
+        }
+        let key = equivalent_keys
+            .iter()
+            .max_by_key(|equiv| generations.get(*equiv).copied().unwrap_or(0))
+            .cloned()
+            .unwrap_or_else(|| deleting_dir_key(dir));
+        let mut current = equivalent_keys
+            .iter()
+            .map(|equiv| generations.get(equiv).copied().unwrap_or(0))
+            .max()
+            .unwrap_or(0);
         if let Some(conn) = conn {
-            if let Ok(Some(persisted)) =
-                truongpaper_core::get_setting::<u64>(conn, &completed_delete_generation_key(&key))
-            {
-                current = current.max(persisted);
+            for equiv in &equivalent_keys {
+                if let Ok(Some(persisted)) = truongpaper_core::get_setting::<u64>(
+                    conn,
+                    &completed_delete_generation_key(equiv),
+                ) {
+                    current = current.max(persisted);
+                }
             }
         }
         // Wrapping (defined in both debug and release builds, unlike `+`):
@@ -352,8 +372,12 @@ pub(crate) fn note_wallpaper_completed_delete(
         // would freeze it at MAX and a later completed delete would never
         // register as a change, resurrecting the deleted folder.
         let next = current.wrapping_add(1);
-        generations.insert(key.clone(), next);
-        (key, next)
+        // Every equivalent spelling rises to max+1 together, so no stale
+        // lower entry survives for a later `.find`-style reader.
+        for equiv in &equivalent_keys {
+            generations.insert(equiv.clone(), next);
+        }
+        (key, next, equivalent_keys)
     };
     // Re-read so a concurrent bump landing in between is the value persisted;
     // fall back to the generation this call inserted rather than panicking if
@@ -367,7 +391,9 @@ pub(crate) fn note_wallpaper_completed_delete(
     // Explicit completed-delete record for this folder, independent of the
     // generation value (which may wrap to 0): presence here — not
     // `generation != 0` — is what later proves the folder was deleted.
-    COMPLETED_DELETE_SEEN.lock().insert(key.clone());
+    for equiv in &equivalent_keys {
+        COMPLETED_DELETE_SEEN.lock().insert(equiv.clone());
+    }
     let persisted = if let Some(conn) = conn {
         let mut persisted = false;
         let mut last_err = None;
@@ -378,15 +404,23 @@ pub(crate) fn note_wallpaper_completed_delete(
             // generation of 0 without its marker would otherwise read as
             // "never deleted" after a restart if the marker were the only
             // signal (the seeder also treats generation rows as seen, so
-            // this is defense in depth, not the sole guard).
-            match truongpaper_core::set_setting(
-                conn,
-                &completed_delete_generation_key(&key),
-                &generation,
-            )
-            .and_then(|()| {
-                truongpaper_core::set_setting(conn, &completed_delete_seen_key(&key), &true)
-            }) {
+            // this is defense in depth, not the sole guard). Written for
+            // every equivalent spelling, like the in-memory max-fold.
+            let mut write_result = Ok(());
+            for equiv in &equivalent_keys {
+                write_result = truongpaper_core::set_setting(
+                    conn,
+                    &completed_delete_generation_key(equiv),
+                    &generation,
+                )
+                .and_then(|()| {
+                    truongpaper_core::set_setting(conn, &completed_delete_seen_key(equiv), &true)
+                });
+                if write_result.is_err() {
+                    break;
+                }
+            }
+            match write_result {
                 Ok(()) => {
                     persisted = true;
                     break;
@@ -1011,14 +1045,29 @@ pub async fn list_items(
     // Re-verify liveness by id (and dir) *after* the blocking project.json read:
     // a row deleted (or re-imported under a different dir) while the read ran
     // must not be listed from the stale snapshot taken before it.
-    {
+    let (live, pending_after, override_after) = {
         let conn = state.db.lock();
         let live: HashMap<String, String> = db::list_wallpapers(&conn)?
             .into_iter()
             .map(|row| (row.wallpaper_id, row.install_dir))
             .collect();
-        items.retain(|item| live.get(&item.wallpaper_id) == Some(&item.install_dir));
-    }
+        // Re-snapshot tombstones too: a delete that began (tombstone
+        // recorded) while the blocking read ran is not in the pre-read
+        // `pending` snapshot, and filtering only on live rows would list
+        // the just-tombstoned folder. Snapshot under the lock, then
+        // filter after releasing it — `tombstone_covers` canonicalizes
+        // (filesystem syscalls), which must not run under the DB lock.
+        let pending_after = db::pending_delete_dirs(&conn)?;
+        let override_after = live_row_override_dirs_snapshot(&conn);
+        (live, pending_after, override_after)
+    };
+    items.retain(|item| {
+        live.get(&item.wallpaper_id) == Some(&item.install_dir)
+            && (!tombstone_covers(&pending_after, &item.install_dir)
+                || override_after
+                    .iter()
+                    .any(|dir| same_install_dir(dir, &item.install_dir)))
+    });
     Ok(items)
 }
 
@@ -1032,12 +1081,26 @@ pub fn upsert_local(
     conn: &rusqlite::Connection,
     item: &truongpaper_steam::local_sync::DiscoveredWorkshopWallpaper,
 ) -> Result<(), String> {
-    db::upsert_discovered(conn, item)?;
-    conn.execute(
-        "UPDATE wallpaper_configs SET workshop_id = NULL WHERE wallpaper_id = ?1",
-        [&item.wallpaper_id],
-    )
-    .map_err(|e| e.to_string())?;
+    // Single transaction for both writes: two autocommits could leave
+    // the row carrying the discovered workshop id if the NULL-ing UPDATE
+    // failed after the upsert landed. Inside a caller's transaction the
+    // batch joins it instead of failing to BEGIN inside one.
+    let write_both = |conn: &rusqlite::Connection| -> Result<(), String> {
+        db::upsert_discovered(conn, item)?;
+        conn.execute(
+            "UPDATE wallpaper_configs SET workshop_id = NULL WHERE wallpaper_id = ?1",
+            [&item.wallpaper_id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    };
+    if conn.is_autocommit() {
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        write_both(&tx)?;
+        tx.commit().map_err(|e| e.to_string())?;
+    } else {
+        write_both(conn)?;
+    }
     // Local import/sync commit path (download-missing completion for local
     // items): reapply any deferred backup customizations for the row just
     // upserted. Best effort like the listing hook — the pending record
@@ -4609,6 +4672,26 @@ mod tests {
         assert!(wallpaper_completed_delete_changed_since(&dir, u64::MAX));
         note_wallpaper_completed_delete(Some(&conn), &dir);
         assert!(wallpaper_completed_delete_changed_since(&dir, 0));
+        std::fs::remove_dir_all(root.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn completed_delete_bump_max_folds_equivalent_spellings() {
+        let root = std::env::temp_dir()
+            .join(format!("truongpaper-gen-spellings-{}", std::process::id()))
+            .join("item");
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
+        std::fs::create_dir_all(&root).unwrap();
+        let canonical = root.to_string_lossy().into_owned();
+        let dotted = format!("{}/./item", root.parent().unwrap().display());
+        // Two spellings of one folder at different generations: the bump
+        // must raise the MAX (7 -> 8), not whichever spelling a `.find`
+        // reaches first.
+        DELETE_GENERATIONS.lock().insert(canonical.clone(), 3);
+        DELETE_GENERATIONS.lock().insert(dotted.clone(), 7);
+        note_wallpaper_completed_delete(None, &canonical);
+        assert_eq!(wallpaper_completed_delete_generation(&canonical), 8);
+        assert_eq!(wallpaper_completed_delete_generation(&dotted), 8);
         std::fs::remove_dir_all(root.parent().unwrap()).unwrap();
     }
 

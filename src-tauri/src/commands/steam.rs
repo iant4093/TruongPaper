@@ -599,9 +599,6 @@ impl SteamSession {
             for handle in &handles {
                 handle.abort();
             }
-            for handle in handles {
-                let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handle).await;
-            }
             // Bootstrap tasks drain too: a running core-assets bootstrap owns a
             // sidecar run (registered above, so already aborted this pass — or
             // about to register one, which the closed gate now refuses), and
@@ -614,9 +611,27 @@ impl SteamSession {
             for handle in &bootstraps {
                 handle.abort();
             }
-            for handle in bootstraps {
-                let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handle).await;
+            // Await every drained handle concurrently (JoinSet, like
+            // `abort_all_and_wait`): sequential per-handle 5s timeouts
+            // could overrun the overall quiesce deadline by 5s per stuck
+            // task before the deadline is even rechecked. Each handle's
+            // wait is capped at the time remaining to `deadline`.
+            let per_handle = std::cmp::min(
+                std::time::Duration::from_secs(5),
+                deadline.saturating_duration_since(std::time::Instant::now()),
+            );
+            let mut set = tokio::task::JoinSet::new();
+            for handle in handles {
+                set.spawn(async move {
+                    let _ = tokio::time::timeout(per_handle, handle).await;
+                });
             }
+            for handle in bootstraps {
+                set.spawn(async move {
+                    let _ = tokio::time::timeout(per_handle, handle).await;
+                });
+            }
+            while set.join_next().await.is_some() {}
             let downloads_empty = self.downloads.lock().is_empty();
             let tasks_drained = {
                 let tasks = self.tasks.lock();
@@ -1494,8 +1509,47 @@ fn recover_install_leftovers<F: Fn(&str) -> bool>(
         }
         let target = workshop_root.join(entry.file_name());
         let recover = |path: &Path| {
-            if target.exists() {
+            if target.exists()
+                && truongpaper_steam::local_sync::read_item_dir(&target, &name).is_some()
+            {
+                // Target is a valid item (readable `project.json`): the
+                // install completed before the crash, so the backup is
+                // superseded and discarded.
                 let _ = std::fs::remove_dir_all(path);
+            } else if target.exists() && user_deleted(&target, path) {
+                let _ = std::fs::remove_dir_all(path);
+            } else if target.exists() {
+                // Target exists but is not a valid item (no readable
+                // object `project.json`): never discard the backup —
+                // it may be the last good copy. Replace the invalid
+                // target with the backup instead; a failed replace
+                // keeps the backup at its path for the next pass.
+                let removed = match std::fs::symlink_metadata(&target) {
+                    Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(&target),
+                    Ok(_) => std::fs::remove_file(&target),
+                    Err(err) => Err(err),
+                };
+                match removed {
+                    Ok(()) => {
+                        let _ = std::fs::create_dir_all(workshop_root);
+                        if let Err(err) = std::fs::rename(path, &target) {
+                            tracing::warn!(
+                                "could not restore backup {} over invalid target {} \
+                                 ({err}); keeping the backup for the next pass",
+                                path.display(),
+                                target.display()
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            "could not remove invalid target {} to restore backup {} \
+                             ({err}); keeping the backup for the next pass",
+                            target.display(),
+                            path.display()
+                        );
+                    }
+                }
             } else if user_deleted(&target, path) {
                 // Rechecked immediately before the rename: a delete that
                 // registered or completed between the caller's check above
@@ -2571,9 +2625,12 @@ pub async fn steam_download_workshop_item(
         WorkshopDownloadSource::Steam => Some(saved_username(&state.steam)?),
         WorkshopDownloadSource::GgNetwork => None,
     };
+    // The preview fetch only supplies a cosmetic title: a preview error
+    // falls back to the workshop id for GG downloads too (mirroring the
+    // Steam path), instead of hard-failing a download the mirror itself
+    // could have served.
     let title = match fetch_workshop_preview(&state.http, &workshop_id).await {
         Ok(preview) => preview.title,
-        Err(err) if username.is_none() => return Err(err.to_string()),
         Err(_) => workshop_id.clone(),
     };
     // Files land in a staging folder outside the library root and replace `out_dir` only once
@@ -3878,6 +3935,27 @@ mod tests {
             base.join("workshop-staging/live").is_dir(),
             "a running download keeps its staging"
         );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn leftovers_restore_backup_over_invalid_target() {
+        let base = std::env::temp_dir().join(format!("tp-leftover-invalid-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("workshop");
+        // Target exists but has no readable project.json (crash mid-swap
+        // left an empty shell): the backup is the last good copy and
+        // must be restored over it, not discarded.
+        std::fs::create_dir_all(root.join("99")).unwrap();
+        let backup = base.join("workshop-backup").join("99");
+        std::fs::create_dir_all(&backup).unwrap();
+        std::fs::write(backup.join("project.json"), "{}").unwrap();
+        recover_install_leftovers(&root, |_| false, None, None, None);
+        assert!(
+            root.join("99").join("project.json").is_file(),
+            "the last good backup is restored over the invalid target"
+        );
+        assert!(!backup.exists(), "the backup is consumed by the restore");
         let _ = std::fs::remove_dir_all(&base);
     }
 

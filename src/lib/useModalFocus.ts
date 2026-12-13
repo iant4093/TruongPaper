@@ -723,27 +723,62 @@ function hasAuthorRuleForPropertyUncached(el: Element, property: string): boolea
  *  CSSOM sheets froze), even though the same (element, property) answer
  *  was recomputed O(n log n) times per tabbableIn. Results are cached
  *  per element + property in a WeakMap, keyed by a stylesheet-list
- *  signature (sheet counts + cssRules lengths for the owner document
- *  and the element's tree root) — adding a sheet or a rule changes the
- *  signature and invalidates the entry, while the per-check cost drops
- *  to enumerating the sheet LISTS (never the rules). */
+ *  signature (sheet counts + cssRules lengths, plus a sampled
+ *  first/middle/last rule selector+style hash per sheet, for the owner
+ *  document and the element's tree root) — adding a sheet or a rule, or
+ *  editing a sampled rule's content, changes the signature and
+ *  invalidates the entry, while the per-check cost stays O(sheets). */
 const authorRulePropertyCache = new WeakMap<Element, Map<string, { signature: string; value: boolean }>>();
 function authorRuleSignature(el: Element): string {
   const parts: string[] = [];
+  // Small string hash (sampled rule content below): catches a rule whose
+  // selector/body CHANGED without changing any rule count — the old
+  // count/length-only signature served the stale cached verdict then.
+  const hashSample = (text: string): string => {
+    let h = 5381;
+    const n = Math.min(text.length, 256);
+    for (let i = 0; i < n; i += 1) h = ((h * 33) ^ text.charCodeAt(i)) >>> 0;
+    return `${text.length}:${h.toString(36)}`;
+  };
+  const sampleRule = (rules: { length: number; item?: unknown } | unknown[], index: number): string => {
+    try {
+      const rule = (rules as { [key: number]: unknown })[index] as { selectorText?: unknown; style?: { cssText?: unknown } | null } | null;
+      if (!rule || typeof rule !== 'object') return '~';
+      const selector = typeof rule.selectorText === 'string' ? hashSample(rule.selectorText) : '-';
+      let cssText = '-';
+      try {
+        const rawCss: unknown = rule.style?.cssText;
+        cssText = typeof rawCss === 'string' ? hashSample(rawCss) : '-';
+      } catch { cssText = '?'; }
+      return `${selector}/${cssText}`;
+    } catch { return '?'; }
+  };
   const addList = (list: unknown): void => {
     try {
       if (!list || typeof list !== 'object') { parts.push('0/0'); return; }
       let count = 0;
       let ruleTotal = 0;
+      const sheetParts: string[] = [];
       for (const sheet of list as Iterable<unknown>) {
         count += 1;
         try {
           const rules = (sheet as { cssRules?: unknown } | null)?.cssRules;
           const len = rules && typeof rules === 'object' ? (rules as { length?: unknown }).length : undefined;
-          ruleTotal += typeof len === 'number' && Number.isFinite(len) ? len : -1;
-        } catch { ruleTotal += -1; }
+          if (typeof len === 'number' && Number.isFinite(len)) {
+            ruleTotal += len;
+            // Per-sheet content sample: length + first/middle/last rule
+            // selector & style hashes. A same-length content edit to a
+            // sampled rule changes the signature and invalidates the
+            // cache; the cost stays O(sheets), never O(rules).
+            const probes = len > 0 ? [...new Set([0, Math.floor(len / 2), len - 1])] : [];
+            sheetParts.push(`${len}[${probes.map((p) => sampleRule(rules as never, p)).join(',')}]`);
+          } else {
+            ruleTotal += -1;
+            sheetParts.push('?');
+          }
+        } catch { ruleTotal += -1; sheetParts.push('!'); }
       }
-      parts.push(`${count}/${ruleTotal}`);
+      parts.push(`${count}/${ruleTotal}:${sheetParts.join(';')}`);
     } catch { parts.push('?'); }
   };
   try { addList(el.ownerDocument?.styleSheets); } catch { parts.push('?'); }
@@ -2344,6 +2379,12 @@ interface PendingEscapeLayer {
   dialogRef: RefObject<HTMLElement | null>;
   assign: (token: symbol) => void;
   cancelled: boolean;
+  /** Token minted for this entry by the flush BEFORE placement: the entry
+   *  is assigned the token first, then the token is placed in the stack,
+   *  so a throwing assign never leaves a placed-but-unowned token. A
+   *  retry reuses this same token (placement de-dupes it) instead of
+   *  minting a duplicate phantom layer. */
+  placedToken?: symbol;
 }
 let pendingEscapeLayers: PendingEscapeLayer[] = [];
 let pendingEscapeSeq = 0;
@@ -2514,9 +2555,17 @@ function flushPendingEscapeLayers(): Array<{ entry: PendingEscapeLayer; token: s
       // commit owns Escape before this ancestor modal, but a direct layer
       // preceding this modal in tree order stays below it) instead of
       // appending above every pre-existing layer.
-      const token = pushEscapeLayerBelowNewerThan(entry.batchStartSeq, placed, safeDialogRefElement(entry.dialogRef), entry.queuedSeq);
-      placed.add(token);
+      // Assign BEFORE placement: mint (or reuse on retry) the token,
+      // hand it to the entry, and only then place it in the stack. The
+      // old place-then-assign order left a placed token behind when
+      // assign threw — the retry then minted a SECOND token for the
+      // same entry (and a passive-effect direct push could add a
+      // third), leaving phantom layers nobody ever popped.
+      if (!entry.placedToken) entry.placedToken = Symbol('escape-layer');
+      const token = entry.placedToken;
       entry.assign(token);
+      pushEscapeLayerBelowNewerThan(entry.batchStartSeq, placed, safeDialogRefElement(entry.dialogRef), entry.queuedSeq, token);
+      placed.add(token);
       placedEntries.add(entry);
       flushed.push({ entry, token });
     }
@@ -2739,7 +2788,18 @@ export function useModalFocus(
         previousLayoutRef.current = { captured: true, element: el };
       }
     } catch { /* passive capture below remains the fallback */ }
-    const pending = queueEscapeLayer(dialogRef, (token) => { layerRef.current = token; });
+    const pending = queueEscapeLayer(dialogRef, (token) => {
+      // De-dupe on (re)landing: if a passive-effect direct push already
+      // registered a token for this hook instance (the flush's assign
+      // threw or had not landed yet), that direct token is a duplicate
+      // phantom once this flush token lands — pop it before taking the
+      // flush token as current.
+      try {
+        const prev = layerRef.current;
+        if (prev && prev !== token) popEscapeLayer(prev);
+      } catch { /* previous-token dedupe guarded */ }
+      layerRef.current = token;
+    });
     return () => { if (!layerRef.current) pending.cancelled = true; };
   }, [active, dialogRef, initialFocusRef]);
   useEffect(() => {
@@ -2758,7 +2818,14 @@ export function useModalFocus(
       }
     } catch { /* keep the captured previous */ }
     flushPendingEscapeLayers();
-    const layer = layerRef.current ?? pushEscapeLayer(dialogRef.current);
+    // Record a passive direct-push token in layerRef too: if the queued
+    // flush later lands (retry after a throwing assign), its assign
+    // de-dupes this direct token instead of leaving a phantom layer.
+    const layer = layerRef.current ?? (() => {
+      const direct = pushEscapeLayer(dialogRef.current);
+      try { layerRef.current = direct; } catch { /* ref write guarded */ }
+      return direct;
+    })();
     // Register this scope for nested close-restore resolution (see
     // ModalScopeRecord): the record's last-focused element is tracked on
     // focusin inside the dialog so a child's close can land back inside
@@ -2819,7 +2886,11 @@ export function useModalFocus(
     // focus()-able but never Tab stops, and requiring sequential
     // tabbability silently dropped them for the first tabbable instead.
     const initialItems = focusable();
-    const dialogNowForInitial = dialogRef.current;
+    // Guarded read: a throwing dialogRef.current here must not abort the
+    // passive effect before the keydown listeners register (that leaked
+    // the scope/token pushed above, leaving the modal untrapped).
+    // Unreadable reads null and registration simply proceeds.
+    const dialogNowForInitial = safeDialogRefElement(dialogRef);
     const initialTarget = (() => {
       if (!initial) return undefined;
       if (initialItems.includes(initial)) return initial;
@@ -3799,9 +3870,15 @@ export function useModalFocus(
       }
       // A newer dialog is still open on top of this one: it owns focus, so restoring
       // the pre-dialog element here would steal focus out from under it.
-      const newerOpen = hasNewerEscapeLayer(layer);
+      const refreshedLayer = layerRef.current;
+      const newerOpen = hasNewerEscapeLayer(layer)
+        || (!!refreshedLayer && refreshedLayer !== layer && hasNewerEscapeLayer(refreshedLayer));
       popEscapeLayer(layer);
-      if (layerRef.current === layer) layerRef.current = null;
+      // A flush token that landed after this passive effect captured its
+      // (direct) layer owns layerRef now: pop it too, or it leaks as a
+      // phantom layer nobody else will ever pop.
+      if (refreshedLayer && refreshedLayer !== layer) popEscapeLayer(refreshedLayer);
+      if (layerRef.current === layer || layerRef.current === refreshedLayer) layerRef.current = null;
       const scopeAt = openModalScopes.indexOf(scopeRecord);
       if (scopeAt >= 0) openModalScopes.splice(scopeAt, 1);
       if (!newerOpen) {

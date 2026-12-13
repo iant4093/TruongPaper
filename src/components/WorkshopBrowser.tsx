@@ -6,7 +6,7 @@ import type { WorkshopBrowsePage, WorkshopBrowseQuery, WorkshopSort } from '../t
 import { useAppStore } from '../store/useAppStore';
 import { parseImportLink } from '../lib/importLinks';
 import { Thumb } from './ui';
-import { workshopTypeFromTags } from '../lib/format';
+import { plural, workshopTypeFromTags } from '../lib/format';
 import { safeWorkshopPreviewUrl } from './WorkshopPreviewModal';
 
 const DEFAULT_QUERY: WorkshopBrowseQuery = { search: '', sort: 'trending', page: 1, days: 7, tags: [] };
@@ -154,7 +154,10 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
       // lastGoodPager (set on success, untouched here), so Previous can
       // step back from the failed page; Retry alone would loop forever
       // on a deterministic failure such as a page beyond the last.
-      if (!cancelled) { setData(null); setError(String(err)); setLoading(false); }
+      // Empty-string errors must not store verbatim: '' is falsy, so the
+      // error banner never rendered (and the failure looked like empty
+      // results). Fall back like the other error paths.
+      if (!cancelled) { setData(null); setError(String(err) || 'Unknown error'); setLoading(false); }
     });
     return () => { cancelled = true; };
   }, [query, retry]);
@@ -227,7 +230,7 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
     // this preview opens a modal, the timer defers until the modal closes.
     if (pendingSearchRef.current !== null) armDebounce();
     try { await inspect(id); }
-    catch (err) { if (request === previewRequest.current) setPreviewError(err instanceof Error ? err.message : String(err)); }
+    catch (err) { if (request === previewRequest.current) setPreviewError((err instanceof Error ? err.message : String(err)) || 'Unknown error'); }
     finally {
       if (request === previewRequest.current) {
         previewingRef.current = null;
@@ -388,7 +391,7 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
       </label>)}</div>
     </div>}
     <div className="workshop-results-info" role="status">
-      {loading ? 'Loading Steam Workshop…' : !error && data ? `${data.totalItems.toLocaleString()} wallpapers · Page ${data.page.toLocaleString()}` : ''}
+      {loading ? 'Loading Steam Workshop…' : !error && data ? `${data.totalItems === 1 ? plural(1, 'wallpaper') : `${data.totalItems.toLocaleString()} wallpapers`} · Page ${data.page.toLocaleString()}` : ''}
     </div>
     {error && <div className="workshop-error" role="alert"><span>{error}</span><button className="button" onClick={() => { setRetry((n) => n + 1); searchInputRef.current?.focus(); }}>Retry</button></div>}
     {previewError && <div className="workshop-error" role="alert"><span>{previewError}</span>
@@ -404,7 +407,7 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
         <div className="workshop-result-body" id={`workshop-tile-desc-${item.workshopId}`}><div className="workshop-result-type"><span>{workshopTypeFromTags(item.tags)}</span><span>{guest[item.workshopId] === 'available' && workshopTypeFromTags(item.tags) !== 'Application' && <span className="workshop-mirror-badge" title="Available on GGNetwork, a third-party mirror">GGNetwork</span>}{installedIds.has(item.workshopId) ? 'Installed' : previewing === item.workshopId ? 'Opening…' : ''}</span></div>
           <div className="workshop-result-title" title={item.title}>{item.title}</div>
           <div className="workshop-result-author">{item.author || 'Workshop creator'}</div>
-          <div className="workshop-result-stats"><span>{count(item.subscribers)} subscribers</span>{item.rating > 0 ? <span aria-label={`${item.rating} out of 5 stars`}><Star size={11} fill="currentColor" />{item.rating}/5</span> : <span className="workshop-result-unrated">Not rated</span>}</div>
+          <div className="workshop-result-stats"><span>{item.subscribers === 1 ? plural(1, 'subscriber') : `${count(item.subscribers)} subscribers`}</span>{item.rating > 0 ? <span aria-label={`${item.rating} out of 5 stars`}><Star size={11} fill="currentColor" />{item.rating}/5</span> : <span className="workshop-result-unrated">Not rated</span>}</div>
         </div>
       </button>)}
       {loading && Array.from({ length: cols * 2 }, (_, i) => <div className="workshop-skeleton card" key={i}><div /><span /></div>)}

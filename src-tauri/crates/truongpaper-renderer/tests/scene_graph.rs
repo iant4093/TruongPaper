@@ -1164,3 +1164,35 @@ fn round16_mirrored_camera_uses_inverse_world_view() {
         other => panic!("expected perspective, got {other:?}"),
     }
 }
+
+#[test]
+fn round40_sound_and_anchor_bindings_resolve_live() {
+    let t = TempDir::new("sg-sound-anchor-live");
+    let mut g = load(
+        &t,
+        r#"{ "general": { "orthogonalprojection": { "width": 1920, "height": 1080 } }, "objects": [
+            { "name": "Rain", "sound": ["sounds/rain.mp3"],
+              "playbackmode": { "user": "mode", "value": "loop" },
+              "mintime": { "user": "mn", "value": 0 },
+              "maxtime": { "user": "mx", "value": 9 } },
+            { "name": "Label", "text": "Hello", "horizontalalign": "left", "verticalalign": "top",
+              "anchor": { "user": "anch", "value": "bottomright" } }
+        ] }"#,
+        Some(r#"{ "mode": "single", "mn": 1, "mx": 2, "anch": "center" }"#),
+    );
+    let sound = |g: &SceneGraph| match &g.layers[0].kind {
+        SceneLayerKind::Sound {
+            playbackmode,
+            mintime,
+            maxtime,
+            ..
+        } => (playbackmode.clone(), *mintime, *maxtime),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(sound(&g), ("single".into(), 1.0, 2.0));
+    assert_eq!(g.layers[1].transform.alignment, "center");
+    g.apply_user_properties(r#"{ "mode": "random", "mn": 3, "mx": 7, "anch": "bottomright" }"#)
+        .expect("props apply");
+    assert_eq!(sound(&g), ("random".into(), 3.0, 7.0));
+    assert_eq!(g.layers[1].transform.alignment, "bottomright");
+}

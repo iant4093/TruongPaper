@@ -133,6 +133,53 @@ async fn wait_for_host_quiesce(host: &crate::host::WallpaperHost, caller: &str) 
     }
 }
 
+/// Substitutes the updater endpoint template variables exactly like the
+/// updater plugin does before probing (`{{target}}`, `{{arch}}`,
+/// `{{current_version}}`, `{{bundle_type}}`, plus their percent-encoded
+/// `%7B%7B…%7D%7D` spellings): probing the literal template 404s (or
+/// errors in the URL parser) even when the real feed is healthy.
+fn substitute_updater_endpoint(template: &str, app: &tauri::AppHandle) -> String {
+    use tauri::utils::config::BundleType;
+    use tauri::Manager as _;
+    // Plugin `current_target`/`updater_os`: linux/darwin/windows.
+    let target = if cfg!(target_os = "linux") {
+        "linux"
+    } else if cfg!(target_os = "macos") {
+        "darwin"
+    } else if cfg!(target_os = "windows") {
+        "windows"
+    } else {
+        std::env::consts::OS
+    };
+    // Plugin `updater_arch` spellings.
+    let arch = match std::env::consts::ARCH {
+        "x86" => "i686",
+        "arm" => "armv7",
+        other => other,
+    };
+    let encoded_version = app.package_info().version.to_string().replace('+', "%2B");
+    // Plugin `installer_for_bundle_type(bundle_type())`, `"unknown"` when
+    // the bundle type is not an installer the plugin knows.
+    let installer = match tauri::utils::platform::bundle_type() {
+        Some(BundleType::Deb) => "deb",
+        Some(BundleType::Rpm) => "rpm",
+        Some(BundleType::AppImage) => "appimage",
+        Some(BundleType::Msi) => "msi",
+        Some(BundleType::Nsis) => "nsis",
+        Some(BundleType::App) => "app",
+        _ => "unknown",
+    };
+    template
+        .replace("%7B%7Bcurrent_version%7D%7D", &encoded_version)
+        .replace("%7B%7Btarget%7D%7D", target)
+        .replace("%7B%7Barch%7D%7D", arch)
+        .replace("%7B%7Bbundle_type%7D%7D", installer)
+        .replace("{{current_version}}", &encoded_version)
+        .replace("{{target}}", target)
+        .replace("{{arch}}", arch)
+        .replace("{{bundle_type}}", installer)
+}
+
 #[tauri::command]
 pub async fn update_feed_status(app: tauri::AppHandle) -> String {
     // Probe every configured endpoint in order, first success wins
@@ -165,13 +212,14 @@ pub async fn update_feed_status(app: tauri::AppHandle) -> String {
         Ok(c) => c,
         Err(e) => return e.to_string(),
     };
-    let mut not_found = false;
+    let mut not_found_count = 0usize;
     let mut first_failure: Option<String> = None;
-    for url in &endpoints {
-        match client.get(url).send().await {
+    for url_template in &endpoints {
+        let url = substitute_updater_endpoint(url_template, &app);
+        match client.get(&url).send().await {
             Ok(res) if res.status().is_success() => return "ok".into(),
             Ok(res) if res.status() == reqwest::StatusCode::NOT_FOUND => {
-                not_found = true;
+                not_found_count += 1;
             }
             Ok(res) => {
                 if first_failure.is_none() {
@@ -196,7 +244,9 @@ pub async fn update_feed_status(app: tauri::AppHandle) -> String {
             }
         }
     }
-    if not_found {
+    // `feed_not_found` only when *every* endpoint 404'd: a single 404
+    // beside an earlier transport failure must not mask that failure.
+    if not_found_count == endpoints.len() {
         "feed_not_found".into()
     } else if let Some(failure) = first_failure {
         failure
@@ -307,7 +357,11 @@ fn relaunch_after_update(app: &tauri::AppHandle) -> ! {
                 // failure, and falls back to spawning the bundle binary
                 // directly — the Tauri `restart_macos_app` pattern — so a
                 // failed `open` still relaunches instead of vanishing with
-                // this process. (The helper must perform that last fallback:
+                // this process. The in-script direct spawn waits for this
+                // PID to exit first (bounded attempts, child liveness
+                // rechecked): spawning it against a still-alive parent
+                // races the singleton socket and the child exits at once.
+                // (The helper must perform that last fallback:
                 // the `open` it checks can only run after this PID is gone,
                 // so this process cannot wait for the final code itself.)
                 let nonce = std::time::SystemTime::now()
@@ -332,15 +386,40 @@ fn relaunch_after_update(app: &tauri::AppHandle) -> ! {
                     .app_data_dir()
                     .ok()
                     .map(|dir| dir.join("truongpaper-relaunch.log"));
-                if let Some(log) = &relaunch_log {
-                    if let Some(parent) = log.parent() {
-                        let _ = std::fs::create_dir_all(parent);
+                // Probe the log path before handing it to the helper: a
+                // `create_dir_all` failure ignored here would only surface
+                // inside the helper shell, where the `>> "$log"` redirect
+                // failing prevents the fallback spawn entirely. An
+                // unwritable log therefore falls back to `/dev/null`
+                // (the spawn redirect can never fail on it), and a
+                // writable log is rotated first so decades of launches
+                // cannot grow it without bound.
+                let relaunch_log_arg = match &relaunch_log {
+                    Some(log) => {
+                        let parent_ok = log
+                            .parent()
+                            .map(|parent| std::fs::create_dir_all(parent).is_ok())
+                            .unwrap_or(true);
+                        let writable = parent_ok
+                            && std::fs::OpenOptions::new()
+                                .create(true)
+                                .append(true)
+                                .open(log)
+                                .is_ok();
+                        if writable {
+                            rotate_relaunch_log(log);
+                            log.as_os_str().to_owned()
+                        } else {
+                            tracing::warn!(
+                                "macOS relaunch log {} is not writable; \
+                                 redirecting helper output to /dev/null",
+                                log.display()
+                            );
+                            std::ffi::OsString::from("/dev/null")
+                        }
                     }
-                }
-                let relaunch_log_arg = relaunch_log
-                    .as_ref()
-                    .map(|p| p.as_os_str().to_owned())
-                    .unwrap_or_default();
+                    None => std::ffi::OsString::new(),
+                };
                 let mut helper_ready = false;
                 if status_created {
                     // The wait for this PID exiting is hard-capped in two
@@ -379,11 +458,22 @@ fn relaunch_after_update(app: &tauri::AppHandle) -> ! {
                                   fi; \
                                   if [ \"$fallback\" -eq 1 ]; then \
                                     printf '%s relaunch fallback: open rc=%s exe=%s\\n' \"$(date '+%Y-%m-%dT%H:%M:%S%z' 2>/dev/null || echo unknown-time)\" \"$rc\" \"$exe\" >> \"$log\" 2>/dev/null || true; \
-                                    if [ \"$#\" -gt 0 ]; then \
-                                      nohup \"$exe\" \"$@\" >> \"$log\" 2>&1 & \
-                                    else \
-                                      nohup \"$exe\" >> \"$log\" 2>&1 & \
-                                    fi; \
+                                    attempt=0; \
+                                    while [ \"$attempt\" -lt 3 ]; do \
+                                      attempt=$((attempt + 1)); \
+                                      i=0; \
+                                      while [ \"$i\" -lt 600 ] && kill -0 \"$pid\" 2>/dev/null; do \
+                                        sleep 0.05; i=$((i + 1)); \
+                                      done; \
+                                      if [ \"$#\" -gt 0 ]; then \
+                                        nohup \"$exe\" \"$@\" >> \"$log\" 2>&1 & \
+                                      else \
+                                        nohup \"$exe\" >> \"$log\" 2>&1 & \
+                                      fi; \
+                                      child=$!; \
+                                      sleep 2; \
+                                      if kill -0 \"$child\" 2>/dev/null; then break; fi; \
+                                    done; \
                                   fi; \
                                   rm -f \"$status\"; exit \"$rc\"";
                     match Command::new("/bin/sh")
@@ -517,6 +607,47 @@ fn relaunch_after_update(app: &tauri::AppHandle) -> ! {
     }
 
     app.restart();
+}
+
+/// Caps the relaunch diagnostic log: an append-only file written by every
+/// detached helper that ever fell back would grow without bound over the
+/// app's lifetime. Over [`RELAUNCH_LOG_MAX_BYTES`] the file is truncated
+/// to its last [`RELAUNCH_LOG_KEEP_BYTES`] bytes (the most recent
+/// fallback attempts, which are the diagnostically useful tail).
+/// Best-effort: any failure leaves the log as-is (the caller has already
+/// probed the path writable, and the helper's redirects tolerate it).
+#[cfg(target_os = "macos")]
+fn rotate_relaunch_log(path: &std::path::Path) {
+    const RELAUNCH_LOG_MAX_BYTES: u64 = 64 * 1024;
+    const RELAUNCH_LOG_KEEP_BYTES: u64 = 32 * 1024;
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let Ok(meta) = std::fs::metadata(path) else {
+        return;
+    };
+    if meta.len() <= RELAUNCH_LOG_MAX_BYTES {
+        return;
+    }
+    let mut file = match std::fs::OpenOptions::new().read(true).open(path) {
+        Ok(file) => file,
+        Err(_) => return,
+    };
+    if file
+        .seek(SeekFrom::Start(meta.len() - RELAUNCH_LOG_KEEP_BYTES))
+        .is_err()
+    {
+        return;
+    }
+    let mut tail = Vec::new();
+    if file.read_to_end(&mut tail).is_err() {
+        return;
+    }
+    if let Ok(mut out) = std::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(path)
+    {
+        let _ = out.write_all(&tail);
+    }
 }
 
 #[cfg(target_os = "macos")]

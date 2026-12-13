@@ -39,22 +39,11 @@ pub struct CameraView {
     pub view_matrix: Option<Mat4>,
 }
 
-/// Strips repeated sole-`value` wrappers (`{"value": …}`, last duplicate
-/// wins) — the wrapped spellings project files use for whole subtrees.
-fn unwrap_sole_value(mut v: &Value) -> &Value {
-    loop {
-        match v {
-            Value::Object(entries)
-                if !entries.is_empty() && entries.iter().all(|(k, _)| k == "value") =>
-            {
-                match entries.last() {
-                    Some((_, inner)) => v = inner,
-                    None => return v,
-                }
-            }
-            _ => return v,
-        }
-    }
+/// Unwraps a value through sole-`value` and binding-shaped wrappers
+/// (`scene_assets::unwrap_value`: `{"user": …, "value": …}`,
+/// `{"script": …, "value": …}` strip to the last `value`, recursively).
+fn unwrap_camera_value(v: &Value) -> &Value {
+    crate::scene_assets::unwrap_value(v)
 }
 
 /// A positive cumulative scale factor tracked as `mantissa × 10^exp`
@@ -110,40 +99,120 @@ impl CumScale {
         }
     }
 
-    /// `v * self` with the power-of-ten applied through `powi`
-    /// (overflow saturates to ±inf / underflow to 0, which the final
-    /// f32 clamp then bounds); zero stays zero through any exponent.
-    fn scale_value(&self, v: f64) -> f64 {
-        if v == 0.0 {
-            0.0
-        } else if !v.is_finite() {
-            v
-        } else {
-            v * self.mantissa * 10f64.powi(self.exp)
+    /// Folds a power-of-two factor `2^e` into the cumulative product
+    /// (in ≤2^256 chunks, each a normal finite factor): exponent-split
+    /// rescaling divides components by `2^k` stepwise with the
+    /// exponent tracked here, instead of materializing a single
+    /// `powi` factor that saturates/underflows on its own.
+    fn mul_pow2_exp(&mut self, mut e: i32) {
+        while e > 0 {
+            let step = e.min(256);
+            self.mul_factor(2f64.powi(step));
+            e -= step;
+        }
+        while e < 0 {
+            let step = e.max(-256);
+            self.mul_factor(2f64.powi(step));
+            e -= step;
         }
     }
 
-    /// `v / self`, for expressing a true-units value in scaled units.
-    fn divide_value(&self, v: f64) -> f64 {
-        if v == 0.0 {
-            0.0
-        } else if !v.is_finite() {
-            v
-        } else {
-            v / self.mantissa * 10f64.powi(-self.exp)
+    /// `v * self` with the power-of-ten applied in ≤100-decade chunks
+    /// (exponent-split): a single `10.powi(exp)` factor is ±inf/0 for
+    /// |exp| > ~308, which zeroed (or saturated) components whose true
+    /// product is representable because `v` itself is huge/tiny in
+    /// compensation (e.g. `1e308 × 10^-330`). Chunked application moves
+    /// `v` monotonically toward its final magnitude and only saturates
+    /// when the final value itself exceeds the f64 range (the f32
+    /// clamp at the call site then bounds it); zero stays zero.
+    fn scale_value(&self, v: f64) -> f64 {
+        if v == 0.0 || !v.is_finite() {
+            return v;
         }
+        let mut out = v;
+        let mut e = self.exp;
+        while e > 100 {
+            out *= 1e100;
+            e -= 100;
+        }
+        while e < -100 {
+            out /= 1e100;
+            e += 100;
+        }
+        out * self.mantissa * 10f64.powi(e)
     }
+
+    /// `v / self`, for expressing a true-units value in scaled units
+    /// (same exponent-split chunking as [`Self::scale_value`]).
+    fn divide_value(&self, v: f64) -> f64 {
+        if v == 0.0 || !v.is_finite() {
+            return v;
+        }
+        let mut out = v;
+        let mut e = -self.exp;
+        while e > 100 {
+            out *= 1e100;
+            e -= 100;
+        }
+        while e < -100 {
+            out /= 1e100;
+            e += 100;
+        }
+        out / self.mantissa * 10f64.powi(e)
+    }
+}
+
+/// `floor(log2(mag))` for a positive finite magnitude, clamped to the
+/// f64 exponent range: the `k` of the `2^k` exponent-split rescaling.
+fn pow2_floor_exp(mag: f64) -> i32 {
+    if !(mag > 0.0 && mag.is_finite()) {
+        return 0;
+    }
+    (mag.log2().floor() as i32).clamp(-1074, 1023)
+}
+
+/// Divides every value by `2^e` stepwise in ≤256-exponent chunks
+/// (power-of-two scaling is exact barring final underflow, so ratios
+/// between components are preserved through the rescale).
+fn divide_by_pow2_exp(values: &mut [f64], mut e: i32) {
+    while e > 0 {
+        let step = e.min(256);
+        let d = 2f64.powi(step);
+        for v in values.iter_mut() {
+            *v /= d;
+        }
+        e -= step;
+    }
+    while e < 0 {
+        let step = (-e).min(256);
+        let d = 2f64.powi(step);
+        for v in values.iter_mut() {
+            *v *= d;
+        }
+        e += step;
+    }
+}
+
+/// `v / 2^e` with the division applied in ≤256-exponent chunks.
+fn div_pow2_exp(v: f64, e: i32) -> f64 {
+    let mut out = [v];
+    divide_by_pow2_exp(&mut out, e);
+    out[0]
 }
 
 /// Collects every object with a `camera` key from the raw scene JSON, in scene order.
 /// The scene, its `objects` array and each entry may sit behind
-/// sole-`value` wrappers; unwrapping all three levels keeps the
-/// collection (and the entry indices, which stay array positions)
-/// identical to the bare spelling.
+/// sole-`value` or binding-shaped wrappers (`{"user": …, "value": …}`,
+/// `{"script": …, "value": …}` — project files wrap whole subtrees
+/// that way); unwrapping all levels through
+/// `scene_assets::unwrap_value` keeps the collection (and the entry
+/// indices, which stay array positions) identical to the bare
+/// spelling. A `{"value": null}` camera wrapper unwraps to null and
+/// is not a camera.
 pub fn collect_camera_objects(raw_scene: &Value) -> Vec<CameraObjectRef> {
-    let Some(objects) = unwrap_sole_value(raw_scene)
+    let Some(objects) = unwrap_camera_value(raw_scene)
         .get("objects")
-        .map(unwrap_sole_value)
+        .map(unwrap_camera_value)
         .and_then(Value::as_array)
     else {
         return Vec::new();
@@ -152,10 +221,10 @@ pub fn collect_camera_objects(raw_scene: &Value) -> Vec<CameraObjectRef> {
         .iter()
         .enumerate()
         .filter_map(|(object_index, o)| {
-            let o = unwrap_sole_value(o);
+            let o = unwrap_camera_value(o);
             let is_camera = o
                 .get("camera")
-                .map(unwrap_sole_value)
+                .map(unwrap_camera_value)
                 .is_some_and(|c| !c.is_null());
             is_camera.then(|| CameraObjectRef {
                 object_index,
@@ -714,23 +783,26 @@ fn active_camera_inner(
         // underflow to zero) mid-composition before the final rescale
         // below ever sees them. A positive global scale preserves every
         // column direction and the determinant sign.
-        // Returns the rescaled matrix and the factor it was divided by
-        // (1.0 when not extreme): the caller folds every factor into a
-        // cumulative `CumScale` so the true orientation magnitude is
-        // recoverable at the end (the mirrored inverse divides by the
-        // TOTAL cumulative factor, not just the final rescale).
-        let rescale_extreme = |m: &Mat3x3| -> (Mat3x3, f64) {
+        // Returns the rescaled matrix and the power-of-two exponent it
+        // was divided by (0 when not extreme): dividing by `2^k` in
+        // stepwise chunks is exact, preserving small entries' ratios
+        // to the largest entry instead of rounding every entry through
+        // one division by a non-power-of-two magnitude. The caller
+        // folds every exponent into a cumulative `CumScale` so the
+        // true orientation magnitude is recoverable at the end (the
+        // mirrored inverse divides by the TOTAL cumulative factor, not
+        // just the final rescale).
+        let rescale_extreme = |m: &Mat3x3| -> (Mat3x3, i32) {
             let max_mag = m.iter().flatten().fold(0.0f64, |a, v| a.max(v.abs()));
             if max_mag > 0.0 && max_mag.is_finite() && (max_mag > 1e150 || max_mag < 1e-150) {
+                let e = pow2_floor_exp(max_mag);
                 let mut scaled = *m;
                 for col in &mut scaled {
-                    for v in col.iter_mut() {
-                        *v /= max_mag;
-                    }
+                    divide_by_pow2_exp(col, e);
                 }
-                (scaled, max_mag)
+                (scaled, e)
             } else {
-                (*m, 1.0)
+                (*m, 0)
             }
         };
         let apply_mat3 = |m: &Mat3x3, v: [f64; 3]| -> [f64; 3] {
@@ -810,21 +882,24 @@ fn active_camera_inner(
             // `eye_cum`, re-applied only at the final clamp below.
             let eye_mag = eye64.iter().fold(0.0f64, |a, v| a.max(v.abs()));
             if eye_mag > 0.0 && eye_mag.is_finite() && (eye_mag > 1e150 || eye_mag < 1e-150) {
-                for v in &mut eye64 {
-                    *v /= eye_mag;
-                }
-                eye_cum.mul_factor(eye_mag);
+                // Exponent-split: divide by `2^k` stepwise with `k`
+                // folded into `eye_cum`, preserving small components'
+                // ratios (a single division by the magnitude rounded
+                // every component through one non-power-of-two quotient).
+                let e = pow2_floor_exp(eye_mag);
+                divide_by_pow2_exp(&mut eye64, e);
+                eye_cum.mul_pow2_exp(e);
             }
             // Unclamped through the composition: clamping each ancestor
             // step to the f32 range destroys opposite-huge cancellation
             // (a huge rotated eye brought back into range by the next
             // ancestor's origin). Only the final eye casts/clamps.
-            let (a_scaled, a_factor) = rescale_extreme(&a_mat);
-            let (o_scaled, o_factor) = rescale_extreme(&orient);
-            orient_cum.mul_factor(a_factor);
-            orient_cum.mul_factor(o_factor);
-            let (product, prod_factor) = rescale_extreme(&mul_mat3(&a_scaled, &o_scaled));
-            orient_cum.mul_factor(prod_factor);
+            let (a_scaled, a_exp) = rescale_extreme(&a_mat);
+            let (o_scaled, o_exp) = rescale_extreme(&orient);
+            orient_cum.mul_pow2_exp(a_exp);
+            orient_cum.mul_pow2_exp(o_exp);
+            let (product, prod_exp) = rescale_extreme(&mul_mat3(&a_scaled, &o_scaled));
+            orient_cum.mul_pow2_exp(prod_exp);
             orient = product;
         }
         let eye = Vec3::new(
@@ -851,17 +926,16 @@ fn active_camera_inner(
             .iter()
             .flatten()
             .fold(0.0f64, |m, v| m.max(v.abs()));
-        let orient_scale = if orient_max > 0.0 && orient_max.is_finite() {
-            orient_max
-        } else {
-            1.0
-        };
+        // Exponent-split final rescale: divide by `2^k` (k from the
+        // largest entry) in stepwise chunks, exact for every entry, so
+        // small entries keep their ratios to the dominant entry. The
+        // mirrored inverse below divides back by this same `2^k`
+        // (plus `orient_cum`) through the chunked `div_pow2_exp`.
+        let orient_scale_exp = pow2_floor_exp(orient_max);
         let orient_scaled = {
             let mut scaled = orient64;
             for col in &mut scaled {
-                for v in col.iter_mut() {
-                    *v /= orient_scale;
-                }
+                divide_by_pow2_exp(col, orient_scale_exp);
             }
             scaled
         };
@@ -910,11 +984,11 @@ fn active_camera_inner(
         // orientation (entries ≤ 1), not the unscaled f64 orientation
         // clamped to f32::MAX (which destroyed column ratios at huge
         // scales); the inverse is then divided by the TOTAL positive
-        // scale — the final magnitude rescale (`orient_scale`) times
+        // scale — the final `2^k` rescale (`orient_scale_exp`) times
         // every cumulative `rescale_extreme` factor folded into
         // `orient_cum` during composition — linear part and translation
         // alike, which is exactly the inverse of the unscaled world
-        // matrix. (Dividing by `orient_scale` alone under-divided by
+        // matrix. (Dividing by the final rescale alone under-divided by
         // the cumulative factor on chains that rescaled mid-composition.)
         let view_matrix = if det64 < 0.0 {
             let cast_col = |col: [f64; 3]| {
@@ -938,8 +1012,10 @@ fn active_camera_inner(
                 // rescale, the bottom row is untouched.
                 for entry in inv_arr.iter_mut().enumerate() {
                     if entry.0 % 4 < 3 {
-                        *entry.1 =
-                            clamp64(orient_cum.divide_value(*entry.1 as f64) / orient_scale) as f32;
+                        *entry.1 = clamp64(div_pow2_exp(
+                            orient_cum.divide_value(*entry.1 as f64),
+                            orient_scale_exp,
+                        )) as f32;
                     }
                 }
             }
@@ -1265,5 +1341,53 @@ mod tests {
         // Without current states the authored origin (100,0,0) applies.
         let authored = active_camera(&refs, &scene.objects, &props).unwrap();
         assert_eq!(authored.eye, Vec3::new(100.0, 0.0, 0.0), "{authored:?}");
+    }
+
+    #[test]
+    fn round40_cumscale_exponent_split_and_camera_bindings() {
+        // (16) Exponent-split reconstruction: huge/tiny components whose
+        // true product is representable survive exponents past ±308
+        // (a single `powi` factor was 0/inf there).
+        let mut cum = CumScale::unit();
+        cum.mul_factor(1e308);
+        cum.mul_factor(1e308);
+        // 1e-330-ish true value from a huge component / cumulative 1e616:
+        // scale_value(1e308) with exp 616 -> ~1e-308, not 0 via powi(616)=inf...
+        // (here: 1e308 * 1e616 saturates only at the f64 clamp upstream;
+        // the representable direction is division)
+        let down = cum.divide_value(1e308);
+        assert!(down.is_finite() && down > 0.0, "{down}");
+        assert!((down / 1e-308 - 1.0).abs() < 1e-6, "{down}");
+        let up = cum.scale_value(1e-308);
+        assert!(up.is_finite() && up > 0.0, "{up}");
+        assert!((up / 1e308 - 1.0).abs() < 1e-6, "{up}");
+        // Roundtrip through a deep exponent past the single-`powi`
+        // range: `1e308 × 10^-330` is representable (~1e-22) but a
+        // lone `10.powi(-330)` underflows to 0.
+        let mut deep = CumScale::unit();
+        for _ in 0..3 {
+            deep.mul_factor(1e-110);
+        }
+        let scaled = deep.scale_value(1e308);
+        assert!(scaled.is_finite() && scaled > 0.0, "{scaled}");
+        assert!((scaled / 1e-22 - 1.0).abs() < 1e-6, "{scaled}");
+        let back = deep.divide_value(scaled);
+        assert!((back / 1e308 - 1.0).abs() < 1e-9, "{back}");
+        // (18) Binding-shaped wrappers unwrap for camera collection;
+        // a null-value camera wrapper is not a camera.
+        let raw = Value::parse(
+            r#"{"objects": {"user": "o", "value": [
+                {"user": "u", "value": {"camera": "default", "fov": 40}},
+                {"camera": {"value": null}},
+                {"camera": "default"},
+                {"script": "s", "value": {"camera": {"user": "c", "value": "default"}}}
+            ]}}"#,
+        )
+        .unwrap();
+        let refs = collect_camera_objects(&raw);
+        assert_eq!(
+            refs.iter().map(|r| r.object_index).collect::<Vec<_>>(),
+            [0, 2, 3]
+        );
     }
 }

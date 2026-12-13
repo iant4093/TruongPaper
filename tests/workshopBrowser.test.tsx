@@ -402,6 +402,44 @@ it('installed Apply Now trust DECLINE: busy during the prompt, then the not-run 
   expect(again.disabled).toBe(false);
 });
 
+it('round-40 #38: installed Apply Now with a PADDED/CASED Application type (" Application ") takes the canonical trust-prompt path — decline → not-run toast, no select/apply/set_trusted', async () => {
+    useFeedback.setState({ toasts: [] });
+    // The stored type spelling the backend accepts as an Application:
+    // the preview's canonical classifier (isApplicationWallpaperType)
+    // must route it into the SAME trust prompt as the exact spelling
+    // (the DECLINE leg above) — an exact-match gate would skip the
+    // prompt and select+apply blind.
+    seedInstalledPreview(' Application ', [{ monitorId: 'M1' }], 'M1');
+    const selectWallpaper = vi.fn();
+    const applyMonitorSource = vi.fn(async () => {});
+    useAppStore.setState({ selectWallpaper, applyMonitorSource });
+    let releaseAsk!: (ok: boolean) => void;
+    const askGate = new Promise<boolean>((resolve) => { releaseAsk = resolve; });
+    const askStub = vi.fn(async () => askGate);
+    useFeedback.setState({ ask: askStub as never, toasts: [] });
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'application_is_trusted') return false;
+      if (cmd === 'application_fingerprint') return 'fp-apply-now-canonical38';
+      if (cmd === 'steam_guest_availability') return { '1234567890': 'available' };
+      return {};
+    });
+    render(<WorkshopPreviewModal />);
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Apply Now' })); });
+    await vi.waitFor(() => expect(askStub).toHaveBeenCalledTimes(1));
+    const busyBtn = screen.getByRole('button', { name: 'Applying…' }) as HTMLButtonElement;
+    expect(busyBtn.disabled).toBe(true);
+    expect(busyBtn.getAttribute('aria-busy')).toBe('true');
+    await act(async () => { releaseAsk(false); });
+    await vi.waitFor(() => expect(useFeedback.getState().toasts.at(-1)).toMatchObject({
+      tone: 'info',
+      message: expect.stringContaining('was not run — it needs your trust first'),
+    }));
+    expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'application_set_trusted')).toBe(false);
+    expect(selectWallpaper).not.toHaveBeenCalled();
+    expect(applyMonitorSource).not.toHaveBeenCalled();
+    expect(screen.getByRole('dialog', { name: 'Workshop Preview' })).toBeTruthy();
+  });
+
 it('installed Apply Now trust CONFIRM revalidates the monitor: captured display gone during the prompt → falls back to the current SELECTION', async () => {
   useFeedback.setState({ toasts: [] });
   seedInstalledPreview('application', [{ monitorId: 'M1' }, { monitorId: 'M2' }], 'M1');

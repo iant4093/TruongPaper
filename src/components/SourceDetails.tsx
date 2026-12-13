@@ -11,6 +11,7 @@ import { Dropdown } from './Dropdown';
 import { PlaylistEditor, TRANSITION_LENGTHS, playlistIsValid, type PlaylistModeStash } from './PlaylistEditor';
 import { isAnyPlaylistsBusy, setPlaylistsBusy, usePlaylistsBusy } from './playlistsBusy';
 import { ToggleRow } from './ui';
+import { isSpanEligibleMonitor, routedSpanPhoto, spanSourceMonitor } from './views/MonitorsView';
 
 const saved = (action: Promise<unknown>) => action.then(() => toast.success('Saved'), (err) => toast.error(err));
 
@@ -306,6 +307,80 @@ const playlistsLoadGateOk = (): boolean => {
   } catch { return false; }
 };
 
+/** Guarded JSON stringify (PlaylistsView parity): a circular/throwing
+ *  value yields undefined instead of throwing out of the pre-try save
+ *  reconciliation (where it escaped as a silent unhandled rejection). */
+const safeJsonStringify = (value: unknown): string | undefined => {
+  try { return JSON.stringify(value); } catch { return undefined; }
+};
+
+/** Shape-guarded stored-playlist lookup (PlaylistsView parity): a
+ *  non-array list reads as no copy, and a null/partial/throwing entry
+ *  is skipped instead of throwing out of `.find` before the save's try. */
+const findStoredPlaylistById = (playlistId: unknown): Playlist | undefined => {
+  try {
+    if (typeof playlistId !== 'string' || playlistId === '') return undefined;
+    const list = useAppStore.getState().playlists;
+    if (!Array.isArray(list)) return undefined;
+    const found = list.find((entry) => {
+      try {
+        return !!entry && typeof entry === 'object'
+          && (entry as { playlistId?: unknown }).playlistId === playlistId;
+      } catch { return false; }
+    });
+    return found as Playlist | undefined;
+  } catch { return undefined; }
+};
+
+/** The item identity a display actually DRAWS, span-routed (PlaybackBar
+ *  `drawnPlaybackFor` parity): itself, or — in span mode, when the routed
+ *  span source is span-eligible and this display is not pinned to its own
+ *  video/web/application runtime — the span source's entry, with the
+ *  routedSpanPhoto fallback for a photo keyed by its apply-target carrier.
+ *  The Next claim capture/subscription/catch identity must use THIS, not
+ *  the display's own lookup: under span routing the own entry misses (or
+ *  names a stale item), so the claim released on the wrong change. */
+const drawnItemIdForMonitor = (state: ReturnType<typeof useAppStore.getState>, monitorId: string): string | null => {
+  const ownItemId = (): string | null => {
+    try {
+      if (!Array.isArray(state.monitors)) return null;
+      const own = state.monitors.find((m) => { try { return !!m && m.monitorId === monitorId; } catch { return false; } });
+      if (!own) return null;
+      try { return own.activeWallpaperId ?? currentWallpaperForMonitor(own, state.wallpapers, state.photoStatus).photo?.id ?? null; }
+      catch { try { return own.activeWallpaperId ?? null; } catch { return null; } }
+    } catch { return null; }
+  };
+  try {
+    if (!Array.isArray(state.monitors)) return null;
+    const monitor = state.monitors.find((m) => { try { return !!m && m.monitorId === monitorId; } catch { return false; } });
+    if (!monitor) return null;
+    let drawn = monitor;
+    let drawsSpan = false;
+    if (state.settings?.multiMonitorMode === 'span') {
+      const spanSource = spanSourceMonitor(state.monitors, state.wallpapers, state.photoStatus, state.settings?.multiMonitorMode === 'span');
+      if (spanSource) {
+        if (spanSource.monitorId === monitor.monitorId) {
+          drawn = spanSource;
+          drawsSpan = true;
+        } else {
+          const ownItem = currentWallpaperForMonitor(monitor, state.wallpapers, state.photoStatus).wallpaper;
+          const pinnedNative = !!ownItem && (ownItem.type === 'video' || ownItem.type === 'web' || ownItem.type === 'application');
+          if (!pinnedNative && isSpanEligibleMonitor(spanSource, state.monitors, state.wallpapers, state.photoStatus)) {
+            drawn = spanSource;
+            drawsSpan = true;
+          }
+        }
+      }
+    }
+    const resolved = currentWallpaperForMonitor(drawn, state.wallpapers, state.photoStatus);
+    let photo = resolved.photo ?? null;
+    if (drawsSpan && !photo && !resolved.wallpaper) {
+      photo = routedSpanPhoto(drawn, state.monitors, state.wallpapers, state.photoStatus);
+    }
+    return drawn.activeWallpaperId ?? photo?.id ?? null;
+  } catch { return ownItemId(); }
+};
+
 /** One refreshLive attempt that reports whether its snapshot actually
  *  LANDED for the TARGET monitor (PlaybackBar `refreshLiveLanded`
  *  mirror): refreshLive resolves even when its snapshot was dropped as
@@ -594,6 +669,48 @@ interface ParkedPlaylistDraft {
   writeTick?: number;
 }
 const parkedPlaylistDrafts = new Map<string, ParkedPlaylistDraft>();
+/** Park invalidation watcher: a playlist deleted from the Playlists tab
+ *  while this panel is UNMOUNTED (away) must purge its park — otherwise a
+ *  later recreate under the same id reseeds the deleted incarnation's
+ *  edits. (The drawer-delete and unmount-park paths already handle their
+ *  own cases; this covers the away case, where neither runs.) Installed
+ *  once at module load and never uninstalled, so it observes removals
+ *  while unmounted. A non-array/unreadable list keeps the previous id
+ *  set (no purge on an unprovable removal). */
+let parkWatcherPrevIds: Set<string> | null = null;
+const playlistIdsInStore = (): Set<string> | null => {
+  try {
+    const list = useAppStore.getState().playlists;
+    if (!Array.isArray(list)) return null;
+    const ids = new Set<string>();
+    for (const entry of list) {
+      const id = safeTrimmedPlaylistId(entry);
+      if (id) ids.add(id);
+    }
+    return ids;
+  } catch { return null; }
+};
+let parkWatcherInstalled = false;
+const ensureParkInvalidationWatcher = (): void => {
+  if (parkWatcherInstalled) return;
+  parkWatcherInstalled = true;
+  parkWatcherPrevIds = playlistIdsInStore();
+  try {
+    useAppStore.subscribe(() => {
+      try {
+        const currentIds = playlistIdsInStore();
+        if (!currentIds) return;
+        const prevIds = parkWatcherPrevIds;
+        parkWatcherPrevIds = currentIds;
+        if (!prevIds) return;
+        for (const id of prevIds) {
+          if (!currentIds.has(id) && parkedPlaylistDrafts.has(id)) parkedPlaylistDrafts.delete(id);
+        }
+      } catch { /* watcher must never break the store dispatch */ }
+    });
+  } catch { /* subscription unavailable: parks just lack away-invalidation */ }
+};
+ensureParkInvalidationWatcher();
 /** Monotonic tick shared by base advances and park writes, module-wide:
  *  cross-instance ordering (a replaced instance's save landing vs the
  *  remounted instance's base) needs ONE counter, not per-instance ones. */
@@ -655,6 +772,11 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
   const deletePlaylist = useAppStore((s) => s.deletePlaylist);
   const playbackNext = useAppStore((s) => s.playbackNext);
   const monitorId = useAppStore((s) => (s.monitors.find((m) => m.monitorId === s.selectedMonitorId) ?? s.monitors[0])?.monitorId);
+  // Reactive load gate for disabling Save/Delete (the live
+  // playlistsLoadGateOk check): while the gate fails the buttons are
+  // disabled instead of enabled-but-silent, and a refused activation
+  // toasts the reason instead of returning silently.
+  const playlistsReadyGate = useAppStore((s) => !!s.loaded && !!s.playlistsLoaded && !s.loadFailed);
   const playingHere = useAppStore((s) => {
     const m = s.monitors.find((x) => x.monitorId === s.selectedMonitorId) ?? s.monitors[0];
     return m?.activeSource.kind === 'playlist' && m.activeSource.playlistId === playlist.playlistId;
@@ -764,7 +886,7 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
       // disconnect releases the claim immediately instead of skipping this
       // claim forever and leaking it until the failsafe.
       if (!m) { releaseNextClaim(claim.token, claim.monitorId); continue; }
-      const itemId = m.activeWallpaperId ?? currentWallpaperForMonitor(m, state.wallpapers, state.photoStatus).photo?.id ?? null;
+      const itemId = drawnItemIdForMonitor(state, claim.monitorId);
       if (itemId !== claim.itemId) releaseNextClaim(claim.token, claim.monitorId);
     }
   }), []);
@@ -1123,18 +1245,26 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
     // Load gate, live at action time: the edit base is judged against the
     // store copy below, so an unloaded/stale/failed list must refuse
     // instead of overwriting from a snapshot that never landed.
-    if (!playlistsLoadGateOk()) return;
+    if (!playlistsLoadGateOk()) {
+      toast.error(new Error('Your playlists have not loaded yet — try again in a moment.'), 'Playlists not loaded');
+      return;
+    }
     // Recheck the edit-base token against the live store copy: changed (or
     // deleted) elsewhere since this draft was seeded — warn and don't
     // overwrite (the Playlists view's save reconciliation, mirrored here).
-    const storeCopy = useAppStore.getState().playlists.find((p) => p.playlistId === draft.playlistId);
+    // Guarded find + stringify: this whole reconciliation runs BEFORE
+    // the try below, so an unguarded `.find`/raw stringify threw a
+    // silent unhandled rejection (no toast, no save) on a hostile list.
+    const storeCopy = findStoredPlaylistById(draft.playlistId);
+    const storeCopyJson = storeCopy ? safeJsonStringify(storeCopy) : undefined;
+    const draftNowJson = safeJsonStringify(draftRef.current);
     // Edit-base resync (revert/exact-publish paths): if the draft has become
     // IDENTICAL to the current store copy (the user reverted every edit, or
     // an exact publish landed), the base is simply stale — resync it to the
     // current copy instead of warning "changed elsewhere" over a draft that
     // no longer diverges from anything.
-    if (storeCopy && JSON.stringify(draftRef.current) === JSON.stringify(storeCopy)) {
-      advanceBaseJson(JSON.stringify(storeCopy), storeCopy.playlistId);
+    if (storeCopy && storeCopyJson !== undefined && draftNowJson !== undefined && draftNowJson === storeCopyJson) {
+      advanceBaseJson(storeCopyJson, storeCopy.playlistId);
     }
     // Repaired-park adoption (mid-save instance replacement): a save that
     // landed while this instance was reseeding from a consumed park wrote a
@@ -1146,12 +1276,11 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
       // (park baseTick still the latest base tick): a stale/lingering save
       // park matching a store copy the store legitimately returned to must
       // NOT adopt its base past the changed-elsewhere guard below.
-      const storeCopyJson = JSON.stringify(storeCopy);
-      if (expireSaveParkOnRecognition(storeCopy.playlistId, storeCopyJson)) {
+      if (storeCopyJson !== undefined && expireSaveParkOnRecognition(storeCopy.playlistId, storeCopyJson)) {
         advanceBaseJson(storeCopyJson, storeCopy.playlistId);
       }
     }
-    if (!storeCopy || JSON.stringify(storeCopy) !== baseJsonRef.current) {
+    if (!storeCopy || storeCopyJson === undefined || storeCopyJson !== baseJsonRef.current) {
       toast.error(new Error(storeCopy
         ? 'This playlist was changed elsewhere. Your unsaved edits are kept — compare before saving, or use Undo changes to discard them.'
         : 'This playlist was deleted elsewhere, so these edits were not saved.'), storeCopy ? 'Playlist changed elsewhere' : 'Playlist deleted elsewhere');
@@ -1248,7 +1377,10 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
     // Load gate at action time (rechecked post-confirm below): deleting
     // from a stale/unloaded list could remove a playlist the backend
     // has already changed/replaced.
-    if (!playlistsLoadGateOk()) return;
+    if (!playlistsLoadGateOk()) {
+      toast.error(new Error('Your playlists have not loaded yet — try again in a moment.'), 'Playlists not loaded');
+      return;
+    }
     // Capture identity + selection at remove() ENTRY, before the confirm
     // await: capturing after the await read whatever selection the user
     // had switched to (and back) while the confirm was up, and the
@@ -1297,7 +1429,10 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
     if (savingRef.current || deletingRef.current || isAnyPlaylistsBusy()) return;
     // Post-confirm load-gate recheck: a refresh failing while the confirm
     // was up must stop the stale delete from proceeding.
-    if (!playlistsLoadGateOk()) return;
+    if (!playlistsLoadGateOk()) {
+      toast.error(new Error('Your playlists have not loaded yet — try again in a moment.'), 'Playlists not loaded');
+      return;
+    }
     let deletedOk = false;
     deletingRef.current = true;
     setDeleting(true);
@@ -1423,7 +1558,7 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
             const claimInfo: NextClaim = {
               monitorId,
               token: claim,
-              itemId: claimMonitor ? (claimMonitor.activeWallpaperId ?? currentWallpaperForMonitor(claimMonitor, stateAtClaim.wallpapers, stateAtClaim.photoStatus).photo?.id ?? null) : null,
+              itemId: claimMonitor ? drawnItemIdForMonitor(stateAtClaim, monitorId) : null,
               timer: null,
               attempt,
             };
@@ -1471,8 +1606,7 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
                     if (!freshMonitor) {
                       freshMonitorMissing = true;
                     } else {
-                      freshItem = freshMonitor.activeWallpaperId
-                        ?? currentWallpaperForMonitor(freshMonitor, fresh.wallpapers, fresh.photoStatus).photo?.id ?? null;
+                      freshItem = drawnItemIdForMonitor(fresh, capturedMonitorId);
                     }
                   } catch { freshMonitorMissing = false; }
                   if (freshMonitorMissing) {
@@ -1502,7 +1636,7 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
         stash={editorStash && editorStash.playlistId === draft.playlistId ? editorStash : null}
         onStashChange={handleEditorStashChange} />
       <div className="inspector-buttons">
-        <button type="button" ref={saveBtnRef} className="button button-primary" disabled={!dirty || saving || deleting || sharedBusy || !playlistIsValid(draft)}
+        <button type="button" ref={saveBtnRef} className="button button-primary" disabled={!dirty || saving || deleting || sharedBusy || !playlistIsValid(draft) || !playlistsReadyGate}
           onFocus={() => { saveHadFocusRef.current = true; }}
           onBlur={(event) => {
             if (panelDisabledRef.current) return;
@@ -1532,7 +1666,7 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
       </div>
       <button type="button" className="button" onClick={onMore}>All playlists…</button>
       <div className="inspector-danger">
-        <button type="button" className="button button-danger-quiet" ref={deleteBtnRef} disabled={saving || deleting || sharedBusy}
+        <button type="button" className="button button-danger-quiet" ref={deleteBtnRef} disabled={saving || deleting || sharedBusy || !playlistsReadyGate}
           onFocus={() => { deleteHadFocusRef.current = true; }}
           onBlur={(event) => {
             if (panelDisabledRef.current) return;

@@ -490,6 +490,29 @@ fn stdout_line_is_file_progress(line: &str) -> bool {
     .any(|prefix| lower.starts_with(prefix))
 }
 
+/// The bytes of one stdout chunk to feed the 2FA prompt scanner: complete
+/// per-file progress lines (the same shapes [`stdout_line_is_file_progress`]
+/// exempts from the failure scan) are dropped, so an untrusted file path
+/// that merely CONTAINS a prompt-shaped marker (e.g. a path named after a
+/// Steam Guard prompt) cannot fire a phantom prompt. The unterminated tail
+/// is kept verbatim: a real prompt has no newline, so it survives whole in
+/// the tail (and a split prompt still coalesces in the scanner window).
+fn prompt_scan_chunk(chunk: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(chunk.len());
+    let mut start = 0usize;
+    for (idx, &b) in chunk.iter().enumerate() {
+        if b == b'\n' {
+            let line = String::from_utf8_lossy(&chunk[start..idx]);
+            if !stdout_line_is_file_progress(line.trim_end_matches('\r')) {
+                out.extend_from_slice(&chunk[start..=idx]);
+            }
+            start = idx + 1;
+        }
+    }
+    out.extend_from_slice(&chunk[start..]);
+    out
+}
+
 async fn handle_stdout_line(
     line: &str,
     parser: &mut StdoutParser,
@@ -593,6 +616,24 @@ where
                 line.fill(0);
                 password_sent = true;
                 pending.drain(..end);
+            } else if password.is_none() {
+                if let Some(end) = find_password_prompt_end(&pending) {
+                    // No password configured but the child is prompting
+                    // for one on a LIVE stdin pipe: leaving it unanswered
+                    // would block the child on read forever (no more
+                    // stdout to drain, this loop waiting on stdout), so
+                    // shut stdin down (the child gets EOF and can exit,
+                    // like the no-code paths below) and latch the failure
+                    // the failure scan would report for this prompt.
+                    // Drain the prompt so it is not re-detected, and mark
+                    // it handled so the shutdown fires once.
+                    failure = failure.or(Some(
+                        "Sign in to Steam again. The saved Steam session is missing or expired.",
+                    ));
+                    pending.drain(..end);
+                    shutdown_stdin(stdin).await;
+                    password_sent = true;
+                }
             }
         }
         // 2FA prompt on stdout: feed the raw chunk through the same
@@ -603,7 +644,8 @@ where
         // prompts are handled FIFO, mirroring the stderr pump.
         if !stdout_drain_only {
             let detected = if two_fa_rx.is_some() || !codes_enabled {
-                stdout_scanner.push(&buf[..n])
+                let scan_chunk = prompt_scan_chunk(&buf[..n]);
+                stdout_scanner.push(&scan_chunk)
             } else {
                 None
             };
@@ -667,8 +709,8 @@ where
                                                     )
                                                     .await;
                                                 }
-                                                if let Some(p) =
-                                                    stdout_scanner.push(&buf[..m])
+                                                let scan_chunk = prompt_scan_chunk(&buf[..m]);
+                                                if let Some(p) = stdout_scanner.push(&scan_chunk)
                                                 {
                                                     // Same pending drain as
                                                     // the initial prompt: the
@@ -1038,9 +1080,11 @@ fn sidecar_descendant_pids(
 /// the killed child's pipe dominates its exit) instead of an unbounded `join`
 /// that a grandchild holding the write end could wedge forever.
 /// `CreationDate` is formatted with the round-trip (`'o'`) specifier so the
-/// strings are ISO-8601 and compare SORTABLY as text — the default CIM date
-/// rendering is culture-dependent (`9/12/2026 …` vs `12/9/2026 …`) and lexical
-/// comparison across entries was meaningless.
+/// strings are ISO-8601 — the default CIM date rendering is
+/// culture-dependent (`9/12/2026 …` vs `12/9/2026 …`) and lexical
+/// comparison across entries was meaningless. Comparisons parse the
+/// stamps to offset-aware UTC instants (`cim_stamp_before`): plain
+/// lexical order still inverts across a DST fall-back's repeated hour.
 #[cfg(windows)]
 fn windows_cim_csv() -> Option<String> {
     use std::io::Read as _;
@@ -1188,6 +1232,124 @@ fn windows_process_rows() -> Vec<(u32, u32, String)> {
     rows
 }
 
+/// Parses a CIM round-trip (`'o'`) creation stamp to a UTC instant
+/// (100 ns ticks since the Unix epoch), offset-aware: two stamps in the
+/// repeated wall-clock hour at a DST fall-back (`01:30-04:00` then
+/// `01:15-05:00`) order correctly as instants (05:30Z < 06:15Z) where a
+/// lexical string compare inverts them. A stamp with no offset suffix is
+/// read as its wall-clock fields (consistent when both sides are naive);
+/// anything unparseable returns `None`. Compiled on every platform so
+/// the conversion is testable off-Windows.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn cim_stamp_instant(s: &str) -> Option<i128> {
+    fn days_from_civil(y_in: i64, m: i64, d: i64) -> i64 {
+        // Howard Hinnant's days_from_civil (days since 1970-01-01).
+        let y = if m <= 2 { y_in - 1 } else { y_in };
+        let era = if y >= 0 { y } else { y - 399 } / 400;
+        let yoe = y - era * 400;
+        let mp = if m > 2 { m - 3 } else { m + 9 };
+        let doy = (153 * mp + 2) / 5 + d - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        era * 146_097 + doe - 719_468
+    }
+    let b = s.as_bytes();
+    if b.len() < 19
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || !(b[10] == b'T' || b[10] == b' ')
+        || b[13] != b':'
+        || b[16] != b':'
+    {
+        return None;
+    }
+    let num = |from: usize, to: usize| -> Option<i64> {
+        std::str::from_utf8(b.get(from..to)?).ok()?.parse().ok()
+    };
+    let (year, month, day, hour, minute, second) = (
+        num(0, 4)?,
+        num(5, 7)?,
+        num(8, 10)?,
+        num(11, 13)?,
+        num(14, 16)?,
+        num(17, 19)?,
+    );
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return None;
+    }
+    let mut idx = 19usize;
+    let mut frac_ticks: i128 = 0;
+    if b.get(idx) == Some(&b'.') {
+        idx += 1;
+        let start = idx;
+        while b.get(idx).is_some_and(u8::is_ascii_digit) {
+            idx += 1;
+        }
+        let digits = b.get(start..idx)?;
+        if digits.is_empty() {
+            return None;
+        }
+        // Scale the fraction to 100 ns ticks (7 digits), truncating past it.
+        for &digit in digits.iter().take(7) {
+            frac_ticks = frac_ticks * 10 + i128::from(digit - b'0');
+        }
+        for _ in digits.len().min(7)..7 {
+            frac_ticks *= 10;
+        }
+    }
+    let offset_secs: i128 = match b.get(idx) {
+        None => 0,
+        Some(b'Z' | b'z') => {
+            if idx + 1 != b.len() {
+                return None;
+            }
+            0
+        }
+        Some(b'+' | b'-') => {
+            let sign: i128 = if b[idx] == b'-' { -1 } else { 1 };
+            let rest = b.get(idx + 1..)?;
+            let two = |bytes: &[u8]| -> Option<i128> {
+                if bytes.len() != 2 || !bytes.iter().all(u8::is_ascii_digit) {
+                    return None;
+                }
+                Some(i128::from(bytes[0] - b'0') * 10 + i128::from(bytes[1] - b'0'))
+            };
+            let (oh, om) = if rest.len() == 2 {
+                (two(rest)?, 0)
+            } else if rest.len() == 4 {
+                (two(rest.get(..2)?)?, two(rest.get(2..)?)?)
+            } else if rest.len() == 5 && rest[2] == b':' {
+                (two(rest.get(..2)?)?, two(rest.get(3..)?)?)
+            } else {
+                return None;
+            };
+            if oh > 23 || om > 59 {
+                return None;
+            }
+            sign * (oh * 3600 + om * 60)
+        }
+        Some(_) => return None,
+    };
+    let days = i128::from(days_from_civil(year, month, day));
+    let secs = days * 86_400 + i128::from(hour * 3600 + minute * 60 + second) - offset_secs;
+    Some(secs * 10_000_000 + frac_ticks)
+}
+
+/// Whether CIM stamp `a` is strictly before stamp `b`, compared as UTC
+/// instants when both parse (see [`cim_stamp_instant`]); lexical order
+/// is the fallback for unparseable stamps.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn cim_stamp_before(a: &str, b: &str) -> bool {
+    match (cim_stamp_instant(a), cim_stamp_instant(b)) {
+        (Some(x), Some(y)) => x < y,
+        _ => a < b,
+    }
+}
+
 /// Descendants of `root` derived from ONE already-fetched CIM listing
 /// (rows from [`windows_process_rows`]): callers that also need a fact
 /// about the same listing (root absent, root stamp) pass their rows here
@@ -1210,10 +1372,11 @@ fn windows_descendants_from_rows(
     let mut children: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
     // Creation check: only processes created at/after the leader can be its
     // descendants (guards against pid reuse between spawn and snapshot).
-    // `CreationDate` strings are round-trip formatted, so lexical order is
-    // chronological order. The bound is the SPAWN STAMP when known (the
-    // leader's own creation as captured at spawn), never a bound derived
-    // from the candidates themselves.
+    // `CreationDate` strings are round-trip formatted, but compared as
+    // offset-aware UTC instants (see `cim_stamp_before`): lexical order
+    // inverts across the repeated hour at a DST fall-back. The bound is
+    // the SPAWN STAMP when known (the leader's own creation as captured
+    // at spawn), never a bound derived from the candidates themselves.
     let known_spawn_stamp = spawn_stamp.filter(|s| !s.is_empty());
     let lower_bound: Option<String> = match &leader_created {
         Some(created) => Some(
@@ -1241,7 +1404,7 @@ fn windows_descendants_from_rows(
     };
     for (pid, parent, created) in rows {
         if let Some(bound) = &lower_bound {
-            if created.as_str() < bound.as_str() {
+            if cim_stamp_before(created, bound) {
                 continue;
             }
         }
@@ -2239,7 +2402,7 @@ fn kill_process_group(
                     continue;
                 }
                 if let Some(leader_stamp) = leader_stamp.filter(|s| !s.is_empty()) {
-                    if stamp.as_str() < leader_stamp {
+                    if cim_stamp_before(&stamp, leader_stamp) {
                         tracing::warn!(
                         "skipping post-kill sidecar descendant {descendant}: created before the leader (not part of its tree)"
                     );
@@ -2318,7 +2481,7 @@ fn spawn_tracked_kill(
         let result = task.await;
         let _ = done_tx.send(result);
     });
-    register_pending_kill(tracker);
+    register_pending_kill(tracker, deadline);
     done_rx
 }
 
@@ -2366,14 +2529,18 @@ async fn kill_tree(
 
 /// Kill tasks handed off by `KillOnAbort::drop` inside a runtime: tracked (not
 /// fire-and-forget) so the NEXT sidecar run awaits them to completion within the
-/// same shared budget before spawning, instead of losing their handles.
-static PENDING_KILLS: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>> =
+/// same shared budget before spawning, instead of losing their handles. Each
+/// entry carries the kill's own expected-completion deadline (its blocking
+/// kill deadline + grace): a drain that started before a kill was registered
+/// must not clear that handle merely because the drain's own window elapsed
+/// while the kill's deadline has not (see `await_pending_kills`).
+static PENDING_KILLS: std::sync::Mutex<Vec<(Instant, tokio::task::JoinHandle<()>)>> =
     std::sync::Mutex::new(Vec::new());
 
-fn register_pending_kill(handle: tokio::task::JoinHandle<()>) {
+fn register_pending_kill(handle: tokio::task::JoinHandle<()>, kill_deadline: Instant) {
     if let Ok(mut pending) = PENDING_KILLS.lock() {
-        pending.retain(|h| !h.is_finished());
-        pending.push(handle);
+        pending.retain(|(_, h)| !h.is_finished());
+        pending.push((kill_deadline + KILL_ASYNC_GRACE, handle));
     }
 }
 
@@ -2386,28 +2553,34 @@ async fn await_pending_kills() {
     // ownership on cancellation, detaching kills the next spawn was meant
     // to await.) Kills registered WHILE this await runs are picked up by
     // the next poll iteration. Handles run concurrently, so one shared
-    // budget window from entry bounds the whole drain; past it the
-    // remainder is detached with a warning (their internal shared kill
-    // deadline has already stopped further kills).
+    // budget window from entry bounds the whole drain — extended to the
+    // latest registered kill's own deadline (a kill registered >10s into
+    // this drain carries a deadline well past the drain window; clearing
+    // its handle at window expiry would detach a kill whose internal
+    // deadline has NOT yet stopped further kills, and let the next spawn
+    // race it). Past the extended bound (hard-capped so a stream of late
+    // registrations cannot hold the drain open forever) only handles
+    // whose own deadline has passed are cleared; unexpired handles stay
+    // registered for the next drain.
     let budget = KILL_BUDGET + KILL_ASYNC_GRACE;
     let started = Instant::now();
+    let hard_cap = started + Duration::from_secs(120);
     loop {
         let mut finished = Vec::new();
-        let mut any_pending: bool;
-        match PENDING_KILLS.lock() {
+        let any_pending = match PENDING_KILLS.lock() {
             Ok(mut pending) => {
                 let mut i = 0;
                 while i < pending.len() {
-                    if pending[i].is_finished() {
-                        finished.push(pending.remove(i));
+                    if pending[i].1.is_finished() {
+                        finished.push(pending.remove(i).1);
                     } else {
                         i += 1;
                     }
                 }
-                any_pending = !pending.is_empty();
+                !pending.is_empty()
             }
             Err(_) => return,
-        }
+        };
         for handle in finished {
             if let Err(err) = handle.await {
                 tracing::warn!("pending sidecar kill from an aborted run failed: {err}");
@@ -2426,14 +2599,29 @@ async fn await_pending_kills() {
             }
         }
         if started.elapsed() >= budget {
-            if let Ok(mut pending) = PENDING_KILLS.lock() {
-                let detached = pending.len();
-                pending.clear();
-                tracing::warn!(
-                    "pending sidecar kill(s) exceeded its budget; detached {detached} handle(s) (their shared deadline has stopped further kills)"
-                );
+            let now = Instant::now();
+            match PENDING_KILLS.lock() {
+                Ok(mut pending) => {
+                    let latest = pending.iter().map(|(deadline, _)| *deadline).max();
+                    if latest.is_some_and(|deadline| deadline > now) && now < hard_cap {
+                        // A registered kill's own deadline has not passed:
+                        // keep draining until it does (bounded by the
+                        // hard cap above), instead of detaching it at
+                        // this drain's window expiry.
+                    } else {
+                        let before = pending.len();
+                        pending.retain(|(deadline, h)| *deadline > now && !h.is_finished());
+                        let detached = before - pending.len();
+                        if detached > 0 {
+                            tracing::warn!(
+                                "pending sidecar kill(s) exceeded its budget; detached {detached} expired handle(s) (their shared deadline has stopped further kills)"
+                            );
+                        }
+                        return;
+                    }
+                }
+                Err(_) => return,
             }
-            return;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
@@ -2480,6 +2668,7 @@ impl Drop for KillOnAbort {
             let captured_pgid = self.pgid;
             let leader_stamp = self.leader_stamp.clone();
             let deadline = Instant::now() + KILL_BUDGET;
+            let kill_deadline = deadline;
             let verified_kill = move || {
                 // Deadline recheck FIRST: this task may have sat queued in
                 // the blocking pool past the shared budget, and the stamp
@@ -2530,7 +2719,7 @@ impl Drop for KillOnAbort {
             match tokio::runtime::Handle::try_current() {
                 Ok(handle) => {
                     let kill_handle = handle.spawn_blocking(verified_kill);
-                    register_pending_kill(kill_handle);
+                    register_pending_kill(kill_handle, kill_deadline);
                 }
                 Err(_) => verified_kill(),
             }
@@ -3666,6 +3855,94 @@ mod tests {
         let out = b"Enter account password for \"ian\": ";
         let failure = pump_stdout(&out[..], &events, None, &sink()).await.unwrap();
         assert!(failure.unwrap().contains("Sign in to Steam again"));
+    }
+
+    #[tokio::test]
+    async fn password_prompt_without_password_shuts_live_stdin_down() {
+        // The child stays alive (stdout pipe open) after prompting: with
+        // no password configured the pump must shut stdin down at once
+        // (the child gets EOF instead of blocking on read forever while
+        // this pump waits for stdout that will never come), and latch
+        // the sign-in-again failure.
+        let (mut producer, reader) = tokio::io::duplex(64);
+        let (events, _rx) = mpsc::channel(8);
+        let stdin: Mutex<Option<Vec<u8>>> = Mutex::new(Some(Vec::new()));
+        let pump = pump_stdout(reader, &events, None, &stdin);
+        tokio::pin!(pump);
+        producer
+            .write_all(b"Enter account password for \"ian\": ")
+            .await
+            .unwrap();
+        let mut shut_down = false;
+        for _ in 0..50 {
+            if tokio::time::timeout(Duration::from_millis(10), &mut pump)
+                .await
+                .is_ok()
+            {
+                break; // completed early: asserted below via shut_down
+            }
+            if stdin.lock().await.is_none() {
+                shut_down = true;
+                break;
+            }
+        }
+        assert!(shut_down, "stdin was not shut down at the prompt");
+        drop(producer);
+        let failure = pump.await.unwrap();
+        assert!(failure.unwrap().contains("Sign in to Steam again"));
+        assert!(stdin.lock().await.is_none());
+    }
+
+    #[test]
+    fn prompt_scan_chunk_exempts_per_file_progress_lines() {
+        // A prompt-shaped marker inside a per-file progress path is a
+        // phantom prompt: the whole progress line is dropped from the
+        // scan chunk (numeric-percent shape and verb-led shape alike).
+        let pct = b" 42.68% depots/1/STEAM GUARD! Please enter your 2-factor auth code from your authenticator app: \n";
+        assert!(prompt_scan_chunk(pct).is_empty());
+        let verb = b"Downloading STEAM GUARD! Please enter your 2-factor auth code from your authenticator app: file\n";
+        assert!(prompt_scan_chunk(verb).is_empty());
+        // A real prompt (unterminated tail) survives filtering, with a
+        // preceding progress line stripped.
+        let chunk = b" 42.68% depots/1/file.bin\nSTEAM GUARD! Please enter your 2-factor auth code from your authenticator app: ";
+        let filtered = prompt_scan_chunk(chunk);
+        assert!(
+            detect_2fa_prompt(&filtered).is_some(),
+            "real prompt tail must survive: {filtered:?}"
+        );
+    }
+
+    #[test]
+    fn cim_stamp_before_compares_utc_instants_across_dst_fallback() {
+        // Repeated wall-clock hour at fall-back: 01:30-04:00 (05:30Z)
+        // precedes 01:15-05:00 (06:15Z) as instants, the opposite of
+        // lexical string order.
+        assert!(cim_stamp_before(
+            "2026-11-01T01:30:00.0000000-04:00",
+            "2026-11-01T01:15:00.0000000-05:00"
+        ));
+        assert!(!cim_stamp_before(
+            "2026-11-01T01:15:00.0000000-05:00",
+            "2026-11-01T01:30:00.0000000-04:00"
+        ));
+        // The same instant spelled at two offsets compares equal.
+        assert!(!cim_stamp_before(
+            "2026-01-01T03:00:00+01:00",
+            "2026-01-01T02:00:00Z"
+        ));
+        assert!(!cim_stamp_before(
+            "2026-01-01T02:00:00Z",
+            "2026-01-01T03:00:00+01:00"
+        ));
+        // Fractions order within a second; unparseable stamps fall back
+        // to lexical order.
+        assert!(cim_stamp_before(
+            "2026-01-01T00:00:00.5000000Z",
+            "2026-01-01T00:00:01Z"
+        ));
+        assert!(cim_stamp_before("abc", "abd"));
+        assert!(cim_stamp_instant("2026-01-01T00:00:00Z").is_some());
+        assert!(cim_stamp_instant("not a date").is_none());
     }
 
     #[tokio::test]

@@ -697,27 +697,42 @@ fn compat_fold_str(c: char) -> Option<String> {
 /// reserved name or DOS stem from folding to itself).
 /// Public so other crates (the renderer's reserved-name predicate) can
 /// share exactly this fold instead of drifting.
-/// Strip `i`/`I` + U+0307 (combining dot above) sequences until none
-/// remain. A single `str::replace` pass is NOT enough: on stacked dots
-/// (`i` + U+0307 × N) one pass removes only the first dot (the match
-/// consumes the `i` and one dot, leaving `i` + N-1 dots as residue), so
-/// `i\u{0307}\u{0307}` survived as a dotted-i spelling. Each pass
-/// removes at least one dot per run, and a run can be at most the input
-/// length, so looping to a fixed point within `chars + 1` passes is
-/// both terminating and complete.
+/// Strip `i`/`I` + U+0307 (combining dot above) sequences in one
+/// linear pass, building the output String once: a dot is dropped
+/// whenever the last emitted char is the folded `i`, which also removes
+/// STACKED dots (`i` + U+0307 × N — a single `str::replace` pass is NOT
+/// enough there, since its match consumes the `i` and one dot and
+/// leaves `i` + N-1 dots as residue) without rescanning the whole
+/// string per dot. `I` followed by a dot folds to plain `i` (the
+/// replace semantics this replaces); a dot after any other char is
+/// kept verbatim.
 fn strip_combining_dot_above(s: &str) -> String {
     if !s.contains('\u{0307}') {
         return s.to_string();
     }
-    let mut cur = s.to_string();
-    for _ in 0..=s.chars().count() {
-        let next = cur.replace("i\u{0307}", "i").replace("I\u{0307}", "i");
-        if next == cur {
-            break;
+    let mut out = String::with_capacity(s.len());
+    let mut prev: Option<char> = None;
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            'i' => {
+                out.push('i');
+                prev = Some('i');
+            }
+            'I' if chars.peek() == Some(&'\u{0307}') => {
+                out.push('i');
+                prev = Some('i');
+            }
+            '\u{0307}' if prev == Some('i') => {
+                // Dropped: `prev` stays `i`, so stacked dots drop too.
+            }
+            _ => {
+                out.push(c);
+                prev = Some(c);
+            }
         }
-        cur = next;
     }
-    cur
+    out
 }
 
 pub fn fold_str(s: &str) -> String {

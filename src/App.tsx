@@ -9,8 +9,8 @@ import { PlaybackBar } from './components/PlaybackBar';
 import { ResourceUsage } from './components/ResourceUsage';
 import { WindowControls, WindowsCaptionButtons, isWindowsPlatform } from './components/WindowControls';
 import { AllWallpapersView } from './components/views/AllWallpapersView';
-import { errorMessage, useAppStore } from './store/useAppStore';
-import { toast } from './store/feedback';
+import { useAppStore } from './store/useAppStore';
+import { toast, useFeedback } from './store/feedback';
 import { usePageVisible } from './lib/hooks';
 import type { Playlist } from './types/ipc';
 import type { PlaylistModeStash } from './components/PlaylistEditor';
@@ -109,7 +109,9 @@ export class ModalErrorBoundary extends React.Component<{ children: React.ReactN
     // remount this boundary and re-fire the same cached lazy rejection.
     if (this.reported) return;
     this.reported = true;
-    this.props.onError?.(error);
+    // Guarded (mirroring `ErrorBoundary`): a throwing parent handler must
+    // never escape the boundary's catch into the root.
+    try { this.props.onError?.(error); } catch { /* the latch above already stands */ }
   }
 
   render(): React.ReactNode {
@@ -183,6 +185,8 @@ export class ErrorBoundary extends React.Component<{ children: React.ReactNode; 
   }
 }
 
+const EMPTY_FEEDBACK_TOASTS: never[] = [];
+
 /**
  * Isolation boundary for the shell feedback surfaces (`FeedbackHost`,
  * `StatusBanner`): they sit OUTSIDE the view/modal boundaries, so without
@@ -191,7 +195,10 @@ export class ErrorBoundary extends React.Component<{ children: React.ReactNode; 
  * banner isolation, a caught throw renders null — only that surface
  * disappears, the shell and the current view/draft keep working.
  */
-export class ShellFeedbackErrorBoundary extends React.Component<{ children: React.ReactNode }, { hasError: boolean }> {
+export class ShellFeedbackErrorBoundary extends React.Component<
+  { children: React.ReactNode; resetKey?: unknown; toasts?: unknown },
+  { hasError: boolean }
+> {
   state: { hasError: boolean } = { hasError: false };
 
   static getDerivedStateFromError(): { hasError: boolean } {
@@ -200,6 +207,44 @@ export class ShellFeedbackErrorBoundary extends React.Component<{ children: Reac
 
   componentDidCatch(error: unknown): void {
     console.error('A TruongPaper feedback surface failed', error);
+  }
+
+  // Reset (mirroring the tray's `StatusBannerErrorBoundary`): a transient
+  // throw must not latch the surface off forever. The latch clears when
+  // the reset signal changes identity — a NEW toasts array (a toast
+  // arrived or left), a caller `resetKey` rotation (the shell show epoch:
+  // page became visible / window focused), or a `toasts` prop change —
+  // and ONLY on such a change, never merely because the parent
+  // re-rendered, so a persistently throwing surface cannot retry-loop.
+  componentDidUpdate(prevProps: { resetKey?: unknown; toasts?: unknown }): void {
+    if (!this.state.hasError) return;
+    if (prevProps.resetKey !== this.props.resetKey || prevProps.toasts !== this.props.toasts) {
+      this.setState({ hasError: false });
+    }
+  }
+
+  // Direct-usage reset path (the shell wiring passes `toasts`/`resetKey`
+  // explicitly): also watch the feedback store itself, so a boundary
+  // mounted around a feedback surface without those props still clears
+  // its latch when the toasts list identity changes.
+  private unsubscribeToasts: (() => void) | null = null;
+
+  componentDidMount(): void {
+    try {
+      this.unsubscribeToasts = useFeedback.subscribe((state, prevState) => {
+        try {
+          if (!this.state.hasError) return;
+          const next: unknown = state?.toasts;
+          const prev: unknown = prevState?.toasts;
+          if (next !== prev) this.setState({ hasError: false });
+        } catch { /* a hostile store shape never escapes the subscription */ }
+      });
+    } catch { /* subscription unavailable: the prop-driven reset still applies */ }
+  }
+
+  componentWillUnmount(): void {
+    try { this.unsubscribeToasts?.(); } catch { /* already gone */ }
+    this.unsubscribeToasts = null;
   }
 
   render(): React.ReactNode {
@@ -232,6 +277,33 @@ export const App: React.FC = () => {
   // While Studio sits hidden in the menu bar, drop the open view (and its decoded images)
   // after a short delay. The web view then gives that memory back; reopening rebuilds it.
   const pageVisible = usePageVisible();
+  // Shell-feedback reset signals (mirroring the tray): the toasts array
+  // identity from the feedback store (guarded read — a foreign store must
+  // not throw here either) plus a show epoch bumped when the shell becomes
+  // visible again / the window is focused, feeding
+  // `ShellFeedbackErrorBoundary`'s latch reset.
+  const feedbackToasts = useFeedback((s) => {
+    try {
+      const value: unknown = s.toasts;
+      return Array.isArray(value) ? value : EMPTY_FEEDBACK_TOASTS;
+    } catch { return EMPTY_FEEDBACK_TOASTS; }
+  });
+  const [feedbackShowEpoch, setFeedbackShowEpoch] = useState(0);
+  useEffect(() => {
+    if (pageVisible) setFeedbackShowEpoch((n) => n + 1);
+  }, [pageVisible]);
+  useEffect(() => {
+    const bumpShowEpoch = (): void => {
+      try {
+        if (document.hidden) return;
+      } catch { /* visibility unreadable: treat the signal as a show */ }
+      setFeedbackShowEpoch((n) => n + 1);
+    };
+    try { window.addEventListener('focus', bumpShowEpoch); } catch { /* no window events */ }
+    return () => {
+      try { window.removeEventListener('focus', bumpShowEpoch); } catch { /* already gone */ }
+    };
+  }, []);
   const [dormant, setDormant] = useState(false);
   const refreshLive = useAppStore((s) => s.refreshLive);
   // Displays can change while Studio sits hidden: reload them when it is shown or focused.
@@ -344,7 +416,11 @@ export const App: React.FC = () => {
         loadRetryHadFocusRef.current = false;
         loadParkedHeadingRef.current = null;
       })
-      .catch((err) => { if (!cancelled) setLoadError(errorMessage(err)); });
+      // Guarded text (same-file `safeErrorText`): `errorMessage` can throw
+      // (revoked proxy, throwing message/toString) and an empty/falsy
+      // throw would set `loadError('')`, failing the truthiness-gated
+      // banner — `safeErrorText` always yields a non-empty fallback.
+      .catch((err) => { if (!cancelled) setLoadError(safeErrorText(err)); });
     return () => { cancelled = true; cleanup?.(); };
   }, [initAppListeners, loadAttempt, focusViewHeadingEarly]);
 
@@ -501,7 +577,10 @@ export const App: React.FC = () => {
   const clearSteamModalErrorEpisode = useCallback(() => clearModalErrorEpisode('steam'), [clearModalErrorEpisode]);
   const clearPreviewModalErrorEpisode = useCallback(() => clearModalErrorEpisode('preview'), [clearModalErrorEpisode]);
   const reportModalError = useCallback((kind: 'steam' | 'preview', err: unknown, cleanup: () => void) => {
-    cleanup();
+    // The close attempt is guarded INDIVIDUALLY, before the toast: a
+    // throwing cleanup (a store close that throws) must not escape this
+    // report path or skip the error toast below.
+    try { cleanup(); } catch { /* the toast still surfaces below */ }
     // Guarded extraction (shared with the boundaries): a null/non-Error
     // throw, a revoked proxy, or a throwing getter/toString degrades to a
     // fallback instead of throwing out of the report path.
@@ -737,7 +816,7 @@ export const App: React.FC = () => {
           {previewOpen && <><WorkshopPreviewModal onExitComplete={handlePreviewExitComplete} /><ModalLoadSuccess onSuccess={clearPreviewModalErrorEpisode} /></>}
         </Suspense>
       </ModalErrorBoundary>
-      <ShellFeedbackErrorBoundary>
+      <ShellFeedbackErrorBoundary resetKey={feedbackShowEpoch} toasts={feedbackToasts}>
         <FeedbackHost floatingToasts={false} />
       </ShellFeedbackErrorBoundary>
       <ContextMenu onOpenSettings={openSettings} />
@@ -748,7 +827,7 @@ export const App: React.FC = () => {
         <nav aria-label="Studio views" className="sidebar-nav">
           {STUDIO_TABS.filter(([key]) => key !== 'settings').map(navButton)}
           <div className="sidebar-spacer" />
-          <ShellFeedbackErrorBoundary>
+          <ShellFeedbackErrorBoundary resetKey={feedbackShowEpoch} toasts={feedbackToasts}>
             <StatusBanner />
           </ShellFeedbackErrorBoundary>
           <ResourceUsage cachedBytes={cachedBytes} />

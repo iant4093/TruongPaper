@@ -115,8 +115,31 @@ pub(crate) fn skip_layout_prefix(s: &str) -> Option<&str> {
 }
 
 /// The `N` of the first `location = N` entry in `prefix`'s
-/// `layout(…)` qualifiers, if any.
+/// `layout(…)` qualifiers, if it is a plain decimal literal.
+/// Non-decimal values (macros, hex, expressions like `1 + 2`) and
+/// decimals overflowing `i64` are NOT locations we can renumber:
+/// the old leading-digit-run parse read `0x10` as 0 and `1 + 2` as 1.
 fn layout_location_value(prefix: &str) -> Option<i64> {
+    match layout_location_state(prefix) {
+        LayoutLocation::Decimal(n) => Some(n),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LayoutLocation {
+    /// No `location` entry at all.
+    None,
+    /// A plain decimal `location = N` that fits `i64`.
+    Decimal(i64),
+    /// A `location` entry whose value is non-decimal (macro/hex/expr)
+    /// or overflows `i64`: renumbering must bail to verbatim.
+    NonDecimal,
+}
+
+/// Classifies the first `location` entry in `prefix`'s `layout(…)`
+/// qualifiers (see [`layout_location_value`]).
+fn layout_location_state(prefix: &str) -> LayoutLocation {
     let mut i = 0usize;
     let bytes = prefix.as_bytes();
     while i < bytes.len() {
@@ -135,13 +158,7 @@ fn layout_location_value(prefix: &str) -> Option<i64> {
                             entry.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'));
                         if words.next() == Some("location") {
                             let value = entry.split_once('=').map(|(_, v)| v.trim()).unwrap_or("");
-                            let digits: String = value
-                                .chars()
-                                .take_while(|c| c.is_ascii_digit() || *c == '-')
-                                .collect();
-                            if let Ok(n) = digits.parse::<i64>() {
-                                return Some(n);
-                            }
+                            return parse_decimal_location(value);
                         }
                     }
                     i = close + 1;
@@ -151,7 +168,21 @@ fn layout_location_value(prefix: &str) -> Option<i64> {
         }
         i += prefix[i..].chars().next().map(char::len_utf8).unwrap_or(1);
     }
-    None
+    LayoutLocation::None
+}
+
+/// Strict decimal parse for a `location` value: optional `-`, then
+/// digits only, checked `i64` (overflow is `NonDecimal`, like hex and
+/// macro/expr spellings).
+fn parse_decimal_location(value: &str) -> LayoutLocation {
+    let digits = value.strip_prefix('-').unwrap_or(value);
+    if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
+        return LayoutLocation::NonDecimal;
+    }
+    match value.parse::<i64>() {
+        Ok(n) => LayoutLocation::Decimal(n),
+        Err(_) => LayoutLocation::NonDecimal,
+    }
 }
 
 /// `prefix` with its `layout(location = …)` entry renumbered to
@@ -231,6 +262,51 @@ fn type_location_columns(ty: &str) -> i64 {
         }
     }
     1
+}
+
+/// Array elements one declarator occupies, from the literal sizes of
+/// its bracket groups in the declarator head (before any `=`):
+/// `v[2][3]` → 6. A group that is unsized (`[]`) or non-literal
+/// (macro/expr) counts as 1 element — a location count for an unsized
+/// array is unknowable, so only the observed literal sizes advance
+/// the grouped-split renumbering (columns only otherwise).
+fn declarator_array_elements(seg: &str) -> i64 {
+    let head = seg.split('=').next().unwrap_or(seg);
+    let bytes = head.as_bytes();
+    let mut total: i64 = 1;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'[' {
+            i += 1;
+            continue;
+        }
+        let mut depth = 0i32;
+        let mut j = i;
+        while j < bytes.len() {
+            match bytes[j] {
+                b'[' => depth += 1,
+                b']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            j += 1;
+        }
+        if j >= bytes.len() {
+            break;
+        }
+        let inner = head[i + 1..j].trim();
+        if let Ok(n) = inner.parse::<i64>() {
+            if n > 0 {
+                total = total.saturating_mul(n);
+            }
+        }
+        i = j + 1;
+    }
+    total.max(1)
 }
 
 /// Strips `//` and `/* */` comments (string-aware: comment markers
@@ -559,6 +635,10 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                             }
                             let mut rest = clause.trim();
                             loop {
+                                if let Some(after) = skip_layout_prefix(rest) {
+                                    rest = after.trim_start();
+                                    continue;
+                                }
                                 let first = rest.split_whitespace().next().unwrap_or("");
                                 if matches!(
                                     first,
@@ -742,7 +822,7 @@ pub fn fixup_hlsl_source(body: &str) -> String {
     // struct-scan further below reads the fields separately).
     let struct_body_ranges: Vec<(usize, usize)> = {
         let mut ranges = Vec::new();
-        for c in re!(r"\bstruct\s+(\w+)\s*\{").captures_iter(&comment_stripped_body) {
+        for c in re!(r"\bstruct\s+(?:(\w+)\s*)?\{").captures_iter(&comment_stripped_body) {
             let open = c.get(0).map(|m| m.end()).unwrap_or(0).saturating_sub(1);
             let mut depth = 0i32;
             let mut close = None;
@@ -1257,7 +1337,11 @@ pub fn fixup_hlsl_source(body: &str) -> String {
             .cloned()
             .chain(bools.iter().cloned())
             .collect();
-        for c in re!(r"\bmat[234]\s+(\w+)").captures_iter(body) {
+        // Comment-stripped body (like every other scan feeding
+        // `const_pairs` below): a commented `mat3`/`const` declaration
+        // must not register its names as declared (non-constant)
+        // idents, or it poisons the constant classification.
+        for c in re!(r"\bmat[234]\s+(\w+)").captures_iter(&comment_stripped_body) {
             declared_names.insert(c[1].to_string());
         }
         // Bool-family/vector/matrix spellings the `decl_types` scan does
@@ -1267,7 +1351,7 @@ pub fn fixup_hlsl_source(body: &str) -> String {
         // scans below — a `const` initializer mentioning any of them is
         // non-constant even when the name is a later grouped declarator.
         for c in re!(r"\b(bvec[234]|bool[234]|mat[234]|float[234]x[234])\s+(\w+)\s*[\[;=,)]")
-            .captures_iter(body)
+            .captures_iter(&comment_stripped_body)
         {
             declared_names.insert(c[2].to_string());
         }
@@ -1475,6 +1559,10 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                                 }
                                 let mut rest = clause.trim();
                                 loop {
+                                    if let Some(after) = skip_layout_prefix(rest) {
+                                        rest = after.trim_start();
+                                        continue;
+                                    }
                                     let first = rest.split_whitespace().next().unwrap_or("");
                                     if matches!(
                                         first,
@@ -1647,6 +1735,10 @@ pub fn fixup_hlsl_source(body: &str) -> String {
         for segment in joined.split([';', '{', '}']) {
             let mut rest = strip_braceless_prefix(segment).trim();
             loop {
+                if let Some(after) = skip_layout_prefix(rest) {
+                    rest = after.trim_start();
+                    continue;
+                }
                 let first = rest.split_whitespace().next().unwrap_or("");
                 if matches!(
                     first,
@@ -1728,6 +1820,10 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                                 }
                                 let mut rest = clause.trim();
                                 loop {
+                                    if let Some(after) = skip_layout_prefix(rest) {
+                                        rest = after.trim_start();
+                                        continue;
+                                    }
                                     let first = rest.split_whitespace().next().unwrap_or("");
                                     if matches!(
                                         first,
@@ -2646,7 +2742,7 @@ fn vector_widths(body: &str) -> HashMap<String, usize> {
     // (mirroring the `decl_types` exclusion in `fixup_hlsl_source`).
     let struct_body_ranges: Vec<(usize, usize)> = {
         let mut ranges = Vec::new();
-        for c in re!(r"\bstruct\s+(\w+)\s*\{").captures_iter(&stripped_body) {
+        for c in re!(r"\bstruct\s+(?:(\w+)\s*)?\{").captures_iter(&stripped_body) {
             let open = c.get(0).map(|m| m.end()).unwrap_or(0).saturating_sub(1);
             let mut depth = 0i32;
             let mut close = None;
@@ -10092,11 +10188,16 @@ pub fn localize_fragment_varyings(vert: &str, frag: &str) -> String {
                     .collect();
                 let seg_name =
                     |seg: &str| -> Option<String> { declarator_names(seg).into_iter().next() };
-                let needs_split = segments.iter().any(|seg| {
-                    seg_name(seg)
-                        .and_then(|n| input_type_of(&n).map(|it| it != line_ty))
-                        .unwrap_or(false)
-                });
+                // A non-decimal `location` (macro/hex/expr/overflow)
+                // cannot be renumbered arithmetically: keep the grouped
+                // declaration verbatim instead of emitting split lines
+                // with guessed locations.
+                let needs_split = layout_location_state(prefix) != LayoutLocation::NonDecimal
+                    && segments.iter().any(|seg| {
+                        seg_name(seg)
+                            .and_then(|n| input_type_of(&n).map(|it| it != line_ty))
+                            .unwrap_or(false)
+                    });
                 let emitted_text = if !needs_split {
                     remaining[mstart..mend].to_string()
                 } else {
@@ -10120,9 +10221,19 @@ pub fn localize_fragment_varyings(vert: &str, frag: &str) -> String {
                             }
                         }
                     };
-                    let advance_location = |ty: &str, count: i64| {
+                    // Advance by declarators × columns × array elements:
+                    // an array declarator occupies one location per
+                    // element per column (`mat3 v[2]` = 6), so a flat
+                    // per-declarator count aliased the next continuator
+                    // onto a still-live element slot.
+                    let advance_location = |ty: &str, segs: &[&str]| {
                         if let Some(n) = next_location.get() {
-                            next_location.set(Some(n + count * type_location_columns(ty)));
+                            let cols = type_location_columns(ty);
+                            let step: i64 = segs
+                                .iter()
+                                .map(|s| cols.saturating_mul(declarator_array_elements(s)))
+                                .fold(0i64, i64::saturating_add);
+                            next_location.set(Some(n.saturating_add(step)));
                         }
                     };
                     for seg in &segments {
@@ -10133,14 +10244,14 @@ pub fn localize_fragment_varyings(vert: &str, frag: &str) -> String {
                             Some(it) => {
                                 if !group.is_empty() {
                                     let pfx = line_prefix(&emitted);
-                                    let group_len = group.len() as i64;
                                     emitted.push(format!("{pfx}{line_ty} {};", group.join(", ")));
+                                    let group_segs: Vec<&str> = group.clone();
                                     group.clear();
-                                    advance_location(line_ty, group_len);
+                                    advance_location(line_ty, &group_segs);
                                 }
                                 let pfx = line_prefix(&emitted);
                                 emitted.push(format!("{pfx}{it} {seg};"));
-                                advance_location(&it, 1);
+                                advance_location(&it, &[*seg]);
                             }
                             None => group.push(seg),
                         }
@@ -13494,5 +13605,55 @@ mod tests {
         assert!(!out.contains("float a = abs(n);"), "{out}");
         assert!(out.contains("float b = abs(f);"), "{out}");
         assert!(out.contains("float c = step(0.5, f);"), "{out}");
+    }
+
+    #[test]
+    fn round40_compat_vector_widths_struct_fields_and_location_rules() {
+        // (8) Struct fields never record widths (named, anonymous,
+        // grouped, mid-line), never conflict-cancelling a real variable.
+        for src in [
+            "struct S { vec4 v; };\nvec2 v;\n",
+            "struct S { vec4 v; };\nvec2 v;\nvoid main() { vec2 w = v; }\n",
+            "struct { vec4 v; } s;\nvec2 v;\n",
+            "struct S {\n vec2 a, b;\n};\nvec4 a;\nvec3 b;\n",
+            "struct S { vec4 v; }\nvec2 v;\n",
+        ] {
+            let widths = vector_widths(src);
+            // The real variable keeps its width (the field must neither
+            // shadow it nor conflict-cancel it away).
+            if src.contains("vec2 v;") || src.contains("vec2 v;\n") {
+                assert_eq!(widths.get("v"), Some(&2), "{src:?} -> {widths:?}");
+            }
+            if src.contains("vec4 a;") {
+                assert_eq!(widths.get("a"), Some(&4), "{src:?} -> {widths:?}");
+                assert_eq!(widths.get("b"), Some(&3), "{src:?} -> {widths:?}");
+            }
+        }
+        // (12) Non-decimal locations (macro/hex/expr/overflow) are never
+        // parsed from a leading digit run; pure decimal parses checked.
+        assert_eq!(layout_location_value("layout(location = 3) "), Some(3));
+        assert_eq!(layout_location_value("layout(location = -2) "), Some(-2));
+        assert_eq!(layout_location_value("layout(location = 0x10) "), None);
+        assert_eq!(layout_location_value("layout(location = FOO) "), None);
+        assert_eq!(layout_location_value("layout(location = 1 + 2) "), None);
+        assert_eq!(
+            layout_location_value("layout(location = 99999999999999999999999) "),
+            None
+        );
+        // (11) Grouped-split continuators advance by array elements:
+        // `v_A[4]` (vec4) occupies locations 0..3, so `v_B` lands at 4.
+        let out = localize_fragment_varyings(
+            "varying vec4 v_A[4];\nvarying vec2 v_B;\n",
+            "layout(location = 0) varying vec2 v_A[4], v_B;\nvoid main() { v_B = v_A[0].xy; }\n",
+        );
+        assert!(out.contains("location = 4"), "{out}");
+        // (12) A non-decimal location keeps the grouped declaration
+        // verbatim (no split-location emit).
+        let out = localize_fragment_varyings(
+            "varying vec4 v_A;\nvarying vec2 v_B;\n",
+            "layout(location = FOO) varying vec2 v_A, v_B;\nvoid main() { v_B = v_A.xy; }\n",
+        );
+        assert!(out.contains("layout(location = FOO)"), "{out}");
+        assert!(out.contains("v_A, v_B"), "{out}");
     }
 }

@@ -195,8 +195,11 @@ mod sync {
         let output = prepare_output(source, root, folder.clone()).await?;
         // Encoding may take a while. A wallpaper change queues another pass, so drop this
         // result when the monitor already shows something else.
-        if !state.settings.lock().sync_lock_screen
-            || !still_current_route(state, &monitor.id, &key.0, key.1, &key.2, &key.3)
+        // Hoist the settings read into a bool first: a guard temporary in
+        // the `if` condition would live across the route check and the
+        // `remove_file` await below, blocking settings writers meanwhile.
+        let sync_enabled = state.settings.lock().sync_lock_screen;
+        if !sync_enabled || !still_current_route(state, &monitor.id, &key.0, key.1, &key.2, &key.3)
         {
             let _ = tokio::fs::remove_file(&output).await;
             return Ok(None);

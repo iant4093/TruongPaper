@@ -570,7 +570,10 @@ function canonicalizeSettingsPatchValue(key: string, value: unknown): unknown {
       // it verbatim, or the rollback intended-check falsely rejects a
       // landed write and the synthesis poisons `confirmedSettings` with null.
       if (value === null) return {};
-      if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+      // Non-object forms (scalar/array) read as `{}` backend-side (the
+      // `deserialize_any` visitor's seq/scalar arms drain to an empty map),
+      // never verbatim — returning them would falsely reject a landed write.
+      if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
       // Tauri `invoke` serializes the patch as JSON before the backend sees
       // it: a part (or a part FIELD) carrying `toJSON` — or a boxed wrapper
       // like `new Boolean(true)` — reaches the backend as its JSON form,
@@ -589,7 +592,9 @@ function canonicalizeSettingsPatchValue(key: string, value: unknown): unknown {
       };
       const wireValue = jsonWireValue(value);
       if (wireValue === null) return {};
-      if (!wireValue || typeof wireValue !== 'object' || Array.isArray(wireValue)) return wireValue;
+      // A `toJSON`-produced scalar/array/null reaches the backend in that
+      // wire form, whose caption arms likewise read as `{}`.
+      if (!wireValue || typeof wireValue !== 'object' || Array.isArray(wireValue)) return {};
       const wireEntries = Object.entries(wireValue as Record<string, unknown>);
       // Core sanitize: drop empty/whitespace-only/overlong (>256 chars)/
       // control-char keys, keep the first 64 (BTreeMap = code-point order),
@@ -681,10 +686,12 @@ export function upsertPlaylist(list: Playlist[], item: Playlist): Playlist[] {
 }
 
 /** Mirror of backend `parse_album_slug` (truongpaper-core models.rs), in
- *  Rust order: cut query/fragment FIRST (a `/album/<other>` inside `?…`/`#…`
- *  must not win), trim trailing slashes, take the segment after the last
- *  `/album/` (else the last `/`), Rust-trim + lowercase, and reject empty,
- *  the literal `album`, and any non-ASCII-alphanumeric/`-` character. Rust
+ *  Rust order: Rust-trim, cut query/fragment FIRST (a `/album/<other>`
+ *  inside `?…`/`#…` must not win), trim trailing slashes, take the segment
+ *  after the FIRST `/album/` (else the last `/`) — any further path segment
+ *  after that first slug segment rejects — Rust-trim + lowercase, and
+ *  reject empty, the literal `album`, over-256-char, leading/trailing/
+ *  consecutive-hyphen, and any non-ASCII-alphanumeric/`-` character. Rust
  *  trim uses the Unicode White_Space set (U+0085 trims, U+FEFF does not),
  *  the reverse of JS `trim()` on those two code points. */
 const ALBUM_SLUG_RUST_WHITESPACE = '[\u0009-\u000d\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]';
@@ -696,12 +703,20 @@ function rustTrimAlbumSlugInput(value: string): string {
 export function parseCanonicalAlbumSlug(input: string): string | null {
   const path = rustTrimAlbumSlugInput(input).split(/[?#]/)[0].replace(/\/+$/, '');
   if (!path) return null;
-  const afterAlbum = path.lastIndexOf('/album/');
-  const rawSlug = afterAlbum >= 0
-    ? path.slice(afterAlbum + '/album/'.length)
-    : path.includes('/') ? path.slice(path.lastIndexOf('/') + 1) : path;
+  const afterAlbum = path.indexOf('/album/');
+  let rawSlug: string;
+  if (afterAlbum >= 0) {
+    const after = path.slice(afterAlbum + '/album/'.length);
+    if (after.includes('/')) return null;
+    rawSlug = after;
+  } else if (path.includes('/')) {
+    rawSlug = path.slice(path.lastIndexOf('/') + 1);
+  } else {
+    rawSlug = path;
+  }
   const slug = rustTrimAlbumSlugInput(rawSlug).toLowerCase();
   if (!slug || slug === 'album') return null;
+  if ([...slug].length > 256 || slug.startsWith('-') || slug.endsWith('-') || slug.includes('--')) return null;
   return /^[a-z0-9-]+$/.test(slug) ? slug : null;
 }
 
@@ -740,6 +755,26 @@ export function mergeNewWallpapers(current: WallpaperItem[], listed: WallpaperIt
 }
 
 export const errorMessage = (err: unknown) => (err instanceof Error ? err.message : String(err));
+
+/** Guarded error text (mirrors `safeErrorText` in `src/App.tsx`): each read
+ *  (`instanceof`, the `message` getter, `String(...)`) is isolated, so a
+ *  revoked proxy, a throwing `message`/`toString` getter, or a
+ *  null-prototype throw degrades to the fallback instead of throwing while
+ *  a caller is classifying the error. */
+export function safeErrorText(error: unknown): string {
+  try {
+    if (error instanceof Error) {
+      try {
+        const message: unknown = error.message;
+        if (typeof message === 'string' && message) return message;
+      } catch { /* fall through to String(error) */ }
+    }
+  } catch { return 'Unknown error'; }
+  try {
+    const text = String(error);
+    return text || 'Unknown error';
+  } catch { return 'Unknown error'; }
+}
 
 /** `listed` replaces only the item `id` (re-inserted at its sorted position); others keep local state. */
 export function replaceWallpaper(current: WallpaperItem[], listed: WallpaperItem[], id: string): WallpaperItem[] {
@@ -1006,18 +1041,6 @@ export const useAppStore = create<AppState>((set, get) => {
    *  a mismatch means a cache mirror landed after the payload arrived, so the fallback
    *  publish merges the latest confirmed cache limit into the payload. */
   let queuedSettingsCacheSeq = 0;
-  /** The `settingsChangedSeq` (event-arrival domain) at which the LATEST
-   *  cache-limit landing COMMITTED backend-side: for a mirror, the changed
-   *  seq captured when its `photo_set_cache_limit` invoke started; for a
-   *  converge, when its re-read started. A deferred `settings://changed`
-   *  landing may merge the mirrored limit into its payload ONLY when this
-   *  is at/newer than the payload's arrival seq — a mirror whose commit
-   *  began BEFORE the payload arrived is OLDER than the payload (the
-   *  payload already reflects at least that commit), even when the mirror
-   *  happened to LAND locally after the deferred arrival (the deferred
-   *  event has not bumped `settingsLandedSeq` yet, so the mirror's own
-   *  landed-seq guard cannot see it). */
-  let cacheMirrorCommitChangedSeq = 0;
   /** Bumped when the Steam account value lands locally (login success / logout), so a
    *  `loadAll` snapshot read before that landing cannot overwrite it with the old value. */
   let steamAccountLandedSeq = 0;
@@ -1189,13 +1212,10 @@ export const useAppStore = create<AppState>((set, get) => {
    *  limit), while the cache-field patch alone keeps a double-failure
    *  rollback from republishing the pre-commit limit. The mirrored value is
    *  the backend-clamped one (`canonicalizeSettingsPatchValue`: 100 MB–10 GB),
-   *  never the caller's raw `maxBytes`. `commitChangedSeq` is the
-   *  `settingsChangedSeq` captured when this mirror's backend commit
-   *  STARTED (its invoke), recorded for the deferred-event merge gate. */
-  const landPhotoCacheLimitMirror = (maxBytes: number, commitChangedSeq: number = settingsChangedSeq): void => {
+   *  never the caller's raw `maxBytes`. */
+  const landPhotoCacheLimitMirror = (maxBytes: number): void => {
     const clamped = canonicalizeSettingsPatchValue('maxPhotoCacheBytes', maxBytes);
     if (typeof clamped !== 'number' || !Number.isFinite(clamped)) return;
-    cacheMirrorCommitChangedSeq = commitChangedSeq;
     cacheMirrorSeq += 1;
     const mirrorSeq = cacheMirrorSeq;
     settingsCacheLandedSeq += 1;
@@ -1286,7 +1306,6 @@ export const useAppStore = create<AppState>((set, get) => {
     const writeSeqAtReadStart = settingsSeq;
     const cacheLandedAtReadStart = settingsCacheLandedSeq;
     const landedAtReadStart = settingsLandedSeq;
-    const changedSeqAtReadStart = settingsChangedSeq;
     try {
       const settings = await invoke<AppSettings>('settings_get');
       if (settingsInFlight > 0 || settingsWriteRuns > 0 || settingsSeq !== writeSeqAtReadStart) {
@@ -1306,9 +1325,6 @@ export const useAppStore = create<AppState>((set, get) => {
       }
       settingsCacheLandedSeq += 1;
       settingsLandedSeq += 1;
-      // This landing's commit seq for the deferred-event merge gate: the
-      // changed seq when this (backend-fresh) read started.
-      cacheMirrorCommitChangedSeq = changedSeqAtReadStart;
       noteConfirmedSettings(writeSeqAtReadStart, settings);
       set({ settings });
     } catch {
@@ -2510,7 +2526,13 @@ export const useAppStore = create<AppState>((set, get) => {
       const [head, ...rest] = queuedUntrustedApplications;
       queuedUntrustedApplications = rest;
       if (deletedWallpaperTombstones.has(head.pending.wallpaperId)) continue;
-      if (applySeqByMonitor.get(head.pending.monitorId) !== head.seq) continue;
+      // Legacy exemption (mirroring `pendingOccupantStaleOrGone` and the
+      // confirm restore gate): a restored candidate carrying no `applySeq`
+      // has no monitor seq to match — its queue `seq` was synthesized
+      // (`candidateSeq ?? 0`), and comparing it against an undefined/stale
+      // monitor seq would drop a prompt that never had a seq to supersede.
+      if (head.pending.applySeq !== undefined
+        && applySeqByMonitor.get(head.pending.monitorId) !== head.seq) continue;
       if (!get().monitors.some((m) => m.monitorId === head.pending.monitorId)) continue;
       set({ pendingUntrustedApplication: head.pending });
       return;
@@ -2675,7 +2697,7 @@ export const useAppStore = create<AppState>((set, get) => {
       if (slotAtEntry && slotAtEntry.wallpaperId === wallpaperId) {
         const parkedAtEntry = slotAtEntry as unknown as Record<string, unknown>;
         const fingerprintAtEntry = [slotAtEntry.expectedFingerprint, slotAtEntry.fingerprint, parkedAtEntry.fingerprintSha256, parkedAtEntry.sha256]
-          .find((v): v is string => typeof v === 'string' && v.length > 0) ?? '';
+          .find((v): v is string => typeof v === 'string' && rustTrim(v).length > 0) ?? '';
         entryIdentityKey = `${wallpaperId}\u0000${slotAtEntry.monitorId}\u0000${slotAtEntry.applySeq ?? ''}\u0000${fingerprintAtEntry}`;
         const existingSameRun = confirmTrustInFlightByIdentity.get(entryIdentityKey);
         if (existingSameRun) return existingSameRun.promise;
@@ -2768,8 +2790,13 @@ export const useAppStore = create<AppState>((set, get) => {
         // Reject instead: the pending slot stays cleared and applying again
         // re-parks with a fresh capture (require re-park).
         const parked = pending as unknown as Record<string, unknown>;
+        // Trim-check (Rust trim, like the backend's expected-fingerprint
+        // read): a whitespace-only field is MISSING, not a capture — it
+        // must neither shadow a later valid field nor sail through as a
+        // fingerprint and loop against the backend; with no valid field
+        // the require-re-park branch below fires.
         const expected = [pending.expectedFingerprint, pending.fingerprint, parked.fingerprintSha256, parked.sha256]
-          .find((v): v is string => typeof v === 'string' && v.length > 0) ?? null;
+          .find((v): v is string => typeof v === 'string' && rustTrim(v).length > 0) ?? null;
         if (!expected) {
           // Deleted while the trust checks flew: silent cancellation, not
           // the fingerprint error toast (the wallpaper is gone).
@@ -2812,7 +2839,7 @@ export const useAppStore = create<AppState>((set, get) => {
           promoteQueuedUntrustedApplication();
           throw error;
         }
-        if (/changed since it was (reviewed|trusted)|changed while it was being checked/i.test(errorMessage(error))) {
+        if (/changed since it was (reviewed|trusted)|changed while it was being checked/i.test(safeErrorText(error))) {
           // The executable changed since the prompt: the parked fingerprint is stale
           // and retrying against it can only mismatch again. Refresh the parked
           // fingerprint to the current one and keep the pending slot carrying it, so
@@ -3231,19 +3258,18 @@ export const useAppStore = create<AppState>((set, get) => {
             }
             settingsLandedSeq += 1;
             publishedSettingsSeq = Math.max(publishedSettingsSeq, arrivalSeq);
-            // A cache mirror landed after this payload arrived (deferred landing):
-            // merge the latest confirmed limit ONLY when that mirror COMMITTED
-            // newer than this payload arrived (`cacheMirrorCommitChangedSeq`
-            // at/newer than `arrivalSeq`, in the event-arrival domain). A
-            // mirror whose commit began before this payload arrived is OLDER
-            // than the payload even though it landed locally during the
-            // deferral — this deferred event had not bumped
-            // `settingsLandedSeq` yet, so the mirror's landed-seq guard
-            // could not see it — and merging it would republish the stale
-            // limit over the payload's fresher one.
-            const landedPayload = settingsCacheLandedSeq !== cacheLandedSeqAtArrival
-              && cacheMirrorCommitChangedSeq >= arrivalSeq
-              ? withLatestCacheLimit(payload) : payload;
+            // Deferred landing: NEVER merge the cache mirror into this
+            // payload. `arrivalSeq` is a FRONTEND arrival sequence, not a
+            // backend generation: a payload generated pre-commit can be
+            // delivered (deferred) after a mirror commit began, and the
+            // arrival-domain compare would misclassify that mirror as
+            // newer than the payload and republish its stale limit over
+            // the payload's fresher one. Without a backend generation on
+            // the payload the comparison cannot prove the mirror newer, so
+            // the deferred path drops the merge entirely — the first
+            // successful settings read converges the limit on its own
+            // guarded landings (`withLatestCacheLimit` there).
+            const landedPayload = payload;
             noteConfirmedSettings(seqAtArrival, landedPayload);
             set({ settings: landedPayload });
           });
@@ -3598,7 +3624,6 @@ export const useAppStore = create<AppState>((set, get) => {
         // Event-arrival seq at this commit's start: the deferred-event
         // merge gate compares the mirror's commit against a payload's
         // arrival in exactly this domain.
-        const changedSeqAtInvokeStart = settingsChangedSeq;
         try {
           await invoke('photo_set_cache_limit', { maxBytes });
         } catch (error) {
@@ -3627,7 +3652,7 @@ export const useAppStore = create<AppState>((set, get) => {
           if (settingsInFlight === 0
             && settingsSeq === settingsSeqAtInvokeStart
             && settingsLandedSeq === settingsLandedAtInvokeStart) {
-            landPhotoCacheLimitMirror(maxBytes, changedSeqAtInvokeStart);
+            landPhotoCacheLimitMirror(maxBytes);
           } else {
             // A settings write landed/started during the eviction flight,
             // OR one started BEFORE this invoke is still in flight at

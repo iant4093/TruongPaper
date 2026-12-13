@@ -78,6 +78,18 @@ export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) =>
   // while this bar was disabled) is also a preset origin for the rollback
   // refocus, even if focus was explicitly moved elsewhere afterwards.
   const presetQueuedPickRef = useRef(false);
+  // Seq of the apply whose queued pick set the flag above: the flag must
+  // be cleared when THAT apply settles (success / seq-skip / silent
+  // failure alike), and only then — an older settle must not clear a
+  // newer queued pick's origin, and a stale flag left set on success
+  // made a later unrelated rollback refocus the preset trigger.
+  const presetQueuedPickSeqRef = useRef(-1);
+  const clearQueuedPickFor = (seq: number) => {
+    if (presetQueuedPickSeqRef.current === seq) {
+      presetQueuedPickSeqRef.current = -1;
+      presetQueuedPickRef.current = false;
+    }
+  };
   const [applyPending, setApplyPending] = useState(0);
   const setName = (value: string) => { nameRef.current = value; setNameState(value); };
   const setSelected = (value: string) => { selectedRef.current = value; setSelectedState(value); };
@@ -105,10 +117,12 @@ export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) =>
         || !!(activeNow instanceof Node && (activeNow as HTMLElement).closest?.('.dropdown-trigger'));
       if (triggerFocused) presetRollbackRefocusRef.current = true;
       presetQueuedPickRef.current = false;
+      presetQueuedPickSeqRef.current = -1;
       setSelected('');
       setDropdownNonce((n) => n + 1);
     } else {
       presetQueuedPickRef.current = false;
+      presetQueuedPickSeqRef.current = -1;
       setSelected(target);
     }
   };
@@ -293,7 +307,7 @@ export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) =>
     if (!presetId) return;
     // Queued behind an in-flight apply: remember the preset origin for a
     // possible rollback-remount refocus (see rollbackSelection).
-    if (applyPending > 0) presetQueuedPickRef.current = true;
+    if (applyPending > 0) { presetQueuedPickRef.current = true; presetQueuedPickSeqRef.current = seq; }
     // Register synchronously at choice time (the guard above saw the
     // registry free): a view write started while this apply queues in the
     // chain must wait it out, not land between queue and execution.
@@ -327,7 +341,11 @@ export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) =>
         rollbackSelection(presetId);
         toast.error(err, 'Could not apply the preset');
       })
-      .finally(() => { releasePresetBusy(busyToken); setApplyPending((n) => Math.max(0, n - 1)); });
+      // Every settle exit (success, seq-skip, busy bail, silent catch
+      // return, rollback): clear this apply's queued-pick flag (seq-owned,
+      // mirroring rollbackSelection's clear) so it cannot go stale and
+      // pose as a preset origin for a later, unrelated rollback.
+      .finally(() => { clearQueuedPickFor(seq); releasePresetBusy(busyToken); setApplyPending((n) => Math.max(0, n - 1)); });
     applyChainRef.current = task;
   };
 

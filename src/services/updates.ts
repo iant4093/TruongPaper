@@ -62,8 +62,13 @@ const stringField = (read: () => unknown, fallback: string | null): string | nul
   try {
     const value = read();
     if (typeof value === 'string') return value;
-    if (value === null || value === undefined) return fallback;
-    try { return String(value); } catch { return fallback; }
+    // Only string/number/boolean PRIMITIVES stringify: objects, functions
+    // and symbols (whose String() is a debug rep, a source dump, or a
+    // throw risk) degrade to the fallback instead of posing as field text.
+    if (typeof value === 'number' || typeof value === 'boolean') {
+      try { return String(value); } catch { return fallback; }
+    }
+    return fallback;
   } catch { return fallback; }
 };
 
@@ -152,46 +157,62 @@ async function checkWithDiagnosis(): Promise<Update | null> {
   }
 }
 
+async function checkForUpdateSnapshot(): Promise<AvailableUpdate | null> {
+  const previous = pending;
+  const resolved = await checkWithDiagnosis();
+  // A check that was in flight while an install's `finally` (or an
+  // immediate replace) closed this very object must not resurrect it:
+  // skip the offer entirely — keep the previous pending update (or
+  // none), close nothing, and notify nobody (listeners already hold
+  // the kept pending state). The caller still receives that kept
+  // summary. (`resolved === previous` cannot normally be closed while
+  // still pending; if it somehow is, drop it rather than offering it.)
+  if (resolved && closedUpdates.has(resolved)) {
+    if (previous === resolved) pending = null;
+    return availableUpdate();
+  }
+  // Summarize BEFORE assigning `pending`: `pending` is only ever set once
+  // its summary succeeded, so even a hypothetically throwing summarize
+  // leaves the previous pending update (and its listeners' state) intact
+  // instead of poisoning every later `availableUpdate()`.
+  const info = resolved ? summarize(resolved) : null;
+  pending = resolved;
+  // Release the replaced Update instead of leaking its plugin resources. While an
+  // install is running against it, defer the close until that install settles.
+  if (previous && previous !== pending) {
+    if (installingUpdate === previous) deferredClose.add(previous);
+    else closeUpdate(previous);
+  }
+  // A check RE-OFFERED the very object an in-flight install deferred a
+  // close for: it is the live pending update again, so the deferred
+  // close is spent — keeping it would let the install's `finally`
+  // close the now-pending update out from under the next install.
+  if (pending) deferredClose.delete(pending);
+  notify(info);
+  return info;
+}
+
 /** Single in-flight: overlapping calls await the same check rather than racing `pending`. */
 export function checkForUpdate(): Promise<AvailableUpdate | null> {
   if (checking) return checking;
-  const run = (async () => {
-    const previous = pending;
-    const resolved = await checkWithDiagnosis();
-    // A check that was in flight while an install's `finally` (or an
-    // immediate replace) closed this very object must not resurrect it:
-    // skip the offer entirely — keep the previous pending update (or
-    // none), close nothing, and notify nobody (listeners already hold
-    // the kept pending state). The caller still receives that kept
-    // summary. (`resolved === previous` cannot normally be closed while
-    // still pending; if it somehow is, drop it rather than offering it.)
-    if (resolved && closedUpdates.has(resolved)) {
-      if (previous === resolved) pending = null;
-      return availableUpdate();
-    }
-    // Summarize BEFORE assigning `pending`: `pending` is only ever set once
-    // its summary succeeded, so even a hypothetically throwing summarize
-    // leaves the previous pending update (and its listeners' state) intact
-    // instead of poisoning every later `availableUpdate()`.
-    const info = resolved ? summarize(resolved) : null;
-    pending = resolved;
-    // Release the replaced Update instead of leaking its plugin resources. While an
-    // install is running against it, defer the close until that install settles.
-    if (previous && previous !== pending) {
-      if (installingUpdate === previous) deferredClose.add(previous);
-      else closeUpdate(previous);
-    }
-    // A check RE-OFFERED the very object an in-flight install deferred a
-    // close for: it is the live pending update again, so the deferred
-    // close is spent — keeping it would let the install's `finally`
-    // close the now-pending update out from under the next install.
-    if (pending) deferredClose.delete(pending);
-    notify(info);
-    return info;
-  })();
+  // Reserve the single-flight slot SYNCHRONOUSLY at function entry, BEFORE
+  // the check implementation runs at all: the implementation synchronously
+  // enters the plugin `check()` call, whose synchronous re-entry into
+  // `checkForUpdate` (a plugin/test double) would otherwise see a still-
+  // null slot (an assignment placed after invoking the IIFE lands too
+  // late) and start a second racing check. The deferred promise is
+  // installed first; the snapshot's outcome is wired into it afterwards
+  // (mirroring `installUpdate`).
+  let resolveRun!: (info: AvailableUpdate | null) => void;
+  let rejectRun!: (error: unknown) => void;
+  const run = new Promise<AvailableUpdate | null>((resolve, reject) => {
+    resolveRun = resolve;
+    rejectRun = reject;
+  });
   checking = run;
   const clear = () => { if (checking === run) checking = null; };
   run.then(clear, clear);
+  checkForUpdateSnapshot().then(resolveRun, rejectRun);
   return run;
 }
 
@@ -251,12 +272,22 @@ async function installSnapshot(onProgress: (downloaded: number, total: number | 
         const data = event.data;
         if (!data || typeof data !== 'object') return;
         const contentLength: unknown = data.contentLength;
-        total = typeof contentLength === 'number' && Number.isFinite(contentLength) ? contentLength : null;
+        // Clamp to finite ≥ 0: a negative/overflow length can never be a
+        // real total, and reporting it would poison the progress bar.
+        total = typeof contentLength === 'number' && Number.isFinite(contentLength) && contentLength >= 0
+          ? contentLength : null;
+        if (total !== null && downloaded > total) downloaded = total;
       } else if (kind === 'Progress') {
         const data = event.data;
         if (!data || typeof data !== 'object') return;
         const chunkLength: unknown = data.chunkLength;
-        downloaded += typeof chunkLength === 'number' && Number.isFinite(chunkLength) ? chunkLength : 0;
+        const chunk = typeof chunkLength === 'number' && Number.isFinite(chunkLength) && chunkLength >= 0
+          ? chunkLength : 0;
+        downloaded += chunk;
+        // Saturating accumulation: never report past the known total, and
+        // never let repeated huge finite chunks overflow to Infinity.
+        if (!Number.isFinite(downloaded)) downloaded = total ?? Number.MAX_SAFE_INTEGER;
+        if (total !== null && downloaded > total) downloaded = total;
       }
     } catch {
       return;

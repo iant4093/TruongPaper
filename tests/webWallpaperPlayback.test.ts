@@ -4,7 +4,7 @@ import { expect, it, vi } from 'vitest';
 
 const preload = readFileSync(new URL('../src-tauri/src/web-wallpaper-playback.js', import.meta.url), 'utf8');
 
-function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boolean; withEvent?: boolean; injectedToken?: string; withPreExistingShadow?: boolean; withPreExistingClosedShadow?: boolean; withWebkitAudioContext?: boolean; audioContextState?: string; withPreExistingIframe?: boolean; nullDocumentElement?: boolean; withIdleCallback?: boolean } = {}) {
+function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boolean; withEvent?: boolean; injectedToken?: string; withPreExistingShadow?: boolean; withPreExistingClosedShadow?: boolean; withWebkitAudioContext?: boolean; audioContextState?: string; withPreExistingIframe?: boolean; nullDocumentElement?: boolean; withIdleCallback?: boolean; audioContextStateAccessor?: 'readable' | 'throwing' } = {}) {
   const pending = new Map<number, (time: number) => void>();
   let next = 0;
   // Fake NamedNodeMap (round-25): the preload wraps a tracked element's OWN
@@ -1199,6 +1199,30 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
     createGain() { return { gain: { value: 1 } }; }
   }
   class FakeWebkitAudioContext extends FakeAudioContext {}
+  // Round-40 #31: AudioContext whose `state` is a get/set ACCESSOR pair
+  // from construction (installed in the ctor body, so it is live before
+  // the preload's ctor wrap reads it — a test-side subclass body would
+  // run only after the wrap's read inside super()). 'throwing' makes
+  // every read throw; the level stays observable via __stateLevel().
+  class StateAccessorAudioContext extends FakeAudioContext {
+    __stateGets = 0;
+    constructor(...args: unknown[]) {
+      super(...args);
+      let level = 'running';
+      const mode = opts.audioContextStateAccessor;
+      Object.defineProperty(this, 'state', {
+        configurable: true,
+        get: () => {
+          this.__stateGets += 1;
+          if (mode === 'throwing') throw new Error('ctor state getter exploded');
+          return level;
+        },
+        set: (v: string) => { level = v; },
+      });
+      Object.defineProperty(this, '__stateLevel', { configurable: true, get: () => level });
+    }
+  }
+  const AudioContextCtor = opts.audioContextStateAccessor ? StateAccessorAudioContext : FakeAudioContext;
   // Instrumented native frame functions: the preload binds these at load
   // time, so tests can prove which native handle it cancelled.
   // Faithful native signature check (round-21 #98): a real
@@ -1241,7 +1265,7 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
     clearTimeout: clearTimeoutNative as (handle: number) => void,
     clearInterval: clearIntervalNative as (handle: number) => void,
     AudioNode,
-    AudioContext: FakeAudioContext,
+    AudioContext: AudioContextCtor,
     // window.Animation: the preload's play/reverse prototype wrap keys
     // off the global Animation constructor (also provided in the sandbox
     // globals below).
@@ -1480,7 +1504,7 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
   if (opts.injectedToken !== undefined) {
     (win as unknown as Record<string, unknown>).__truongpaper_injected_host_token = opts.injectedToken;
   }
-  runInNewContext(preload, { window: opts.rawWindow ? win : sandboxWindow, document, HTMLMediaElement: Media, AudioNode, Element: FakeElement, AudioContext: FakeAudioContext, Animation: FakeAnimation, SVGSVGElement: FakeSVGSVGElement, Attr: FakeAttr, HTMLSourceElement: FakeSourceElement, performance: clock, Date: FakeDateClass ?? date, Event: FakeEventClass, MutationObserver: FakeMutationObserver });
+  runInNewContext(preload, { window: opts.rawWindow ? win : sandboxWindow, document, HTMLMediaElement: Media, AudioNode, Element: FakeElement, AudioContext: AudioContextCtor, Animation: FakeAnimation, SVGSVGElement: FakeSVGSVGElement, Attr: FakeAttr, HTMLSourceElement: FakeSourceElement, performance: clock, Date: FakeDateClass ?? date, Event: FakeEventClass, MutationObserver: FakeMutationObserver });
   // Host controls are token-gated (the wallpaper's own scripts must not be able to
   // unpause/unmute themselves): authenticate like the Rust bridge does, then wrap the
   // controls so existing call sites keep their pre-token signatures. The raw
@@ -8724,4 +8748,367 @@ it('round-36 #25b: tracked pauseMedia THROW in detached-playing loop — throwin
     p.win.__truongpaper_set_paused(false);
     expect(parkedAnim.playState).toBe('running');
   }
+});
+
+// ---------------------------------------------------------------------
+// Round-40 legs (native-timer throws #26, page-suspend poison #29,
+// throwing paused/ended/onPlay #30, ctor/connect throwing-state #31,
+// timing-trap throwing playState #32). The round-39 production guards
+// for these sites previously had no legs.
+// ---------------------------------------------------------------------
+
+it('round-40 #26: native timer ARM throws at schedule — setTimeout swallows it, entry stays pending, thaw retry arms and fires', () => {
+  const p = page();
+  const { win, clock, timeout } = p;
+  clock.t = 0;
+  timeout.mockImplementationOnce(() => { throw new Error('native setTimeout exploded'); });
+  const tick = vi.fn();
+  let id = 0;
+  expect(() => { id = win.setTimeout(tick, 1000); }).not.toThrow();
+  expect(id).toBeGreaterThan(0); // page-facing id still issued
+  expect(p.timerHandles.size).toBe(0); // nothing armed natively (arm threw, guarded)
+  expect(tick).not.toHaveBeenCalled();
+  // Freeze (handle null: skipped) + thaw retries the arm — now healthy.
+  win.__truongpaper_set_paused(true);
+  win.__truongpaper_set_paused(false);
+  const thawed = p.latestTimer()!;
+  expect(thawed).toBeTruthy();
+  expect(thawed[1].delay).toBe(1000);
+  p.fireTimerHandle(thawed[0]);
+  expect(tick).toHaveBeenCalledTimes(1);
+});
+
+it('round-40 #26: native timer CANCEL throws at freeze — pause continues past it, later timers still frozen, thaw re-arms all', () => {
+  const p = page();
+  const { win, clock, clearTimeoutNative } = p;
+  clock.t = 0;
+  const tickA = vi.fn();
+  const tickB = vi.fn();
+  win.setTimeout(tickA, 1000);
+  const handleA = p.latestTimer()![0];
+  win.setTimeout(tickB, 2000);
+  const handleB = p.latestTimer()![0];
+  expect(p.timerHandles.size).toBe(2);
+  // Every native cancel throws during the freeze sweep.
+  clearTimeoutNative.mockImplementation(() => { throw new Error('native clearTimeout exploded'); });
+  expect(() => win.__truongpaper_set_paused(true)).not.toThrow();
+  // BOTH cancels were attempted (the loop continued past the first throw).
+  const attempted = clearTimeoutNative.mock.calls.map(([h]) => h);
+  expect(attempted).toContain(handleA);
+  expect(attempted).toContain(handleB);
+  // Handles were nulled despite the throws (orphans remain in the fake map).
+  clearTimeoutNative.mockImplementation((h: number) => { p.timerHandles.delete(h); });
+  win.__truongpaper_set_paused(false);
+  const fresh = [...p.timerHandles.entries()].filter(([h]) => h !== handleA && h !== handleB);
+  expect(fresh).toHaveLength(2); // thaw re-armed BOTH entries cleanly
+  for (const [h] of fresh) p.fireTimerHandle(h);
+  expect(tickA).toHaveBeenCalledTimes(1);
+  expect(tickB).toHaveBeenCalledTimes(1);
+});
+
+it('round-40 #26: native timer ARM throws at THAW for one entry — remaining entries still thaw-arm, the skipped entry retries next thaw', () => {
+  const p = page();
+  const { win, clock, timeout } = p;
+  clock.t = 0;
+  const tickA = vi.fn();
+  const tickB = vi.fn();
+  win.setTimeout(tickA, 1000);
+  win.setTimeout(tickB, 2000);
+  win.__truongpaper_set_paused(true);
+  expect(p.timerHandles.size).toBe(0); // frozen clean
+  timeout.mockImplementationOnce(() => { throw new Error('native setTimeout exploded at thaw'); });
+  expect(() => win.__truongpaper_set_paused(false)).not.toThrow();
+  // Only B thaw-armed (A's arm threw once, guarded per-entry).
+  expect(p.timerHandles.size).toBe(1);
+  const thawedB = p.latestTimer()!;
+  expect(thawedB[1].delay).toBe(2000);
+  p.fireTimerHandle(thawedB[0]);
+  expect(tickB).toHaveBeenCalledTimes(1);
+  expect(tickA).not.toHaveBeenCalled();
+  // Next freeze/thaw retries A (the Once-throw is consumed).
+  win.__truongpaper_set_paused(true);
+  win.__truongpaper_set_paused(false);
+  const retriedA = [...p.timerHandles.entries()].find(([, e]) => e.delay === 1000)!;
+  expect(retriedA).toBeTruthy();
+  p.fireTimerHandle(retriedA[0]);
+  expect(tickA).toHaveBeenCalledTimes(1);
+});
+
+it('round-40 #26: native timer CANCEL throws at RATE change — re-arms continue at the new rate and the style legs still run', () => {
+  const p = page();
+  const { win, clock, clearTimeoutNative } = p;
+  clock.t = 0;
+  const tickA = vi.fn();
+  const tickB = vi.fn();
+  win.setTimeout(tickA, 1000);
+  const handleA = p.latestTimer()![0];
+  win.setTimeout(tickB, 1000);
+  const handleB = p.latestTimer()![0];
+  clearTimeoutNative.mockImplementation(() => { throw new Error('native clearTimeout exploded at rate'); });
+  expect(() => win.__truongpaper_apply_web_adjustments({ playbackSpeed: 2, brightness: 2 })).not.toThrow();
+  const attempted = clearTimeoutNative.mock.calls.map(([h]) => h);
+  expect(attempted).toContain(handleA);
+  expect(attempted).toContain(handleB); // loop continued past the first throw
+  clearTimeoutNative.mockImplementation((h: number) => { p.timerHandles.delete(h); });
+  // Both entries re-armed at the NEW rate: fresh 500ms handles (orphan
+  // 1000ms handles remain because their cancels threw).
+  const rearmed = [...p.timerHandles.entries()].filter(([, e]) => e.delay === 500);
+  expect(rearmed).toHaveLength(2);
+  for (const [h] of rearmed) p.fireTimerHandle(h);
+  expect(tickA).toHaveBeenCalledTimes(1);
+  expect(tickB).toHaveBeenCalledTimes(1);
+  // The style legs AFTER the timer loop still ran (loop not aborted).
+  // (Production maps adj.brightness 2 → CSS brightness(1+2)=3.)
+  expect(p.root.style.filter).toContain('brightness(3)');
+});
+
+it('round-40 #26: native CANCEL throws in fireTimer\'s interval re-arm — the re-arm still lands (no escape from the native callback)', () => {
+  const p = page();
+  const { win, clock, clearTimeoutNative } = p;
+  clock.t = 0;
+  const tick = vi.fn();
+  let midHandlerHandle: number | undefined;
+  win.setInterval(() => {
+    tick();
+    win.__truongpaper_apply_web_adjustments({ playbackSpeed: 2 });
+    midHandlerHandle = [...p.timerHandles.entries()].filter(([, e]) => e.delay === 550).at(-1)?.[0];
+  }, 1000);
+  const armed = p.latestTimer()!;
+  clock.t = 900;
+  clearTimeoutNative.mockImplementation(() => { throw new Error('native clearTimeout exploded at re-arm'); });
+  expect(() => p.fireTimerHandle(armed[0])).not.toThrow();
+  clearTimeoutNative.mockImplementation((h: number) => { p.timerHandles.delete(h); });
+  expect(tick).toHaveBeenCalledTimes(1);
+  expect(midHandlerHandle).toBeDefined();
+  // The finally's cancel of the stale mid-handler handle was ATTEMPTED
+  // (threw, guarded) and the interval still re-armed fresh at 550.
+  expect(clearTimeoutNative.mock.calls.map(([h]) => h)).toContain(midHandlerHandle);
+  const rearmed = [...p.timerHandles.entries()].filter(([, e]) => e.delay === 550 && e.cb !== undefined).at(-1)!;
+  expect(rearmed[0]).not.toBe(midHandlerHandle);
+  p.fireTimerHandle(rearmed[0]);
+  expect(tick).toHaveBeenCalledTimes(2);
+});
+
+it('round-40 #29: PAGE-suspended context poisoned (state throws) — thaw collectors + page-suspended prune skip it per-ref; replay still runs', async () => {
+  const p = page();
+  const { win, playing, animation } = p;
+  type CtxCtor = new () => InstanceType<typeof p.FakeAudioContext>;
+  const Ctx = (win as unknown as { AudioContext: CtxCtor }).AudioContext;
+  const good = new Ctx();
+  const bad = new Ctx();
+  await playing.play();
+  // Host pause: both host-suspended (native counts).
+  win.__truongpaper_set_paused(true);
+  expect(good.suspendCalls).toBe(1);
+  expect(bad.suspendCalls).toBe(1);
+  expect(playing.paused).toBe(true);
+  // The PAGE suspends `bad` DURING the pause: the prototype wrap
+  // records the page intent (native call still executes).
+  await bad.suspend();
+  expect(bad.suspendCalls).toBe(2);
+  // Poison bad's state getter NOW — after BOTH the host-suspended set
+  // and the page-suspended record hold it, so the thaw-time collectors
+  // (liveSuspendedContexts) AND the page-suspended prune loop are the
+  // readers that must guard it (the round-38 #21 leg poisoned a
+  // host-only suspended context; this leg's prune loop is distinct).
+  Object.defineProperty(bad, 'state', {
+    configurable: true,
+    get: () => { throw new Error('page-suspended state getter exploded at thaw'); },
+  });
+  // THAW with the poison live: must not throw, good resumes exactly
+  // once, bad never resumes, and the media/animation replay AFTER the
+  // prune loop still runs.
+  expect(() => win.__truongpaper_set_paused(false)).not.toThrow();
+  expect(good.resumeCalls).toBe(1);
+  expect(good.state).toBe('running');
+  expect(bad.resumeCalls).toBe(0);
+  expect(playing.paused).toBe(false); // replay reached past the poisoned prune
+  expect(animation.playState).toBe('running');
+  // Heal: bad was KEPT in the page-suspended record through the
+  // throwing prune (unknown ≠ closed), so the page's own resume now
+  // works through the wrap and clears it.
+  Object.defineProperty(bad, 'state', { configurable: true, writable: true, value: 'suspended' });
+  await bad.resume();
+  expect(bad.resumeCalls).toBe(1);
+  expect(bad.state).toBe('running');
+});
+
+it('round-40 #30: media EVENT handlers survive throwing paused/ended getters — each read guarded independently (delete still lands via the readable twin; both-unknown never deletes)', async () => {
+  const setupTracked = async (p: ReturnType<typeof page>) => {
+    const MediaCtor = p.playing.constructor as unknown as new () => typeof p.playing;
+    const extra = new MediaCtor();
+    await extra.play(); // tracked (listeners ensured)
+    p.win.__truongpaper_set_volume(0.5);
+    expect(extra.outputLevel()).toBeCloseTo(0.5);
+    return extra;
+  };
+  const poison = (el: InstanceType<ReturnType<typeof page>['Media']>, key: 'paused' | 'ended') => {
+    Object.defineProperty(el, key, {
+      configurable: true,
+      get: () => { throw new Error(`${key} getter exploded`); },
+    });
+  };
+  // Leg A — paused THROWS, ended=true: the ended read still deletes.
+  {
+    const p = page();
+    const extra = await setupTracked(p);
+    extra.ended = true;
+    poison(extra, 'paused');
+    expect(() => extra.dispatchEvent(new Event('ended'))).not.toThrow();
+    p.win.__truongpaper_set_volume(0.25);
+    expect(extra.outputLevel()).toBeCloseTo(0.5); // deleted: no resync
+  }
+  // Leg B — ended THROWS, paused=true: the paused read still deletes.
+  {
+    const p = page();
+    const extra = await setupTracked(p);
+    extra.paused = true;
+    poison(extra, 'ended');
+    expect(() => extra.dispatchEvent(new Event('pause'))).not.toThrow();
+    p.win.__truongpaper_set_volume(0.25);
+    expect(extra.outputLevel()).toBeCloseTo(0.5); // deleted: no resync
+  }
+  // Leg C — BOTH throw: unknown reads count as false for the delete —
+  // the element STAYS tracked (volume sync still reaches it).
+  {
+    const p = page();
+    const extra = await setupTracked(p);
+    poison(extra, 'paused');
+    poison(extra, 'ended');
+    expect(() => extra.dispatchEvent(new Event('pause'))).not.toThrow();
+    p.win.__truongpaper_set_volume(0.75);
+    expect(extra.outputLevel()).toBeCloseTo(0.75); // still tracked
+  }
+});
+
+it('round-40 #30: onPlay with a throwing paused getter — listener never throws out of the play dispatch, rate sync still lands before the guarded pauseMedia', async () => {
+  const p = page();
+  const { win } = p;
+  win.__truongpaper_set_paused(true);
+  win.__truongpaper_apply_web_adjustments({ playbackSpeed: 2 });
+  const fresh = new p.Media();
+  expect(fresh.playbackRate).toBe(1);
+  fresh.paused = false; // the browser starting it natively (autoplay)
+  // pauseMedia (called by onPlay while host-paused) reads `paused`
+  // unguarded — onPlay's round-39 guard must contain the throw.
+  Object.defineProperty(fresh, 'paused', {
+    configurable: true,
+    get: () => { throw new Error('onPlay paused getter exploded'); },
+  });
+  expect(() => p.fire('play', fresh)).not.toThrow();
+  expect(fresh.playbackRate).toBe(2); // syncRate ran BEFORE the guarded pause leg
+  // pauseMedia threw at its read (contained), so the native pause
+  // never ran: heal the getter and confirm it is still playing.
+  Object.defineProperty(fresh, 'paused', { configurable: true, writable: true, value: false });
+  expect(fresh.paused).toBe(false);
+  win.__truongpaper_set_paused(false); // thaw unaffected
+});
+
+it('round-40 #31: AudioContext CTOR wrap with a throwing `state` accessor — construction survives while paused, host suspend still attempted; readable-accessor twin suspends normally', async () => {
+  type AccCtx = InstanceType<ReturnType<typeof page>['FakeAudioContext']> & { __stateGets: number; __stateLevel: string };
+  // Readable-accessor control: `state` as a get/set pair from
+  // construction (harness variant — live before the ctor wrap's
+  // post-construction read). The wrap suspends it mid-pause exactly
+  // like a field-shaped context, through the accessor pair.
+  const pRead = page(true, { audioContextStateAccessor: 'readable' });
+  const ReadCtor = (pRead.win as unknown as { AudioContext: new () => AccCtx }).AudioContext;
+  pRead.win.__truongpaper_set_paused(true);
+  const readable = new ReadCtor();
+  expect(readable.__stateGets).toBeGreaterThan(0); // wrap read through the accessor
+  expect(readable.suspendCalls).toBe(1);
+  expect(readable.__stateLevel).toBe('suspended'); // getter+setter pair carried the suspend
+  expect(readable.state).toBe('suspended');
+  pRead.win.__truongpaper_set_paused(false);
+  expect(readable.resumeCalls).toBe(1);
+  expect(readable.__stateLevel).toBe('running');
+  // Throwing getter from the first read: construction must NOT throw
+  // out of the ctor wrap (the native construction already succeeded),
+  // and unknown state is treated as running for the host suspend.
+  const pThrow = page(true, { audioContextStateAccessor: 'throwing' });
+  const ThrowCtor = (pThrow.win as unknown as { AudioContext: new () => AccCtx }).AudioContext;
+  pThrow.win.__truongpaper_set_paused(true);
+  let throwing!: AccCtx;
+  expect(() => { throwing = new ThrowCtor(); }).not.toThrow();
+  expect(throwing.__stateGets).toBeGreaterThan(0); // the wrap really read through the throwing getter
+  expect(throwing.suspendCalls).toBe(1); // host suspend attempted despite unknown state (treated running)
+  expect(throwing.__stateLevel).toBe('suspended'); // the suspend write landed via the setter
+  // Heal + thaw: kept in the host-suspended set, resume attempted once.
+  Object.defineProperty(throwing, 'state', { configurable: true, writable: true, value: 'suspended' });
+  pThrow.win.__truongpaper_set_paused(false);
+  expect(throwing.resumeCalls).toBe(1);
+  expect(throwing.state).toBe('running');
+});
+
+it('round-40 #31: AudioNode CONNECT wrap with a throwing `state` accessor — connect survives while paused (host suspend attempted), and while running no suspend is attempted', async () => {
+  const p = page();
+  const { win, AudioNode } = p;
+  const makeThrowingContext = () => {
+    let level = 'running';
+    const ctx = {
+      destination: {},
+      createGain: vi.fn(() => ({ gain: { value: 1 } })),
+      addEventListener: vi.fn(),
+      suspend: vi.fn(async () => { level = 'suspended'; }),
+      resume: vi.fn(async () => { level = 'running'; }),
+    };
+    Object.defineProperty(ctx, 'state', {
+      configurable: true,
+      get: () => { throw new Error('connect state getter exploded'); },
+      set: (v: string) => { level = v; },
+    });
+    const heal = (value: string) => {
+      Object.defineProperty(ctx, 'state', { configurable: true, writable: true, value });
+    };
+    return { ctx, heal, level: () => level };
+  };
+  // Running-phase connect: the state read is skipped entirely (paused
+  // gate), so a throwing getter cannot reach it and no suspend fires.
+  const runningLeg = makeThrowingContext();
+  expect(() => new AudioNode(runningLeg.ctx).connect(runningLeg.ctx.destination)).not.toThrow();
+  expect(runningLeg.ctx.suspend).not.toHaveBeenCalled();
+  // Paused-phase connect: the guarded read treats unknown as running
+  // and the host suspend is still attempted (a mid-pause-sounding
+  // context must not escape by having an unreadable state).
+  win.__truongpaper_set_paused(true);
+  const pausedLeg = makeThrowingContext();
+  expect(() => new AudioNode(pausedLeg.ctx).connect(pausedLeg.ctx.destination)).not.toThrow();
+  expect(pausedLeg.ctx.suspend).toHaveBeenCalledTimes(1);
+  expect(pausedLeg.level()).toBe('suspended');
+  // Heal + thaw: it joined the host-suspended set at connect, so the
+  // thaw resumes it exactly once.
+  pausedLeg.heal('suspended');
+  win.__truongpaper_set_paused(false);
+  expect(pausedLeg.ctx.resume).toHaveBeenCalledTimes(1);
+});
+
+it('round-40 #32: timing trap with a throwing playState accessor — the seek assignment does not throw and the re-pause still lands (unknown treated as running)', () => {
+  const p = page();
+  const { win } = p;
+  type AnimCtor = typeof p.FakeAnimation;
+  const element = new p.FakeElement();
+  const anim = element.animate(undefined, { id: 'timing-throw-40' }) as InstanceType<AnimCtor>;
+  // Idle at pause time so the sweep installs the seek traps
+  // (wrapAnimationPause else-branch), then a control seek proves the
+  // trap is live before the poison: seek-restart → re-paused.
+  anim.playState = 'idle';
+  win.__truongpaper_set_paused(true);
+  anim.currentTime = 5;
+  expect(anim.playState).toBe('paused'); // trap live (precondition)
+  // Re-idle + poison playState as a get/set pair (getter throws, setter
+  // stores — the native seek's own playState write must still land).
+  let level = 'idle';
+  Object.defineProperty(anim, 'playState', {
+    configurable: true,
+    get: () => { throw new Error('playState getter exploded'); },
+    set: (v: string) => { level = v; },
+  });
+  // The trap setter: native seek lands, syncAnimationRate runs, the
+  // throwing playState read is guarded to 'running' → host re-pause.
+  expect(() => { anim.currentTime = 9; }).not.toThrow();
+  expect(anim.currentTime).toBe(9); // the seek itself landed natively
+  // Heal the getter: the re-pause landed despite the unreadable state.
+  Object.defineProperty(anim, 'playState', { configurable: true, writable: true, value: level });
+  expect(anim.playState).toBe('paused');
+  win.__truongpaper_set_paused(false);
+  expect(anim.playState).toBe('running'); // thaw replays it
 });

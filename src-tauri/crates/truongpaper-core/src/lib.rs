@@ -722,18 +722,31 @@ pub const MAX_PHOTO_CAPTION_KEY_CHARS: usize = 256;
 /// Drops caption entries with empty/overlong/control-character keys and any beyond
 /// [`MAX_PHOTO_CAPTION_MONITORS`], so an unbounded stored map cannot grow without limit.
 /// Whitespace-only keys are dropped too: they are not real monitor ids, and counting
-/// them would let junk entries exhaust the cap ahead of real ones.
+/// them would let junk entries exhaust the cap ahead of real ones. Keys are
+/// trimmed first: a padded key (`" mon1 "`) kept verbatim is valid yet
+/// unmatchable (lookups use the real monitor id) and would crowd the cap
+/// ahead of real entries — padded/clean spellings of one id dedupe to a
+/// single trimmed entry.
 pub fn sanitize_photo_caption_by_monitor(
     map: std::collections::BTreeMap<String, PhotoCaptionParts>,
 ) -> std::collections::BTreeMap<String, PhotoCaptionParts> {
-    map.into_iter()
-        .filter(|(k, _)| {
-            !k.trim().is_empty()
-                && k.chars().count() <= MAX_PHOTO_CAPTION_KEY_CHARS
-                && !k.chars().any(char::is_control)
-        })
-        .take(MAX_PHOTO_CAPTION_MONITORS)
-        .collect()
+    let mut out: std::collections::BTreeMap<String, PhotoCaptionParts> =
+        std::collections::BTreeMap::new();
+    for (key, parts) in map {
+        let key = key.trim().to_string();
+        if key.is_empty()
+            || key.chars().count() > MAX_PHOTO_CAPTION_KEY_CHARS
+            || key.chars().any(char::is_control)
+            || out.contains_key(&key)
+        {
+            continue;
+        }
+        out.insert(key, parts);
+        if out.len() >= MAX_PHOTO_CAPTION_MONITORS {
+            break;
+        }
+    }
+    out
 }
 
 fn de_photo_caption_by_monitor<'de, D>(
@@ -802,13 +815,19 @@ where
             // skipped via `IgnoredAny` so one bad part cannot discard the
             // valid monitors' captions (or, at load, every other setting).
             while let Some(key) = access.next_key::<String>()? {
+                // Trim first (mirroring `sanitize_photo_caption_by_monitor`):
+                // a padded key kept verbatim is unmatchable by the real
+                // monitor id, and padded duplicates of one id must not
+                // crowd the cap as separate entries.
+                let trimmed = key.trim().to_string();
                 let valid = map.len() < MAX_PHOTO_CAPTION_MONITORS
-                    && !key.trim().is_empty()
-                    && key.chars().count() <= MAX_PHOTO_CAPTION_KEY_CHARS
-                    && !key.chars().any(char::is_control);
+                    && !trimmed.is_empty()
+                    && trimmed.chars().count() <= MAX_PHOTO_CAPTION_KEY_CHARS
+                    && !trimmed.chars().any(char::is_control)
+                    && !map.contains_key(&trimmed);
                 if valid {
                     let value = access.next_value::<PhotoCaptionParts>()?;
-                    map.insert(key, value);
+                    map.insert(trimmed, value);
                 } else {
                     let _ = access.next_value::<serde::de::IgnoredAny>()?;
                 }
@@ -1065,6 +1084,36 @@ mod tests {
             serde_json::json!({"MONITOR-1": {"time": "yes"}}),
         );
         assert!(serde_json::from_value::<AppSettings>(bad).is_err());
+    }
+
+    #[test]
+    fn caption_keys_are_trimmed_and_deduped_in_sanitize_and_deserialize() {
+        let parts = PhotoCaptionParts {
+            time: true,
+            album: false,
+            exif: false,
+        };
+        let mut map = std::collections::BTreeMap::new();
+        map.insert("  MONITOR-1  ".to_string(), parts.clone());
+        map.insert("MONITOR-1".to_string(), parts.clone());
+        map.insert("MONITOR-2\t".to_string(), parts);
+        let out = sanitize_photo_caption_by_monitor(map);
+        let keys: Vec<&String> = out.keys().collect();
+        assert_eq!(keys, vec!["MONITOR-1", "MONITOR-2"]);
+
+        // Same normalization on the deserialize path (JSON object keys
+        // are distinct as spelled, so both spellings arrive).
+        let mut value = serde_json::to_value(AppSettings::default()).unwrap();
+        value.as_object_mut().unwrap().insert(
+            "photoCaptionByMonitor".into(),
+            serde_json::json!({
+                "  MONITOR-1  ": {"time": true, "album": false},
+                "MONITOR-1": {"time": false, "album": true}
+            }),
+        );
+        let settings: AppSettings = serde_json::from_value(value).unwrap();
+        assert_eq!(settings.photo_caption_by_monitor.len(), 1);
+        assert!(settings.photo_caption_by_monitor.contains_key("MONITOR-1"));
     }
 
     fn columns(conn: &Connection, table: &str) -> Vec<String> {

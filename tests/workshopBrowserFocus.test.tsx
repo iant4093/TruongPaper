@@ -22,7 +22,12 @@ const rafControl = vi.hoisted(() => {
   const realCancel = typeof globalThis.cancelAnimationFrame === 'function'
     ? globalThis.cancelAnimationFrame.bind(globalThis) : null;
   const queue = new Map<number, FrameRequestCallback>();
-  let seq = 0;
+  // Round-40 #43: frozen-queue ids start in a high range so they can
+  // never collide with a real rAF id (small integers handed out by the
+  // native clock): the delegating cancel path below deletes from the
+  // frozen queue FIRST, so a low frozen id equal to a live native id
+  // would swallow a real cancellation (or vice versa).
+  let seq = 1_000_000;
   let frozen = false;
   globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => {
     if (!frozen && realRaf) return realRaf(cb);

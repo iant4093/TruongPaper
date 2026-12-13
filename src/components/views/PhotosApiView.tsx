@@ -16,7 +16,7 @@ import {
   Trash2,
   Monitor as MonitorIcon,
 } from 'lucide-react';
-import { compareSavedAlbums, currentWallpaperForMonitor, useAppStore } from '../../store/useAppStore';
+import { compareSavedAlbums, currentWallpaperForMonitor, parseCanonicalAlbumSlug, useAppStore } from '../../store/useAppStore';
 import { confirmAction, toast } from '../../store/feedback';
 import { parseImportLink } from '../../lib/importLinks';
 import { ALL_DISPLAYS, captionFor, captionOverrides, captionPatch, followDefaultCaptionPatch, hasOwnCaption } from '../../lib/photoCaption';
@@ -656,8 +656,8 @@ export const PhotosApiView: React.FC = () => {
     // span source is the geometry-origin monitor, which need not be the
     // primary — and while it is span-eligible it reports its drawn source
     // on every spanned display, so the routed group identifies it.
-    const spanSource = spanSourceMonitor(monitors, wallpapers, photoStatus) ?? activeMonitor;
     const inSpanMode = settings?.multiMonitorMode === 'span';
+    const spanSource = spanSourceMonitor(monitors, wallpapers, photoStatus, inSpanMode) ?? activeMonitor;
     const activeIsSpanSource = activeMonitor.monitorId === spanSource.monitorId;
     // Span-eligibility gate (useHere / MonitorsView landed checks): only an
     // ELIGIBLE span source is what a secondary draws. When the primary is
@@ -994,7 +994,7 @@ export const PhotosApiView: React.FC = () => {
       // per-display runtime (video/web/application item), in which case
       // its own source is what the apply lands on.
       const spanSourceLanded = landedState.settings?.multiMonitorMode === 'span'
-        ? spanSourceMonitor(landedState.monitors, landedState.wallpapers, landedState.photoStatus)
+        ? spanSourceMonitor(landedState.monitors, landedState.wallpapers, landedState.photoStatus, landedState.settings?.multiMonitorMode === 'span')
         : undefined;
       const landedItem = landed
         ? currentWallpaperForMonitor(landed, landedState.wallpapers, landedState.photoStatus).wallpaper
@@ -1146,7 +1146,19 @@ export const PhotosApiView: React.FC = () => {
     }
   };
 
-  const savedSlugs = new Set(savedAlbums.map((a) => a.albumSlug));
+  // Saved check on CANONICAL slugs (both sides): the backend canonicalizes
+  // slugs (case/whitespace/URL spellings), so a saved row stored as e.g.
+  // "Nature" or a legacy URL form must match a catalog slug "nature" (and
+  // vice versa) — an exact-string set would show "Add album" for an album
+  // that is already saved (and enabled-limiting to a duplicate add).
+  const savedSlugs = new Set(savedAlbums.flatMap((a) => {
+    const canonical = typeof a.albumSlug === 'string' ? parseCanonicalAlbumSlug(a.albumSlug) : null;
+    return canonical ? [canonical] : [];
+  }));
+  const isSavedCatalogSlug = (slug: string): boolean => {
+    const canonical = parseCanonicalAlbumSlug(slug);
+    return canonical !== null && savedSlugs.has(canonical);
+  };
   const albumsConfirmed = albumsLoadState === 'ready';
   const noAlbumsEnabled = albumsConfirmed && savedAlbums.length > 0 && !savedAlbums.some((a) => a.isEnabled);
   const effectiveMaxCache = Math.min(MAX_CACHE, Math.max(MIN_CACHE, maxCache));
@@ -1400,9 +1412,9 @@ export const PhotosApiView: React.FC = () => {
                     type="button"
                     className="button button-primary"
                     style={{ width: '100%', marginTop: 10, fontSize: 12 }}
-                    aria-label={savedSlugs.has(album.slug) ? `Saved ${album.title}` : `Add album ${album.title}`}
+                    aria-label={isSavedCatalogSlug(album.slug) ? `Saved ${album.title}` : `Add album ${album.title}`}
                     data-settle-key={`catalog-add:${album.slug}`}
-                    disabled={savedSlugs.has(album.slug) || photoActionPending || photoStatus?.isRefilling}
+                    disabled={isSavedCatalogSlug(album.slug) || photoActionPending || photoStatus?.isRefilling}
                     onClick={() => {
                       if (photoStatus?.isRefilling || pendingActionsRef.current > 0) return;
                       settleFocusKeyRef.current = `catalog-add:${album.slug}`;
@@ -1420,7 +1432,7 @@ export const PhotosApiView: React.FC = () => {
                       }, 'Saved');
                     }}
                   >
-                    {savedSlugs.has(album.slug) ? 'Saved' : 'Add album'}
+                    {isSavedCatalogSlug(album.slug) ? 'Saved' : 'Add album'}
                   </button>
                 </div>
               ))}

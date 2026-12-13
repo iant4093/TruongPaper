@@ -258,8 +258,15 @@ fn prepare_shader_stage(
 /// `#include`. Include headers (e.g. the blur helpers) sample `g_Texture0` themselves, but stock
 /// shaders declare their samplers after the `#include` line, which GLSL would reject.
 fn hoist_sampler_declarations(source: &str) -> String {
-    if !source
-        .lines()
+    // Whole-source masked view (block comments blanked with state
+    // carried across lines, `//` tails blanked too): per-line stripping
+    // hoisted samplers that sat on continuation lines of a multi-line
+    // `/* … */` (commented declarations duplicated into the hoisted
+    // block) and missed block-comment-led ones.
+    let masked_src = strip_comments(source);
+    let masked_lines: Vec<&str> = masked_src.lines().collect();
+    if !masked_lines
+        .iter()
         .any(|l| directive_rest(l.trim(), "include").is_some())
     {
         return source.to_string();
@@ -270,18 +277,20 @@ fn hoist_sampler_declarations(source: &str) -> String {
     let mut idx = 0usize;
     while idx < lines.len() {
         let line = lines[idx];
-        let t = line.trim();
+        let masked_line = masked_lines.get(idx).copied().unwrap_or(line);
+        let t = masked_line.trim();
         if matches!(directive_keyword(t), Some("if" | "ifdef" | "ifndef")) {
             depth += 1;
         } else if directive_keyword(t) == Some("endif") {
             depth -= 1;
         }
-        let code = t.split("//").next().unwrap_or(t).trim();
         // Masked starter test: a block-comment-led declaration
         // (`/*c*/ uniform sampler2D …`) read `/*c*/` as the first token
-        // under the `//`-only strip and never hoisted.
-        let masked_code = strip_comments(code);
-        let masked_code = masked_code.trim();
+        // under the `//`-only strip and never hoisted; a declaration on
+        // a continuation line of a multi-line block comment is blanked
+        // in the whole-source mask and never hoists.
+        let code = t;
+        let masked_code = code;
         // A wrapped sampler declaration (`uniform sampler2D\n g_Texture0;`
         // or split after a comma) hoists as one block: moving only its
         // first physical line above the `#include` let the include
@@ -303,16 +312,19 @@ fn hoist_sampler_declarations(source: &str) -> String {
                 .is_some_and(|rest| rest.trim().is_empty()));
         if is_sampler_start && !masked_code.contains(';') {
             let mut block: Vec<&str> = vec![line];
+            // Joined validation text from the whole-source mask: a
+            // continuation inside a multi-line block comment contributes
+            // no code (and no `;`), exactly as in the starter test.
             let mut joined_code = code.to_string();
             let mut j = idx + 1;
             while j < lines.len() && !joined_code.contains(';') {
                 let cont = lines[j];
-                if cont.trim().starts_with('#') {
+                let cont_masked = masked_lines.get(j).copied().unwrap_or(cont);
+                if cont_masked.trim().starts_with('#') {
                     break;
                 }
-                let cont_code = cont.trim().split("//").next().unwrap_or(cont.trim()).trim();
                 joined_code.push(' ');
-                joined_code.push_str(cont_code);
+                joined_code.push_str(cont_masked.trim());
                 block.push(cont);
                 j += 1;
             }
@@ -332,23 +344,28 @@ fn hoist_sampler_declarations(source: &str) -> String {
         // sampler2D g_Texture0;`, `void m(){} uniform sampler2D …`): the
         // whole-line parse misses it, so hoist only the sampler
         // segment(s) and leave the preceding statement(s) in place.
-        if depth == 0 && sampler2d_declarator_names(line).is_none() {
-            let mut chunks: Vec<&str> = Vec::new();
+        if depth == 0 && sampler2d_declarator_names(masked_line).is_none() {
+            // Chunk boundaries from the masked line (separators inside
+            // comments/strings are blanked there), sliced from the raw
+            // line at the same byte offsets (the mask is byte-preserving):
+            // a `;` inside a block comment must not split (or hoist) a
+            // commented sampler segment.
+            let mut chunks: Vec<(&str, &str)> = Vec::new();
             let mut chunk_start = 0usize;
-            for (i, c) in line.char_indices() {
+            for (i, c) in masked_line.char_indices() {
                 if c == ';' || c == '}' {
-                    chunks.push(&line[chunk_start..=i]);
+                    chunks.push((&line[chunk_start..=i], masked_line[chunk_start..=i].trim()));
                     chunk_start = i + c.len_utf8();
                 }
             }
             if chunk_start < line.len() {
-                chunks.push(&line[chunk_start..]);
+                chunks.push((&line[chunk_start..], masked_line[chunk_start..].trim()));
             }
             let mut any_sampler = false;
             let mut last_hoisted = false;
             let mut rendered: Vec<(bool, &str)> = Vec::new();
-            for chunk in &chunks {
-                let chunk_code = chunk.split("//").next().unwrap_or(chunk).trim();
+            for (chunk, chunk_code) in &chunks {
+                let chunk_code = *chunk_code;
                 let is_sampler = sampler2d_declarator_names(chunk_code).is_some();
                 let comment_only = chunk_code.is_empty();
                 let hoist = is_sampler || (comment_only && last_hoisted);
@@ -358,7 +375,7 @@ fn hoist_sampler_declarations(source: &str) -> String {
                 } else if !comment_only {
                     last_hoisted = false;
                 }
-                rendered.push((hoist, chunk));
+                rendered.push((hoist, *chunk));
             }
             if any_sampler {
                 for (hoist, chunk) in rendered {
@@ -373,7 +390,7 @@ fn hoist_sampler_declarations(source: &str) -> String {
         // Whitespace-flexible via the shared sampler parser: a tab-aligned
         // or multi-space `uniform\tsampler2D …` must hoist exactly like the
         // single-space spelling (the old literal prefix missed it).
-        let target = if depth == 0 && sampler2d_declarator_names(line).is_some() {
+        let target = if depth == 0 && sampler2d_declarator_names(masked_line).is_some() {
             &mut hoisted
         } else {
             &mut rest
@@ -1066,6 +1083,69 @@ fn joined_declaration_code(src: &str) -> String {
     out
 }
 
+/// Struct-body spans `(start, end)` (inside the braces) in comment-stripped
+/// `code`, for `struct Name { … }` and anonymous `struct { … }` definitions:
+/// field declarations are not variables, so width scans exclude them
+/// (mirroring the `decl_types` exclusion in `shader_compat`).
+fn struct_body_spans(code: &str) -> Vec<(usize, usize)> {
+    let bytes = code.as_bytes();
+    let mut ranges = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if !(bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+            i += 1;
+        }
+        if &code[start..i] != "struct" {
+            continue;
+        }
+        // Between `struct` and `{`: an optional type name (anonymous
+        // structs go straight to `{`).
+        let mut j = i;
+        while j < bytes.len() && (bytes[j] as char).is_whitespace() {
+            j += 1;
+        }
+        if j < bytes.len() && (bytes[j].is_ascii_alphabetic() || bytes[j] == b'_') {
+            while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                j += 1;
+            }
+            while j < bytes.len() && (bytes[j] as char).is_whitespace() {
+                j += 1;
+            }
+        }
+        if j >= bytes.len() || bytes[j] != b'{' {
+            continue;
+        }
+        let open = j;
+        let mut depth = 0i32;
+        let mut k = open;
+        let mut close = None;
+        while k < bytes.len() {
+            match bytes[k] {
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close = Some(k);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            k += 1;
+        }
+        if let Some(close) = close {
+            ranges.push((open + 1, close));
+            i = close + 1;
+        }
+    }
+    ranges
+}
+
 /// Declared vector/scalar widths in `src` (line- and statement-scoped declarations,
 /// grouped declarators included), used to size linked-varying widening correctly.
 fn declared_vector_widths(src: &str) -> HashMap<String, usize> {
@@ -1095,7 +1175,19 @@ fn declared_vector_widths(src: &str) -> HashMap<String, usize> {
         _ => None,
     };
     let joined_code = joined_declaration_code(src);
+    // Struct fields are not variables: a field `vec4 v;` inside a struct
+    // body recorded a width that conflict-cancelled (or shadowed) a real
+    // `vec2 v;` variable (mirroring the `decl_types` exclusion).
+    let struct_spans = struct_body_spans(&joined_code);
+    let in_struct_body = |pos: usize| struct_spans.iter().any(|&(a, b)| pos >= a && pos < b);
+    let mut seg_offset = 0usize;
     for segment in joined_code.split([';', '{', '}']) {
+        let cur_seg_start = seg_offset;
+        seg_offset += segment.len() + 1;
+        let first_pos = cur_seg_start + (segment.len() - segment.trim_start().len());
+        if in_struct_body(first_pos) {
+            continue;
+        }
         // Strip `case …:`/`default:` (and brace-less) label prefixes so a
         // declaration right behind a label (`case 1: vec4 v;`) reads its
         // real type token instead of the label.
@@ -1148,7 +1240,7 @@ fn declared_vector_widths(src: &str) -> HashMap<String, usize> {
         let bytes = code.as_bytes();
         let mut i = 0;
         while i < bytes.len() {
-            if bytes[i] != b'(' {
+            if bytes[i] != b'(' || in_struct_body(i) {
                 i += 1;
                 continue;
             }
@@ -3252,7 +3344,13 @@ pub fn apply_fragment_texcoord_compatibility(frag_src: &str) -> String {
             out.push_str(&frag_src[pos..at]);
             let proj = matches!(
                 inside_sample_call(&frag_src[..at]).as_deref(),
-                Some("textureProj" | "textureLodProj" | "textureProjGrad")
+                Some(
+                    "textureProj"
+                        | "textureLodProj"
+                        | "textureProjGrad"
+                        | "textureProjLod"
+                        | "tex2DProj"
+                )
             );
             out.push_str(if proj { from } else { to });
             pos = at + from.len();
@@ -3277,6 +3375,8 @@ fn inside_sample_call(src: &str) -> Option<String> {
         "textureProj",
         "textureLodProj",
         "textureProjGrad",
+        "textureProjLod",
+        "tex2DProj",
         "texture2D",
         "tex2D",
         "tex2DLod",
@@ -4280,6 +4380,8 @@ impl PrefixTracker {
             "textureProj",
             "textureLodProj",
             "textureProjGrad",
+            "textureProjLod",
+            "tex2DProj",
             "texture2D",
             "tex2D",
             "tex2DLod",
@@ -4421,7 +4523,13 @@ fn truncate_arithmetic_texcoord(src: &str) -> String {
             let sample_call = tracker.sample_call();
             let proj_sampled = matches!(
                 sample_call.as_deref(),
-                Some("textureProj" | "textureLodProj" | "textureProjGrad")
+                Some(
+                    "textureProj"
+                        | "textureLodProj"
+                        | "textureProjGrad"
+                        | "textureProjLod"
+                        | "tex2DProj"
+                )
             );
             let sampled = matches!(prev, Some(',') | Some('('))
                 && matches!(next, Some(',') | Some(')'))
@@ -6948,6 +7056,68 @@ fn comments_removed(s: &str) -> String {
 /// declaration inside `/* … */` counted, and a `(` inside a block
 /// comment desynced the matching. Byte-preserving so offsets in the
 /// cleaned text still index the original source.
+/// `s` with every `/* … */` comment blanked to spaces (byte length and
+/// newlines preserved, `//` comments and string literals kept verbatim):
+/// whole-source block-comment state in one pass, for scans that must
+/// see `//` metadata (combos, uniform comment metadata) but never code
+/// or metadata inside a (possibly multi-line) block comment. A `/*`
+/// inside a `//` comment is not an opener, and a `//` inside a block
+/// comment is blanked with it.
+fn mask_block_comments(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                out.push(b' ');
+                out.push(b' ');
+                i += 2;
+                while i < bytes.len() {
+                    if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                        out.push(b' ');
+                        out.push(b' ');
+                        i += 2;
+                        break;
+                    }
+                    out.push(if bytes[i] == b'\n' { b'\n' } else { b' ' });
+                    i += 1;
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                // Line comment verbatim to the newline (a `/*` here is data).
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    out.push(bytes[i]);
+                    i += 1;
+                }
+            }
+            b'"' => {
+                out.push(b'"');
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'"' && bytes[i] != b'\n' {
+                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        out.push(bytes[i]);
+                        out.push(bytes[i + 1]);
+                        i += 2;
+                    } else {
+                        out.push(bytes[i]);
+                        i += 1;
+                    }
+                }
+                if i < bytes.len() && bytes[i] == b'"' {
+                    out.push(b'"');
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
 fn strip_comments(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
@@ -9038,8 +9208,13 @@ fn collect_int_defines(sources: &[&str]) -> HashMap<String, usize> {
     let mut raw: HashMap<String, Vec<String>> = HashMap::new();
     let mut varying: std::collections::HashSet<String> = std::collections::HashSet::new();
     for src in sources {
+        // Whole-source mask (block-comment state carried across lines):
+        // a commented `#define`/`#undef`/`#ifdef` must not replace or
+        // clear a real definition — the old raw-line scan counted them.
+        // `strip_comments` preserves newlines, so lines stay aligned.
+        let masked_src = strip_comments(src);
         let mut cond_depth = 0usize;
-        for line in src.lines() {
+        for line in masked_src.lines() {
             let trimmed = line.trim();
             match directive_keyword(trimmed) {
                 Some("if" | "ifdef" | "ifndef") => cond_depth += 1,
@@ -9317,35 +9492,72 @@ fn eval_int_expr(expr: &str, defines: &HashMap<String, usize>) -> Option<i64> {
 /// after the first line, and the 450 rewrite leaked the continuation
 /// into the body as a bare `g_B;`.
 pub(crate) fn joined_uniform_lines(src: &str) -> Vec<String> {
-    let lines: Vec<&str> = src.lines().collect();
+    // Whole-source mask first (block-comment state carried across
+    // lines): every scan here is code-only, and per-line stripping
+    // treated continuation lines of a multi-line `/* … */` as code
+    // (phantom starters/declarators) while missing block-comment-led
+    // starters on the first line. Masked lines stay aligned 1:1 with
+    // the physical lines.
+    let masked_src = strip_comments(src);
+    let lines: Vec<&str> = masked_src.lines().collect();
     let mut out = Vec::with_capacity(lines.len());
     let mut i = 0usize;
     while i < lines.len() {
         let first = lines[i].trim();
-        let first_code = first.split("//").next().unwrap_or(first).trim();
         // Mid-line starters count too (`float g = 1.0; uniform vec4
         // g_A,`): the segment after the last `;` is the starter, and
-        // joining runs until that segment terminates. The starter test
-        // runs on the comment-masked text so a block-comment-led starter
-        // (`/*c*/ uniform vec4 …`) still joins; the joined output keeps
-        // the raw first line.
-        if unterminated_uniform_start(&strip_comments(first_code)) {
-            let mut acc = first_code.to_string();
+        // joining runs until that segment terminates.
+        if unterminated_uniform_start(first) {
+            let mut acc = first.to_string();
             let mut j = i + 1;
+            // Directive break+resume: a `#…` line never folds into the
+            // declarator list, but joining resumes after it (after a
+            // `#define`, or the `#endif` closing an intervening
+            // conditional — lines inside the conditional stay their own
+            // lines, like the 450 rewrite path). Deferred directive
+            // lines are emitted as their own lines after the joined
+            // logical line.
+            let mut deferred: Vec<String> = Vec::new();
+            let mut cond_depth = 0i32;
+            let mut suspended = false;
+            let mut saw_directive = false;
             while j < lines.len() && unterminated_uniform_start(&strip_comments(&acc)) {
-                // A `#directive` line breaks the join (it is emitted as
-                // its own line next, then joining resumes): appending
-                // it folded the directive into the declarator list.
-                if lines[j].trim().starts_with('#') {
+                let cont_masked = lines[j].trim();
+                if cont_masked.starts_with('#') {
+                    deferred.push(lines[j].to_string());
+                    saw_directive = true;
+                    match directive_keyword(cont_masked) {
+                        Some("if" | "ifdef" | "ifndef") => {
+                            cond_depth += 1;
+                            suspended = true;
+                        }
+                        Some("elif" | "else") => suspended = true,
+                        Some("endif") => {
+                            if cond_depth > 0 {
+                                cond_depth -= 1;
+                            }
+                            if cond_depth == 0 {
+                                suspended = false;
+                            }
+                        }
+                        _ => {
+                            if cond_depth == 0 {
+                                suspended = false;
+                            }
+                        }
+                    }
+                    j += 1;
+                    continue;
+                }
+                if saw_directive && suspended {
                     break;
                 }
-                let cont = lines[j].trim();
-                let cont_code = cont.split("//").next().unwrap_or(cont).trim();
                 acc.push(' ');
-                acc.push_str(cont_code);
+                acc.push_str(cont_masked);
                 j += 1;
             }
             out.push(acc);
+            out.extend(deferred);
             i = j;
         } else {
             out.push(lines[i].to_string());
@@ -9355,12 +9567,74 @@ pub(crate) fn joined_uniform_lines(src: &str) -> Vec<String> {
     out
 }
 
+/// Prefix of a (masked) wrapped declaration through its type token
+/// (`uniform vec4`, `flat varying vec3`, `float g; uniform mat4` →
+/// the same text up to and including the type): the resume prefix
+/// for declarators continuing after an intervening `#directive` in
+/// the GLSL 450 rewrite, where the pre-directive declarators were
+/// already emitted and must not be emitted again.
+fn resumed_decl_prefix(masked_acc: &str) -> Option<String> {
+    fn skip_decl_quals<'a>(mut rest: &'a str) -> &'a str {
+        loop {
+            let after_layout = skip_layout_prefix(rest);
+            if after_layout.len() < rest.trim_start().len() {
+                rest = after_layout;
+                continue;
+            }
+            let t = rest.trim_start();
+            let first = t.split_whitespace().next().unwrap_or("");
+            if matches!(
+                first,
+                "highp"
+                    | "mediump"
+                    | "lowp"
+                    | "flat"
+                    | "smooth"
+                    | "centroid"
+                    | "noperspective"
+                    | "sample"
+                    | "const"
+                    | "static"
+            ) && t.len() > first.len()
+            {
+                rest = t[first.len()..].trim_start();
+                continue;
+            }
+            return t;
+        }
+    }
+    let seg_start = masked_acc.rfind([';', '}']).map(|i| i + 1).unwrap_or(0);
+    let seg = &masked_acc[seg_start..];
+    let rest = skip_decl_quals(seg);
+    if rest.is_empty() {
+        return Some(masked_acc.to_string());
+    }
+    let kw_end = rest
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(rest.len());
+    let after_kw = skip_decl_quals(&rest[kw_end..]);
+    if after_kw.is_empty() {
+        return Some(masked_acc.to_string());
+    }
+    let ty_end_rel = after_kw.find(char::is_whitespace).unwrap_or(after_kw.len());
+    let ty_end_in_seg =
+        (after_kw.as_ptr() as usize).saturating_sub(seg.as_ptr() as usize) + ty_end_rel;
+    let mut prefix = masked_acc[..seg_start + ty_end_in_seg].to_string();
+    prefix.push(' ');
+    Some(prefix)
+}
+
 /// [`joined_uniform_lines`] variant that preserves trailing `//`
 /// comments: a wrapped declaration's metadata lives in the comment on
 /// the first (or a continuation) line, and joining must carry it onto
 /// the logical line so every declarator maps its defaults.
 fn joined_uniform_lines_with_comments(src: &str) -> Vec<String> {
-    let lines: Vec<&str> = src.lines().collect();
+    // Whole-source block-comment mask (`//` comments preserved, string
+    // aware): code and metadata inside a (multi-line) `/* … */` never
+    // join or annotate, while trailing `//` metadata still carries onto
+    // the joined line. Lines stay aligned 1:1 with the physical lines.
+    let masked_src = mask_block_comments(src);
+    let lines: Vec<&str> = masked_src.lines().collect();
     let mut out = Vec::with_capacity(lines.len());
     let mut i = 0usize;
     while i < lines.len() {
@@ -9369,9 +9643,6 @@ fn joined_uniform_lines_with_comments(src: &str) -> Vec<String> {
             Some((code, comment)) => (code.trim(), Some(comment.trim())),
             None => (first, None),
         };
-        // Masked starter test (see `joined_uniform_lines`): a
-        // block-comment-led starter joins too; trailing `//` metadata
-        // comments are still carried onto the joined line below.
         if unterminated_uniform_start(&strip_comments(first_code)) {
             let mut acc = first_code.to_string();
             let mut comments: Vec<&str> = Vec::new();
@@ -9381,14 +9652,46 @@ fn joined_uniform_lines_with_comments(src: &str) -> Vec<String> {
                 }
             }
             let mut j = i + 1;
+            // Directive break+resume, consistent with
+            // `joined_uniform_lines` and the 450 rewrite below.
+            let mut deferred: Vec<String> = Vec::new();
+            let mut cond_depth = 0i32;
+            let mut suspended = false;
+            let mut saw_directive = false;
             while j < lines.len() && unterminated_uniform_start(&strip_comments(&acc)) {
-                if lines[j].trim().starts_with('#') {
+                let cont_masked = lines[j].trim();
+                if cont_masked.starts_with('#') {
+                    deferred.push(lines[j].to_string());
+                    saw_directive = true;
+                    match directive_keyword(cont_masked) {
+                        Some("if" | "ifdef" | "ifndef") => {
+                            cond_depth += 1;
+                            suspended = true;
+                        }
+                        Some("elif" | "else") => suspended = true,
+                        Some("endif") => {
+                            if cond_depth > 0 {
+                                cond_depth -= 1;
+                            }
+                            if cond_depth == 0 {
+                                suspended = false;
+                            }
+                        }
+                        _ => {
+                            if cond_depth == 0 {
+                                suspended = false;
+                            }
+                        }
+                    }
+                    j += 1;
+                    continue;
+                }
+                if saw_directive && suspended {
                     break;
                 }
-                let cont = lines[j].trim();
-                let (cont_code, cont_comment) = match cont.split_once("//") {
+                let (cont_code, cont_comment) = match cont_masked.split_once("//") {
                     Some((code, comment)) => (code.trim(), Some(comment.trim())),
-                    None => (cont, None),
+                    None => (cont_masked, None),
                 };
                 acc.push(' ');
                 acc.push_str(cont_code);
@@ -9404,6 +9707,7 @@ fn joined_uniform_lines_with_comments(src: &str) -> Vec<String> {
                 acc.push_str(&comments.join(" "));
             }
             out.push(acc);
+            out.extend(deferred);
             i = j;
         } else {
             out.push(lines[i].to_string());
@@ -10284,16 +10588,18 @@ fn upgrade_to_naga_glsl450(
         // global `const int` stripping below must not touch a
         // function-local shadow of the same name.
         let mut depth_before: Vec<i32> = Vec::with_capacity(src_lines.len() + 1);
+        // Whole-source masked text (block-comment state carried across
+        // lines), kept for the join/directive tests below: braces and
+        // directives inside a multi-line `/* … */` are comment text,
+        // not code. Lines stay aligned 1:1 with `src_lines`.
+        let masked_src = strip_comments(src);
+        let masked_src_lines: Vec<&str> = masked_src.lines().collect();
         {
-            // Depth counted on the comment-masked text (block comments
-            // masked across lines by the whole-source strip): braces
-            // inside a multi-line `/* … */` are comment text, not code.
-            let masked_src = strip_comments(src);
-            let masked_lines: Vec<&str> = masked_src.lines().collect();
+            // Depth counted on the masked text.
             let mut d = 0i32;
             for (idx, l) in src_lines.iter().enumerate() {
                 depth_before.push(d);
-                let code = masked_lines.get(idx).copied().unwrap_or(l);
+                let code = masked_src_lines.get(idx).copied().unwrap_or(l);
                 d += code.matches('{').count() as i32 - code.matches('}').count() as i32;
             }
             depth_before.push(d);
@@ -10351,12 +10657,27 @@ fn upgrade_to_naga_glsl450(
         // (statement split, like the uniform branch): the rest of the
         // physical line re-enters the loop as its own logical line
         // instead of being truncated/leaked by the declaration branch.
-        // The bool marks a chunk requeued by the uniform branch
+        // The first bool marks a chunk requeued by the uniform branch
         // itself: it must not re-enter that branch (a chunk like
         // `void main() { uniform …;` would loop with no progress),
-        // while declaration chunks requeued there still convert.
-        let mut pending_lines: std::collections::VecDeque<(String, usize, bool)> =
+        // while declaration chunks requeued there still convert. The
+        // second bool is the chunk's block-comment start state (only
+        // the first chunk of a split line can start inside a `/* … */`
+        // carried from earlier lines; later chunks start right after a
+        // code separator), so requeued chunks mask identically to the
+        // physical line they came from.
+        let mut pending_lines: std::collections::VecDeque<(String, usize, bool, bool)> =
             std::collections::VecDeque::new();
+        // Wrapped declaration broken by an intervening `#directive`
+        // line (see the join below): the accumulated pre-directive text
+        // whose post-directive declarators resume once the directive
+        // (or the `#endif` closing an intervening conditional) has
+        // passed, via a type-only prefix so already-emitted
+        // declarators are not emitted twice.
+        let mut join_resume: Option<String> = None;
+        let mut resume_armed = false;
+        let mut resume_suspended = false;
+        let mut resume_cond_depth = 0i32;
         // `main` remainder split off by the injection prefix handling
         // below: processed only when the pending queue is empty, so
         // every declaration chunk requeued from the prefix (uniform
@@ -10378,21 +10699,38 @@ fn upgrade_to_naga_glsl450(
             let mut logical_start = line_idx;
             let mut from_uniform_requeue = false;
             let mut from_requeue_chunk = false;
-            let first_text: String =
-                if let Some((pend, ls, skip_uniform)) = pending_lines.pop_front() {
-                    logical_start = ls;
-                    from_uniform_requeue = skip_uniform;
-                    from_requeue_chunk = true;
-                    pend
-                } else if let Some((pend, ls)) = deferred_main.take() {
-                    logical_start = ls;
-                    from_requeue_chunk = true;
-                    pend
-                } else {
-                    let text = src_lines[line_idx].to_string();
-                    line_idx += 1;
-                    text
-                };
+            let mut chunk_starts_in_block_override = false;
+            let mut first_text: String = if let Some((pend, ls, skip_uniform, starts_in_block)) =
+                pending_lines.pop_front()
+            {
+                logical_start = ls;
+                from_uniform_requeue = skip_uniform;
+                from_requeue_chunk = true;
+                chunk_starts_in_block_override = starts_in_block;
+                pend
+            } else if let Some((pend, ls)) = deferred_main.take() {
+                logical_start = ls;
+                from_requeue_chunk = true;
+                pend
+            } else {
+                let text = src_lines[line_idx].to_string();
+                line_idx += 1;
+                text
+            };
+            // Resume a directive-broken wrapped declaration: once the
+            // intervening directive (or the `#endif` closing it) has
+            // passed, the next fresh physical line prepends the
+            // type-only prefix of the pre-directive text, so its
+            // declarators convert with locations continuing from the
+            // pre-directive declarators instead of leaking bare.
+            if !from_requeue_chunk && resume_armed && !resume_suspended {
+                if let Some(acc) = join_resume.take() {
+                    let prefix = resumed_decl_prefix(&strip_comments(&acc)).unwrap_or(acc);
+                    first_text = format!("{prefix}{first_text}");
+                    resume_armed = false;
+                    resume_cond_depth = 0;
+                }
+            }
             // Grouped varying declarations split after a comma across
             // lines (`varying vec4 a,\n b;`): accumulate the continuation
             // lines (comments stripped per line) until the terminating
@@ -10439,6 +10777,7 @@ fn upgrade_to_naga_glsl450(
                     let uniform_only = is_uniform_start && !is_varying_start && !is_attribute_start;
                     let mut acc = first_code.to_string();
                     let mut j = line_idx;
+                    let mut broke_at_directive = false;
                     while j < src_lines.len()
                         && if uniform_only {
                             unterminated_uniform_start(&strip_comments(&acc))
@@ -10446,11 +10785,27 @@ fn upgrade_to_naga_glsl450(
                             !strip_comments(&acc).contains(';')
                         }
                     {
+                        // Directive break (like `joined_uniform_lines`):
+                        // a `#…` continuation line is never folded into
+                        // the declarator list. The pre-directive text is
+                        // processed now, the directive next round, and
+                        // joining resumes after it (see `join_resume`).
+                        let cont_masked = masked_src_lines.get(j).copied().unwrap_or(src_lines[j]);
+                        if cont_masked.trim().starts_with('#') {
+                            broke_at_directive = true;
+                            break;
+                        }
                         let cont = src_lines[j].trim();
                         let cont_code = cont.split("//").next().unwrap_or(cont).trim();
                         acc.push(' ');
                         acc.push_str(cont_code);
                         j += 1;
+                    }
+                    if broke_at_directive {
+                        join_resume = Some(acc.clone());
+                        resume_armed = false;
+                        resume_suspended = false;
+                        resume_cond_depth = 0;
                     }
                     line_idx = j;
                     acc
@@ -10466,9 +10821,11 @@ fn upgrade_to_naga_glsl450(
             // braces/semicolons inside trailing comments must not be
             // read as the body brace. Byte offsets match `line`.
             // Fresh physical lines carry their computed start state;
-            // requeued chunks are same-line remainders already in code.
+            // requeued chunks carry the start state recorded when they
+            // were split from their physical line (only a split line's
+            // first chunk can start inside a block comment).
             let chunk_starts_in_block = if from_requeue_chunk {
-                false
+                chunk_starts_in_block_override
             } else {
                 line_starts_in_block_comment
                     .get(logical_start)
@@ -10491,6 +10848,40 @@ fn upgrade_to_naga_glsl450(
                     .unwrap_or(directive.len());
                 let kw = &directive[..kw_end];
                 let arg = directive[kw_end..].trim();
+                // Advance a pending directive-broken declaration's
+                // resume state (see `join_resume`): resume arms after a
+                // non-conditional directive, or after the `#endif`
+                // closing an intervening conditional (or one opened
+                // before the declaration starter); it stays suspended
+                // inside the conditional in between.
+                if join_resume.is_some() {
+                    match kw {
+                        "if" | "ifdef" | "ifndef" => {
+                            resume_cond_depth += 1;
+                            resume_armed = false;
+                            resume_suspended = true;
+                        }
+                        "elif" | "else" => {
+                            resume_armed = false;
+                            resume_suspended = true;
+                        }
+                        "endif" => {
+                            if resume_cond_depth > 0 {
+                                resume_cond_depth -= 1;
+                            }
+                            if resume_cond_depth == 0 {
+                                resume_armed = true;
+                                resume_suspended = false;
+                            }
+                        }
+                        _ => {
+                            if resume_cond_depth == 0 {
+                                resume_armed = true;
+                                resume_suspended = false;
+                            }
+                        }
+                    }
+                }
                 match kw {
                     "if" | "ifdef" | "ifndef" => {
                         let parent_active = !inactive_branch;
@@ -10677,12 +11068,18 @@ fn upgrade_to_naga_glsl450(
             // `;`-only split never isolated. Only a brace-balanced
             // prefix splits: a `varying` inside a function body is not
             // a global declaration and must not be lifted out of it.
+            // Detection runs on the comment/string-masked line
+            // (`masked_line`, byte offsets matching `line`): a raw scan
+            // missed block-comment-led declarations (`/*c*/ varying …`
+            // read `/*c*/` as the first token) and treated a commented
+            // declaration after a `;` inside a block comment as a real
+            // midline declaration (phantom conversion).
             let midline_decl = {
                 let mut found = false;
                 let mut seg_start = 0usize;
-                for seg in t.split([';', '}']) {
+                for seg in masked_line.split([';', '}']) {
                     if seg_start > 0 {
-                        let prefix = &t[..seg_start];
+                        let prefix = &masked_line[..seg_start];
                         if prefix.matches('{').count() == prefix.matches('}').count() {
                             let mut rest = seg.trim();
                             loop {
@@ -10723,13 +11120,20 @@ fn upgrade_to_naga_glsl450(
                 // Requeue split at BOTH `;` and `}` boundaries: a
                 // `;`-only split kept `void m(){} attribute …` in one
                 // chunk whose line-start branches still miss it.
+                // Boundaries come from the masked line (separators
+                // inside comments/strings are blanked there, so chunks
+                // never split inside a block comment) and slice the
+                // original line at the same byte offsets. The first
+                // chunk carries this line's block-comment start state;
+                // later chunks start right after a code separator.
                 let mut chunk_start = 0usize;
-                for (i, c) in line.char_indices() {
+                for (i, c) in masked_line.char_indices() {
                     if c == ';' || c == '}' {
                         pending_lines.push_back((
                             line[chunk_start..=i].to_string(),
                             logical_start,
                             false,
+                            chunk_start == 0 && chunk_starts_in_block,
                         ));
                         chunk_start = i + c.len_utf8();
                     }
@@ -10739,6 +11143,7 @@ fn upgrade_to_naga_glsl450(
                         line[chunk_start..].to_string(),
                         logical_start,
                         false,
+                        chunk_start == 0 && chunk_starts_in_block,
                     ));
                 }
                 continue;
@@ -10816,7 +11221,17 @@ fn upgrade_to_naga_glsl450(
                     Some(p) => (&rest[..=p], rest[p + 1..].trim_start()),
                     None => (rest, ""),
                 };
-                out.push_str(&format!("layout(location = {attr_loc}) in {decl_rest}\n"));
+                // A declaration broken by an intervening directive (no
+                // `;` yet) ends in a declarator comma: emit it terminated
+                // (the resumed declarators get their own layout line).
+                let decl_rest_clean = decl_rest
+                    .trim_end()
+                    .trim_end_matches(';')
+                    .trim_end()
+                    .trim_end_matches(',');
+                out.push_str(&format!(
+                    "layout(location = {attr_loc}) in {decl_rest_clean};\n"
+                ));
                 // An array attribute occupies one location per element and a
                 // matrix attribute one per column, so the next attribute's
                 // location advances by array length × matrix columns summed
@@ -10866,7 +11281,7 @@ fn upgrade_to_naga_glsl450(
                     }
                 }
                 if !remainder.is_empty() {
-                    pending_lines.push_back((remainder.to_string(), logical_start, false));
+                    pending_lines.push_back((remainder.to_string(), logical_start, false, false));
                 }
                 continue;
             }
@@ -10912,7 +11327,12 @@ fn upgrade_to_naga_glsl450(
                         // It waits in `deferred_main`, taken only
                         // once the pending queue has drained.
                         deferred_main = Some((line[head_start..].to_string(), logical_start));
-                        pending_lines.push_back((prefix.to_string(), logical_start, false));
+                        pending_lines.push_back((
+                            prefix.to_string(),
+                            logical_start,
+                            false,
+                            chunk_starts_in_block,
+                        ));
                         continue;
                     }
                 }
@@ -11148,7 +11568,12 @@ fn upgrade_to_naga_glsl450(
                 if let Some(p) = masked_t.find(';') {
                     let remainder = masked_t[p + 1..].trim();
                     if !remainder.is_empty() {
-                        pending_lines.push_back((remainder.to_string(), logical_start, false));
+                        pending_lines.push_back((
+                            remainder.to_string(),
+                            logical_start,
+                            false,
+                            false,
+                        ));
                     }
                 }
                 continue;
@@ -11228,7 +11653,12 @@ fn upgrade_to_naga_glsl450(
                         }
                         let first = decl_start.split_whitespace().next().unwrap_or("");
                         let converts = matches!(first, "varying" | "in" | "out" | "attribute");
-                        pending_lines.push_back((chunk.to_string(), logical_start, !converts));
+                        pending_lines.push_back((
+                            chunk.to_string(),
+                            logical_start,
+                            !converts,
+                            chunk_start == 0 && chunk_starts_in_block,
+                        ));
                         continue;
                     }
                     if let Some((sampler_ty, declared)) = uniform_sampler_declarators(ct) {
@@ -13700,5 +14130,69 @@ mod compat_tests {
         let result = expand_includes(&vfs, &big);
         let _ = std::fs::remove_dir_all(&dir);
         assert!(result.is_err(), "oversized final line must fail closed");
+    }
+
+    #[test]
+    fn round40_masked_scans_directive_resume_and_proj_exemptions() {
+        // (3) Commented defines/undefs never replace real ones.
+        let d = collect_int_defines(&["#define N 3\n/* #undef N */\n// #define N 9\n"]);
+        assert_eq!(d.get("N"), Some(&3), "{d:?}");
+        let d = collect_int_defines(&["#define N 3\n/*\n#undef N\n*/\n"]);
+        assert_eq!(d.get("N"), Some(&3), "{d:?}");
+        // (2) A sampler inside a multi-line block comment never hoists;
+        // the real one after it does, exactly once.
+        let src =
+            "/*\nuniform sampler2D g_Fake;\n*/\nuniform sampler2D g_Real;\n#include \"x.h\"\n";
+        let hoisted = hoist_sampler_declarations(src);
+        assert_eq!(hoisted.matches("g_Fake").count(), 1, "{hoisted}");
+        assert!(
+            hoisted.find("g_Real").unwrap() < hoisted.find("#include").unwrap(),
+            "{hoisted}"
+        );
+        assert_eq!(hoisted.matches("g_Real").count(), 1, "{hoisted}");
+        // (4) A combo whose sampler line sits in a block comment (or a
+        // `// [COMBO]` inside one) never activates.
+        let combos = shader_combos(
+            &["/* uniform sampler2D g_Texture0; */ // {\"combo\": \"PHANTOM\"}\n/*\n// [COMBO] {\"combo\": \"PH2\", \"default\": 1}\n*/\n"],
+            &HashMap::new(),
+            None,
+            &[true, false, false, false, false, false, false, false],
+        );
+        assert!(!combos.contains_key("PHANTOM"), "{combos:?}");
+        assert!(!combos.contains_key("PH2"), "{combos:?}");
+        // (5) Wrapped joins break at directive lines and resume after
+        // them: post-directive declarators collect in both join paths,
+        // and the 450 rewrite emits locations for both sides without
+        // duplicating the pre-directive declarator.
+        let joined = joined_uniform_lines("uniform vec4 g_A,\n#define FOO 1\ng_B;\n");
+        assert!(
+            joined
+                .iter()
+                .any(|l| l.contains("g_A") && l.contains("g_B")),
+            "{joined:?}"
+        );
+        let (_, frag, _, _) = upgrade_to_naga_glsl450(
+            "varying vec4 v_X;\n",
+            "varying vec4 v_A,\n#define FOO 1\nv_B;\n",
+        );
+        assert_eq!(frag.matches("v_A;").count(), 1, "{frag}");
+        assert!(frag.contains("v_B;"), "{frag}");
+        // (1) Midline declarations: block-comment-led converts, a
+        // declaration inside a block comment after a `;` does not.
+        let (_, frag, _, _) = upgrade_to_naga_glsl450(
+            "varying vec4 v_X;\n",
+            "float g; /*c*/ varying vec4 v_M;\nfloat h; /* varying vec4 v_P; */\n",
+        );
+        assert!(frag.contains("in vec4 v_M;"), "{frag}");
+        assert!(!frag.contains("in vec4 v_P"), "{frag}");
+        // (7) textureProjLod / tex2DProj are projected: no `.xy` truncation.
+        let out = truncate_arithmetic_texcoord(
+            "varying vec4 v_TexCoord;\nvec4 a = textureProjLod(t, v_TexCoord, 0.0);\nvec4 b = tex2DProj(t, v_TexCoord);\n",
+        );
+        assert!(out.contains("textureProjLod(t, v_TexCoord, 0.0)"), "{out}");
+        assert!(out.contains("tex2DProj(t, v_TexCoord)"), "{out}");
+        // (8) Struct fields are not variables in declared widths.
+        let widths = declared_vector_widths("struct S { vec4 v; };\nvec2 v;\n");
+        assert_eq!(widths.get("v"), Some(&2), "{widths:?}");
     }
 }

@@ -80,13 +80,15 @@ export const LocalImport: React.FC<{
       if (err instanceof Error) {
         try {
           const message: unknown = err.message;
-          if (typeof message === 'string') return message;
+          // An empty extracted message must not return '': the report
+          // would render blank (no toast/status text at all).
+          if (typeof message === 'string' && message !== '') return message;
         } catch { /* fall through to String(err) */ }
       }
     } catch { /* fall through to String(err) */ }
     try {
       const text = String(err);
-      if (typeof text === 'string') return text;
+      if (typeof text === 'string' && text !== '') return text;
     } catch { /* generic fallback below */ }
     return 'Unknown error';
   };

@@ -512,6 +512,11 @@ pub struct MonitorInfo {
     /// Per-display output volume `0..=1` (multiplies the wallpaper's own volume).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volume: Option<f32>,
+    /// The routed span-source monitor while spanning (else omitted): every
+    /// spanned display reports the same id, so the frontend can key span
+    /// routing on backend evidence instead of deriving an origin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub span_source_id: Option<String>,
 }
 
 #[derive(Clone, Serialize)]

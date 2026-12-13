@@ -4027,6 +4027,58 @@ pub fn simple_layout_entries() -> [wgpu::BindGroupLayoutEntry; 3] {
     ]
 }
 
+/// Bind-group layout entries of the scene bloom passes (production
+/// `build_bloom`): the simple layout (uniform/texture/sampler) plus
+/// binding 3, the pre-bloom scene snapshot `fs_combine` samples.
+pub fn bloom_bind_group_layout_entries() -> [wgpu::BindGroupLayoutEntry; 4] {
+    let [entry0, entry1, entry2] = simple_layout_entries();
+    [
+        entry0,
+        entry1,
+        entry2,
+        wgpu::BindGroupLayoutEntry {
+            binding: 3,
+            visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        },
+    ]
+}
+
+/// Bind-group layout entries of the particle-refract second bind
+/// group (production `ensure_refract_pipeline`): scene copy and
+/// normal textures plus the refract uniforms, all fragment-visible.
+pub fn particle_refract_bind_group_layout_entries() -> [wgpu::BindGroupLayoutEntry; 3] {
+    let tex = |binding| wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
+    };
+    [
+        tex(0),
+        tex(1),
+        wgpu::BindGroupLayoutEntry {
+            binding: 2,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        },
+    ]
+}
+
 fn layer_vertex_layout(attrs: &[wgpu::VertexAttribute]) -> wgpu::VertexBufferLayout<'_> {
     wgpu::VertexBufferLayout {
         array_stride: std::mem::size_of::<LayerVertex>() as u64,
@@ -4418,32 +4470,9 @@ impl SceneRenderer {
         if self.particle_refract.is_some() {
             return;
         }
-        let tex_entry = |binding| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                view_dimension: wgpu::TextureViewDimension::D2,
-                multisampled: false,
-            },
-            count: None,
-        };
         let group1 = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("scene_particle_refract_bgl"),
-            entries: &[
-                tex_entry(0),
-                tex_entry(1),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-            ],
+            entries: &particle_refract_bind_group_layout_entries(),
         });
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("scene_particle_refract"),
@@ -7428,24 +7457,9 @@ impl SceneRenderer {
         // Bloom bind-group layout: the simple layout plus binding 3, the
         // pre-bloom scene snapshot `fs_combine` samples for its headroom
         // clamp (see shaders/bloom.wgsl). Other stages ignore it.
-        let [entry0, entry1, entry2] = simple_layout_entries();
         let bloom_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("scene_bloom_bgl"),
-            entries: &[
-                entry0,
-                entry1,
-                entry2,
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-            ],
+            entries: &bloom_bind_group_layout_entries(),
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("scene_bloom_layout"),

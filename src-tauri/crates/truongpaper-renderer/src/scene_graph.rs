@@ -40,9 +40,9 @@ use crate::scene_camera::{
     resolve_bound_string, resolve_bound_with, CameraObjectRef,
 };
 use crate::scene_math::{
-    alignment_offset, build_pass_matrices, layer_model_matrix, layer_pivot_matrix, mat4_mul_sane,
-    parallax_eye_offset, scene_orthographic_projection, LayerTransform, PassMatrices,
-    DEFAULT_SCENE_SIZE,
+    alignment_offset, build_pass_matrices, finite_inverse, layer_model_matrix, layer_pivot_matrix,
+    mat4_mul_sane, parallax_eye_offset, scene_orthographic_projection, LayerTransform,
+    PassMatrices, DEFAULT_SCENE_SIZE,
 };
 use crate::text::{HAlign, TextStyle, VAlign, DEFAULT_POINT_SIZE};
 use crate::timeline::Timeline;
@@ -1083,13 +1083,28 @@ pub struct SceneGraph {
     /// load-time resolution baked in here.
     raw_object_bounds: HashMap<usize, (Option<Value>, Option<Value>)>,
     /// Raw bound forms of `alignment` / `font` / `horizontalalign` /
-    /// `verticalalign` per object index (the schema's `unbound`
-    /// deserializers strip bindings to their `value` defaults, so a
-    /// user-bound alignment/font never resolved): stored unresolved
-    /// like `raw_object_bounds` and rebuilt through `raw_bound` at
-    /// every resolve, so property changes move them live.
-    raw_object_string_bounds:
-        HashMap<usize, (Option<Value>, Option<Value>, Option<Value>, Option<Value>)>,
+    /// `verticalalign` / `anchor` per object index (the schema's
+    /// `unbound` deserializers strip bindings to their `value`
+    /// defaults, so a user-bound alignment/font/anchor never
+    /// resolved): stored unresolved like `raw_object_bounds` and
+    /// rebuilt through `raw_bound` at every resolve, so property
+    /// changes move them live.
+    raw_object_string_bounds: HashMap<
+        usize,
+        (
+            Option<Value>,
+            Option<Value>,
+            Option<Value>,
+            Option<Value>,
+            Option<Value>,
+        ),
+    >,
+    /// Raw bound forms of sound `playbackmode` / `mintime` / `maxtime`
+    /// per object index (schema strips bindings to `value` defaults,
+    /// like the string bounds above): stored unresolved and rebuilt
+    /// at every resolve, so a bound playback mode or delay range
+    /// re-resolves live on `apply_user_properties` like `volume`.
+    raw_object_sound_bounds: HashMap<usize, (Option<Value>, Option<Value>, Option<Value>)>,
     /// Whether any scene object carries a script (precomputed once at
     /// load): `layer_tint_may_change` reads this instead of rescanning
     /// every object (including every effect/pass) on each call.
@@ -1134,16 +1149,11 @@ fn finite_or_vec3(v: Vec3, default: Vec3) -> Vec3 {
     )
 }
 
-/// `m.inverse()` when finite, else identity (a singular layer matrix would otherwise
-/// upload inf/NaN inverse uniforms forever).
-fn finite_inverse(m: &Mat4) -> Mat4 {
-    let inv = m.inverse();
-    if inv.is_finite() {
-        inv
-    } else {
-        Mat4::IDENTITY
-    }
-}
+/// `m.inverse()` when finite, else identity — via the shared
+/// f64-guarded `scene_math::finite_inverse` (imported below): the old
+/// local f32-only check passed an all-zero finite inverse (f32
+/// determinant overflowed, every quotient rounded to 0) through as a
+/// bogus zero inverse.
 
 /// Numeric general/camera field (`fov`/`nearz`/`farz`) resolved against
 /// the live user properties: a bound value (`{"user": …, "value": …}`)
@@ -1269,10 +1279,19 @@ fn build_object_bounds(
     }
 }
 
-/// Rebuilds one object's raw alignment/font/align bounds against the
-/// *current* user properties (see `raw_object_string_bounds`).
+/// Rebuilds one object's raw alignment/font/align/anchor bounds against
+/// the *current* user properties (see `raw_object_string_bounds`).
 fn build_object_string_bounds(
-    raw: &HashMap<usize, (Option<Value>, Option<Value>, Option<Value>, Option<Value>)>,
+    raw: &HashMap<
+        usize,
+        (
+            Option<Value>,
+            Option<Value>,
+            Option<Value>,
+            Option<Value>,
+            Option<Value>,
+        ),
+    >,
     i: usize,
     props: &UserPropertyMap,
 ) -> (
@@ -1280,15 +1299,83 @@ fn build_object_string_bounds(
     Option<UserBoundValue<String>>,
     Option<UserBoundValue<String>>,
     Option<UserBoundValue<String>>,
+    Option<UserBoundValue<String>>,
 ) {
     match raw.get(&i) {
-        Some((a, f, h, v)) => (
+        Some((a, f, h, v, anchor)) => (
             raw_bound::<String>(a.as_ref(), value_to_string, props, String::new()),
             raw_bound::<String>(f.as_ref(), value_to_string, props, String::new()),
             raw_bound::<String>(h.as_ref(), value_to_string, props, String::new()),
             raw_bound::<String>(v.as_ref(), value_to_string, props, String::new()),
+            raw_bound::<String>(anchor.as_ref(), value_to_string, props, String::new()),
         ),
-        None => (None, None, None, None),
+        None => (None, None, None, None, None),
+    }
+}
+
+/// Rebuilds one object's raw sound bounds against the *current* user
+/// properties (see `raw_object_sound_bounds`), with the schema values
+/// as the authored fallbacks for unresolvable bindings.
+fn build_object_sound_bounds(
+    raw: &HashMap<usize, (Option<Value>, Option<Value>, Option<Value>)>,
+    i: usize,
+    obj: &SceneObject,
+    props: &UserPropertyMap,
+) -> (
+    Option<UserBoundValue<String>>,
+    Option<UserBoundValue<f32>>,
+    Option<UserBoundValue<f32>>,
+) {
+    match raw.get(&i) {
+        Some((mode, min, max)) => (
+            raw_bound::<String>(
+                mode.as_ref(),
+                value_to_string,
+                props,
+                obj.playbackmode.clone().unwrap_or_else(|| "loop".into()),
+            ),
+            raw_bound::<f32>(
+                min.as_ref(),
+                value_to_f32,
+                props,
+                obj.mintime.filter(|v| v.is_finite()).unwrap_or(0.0),
+            ),
+            raw_bound::<f32>(
+                max.as_ref(),
+                value_to_f32,
+                props,
+                obj.maxtime.filter(|v| v.is_finite()).unwrap_or(0.0),
+            ),
+        ),
+        None => (None, None, None),
+    }
+}
+
+/// Live sound `playbackmode`: a raw bound form resolves against user
+/// properties; otherwise the schema value (`"loop"` default).
+fn resolve_sound_playback(
+    obj: &SceneObject,
+    bound: Option<&UserBoundValue<String>>,
+    props: &UserPropertyMap,
+) -> String {
+    match bound {
+        Some(bound) => resolve_bound_value(bound, props),
+        None => obj.playbackmode.clone().unwrap_or_else(|| "loop".into()),
+    }
+}
+
+/// Live sound `mintime`/`maxtime`: a raw bound form resolves against
+/// user properties (non-finite/non-numeric resolutions fall back to
+/// the schema value); otherwise the schema value (0 default).
+fn resolve_sound_time(
+    bound: Option<&UserBoundValue<f32>>,
+    schema: Option<f32>,
+    props: &UserPropertyMap,
+) -> f32 {
+    let fallback = schema.filter(|v| v.is_finite()).unwrap_or(0.0);
+    match bound {
+        Some(bound) => finite_or(resolve_bound_value(bound, props), fallback),
+        None => fallback,
     }
 }
 
@@ -1304,15 +1391,16 @@ fn resolve_raw_string_bound(
         .or_else(|| schema.clone())
 }
 
-/// Effective `alignment`/`font`/`horizontalalign`/`verticalalign` for
-/// one object: raw bound forms (when the scene object carried them)
-/// resolved live, schema values otherwise.
+/// Effective `alignment`/`font`/`horizontalalign`/`verticalalign`/
+/// `anchor` for one object: raw bound forms (when the scene object
+/// carried them) resolved live, schema values otherwise.
 #[derive(Clone, Default)]
 struct EffectiveObjectStrings {
     alignment: Option<String>,
     font: Option<String>,
     horizontalalign: Option<String>,
     verticalalign: Option<String>,
+    anchor: Option<String>,
 }
 
 impl EffectiveObjectStrings {
@@ -1322,21 +1410,32 @@ impl EffectiveObjectStrings {
             font: obj.font.clone(),
             horizontalalign: obj.horizontalalign.clone(),
             verticalalign: obj.verticalalign.clone(),
+            anchor: obj.anchor.clone(),
         }
     }
 
     fn for_object(
-        raw: &HashMap<usize, (Option<Value>, Option<Value>, Option<Value>, Option<Value>)>,
+        raw: &HashMap<
+            usize,
+            (
+                Option<Value>,
+                Option<Value>,
+                Option<Value>,
+                Option<Value>,
+                Option<Value>,
+            ),
+        >,
         i: usize,
         obj: &SceneObject,
         props: &UserPropertyMap,
     ) -> Self {
-        let (a, f, h, v) = build_object_string_bounds(raw, i, props);
+        let (a, f, h, v, anchor) = build_object_string_bounds(raw, i, props);
         Self {
             alignment: resolve_raw_string_bound(a.as_ref(), &obj.alignment, props),
             font: resolve_raw_string_bound(f.as_ref(), &obj.font, props),
             horizontalalign: resolve_raw_string_bound(h.as_ref(), &obj.horizontalalign, props),
             verticalalign: resolve_raw_string_bound(v.as_ref(), &obj.verticalalign, props),
+            anchor: resolve_raw_string_bound(anchor.as_ref(), &obj.anchor, props),
         }
     }
 }
@@ -1638,7 +1737,7 @@ fn text_style_with(
         // anchored explicitly (`anchor: center`, its clock) insets its text by the padding.
         inset_padding: !text_anchored_by_alignment_values(
             strings.alignment.as_deref(),
-            obj.anchor.as_deref(),
+            strings.anchor.as_deref(),
         ),
     }
 }
@@ -1842,7 +1941,7 @@ fn resolve_transform_with(
             .or_else(|| {
                 obj.text.as_ref().map(|_| {
                     text_box_alignment_values(
-                        obj.anchor.as_deref(),
+                        strings.anchor.as_deref(),
                         strings.verticalalign.as_deref(),
                         strings.horizontalalign.as_deref(),
                     )
@@ -2012,14 +2111,20 @@ impl SceneGraph {
                     .collect()
             })
             .unwrap_or_default();
-        // Raw bound `alignment`/`font`/`horizontalalign`/`verticalalign`
-        // forms per object (the schema strips bindings to their `value`
-        // defaults via `unbound`): stored unresolved like
-        // `raw_object_bounds` above so all four re-resolve live against
+        // Raw bound `alignment`/`font`/`horizontalalign`/`verticalalign`/
+        // `anchor` forms per object (the schema strips bindings to their
+        // `value` defaults via `unbound`): stored unresolved like
+        // `raw_object_bounds` above so all five re-resolve live against
         // current user properties (see `build_object_string_bounds`).
         let raw_object_string_bounds: HashMap<
             usize,
-            (Option<Value>, Option<Value>, Option<Value>, Option<Value>),
+            (
+                Option<Value>,
+                Option<Value>,
+                Option<Value>,
+                Option<Value>,
+                Option<Value>,
+            ),
         > = raw
             .as_ref()
             .and_then(|r| sole_value_unwrapped(r).get("objects"))
@@ -2034,15 +2139,39 @@ impl SceneGraph {
                         let font = o.get("font").cloned();
                         let horizontalalign = o.get("horizontalalign").cloned();
                         let verticalalign = o.get("verticalalign").cloned();
+                        let anchor = o.get("anchor").cloned();
                         (alignment.is_some()
                             || font.is_some()
                             || horizontalalign.is_some()
-                            || verticalalign.is_some())
-                        .then_some((i, (alignment, font, horizontalalign, verticalalign)))
+                            || verticalalign.is_some()
+                            || anchor.is_some())
+                        .then_some((i, (alignment, font, horizontalalign, verticalalign, anchor)))
                     })
                     .collect()
             })
             .unwrap_or_default();
+        // Raw bound sound `playbackmode`/`mintime`/`maxtime` forms per
+        // object (same `unbound` stripping): stored unresolved so they
+        // re-resolve live like `volume` (see `build_object_sound_bounds`).
+        let raw_object_sound_bounds: HashMap<usize, (Option<Value>, Option<Value>, Option<Value>)> =
+            raw.as_ref()
+                .and_then(|r| sole_value_unwrapped(r).get("objects"))
+                .and_then(|o| sole_value_unwrapped(o).as_array())
+                .map(|objects| {
+                    objects
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, o)| {
+                            let o = sole_value_unwrapped(o);
+                            let playbackmode = o.get("playbackmode").cloned();
+                            let mintime = o.get("mintime").cloned();
+                            let maxtime = o.get("maxtime").cloned();
+                            (playbackmode.is_some() || mintime.is_some() || maxtime.is_some())
+                                .then_some((i, (playbackmode, mintime, maxtime)))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
 
         let any_object_has_script = scene.objects.iter().any(object_has_script);
         let mut graph = SceneGraph {
@@ -2069,6 +2198,7 @@ impl SceneGraph {
             animated_objects,
             raw_object_bounds,
             raw_object_string_bounds,
+            raw_object_sound_bounds,
             any_object_has_script,
             attachment_rigs: Vec::new(),
             last_animation_seconds: 0.0,
@@ -2095,6 +2225,7 @@ impl SceneGraph {
             vfs,
             &graph.raw_object_bounds,
             &graph.raw_object_string_bounds,
+            &graph.raw_object_sound_bounds,
         );
         graph.resolve_particle_overrides();
         if let Some(raw) = &raw {
@@ -2792,13 +2923,23 @@ impl SceneGraph {
                 !s.is_empty() && s != "None"
             })
         }) {
+            let (mode_bound, min_bound, max_bound) = build_object_sound_bounds(
+                &self.raw_object_sound_bounds,
+                object_index,
+                obj,
+                &self.user_props,
+            );
             return Some((
                 SceneLayerKind::Sound {
                     paths: paths.clone(),
-                    playbackmode: obj.playbackmode.clone().unwrap_or_else(|| "loop".into()),
+                    playbackmode: resolve_sound_playback(
+                        obj,
+                        mode_bound.as_ref(),
+                        &self.user_props,
+                    ),
                     volume: opt_f32(&obj.volume, &self.user_props, 1.0),
-                    mintime: obj.mintime.filter(|v| v.is_finite()).unwrap_or(0.0),
-                    maxtime: obj.maxtime.filter(|v| v.is_finite()).unwrap_or(0.0),
+                    mintime: resolve_sound_time(min_bound.as_ref(), obj.mintime, &self.user_props),
+                    maxtime: resolve_sound_time(max_bound.as_ref(), obj.maxtime, &self.user_props),
                 },
                 Vec2::ZERO,
             ));
@@ -2967,9 +3108,11 @@ impl SceneGraph {
         // Bound parallax/blend modes resolve before the mutable layer
         // borrow (they read the object + raw bounds, both immutable).
         let object_index = self.layers[li].object_index;
-        let (parallax_depth, color_blend_mode, object_strings) = {
+        let (parallax_depth, color_blend_mode, object_strings, sound_values) = {
             let obj = &self.scene.objects[object_index];
             let (pb, cb) = build_object_bounds(&self.raw_object_bounds, object_index, props);
+            let (mode_b, min_b, max_b) =
+                build_object_sound_bounds(&self.raw_object_sound_bounds, object_index, obj, props);
             (
                 resolve_parallax_depth(obj, pb.as_ref(), props),
                 resolve_color_blend_mode(obj, cb.as_ref(), props),
@@ -2978,6 +3121,11 @@ impl SceneGraph {
                     object_index,
                     obj,
                     props,
+                ),
+                (
+                    resolve_sound_playback(obj, mode_b.as_ref(), props),
+                    resolve_sound_time(min_b.as_ref(), obj.mintime, props),
+                    resolve_sound_time(max_b.as_ref(), obj.maxtime, props),
                 ),
             )
         };
@@ -2994,7 +3142,18 @@ impl SceneGraph {
         );
         match &mut layer.kind {
             SceneLayerKind::Solid { color } => *color = layer.color,
-            SceneLayerKind::Sound { volume, .. } => *volume = opt_f32(&obj.volume, props, 1.0),
+            SceneLayerKind::Sound {
+                playbackmode,
+                volume,
+                mintime,
+                maxtime,
+                ..
+            } => {
+                *playbackmode = sound_values.0.clone();
+                *volume = opt_f32(&obj.volume, props, 1.0);
+                *mintime = sound_values.1;
+                *maxtime = sound_values.2;
+            }
             SceneLayerKind::Text { text, style } => {
                 if let Some(t) = &obj.text {
                     *text = resolve_bound_value(t, props);
@@ -4137,9 +4296,16 @@ impl SceneGraph {
             let Some(layer) = self.layers.get(*li) else {
                 continue;
             };
-            let inv = layer.world_matrix.inverse();
-            let local = if inv.is_finite() {
-                inv.transform_point3(cursor_world.extend(0.0))
+            // Shared f64-guarded inverse: a singular world matrix falls
+            // back to identity (world coords), and an overflow-scale
+            // matrix whose f32 inverse reads all-zero recovers its true
+            // inverse instead of collapsing every cursor point to the
+            // layer origin. A non-finite transformed point (overflow
+            // product) also falls back to world coords.
+            let inv = finite_inverse(&layer.world_matrix);
+            let local = inv.transform_point3(cursor_world.extend(0.0));
+            let local = if local.is_finite() {
+                local
             } else {
                 cursor_world.extend(0.0)
             };
@@ -4255,8 +4421,15 @@ fn collect_render_bound_keys(
     raw_object_bounds: &HashMap<usize, (Option<Value>, Option<Value>)>,
     raw_object_string_bounds: &HashMap<
         usize,
-        (Option<Value>, Option<Value>, Option<Value>, Option<Value>),
+        (
+            Option<Value>,
+            Option<Value>,
+            Option<Value>,
+            Option<Value>,
+            Option<Value>,
+        ),
     >,
+    raw_object_sound_bounds: &HashMap<usize, (Option<Value>, Option<Value>, Option<Value>)>,
 ) -> HashSet<String> {
     let mut keys = HashSet::new();
     // User-bound `colorBlendMode` (live-resolved per object, but baked
@@ -4270,13 +4443,23 @@ fn collect_render_bound_keys(
             collect_raw_bound_user_names(raw_blend, &mut keys, 0);
         }
     }
-    // User-bound alignment/font/align strings (live-resolved per
-    // object; font/alignment changes re-plan text/uploads): collect
-    // their names from the raw forms the same way.
-    for (_, (alignment, font, halign, valign)) in raw_object_string_bounds {
-        for raw_string in [alignment, font, halign, valign] {
+    // User-bound alignment/font/align/anchor strings (live-resolved
+    // per object; font/alignment changes re-plan text/uploads):
+    // collect their names from the raw forms the same way.
+    for (_, (alignment, font, halign, valign, anchor)) in raw_object_string_bounds {
+        for raw_string in [alignment, font, halign, valign, anchor] {
             if let Some(raw_string) = raw_string {
                 collect_raw_bound_user_names(raw_string, &mut keys, 0);
+            }
+        }
+    }
+    // User-bound sound playbackmode/mintime/maxtime (live-resolved per
+    // object like volume): collect their names the same way so a
+    // property change re-resolves the sound layer.
+    for (_, (mode, mintime, maxtime)) in raw_object_sound_bounds {
+        for raw_value in [mode, mintime, maxtime] {
+            if let Some(raw_value) = raw_value {
+                collect_raw_bound_user_names(raw_value, &mut keys, 0);
             }
         }
     }
@@ -4794,6 +4977,7 @@ mod round2_tests {
             animated_objects: HashSet::new(),
             raw_object_bounds: HashMap::new(),
             raw_object_string_bounds: HashMap::new(),
+            raw_object_sound_bounds: HashMap::new(),
             any_object_has_script: false,
             attachment_rigs: vec![PuppetAttachmentRig {
                 skeleton,

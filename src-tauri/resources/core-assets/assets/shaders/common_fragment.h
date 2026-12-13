@@ -20,12 +20,12 @@
 #define TEX0FORMAT FORMAT_RGBA8888
 #endif
 
-// An R8 sample carries one grayscale channel. Per WE the conversion
-// returns the channel VALUE as a float (the R8 upload replicates the
-// byte into every channel, so `sample.r` is the value); callers that
-// need a vec4 place it via `ConvertTexture0Format` below.
-float ConvertSampleR8(vec4 sample) {
-    return sample.r;
+// An R8 sample carries one grayscale channel: the conversion returns
+// a vec4 with white rgb and the channel VALUE in alpha (the R8 upload
+// replicates the byte into every channel, so `sample.r` is the value;
+// the height/mask data R8 textures hold is consumed through alpha).
+vec4 ConvertSampleR8(vec4 sample) {
+    return vec4(1.0, 1.0, 1.0, sample.r);
 }
 
 // Reconstructs the z component of a tangent-space normal packed in the
@@ -44,9 +44,7 @@ vec4 ConvertSampleRG88(vec4 sample) {
 // Converts a `g_Texture0` sample for the texture's declared format.
 vec4 ConvertTexture0Format(vec4 sample) {
 #if TEX0FORMAT == FORMAT_R8
-    // White with the R8 value in alpha (the height/mask data R8
-    // textures hold is consumed through the alpha channel).
-    return vec4(1.0, 1.0, 1.0, ConvertSampleR8(sample));
+    return ConvertSampleR8(sample);
 #elif TEX0FORMAT == FORMAT_RG88
     return ConvertSampleRG88(sample);
 #else
@@ -70,9 +68,14 @@ vec3 DecompressNormal(vec4 compressed) {
 }
 
 // `DecompressNormal` keeping the source alpha as a mask (the packed
-// normal textures carry their coverage in alpha).
+// normal textures carry their coverage in alpha). This is the
+// RGBA/DXT-packed path: ny travels in `.g` and the mask in `.a`, so it
+// must NOT delegate to the vec4 `DecompressNormal` overload above —
+// that one is the RG88 path, where ny travels in `.a` (the (r,r,r,g)
+// upload layout; RG88-fed callers reach it via `ConvertSampleRG88`,
+// whose normalized vec4 carries ny in both `.g` and `.a`).
 vec4 DecompressNormalWithMask(vec4 compressed) {
-    return vec4(DecompressNormal(compressed), compressed.a);
+    return vec4(DecompressNormal(compressed.rgb), compressed.a);
 }
 
 vec4 DecompressNormalWithMask(vec3 compressed, float mask) {

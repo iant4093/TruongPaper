@@ -112,37 +112,97 @@ export function isSpanEligibleMonitor(
 }
 
 /**
- * The monitor whose source feeds every display in span mode, derived from
- * ROUTED evidence — not from `isPrimary` alone. The backend's span source
- * is the geometry-origin monitor (the one at logical (0,0), else the first
- * geometry), which need not be the primary, and `MonitorInfo` carries no
- * x/y for the frontend to recompute that origin. But while the span source
- * is span-eligible, `monitors_list` reports the DRAWN entry's
- * `(activeSource, activeWallpaperId)` on every spanned display (the
- * backend masks secondaries to the routed entry), and when it is
- * ineligible each display reports its own source again. So a source key
- * shared by two or more displays is routed evidence: its group members are
- * the span source plus the secondaries drawing it. The primary counts as
- * the span source only when it is actually in that routed group (its own
- * source is the one the others report); otherwise the first eligible
- * group member (list order) is the source. Pinned-native members
- * (video/web/application resolved item, when wallpapers are supplied) are
- * excluded — they draw their own runtime, never the span. With no routed
- * evidence (single display, or an ineligible span source whose displays
- * each report their own source), fall back to the primary, else the first
- * monitor — callers still gate on span eligibility, so an ineligible
- * fallback correctly reads as "each display draws its own".
+ * Geometry-origin evidence, when a payload actually carries coordinates.
+ * The typed `MonitorInfo` (ipc.ts) and the Rust struct carry NO x/y/origin
+ * fields today, so this normally finds none — but if a backend/test payload
+ * ever supplies them (`x`/`y`, `originX`/`originY`, `origin.{x,y}`, and
+ * snake_case spellings), the geometry-origin monitor (min (x, then y)) IS
+ * the span source regardless of eligibility (callers still gate drawing on
+ * span eligibility). Reading them defensively from the runtime object
+ * keeps the typed surface unchanged while trusting real geometry when it
+ * exists.
+ */
+function geometryOriginMonitor(monitors: MonitorInfo[]): MonitorInfo | null {
+  const finite = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+  const pair = (x: unknown, y: unknown): readonly [number, number] | null => {
+    const nx = finite(x);
+    const ny = finite(y);
+    return nx !== null && ny !== null ? [nx, ny] as const : null;
+  };
+  const coordsOf = (m: MonitorInfo): readonly [number, number] | null => {
+    const raw = m as unknown as Record<string, unknown>;
+    const origin = raw.origin && typeof raw.origin === 'object' ? raw.origin as Record<string, unknown> : null;
+    const position = raw.position && typeof raw.position === 'object' ? raw.position as Record<string, unknown> : null;
+    return pair(raw.x, raw.y)
+      ?? pair(raw.originX, raw.originY)
+      ?? pair(raw.origin_x, raw.origin_y)
+      ?? pair(raw.positionX, raw.positionY)
+      ?? pair(raw.position_x, raw.position_y)
+      ?? (origin ? pair(origin.x, origin.y) : null)
+      ?? (position ? pair(position.x, position.y) : null);
+  };
+  let best: MonitorInfo | null = null;
+  let bestCoords: readonly [number, number] | null = null;
+  for (const m of monitors) {
+    const coords = coordsOf(m);
+    if (!coords) continue;
+    if (!bestCoords || coords[0] < bestCoords[0] || (coords[0] === bestCoords[0] && coords[1] < bestCoords[1])) {
+      best = m;
+      bestCoords = coords;
+    }
+  }
+  return best;
+}
+
+/**
+ * The monitor whose source feeds every display in span mode, derived ONLY
+ * from real evidence — never invented from `isPrimary` or a coincidental
+ * shared source. Two evidence kinds count:
+ *
+ * 1. Geometry origin (above), when the payload carries coordinates: the
+ *    min-(x,y) monitor is the span source regardless of eligibility.
+ * 2. A routed group for a NON-DEFAULT source: while the span source is
+ *    span-eligible, `monitors_list` reports the DRAWN entry's source on
+ *    every spanned display (the backend masks secondaries to the routed
+ *    entry), so ≥2 displays reporting the SAME source is routed evidence
+ *    — but only for a source that is not ubiquitous by default. The
+ *    default `photo_api` source (and `none`) is reported identically by
+ *    independent displays that span nothing, so a shared `photo_api`
+ *    group proves nothing and must not count. Pinned-native members
+ *    (video/web/application resolved item, when wallpapers are supplied)
+ *    are excluded — they draw their own runtime, never the span. The
+ *    primary counts as the span source only when it is actually in that
+ *    routed group; otherwise the first eligible group member (list
+ *    order) is the source.
+ *
+ * With NO evidence this returns `null`: there is no known span source, so
+ * each display draws its own source (clone/volume/lock key callers key
+ * per-display on their own source instead of a fabricated primary span).
  */
 export function spanSourceMonitor(
   monitors: MonitorInfo[],
   wallpapers?: WallpaperItem[],
   photoStatus?: PhotoStatus | null,
-): MonitorInfo | undefined {
-  if (monitors.length === 0) return undefined;
+  spanMode?: boolean,
+): MonitorInfo | null {
+  if (monitors.length === 0) return null;
+  // Backend evidence first: monitors_list stamps the routed span source id
+  // on every spanned display while spanning.
+  const backendSpanId = monitors.find((m) => m.spanSourceId)?.spanSourceId;
+  if (backendSpanId) {
+    const byId = monitors.find((m) => m.monitorId === backendSpanId);
+    if (byId) return byId;
+  }
+  const geometryOrigin = geometryOriginMonitor(monitors);
+  if (geometryOrigin) return geometryOrigin;
   const primary = monitors.find((m) => m.isPrimary);
   const bySource = new Map<string, MonitorInfo[]>();
   for (const m of monitors) {
+    // Default/empty sources are ubiquitous: identical independent
+    // photo_api (or none) displays are indistinguishable from a spanned
+    // group, so they can never be routed evidence.
     if (m.activeSource.kind === 'none') continue;
+    if (m.activeSource.kind === 'photo_api' && !spanMode) continue;
     const key = sourceKey(m.activeSource);
     const group = bySource.get(key);
     if (group) group.push(m);
@@ -150,6 +210,7 @@ export function spanSourceMonitor(
   }
   const candidates = monitors.filter((m) => {
     if (m.activeSource.kind === 'none') return false;
+    if (m.activeSource.kind === 'photo_api' && !spanMode) return false;
     const group = bySource.get(sourceKey(m.activeSource));
     if (!group || group.length < 2) return false;
     if (wallpapers) {
@@ -158,6 +219,17 @@ export function spanSourceMonitor(
     }
     return true;
   });
+  // Last resort while spanning: the backend origin is geometry-min, which
+  // MonitorInfo does not carry; when no evidence has landed yet (stale
+  // pre-toggle monitors), the primary is the only available candidate.
+  // Residual: a non-primary geometry origin that is ineligible while the
+  // primary independently shows an eligible source is indistinguishable
+  // frontend-side until monitors reload with backend spanSourceId evidence.
+  if (spanMode && primary) {
+    if (!wallpapers) return primary;
+    const item = currentWallpaperForMonitor(primary, wallpapers, photoStatus ?? null).wallpaper;
+    if (!(item && (item.type === 'video' || item.type === 'web' || item.type === 'application'))) return primary;
+  }
   if (candidates.length > 0) {
     const eligible = wallpapers
       ? candidates.filter((m) => isSpanEligibleMonitor(m, monitors, wallpapers, photoStatus ?? null))
@@ -166,7 +238,7 @@ export function spanSourceMonitor(
     if (primary && pool.includes(primary)) return primary;
     return pool[0];
   }
-  return primary ?? monitors[0];
+  return null;
 }
 
 const DIAGRAM_HEIGHT = 170;
@@ -208,7 +280,7 @@ const VolumeSlider: React.FC<{ monitor: MonitorInfo; onError: (message: string) 
     if (stateAtChange.settings?.multiMonitorMode === 'span') {
       // Routed span source, not bare primary: the geometry-origin monitor
       // need not be the primary (see spanSourceMonitor).
-      const spanSource = spanSourceMonitor(stateAtChange.monitors, stateAtChange.wallpapers, stateAtChange.photoStatus);
+      const spanSource = spanSourceMonitor(stateAtChange.monitors, stateAtChange.wallpapers, stateAtChange.photoStatus, stateAtChange.settings?.multiMonitorMode === 'span');
       const target = stateAtChange.monitors.find((m) => m.monitorId === monitorId) ?? monitor;
       const isSpanned = (m: MonitorInfo): boolean => {
         if (spanSource && m.monitorId === spanSource.monitorId) return true;
@@ -590,7 +662,9 @@ export const MonitorsView: React.FC = () => {
   // display's own item is what the still would come from — deriving from
   // the primary unconditionally would enable/disable against the wrong
   // picture when the primary is not the span source.
-  const routedSpanSource = spanSourceMonitor(monitors, wallpapers, photoStatus) ?? active;
+  // No evidence → no span source (null): the lock picture is keyed to this
+  // display's OWN source below, never to an invented primary span source.
+  const routedSpanSource = spanSourceMonitor(monitors, wallpapers, photoStatus, settings?.multiMonitorMode === 'span');
   const isPinnedNative = (m: MonitorInfo | null) => {
     const item = currentWallpaperForMonitor(m ?? undefined, wallpapers, photoStatus).wallpaper;
     return !!item && (item.type === 'video' || item.type === 'web' || item.type === 'application');
@@ -683,7 +757,7 @@ export const MonitorsView: React.FC = () => {
         const origin = state.monitors.find((m) => m.monitorId === activeId);
         if (!origin) return undefined;
         if (state.settings?.multiMonitorMode === 'span') {
-          const spanSource = spanSourceMonitor(state.monitors, state.wallpapers, state.photoStatus);
+          const spanSource = spanSourceMonitor(state.monitors, state.wallpapers, state.photoStatus, state.settings?.multiMonitorMode === 'span');
           if (spanSource && spanSource.monitorId !== activeId) {
             const originItem = currentWallpaperForMonitor(origin, state.wallpapers, state.photoStatus).wallpaper;
             const pinnedNative = !!originItem && (originItem.type === 'video' || originItem.type === 'web' || originItem.type === 'application');
@@ -749,7 +823,7 @@ export const MonitorsView: React.FC = () => {
         const landed = state.monitors.find((m) => m.monitorId === monitorId);
         if (!landed) return false;
         if (state.settings?.multiMonitorMode === 'span') {
-          const spanSource = spanSourceMonitor(state.monitors, state.wallpapers, state.photoStatus);
+          const spanSource = spanSourceMonitor(state.monitors, state.wallpapers, state.photoStatus, state.settings?.multiMonitorMode === 'span');
           if (spanSource && spanSource.monitorId !== monitorId) {
             const landedItem = currentWallpaperForMonitor(landed, state.wallpapers, state.photoStatus).wallpaper;
             const pinnedNative = !!landedItem && (landedItem.type === 'video' || landedItem.type === 'web' || landedItem.type === 'application');

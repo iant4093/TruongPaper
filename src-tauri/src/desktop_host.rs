@@ -2960,6 +2960,11 @@ enum PhotoInput {
 struct PhotoJob {
     monitor_id: String,
     generation: u64,
+    /// The wallpaper this decode belongs to, captured at submit: a failed
+    /// decode's `pending_error` payload names it on the done result (see
+    /// `finish_photo`), the same way a scene failure names its runtime's
+    /// wallpaper.
+    wallpaper_id: Option<String>,
     input: PhotoInput,
     max_display: (u32, u32),
     /// Webview preview still instead of a regular photo.
@@ -2969,6 +2974,9 @@ struct PhotoJob {
 struct PhotoDone {
     monitor_id: String,
     generation: u64,
+    /// Carried from the job (see `PhotoJob::wallpaper_id`): the wallpaper a
+    /// failed decode's error payload names.
+    wallpaper_id: Option<String>,
     preview: bool,
     /// The display cap this decode ran against, captured at submit: a decode
     /// still in flight across a resize rebuild must not install at the
@@ -2981,6 +2989,7 @@ fn run_photo_job(job: PhotoJob) -> PhotoDone {
     let PhotoJob {
         monitor_id,
         generation,
+        wallpaper_id,
         input,
         max_display,
         preview,
@@ -2998,6 +3007,7 @@ fn run_photo_job(job: PhotoJob) -> PhotoDone {
     PhotoDone {
         monitor_id,
         generation,
+        wallpaper_id,
         preview,
         max_display,
         result,
@@ -3062,9 +3072,10 @@ impl PhotoWorker {
                         // reaching a decoder edge) must neither kill this thread for good
                         // nor strand the monitor's `awaiting_photo` — deliver an error done
                         // for the job so the render thread clears its load-pending marker.
-                        let (monitor_id, generation, preview, max_display) = (
+                        let (monitor_id, generation, wallpaper_id, preview, max_display) = (
                             job.monitor_id.clone(),
                             job.generation,
+                            job.wallpaper_id.clone(),
                             job.preview,
                             job.max_display,
                         );
@@ -3072,6 +3083,7 @@ impl PhotoWorker {
                             .unwrap_or_else(|_| PhotoDone {
                                 monitor_id: monitor_id.clone(),
                                 generation,
+                                wallpaper_id,
                                 preview,
                                 max_display,
                                 result: Err("photo decode panicked".into()),
@@ -3905,12 +3917,17 @@ fn installed_scene_is_stale(installed: Option<[f32; 2]>, desired: [f32; 2]) -> b
     installed != Some(desired)
 }
 
-/// Whether an in-flight (`awaiting_*`) or ready scene load already targets
+/// Whether an in-flight (`awaiting_*`) scene load already targets
 /// `desired` for `generation`, so a sync pass must preserve it instead of
-/// clearing the await / discarding the ready result and submitting a
-/// duplicate. A ready result at any other size or generation does not
-/// count (`finish_scene` would discard it); no ready result yet (still on
-/// the worker) counts on the await markers alone. Pure; unit tested.
+/// clearing the await / discarding a ready result and submitting a
+/// duplicate. The in-flight markers alone decide: a stale `ready_scene`
+/// (an older size or generation that finished first and is waiting in the
+/// slot) must not veto the correct in-flight load — `finish_scene`
+/// discards a stale-size ready result while keeping the await for the
+/// correctly-sized resubmit, so preserving both is safe and the correct
+/// load wins. The `ready` argument is kept for the call sites' symmetry
+/// with the slot they pass; it no longer gates the answer. Pure; unit
+/// tested.
 fn scene_load_preservable(
     awaiting_generation: Option<u64>,
     awaiting_size: Option<[f32; 2]>,
@@ -3918,11 +3935,8 @@ fn scene_load_preservable(
     generation: u64,
     desired: [f32; 2],
 ) -> bool {
-    awaiting_generation == Some(generation)
-        && awaiting_size == Some(desired)
-        && ready.is_none_or(|(ready_generation, ready_size)| {
-            ready_generation == generation && ready_size == desired
-        })
+    let _ = ready;
+    awaiting_generation == Some(generation) && awaiting_size == Some(desired)
 }
 
 struct MonitorRenderer {
@@ -4684,6 +4698,7 @@ impl MonitorRenderer {
                 worker.submit(PhotoJob {
                     monitor_id: self.monitor_id.clone(),
                     generation,
+                    wallpaper_id: rt.and_then(|r| r.wallpaper_id.clone()),
                     input,
                     max_display,
                     preview: false,
@@ -4776,6 +4791,7 @@ impl MonitorRenderer {
                 worker.submit(PhotoJob {
                     monitor_id: self.monitor_id.clone(),
                     generation,
+                    wallpaper_id: rt.and_then(|r| r.wallpaper_id.clone()),
                     input: PhotoInput::Path(path),
                     max_display,
                     preview: true,
@@ -4941,6 +4957,31 @@ impl MonitorRenderer {
                 tracing::warn!("{err}");
                 // Lets the outgoing Web/Video window go instead of covering the desktop.
                 self.load_failed = true;
+                // Surface the failure like a scene failure (see
+                // `fail_scene`): the generation check at the top of this
+                // function already proved this decode belongs to the
+                // current generation, so the payload is keyed to it.
+                // Only the first failure of a decode chain emits: the
+                // paced retries below re-attempt the same generation, and
+                // re-emitting the error card on every backoff retry would
+                // spam `wallpaper://error` for a failure already shown.
+                // The counter resets on success and on a genuinely new
+                // generation (see `sync_content`), so each generation's
+                // first failure emits exactly once.
+                if self.photo_retry_attempt == 0 {
+                    self.pending_error = Some(WallpaperErrorPayload {
+                        monitor_id: self.monitor_id.clone(),
+                        wallpaper_id: done.wallpaper_id.clone(),
+                        message: format!(
+                            "{} failed to load: {err}",
+                            if done.preview {
+                                "Webview preview"
+                            } else {
+                                "Photo"
+                            }
+                        ),
+                    });
+                }
                 // Arm the paced decode retry with exponential backoff (2 s
                 // doubling to the 30 s cap, like the partial-rebuild and
                 // supervisor schedules): the sync pass forgets the synced
@@ -7127,8 +7168,8 @@ mod tests {
             7,
             desired
         ));
-        // Wrong generation, wrong size, or a stale ready result: do not
-        // preserve (resubmit instead).
+        // Wrong awaiting generation or size: do not preserve (resubmit
+        // instead).
         assert!(!super::scene_load_preservable(
             Some(6),
             Some(desired),
@@ -7143,14 +7184,33 @@ mod tests {
             7,
             desired
         ));
-        assert!(!super::scene_load_preservable(
+        // A stale ready result (wrong size or generation) sitting in the
+        // slot does NOT veto a correct in-flight load: the in-flight
+        // generation+size wins, and `finish_scene` discards the stale
+        // ready result while keeping the await.
+        assert!(super::scene_load_preservable(
             Some(7),
             Some(desired),
             Some((7, [1920.0, 1080.0])),
             7,
             desired
         ));
+        assert!(super::scene_load_preservable(
+            Some(7),
+            Some(desired),
+            Some((6, [1920.0, 1080.0])),
+            7,
+            desired
+        ));
         assert!(!super::scene_load_preservable(None, None, None, 7, desired));
+        // A correct ready result without the await markers does not count.
+        assert!(!super::scene_load_preservable(
+            None,
+            None,
+            Some((7, desired)),
+            7,
+            desired
+        ));
     }
 
     use super::*;
@@ -7744,6 +7804,7 @@ mod tests {
         PhotoJob {
             monitor_id: monitor.into(),
             generation,
+            wallpaper_id: Some("w1".into()),
             input: PhotoInput::Path(PathBuf::from("x.jpg")),
             max_display: (100, 100),
             preview,
@@ -7861,6 +7922,7 @@ mod tests {
         let done = run_photo_job(PhotoJob {
             monitor_id: "A".into(),
             generation: 7,
+            wallpaper_id: Some("w7".into()),
             input: PhotoInput::Image(big),
             max_display: (100, 50),
             preview: false,
@@ -7869,6 +7931,11 @@ mod tests {
             done.max_display,
             (100, 50),
             "the submit cap travels to the done result for cap-keyed acceptance"
+        );
+        assert_eq!(
+            done.wallpaper_id.as_deref(),
+            Some("w7"),
+            "the submit wallpaper travels to the done result for error attribution"
         );
         let img = done.result.unwrap();
         assert_eq!((done.generation, img.width, img.height), (7, 126, 63));

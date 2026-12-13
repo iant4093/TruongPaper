@@ -133,32 +133,39 @@ function insertText(field: Editable, text: string) {
   // Native paste respects maxLength; the fallbacks below do not, so
   // truncate like native paste: the inserted text may fill only what the
   // selection replacement leaves of the limit (a whole-value native-setter
-  // write replaces everything, so it may fill the whole limit). The
-  // truncation is code-point-aware (`[...text]`) so a cap landing inside
-  // a surrogate pair drops the pair whole instead of inserting a lone
-  // surrogate half.
-  const truncateToMaxLength = (toInsert: string, replacedCodePoints: number | null): string => {
+  // write replaces everything, so it may fill the whole limit). The cap
+  // counts UTF-16 CODE UNITS (the HTML maxLength definition, like
+  // `String.length`): counting code points overshot the limit for astral
+  // text. The cut still never splits a surrogate pair — a cap landing
+  // between a high and low surrogate drops the high half whole.
+  const truncateToMaxLength = (toInsert: string, replacedUnits: number | null): string => {
     try {
       const maxLength = field.maxLength;
       if (typeof maxLength !== 'number' || maxLength < 0) return toInsert;
-      const currentLength = [...(field.value ?? '')].length;
-      const allowed = replacedCodePoints === null
+      const currentLength = (field.value ?? '').length;
+      const allowed = replacedUnits === null
         ? maxLength
-        : maxLength - Math.max(0, currentLength - replacedCodePoints);
-      return [...toInsert].slice(0, Math.max(0, allowed)).join('');
+        : maxLength - Math.max(0, currentLength - replacedUnits);
+      const cut = toInsert.slice(0, Math.max(0, allowed));
+      // Never split a surrogate pair at the cut boundary.
+      if (cut.length > 0) {
+        const lastCode = cut.charCodeAt(cut.length - 1);
+        if (lastCode >= 0xd800 && lastCode <= 0xdbff) return cut.slice(0, -1);
+      }
+      return cut;
     } catch { return toInsert; }
   };
-  const selectedCodePoints = (): number | null => {
+  const selectedUnits = (): number | null => {
     try {
       const start = field.selectionStart;
       const end = field.selectionEnd;
       if (start === null || end === null) return null;
-      return [...field.value.slice(start, end)].length;
+      return field.value.slice(start, end).length;
     } catch { return null; }
   };
   // The execCommand path truncates too (raw clipboard text used to bypass
   // maxLength entirely on the primary path).
-  const execText = truncateToMaxLength(text, selectedCodePoints());
+  const execText = truncateToMaxLength(text, selectedUnits());
   field.focus();
   let inserted = false;
   try { inserted = document.execCommand('insertText', false, execText); } catch { inserted = false; }
@@ -173,7 +180,7 @@ function insertText(field: Editable, text: string) {
     const start = field.selectionStart;
     const end = field.selectionEnd;
     if (start === null || end === null) throw new Error('selection API unavailable');
-    field.setRangeText(truncateToMaxLength(text, selectedCodePoints() ?? (end - start)), start, end, 'end');
+    field.setRangeText(truncateToMaxLength(text, selectedUnits() ?? (end - start)), start, end, 'end');
   } catch {
     // Write through the NATIVE value setter, bypassing React's tracked
     // instance setter: `field.value = text` updates React's value tracker to
@@ -578,9 +585,23 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
     if (menuClosingRef.current) return;
     const current = menuRef.current;
     if (!current) return;
-    const monitorId = current.wallpaperMonitorId ?? null;
-    if (!monitorId) return;
+    let monitorId = current.wallpaperMonitorId ?? null;
     if (!Array.isArray(liveMonitors)) return;
+    // Re-derive the monitor when the build captured none (monitors not
+    // loaded yet at build): selected ?? primary ?? first, guarded like
+    // the reads below, and persisted into the menu state on settle so
+    // later refreshes (and the Next-pending subscription) key off it
+    // instead of returning forever on the stale null.
+    if (!monitorId) {
+      try {
+        const selectedId = useAppStore.getState().selectedMonitorId;
+        const picked = liveMonitors.find((m) => { try { return !!m && selectedId != null && m.monitorId === selectedId; } catch { return false; } })
+          ?? liveMonitors.find((m) => { try { return !!m?.isPrimary; } catch { return false; } })
+          ?? liveMonitors[0];
+        try { monitorId = picked?.monitorId ?? null; } catch { monitorId = null; }
+      } catch { monitorId = null; }
+      if (!monitorId) return;
+    }
     let pausedLive = false;
     let canNextLive = false;
     try {
@@ -608,8 +629,11 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
       }
       return it;
     });
-    if (!hasWallpaperItem || !changed) return;
-    setMenu({ ...current, items: nextItems });
+    if (!hasWallpaperItem) return;
+    // Persist a re-derived monitor id even when no item flipped, so the
+    // refresh stops re-deriving (and the Next subscription keys follow).
+    if (!changed && (current.wallpaperMonitorId ?? null) === monitorId) return;
+    setMenu({ ...current, items: nextItems, wallpaperMonitorId: monitorId });
     const h = highlightRef.current;
     if (h >= 0 && nextItems[h]?.disabled) setHighlight(-1);
     // liveNextPending is the subscription trigger (the registry snapshot
@@ -815,23 +839,39 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
       openerRef.current = inOwnMenu || (activeInOwnMenu && !usableFromTarget)
         ? openerRef.current
         : usableFromTarget ?? usableActive;
-      const s = useAppStore.getState();
-      const monitor = s.monitors.find((m) => m.monitorId === s.selectedMonitorId) ?? s.monitors[0];
-      const kind = monitor?.activeSource.kind;
-      const paused = s.monitors.length > 0 && s.monitors.every((m) => m.userPaused);
+      const s = ((): ReturnType<typeof useAppStore.getState> => {
+        try { return useAppStore.getState(); }
+        catch { return { monitors: [], selectedMonitorId: undefined } as unknown as ReturnType<typeof useAppStore.getState>; }
+      })();
+      const monitor = ((): ReturnType<typeof useAppStore.getState>['monitors'][number] | undefined => {
+        try {
+          const monitorsRaw: unknown = s.monitors;
+          if (!Array.isArray(monitorsRaw)) return undefined;
+          return monitorsRaw.find((m) => { try { return !!m && m.monitorId === s.selectedMonitorId; } catch { return false; } }) ?? monitorsRaw[0];
+        } catch { return undefined; }
+      })();
+      const kind = ((): unknown => { try { return monitor?.activeSource?.kind; } catch { return undefined; } })();
+      const buildMonitorId = ((): string | null => { try { return monitor?.monitorId ?? null; } catch { return null; } })();
+      const paused = ((): boolean => {
+        try {
+          const monitorsRaw: unknown = s.monitors;
+          return Array.isArray(monitorsRaw) && monitorsRaw.length > 0
+            && monitorsRaw.every((m) => { try { return !!m?.userPaused; } catch { return false; } });
+        } catch { return false; }
+      })();
       const items = contextMenuItems(event.target, {
         // Disabled while a shared Next advance is already in flight for
         // this monitor (another surface owns it): choosing it would
         // silently no-op at the claim instead of advancing.
-        canNext: !!monitor && (kind === 'photo_api' || kind === 'playlist') && !isPlaybackNextPending(monitor.monitorId),
+        canNext: !!buildMonitorId && (kind === 'photo_api' || kind === 'playlist') && !isPlaybackNextPending(buildMonitorId),
         next: () => {
-          if (!monitor) return;
+          if (!buildMonitorId) return;
           // Shared per-monitor Next claim (SourceDetails registry): a Next
           // already in flight from the drawer/PlaybackBar must not be
           // double-advanced by this menu. A claim begun meanwhile toasts
           // instead of silently returning (the menu may already have
           // closed by activation time).
-          const claim = tryBeginPlaybackNext(monitor.monitorId);
+          const claim = tryBeginPlaybackNext(buildMonitorId);
           if (claim === null) {
             toast.error(new Error('A wallpaper advance is already in progress for this display.'), 'Next wallpaper');
             return;
@@ -844,14 +884,14 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
           let failsafeReleased = false;
           const failsafeTimer = window.setTimeout(() => {
             failsafeReleased = true;
-            endPlaybackNext(monitor.monitorId, claim);
+            endPlaybackNext(buildMonitorId, claim);
           }, 8000);
           let nextResult: Promise<void>;
           try {
-            nextResult = useAppStore.getState().playbackNext(monitor.monitorId);
+            nextResult = useAppStore.getState().playbackNext(buildMonitorId);
           } catch (err) {
             window.clearTimeout(failsafeTimer);
-            endPlaybackNext(monitor.monitorId, claim);
+            endPlaybackNext(buildMonitorId, claim);
             toast.error(err, 'Could not go to the next one');
             return;
           }
@@ -859,7 +899,7 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
             .catch((err) => { if (!failsafeReleased) toast.error(err, 'Could not go to the next one'); })
             .finally(() => {
               window.clearTimeout(failsafeTimer);
-              endPlaybackNext(monitor.monitorId, claim);
+              endPlaybackNext(buildMonitorId, claim);
             });
         },
         paused,
@@ -868,7 +908,8 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
           // flip while the menu was open would re-set the same value.
           try {
             const live = useAppStore.getState();
-            const pausedLive = live.monitors.length > 0 && live.monitors.every((m) => m.userPaused);
+            const pausedLive = Array.isArray(live.monitors) && live.monitors.length > 0
+              && live.monitors.every((m) => { try { return !!m?.userPaused; } catch { return false; } });
             Promise.resolve(live.setPlaybackPaused(!pausedLive)).catch((err) => toast.error(err, 'Could not change playback'));
           } catch (err) { toast.error(err, 'Could not change playback'); }
         },
@@ -898,7 +939,7 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
       menuClosingRef.current = false;
       menuInstanceSeqRef.current += 1;
       const anchor = anchoredCoords(openerRef.current ?? (targetEl instanceof HTMLElement ? targetEl : null));
-      setMenu({ x: anchor.x, y: anchor.y, items, instance: menuInstanceSeqRef.current, keyboardInvoked: anchor.keyboardInvoked, wallpaperMonitorId: monitor?.monitorId ?? null });
+      setMenu({ x: anchor.x, y: anchor.y, items, instance: menuInstanceSeqRef.current, keyboardInvoked: anchor.keyboardInvoked, wallpaperMonitorId: buildMonitorId });
     };
     document.addEventListener('contextmenu', onContextMenu);
     return () => document.removeEventListener('contextmenu', onContextMenu);

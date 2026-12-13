@@ -71,7 +71,7 @@ fn check_len(what: &'static str, len: usize, max: usize) -> Result<(), SceneAsse
 /// wins), anything else is itself. Scalar getters below unwrap through
 /// this so wrapped forms (`"scale": {"value": 2}`, a material
 /// `"shader": {"value": "x"}`) read like their bare spellings.
-fn unwrap_value(mut v: &Value) -> &Value {
+pub(crate) fn unwrap_value(mut v: &Value) -> &Value {
     loop {
         match v {
             // Sole-value wrappers (`{"value": …}`, repeated keys all
@@ -231,9 +231,15 @@ fn parse_combos(v: &Value) -> HashMap<String, i32> {
     // binding/wrapper spelling `{"value": {"NAME": 1}}`).
     let parse_entries = |entries: &Vec<(String, Value)>| -> HashMap<String, i32> {
         let mut out = HashMap::new();
-        // Capped like the other per-pass maps: an uncapped clone of a huge crafted
-        // combos object would double its memory for nothing.
-        for (k, val) in entries.iter().take(MAX_COMBOS) {
+        // Insertion order (first appearance of each kept key), for the
+        // cap-after-dedup below.
+        let mut order: Vec<String> = Vec::new();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        // Dedup/evict over the FULL entry list first (bounded by the
+        // already-parsed input): capping at MAX_COMBOS before dedup
+        // dropped unique later keys whenever the first cap-many raw
+        // entries contained duplicates. The cap applies after dedup.
+        for (k, val) in entries.iter() {
             // Fractional combo values are rejected, not truncated (`1.9`
             // must not silently become combo 1); out-of-i32-range saturates
             // in an `as` cast, so those are rejected too.
@@ -275,9 +281,25 @@ fn parse_combos(v: &Value) -> HashMap<String, i32> {
             out.remove(&key);
             if let Some(n) = n {
                 if !key.is_empty() {
+                    if seen.insert(key.clone()) {
+                        order.push(key.clone());
+                    }
                     out.insert(key, n);
                 }
             }
+        }
+        // Cap after dedup: keep the first MAX_COMBOS unique keys (in
+        // first-appearance order) when the deduped map still exceeds
+        // the cap — an uncapped clone of a huge crafted combos object
+        // would double its memory for nothing.
+        if out.len() > MAX_COMBOS {
+            let keep: std::collections::HashSet<&str> = order
+                .iter()
+                .filter(|k| out.contains_key(*k))
+                .take(MAX_COMBOS)
+                .map(String::as_str)
+                .collect();
+            out.retain(|k, _| keep.contains(k.as_str()));
         }
         out
     };
@@ -316,8 +338,42 @@ fn value_node_count(v: &Value, budget: &mut usize) -> bool {
 
 fn parse_constants(v: &Value) -> HashMap<String, Value> {
     let mut out = HashMap::new();
-    if let Some(Value::Object(entries)) = v.get("constantshadervalues") {
-        for (k, val) in entries.iter().take(MAX_CONSTANT_VALUES) {
+    // Binding-shaped whole map (`{"user": …, "value": {…}}` /
+    // sole-`value`): like `parse_combos`, try the raw object first and
+    // fall back to the unwrapped object when the raw keys are
+    // binding/meta only (`value`/`user`/`script`/`scriptproperties`) —
+    // a raw-only read lost every constant behind such a wrapper. A
+    // legit constant literally named `value` keeps the raw spelling
+    // when the unwrapped form is not an object map.
+    let is_binding_key =
+        |k: &String| matches!(k.trim(), "value" | "user" | "script" | "scriptproperties");
+    let raw_entries = match v.get("constantshadervalues") {
+        Some(Value::Object(entries)) => Some(entries),
+        _ => None,
+    };
+    let use_unwrapped = raw_entries.is_some_and(|entries| {
+        !entries.is_empty()
+            && entries.iter().all(|(k, _)| is_binding_key(k))
+            && matches!(
+                get_unwrapped(v, "constantshadervalues"),
+                Some(Value::Object(_))
+            )
+    });
+    let entries = if use_unwrapped {
+        match get_unwrapped(v, "constantshadervalues") {
+            Some(Value::Object(entries)) => Some(entries),
+            _ => raw_entries,
+        }
+    } else {
+        raw_entries
+    };
+    if let Some(entries) = entries {
+        // Dedup/evict over the full entry list, cap after dedup (see
+        // `parse_entries`): a raw `take(MAX)` first dropped unique
+        // later keys behind early duplicates.
+        let mut order: Vec<String> = Vec::new();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for (k, val) in entries.iter() {
             let mut budget = MAX_CONSTANT_VALUE_NODES;
             // Last-wins eviction regardless of budget: a later duplicate
             // that is over-budget evicts the earlier entry. Keys are
@@ -326,8 +382,20 @@ fn parse_constants(v: &Value) -> HashMap<String, Value> {
             let key = k.trim().to_string();
             out.remove(&key);
             if value_node_count(val, &mut budget) && !key.is_empty() {
+                if seen.insert(key.clone()) {
+                    order.push(key.clone());
+                }
                 out.insert(key, val.clone());
             }
+        }
+        if out.len() > MAX_CONSTANT_VALUES {
+            let keep: std::collections::HashSet<&str> = order
+                .iter()
+                .filter(|k| out.contains_key(*k))
+                .take(MAX_CONSTANT_VALUES)
+                .map(String::as_str)
+                .collect();
+            out.retain(|k, _| keep.contains(k.as_str()));
         }
     }
     out
@@ -1255,5 +1323,63 @@ mod tests {
             !mat.passes[0].constantshadervalues.contains_key("h"),
             "over-budget duplicate must evict the earlier entry"
         );
+    }
+
+    #[test]
+    fn round40_constants_wrapped_map_and_cap_after_dedup() {
+        // (19) Binding-wrapped whole constants map unwraps like combos;
+        // a legit constant named `value` (scalar) stays raw.
+        let mat = MaterialFile::from_json_str(
+            r#"{"passes":[{"shader":"s","constantshadervalues":{"user":"u","value":{"g_Speed":0.5}}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            mat.passes[0]
+                .constantshadervalues
+                .get("g_Speed")
+                .and_then(Value::as_f64),
+            Some(0.5),
+            "{:?}",
+            mat.passes[0].constantshadervalues
+        );
+        let mat = MaterialFile::from_json_str(
+            r#"{"passes":[{"shader":"s","constantshadervalues":{"value":1}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            mat.passes[0]
+                .constantshadervalues
+                .get("value")
+                .and_then(Value::as_f64),
+            Some(1.0)
+        );
+        // (20) Cap after dedup: 300 raw entries with early duplicates
+        // (250 unique) keep every unique key, including later ones
+        // past the raw cap position.
+        let mut entries = String::new();
+        for i in 0..300 {
+            if i > 0 {
+                entries.push(',');
+            }
+            // First 100 entries are duplicates of k0..k49 (twice), so a
+            // raw take(256) would still fit — use 300 entries where the
+            // first 256 contain only 100 unique keys.
+            if i < 100 {
+                entries.push_str(&format!(r#""k{}":{}"#, i % 50, i));
+            } else {
+                entries.push_str(&format!(r#""k{}":{}"#, i - 50, i));
+            }
+        }
+        let src =
+            format!(r#"{{"passes":[{{"shader":"s","constantshadervalues":{{{entries}}}}}]}}"#);
+        let mat = MaterialFile::from_json_str(&src).unwrap();
+        let kept = &mat.passes[0].constantshadervalues;
+        assert_eq!(kept.len(), 250, "unique keys kept: {}", kept.len());
+        assert!(kept.contains_key("k249"), "later unique key kept");
+        // Combos likewise: duplicates first, unique later keys kept.
+        let src = format!(r#"{{"passes":[{{"shader":"s","combos":{{{entries}}}}}]}}"#);
+        let mat = MaterialFile::from_json_str(&src).unwrap();
+        assert_eq!(mat.passes[0].combos.len(), 250);
+        assert!(mat.passes[0].combos.contains_key("k249"));
     }
 }

@@ -850,10 +850,19 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
                 // Partial-sync the pages fetched before the generic
                 // failure (merge without deleting the un-fetched tail
                 // or stamping freshness, like the Rejected arm above),
-                // then propagate the ORIGINAL error unchanged.
+                // then propagate the ORIGINAL error unchanged. A sync
+                // failure here is logged only: propagating it with `?`
+                // would replace the original fetch error the caller
+                // surfaced (and acted on) with an unrelated DB error.
                 if !partial_entries.is_empty() {
                     let mut conn = db.lock();
-                    sync_photo_deck_partial(&mut conn, &deck_key, &partial_entries)?;
+                    if let Err(sync_err) =
+                        sync_photo_deck_partial(&mut conn, &deck_key, &partial_entries)
+                    {
+                        tracing::warn!(
+                            "could not partial-sync deck pages after a failed fetch: {sync_err}"
+                        );
+                    }
                 }
                 return Err(error);
             }

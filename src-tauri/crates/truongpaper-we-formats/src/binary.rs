@@ -344,31 +344,95 @@ fn validate_fif(fmt: i32) -> IoResult<i32> {
     }
 }
 
-/// Resolves the TEXB container magic. Returns `(effective_version, free_image_format)`.
+/// Resolves the TEXB container magic. Returns
+/// `(effective_version, free_image_format, legacy_mp4_layout, condition_count)`.
 ///
 /// RePKG rule (pitfall #4): `TEXB0004` whose resolved format is not `FIF_MP4` (35) uses the
 /// **Version 3** mipmap layout.
-fn read_container<R: Read + Seek>(r: &mut R, magic: &str) -> IoResult<(u32, i32)> {
+///
+/// The second `TEXB0004` word is read two ways in the wild, discriminated
+/// by the legacy MP4 marker: `second == 1` with a raw/MP4 format word
+/// (`FIF_UNKNOWN`/`FIF_MP4`) is the legacy video layout (per-mip
+/// `param1/param2/conditionJson/param3` prefix, effective version 4).
+/// Otherwise — WE 2.6+ "texture variants" — the word is a condition
+/// COUNT: that many `{group, id, blend, NUL-terminated JSON condition}`
+/// option records follow the header, the base mipmaps use the version-3
+/// layout, and each mipmap's payload is followed by its patch groups
+/// (skipped by the caller, who loads the BASE texture; see
+/// `skip_texb0004_patch_groups`). A count of 0 is the plain texture
+/// (no records, no patch groups). Raw 35 with a zero count is a WEBP
+/// image (FreeImage FIF_WEBP), NOT an MP4 — routing it to the video path
+/// loses the picture; with a nonzero count the overloaded 35 stays
+/// `FIF_MP4` here and the post-loop payload sniff resolves MP4 vs WEBP
+/// exactly like the TEXB0003 case.
+fn read_container<R: Read + Seek>(r: &mut R, magic: &str) -> IoResult<(u32, i32, bool, u32)> {
     match magic {
-        "TEXB0001" => Ok((1, FIF_UNKNOWN)),
-        "TEXB0002" => Ok((2, FIF_UNKNOWN)),
-        "TEXB0003" => Ok((3, validate_fif(r.read_i32_le()?)?)),
+        "TEXB0001" => Ok((1, FIF_UNKNOWN, false, 0)),
+        "TEXB0002" => Ok((2, FIF_UNKNOWN, false, 0)),
+        "TEXB0003" => Ok((3, validate_fif(r.read_i32_le()?)?, false, 0)),
         "TEXB0004" => {
             let fmt = validate_fif(r.read_i32_le()?)?;
-            let is_video_mp4 = r.read_i32_le()? == 1;
-            // Honour the video flag: raw 35 with the flag clear is a WEBP image (FreeImage
-            // FIF_WEBP), NOT an MP4 — routing it to the video path loses the picture.
-            let fif = if fmt == FIF_UNKNOWN && is_video_mp4 {
-                FIF_MP4
-            } else if fmt == FIF_MP4 && !is_video_mp4 {
-                FIF_WEBP
+            let second = r.read_i32_le()?;
+            let legacy_mp4_marker = second == 1 && (fmt == FIF_UNKNOWN || fmt == FIF_MP4);
+            if legacy_mp4_marker {
+                Ok((4, FIF_MP4, true, 0))
+            } else if second < 0 {
+                Err(invalid(format!(
+                    "TEXB0004 condition count is negative: {second}"
+                )))
             } else {
-                fmt
-            };
-            Ok((if fif == FIF_MP4 { 4 } else { 3 }, fif))
+                let fif = if fmt == FIF_MP4 && second == 0 {
+                    FIF_WEBP
+                } else {
+                    fmt
+                };
+                Ok((3, fif, false, second as u32))
+            }
         }
         other => Err(invalid(format!("Unknown TEXB magic: {other}"))),
     }
+}
+
+/// Skips one conditional mipmap's patch groups after its payload (WE
+/// 2.6+ TEXB0004 variants; this parser loads the base texture only, so
+/// variant patches are validated for shape and skipped, never retained
+/// or decompressed — hence uncharged against the payload budget):
+/// `u32 group count`, per group `u32 patch count`, per patch eight
+/// `u32` words (`group, option id, x, y, width, height, format, stored
+/// size`) followed by the stored bytes. Counts are bounded absolutely
+/// (4096) and by the bytes remaining (each group is at least a count
+/// word; each patch at least its 32-byte record), so a crafted count
+/// cannot spin the skip loop past the input.
+fn skip_texb0004_patch_groups(r: &mut Cursor<&[u8]>) -> IoResult<()> {
+    const MAX_PATCH_GROUPS: u32 = 4096;
+    const MAX_PATCHES_PER_GROUP: u32 = 4096;
+    let groups = r.read_u32_le()?;
+    if groups > MAX_PATCH_GROUPS || groups as usize > remaining(r) / 4 {
+        return Err(invalid(format!(
+            "TEXB0004 patch group count {groups} outside the remaining bytes"
+        )));
+    }
+    for _ in 0..groups {
+        let patches = r.read_u32_le()?;
+        if patches > MAX_PATCHES_PER_GROUP || patches as usize > remaining(r) / 32 {
+            return Err(invalid(format!(
+                "TEXB0004 patch count {patches} outside the remaining bytes"
+            )));
+        }
+        for _ in 0..patches {
+            for _ in 0..7 {
+                r.read_u32_le()?;
+            }
+            let size = r.read_u32_le()? as usize;
+            if size > remaining(r) {
+                return Err(invalid(format!(
+                    "TEXB0004 patch payload of {size} bytes exceeds the remaining bytes"
+                )));
+            }
+            r.set_position(r.position() + size as u64);
+        }
+    }
+    Ok(())
 }
 
 fn remaining(r: &Cursor<&[u8]>) -> usize {
@@ -450,7 +514,27 @@ fn parse_tex_with_budget(bytes: &[u8], total_budget: usize) -> IoResult<ParsedTe
         )));
     }
     let mut budget_left = total_budget;
-    let (container_version, mut free_image_format) = read_container(&mut r, &container_magic)?;
+    let (container_version, mut free_image_format, legacy_mp4_layout, condition_count) =
+        read_container(&mut r, &container_magic)?;
+    // WE 2.6+ conditional TEXB0004: skip the option records between the
+    // container header and the first image (`{group, id, blend, JSON}`
+    // per option; each record is at least 13 bytes — 3 words + NUL — so
+    // a count past `remaining / 13` cannot be real). The records only
+    // gate variant patches this parser skips; the base mipmaps that
+    // follow are the texture.
+    if condition_count > 0 {
+        if condition_count as usize > remaining(&r) / 13 {
+            return Err(invalid(format!(
+                "TEXB0004 condition count {condition_count} outside the remaining bytes"
+            )));
+        }
+        for _ in 0..condition_count {
+            r.read_u32_le()?; // group
+            r.read_u32_le()?; // option id
+            r.read_u32_le()?; // blend
+            r.read_n_string(4096)?; // JSON condition
+        }
+    }
 
     let mut images = Vec::with_capacity(image_count.min(1024));
     for _ in 0..image_count {
@@ -463,7 +547,7 @@ fn parse_tex_with_budget(bytes: &[u8], total_budget: usize) -> IoResult<ParsedTe
         let mut mipmaps = Vec::with_capacity(mipmap_count.min(64));
 
         for _ in 0..mipmap_count {
-            if container_version == 4 {
+            if legacy_mp4_layout {
                 let _param1 = r.read_i32_le()?; // == 1
                 let _param2 = r.read_i32_le()?; // == 2
                 let _condition_json = r.read_n_string(4096)?;
@@ -554,6 +638,12 @@ fn parse_tex_with_budget(bytes: &[u8], total_budget: usize) -> IoResult<ParsedTe
                 decompressed_bytes_count: decompressed_len,
                 raw_bytes,
             });
+            // Conditional TEXB0004: this mipmap's variant patch groups
+            // follow its payload; skip them so the next mipmap/image
+            // (or the sprite section) stays aligned. Base-only load.
+            if condition_count > 0 {
+                skip_texb0004_patch_groups(&mut r)?;
+            }
         }
         images.push(mipmaps);
     }
@@ -2486,10 +2576,19 @@ fn embedded_jpeg_retained_bound(raw: &[u8]) -> u64 {
                     // Reassembled Extended-XMP Vec: a second retained copy.
                     header_metadata = header_metadata.saturating_add(after_prefix);
                 } else if peek(6).starts_with(b"Exif\0\0") {
-                    exif_charge.observe((payload_len as u64).saturating_sub(6));
+                    // Prefix-only segments charge nothing and must NOT
+                    // observe(0): zune assigns nothing for a segment
+                    // carrying exactly its prefix, and observe(0) would
+                    // reset `latest` to 0, undercharging the next
+                    // segment's old+new transient peak (photo-api twin).
+                    if payload_len > 6 {
+                        exif_charge.observe((payload_len as u64).saturating_sub(6));
+                    }
                 } else if peek(XMP_PREFIX.len()).starts_with(XMP_PREFIX) {
-                    xmp_charge
-                        .observe((payload_len as u64).saturating_sub(XMP_PREFIX.len() as u64));
+                    if payload_len > XMP_PREFIX.len() {
+                        xmp_charge
+                            .observe((payload_len as u64).saturating_sub(XMP_PREFIX.len() as u64));
+                    }
                 }
             }
             0xE2 => {
@@ -2525,11 +2624,15 @@ fn embedded_jpeg_retained_bound(raw: &[u8]) -> u64 {
                     };
                     header_metadata = header_metadata.saturating_add(charge);
                 } else if peek(4).starts_with(b"MPF\0") {
-                    mpf_charge.observe((payload_len as u64).saturating_sub(4));
+                    if payload_len > 4 {
+                        mpf_charge.observe((payload_len as u64).saturating_sub(4));
+                    }
                 }
             }
             0xED => {
-                if peek(IPTC_PREFIX.len()).starts_with(IPTC_PREFIX) {
+                if peek(IPTC_PREFIX.len()).starts_with(IPTC_PREFIX)
+                    && payload_len > IPTC_PREFIX.len()
+                {
                     iptc_charge
                         .observe((payload_len as u64).saturating_sub(IPTC_PREFIX.len() as u64));
                 }
@@ -3731,6 +3834,84 @@ mod tests {
         let err = decode_tex_mipmap_to_rgba8(t.header.format, t.free_image_format, &t.images[0][0])
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::Unsupported);
+    }
+
+    #[test]
+    fn tex_texb0004_conditional_records_and_patches_align_base_mips() {
+        // WE 2.6+ texture variants: the second container word is a
+        // condition COUNT (not the legacy MP4 marker), option records
+        // follow the header, and each mipmap payload is followed by
+        // patch groups. The parser loads the base texture: records and
+        // patches are skipped, mips stay aligned (2 mips here so a
+        // skipped patch group must land exactly on mip 2).
+        fn patch(id: i32, payload: &[u8]) -> Vec<u8> {
+            let mut p = Vec::new();
+            for v in [1, id, 0, 0, 2, 2, 13] {
+                p.extend(i32le(v));
+            }
+            p.extend(i32le(payload.len() as i32));
+            p.extend_from_slice(payload);
+            p
+        }
+        let mut b = tex_header(0, 0);
+        b.extend(nstr("TEXB0004"));
+        b.extend(i32le(1)); // image count
+        b.extend(i32le(13)); // FIF_PNG base format
+        b.extend(i32le(2)); // condition count
+        for (id, blend, json) in [
+            (1, 0, "{\"condition\":\"a\"}"),
+            (2, 1, "{\"condition\":\"b\"}"),
+        ] {
+            b.extend(i32le(1)); // group
+            b.extend(i32le(id));
+            b.extend(i32le(blend));
+            b.extend(nstr(json));
+        }
+        b.extend(i32le(2)); // mipmap count
+        b.extend(mip_v2(2, 2, false, 0, &[1, 2, 3]));
+        b.extend(i32le(1)); // patch groups
+        b.extend(i32le(2)); // patches in the group
+        b.extend(patch(1, &[9, 9, 9, 9]));
+        b.extend(patch(2, &[8, 8]));
+        b.extend(mip_v2(1, 1, false, 0, &[4, 5]));
+        b.extend(i32le(1)); // patch groups
+        b.extend(i32le(1));
+        b.extend(patch(1, &[7, 7, 7]));
+        let t = parse_tex(&b).unwrap();
+        assert_eq!(
+            t.container_version, 3,
+            "conditional base mips use v3 layout"
+        );
+        assert_eq!(t.free_image_format, 13);
+        assert_eq!(t.images[0].len(), 2);
+        assert_eq!(t.images[0][0].raw_bytes, vec![1, 2, 3]);
+        assert_eq!(t.images[0][1].raw_bytes, vec![4, 5]);
+
+        // An insane condition count (past what the remaining bytes
+        // could hold at 13 bytes/record) is rejected, not spun on.
+        let mut b = tex_header(0, 0);
+        b.extend(nstr("TEXB0004"));
+        b.extend(i32le(1));
+        b.extend(i32le(13));
+        b.extend(i32le(1_000_000));
+        b.extend(i32le(1));
+        b.extend(mip_v2(1, 1, false, 0, &[1]));
+        assert!(parse_tex(&b).is_err());
+
+        // A patch group count past the remaining bytes is rejected too.
+        let mut b = tex_header(0, 0);
+        b.extend(nstr("TEXB0004"));
+        b.extend(i32le(1));
+        b.extend(i32le(13));
+        b.extend(i32le(1)); // one condition
+        b.extend(i32le(1));
+        b.extend(i32le(1));
+        b.extend(i32le(0));
+        b.extend(nstr("{}"));
+        b.extend(i32le(1));
+        b.extend(mip_v2(1, 1, false, 0, &[1]));
+        b.extend(i32le(99_999)); // patch groups: far past the remaining bytes
+        assert!(parse_tex(&b).is_err());
     }
 
     #[test]

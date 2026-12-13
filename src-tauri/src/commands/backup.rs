@@ -340,6 +340,11 @@ pub(crate) fn apply_pending_wallpaper_customizations_with_sources(
     let mut dropped_invalid_preset_properties = 0usize;
     let mut dropped_excess_preset_properties = 0usize;
     let mut oversized_preset_blobs = 0usize;
+    // Aggregate caps across the whole pass (the direct import path
+    // enforces these totals too): per-wallpaper caps alone let a pending
+    // record with many wallpapers/sources blow past the import totals.
+    let mut applied_presets_total = 0usize;
+    let mut dropped_excess_presets_total = 0usize;
     for id in ready_wallpapers {
         let Some(entry) = pending.wallpapers.remove(&id) else {
             continue;
@@ -397,6 +402,10 @@ pub(crate) fn apply_pending_wallpaper_customizations_with_sources(
                 dropped_excess_presets += 1;
                 continue;
             }
+            if applied_presets_total >= MAX_IMPORT_PRESETS_TOTAL {
+                dropped_excess_presets_total += 1;
+                continue;
+            }
             let mut clean_props: Map<String, Value> = Map::new();
             for (key, value) in &p.properties {
                 if crate::models::validate_property_update(key, value).is_err() {
@@ -435,6 +444,7 @@ pub(crate) fn apply_pending_wallpaper_customizations_with_sources(
                 .map_err(s)?;
             if inserted > 0 {
                 stored_presets += 1;
+                applied_presets_total += 1;
             }
         }
         applied += 1;
@@ -483,7 +493,15 @@ pub(crate) fn apply_pending_wallpaper_customizations_with_sources(
              {MAX_IMPORT_PROPERTY_BLOB_BYTES}-byte property blob cap"
         );
     }
+    if dropped_excess_presets_total > 0 {
+        tracing::warn!(
+            "backup pending reapply: dropped {dropped_excess_presets_total} presets over the \
+             {MAX_IMPORT_PRESETS_TOTAL}-preset total cap"
+        );
+    }
     let mut materialized_sources: Vec<(String, WallpaperSource)> = Vec::new();
+    let mut applied_sources_total = 0usize;
+    let mut dropped_excess_sources_total = 0usize;
     let ready_monitors: Vec<String> = pending.monitor_sources.keys().cloned().collect();
     for monitor_id in ready_monitors {
         let Some(entry) = pending.monitor_sources.get(&monitor_id).cloned() else {
@@ -495,6 +513,13 @@ pub(crate) fn apply_pending_wallpaper_customizations_with_sources(
             WallpaperSource::PhotoApi | WallpaperSource::None => true,
         };
         if !source_ready {
+            continue;
+        }
+        // Aggregate source cap across this pass (see the preset total
+        // above): past the cap the entry stays pending for a later pass
+        // instead of being consumed here.
+        if applied_sources_total >= MAX_IMPORT_SOURCES {
+            dropped_excess_sources_total += 1;
             continue;
         }
         pending.monitor_sources.remove(&monitor_id);
@@ -510,6 +535,7 @@ pub(crate) fn apply_pending_wallpaper_customizations_with_sources(
         if sources_before.get(&monitor_id) == Some(&entry.source) {
             materialized_sources.push((monitor_id.clone(), entry.source.clone()));
             applied += 1;
+            applied_sources_total += 1;
             continue;
         }
         // Superseded check against the import-time snapshot: only apply
@@ -518,11 +544,25 @@ pub(crate) fn apply_pending_wallpaper_customizations_with_sources(
             entry.expected_current.as_ref(),
             sources_before.get(&monitor_id),
         ) {
+            // Consumed (removed from pending above) without applying:
+            // warn instead of vanishing silently, like the live-refresh
+            // supersede path.
+            tracing::warn!(
+                "backup pending reapply: deferred source for monitor {monitor_id} was \
+                 superseded by a newer choice; dropping it"
+            );
             continue;
         }
         db::set_monitor_source(conn, &monitor_id, &entry.source)?;
         materialized_sources.push((monitor_id.clone(), entry.source.clone()));
         applied += 1;
+        applied_sources_total += 1;
+    }
+    if dropped_excess_sources_total > 0 {
+        tracing::warn!(
+            "backup pending reapply: {dropped_excess_sources_total} deferred monitor \
+             source(s) over the {MAX_IMPORT_SOURCES}-source total cap; kept pending"
+        );
     }
     if changed {
         save_pending_wallpaper_customizations(conn, &pending)?;
@@ -820,7 +860,18 @@ fn load_pending_photo_favorite_ids(conn: &Connection) -> Result<(Vec<String>, bo
             let dirty = raw_dirty(&ids);
             Ok((ids, true, dirty))
         }
-        _ => Ok((Vec::new(), false, true)),
+        _ => {
+            // Unsalvageable blob (`overwrite_ok == false`): callers must
+            // not silently treat this as "no pending favorites" — warn on
+            // every load/export/restore path through this shared reader.
+            // The raw value stays preserved untouched for the restore
+            // path; an export simply carries no pending ids from it.
+            tracing::warn!(
+                "stored pending photo favorites blob is not a salvageable array; \
+                 treating it as empty here and preserving the raw value untouched"
+            );
+            Ok((Vec::new(), false, true))
+        }
     }
 }
 
@@ -925,7 +976,7 @@ pub fn build_backup(conn: &Connection, settings: Value) -> Result<Backup, String
     if !pending_customizations.wallpapers.is_empty()
         || !pending_customizations.monitor_sources.is_empty()
     {
-        let known_ids: BTreeSet<String> = backup
+        let mut known_ids: BTreeSet<String> = backup
             .library_index
             .iter()
             .map(|entry| entry.wallpaper_id.clone())
@@ -976,6 +1027,7 @@ pub fn build_backup(conn: &Connection, settings: Value) -> Result<Backup, String
                 // not read on import; the workshop id is recovered from the
                 // deterministic `workshop:<id>` key) so a later import can
                 // still offer the missing download.
+                known_ids.insert(id.clone());
                 backup.library_index.push(LibraryIndexEntry {
                     wallpaper_id: id.clone(),
                     title: String::new(),
@@ -998,8 +1050,8 @@ pub fn build_backup(conn: &Connection, settings: Value) -> Result<Backup, String
             // the snapshot, the user changed the monitor after the defer
             // and that later choice wins — exporting the stale pending
             // source would silently revert it on re-import.
-            let live = backup.monitor_sources.get(monitor_id);
-            let pending_wins = match live {
+            let live = backup.monitor_sources.get(monitor_id).cloned();
+            let pending_wins = match &live {
                 None => true,
                 Some(live) => {
                     expected_current_matches(pending_source.expected_current.as_ref(), Some(live))
@@ -1009,6 +1061,30 @@ pub fn build_backup(conn: &Connection, settings: Value) -> Result<Backup, String
                 backup
                     .monitor_sources
                     .insert(monitor_id.clone(), pending_source.source.clone());
+            }
+            // Same missing-download synthesis as the pending wallpapers
+            // above, for the source this export actually carries: a
+            // pending-only Workshop source (no customization entry, no
+            // live row) otherwise exports a monitor source naming a
+            // wallpaper the index never mentions, so a later import
+            // cannot offer its download. Title/workshop id follow the
+            // pending-wallpaper form (`workshop:<id>` key).
+            let effective_source = if pending_wins {
+                Some(&pending_source.source)
+            } else {
+                live.as_ref()
+            };
+            if let Some(WallpaperSource::Workshop { wallpaper_id }) = effective_source {
+                if known_ids.insert(wallpaper_id.clone()) {
+                    backup.library_index.push(LibraryIndexEntry {
+                        wallpaper_id: wallpaper_id.clone(),
+                        title: String::new(),
+                        workshop_id: wallpaper_id
+                            .strip_prefix("workshop:")
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string),
+                    });
+                }
             }
         }
     }
@@ -2048,6 +2124,11 @@ pub fn apply_backup(
     // cannot crowd out real sources behind them.
     let mut seen_monitors: BTreeSet<String> = BTreeSet::new();
     let mut sources_truncated = false;
+    // Dropped-source tallies (warned once below): unknown-playlist and
+    // empty-id sources land on no apply/defer path and previously
+    // vanished without a trace.
+    let mut dropped_unknown_playlist_sources = 0usize;
+    let mut dropped_empty_source_ids = 0usize;
     // Monitor sources naming a not-yet-present wallpaper defer like the
     // per-wallpaper customizations above, snapshot against the persisted
     // source each monitor shows at import time (superseded check at
@@ -2083,6 +2164,18 @@ pub fn apply_backup(
         // Whitespace-colliding keys (" M1" / "M1 ") dedupe to the first one applied.
         let monitor_id = monitor.trim();
         if !ok {
+            match &clean_source {
+                WallpaperSource::Playlist { playlist_id } if playlist_id.is_empty() => {
+                    dropped_empty_source_ids += 1;
+                }
+                WallpaperSource::Playlist { .. } => {
+                    dropped_unknown_playlist_sources += 1;
+                }
+                WallpaperSource::Workshop { wallpaper_id } if wallpaper_id.is_empty() => {
+                    dropped_empty_source_ids += 1;
+                }
+                _ => {}
+            }
             // Defer only a Workshop source naming a (trimmed, non-empty)
             // wallpaper that simply is not in the destination yet — an
             // unknown playlist stays dropped. First trimmed monitor wins;
@@ -2145,6 +2238,18 @@ pub fn apply_backup(
     if sources_truncated {
         tracing::warn!(
             "backup import: monitor sources exceed the {MAX_IMPORT_SOURCES} cap; importing the first {MAX_IMPORT_SOURCES} valid distinct sources"
+        );
+    }
+    if dropped_unknown_playlist_sources > 0 {
+        tracing::warn!(
+            "backup import: dropped {dropped_unknown_playlist_sources} monitor source(s) \
+             naming unknown playlists"
+        );
+    }
+    if dropped_empty_source_ids > 0 {
+        tracing::warn!(
+            "backup import: dropped {dropped_empty_source_ids} monitor source(s) with \
+             empty wallpaper/playlist ids"
         );
     }
     // Validate/dedupe before the cap: iterate all albums and count only
@@ -2601,6 +2706,15 @@ fn restore_photo_favorites(conn: &Connection, favorite_ids: &[String]) -> Result
                 &pending,
             )
             .map_err(s)?;
+        } else if pending_dirty && !pending_overwrite_ok {
+            // Unsalvageable stored blob: the writeback is skipped to
+            // preserve the raw value, so restored pending ids from this
+            // import are not persisted either — say so instead of
+            // silently losing them.
+            tracing::warn!(
+                "backup import: stored pending photo favorites blob is not salvageable; \
+                 skipping the pending-favorites writeback and preserving the raw value"
+            );
         }
         Ok(dropped)
     }

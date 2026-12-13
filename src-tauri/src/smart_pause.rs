@@ -99,6 +99,30 @@ pub fn transitions_to_announce(
         .collect()
 }
 
+/// The tracked policy to re-apply to the host for one monitor, decided by
+/// comparing the PolicyMonitor's tracked policy against the policy the host
+/// entry currently holds (`None` = no host entry, whose effective policy is
+/// the `MonitorRuntime::default` `Playing`). Host policy is otherwise only
+/// applied on PolicyMonitor transitions (see the spawn loop): a transient
+/// disconnect prunes the host entry and its recreation defaults to
+/// `Playing`, while the tracked policy still says e.g. paused — with no
+/// transition ever coming, the recreated entry would play forever. So a
+/// mismatch reapplies immediately; a missing entry whose tracked policy is
+/// the `Playing` default needs nothing (creating an entry just to record
+/// the default would bump the host epoch for no state change). Pure; unit
+/// tested.
+fn host_policy_reapply(
+    tracked: Option<MonitorPlaybackPolicy>,
+    host: Option<MonitorPlaybackPolicy>,
+) -> Option<MonitorPlaybackPolicy> {
+    match (tracked, host) {
+        (Some(tracked), Some(current)) if tracked != current => Some(tracked),
+        (Some(MonitorPlaybackPolicy::Playing), None) => None,
+        (Some(tracked), None) => Some(tracked),
+        _ => None,
+    }
+}
+
 /// Whether a freshly enumerated monitor list may replace the prior one.
 /// An empty list never replaces a known one (incomplete enumeration), and a
 /// list missing previously known monitors is only accepted once the *same*
@@ -663,6 +687,21 @@ pub fn spawn(app: AppHandle, settings: Arc<Mutex<AppSettings>>, host: Arc<Wallpa
                         host.set_policy(&change.monitor_id, policy);
                     }
                 }
+                // Re-apply the tracked policy to any host entry that no
+                // transition covered: a transient disconnect can prune
+                // and recreate the entry at the `Playing` default while
+                // the tracked policy never changed, so the loop above
+                // (transitions only) would never re-apply it. Checked
+                // every tick against the host's recorded policy, so the
+                // re-application happens on the first tick after the
+                // recreation (and only then — a match is a no-op).
+                for (monitor_id, _) in &occlusion {
+                    if let Some(policy) =
+                        host_policy_reapply(pm.get(monitor_id), host.policy(monitor_id))
+                    {
+                        host.set_policy(monitor_id, policy);
+                    }
+                }
                 for change in announce {
                     let _ = app.emit(EVENT_POLICY_STATE_CHANGED, change);
                 }
@@ -922,6 +961,35 @@ mod tests {
         );
         assert_eq!(fourth.len(), 1, "reappeared monitor announces after launch");
         assert_eq!(fourth[0].monitor_id, "B");
+    }
+
+    #[test]
+    fn recreated_host_entry_reapplies_tracked_policy() {
+        use MonitorPlaybackPolicy as P;
+        // A recreated entry (no host entry) under a tracked pause reapplies
+        // immediately; under the tracked `Playing` default it needs nothing.
+        assert_eq!(
+            host_policy_reapply(Some(P::PausedFullscreen), None),
+            Some(P::PausedFullscreen)
+        );
+        assert_eq!(host_policy_reapply(Some(P::Playing), None), None);
+        // An entry recreated at the default while tracking a pause is a
+        // mismatch and reapplies; matching entries are left alone.
+        assert_eq!(
+            host_policy_reapply(Some(P::PausedBattery), Some(P::Playing)),
+            Some(P::PausedBattery)
+        );
+        assert_eq!(
+            host_policy_reapply(Some(P::PausedMaximized), Some(P::PausedMaximized)),
+            None
+        );
+        assert_eq!(
+            host_policy_reapply(Some(P::Playing), Some(P::Playing)),
+            None
+        );
+        // No tracked policy (monitor forgotten): nothing to apply.
+        assert_eq!(host_policy_reapply(None, Some(P::Playing)), None);
+        assert_eq!(host_policy_reapply(None, None), None);
     }
 
     #[test]

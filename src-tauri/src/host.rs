@@ -933,6 +933,10 @@ impl WallpaperHost {
     /// paired runtime has not landed yet) are carried forward onto the new source instead
     /// of being dropped, so the paired set_runtime/set_photo that lands next finds its
     /// written fields standing on the new source (see `drain_clobbered_stash_locked`).
+    pub fn span_source(&self) -> Option<String> {
+        self.span_source.lock().clone()
+    }
+
     pub fn set_span_source(&self, source: Option<String>) {
         // Publish + drain under one stash hold (lock order stash -> monitors
         // -> span_source, as in `route_apply_locked`): publishing first and
@@ -2147,18 +2151,32 @@ impl WallpaperHost {
                         .get(&routed)
                         .is_some_and(|rt| !uniforms_equal(&uniforms, &rt.uniforms))
                 });
-                if !standing || paired_diverged {
-                    paired_fields = Some(entry.landing_snapshot());
-                } else if entry.paired_uniforms.is_none() {
-                    // Standing, but the entry carries no paired fields (a
-                    // transition-only entry): the paired `set_source` landed
-                    // directly on this target (see the no-entry rescue
-                    // below), so its fields are on the target's own entry —
-                    // capture them instead of landing this runtime under
-                    // the span source's old fields/id.
-                    if let Some(target_rt) = monitors.get(monitor_id) {
-                        paired_fields = Some(SpanSourceSnapshot::of(target_rt));
-                    }
+                if entry.paired_uniforms.is_none() {
+                    // Transition-only entry (no paired `set_source`
+                    // uniforms recorded), whatever the standing guard
+                    // says: the paired direct fields landed on this
+                    // target itself (see the no-entry rescue below), so
+                    // capture the target's own snapshot — NOT the entry's
+                    // landing snapshot, whose `written` fields describe
+                    // the span source's pre-apply state and would land
+                    // this runtime under stale source/id/uniforms when
+                    // `!standing`. The one field the target snapshot
+                    // cannot carry is the routed transition: it lives
+                    // only on the entry's `written`, so overlay it
+                    // always (a standing capture previously overwrote
+                    // the routed `transition_secs` with the target's
+                    // stale/`None` value). Fall back to the landing
+                    // snapshot only when the target has no entry at all.
+                    let mut fields = monitors
+                        .get(monitor_id)
+                        .map(SpanSourceSnapshot::of)
+                        .unwrap_or_else(|| entry.landing_snapshot());
+                    fields.transition_secs = entry.written.transition_secs;
+                    paired_fields = Some(fields);
+                } else if !standing || paired_diverged {
+                    let mut fields = entry.landing_snapshot();
+                    fields.transition_secs = entry.written.transition_secs;
+                    paired_fields = Some(fields);
                 }
             } else if let Some(target_rt) = monitors.get(monitor_id) {
                 // No stash entry for this pairing: the span source changed between
@@ -3666,6 +3684,15 @@ impl WallpaperHost {
         self.bump();
     }
 
+    /// The policy currently recorded for `monitor_id` (`None` when no
+    /// runtime entry exists — its effective policy is then the
+    /// `MonitorRuntime::default` `Playing`). Smart Pause reads this to
+    /// re-apply a tracked policy onto an entry recreated by a transient
+    /// disconnect without cloning the whole runtime every tick.
+    pub fn policy(&self, monitor_id: &str) -> Option<MonitorPlaybackPolicy> {
+        self.monitors.lock().get(monitor_id).map(|rt| rt.policy)
+    }
+
     pub fn monitor(&self, monitor_id: &str) -> Option<MonitorRuntime> {
         self.monitors.lock().get(monitor_id).cloned()
     }
@@ -4874,6 +4901,55 @@ mod tests {
         let a = host.monitor("A").unwrap();
         assert_eq!(a.wallpaper_id.as_deref(), Some("incoming"));
         assert_eq!(a.uniforms.zoom, 3.0);
+        // The routed transition lives only on the entry's `written`: the
+        // captured target snapshot carried `None`, so the landing must
+        // overlay `written.transition_secs`, not overwrite it.
+        assert_eq!(a.transition_secs, Some(2.5));
+        assert!(a.active.is_scene());
+    }
+
+    #[test]
+    fn landing_under_nonstanding_transition_only_entry_still_rescues_direct_fields() {
+        let host = WallpaperHost::new();
+        host.set_span_source(Some("A".into()));
+        host.set_source(
+            "A",
+            WallpaperSource::Workshop {
+                wallpaper_id: "orig".into(),
+            },
+            Some("orig".into()),
+            CompositorUniforms {
+                zoom: 1.25,
+                ..Default::default()
+            },
+        );
+        host.set_runtime("A", scene(), UniversalAdjustments::default(), false);
+        // A transition-only routed entry for B (no paired uniforms).
+        host.set_transition_secs("B", Some(2.5));
+        // Break the standing guard: A's live fields no longer match the
+        // entry's `written`, so the landing is `!standing`. The target's
+        // direct paired fields must still win over the entry's stale
+        // landing snapshot.
+        {
+            let mut monitors = host.monitors.lock();
+            monitors.get_mut("A").unwrap().uniforms.zoom = 9.0;
+            let rt = monitors
+                .entry("B".to_string())
+                .or_insert_with(MonitorRuntime::default);
+            rt.source = WallpaperSource::Workshop {
+                wallpaper_id: "incoming".into(),
+            };
+            rt.wallpaper_id = Some("incoming".into());
+            rt.uniforms = CompositorUniforms {
+                zoom: 3.0,
+                ..Default::default()
+            };
+        }
+        host.set_runtime("B", scene(), UniversalAdjustments::default(), false);
+        let a = host.monitor("A").unwrap();
+        assert_eq!(a.wallpaper_id.as_deref(), Some("incoming"));
+        assert_eq!(a.uniforms.zoom, 3.0);
+        assert_eq!(a.transition_secs, Some(2.5));
         assert!(a.active.is_scene());
     }
 

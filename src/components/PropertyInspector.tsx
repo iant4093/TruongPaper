@@ -496,6 +496,31 @@ function tokenizeConditionCached(condition: string): ConditionToken[] | null {
   return tokens;
 }
 
+/**
+ * Identifier character classes for the word tokenizer. Property names are
+ * JS identifiers in WE projects, so the start class is `$`, `_`, or a
+ * Unicode ID_Start code point and the continue class adds ID_Continue
+ * (plus ZWNJ/ZWJ, which JS allows in IdentifierPart) — an ASCII-only
+ * class rejected `$`-prefixed and non-ASCII names (`café`, `über`) as
+ * lex errors. Built via the RegExp constructor with a unicode flag and
+ * guarded: an engine without `\p{...}` falls back to ASCII + `$`.
+ */
+const buildIdentifierRegexes = (): { word: RegExp; valueRef: RegExp } => {
+  try {
+    const start = '[$_\\p{ID_Start}]';
+    const cont = '[$_\\u200C\\u200D\\p{ID_Continue}]';
+    const word = new RegExp(`^(${start}${cont}*|\\d+${start}${cont}*)(?:\\s*\\.\\s*value(?!(?:${cont})))?`, 'u');
+    const valueRef = new RegExp(`\\.\\s*value(?!(?:${cont}))`, 'u');
+    return { word, valueRef };
+  } catch {
+    return {
+      word: /^([$A-Za-z_][$A-Za-z0-9_]*|\d+[$A-Za-z_][$A-Za-z0-9_]*)(?:\s*\.\s*value(?![A-Za-z0-9_$]))?/,
+      valueRef: /\.\s*value(?![A-Za-z0-9_$])/,
+    };
+  }
+};
+const IDENT_REGEXES = buildIdentifierRegexes();
+
 /** Tokenizes a condition, keeping quoted strings (which may contain operators) intact. */
 function tokenizeCondition(condition: string): ConditionToken[] | null {
   const tokens: ConditionToken[] = [];
@@ -669,7 +694,7 @@ function tokenizeCondition(condition: string): ConditionToken[] | null {
     }
     // Whitespace-tolerant `.value`: `a . value`, `a. value` and `a .value`
     // are the same property reference as `a.value`.
-    const word = /^([A-Za-z_][A-Za-z0-9_]*|\d+[A-Za-z_][A-Za-z0-9_]*)(?:\s*\.\s*value(?![A-Za-z0-9_]))?/.exec(condition.slice(i));
+    const word = IDENT_REGEXES.word.exec(condition.slice(i));
     if (word) {
       const name = word[1];
       const lowered = name.toLowerCase();
@@ -677,7 +702,7 @@ function tokenizeCondition(condition: string): ConditionToken[] | null {
       // property literally named true/null/NaN/… resolves as that property,
       // never as the JS literal. Literal classification below applies only
       // to a bare word with no `.value` suffix.
-      const consumedValueRef = /\.\s*value(?![A-Za-z0-9_])/.test(word[0]);
+      const consumedValueRef = IDENT_REGEXES.valueRef.test(word[0]);
       // JS literal words are values, not property references: without this,
       // `x.value == null` looked up a prop named "null" (missing → undefined)
       // and `x.value == Infinity`/`NaN` never matched a real value.

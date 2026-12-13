@@ -6,6 +6,7 @@
 // may proceed. IPC failures propagate so callers can toast them.
 import { invoke } from '@tauri-apps/api/core';
 import { confirmAction } from '../store/feedback';
+import { rustTrim } from '../lib/format';
 import type { WallpaperItem } from '../types/ipc';
 
 /** Whether this Application wallpaper's current executable is already trusted. */
@@ -91,7 +92,7 @@ async function ensureApplicationTrustedOnce(
 export function ensureApplicationTrusted(
   wallpaper: Pick<WallpaperItem, 'wallpaperId' | 'title' | 'type'>,
 ): Promise<boolean> {
-  if (wallpaper.type !== 'application') return Promise.resolve(true);
+  if (!(typeof wallpaper.type === 'string' && rustTrim(wallpaper.type).replace(/[A-Z]/g, (c) => c.toLowerCase()) === 'application')) return Promise.resolve(true);
   const existing = inFlightTrustByWallpaper.get(wallpaper.wallpaperId);
   if (existing) return existing;
   const run = ensureApplicationTrustedOnce(wallpaper);

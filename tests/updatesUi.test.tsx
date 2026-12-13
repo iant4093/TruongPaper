@@ -42,6 +42,12 @@ beforeEach(async () => {
   availableMock.mockReset();
   availableMock.mockReturnValue(null);
   checkMock.mockReset();
+  // Round-40 #42: reinstall the default after the reset (like every
+  // sibling mock above) — a bare mockReset leaves checkMock returning
+  // `undefined`, so a test that triggers a check without scripting one
+  // would drive the real checkForUpdate with an undefined result
+  // instead of the documented null (no-update) default.
+  checkMock.mockImplementation(async () => null as unknown);
   installMock.mockReset();
   installMock.mockResolvedValue(undefined);
   onUpdateChangeMock.mockReset();

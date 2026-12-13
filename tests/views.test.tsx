@@ -347,6 +347,11 @@ describe('Main studio window', () => {
     const nav = screen.getByRole('navigation', { name: 'Studio views' });
     await act(async () => { fireEvent.click(within(nav).getByRole('button', { name: 'Displays' })); });
     await screen.findByRole('heading', { level: 2, name: HEADINGS.monitors });
+    // Round-40 #5: wait for the Monitors-view BODY marker (its per-monitor
+    // sections rendered), not just the heading — the absence asserts
+    // below would otherwise pass vacuously during a heading-only render
+    // before the body controls mount.
+    expect(await BODY_MARKERS.monitors()).toBeTruthy();
     // The orientation control's actual label is 'Match display orientation'
     // (the previous /Orientation Matching/ regex matched nothing anywhere,
     // so this null passed vacuously). On Displays it must be ABSENT…
@@ -356,6 +361,9 @@ describe('Main studio window', () => {
     const onDisplays = screen.queryAllByRole('checkbox', { name: /Match display orientation/ }).length;
     await act(async () => { fireEvent.click(within(nav).getByRole('button', { name: 'Photography' })); });
     expect(await screen.findByRole('combobox', { name: 'Photo fit' })).toBeTruthy();
+    // Round-40 #5 (twin): the Photography BODY marker too, before the
+    // exactly-one count below.
+    expect(await BODY_MARKERS.photos()).toBeTruthy();
     // …and on Photography it exists EXACTLY once — exactly-one across BOTH
     // views (a duplicate copy left behind in Displays would fail the sum).
     const onPhotography = screen.getAllByRole('checkbox', { name: /Match display orientation/ }).length;
@@ -402,11 +410,50 @@ describe('Main studio window', () => {
     }
   });
 
+  it('round-40 #37: SettingsView loadFailed + null settings shows Retry, and clicking it refreshes (settings land, body renders)', async () => {
+    await act(async () => { render(<App />); });
+    await screen.findByRole('button', { name: 'Details for Lo-fi Train Window' });
+    const nav = screen.getByRole('navigation', { name: 'Studio views' });
+    // Seed the failed-load shape: settings null + loadFailed true (the
+    // zero-refs leg: NO existing test ever rendered this branch, so a
+    // dead Retry button passed the whole suite). The mock backend is
+    // healthy, so refreshAll must land real settings.
+    await act(async () => {
+      useAppStore.setState({ settings: null, loadFailed: true });
+    });
+    await act(async () => { fireEvent.click(within(nav).getByRole('button', { name: 'Settings' })); });
+    await screen.findByRole('heading', { level: 2, name: HEADINGS.settings });
+    expect(screen.getByText(/Could not load your settings/)).toBeTruthy();
+    const retryBtn = screen.getByRole('button', { name: 'Retry' });
+    expect(retryBtn).toBeTruthy();
+    await act(async () => { fireEvent.click(retryBtn); });
+    // The click must actually refresh: settings land from the backend,
+    // loadFailed clears, and the real Settings body renders (not merely
+    // the Retry branch disappearing behind a local state flip).
+    await vi.waitFor(() => expect(useAppStore.getState().settings).not.toBeNull());
+    expect(useAppStore.getState().loadFailed).toBe(false);
+    expect(await BODY_MARKERS.settings()).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
+  });
+
   it('shows the offline queue only in Photography and filters Library by installed wallpaper types', async () => {
     await act(async () => { render(<App />); });
     await screen.findByRole('button', { name: 'Details for Lo-fi Train Window' });
     const { photoStatus, wallpapers } = useAppStore.getState();
     const queuedPhoto = photoStatus!.unusedQueue[0];
+    // Round-40 #6: seed + VERIFY skipMismatchedOrientation backend-side
+    // before the offline leg: the portrait exclusion below
+    // (`portrait only` absent in Photography) only proves the
+    // orientation filter when the backend-stored flag is actually true —
+    // a leaked `false` from an earlier test would make that pin fail (or
+    // float) independently of the leg under test. The settings_get
+    // re-read proves the seeded value landed in the shared backend.
+    await act(async () => { await useAppStore.getState().updateSettings({ skipMismatchedOrientation: true }); });
+    await vi.waitFor(async () => {
+      const saved = await invoke<{ skipMismatchedOrientation: boolean }>('settings_get');
+      expect(saved.skipMismatchedOrientation).toBe(true);
+    });
+    expect(useAppStore.getState().settings!.skipMismatchedOrientation).toBe(true);
     await act(async () => {
       useAppStore.setState({
         wallpapers: wallpapers.filter((wallpaper) => wallpaper.type === 'video'),
@@ -480,6 +527,13 @@ describe('Main studio window', () => {
     await vi.waitFor(() => {
       expect(screen.getByRole('button', { name: 'Details for Lo-fi Train Window' })).toBeTruthy();
       expect(screen.getByRole('button', { name: 'Details for Neon Rain City' })).toBeTruthy();
+      // Round-40 #7: the WEB and APPLICATION tiles must be back under
+      // All too (the video/scene pair above would also pass under a
+      // narrowed "All" that silently dropped web/application types).
+      expect(wallpapers.some((w) => w.type === 'web')).toBe(true);
+      expect(wallpapers.some((w) => w.type === 'application')).toBe(true);
+      expect(screen.getByRole('button', { name: 'Details for Audio Orb Visualizer' })).toBeTruthy();
+      expect(screen.getByRole('button', { name: 'Details for Desktop Aquarium (EXE)' })).toBeTruthy();
     });
 
     fireEvent.click(screen.getByRole('button', { name: 'Photography' }));
@@ -630,7 +684,22 @@ describe('Main studio window', () => {
       // Round-30 #6: DISPLAY-1 actually MOVED (not just the history
       // counter) and DISPLAY-2 — seeded photo_api above, so a rotate-all
       // regression WOULD have moved it — kept its seeded photo.
-      expect(useAppStore.getState().photoStatus!.currentPhotoByMonitor['DISPLAY-1']?.id).not.toBe(beforePhoto.id);
+      // Round-40 #4: non-null + explicit expected-new-photo equality —
+      // `?.id !== before` alone also passes when the current photo went
+      // NULL (undefined !== id). Wait for a non-null current photo whose
+      // id differs, then pin it to the BACKEND's expected new photo
+      // (photo_get_status) by explicit id, not merely "not the old one".
+      await vi.waitFor(() => {
+        const moved = useAppStore.getState().photoStatus!.currentPhotoByMonitor['DISPLAY-1'];
+        expect(moved).not.toBeNull();
+        expect(moved!.id).not.toBe(beforePhoto.id);
+      });
+      const backendStatus = await invoke<{ currentPhotoByMonitor: Record<string, { id: string }> }>('photo_get_status');
+      const expectedNewPhoto = backendStatus.currentPhotoByMonitor['DISPLAY-1'];
+      expect(expectedNewPhoto).toBeTruthy();
+      expect(expectedNewPhoto.id).not.toBe(beforePhoto.id);
+      expect(useAppStore.getState().photoStatus!.currentPhotoByMonitor['DISPLAY-1'])
+        .toEqual(expect.objectContaining({ id: expectedNewPhoto.id }));
       expect(useAppStore.getState().monitors.find((m) => m.monitorId === 'DISPLAY-2')?.activeSource.kind).toBe('photo_api');
       expect(useAppStore.getState().photoStatus!.currentPhotoByMonitor['DISPLAY-2']?.id).toBe(seededDisplay2Id);
     } finally {
@@ -764,7 +833,20 @@ describe('Main studio window', () => {
     expect(appliedBtn.textContent).toBe('Current');
     expect(appliedBtn.disabled).toBe(true);
     await act(async () => { fireEvent.click(within(document.querySelector('.view-content') as HTMLElement).getByRole('button', { name: 'Next photo' })); });
-    expect(useAppStore.getState().photoStatus!.currentPhotoByMonitor['DISPLAY-1']?.id).not.toBe(before.id);
+    // Round-40 #4 (twin): non-null distinct current photo, pinned by
+    // explicit id to the backend's expected new photo — `?.id !== before`
+    // alone passed vacuously on a null current photo.
+    await vi.waitFor(() => {
+      const moved = useAppStore.getState().photoStatus!.currentPhotoByMonitor['DISPLAY-1'];
+      expect(moved).not.toBeNull();
+      expect(moved!.id).not.toBe(before.id);
+    });
+    const backendStatusAfterNext = await invoke<{ currentPhotoByMonitor: Record<string, { id: string }> }>('photo_get_status');
+    const expectedNewAfterNext = backendStatusAfterNext.currentPhotoByMonitor['DISPLAY-1'];
+    expect(expectedNewAfterNext).toBeTruthy();
+    expect(expectedNewAfterNext.id).not.toBe(before.id);
+    expect(useAppStore.getState().photoStatus!.currentPhotoByMonitor['DISPLAY-1'])
+      .toEqual(expect.objectContaining({ id: expectedNewAfterNext.id }));
     // DISPLAY-2 unchanged by DISPLAY-1's Next (a rotate-all regression
     // would move both and pass the DISPLAY-1-only pin above). Seeded
     // photo_api above, so rotate-all WOULD have moved it: assert the

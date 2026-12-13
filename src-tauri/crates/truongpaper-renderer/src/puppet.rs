@@ -682,6 +682,20 @@ fn plausible_header(bytes: &[u8], pos: usize) -> bool {
 const MAX_TOTAL_FRAMES: usize = 2_000_000;
 /// Farthest `find_next_header` looks ahead, in bytes.
 const MAX_HEADER_SCAN: usize = 4 * 1024 * 1024;
+/// Name bytes the anchored generation scan backtracks over (the
+/// printable-run cap in `find_next_header_inner_skip`).
+const MAX_GENERATED_NAME_BYTES: usize = 4096;
+/// Name-scan cap of the anchor check (`header_mode_is_anchor`): the
+/// generation cap PLUS trailer terminator margin (name NUL, the
+/// empty-first second-name NUL, and mode-trailer headroom), so every
+/// candidate the generation scan can produce — run candidates at the
+/// cap, backoff candidates from the preceding NUL — is within the
+/// anchor cap instead of being rejected at exactly 4096.
+const MAX_ANCHOR_NAME_BYTES: usize = MAX_GENERATED_NAME_BYTES + 12;
+/// Furthest header-start → mode-anchor distance generation can still
+/// produce a candidate at (the early-exit horizon): header fields
+/// (8) + generated name (4096) + terminators/trailer margin.
+const HEADER_GENERATION_HORIZON: usize = 4108;
 
 /// Whether a clip header at `pos` parses *verbatim* with an anchored mode
 /// string (`loop`/`single`/`mirror`, case-insensitive) at the exact offset the
@@ -702,12 +716,12 @@ fn header_mode_is_anchor(bytes: &[u8], pos: usize) -> bool {
         // irrelevant to the anchor verdict — only its terminator
         // position (and emptiness, for the second read) matters — so
         // the terminator is located by slice search with no copy,
-        // capped at the anchored generation horizon (~4108 bytes
-        // before an anchor; legit long names inside that horizon
-        // still anchor, names past it cannot be generated candidates).
+        // capped at `MAX_ANCHOR_NAME_BYTES` (the generation name cap
+        // plus trailer terminator margin — generated candidates never
+        // exceed it; names past it cannot anchor).
         let skip_name = |r: &mut Reader| -> Option<bool> {
             let start = r.pos;
-            let limit = start.saturating_add(4097).min(bytes.len());
+            let limit = start.saturating_add(MAX_ANCHOR_NAME_BYTES).min(bytes.len());
             let rel = bytes.get(start..limit)?.iter().position(|&b| b == 0)?;
             r.pos = start + rel + 1;
             Some(rel == 0)
@@ -1281,7 +1295,21 @@ fn exact_header_with_score_memo(
     scored: Option<i32>,
     memo: &mut ResyncMemo,
 ) -> bool {
-    exact_header_with_score_inner(bytes, pos, scored, |nb| memo.score(bytes, nb, true))
+    exact_header_with_score_inner(bytes, pos, scored, |nb| {
+        let s = memo.score(bytes, nb, true);
+        // `None` from an uncached candidate means "not a header" — but
+        // `None` because the resync budget is exhausted means "unknown":
+        // treating unknown as no-veto certified shifted (±1/±2) phantom
+        // headers as exact. Budget-unknown neighbours veto (fail), so
+        // the caller resyncs/fails instead of certifying. Cached genuine
+        // verdicts return before the budget check in `score`, so they
+        // are unaffected.
+        if s.is_none() && memo.over_budget {
+            Some(i32::MAX)
+        } else {
+            s
+        }
+    })
 }
 
 fn exact_header_with_score_inner(
@@ -1581,7 +1609,7 @@ impl ResyncMemo {
 /// (with last processed name start `last_name_start`) certifies for
 /// the exact winner `winner`: for each successive cluster winner
 /// `next` whose generation horizon the scan has fully passed
-/// (`searched_until > next + 4108` and `last_name_start > next + 27`,
+/// (`searched_until > next + HEADER_GENERATION_HORIZON` and `last_name_start > next + 27`,
 /// the same bounds the early exact exit uses for the winner itself —
 /// any anchor that could still generate a candidate at or before
 /// `next + 2` has been searched), the range `(prev_winner + 3 ..
@@ -1603,7 +1631,9 @@ fn certified_successor_entries(
         if next > winner.saturating_add(CERTIFIED_SUCCESSOR_EXTENSION) {
             break;
         }
-        if searched_until > next.saturating_add(4108) && last_name_start > next.saturating_add(27) {
+        if searched_until > next.saturating_add(HEADER_GENERATION_HORIZON)
+            && last_name_start > next.saturating_add(27)
+        {
             out.push((prev.saturating_add(3), next));
         } else {
             break;
@@ -1864,8 +1894,8 @@ fn find_next_header_inner_skip_memo(
         if run_start > name_start {
             run_start = name_start;
         }
-        if search_end > run_start && search_end - run_start > 4096 {
-            run_start = search_end - 4096;
+        if search_end > run_start && search_end - run_start > MAX_GENERATED_NAME_BYTES {
+            run_start = search_end - MAX_GENERATED_NAME_BYTES;
         }
         let mut ns = run_start;
         loop {
@@ -1932,7 +1962,9 @@ fn find_next_header_inner_skip_memo(
             // anchor can produce a candidate ≤ b+2. Exit now —
             // typically a few KB past the true header instead of
             // the whole 4 MB window per trailer resync.
-            if i > b.saturating_add(4108) && last_name_start > b.saturating_add(27) {
+            if i > b.saturating_add(HEADER_GENERATION_HORIZON)
+                && last_name_start > b.saturating_add(27)
+            {
                 // Extend the horizon while a close successive exact
                 // header is not yet horizon-certified: certifying
                 // the successor chain (see
@@ -1945,7 +1977,8 @@ fn find_next_header_inner_skip_memo(
                 let uncertified_close = winners.iter().copied().any(|w| {
                     w > b.saturating_add(2)
                         && w <= b.saturating_add(CERTIFIED_SUCCESSOR_EXTENSION)
-                        && !(i > w.saturating_add(4108) && last_name_start > w.saturating_add(27))
+                        && !(i > w.saturating_add(HEADER_GENERATION_HORIZON)
+                            && last_name_start > w.saturating_add(27))
                 });
                 if !uncertified_close {
                     early_exact_exit = true;
@@ -1960,7 +1993,7 @@ fn find_next_header_inner_skip_memo(
         // run over the collected prefix only).
         if let Some((s, b)) = stream_best_anchored {
             if s >= MAX_HEADER_SCORE
-                && i > b.saturating_add(4108)
+                && i > b.saturating_add(HEADER_GENERATION_HORIZON)
                 && last_name_start > b.saturating_add(27)
             {
                 early_best_exit = true;
@@ -3304,6 +3337,40 @@ mod resync_tests {
         assert_eq!(clips.len(), 3, "{clips:?}");
         assert_eq!(clips[0].id, 1);
         assert!(clips.iter().all(|c| c.mode == PuppetAnimationMode::Loop));
+    }
+
+    #[test]
+    fn round40_long_name_anchor_and_over_budget_veto() {
+        // (24) Names past the old 4096 anchor cap but within the
+        // generation horizon + trailer margin still anchor/exact.
+        for name_len in [4096usize, 4100] {
+            let name = vec![b'a'; name_len];
+            let bytes = header_custom(7, [0, 0, 0, 0], &name);
+            assert!(header_mode_is_anchor(&bytes, 0), "name_len {name_len}");
+            assert!(exact_header(&bytes, 0), "name_len {name_len}");
+        }
+        // Far past the horizon still cannot anchor (bounded scan).
+        let bytes = header_custom(7, [0, 0, 0, 0], &vec![b'a'; 8192]);
+        assert!(!header_mode_is_anchor(&bytes, 0));
+        // (23) An over-budget memo neighbour (`None` = unknown, not
+        // "not a header") vetoes certification instead of certifying a
+        // shifted candidate as exact.
+        let mut bytes = vec![0xffu8; 9];
+        let at = bytes.len();
+        bytes.extend(header_custom(7, [0, 0, 0, 0], b"wave"));
+        let scored = header_score(&bytes, at, true);
+        assert!(scored.is_some());
+        let mut memo = ResyncMemo::default();
+        memo.over_budget = true;
+        assert!(
+            !exact_header_with_score_memo(&bytes, at, scored, &mut memo),
+            "over-budget neighbours must veto exact certification"
+        );
+        let mut memo = ResyncMemo::default();
+        assert!(
+            exact_header_with_score_memo(&bytes, at, scored, &mut memo),
+            "in-budget neighbours must not veto the verbatim header"
+        );
     }
 }
 

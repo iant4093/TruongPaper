@@ -606,7 +606,9 @@ fn segments_start_with(segments: &[&str], prefix: &[&str]) -> bool {
 }
 
 /// When `value` runs through a *moved interior link* followed by `..`
-/// under one of `root_variants` (`<root>\link\..\w`): the number of
+/// under one of `root_variants` (`<root>\link\..\w`, also the
+/// `link\sub\..\..\w` / `link\.\..\w` spellings whose link-relative
+/// tail lexically escapes the link): the number of
 /// leading segments `value` shares with that root variant. `link_rels`
 /// are the folded segments of each interior link relative to the data
 /// root (see `capture_interior_links`). The `..` after a link component
@@ -635,10 +637,38 @@ fn moved_link_old_prefix_len(
         }
         let rest = &segments[vsegs.len()..];
         for rel in link_rels {
-            if rel.len() < rest.len()
-                && segments_start_with(rest, &rel.iter().map(String::as_str).collect::<Vec<_>>())
-                && rest[rel.len()] == ".."
+            if rel.len() >= rest.len()
+                || !segments_start_with(rest, &rel.iter().map(String::as_str).collect::<Vec<_>>())
             {
+                continue;
+            }
+            // Normalize the link-relative tail lexically for *detection
+            // only* (the tail itself is preserved verbatim by the
+            // caller): resolve `.`/`..` against a stack seeded with the
+            // link rel, so `<root>\link\sub\..\..\w`, `<root>\link\.\..\w`
+            // and `<root>\link\..\w` all read as escaping the link —
+            // while `<root>\link\sub\..\w` (normalized still inside the
+            // link) does not.
+            let mut normalized: Vec<String> = rel.clone();
+            let mut escaped_link = false;
+            for segment in &rest[rel.len()..] {
+                if segment.is_empty() || *segment == "." {
+                    continue;
+                } else if *segment == ".." {
+                    if normalized.pop().is_none() {
+                        escaped_link = true;
+                    }
+                } else {
+                    normalized.push(segment.to_string());
+                }
+            }
+            let still_in_link = !escaped_link
+                && normalized.len() >= rel.len()
+                && normalized[..rel.len()]
+                    .iter()
+                    .zip(rel.iter())
+                    .all(|(a, b)| fold_case(a) == fold_case(b));
+            if !still_in_link {
                 return Some(vsegs.len());
             }
         }
@@ -1730,17 +1760,33 @@ fn entry_rank(kind: EntryKind) -> u8 {
 /// canonical target, or its `read_link` target resolved when the
 /// canonicalization fails on a dangling link), walking real directories
 /// only — symlinked dirs are recorded, never descended into (the move
-/// itself treats them as leaves). Bounded (4,096 directories): the
-/// result feeds only the rewrite's `link\..\` preservation check.
+/// itself treats them as leaves). Bounded per top-level subtree (4,096
+/// directories each, plus a global hard cap): a single global budget
+/// was exhausted by one huge unrelated subtree (a cache tree) before
+/// the walk ever reached the sibling subtrees whose links stored paths
+/// actually reference. The result feeds only the rewrite's `link\..\`
+/// preservation check.
 fn capture_interior_links(root: &Path) -> Vec<(PathBuf, PathBuf)> {
+    const PER_SUBTREE_BUDGET: usize = 4096;
+    const GLOBAL_BUDGET: usize = 65536;
     let mut out: Vec<(PathBuf, PathBuf)> = Vec::new();
-    let mut stack: Vec<PathBuf> = vec![root.to_path_buf()];
-    let mut visited = 0usize;
-    while let Some(dir) = stack.pop() {
-        if visited >= 4096 {
+    // Stack entries carry their top-level subtree key (the immediate
+    // child of `root` they descend from; `root` itself for its own
+    // entries) so the directory budget applies per subtree.
+    let mut stack: Vec<(PathBuf, PathBuf)> = vec![(root.to_path_buf(), root.to_path_buf())];
+    let mut visited_per_subtree: std::collections::HashMap<PathBuf, usize> =
+        std::collections::HashMap::new();
+    let mut visited_total = 0usize;
+    while let Some((dir, subtree)) = stack.pop() {
+        if visited_total >= GLOBAL_BUDGET {
             break;
         }
-        visited += 1;
+        let subtree_visited = visited_per_subtree.entry(subtree.clone()).or_insert(0);
+        if *subtree_visited >= PER_SUBTREE_BUDGET {
+            continue;
+        }
+        *subtree_visited += 1;
+        visited_total += 1;
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
@@ -1762,7 +1808,12 @@ fn capture_interior_links(root: &Path) -> Vec<(PathBuf, PathBuf)> {
                     out.push((path, target));
                 }
             } else if meta.is_dir() {
-                stack.push(path);
+                let child_subtree = if dir == root {
+                    path.clone()
+                } else {
+                    subtree.clone()
+                };
+                stack.push((path, child_subtree));
             }
         }
     }
@@ -1792,8 +1843,9 @@ fn link_rel_segments(root: &Path, link: &Path) -> Option<Vec<String>> {
 /// `link` component and collapses to `<old>\w`; the snapshot lets the
 /// rewrite preserve the `\link\..` tail verbatim instead (the moved
 /// link resolves identically under the new root).
-static PREMOVE_LINK_RELS: std::sync::LazyLock<std::sync::Mutex<Vec<Vec<String>>>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(Vec::new()));
+static PREMOVE_LINK_RELS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, Vec<Vec<String>>>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
 fn snapshot_premove_links(root: &Path) {
     let rels: Vec<Vec<String>> = capture_interior_links(root)
@@ -1801,25 +1853,41 @@ fn snapshot_premove_links(root: &Path) {
         .filter_map(|(link, _)| link_rel_segments(root, link))
         .collect();
     if let Ok(mut guard) = PREMOVE_LINK_RELS.lock() {
-        *guard = rels;
+        guard.insert(root.display().to_string(), rels);
     }
 }
 
 /// The rewrite's link-relative context: the pre-move snapshot, plus
-/// interior links captured live from both roots (the new-side capture
-/// covers a crash-resume launch whose in-process snapshot is gone —
-/// the moved links are still under the new root then).
+/// interior links captured live from the old root. Live new-root links
+/// are *intersected* with the pre-move snapshot instead of unioned: a
+/// symlink that only exists under the new root (created there after
+/// the move, or pre-existing there) was never a moved link, and
+/// treating it as one preserves `link\..\` tails through it verbatim
+/// against the wrong target. The old-root live capture is trusted
+/// unconditionally — it is also the crash-resume path (no in-process
+/// snapshot after a restart; whatever links remain under the old root
+/// are by construction pre-move links).
 fn rewrite_link_rels(old_dir: &Path, new_dir: &Path) -> Vec<Vec<String>> {
-    let mut rels: Vec<Vec<String>> = PREMOVE_LINK_RELS
+    let snapshot: Vec<Vec<String>> = PREMOVE_LINK_RELS
         .lock()
-        .map(|guard| guard.clone())
+        .ok()
+        .and_then(|guard| guard.get(&old_dir.display().to_string()).cloned())
         .unwrap_or_default();
-    for (root, captured_root) in [(old_dir, old_dir), (new_dir, new_dir)] {
-        for (link, _) in capture_interior_links(captured_root) {
-            if let Some(rel) = link_rel_segments(root, &link) {
-                if !rels.contains(&rel) {
-                    rels.push(rel);
-                }
+    let mut rels: Vec<Vec<String>> = snapshot.clone();
+    for (link, _) in capture_interior_links(old_dir) {
+        if let Some(rel) = link_rel_segments(old_dir, &link) {
+            if !rels.contains(&rel) {
+                rels.push(rel);
+            }
+        }
+    }
+    for (link, _) in capture_interior_links(new_dir) {
+        if let Some(rel) = link_rel_segments(new_dir, &link) {
+            // Intersect, don't union: keep a live new-root rel only when
+            // the pre-move snapshot already recorded it (it is then in
+            // `rels` by construction above).
+            if snapshot.contains(&rel) && !rels.contains(&rel) {
+                rels.push(rel);
             }
         }
     }
@@ -3686,6 +3754,32 @@ mod tests {
             .unwrap();
         assert_eq!(again, rewritten);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn moved_link_escape_detection_normalizes_dotdot_tails() {
+        let olds = vec![r"C:\old".to_string()];
+        let rels = vec![vec!["link".to_string()]];
+        // Direct `..`, `sub\..\..`, and `.\..` tails all lexically
+        // escape the link rel -> preserved verbatim under the new root.
+        for value in [
+            r"C:\old\link\..\w",
+            r"C:\old\link\sub\..\..\w",
+            r"C:\old\link\.\..\w",
+            r"C:/old/link/sub/../..\\w",
+        ] {
+            assert!(
+                moved_link_old_prefix_len(value, &olds, &rels).is_some(),
+                "{value} escapes the link and must preserve its tail"
+            );
+        }
+        // `sub\..` stays inside the link; unrelated tails never match.
+        for value in [r"C:\old\link\sub\..\w", r"C:\old\other\..\w"] {
+            assert!(
+                moved_link_old_prefix_len(value, &olds, &rels).is_none(),
+                "{value} does not escape the link"
+            );
+        }
     }
 
     #[test]

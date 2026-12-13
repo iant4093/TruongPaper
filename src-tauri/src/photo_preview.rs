@@ -35,15 +35,26 @@ static DECODE_FAILURES: std::sync::LazyLock<
 const DECODE_FAILURE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 const MAX_DECODE_FAILURE_ENTRIES: usize = 256;
 
-/// Process/session start, captured at first use: preview `.part` temps
+/// Process/session start, captured at first touch in the load path
+/// (`serve`, the module's entry — not at first sweep, which happens deep
+/// inside a generation behind the decode lock): preview `.part` temps
 /// older than this belong to a previous (possibly crashed) session and
-/// are swept by [`sweep_stale_preview_temps`].
+/// are swept by [`sweep_stale_preview_temps`]. The mtime bound alone is
+/// not sufficient (another live process's temps can predate a late first
+/// touch), so the sweep additionally requires the temp's pid to be dead
+/// (see `preview_temp_pid`).
 static SESSION_START: std::sync::LazyLock<SystemTime> = std::sync::LazyLock::new(SystemTime::now);
 /// Preview directories already swept this session (one listing per
-/// photo directory per process is enough for the stale-temp sweep).
+/// photo directory per process is enough for the stale-temp sweep),
+/// oldest-first and bounded to `MAX_SWEPT_PREVIEW_DIRS` entries: past
+/// the cap the oldest directory is forgotten (and may be swept again on
+/// a later request) instead of the set growing for the process lifetime.
+/// A directory is recorded only after its listing succeeded, so a
+/// transient `read_dir` failure does not disable its sweep forever.
 static SWEPT_PREVIEW_DIRS: std::sync::LazyLock<
-    parking_lot::Mutex<std::collections::HashSet<PathBuf>>,
+    parking_lot::Mutex<std::collections::VecDeque<PathBuf>>,
 > = std::sync::LazyLock::new(Default::default);
+const MAX_SWEPT_PREVIEW_DIRS: usize = 256;
 
 /// Whether `name` matches this module's atomic-write temp pattern
 /// (`{target}.part{pid}-{counter}` from `write_atomic_excl`).
@@ -60,41 +71,213 @@ fn is_preview_temp_name(name: &str) -> bool {
         && counter.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// Sweeps stale preview temp files (`.part{pid}-{counter}`) older than
-/// this session's start from `dir` (a confined preview directory under
-/// the pinned photos root), once per directory per process. Temps leak
-/// when a generation is interrupted between create and rename (crash,
-/// kill); without the sweep they accumulate beside every previewed
-/// photo forever. Only regular non-symlink files matching the temp
-/// pattern are removed; anything newer (possibly a live concurrent
-/// generation's temp) is left alone.
-fn sweep_stale_preview_temps(dir: &Path) {
+/// The pid encoded in a temp name (`{target}.part{pid}-{counter}`), or
+/// `None` when the name does not match the pattern (same validation as
+/// [`is_preview_temp_name`], plus the pid must fit a `u32`).
+fn preview_temp_pid(name: &str) -> Option<u32> {
+    let Some((_, suffix)) = name.rsplit_once(".part") else {
+        return None;
+    };
+    let (pid, counter) = suffix.split_once('-')?;
+    if pid.is_empty()
+        || !pid.bytes().all(|b| b.is_ascii_digit())
+        || counter.is_empty()
+        || !counter.bytes().all(|b| b.is_ascii_digit())
     {
-        let mut swept = SWEPT_PREVIEW_DIRS.lock();
-        if !swept.insert(dir.to_path_buf()) {
-            return;
-        }
+        return None;
     }
-    let session_start = *SESSION_START;
-    let Ok(entries) = std::fs::read_dir(dir) else {
+    pid.parse::<u32>().ok()
+}
+
+/// Whether a temp's pid makes it sweepable: never this process's own
+/// temps, and never a live process's (another concurrently running
+/// instance's in-flight generation). Pure; unit tested.
+fn temp_pid_sweepable(pid: u32, current_pid: u32, alive: bool) -> bool {
+    pid != current_pid && !alive
+}
+
+/// Whether `pid` names a live process. Fail-safe: anything inconclusive
+/// (unrepresentable pid, an OS refusal that still proves existence, an
+/// unsupported platform) reads as alive, so a temp is skipped rather
+/// than deleted under a possibly-live writer.
+#[cfg(unix)]
+fn preview_temp_pid_alive(pid: u32) -> bool {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return true;
+    }
+    extern "C" {
+        fn kill(pid: std::ffi::c_int, sig: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    // SAFETY: a signal-0 existence probe on a plain pid value.
+    if unsafe { kill(pid as std::ffi::c_int, 0) } == 0 {
+        return true;
+    }
+    // EPERM: the process exists but is not ours to signal.
+    std::io::Error::last_os_error().raw_os_error() == Some(1)
+}
+
+/// Windows twin of the Unix signal-0 probe: `OpenProcess` with
+/// query-limited access succeeds for a live process; `ERROR_ACCESS_DENIED`
+/// (5) still proves existence (not openable by us), anything else is dead.
+#[cfg(windows)]
+fn preview_temp_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return true;
+    }
+    extern "system" {
+        fn OpenProcess(
+            desired_access: u32,
+            inherit_handle: i32,
+            process_id: u32,
+        ) -> *mut std::ffi::c_void;
+        fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+    }
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    // SAFETY: plain pid probe; a returned handle is closed immediately.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if !handle.is_null() {
+        unsafe { CloseHandle(handle) };
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(5)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn preview_temp_pid_alive(_pid: u32) -> bool {
+    true
+}
+
+/// Records `dir` in a swept-set (oldest-first), returning `false` when it
+/// was already present; past `cap` the oldest entries are forgotten.
+/// Pure; unit tested.
+fn record_swept_dir(
+    swept: &mut std::collections::VecDeque<PathBuf>,
+    dir: &Path,
+    cap: usize,
+) -> bool {
+    if swept.contains(&dir.to_path_buf()) {
+        return false;
+    }
+    swept.push_back(dir.to_path_buf());
+    while swept.len() > cap {
+        swept.pop_front();
+    }
+    true
+}
+
+fn preview_dir_already_swept(dir: &Path) -> bool {
+    SWEPT_PREVIEW_DIRS.lock().contains(&dir.to_path_buf())
+}
+
+/// Whether `path` is still a direct child of the pinned (canonical) sweep
+/// directory, rechecked per deletion: the lexical parent must be the
+/// pinned dir and its canonical form must still resolve to it, so a
+/// component swapped for a symlink after the listing cannot redirect
+/// the removal into the symlink target (the `wallpaper_preview`
+/// eviction pattern).
+fn sweep_parent_still_pinned(path: &Path, pinned: &Path) -> bool {
+    path.parent().is_some_and(|parent| parent == pinned)
+        && path
+            .parent()
+            .and_then(|parent| std::fs::canonicalize(parent).ok())
+            .is_some_and(|canon| canon == pinned)
+}
+
+/// Unlinks one temp name relative to the pinned directory handle (Unix):
+/// no path spelling is resolved for the delete itself, so even a swap
+/// landing after the canonical-parent recheck cannot redirect it.
+#[cfg(unix)]
+fn unlink_temp_via_dir(dir: &std::fs::File, name: &std::ffi::OsStr) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::AsRawFd;
+    extern "C" {
+        fn unlinkat(
+            dirfd: std::ffi::c_int,
+            pathname: *const std::ffi::c_char,
+            flags: std::ffi::c_int,
+        ) -> std::ffi::c_int;
+    }
+    let Ok(name) = std::ffi::CString::new(name.as_bytes()) else {
+        return false;
+    };
+    // SAFETY: plain unlinkat on a NUL-terminated single component
+    // relative to the live held dir fd.
+    unsafe { unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) == 0 }
+}
+
+/// Sweeps stale preview temp files (`.part{pid}-{counter}`) from `dir`
+/// (a confined preview directory under the pinned photos root), once per
+/// directory per process. Temps leak when a generation is interrupted
+/// between create and rename (crash, kill); without the sweep they
+/// accumulate beside every previewed photo forever. A temp is removed
+/// only when *all* of: it matches the temp pattern; its pid is neither
+/// this process's nor a live process's (a stale-mtime temp of a live
+/// concurrent generation is never deleted); its mtime predates this
+/// session's start; and it is still a regular non-symlink direct child
+/// of the pinned canonical directory at deletion time (canonical-parent
+/// recheck per deletion, dirfd-relative unlink on Unix). The directory
+/// is pinned by canonicalizing it at sweep start, listed under that
+/// pin, and marked swept only after the listing succeeded.
+fn sweep_stale_preview_temps(dir: &Path) {
+    let Ok(pinned) = std::fs::canonicalize(dir) else {
         return;
     };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue };
-        if !is_preview_temp_name(name) {
+    if preview_dir_already_swept(&pinned) {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(&pinned) else {
+        return;
+    };
+    let entries: Vec<_> = entries.flatten().collect();
+    // Recorded only now, after a successful listing: a transient
+    // read_dir/canonicalize failure above leaves the directory unswept
+    // so a later request retries it.
+    record_swept_dir(
+        &mut SWEPT_PREVIEW_DIRS.lock(),
+        &pinned,
+        MAX_SWEPT_PREVIEW_DIRS,
+    );
+    let session_start = *SESSION_START;
+    let current_pid = std::process::id();
+    #[cfg(unix)]
+    let pinned_dir_handle = open_no_follow_sync(&pinned).ok();
+    for entry in entries {
+        let name_os = entry.file_name();
+        let Some(name) = name_os.to_str() else {
+            continue;
+        };
+        let Some(pid) = preview_temp_pid(name) else {
+            continue;
+        };
+        if pid == current_pid {
             continue;
         }
-        let path = entry.path();
+        if !temp_pid_sweepable(pid, current_pid, preview_temp_pid_alive(pid)) {
+            continue;
+        }
+        let path = pinned.join(&name_os);
+        // Per-deletion recheck immediately before removal (see
+        // `sweep_parent_still_pinned`): a swap since the listing skips
+        // this temp instead of sweeping the swap target.
+        if !sweep_parent_still_pinned(&path, &pinned) {
+            continue;
+        }
         let Ok(meta) = std::fs::symlink_metadata(&path) else {
             continue;
         };
         if meta.file_type().is_symlink() || !meta.is_file() {
             continue;
         }
-        if meta.modified().is_ok_and(|mtime| mtime < session_start) {
-            let _ = std::fs::remove_file(&path);
+        if !meta.modified().is_ok_and(|mtime| mtime < session_start) {
+            continue;
         }
+        #[cfg(unix)]
+        if let Some(dir_handle) = &pinned_dir_handle {
+            if unlink_temp_via_dir(dir_handle, &name_os) {
+                continue;
+            }
+        }
+        let _ = std::fs::remove_file(&path);
     }
 }
 
@@ -132,6 +315,11 @@ pub async fn serve(
     state: Option<PhotoServiceState>,
     request: Request<Vec<u8>>,
 ) -> Response<Vec<u8>> {
+    // Capture the session start at the module's first request, not at the
+    // first stale-temp sweep deep inside a generation: the later the
+    // capture, the more live foreign temps predate it (the sweep's
+    // pid-liveness check covers the rest).
+    let _session_start = *SESSION_START;
     let id = request.uri().path().trim_start_matches('/');
     if request.method() != Method::GET || !is_safe_photo_id(id) {
         return empty_response(StatusCode::BAD_REQUEST);
@@ -1647,6 +1835,54 @@ mod tests {
         assert!(!is_preview_temp_name("a.part12-x"));
         assert!(!is_preview_temp_name("a.part12-3.bak"));
         assert!(!is_preview_temp_name("notes.txt"));
+    }
+
+    #[test]
+    fn preview_temp_pid_parses_only_our_pattern() {
+        assert_eq!(preview_temp_pid("a.preview-v1.jpg.part1234-7"), Some(1234));
+        assert_eq!(preview_temp_pid("a.preview-v1.jpg.fp.part42-0"), Some(42));
+        assert_eq!(preview_temp_pid("a.part0-0"), Some(0));
+        assert_eq!(preview_temp_pid("a.preview-v1.jpg"), None);
+        assert_eq!(preview_temp_pid("a.part"), None);
+        assert_eq!(preview_temp_pid("a.part-1"), None);
+        assert_eq!(preview_temp_pid("a.part12-x"), None);
+        assert_eq!(preview_temp_pid("a.part12-3.bak"), None);
+        assert_eq!(preview_temp_pid("notes.txt"), None);
+        // A pid that overflows u32 is not a plausible temp owner.
+        assert_eq!(preview_temp_pid("a.part99999999999999999999-1"), None);
+    }
+
+    #[test]
+    fn sweepable_temp_pid_excludes_self_and_live_processes() {
+        assert!(temp_pid_sweepable(4242, 1000, false));
+        assert!(!temp_pid_sweepable(1000, 1000, false));
+        assert!(!temp_pid_sweepable(4242, 1000, true));
+        assert!(!temp_pid_sweepable(1000, 1000, true));
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn current_process_reads_as_alive_for_the_sweep() {
+        assert!(preview_temp_pid_alive(std::process::id()));
+    }
+
+    #[test]
+    fn swept_dir_record_is_bounded_oldest_first() {
+        let mut swept = std::collections::VecDeque::new();
+        assert!(record_swept_dir(&mut swept, Path::new("/a"), 2));
+        assert!(record_swept_dir(&mut swept, Path::new("/b"), 2));
+        // A duplicate does not refresh or grow the set.
+        assert!(!record_swept_dir(&mut swept, Path::new("/a"), 2));
+        assert_eq!(swept.len(), 2);
+        // Past the cap the oldest directory is forgotten.
+        assert!(record_swept_dir(&mut swept, Path::new("/c"), 2));
+        assert_eq!(
+            swept.iter().map(|p| p.as_path()).collect::<Vec<_>>(),
+            vec![Path::new("/b"), Path::new("/c")]
+        );
+        // A forgotten directory can be recorded (swept) again.
+        assert!(record_swept_dir(&mut swept, Path::new("/a"), 2));
+        assert!(swept.contains(&PathBuf::from("/a")));
     }
 
     #[test]

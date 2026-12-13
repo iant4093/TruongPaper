@@ -230,9 +230,16 @@ export const mintEscapeLayerPushSeq = (): number => ++layerPushSeq;
  *  already placed) never counts as the boundary, so the batch's tokens keep
  *  their sorted relative order while all landing below the boundary.
  *  `queuedSeq` is the seq minted at queue time (see above); callers that
- *  omit it keep the legacy flush-time mint. */
-export const pushEscapeLayerBelowNewerThan = (batchStartSeq: number, alreadyPlaced: ReadonlySet<symbol>, anchor?: Element | null, queuedSeq?: number): symbol => {
-  const token = Symbol('escape-layer');
+ *  omit it keep the legacy flush-time mint. `preMintedToken` lets the
+ *  flush assign the token to its entry BEFORE placement (and retry with
+ *  the same token, de-duped above, instead of a phantom duplicate). */
+export const pushEscapeLayerBelowNewerThan = (batchStartSeq: number, alreadyPlaced: ReadonlySet<symbol>, anchor?: Element | null, queuedSeq?: number, preMintedToken?: symbol): symbol => {
+  // A pre-minted token (the flush assigns it BEFORE placement, so a
+  // throwing assign never leaves a placed-but-unowned token behind)
+  // is placed here; a retry carrying the same token de-dupes instead
+  // of minting a duplicate phantom layer.
+  const token = preMintedToken ?? Symbol('escape-layer');
+  if (layers.includes(token)) return token;
   layerSeqByToken.set(token, queuedSeq !== undefined && Number.isFinite(queuedSeq) ? queuedSeq : ++layerPushSeq);
   layerAnchorByToken.set(token, anchor ?? null);
   layerBatchFlushed = true;
@@ -257,7 +264,17 @@ export const pushEscapeLayerBelowNewerThan = (batchStartSeq: number, alreadyPlac
       continue;
     }
     const directAnchor = layerAnchorByToken.get(t) ?? null;
-    if (!directAnchor) { at = i; break; }
+    if (!directAnchor) {
+      // Anchorless DIRECT layer: no tree order to compare, so seq decides
+      // (mirror the no-anchor path above) instead of an unconditional
+      // boundary — a queued push minted AFTER this direct layer must stay
+      // above it, not slot below it merely because the direct layer has
+      // no anchor.
+      const queuedSeqForAnchorless = layerSeqByToken.get(token) ?? Number.POSITIVE_INFINITY;
+      const directSeqForAnchorless = layerSeqByToken.get(t) ?? 0;
+      if (queuedSeqForAnchorless < directSeqForAnchorless) { at = i; break; }
+      continue;
+    }
     const cmp = compareTreeOrder(anchor, directAnchor);
     if (cmp < 0) { at = i; break; }
     if (cmp === 0) {

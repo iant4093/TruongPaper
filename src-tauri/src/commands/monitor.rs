@@ -1746,6 +1746,34 @@ fn is_executable_companion_name(name: &str) -> bool {
         || lower.ends_with(".wsc")
         || lower.ends_with(".hta")
         || lower.ends_with(".msc")
+        // HTML-family documents a browser/WebView host loads by path and
+        // can script from: `.html`/`.htm` pages, `.xhtml`/`.shtml`
+        // variants, `.mht`/`.mhtml` web archives, and scriptable `.svg`
+        // images (an SVG opened as an image document runs its embedded
+        // script) — their text is fingerprint-bound like `.hta`.
+        || lower.ends_with(".html")
+        || lower.ends_with(".htm")
+        || lower.ends_with(".xhtml")
+        || lower.ends_with(".shtml")
+        || lower.ends_with(".mht")
+        || lower.ends_with(".mhtml")
+        || lower.ends_with(".svg")
+        // Server-page templates a web host compiles/executes by path:
+        // ASP classic/ASP.NET (`.asp`/`.aspx`/`.ascx`/`.ashx`/`.asax`),
+        // Razor (`.cshtml`/`.razor`) and JSP (`.jsp`/`.jspx`) pages.
+        || lower.ends_with(".asp")
+        || lower.ends_with(".aspx")
+        || lower.ends_with(".ascx")
+        || lower.ends_with(".ashx")
+        || lower.ends_with(".asax")
+        || lower.ends_with(".cshtml")
+        || lower.ends_with(".razor")
+        || lower.ends_with(".jsp")
+        || lower.ends_with(".jspx")
+        // Freedesktop/metatheme indexes (`.theme`): a theme host reads
+        // the sibling index by path and it names/loads the theme's
+        // component files, so its text is fingerprint-bound.
+        || lower.ends_with(".theme")
         // Windows shell/launch artefacts a sibling process can hand to
         // the shell by path: shortcuts (`.lnk`), URL files (`.url`),
         // registry scripts (`.reg`), installer/setup descriptions
@@ -1774,6 +1802,13 @@ fn is_executable_companion_name(name: &str) -> bool {
         // ClickOnce/XBAP deployment forms above.
         || lower.ends_with(".xaml")
         || lower.ends_with(".baml")
+        // Avalonia XAML markup (`.axaml`, bound like `.xaml` above), Qt
+        // Designer forms (`.ui` XML a Qt host builds UI/code from by
+        // path) and Qt compiled resources (`.rcc`, binary resource
+        // bundles mounted by path).
+        || lower.ends_with(".axaml")
+        || lower.ends_with(".ui")
+        || lower.ends_with(".rcc")
         || lower.ends_with(".deps.json")
         || lower.ends_with(".runtimeconfig.json")
         || lower.ends_with(".runtimeconfig.dev.json")
@@ -1784,6 +1819,9 @@ fn is_executable_companion_name(name: &str) -> bool {
         // like the `.jar` archive beside it.
         || lower.ends_with(".jnlp")
         || lower.ends_with(".wasm")
+        // WebAssembly text modules (`.wat`): a Wasm host assembles/loads
+        // the text form by path, like the binary `.wasm` above.
+        || lower.ends_with(".wat")
         || lower.ends_with(".pyc")
         || lower.ends_with(".py")
         || lower.ends_with(".pyw")
@@ -1893,6 +1931,11 @@ fn is_executable_companion_name(name: &str) -> bool {
         || lower.ends_with(".gz")
         || lower.ends_with(".xz")
         || lower.ends_with(".bz2")
+        // Brotli (`.br`) and raw LZMA (`.lzma`) compressed streams: a
+        // host/tool handed one by path decompresses it to code/data,
+        // like the `.gz`/`.xz` family above.
+        || lower.ends_with(".br")
+        || lower.ends_with(".lzma")
         || lower.ends_with(".zst")
         || lower.ends_with(".lz4")
         || lower.ends_with(".wim")
@@ -1954,6 +1997,38 @@ fn is_executable_companion_name(name: &str) -> bool {
         || lower.ends_with(".cl")
         || lower.ends_with(".ptx")
         || lower.ends_with(".fx")
+        // Per-stage GLSL/Vulkan shader sources a host compiles by path
+        // (vertex `.vert`/`.glslv`, fragment `.frag`/`.glslf`,
+        // geometry `.geom`, compute `.comp`, tessellation control
+        // `.tcs`, tessellation evaluation `.tes`, mesh `.mesh`, task
+        // `.task`, and the ray-tracing stages `.rgen`/`.rint`/`.rahit`/
+        // `.rchit`/`.rmiss`/`.rcall`) — text, so magic probing cannot
+        // see them, like `.glsl` above.
+        || lower.ends_with(".vert")
+        || lower.ends_with(".frag")
+        || lower.ends_with(".geom")
+        || lower.ends_with(".comp")
+        || lower.ends_with(".tcs")
+        || lower.ends_with(".tes")
+        || lower.ends_with(".mesh")
+        || lower.ends_with(".task")
+        || lower.ends_with(".rgen")
+        || lower.ends_with(".rint")
+        || lower.ends_with(".rahit")
+        || lower.ends_with(".rchit")
+        || lower.ends_with(".rmiss")
+        || lower.ends_with(".rcall")
+        || lower.ends_with(".glslv")
+        || lower.ends_with(".glslf")
+        // Unity shader sources/includes (`.shader`/`.cginc`) and Unreal
+        // shader sources (`.usf`/`.ush`) a host compiles by path, plus
+        // Godot shader includes (`.gdshaderinc`, pulled in by
+        // `.gdshader` files) — the same text-compiled family.
+        || lower.ends_with(".shader")
+        || lower.ends_with(".cginc")
+        || lower.ends_with(".usf")
+        || lower.ends_with(".ush")
+        || lower.ends_with(".gdshaderinc")
         // Godot scene/resource files: text scenes/resources (`.tscn`/
         // `.tres`, `[gd_scene`/`[gd_resource` magics) and their binary
         // forms (`.scn`/`.res`, `RSCC`/`RSRC` magics) — the engine loads
@@ -2132,6 +2207,12 @@ fn bytes_have_loadable_magic(bytes: &[u8]) -> bool {
         || bytes.starts_with(&[0x07, 0x23, 0x02, 0x03])
         || bytes.starts_with(b"DXBC")
     {
+        return true;
+    }
+    // Flash SWF movies (`FWS` uncompressed / `CWS` zlib / `ZWS` LZMA
+    // signatures): a Flash-capable host loads/runs one by path
+    // regardless of name, like the native images above.
+    if bytes.starts_with(b"FWS") || bytes.starts_with(b"CWS") || bytes.starts_with(b"ZWS") {
         return true;
     }
     // cpio archives (ASCII newc/newc-CRC/odc magics `070701`/`070702`/
@@ -5173,6 +5254,7 @@ pub async fn monitors_list(
         )
     };
     let live = live_monitors(&app);
+    let span_source_id = state.host.span_source();
     let host_snapshot: HashMap<String, crate::host::MonitorRuntime> =
         state.host.monitors_snapshot().into_iter().collect();
     // Captured in the same initial snapshot pass: the routed (span-source)
@@ -5277,6 +5359,7 @@ pub async fn monitors_list(
             refresh_rate_hz,
             is_primary: m.is_primary,
             volume: Some(volume),
+            span_source_id: span_source_id.clone(),
         });
     }
     // Seed the recreated generation-0 (or absent) entries collected above from their
@@ -5673,6 +5756,50 @@ mod tests {
             "uasset",
             "umap",
             "uexp",
+            "html",
+            "htm",
+            "xhtml",
+            "shtml",
+            "mht",
+            "mhtml",
+            "svg",
+            "asp",
+            "aspx",
+            "ascx",
+            "ashx",
+            "asax",
+            "cshtml",
+            "razor",
+            "jsp",
+            "jspx",
+            "theme",
+            "axaml",
+            "ui",
+            "rcc",
+            "wat",
+            "br",
+            "lzma",
+            "vert",
+            "frag",
+            "geom",
+            "comp",
+            "tcs",
+            "tes",
+            "mesh",
+            "task",
+            "rgen",
+            "rint",
+            "rahit",
+            "rchit",
+            "rmiss",
+            "rcall",
+            "glslv",
+            "glslf",
+            "shader",
+            "cginc",
+            "usf",
+            "ush",
+            "gdshaderinc",
         ] {
             assert!(
                 is_executable_companion_name(&format!("helper.{ext}")),
@@ -5731,6 +5858,10 @@ mod tests {
         assert!(bytes_have_loadable_magic(&[0x28, 0xb5, 0x2f, 0xfd]));
         assert!(bytes_have_loadable_magic(&[0x04, 0x22, 0x4d, 0x18]));
         assert!(bytes_have_loadable_magic(b"MSWIM\0\0\0rest"));
+        // SWF signatures (uncompressed/zlib/LZMA) bind regardless of name.
+        assert!(bytes_have_loadable_magic(b"FWS\x05rest"));
+        assert!(bytes_have_loadable_magic(b"CWS\x05rest"));
+        assert!(bytes_have_loadable_magic(b"ZWS\x05rest"));
         // tar: ustar at offset 257 within a 512-byte header block.
         let mut tar = vec![0u8; 512];
         tar[257..262].copy_from_slice(b"ustar");

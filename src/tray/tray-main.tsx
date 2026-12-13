@@ -144,6 +144,19 @@ export class StatusBannerErrorBoundary extends React.Component<
   // latch when the toasts list identity changes (a new toast id arrived).
   private unsubscribeToasts: (() => void) | null = null;
 
+  // Show-signal reset: when this boundary is the OUTERMOST catcher (its
+  // children — including the hook-bearing wrapper — unmount while latched),
+  // no child hook survives to bump a reset epoch, so the boundary listens
+  // for popover shows itself (window focus / becoming visible again).
+  private onShowSignal = (): void => {
+    try {
+      if (document.hidden) return;
+    } catch { /* visibility unreadable: treat the signal as a show */ }
+    try {
+      if (this.state.hasError) this.setState({ hasError: false });
+    } catch { /* a hostile state read never escapes the listener */ }
+  };
+
   componentDidMount(): void {
     try {
       this.unsubscribeToasts = useFeedback.subscribe((state, prevState) => {
@@ -155,11 +168,15 @@ export class StatusBannerErrorBoundary extends React.Component<
         } catch { /* a hostile store shape never escapes the subscription */ }
       });
     } catch { /* subscription unavailable: the prop-driven reset still applies */ }
+    try { document.addEventListener('visibilitychange', this.onShowSignal); } catch { /* no document events */ }
+    try { window.addEventListener('focus', this.onShowSignal); } catch { /* no window events */ }
   }
 
   componentWillUnmount(): void {
     try { this.unsubscribeToasts?.(); } catch { /* already gone */ }
     this.unsubscribeToasts = null;
+    try { document.removeEventListener('visibilitychange', this.onShowSignal); } catch { /* already gone */ }
+    try { window.removeEventListener('focus', this.onShowSignal); } catch { /* already gone */ }
   }
 
   render(): React.ReactNode {
@@ -175,8 +192,13 @@ const EMPTY_TRAY_TOASTS: never[] = [];
  *  to popover show signals (window focus / becoming visible again), and
  *  feeds both into `StatusBannerErrorBoundary` as reset signals, so a
  *  latched banner failure clears when a new toast arrives or the popover
- *  is reopened, instead of hiding the banner for the popover's lifetime. */
-export const TrayStatusBanner: React.FC = () => {
+ *  is reopened, instead of hiding the banner for the popover's lifetime.
+ *  The hooks live HERE (the wrapper), and the exported `TrayStatusBanner`
+ *  below wraps this component in an outer `StatusBannerErrorBoundary`:
+ *  a throw from these hooks themselves is then caught by that boundary
+ *  (rendering null) instead of escaping to the popover root, which has no
+ *  other catcher for the banner subtree. */
+const TrayStatusBannerInner: React.FC = () => {
   const toasts = useFeedback((s) => {
     try {
       const value: unknown = s.toasts;
@@ -205,6 +227,16 @@ export const TrayStatusBanner: React.FC = () => {
     </StatusBannerErrorBoundary>
   );
 };
+
+/** Hook-free outer wrapper: the boundary wraps the hook-bearing inner
+ *  component, so a throw from those hooks renders null here instead of
+ *  unmounting the whole popover root. (`TrayApp` stays separate, under
+ *  its own `TrayErrorBoundary` in the boot tree.) */
+export const TrayStatusBanner: React.FC = () => (
+  <StatusBannerErrorBoundary>
+    <TrayStatusBannerInner />
+  </StatusBannerErrorBoundary>
+);
 
 async function boot() {
   // The browser-preview mock is dev-only; production builds do not carry it.

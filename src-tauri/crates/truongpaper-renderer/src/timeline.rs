@@ -313,8 +313,21 @@ impl Timeline {
             play_state: std::cell::Cell::new(PlayState {
                 playing: !start_paused,
                 stateful: false,
-                frozen: None,
-                frozen_frame: None,
+                // A start-paused timeline holds frame 0 before any
+                // sample: record that frozen frame at construction so
+                // a non-finite `set_frame` on the never-sampled
+                // timeline holds 0 instead of falling through to the
+                // TimeOfDay wall-clock branch (which froze at *now*).
+                frozen: if start_paused && length.is_finite() && length > 0.0 {
+                    Some(0.0)
+                } else {
+                    None
+                },
+                frozen_frame: if start_paused && length.is_finite() && length > 0.0 {
+                    Some(0)
+                } else {
+                    None
+                },
                 offset: 0.0,
                 last: f32::NAN,
                 last_wall_frame: f32::NAN,
@@ -1233,6 +1246,20 @@ mod tests {
     #[test]
     fn no_keys_is_none() {
         assert!(Timeline::parse(&Value::parse(r#"{ "options": {} }"#).unwrap()).is_none());
+    }
+
+    #[test]
+    fn round40_set_frame_nan_on_startpaused_timeofday_holds_zero() {
+        // Never sampled, start-paused: the shown frame is 0, so a
+        // non-finite set_frame holds 0 — not the wall-clock frame the
+        // never-shown TimeOfDay branch would freeze at.
+        let t = tl(
+            r#"{ "c0": [ { "frame": 0, "value": 0 }, { "frame": 100, "value": 100 } ],
+            "options": { "fps": 10, "length": 100, "mode": "timeofday", "startpaused": true } }"#,
+        );
+        t.set_frame(f32::NAN);
+        assert_eq!(t.frame_at_wall(0.0, Some(43_200.0)), 0.0);
+        assert_eq!(t.frame_at_wall(123.0, Some(43_200.0)), 0.0);
     }
 
     #[test]

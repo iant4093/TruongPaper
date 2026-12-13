@@ -243,11 +243,19 @@ describe('toasts and confirmations', () => {
     // settle) makes the mount-resample legs below fail: the mount sample
     // alone can no longer mark the surfaces hovered.
     const settledSurfaces = new WeakSet<HTMLElement>();
+    // Round-40 #15: mutable layout-shift rig — while flipped on, every
+    // banner reports the SHIFTED-AWAY (start) box settled or not, so a
+    // successor banner mounts/layout-shifts out from under a stationary
+    // cursor with NO pointermove dispatched (layout shift only).
+    const bannerShifted = { current: false };
     const surfaceRect = (settled: boolean) => (settled
       ? { x: 0, y: 0, left: 0, top: 0, right: 100, bottom: 50, width: 100, height: 50, toJSON: () => ({}) }
       : { x: 0, y: 500, left: 0, top: 500, right: 100, bottom: 550, width: 100, height: 50, toJSON: () => ({}) });
     HTMLElement.prototype.getBoundingClientRect = function (this: HTMLElement) {
       if (this.classList?.contains('toast') || this.classList?.contains('status-banner')) {
+        if (bannerShifted.current && this.classList?.contains('status-banner')) {
+          return surfaceRect(false) as DOMRect;
+        }
         if (!settledSurfaces.has(this)) {
           setTimeout(() => { settledSurfaces.add(this); }, 140);
         }
@@ -335,6 +343,103 @@ describe('toasts and confirmations', () => {
       expect(useFeedback.getState().toasts.map((t) => t.id)).not.toContain(secondBannerId);
       await act(async () => { useFeedback.getState().dismiss(firstBannerId); });
       expect(useFeedback.getState().toasts).toEqual([]);
+      // Leg E — round-40 #9 PRE-SETTLE leg (settle timers load-bearing):
+      // the pointer moves to the SETTLED-inside spot at t=50, BEFORE the
+      // stub's per-element 140ms settle and production's 140ms
+      // entrance re-sample. Sampled against the START box that move is
+      // OUTSIDE, so hover can only be recorded by the settle pair at
+      // t=140 — deleting EITHER settle timer (production's re-sample or
+      // the stub's box settle) dismisses at the t=4000 expiry below.
+      cleanup();
+      render(<FeedbackHost />);
+      moveWindowPointer(500, 500);
+      act(() => { toast.success('Pre-settle toast40'); });
+      expect(screen.getByText('Pre-settle toast40')).toBeTruthy();
+      await act(async () => { await vi.advanceTimersByTimeAsync(50); }); // t=50: still start box
+      await act(async () => {
+        document.dispatchEvent(new MouseEvent('pointermove', { clientX: 50, clientY: 25, bubbles: true }));
+      });
+      await act(async () => { await vi.advanceTimersByTimeAsync(90); }); // t=140: settle pair fires
+      await act(async () => { await vi.advanceTimersByTimeAsync(3860); }); // t=4000 expiry (hovered) → grace
+      expect(screen.getByText('Pre-settle toast40')).toBeTruthy();
+      await act(async () => { await vi.advanceTimersByTimeAsync(500); }); // grace re-check: still held
+      expect(screen.getByText('Pre-settle toast40')).toBeTruthy();
+      // Pointermove OUTSIDE (post-settle) clears at the next grace check.
+      await act(async () => {
+        document.dispatchEvent(new MouseEvent('pointermove', { clientX: 500, clientY: 500, bubbles: true }));
+      });
+      await act(async () => { await vi.advanceTimersByTimeAsync(501); });
+      expect(screen.queryByText('Pre-settle toast40')).toBeNull();
+      expect(useFeedback.getState().toasts).toEqual([]);
+      // Leg F — round-40 #14 POINTERMOVE-AFTER-SETTLE leg: the settle
+      // samples are CONSUMED while the cursor is outside (advance 200ms
+      // past mount+settle first); ONLY a pointermove dispatched after
+      // the settle — no settle-sample rescue available — can record
+      // hover. Deleting the document pointermove handler dismisses at
+      // the t=4000 expiry despite the stationary inside cursor.
+      moveWindowPointer(500, 500);
+      act(() => { toast.success('After-settle toast40'); });
+      expect(screen.getByText('After-settle toast40')).toBeTruthy();
+      await act(async () => { await vi.advanceTimersByTimeAsync(200); }); // settle consumed, cursor outside
+      await act(async () => {
+        document.dispatchEvent(new MouseEvent('pointermove', { clientX: 50, clientY: 25, bubbles: true }));
+      });
+      await act(async () => { await vi.advanceTimersByTimeAsync(3800); }); // t=4000 expiry (hovered via pointermove) → grace
+      expect(screen.getByText('After-settle toast40')).toBeTruthy();
+      await act(async () => {
+        document.dispatchEvent(new MouseEvent('pointermove', { clientX: 500, clientY: 500, bubbles: true }));
+      });
+      await act(async () => { await vi.advanceTimersByTimeAsync(501); }); // next grace re-check dismisses
+      expect(screen.queryByText('After-settle toast40')).toBeNull();
+      expect(useFeedback.getState().toasts).toEqual([]);
+      // Leg G — round-40 #15 BANNER pointermove DISPATCH leg (banner
+      // twin of Leg F): settle consumed with the cursor outside, then a
+      // document pointermove INSIDE only (no mouseenter, no mousemove)
+      // records hover — expiry graces; a pointermove back outside
+      // clears at the next grace re-check.
+      cleanup();
+      render(<StatusBanner />);
+      moveWindowPointer(500, 500);
+      act(() => { toast.success('Banner move40'); });
+      expect(bannerEl()?.textContent).toContain('Banner move40');
+      await act(async () => { await vi.advanceTimersByTimeAsync(200); }); // settle consumed, cursor outside
+      await act(async () => {
+        document.dispatchEvent(new MouseEvent('pointermove', { clientX: 50, clientY: 25, bubbles: true }));
+      });
+      await act(async () => { await vi.advanceTimersByTimeAsync(2300); }); // t=2500 expiry (hovered) → grace
+      expect(bannerEl()?.textContent).toContain('Banner move40');
+      await act(async () => { await vi.advanceTimersByTimeAsync(500); }); // grace re-check: still held
+      expect(bannerEl()?.textContent).toContain('Banner move40');
+      await act(async () => {
+        document.dispatchEvent(new MouseEvent('pointermove', { clientX: 500, clientY: 500, bubbles: true }));
+      });
+      await act(async () => { await vi.advanceTimersByTimeAsync(501); }); // next grace re-check dismisses
+      expect(bannerEl()).toBeNull();
+      expect(useFeedback.getState().toasts).toEqual([]);
+      // Leg H — round-40 #15 BANNER replacement NO-POINTERMOVE leg
+      // (layout shift only): banner1 was mouseEntered (record true);
+      // the stub then shifts every banner's box AWAY (layout shift) and
+      // the successor REPLACES it — no pointermove/mousemove is
+      // dispatched after the shift, so only the replacement's
+      // mount/entrance-settle re-sample (against the shifted box) can
+      // clear the stale record. Deleting that re-sample pins the
+      // successor hovered forever and fails the expiry assert.
+      moveWindowPointer(50, 25);
+      act(() => { toast.success('Banner shift first40'); });
+      fireEvent.mouseEnter(bannerEl()!);
+      const shiftFirstId = useFeedback.getState().toasts[0].id;
+      bannerShifted.current = true; // layout shift: successor mounts shifted away
+      act(() => { toast.success('Banner shift second40'); });
+      expect(bannerEl()?.textContent).toContain('Banner shift second40');
+      const shiftSecondId = useFeedback.getState().toasts.find((t) => t.message === 'Banner shift second40')!.id;
+      await act(async () => { await vi.advanceTimersByTimeAsync(2499); });
+      expect(bannerEl()?.textContent).toContain('Banner shift second40');
+      await act(async () => { await vi.advanceTimersByTimeAsync(2); }); // STATUS_MS expiry dismisses (no forever pin)
+      expect(bannerEl()).toBeNull();
+      expect(useFeedback.getState().toasts.map((t) => t.id)).not.toContain(shiftSecondId);
+      await act(async () => { useFeedback.getState().dismiss(shiftFirstId); });
+      expect(useFeedback.getState().toasts).toEqual([]);
+      bannerShifted.current = false;
     } finally {
       HTMLElement.prototype.getBoundingClientRect = realRect;
       if (hadOwnElementFromPoint) {
@@ -466,6 +571,57 @@ describe('toasts and confirmations', () => {
     // Undo button — not stranded on <body>. (Wait briefly for the frame;
     // a missing recapture leaves activeElement on <body> and fails here.)
     await vi.waitFor(() => expect(document.activeElement).toBe(retryButton));
+    // Clear leg 1's kept toast + its Undo-failed error toast so the
+    // held leg's Undo lookup below is singular. The host keeps its OWN
+    // queue (store clears alone do not drain it — only dismissAt
+    // splices), so remount it against an emptied store.
+    await act(async () => { useFeedback.setState({ toasts: [] }); });
+    cleanup();
+    render(<FeedbackHost />);
+    expect(screen.queryByText('Deleted focused93')).toBeNull();
+
+    // Round-40 #8 HELD-GATE leg: the focus drop is OBSERVED while Undo
+    // sits DISABLED mid-flight (not only inside the synchronous
+    // pre-render window above). jsdom realities, probe-verified:
+    // `document.body.focus()` is a no-op (body is not focusable — focus
+    // stays on the button), and `blur()` on a DISABLED button is also a
+    // no-op, so the drop must land in the undo fn's synchronous window
+    // (undoingRef already true, React's disabled render not yet
+    // flushed) — exactly the browser's disable-drops-focus moment. The
+    // gate then HOLDS the flight: after the disabled render lands we
+    // assert the stranded-on-<body> + disabled state directly, reject,
+    // and require the rAF recapture to restore focus.
+    let releaseHeld!: () => void;
+    const heldGate = new Promise<void>((resolve) => { releaseHeld = resolve; });
+    let bodyFocusWasNoop = false;
+    let droppedWhileDisabling = false;
+    const heldUndo = vi.fn(async () => {
+      (document.body as HTMLElement).focus?.();
+      bodyFocusWasNoop = document.activeElement !== document.body;
+      (document.activeElement as HTMLElement | null)?.blur();
+      droppedWhileDisabling = document.activeElement === document.body;
+      await heldGate;
+      throw new Error('held focused undo exploded');
+    });
+    act(() => { toast.info('Deleted heldfocus40', heldUndo); });
+    const heldBtn = screen.getByRole('button', { name: 'Undo' }) as HTMLButtonElement;
+    await act(async () => { heldBtn.focus(); });
+    expect(document.activeElement).toBe(heldBtn);
+    await act(async () => { fireEvent.click(heldBtn); });
+    await act(async () => {});
+    expect(heldUndo).toHaveBeenCalledTimes(1);
+    expect(bodyFocusWasNoop).toBe(true); // jsdom body.focus() cannot drop focus — documented, not assumed
+    expect(droppedWhileDisabling).toBe(true);
+    const pendingHeldBtn = screen.getByRole('button', { name: 'Undoing…' }) as HTMLButtonElement;
+    expect(pendingHeldBtn.disabled).toBe(true);
+    // The drop is still in effect WHILE disabled mid-flight:
+    expect(document.activeElement).toBe(document.body);
+    await act(async () => { releaseHeld(); });
+    await act(async () => {});
+    expect(screen.getByText('Deleted heldfocus40')).toBeTruthy();
+    const heldRetryBtn = screen.getByRole('button', { name: 'Undo' }) as HTMLButtonElement;
+    expect(heldRetryBtn.disabled).toBe(false);
+    await vi.waitFor(() => expect(document.activeElement).toBe(heldRetryBtn));
   });
 
   it('round-38 slice93 #6: post-failure timer RE-ARM — a failed Undo re-arms the toast auto-dismiss (fake-time boundary), while the Undo-failed error toast runs its own longer timer', async () => {
@@ -579,6 +735,59 @@ describe('toasts and confirmations', () => {
     await act(async () => { fireEvent.keyDown(document, { key: 'Escape' }); });
     expect(await result).toBe(false);
     expect(screen.queryByRole('alertdialog')).toBeNull();
+  });
+
+  it('round-40 #17: token-keyed successor remount — same numeric id, different resolve token: Cancel refocused and backdrop-press record reset', async () => {
+    render(<FeedbackHost />);
+    const resolveFirst = vi.fn();
+    const resolveSecond = vi.fn();
+    // Seed ask #1 DIRECTLY in the store slot (foreign-seeded occupant).
+    await act(async () => {
+      useFeedback.setState({
+        confirm: { id: 40, title: 'Token first40?', confirmLabel: 'Yes token40', message: 'Panel body token40', resolve: resolveFirst } as never,
+      });
+    });
+    const dialog1 = screen.getByRole('alertdialog', { name: 'Token first40?' });
+    const cancelBtn1 = within(dialog1).getByRole('button', { name: 'Cancel' });
+    // Mount focuses Cancel (useModalFocus firstRef).
+    expect(document.activeElement).toBe(cancelBtn1);
+    const confirmBtn1 = within(dialog1).getByRole('button', { name: 'Yes token40' });
+    // Record a PANEL-origin press on instance #1 (backdropPressRef=false
+    // in that instance): a stale-instance successor would still carry
+    // it and refuse the bare backdrop click below.
+    fireEvent.pointerDown(within(dialog1).getByText('Panel body token40'));
+    // Move focus to the confirm button so the remount refocus is
+    // observable (a reconciled stale instance would keep it there).
+    await act(async () => { (confirmBtn1 as HTMLElement).focus(); });
+    expect(document.activeElement).toBe(confirmBtn1);
+    // Swap in a successor reusing the SAME numeric id with a DIFFERENT
+    // resolve token (and title).
+    await act(async () => {
+      useFeedback.setState({
+        confirm: { id: 40, title: 'Token second40?', confirmLabel: 'Yes token40', message: 'Panel body token40', resolve: resolveSecond } as never,
+      });
+    });
+    const dialog2 = screen.getByRole('alertdialog', { name: 'Token second40?' });
+    const cancelBtn2 = within(dialog2).getByRole('button', { name: 'Cancel' });
+    // REMOUNTED under the new token key: fresh Cancel node, refocused.
+    expect(cancelBtn2).not.toBe(cancelBtn1);
+    expect(document.activeElement).toBe(cancelBtn2);
+    // Backdrop-press record RESET by the remount: a bare backdrop click
+    // (no fresh press) reaches answer() and evicts the successor. On a
+    // stale instance the recorded panel-origin press (false) would
+    // swallow this click — dialog and slot would both survive.
+    // (The successor is foreign-seeded, so store answer() evicts it
+    // settling NOTHING — token-strict foreign eviction by design; the
+    // observable is the eviction itself, not a resolve call.)
+    const backdrop2 = dialog2.closest('.modal-backdrop') as HTMLElement;
+    expect(backdrop2).toBeTruthy();
+    await act(async () => { fireEvent.click(backdrop2); });
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(useFeedback.getState().confirm).toBeNull();
+    expect(resolveSecond).not.toHaveBeenCalled();
+    // The swapped-out first occupant was orphan-settled false by the
+    // store reset subscription, never confirmed true.
+    expect(resolveFirst).not.toHaveBeenCalledWith(true);
   });
 
   it('round-36 #16: backdrop-click CANCELS (resolves false) while panel click is stopPropagation-held (does not cancel/close)', async () => {
@@ -2209,6 +2418,97 @@ describe('Settings: backup & restore', () => {
     }
   });
 
+  it('round-40 #35: Download-missing CONCURRENCY CAP — many gated ids: at most 6 downloads in flight at once (worker pool, not unbounded Promise.all)', async () => {
+    await openApp();
+    await goto('Settings', /^Settings$/);
+    // 40 ids stand in for the ~10k a restored backup can list: the cap
+    // is structural (fixed pool), so 40 gated downloads prove it — an
+    // unbounded Promise.all mutant would start all 40 before the gate.
+    const ids = Array.from({ length: 40 }, (_, i) => `3800001${String(100 + i)}`);
+    let inFlight = 0;
+    let maxInFlight = 0;
+    let releaseGate!: () => void;
+    const gate = new Promise<void>((resolve) => { releaseGate = resolve; });
+    const { attempts, restoreReal } = await restoreWithMissingIds(ids, async () => {
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await gate;
+      inFlight -= 1;
+    });
+    try {
+      const missingBtn = await screen.findByRole('button', { name: 'Download missing (40)' }, { timeout: 10000 });
+      await act(async () => { useFeedback.setState({ toasts: [] }); });
+      await act(async () => { fireEvent.click(missingBtn); });
+      // Exactly the pool width started; the other 34 wait for a finish.
+      expect(attempts).toHaveLength(6);
+      expect(new Set(attempts).size).toBe(6);
+      expect(maxInFlight).toBe(6);
+      await act(async () => { releaseGate(); });
+      await waitFor(() => expect(useFeedback.getState().toasts.some((t) =>
+        t.tone === 'success' && t.message === 'Downloaded 40 wallpapers')).toBe(true));
+      // Every id attempted exactly once, and the cap held throughout.
+      expect(attempts).toHaveLength(40);
+      expect(new Set(attempts).size).toBe(40);
+      expect(maxInFlight).toBeLessThanOrEqual(6);
+      expect(screen.queryByRole('button', { name: /Download missing/ })).toBeNull();
+    } finally {
+      await restoreReal();
+    }
+  });
+
+  it('round-40 #35: Download-missing SAME-TICK double-activation — second click in the same tick starts NO second batch (live busy recheck)', async () => {
+    await openApp();
+    await goto('Settings', /^Settings$/);
+    let releaseGate!: () => void;
+    const gate = new Promise<void>((resolve) => { releaseGate = resolve; });
+    // Inline restore drive (not the shared helper): this leg follows
+    // the 40-id cap leg, and the helper's synchronous alertdialog
+    // lookup can race the async dialog mount in that cold ordering —
+    // wait for the dialog explicitly before answering it.
+    const realImportBackup = useAppStore.getState().importBackup;
+    const realDownload = useAppStore.getState().downloadWorkshopItem;
+    const attempts: string[] = [];
+    await act(async () => {
+      useAppStore.setState({
+        importBackup: async () => ({
+          settings: true, hotkeysSkipped: false, autostartSkipped: false, refreshFailures: [],
+          playlists: 0, favorites: 0, wallpapers: 0,
+          missingWorkshopIds: ['3800002001', '3800002002', '3800002003'],
+        } as never),
+        downloadWorkshopItem: async (id: string) => { attempts.push(id); await gate; },
+      });
+    });
+    const restoreReal = async () => {
+      await act(async () => {
+        useAppStore.setState({ importBackup: realImportBackup, downloadWorkshopItem: realDownload });
+      });
+    };
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Restore from backup/ })); });
+    const confirmDialog = await screen.findByRole('alertdialog', {}, { timeout: 10000 });
+    await act(async () => { fireEvent.click(within(confirmDialog).getByRole('button', { name: 'Restore' })); });
+    try {
+      const missingBtn = await screen.findByRole('button', { name: 'Download missing (3)' }, { timeout: 10000 });
+      await act(async () => { useFeedback.setState({ toasts: [] }); });
+      // Two activations back-to-back in ONE act/tick: the rendered
+      // `downloadingMissing` flag of the first render closure cannot
+      // have updated between them, so only the synchronous live-registry
+      // recheck (getSettingsBusyState) can stop the duplicate batch.
+      await act(async () => {
+        fireEvent.click(missingBtn);
+        fireEvent.click(missingBtn);
+      });
+      // One batch only: each id attempted exactly once (a duplicate
+      // batch would double every attempt).
+      expect(attempts).toEqual(['3800002001', '3800002002', '3800002003']);
+      await act(async () => { releaseGate(); });
+      await waitFor(() => expect(useFeedback.getState().toasts.some((t) =>
+        t.tone === 'success' && t.message === 'Downloaded 3 wallpapers')).toBe(true));
+      expect(attempts).toHaveLength(3);
+    } finally {
+      await restoreReal();
+    }
+  });
+
   it('round-35: Download-missing ALL-FAILED leg — the per-id error toast shows but NO success toast fires (done guard)', async () => {
     await openApp();
     await goto('Settings', /^Settings$/);
@@ -3425,6 +3725,37 @@ describe('status banner and photo timer', () => {
     expect(sidebar!.querySelector('[aria-label="Studio views"]')).toBeTruthy();
   });
 
+  it('round-40 #18: NON-ARRAY toasts (unreadable list) preserves shownId + the focus-held record — recovery reselects the same banner and recaptures focus', async () => {
+    render(<StatusBanner />);
+    const bannerEl = () => document.querySelector('.status-banner') as HTMLElement | null;
+    const closeBtn = () => document.querySelector('.status-banner-close') as HTMLButtonElement | null;
+    act(() => { toast.success('Unreadable keep40'); });
+    const keptToasts = useFeedback.getState().toasts;
+    const keptId = keptToasts[0].id;
+    expect(bannerEl()?.textContent).toContain('Unreadable keep40');
+    await act(async () => { closeBtn()!.focus(); });
+    expect(document.activeElement).toBe(closeBtn());
+    // Seed a NON-ARRAY toasts slot (foreign partial reset): the derived
+    // list reads empty (nothing renders), but the slot is UNREADABLE,
+    // not genuinely empty — selection/focus records must survive.
+    await act(async () => { useFeedback.setState({ toasts: 'not-an-array40' as never }); });
+    expect(bannerEl()).toBeNull();
+    // Restore the original array: the SAME toast is reselected (shownId
+    // preserved — a cleared selection would fall to the null/undo-only
+    // fallback and leave the slot empty) …
+    await act(async () => { useFeedback.setState({ toasts: keptToasts }); });
+    await vi.waitFor(() => expect(bannerEl()?.textContent).toContain('Unreadable keep40'));
+    expect(useFeedback.getState().toasts.map((t) => t.id)).toEqual([keptId]);
+    // …and focus is recaptured on its Close (the focus-held record also
+    // survived: had the unreadable stretch cleared it as an empty slot,
+    // the remount refocus would not fire and focus would strand on
+    // <body>).
+    await vi.waitFor(() => expect(document.activeElement).toBe(closeBtn()));
+    await act(async () => { fireEvent.click(closeBtn()!); });
+    expect(bannerEl()).toBeNull();
+    expect(useFeedback.getState().toasts).toEqual([]);
+  });
+
   it('round-36 #18: StatusBanner durations — plain 2500ms / error 8000ms / undo 4000ms (fake-timer boundary pins)', async () => {
     vi.useFakeTimers();
     render(<StatusBanner />);
@@ -3575,6 +3906,115 @@ describe('status banner and photo timer', () => {
     expect(bannerEl()).toBeNull();
     expect(useFeedback.getState().toasts.map((t) => t.id)).not.toContain(pendingId);
     expect(useFeedback.getState().toasts).toEqual([]);
+  });
+
+  it('round-40 #16: banner-undo failure refocus EACH-PATH isolation — (a) catch-rAF path alone (shown-effect path defeated), (b) shown-effect supersession path alone (rAF captured, not run)', async () => {
+    render(<StatusBanner />);
+    const bannerEl = () => document.querySelector('.status-banner') as HTMLElement | null;
+    const undoBtn = () => document.querySelector('.status-banner-undo') as HTMLButtonElement | null;
+    const closeBtn = () => document.querySelector('.status-banner-close') as HTMLButtonElement | null;
+    const realRaf = globalThis.requestAnimationFrame;
+    // ---- Leg (b) FIRST (cleaner ordering: rAF captured-not-run) ----
+    // Path (b) = the shown-effect supersession refocus (runs in the
+    // commit effect when the error banner replaces the undo banner,
+    // from the stranded-<body> state). Path (a) = the catch's rAF
+    // recapture. With rAF STUBBED to capture-not-run, (a) cannot focus
+    // anything — if (b) is deleted, focus stays on <body> at the
+    // synchronous post-flush assert and this leg fails. The captured
+    // callback assert proves (a) WAS armed (marker), so the leg also
+    // fails if (a) is deleted in its own right... no: (a)'s deletion is
+    // pinned by Leg (a) below; here the capture proves (a) had its
+    // chance and was withheld.
+    {
+      let rejectUndo!: (err: Error) => void;
+      const gateB = new Promise<void>((_resolve, reject) => { rejectUndo = reject; });
+      const flakyB = vi.fn(() => gateB);
+      act(() => { toast.info('Banner path-b undo40', flakyB); });
+      expect(bannerEl()?.textContent).toContain('Banner path-b undo40');
+      await act(async () => { undoBtn()!.focus(); });
+      expect(document.activeElement).toBe(undoBtn());
+      let capturedRaf: FrameRequestCallback | null = null;
+      globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+        capturedRaf = cb;
+        return 1;
+      }) as typeof globalThis.requestAnimationFrame;
+      try {
+        await act(async () => { fireEvent.click(undoBtn()!); });
+        expect(flakyB).toHaveBeenCalledTimes(1);
+        await act(async () => { rejectUndo(new Error('path-b exploded')); });
+        await act(async () => {});
+        expect(bannerEl()?.textContent).toContain('Undo failed');
+        expect(capturedRaf).not.toBeNull(); // (a) armed but withheld by the stub
+        // (b) alone focused the successor Close synchronously in the
+        // supersession effect — (a) has not run (captured, not invoked).
+        expect(document.activeElement).toBe(closeBtn());
+      } finally {
+        globalThis.requestAnimationFrame = realRaf;
+      }
+      // Cleanup: dismiss the error banner, then the resurfaced undo.
+      await act(async () => { fireEvent.click(closeBtn()!); });
+      expect(bannerEl()?.textContent).toContain('Banner path-b undo40');
+      await act(async () => { fireEvent.click(closeBtn()!); });
+      expect(bannerEl()).toBeNull();
+      expect(useFeedback.getState().toasts).toEqual([]);
+    }
+    // ---- Leg (a): catch-rAF path alone ----
+    // Path (b) is DEFEATED by parking focus on a surviving sentinel
+    // OUTSIDE the slot at supersession-commit time ((b) only fires
+    // from the stranded-<body> state), while the shared held-record is
+    // restored by a synthetic focusin inside the slot ((a)'s gate).
+    // After the flush we assert (b) did NOT focus (sentinel still
+    // active — marker), blur the sentinel to <body>, then invoke the
+    // captured rAF: only (a) can land focus on the successor Close.
+    {
+      let rejectUndo!: (err: Error) => void;
+      const gateA = new Promise<void>((_resolve, reject) => { rejectUndo = reject; });
+      const flakyA = vi.fn(() => gateA);
+      act(() => { toast.info('Banner path-a undo40', flakyA); });
+      expect(bannerEl()?.textContent).toContain('Banner path-a undo40');
+      await act(async () => { undoBtn()!.focus(); });
+      expect(document.activeElement).toBe(undoBtn());
+      let capturedRaf: FrameRequestCallback | null = null;
+      globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+        capturedRaf = cb;
+        return 1;
+      }) as typeof globalThis.requestAnimationFrame;
+      const sentinel = document.createElement('button');
+      sentinel.textContent = 'sentinel40';
+      document.body.appendChild(sentinel);
+      try {
+        await act(async () => { fireEvent.click(undoBtn()!); });
+        expect(flakyA).toHaveBeenCalledTimes(1);
+        // DURING the flight: focus a surviving outside sentinel (the
+        // real focusin clears the held-record), then restore the
+        // held-record with a synthetic focusin targeted INSIDE the
+        // slot — (a)'s gate re-arms while activeElement stays sentinel.
+        await act(async () => { sentinel.focus(); });
+        expect(document.activeElement).toBe(sentinel);
+        undoBtn()!.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+        expect(document.activeElement).toBe(sentinel);
+        await act(async () => { rejectUndo(new Error('path-a exploded')); });
+        await act(async () => {});
+        expect(bannerEl()?.textContent).toContain('Undo failed');
+        // Marker: (b) did NOT focus (commit-time activeElement was the
+        // sentinel, not <body>) and (a) is captured-not-run.
+        expect(document.activeElement).toBe(sentinel);
+        expect(capturedRaf).not.toBeNull();
+        // Now strand focus on <body> and run (a) alone.
+        await act(async () => { sentinel.blur(); });
+        expect(document.activeElement).toBe(document.body);
+        capturedRaf!(performance.now());
+        expect(document.activeElement).toBe(closeBtn());
+      } finally {
+        globalThis.requestAnimationFrame = realRaf;
+        sentinel.remove();
+      }
+      await act(async () => { fireEvent.click(closeBtn()!); });
+      expect(bannerEl()?.textContent).toContain('Banner path-a undo40');
+      await act(async () => { fireEvent.click(closeBtn()!); });
+      expect(bannerEl()).toBeNull();
+      expect(useFeedback.getState().toasts).toEqual([]);
+    }
   });
 
   it('round-38 slice93 #4: StatusBanner OVERLAP twin — blur while HOVERED stays paused, mouseLeave while FOCUSED stays paused (independent pause refs, grace-chain timing)', async () => {

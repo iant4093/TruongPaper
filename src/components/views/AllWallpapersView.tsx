@@ -452,6 +452,22 @@ export const AllWallpapersView: React.FC<{
   useEffect(() => {
     const insideDownloadCard = (target: EventTarget | null) =>
       target instanceof Element && !!target.closest?.('.wallpaper-card.is-downloading');
+    // Live card for an id (a captured element goes stale on remount):
+    // resolve it from the DOM before trusting the captured reference.
+    const liveCardForId = (id: string): Element | null => {
+      const escaped = id.replace(/["\\]/g, '\\$&');
+      return document.querySelector(`.wallpaper-card.is-downloading[data-workshop-id="${escaped}"], .wallpaper-card[data-workshop-id="${escaped}"], .wallpaper-card[data-wallpaper-id="${escaped}"]`);
+    };
+    // Remount seeding for shared in-flight ids (SteamWorkshopView parity):
+    // a flight begun on a previous mount lives in the shared in-flight
+    // set, but this instance's card map starts empty — seed each one's
+    // captured card from the live DOM so away tracking keys on its real
+    // card instead of ever falling back to "any card is inside".
+    for (const id of downloadInFlightRef.current) {
+      if (downloadCardElRef.current.get(id) != null) continue;
+      const live = liveCardForId(id);
+      if (live) downloadCardElRef.current.set(id, live);
+    }
     const clearIfOutside = (event: Event) => {
       // Reveal-scroll exemption: tabbing to a below-fold Cancel makes the
       // browser scroll its scroller to reveal the button — a scroll event
@@ -514,14 +530,29 @@ export const AllWallpapersView: React.FC<{
       if (card) {
         const cid = card.getAttribute('data-workshop-id') ?? card.getAttribute('data-wallpaper-id');
         if (cid === id) { downloadCardElRef.current.set(id, card); return true; }
+        // A different IDENTIFIED card is outside this flight — resolved
+        // event-target-first, before any capture fallback: for a shared
+        // flight begun on a previous mount this instance captured no card
+        // (its per-instance maps start empty), so the null fallback would
+        // read EVERY other card as inside this flight and poison its away
+        // record/recovery. Live-resolve this flight's own card now
+        // (seeding the capture for later events): present here, the event
+        // is in another card; absent, this flight's card is not on this
+        // surface at all — either way it is not inside this flight's card.
+        if (cid !== null) {
+          const live = liveCardForId(id);
+          if (live) downloadCardElRef.current.set(id, live);
+          return false;
+        }
+        // An ID-LESS card cannot be attributed to a flight: inside only
+        // under the null-initiation fallback (no card captured).
         return downloadCardElRef.current.get(id) == null;
       }
       // Stale captured element (virtualized remount): refresh from the
       // live card for this id before deciding.
       let cardEl = downloadCardElRef.current.get(id);
       if (cardEl && !cardEl.isConnected) {
-        const escaped = id.replace(/["\\]/g, '\\$&');
-        const live = document.querySelector(`.wallpaper-card[data-workshop-id="${escaped}"], .wallpaper-card[data-wallpaper-id="${escaped}"]`);
+        const live = liveCardForId(id);
         if (live) { downloadCardElRef.current.set(id, live); cardEl = live; }
       }
       return !!cardEl?.isConnected && cardEl.contains(target);
@@ -785,8 +816,17 @@ export const AllWallpapersView: React.FC<{
     // as inside this flight). A stale detached capture still enables the
     // live-resolution refresh in insideCardFor.
     const existing = downloadCardElRef.current.get(workshopId) ?? null;
+    // Only THIS card (or an id-less card) may be derived from the active
+    // element — a dispatched activation for this id while focus sits in
+    // ANOTHER card must not point this flight at that other card. When
+    // the capture is null (shared flight from a previous mount) or stale,
+    // live-resolve this flight's own card from the DOM (Steam parity).
+    const derivedId = derived?.getAttribute('data-workshop-id') ?? derived?.getAttribute('data-wallpaper-id') ?? null;
+    const derivedForThis = derived && (derivedId === workshopId || derivedId === null) ? derived : null;
+    const escaped = workshopId.replace(/["\\]/g, '\\$&');
+    const live = document.querySelector(`.wallpaper-card.is-downloading[data-workshop-id="${escaped}"], .wallpaper-card[data-workshop-id="${escaped}"], .wallpaper-card[data-wallpaper-id="${escaped}"]`);
     downloadCardElRef.current.set(workshopId,
-      existing?.isConnected ? existing : (derived ?? existing));
+      existing?.isConnected ? existing : (derivedForThis ?? live ?? existing));
     downloadAwayByIdRef.current.delete(workshopId);
     downloadInFlightRef.current.add(workshopId);
   }, []);

@@ -58,13 +58,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // its inline replaces is exactly `blend_bounded_wgsl(..,
         // Additive)` applied to the model shader (which carries only
         // the TP_BLEND_SRC_* constants).
-        let model3d = make_module(
-            "model3d_bounded.wgsl",
-            &truongpaper_renderer::blend_bounded_wgsl(
-                truongpaper_renderer::model3d::SHADER,
-                truongpaper_renderer::BlendMode::Additive,
-            ),
+        let model3d_bounded_src = truongpaper_renderer::blend_bounded_wgsl(
+            truongpaper_renderer::model3d::SHADER,
+            truongpaper_renderer::BlendMode::Additive,
         );
+        // The bounded rewrite must actually land (output != input):
+        // a silent no-op rewrite would validate the unbounded shader
+        // while production draws the bounded variant.
+        if model3d_bounded_src == truongpaper_renderer::model3d::SHADER {
+            return Err("bounded rewrite did not land for model3d".into());
+        }
+        let model3d = make_module("model3d_bounded.wgsl", &model3d_bounded_src);
         // Bounded-rewrite modules for every blend mode, created up
         // front (module indices kept for the pipeline loop below —
         // `make_module` mutably borrows `modules`, so it cannot be
@@ -77,19 +81,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             truongpaper_renderer::BlendMode::Multiply,
             truongpaper_renderer::BlendMode::Screen,
         ] {
+            // Assert the bounded rewrite landed (output != input) for
+            // both variants: a no-op rewrite must fail the smoke, not
+            // silently validate the unbounded shader instead.
+            let composite_bounded_src = truongpaper_renderer::blend_bounded_wgsl(
+                truongpaper_renderer::scene_renderer::SCENE_COMPOSITE_WGSL,
+                blend,
+            );
+            if composite_bounded_src == truongpaper_renderer::scene_renderer::SCENE_COMPOSITE_WGSL {
+                return Err(
+                    format!("bounded rewrite did not land for scene_composite {blend:?}").into(),
+                );
+            }
             let composite_bounded = make_module(
                 &format!("scene_composite_bounded_{blend:?}"),
-                &truongpaper_renderer::blend_bounded_wgsl(
-                    truongpaper_renderer::scene_renderer::SCENE_COMPOSITE_WGSL,
-                    blend,
-                ),
+                &composite_bounded_src,
             );
+            let particle_bounded_src = truongpaper_renderer::blend_bounded_wgsl(
+                truongpaper_renderer::scene_renderer::SCENE_PARTICLE_WGSL,
+                blend,
+            );
+            if particle_bounded_src == truongpaper_renderer::scene_renderer::SCENE_PARTICLE_WGSL {
+                return Err(
+                    format!("bounded rewrite did not land for scene_particle {blend:?}").into(),
+                );
+            }
             let particle_bounded = make_module(
                 &format!("scene_particle_bounded_{blend:?}"),
-                &truongpaper_renderer::blend_bounded_wgsl(
-                    truongpaper_renderer::scene_renderer::SCENE_PARTICLE_WGSL,
-                    blend,
-                ),
+                &particle_bounded_src,
             );
             bounded_blends.push((blend, composite_bounded, particle_bounded));
         }
@@ -281,6 +300,58 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             attributes: MODEL_ATTRS,
         };
 
+        // Production layouts/formats for the compositor-family passes
+        // (imported entry helpers from the renderer, matching
+        // `CompositorPipeline::new` / `build_bloom` /
+        // `ensure_refract_pipeline`): building these with auto layouts
+        // at Rgba8 left the production bind-group shapes, HDR target
+        // format and per-stage blends unvalidated.
+        let blur_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("blur_bgl"),
+            entries: &truongpaper_renderer::blur_bind_group_layout_entries(),
+        });
+        let blur_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("blur_pipeline_layout"),
+            bind_group_layouts: &[&blur_bgl],
+            push_constant_ranges: &[],
+        });
+        let compositor_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("compositor_bgl"),
+            entries: &truongpaper_renderer::compositor_bind_group_layout_entries(),
+        });
+        let comp_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("compositor_pipeline_layout"),
+            bind_group_layouts: &[&compositor_bgl],
+            push_constant_ranges: &[],
+        });
+        let bloom_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("scene_bloom_bgl"),
+            entries: &truongpaper_renderer::bloom_bind_group_layout_entries(),
+        });
+        let bloom_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("scene_bloom_layout"),
+                bind_group_layouts: &[&bloom_bgl],
+                push_constant_ranges: &[],
+            });
+        let refract_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("scene_particle_refract_bgl"),
+            entries: &truongpaper_renderer::particle_refract_bind_group_layout_entries(),
+        });
+        let refract_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("scene_particle_refract_layout"),
+                bind_group_layouts: &[&simple_layout, &refract_bgl],
+                push_constant_ranges: &[],
+            });
+        // Production target formats: blur ping-pong targets are
+        // Rgba8UnormSrgb, the compositor draws to the surface format
+        // (Rgba8UnormSrgb standing in here), and the scene/bloom/
+        // refract targets are HDR (Rgba16Float).
+        const BLUR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+        const SURFACE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+        const HDR_FORMAT: wgpu::TextureFormat = truongpaper_renderer::scene_renderer::HDR_FORMAT;
+
         let mut pipelines: Vec<wgpu::RenderPipeline> = Vec::new();
         let mut build = |label: String,
                          module: &wgpu::ShaderModule,
@@ -289,7 +360,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                          buffers: &[wgpu::VertexBufferLayout],
                          layout: Option<&wgpu::PipelineLayout>,
                          blend: Option<wgpu::BlendState>,
-                         depth_stencil: Option<wgpu::DepthStencilState>| {
+                         depth_stencil: Option<wgpu::DepthStencilState>,
+                         format: wgpu::TextureFormat,
+                         primitive: wgpu::PrimitiveState| {
             pipelines.push(
                 device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                     label: Some(&label),
@@ -304,13 +377,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         module,
                         entry_point: Some(fragment),
                         targets: &[Some(wgpu::ColorTargetState {
-                            format: TARGET,
+                            format,
                             blend,
                             write_mask: wgpu::ColorWrites::ALL,
                         })],
                         compilation_options: wgpu::PipelineCompilationOptions::default(),
                     }),
-                    primitive: wgpu::PrimitiveState::default(),
+                    primitive,
                     depth_stencil,
                     multisample: wgpu::MultisampleState::default(),
                     multiview: None,
@@ -324,9 +397,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "vs_main",
             "fs_downsample",
             &[],
+            Some(&blur_pipeline_layout),
             None,
             None,
-            None,
+            BLUR_FORMAT,
+            wgpu::PrimitiveState::default(),
         );
         build(
             "kawase fs_upsample".into(),
@@ -334,9 +409,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "vs_main",
             "fs_upsample",
             &[],
+            Some(&blur_pipeline_layout),
             None,
             None,
-            None,
+            BLUR_FORMAT,
+            wgpu::PrimitiveState::default(),
         );
         build(
             "compositor".into(),
@@ -344,15 +421,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "vs_main",
             "fs_main",
             &[],
+            Some(&comp_pipeline_layout),
             None,
             None,
-            None,
+            SURFACE_FORMAT,
+            wgpu::PrimitiveState::default(),
         );
-        for stage in [
-            "fs_threshold_downsample",
-            "fs_downsample_blur",
-            "fs_blur",
-            "fs_combine",
+        // Bloom stages carry their plan blends (Normal replace for the
+        // threshold/blur stages, Additive for the combine) on HDR.
+        for (stage, stage_blend) in [
+            (
+                "fs_threshold_downsample",
+                truongpaper_renderer::BlendMode::Normal,
+            ),
+            (
+                "fs_downsample_blur",
+                truongpaper_renderer::BlendMode::Normal,
+            ),
+            ("fs_blur", truongpaper_renderer::BlendMode::Normal),
+            ("fs_combine", truongpaper_renderer::BlendMode::Additive),
         ] {
             build(
                 format!("bloom {stage}"),
@@ -360,9 +447,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "vs_main",
                 stage,
                 &[],
+                Some(&bloom_pipeline_layout),
+                stage_blend.to_wgpu_blend(),
                 None,
-                None,
-                None,
+                HDR_FORMAT,
+                wgpu::PrimitiveState::default(),
             );
         }
         build(
@@ -371,9 +460,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "vs_main",
             "fs_main",
             &[particle_layout.clone()],
+            Some(&refract_pipeline_layout),
+            // Production refract blend: the refracted colour already
+            // carries the scene alpha — keep destination alpha.
+            Some(wgpu::BlendState {
+                color: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::SrcAlpha,
+                    dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                    operation: wgpu::BlendOperation::Add,
+                },
+                alpha: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::Zero,
+                    dst_factor: wgpu::BlendFactor::One,
+                    operation: wgpu::BlendOperation::Add,
+                },
+            }),
             None,
-            None,
-            None,
+            HDR_FORMAT,
+            wgpu::PrimitiveState::default(),
         );
         // Bounded rewrites with explicit production layouts: every
         // blend mode's `blend_bounded_wgsl` variant of the composite
@@ -393,6 +497,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Some(&simple_pipeline_layout),
                 blend.to_wgpu_blend(),
                 None,
+                HDR_FORMAT,
+                wgpu::PrimitiveState::default(),
             );
             build(
                 format!("scene_particle bounded {blend:?}"),
@@ -403,6 +509,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Some(&simple_pipeline_layout),
                 blend.to_wgpu_blend(),
                 None,
+                HDR_FORMAT,
+                wgpu::PrimitiveState::default(),
             );
         }
         // Scene composite `fs_layer_color`: production builds this from
@@ -417,6 +525,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Some(&layer_color_layout),
             truongpaper_renderer::BlendMode::Normal.to_wgpu_blend(),
             None,
+            HDR_FORMAT,
+            wgpu::PrimitiveState::default(),
         );
         // Photo overlay caption strip (production `PhotoOverlay::new`
         // entries + alpha blending).
@@ -429,25 +539,52 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Some(&overlay_pipeline_layout),
             Some(wgpu::BlendState::ALPHA_BLENDING),
             None,
+            TARGET,
+            wgpu::PrimitiveState::default(),
         );
         // Model3d (production `ensure_pipeline`: bounded variant
-        // module, explicit BGL, additive blend, depth32 attachment).
-        build(
-            "model3d".into(),
-            &modules[model3d].1,
-            "vs_main",
-            "fs_main",
-            &[model_layout.clone()],
-            Some(&model_pipeline_layout),
-            truongpaper_renderer::BlendMode::Additive.to_wgpu_blend(),
-            Some(wgpu::DepthStencilState {
-                format: truongpaper_renderer::model3d::DEPTH_FORMAT,
-                depth_write_enabled: true,
-                depth_compare: wgpu::CompareFunction::LessEqual,
-                stencil: wgpu::StencilState::default(),
-                bias: Default::default(),
-            }),
-        );
+        // module, explicit BGL, additive OVER blend — colour
+        // SrcAlpha/One with the alpha channel OVER, not
+        // `BlendMode::Additive`'s SrcAlpha/One alpha — HDR target
+        // format, depth32 attachment, and the production front-face /
+        // cull state: baseline unmirrored is CW front face with back
+        // culling, mirrored flips to CCW).
+        let model_additive_blend = Some(wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::SrcAlpha,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent::OVER,
+        });
+        for (label, front_face) in [
+            ("model3d", wgpu::FrontFace::Cw),
+            ("model3d mirrored", wgpu::FrontFace::Ccw),
+        ] {
+            build(
+                label.into(),
+                &modules[model3d].1,
+                "vs_main",
+                "fs_main",
+                &[model_layout.clone()],
+                Some(&model_pipeline_layout),
+                model_additive_blend,
+                Some(wgpu::DepthStencilState {
+                    format: truongpaper_renderer::model3d::DEPTH_FORMAT,
+                    depth_write_enabled: true,
+                    depth_compare: wgpu::CompareFunction::LessEqual,
+                    stencil: wgpu::StencilState::default(),
+                    bias: Default::default(),
+                }),
+                HDR_FORMAT,
+                wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    front_face,
+                    cull_mode: Some(wgpu::Face::Back),
+                    ..Default::default()
+                },
+            );
+        }
         drop(pipelines);
 
         // Compilation info per module: any error-severity message fails.

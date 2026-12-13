@@ -231,6 +231,8 @@ export interface MonitorInfo {
   activeWallpaperId: string | null;
   /** Per-display output volume 0..1 (multiplies the wallpaper's own volume); omitted = 1. */
   volume?: number;
+  /** Routed span-source monitor id while spanning (backend evidence); omitted otherwise. */
+  spanSourceId?: string;
 }
 
 export interface PlaybackPauseChanged {

@@ -458,6 +458,13 @@
       && Object.is(payloadOwnValue(c, key), payloadOwnValue(payload, key))));
   };
   const deliveredMatches = (listener, name, fn, payload) => {
+    // Whole-body guard (round-40), mirroring `watcherReplayMatches`
+    // below: a throwing accessor reached via `payloadCoveredBy` (or
+    // the entry walk itself) must read as "not covered" so delivery
+    // proceeds — unguarded, it escaped the watcher tick after the
+    // tick had already advanced its last-seen state, and the payload
+    // was never delivered on any later tick either.
+    try {
     const entries = deliveredEntries(listener, name, fn);
     if (!entries || !entries.length) return false;
     // `setPaused` boolean payloads dedupe generation-keyed (round-38):
@@ -494,6 +501,9 @@
     // sound only for merged property deltas.
     if (name === 'applyGeneralProperties') return false;
     return payloadCoveredBy(payload, entries.map((e) => e.payload));
+    } catch (err) {
+      return false;
+    }
   };
   // Whether this fn+payload was recorded *after* `sinceSeq` — i.e. during the
   // dispatch currently in progress, not by an earlier dispatch that happens

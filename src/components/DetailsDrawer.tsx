@@ -11,8 +11,100 @@ import { WALLPAPER_TYPE_LABEL, formatBytes, photoPreviewSrc, plural, wallpaperPr
 import { PhotoSourceSettings, PlaylistDetails } from './SourceDetails';
 import { ensureApplicationTrusted } from './applicationTrust';
 import { anyModalOpenInDom, beginWallpaperFavorite, beginWallpaperRemoving, endWallpaperFavorite, endWallpaperRemoving, useAnyModalOpen, useWallpaperFavoritePending } from './WallpaperCard';
-import type { WallpaperSource } from '../types/ipc';
+import type { PhotoItem, WallpaperSource } from '../types/ipc';
 import type { StudioTab } from '../App';
+import { isSpanEligibleMonitor, routedSpanPhoto, spanSourceMonitor } from './views/MonitorsView';
+import { isWorkshopPreviewApplyInFlight } from './WorkshopPreviewModal';
+
+/** Guarded error text for the Remove catch: a throwing `message` getter
+ *  or throwing toString must not escape the catch (skipping the
+ *  post-row-deletion handling and its toast). Empty extracted text
+ *  falls back so the info/error toast always lands with words. */
+const safeErrorText = (err: unknown): string => {
+  try {
+    if (err instanceof Error) {
+      try {
+        const message: unknown = err.message;
+        if (typeof message === 'string' && message !== '') return message;
+      } catch { /* fall through to String(err) */ }
+    }
+  } catch { /* fall through to String(err) */ }
+  try {
+    const text = String(err);
+    if (typeof text === 'string' && text !== '') return text;
+  } catch { /* generic fallback below */ }
+  return 'Unknown error';
+};
+
+/** Shared apply-in-flight registry for THIS drawer, keyed by wallpaper
+ *  id (the WallpaperCard favorite/removing registry pattern): a drawer
+ *  apply started by an instance that has since unmounted (selection
+ *  switch mid-flight) still marks the wallpaper while its flight runs,
+ *  so a remounted drawer's Remove must see it — the instance-local
+ *  `applying` state alone resets on remount and the race check missed
+ *  the still-running apply. */
+const drawerApplyingSnapshot = new Set<string>();
+const beginDrawerApply = (wallpaperId: string): void => { drawerApplyingSnapshot.add(wallpaperId); };
+const endDrawerApply = (wallpaperId: string): void => { drawerApplyingSnapshot.delete(wallpaperId); };
+const isDrawerApplyInFlight = (wallpaperId: string): boolean => drawerApplyingSnapshot.has(wallpaperId);
+
+/** Any apply in flight for this wallpaper, across surfaces: this drawer's
+ *  shared registry, a store-level applying marker when the store exposes
+ *  one (guarded reads; absent fields read false), and the Workshop
+ *  preview modal's apply flight for the same workshop id. */
+const isApplyInFlightForWallpaper = (wallpaperId: string, workshopId?: string): boolean => {
+  try { if (isDrawerApplyInFlight(wallpaperId)) return true; } catch { /* keep checking */ }
+  try {
+    const state = useAppStore.getState() as unknown as Record<string, unknown>;
+    const byIdField: unknown = state.applyingByWallpaperId;
+    if (byIdField instanceof Set && byIdField.has(wallpaperId)) return true;
+    if (Array.isArray(byIdField) && byIdField.includes(wallpaperId)) return true;
+    if (byIdField && typeof byIdField === 'object' && (byIdField as Record<string, unknown>)[wallpaperId]) return true;
+    if (state.applyingWallpaperId === wallpaperId) return true;
+  } catch { /* unreadable store: registry checks above/below stand */ }
+  try { if (workshopId && isWorkshopPreviewApplyInFlight(workshopId)) return true; } catch { /* guarded */ }
+  return false;
+};
+
+/** The photo a display actually DRAWS, span-routed (PlaybackBar
+ *  `drawnPlaybackFor` parity): in span mode the routed span source's
+ *  entry (unless this display is pinned to its own native runtime),
+ *  with the routedSpanPhoto fallback for a photo keyed by its
+ *  apply-target carrier. The drawer's own-entry-only lookup missed a
+ *  routed photo and fell through to the unused queue's head — a wrong
+ *  picture labelled "Current photo". */
+const drawnPhotoForMonitor = (
+  state: ReturnType<typeof useAppStore.getState>,
+  monitorId: string | undefined,
+) => {
+  try {
+    if (!monitorId || !Array.isArray(state.monitors)) return null;
+    const monitor = state.monitors.find((m) => { try { return !!m && m.monitorId === monitorId; } catch { return false; } });
+    if (!monitor) return null;
+    let drawn = monitor;
+    let drawsSpan = false;
+    if (state.settings?.multiMonitorMode === 'span') {
+      const spanSource = spanSourceMonitor(state.monitors, state.wallpapers, state.photoStatus, state.settings?.multiMonitorMode === 'span');
+      if (spanSource) {
+        if (spanSource.monitorId === monitor.monitorId) {
+          drawn = spanSource;
+          drawsSpan = true;
+        } else {
+          const ownItem = currentWallpaperForMonitor(monitor, state.wallpapers, state.photoStatus).wallpaper;
+          const pinnedNative = !!ownItem && (ownItem.type === 'video' || ownItem.type === 'web' || ownItem.type === 'application');
+          if (!pinnedNative && isSpanEligibleMonitor(spanSource, state.monitors, state.wallpapers, state.photoStatus)) {
+            drawn = spanSource;
+            drawsSpan = true;
+          }
+        }
+      }
+    }
+    const resolved = currentWallpaperForMonitor(drawn, state.wallpapers, state.photoStatus);
+    if (resolved.photo) return resolved.photo;
+    if (drawsSpan && !resolved.wallpaper) return routedSpanPhoto(drawn, state.monitors, state.wallpapers, state.photoStatus);
+    return null;
+  } catch { return null; }
+};
 
 /** The details drawer content for the selected wallpaper or the Photography source. */
 export const DetailsDrawer: React.FC<{
@@ -39,8 +131,11 @@ export const DetailsDrawer: React.FC<{
   }));
   const photoPreview = useAppStore((s) => {
     const m = s.monitors.find((x) => x.monitorId === s.selectedMonitorId) ?? s.monitors[0];
-    const { photo } = currentWallpaperForMonitor(m, s.wallpapers, s.photoStatus);
-    return photoPreviewSrc(photo ?? s.photoStatus?.unusedQueue[0]);
+    // Span-routed drawn photo first (see drawnPhotoForMonitor); the
+    // unused queue head is only the nothing-drawn-yet preview fallback.
+    let queued: PhotoItem | undefined;
+    try { queued = s.photoStatus?.unusedQueue?.[0]; } catch { queued = undefined; }
+    return photoPreviewSrc(drawnPhotoForMonitor(s, m?.monitorId) ?? queued);
   });
   const diagnostics = useAppStore((s) => (selected ? s.diagnosticsByWallpaper[selected.wallpaperId] : undefined));
   const applyMonitorSource = useAppStore((s) => s.applyMonitorSource);
@@ -460,6 +555,11 @@ export const DetailsDrawer: React.FC<{
   const apply = async () => {
     if (!monitor.id || current || applying || removingRef.current) return;
     applyContextRef.current = { key: selectionKey, monitorId: monitor.id };
+    // Shared registry (see isApplyInFlightForWallpaper): a Remove started
+    // from a remounted drawer instance must see this flight even after
+    // this instance's local `applying` state is gone.
+    const applyingWallpaperId = selected?.wallpaperId;
+    if (applyingWallpaperId) beginDrawerApply(applyingWallpaperId);
     setApplying(true);
     try {
       if (selected?.type === 'application' && !await ensureApplicationTrusted(selected)) {
@@ -472,10 +572,14 @@ export const DetailsDrawer: React.FC<{
       await applyMonitorSource(monitor.id, source);
       toast.success(`Now showing ${title}`);
     } catch (err) { toast.error(err, `Could not set ${title}`); }
-    finally { setApplying(false); }
+    finally {
+      if (applyingWallpaperId) endDrawerApply(applyingWallpaperId);
+      setApplying(false);
+    }
   };
   const remove = async () => {
-    if (!selected || removingRef.current || favPendingRenderRef.current || applyingRenderRef.current) return;
+    if (!selected || removingRef.current || favPendingRenderRef.current || applyingRenderRef.current
+      || isApplyInFlightForWallpaper(selected.wallpaperId, selected.workshopId)) return;
     const capturedWallpaperId = selected.wallpaperId;
     // Selection at remove start: the delete's own scrub clears
     // selectedWallpaperId BEFORE the success check below, so the close
@@ -519,7 +623,10 @@ export const DetailsDrawer: React.FC<{
       if (favPendingRenderRef.current) { removeOutcomeRef.current = 'cancel'; return; }
       // An apply may have started while the confirm was open: removing then
       // would race it and produce contradictory Removed/Now-showing toasts.
-      if (applyingRenderRef.current) { removeOutcomeRef.current = 'cancel'; return; }
+      // Check the shared/card apply-in-flight registry too, not only this
+      // instance's local applying flag (an apply from another surface, or
+      // a previous drawer instance, leaves the local flag false).
+      if (applyingRenderRef.current || isApplyInFlightForWallpaper(capturedWallpaperId, selected.workshopId)) { removeOutcomeRef.current = 'cancel'; return; }
       removeOutcomeRef.current = 'failure';
       await deleteWallpaper(capturedWallpaperId);
       removeOutcomeRef.current = 'success';
@@ -543,7 +650,7 @@ export const DetailsDrawer: React.FC<{
       // a plain "Could not remove" would mislead and strand the outcome
       // as failure. Row-gone in the store is the other proof (the store
       // scrubs only on a confirmed post-row deletion).
-      const message = err instanceof Error ? err.message : String(err);
+      const message = safeErrorText(err);
       let rowGone = false;
       try { rowGone = !useAppStore.getState().wallpapers.some((w) => w.wallpaperId === capturedWallpaperId); }
       catch { rowGone = false; }

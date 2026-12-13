@@ -39,7 +39,10 @@ beforeEach(() => {
   saveMock.mockReset();
   saveMock.mockImplementation(defaultSave);
   useAppStore.setState(initial, true);
-  useFeedback.setState({ toasts: [] });
+  // Round-40 #41: confirm + confirmQueue reset too (mirrors the
+  // improvements/views/libraryDownloads harness resets) — a queued
+  // confirm left by a prior test would orphan-promote into the next.
+  useFeedback.setState({ toasts: [], confirm: null, confirmQueue: [] });
 });
 afterEach(() => cleanup());
 

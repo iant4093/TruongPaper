@@ -25,6 +25,11 @@ type Script = {
   // Round-28 #7: when true, application_set_trusted rejects like the
   // backend's atomic fingerprint-mismatch refusal.
   setTrustedRejects?: boolean;
+  // Round-40 #39: when set, application_set_trusted RESOLVES returning
+  // this string (the fingerprint it claims to have trusted) instead of
+  // the default null — the helper must re-verify it against the
+  // prompt-time fingerprint before running.
+  setTrustedReturn?: string;
   // Round-32: when true, the application_is_trusted READ itself rejects
   // (backend down) — for the initial-read propagation leg.
   isTrustedRejects?: boolean;
@@ -34,7 +39,7 @@ type Script = {
   rejectTrustedReads?: number[];
 };
 
-function scriptBackend({ trusted, fingerprints, setTrustedRejects, isTrustedRejects, rejectTrustedReads }: Script) {
+function scriptBackend({ trusted, fingerprints, setTrustedRejects, setTrustedReturn, isTrustedRejects, rejectTrustedReads }: Script) {
   let trustedIdx = 0;
   let trustedReadCount = 0;
   let fpIdx = 0;
@@ -56,7 +61,7 @@ function scriptBackend({ trusted, fingerprints, setTrustedRejects, isTrustedReje
     }
     if (cmd === 'application_set_trusted') {
       if (setTrustedRejects) throw new Error('The Application executable changed since it was reviewed; refusing to trust it');
-      return null;
+      return setTrustedReturn ?? null;
     }
     throw new Error(`unexpected command ${cmd}`);
   });
@@ -442,6 +447,88 @@ describe('applicationTrust (round-27 #20)', () => {
     confirmMock.mockResolvedValue(false);
     await expect(ensureApplicationTrusted(app('workshop:app-declined'))).resolves.toBe(false);
     expect(countCmd(calls, 'application_set_trusted')).toBe(0);
+  });
+
+  it('round-40 #38: CANONICAL parity — type " Application " (padded/cased) does NOT short-circuit: it prompts and records trust like the exact spelling', async () => {
+    // ensureApplicationTrusted's non-Application short-circuit must use
+    // the same canonical classifier as the store's park gate
+    // (isApplicationWallpaperType: Rust-trim + ASCII-fold): the backend
+    // accepts " Application " as an Application, so an exact
+    // `type !== 'application'` check would resolve TRUE (may run!)
+    // with no prompt and no trust write for those spellings.
+    const calls = scriptBackend({ trusted: [false, false, true], fingerprints: ['fp-canonical38'] });
+    confirmMock.mockResolvedValue(true);
+    await expect(ensureApplicationTrusted({ wallpaperId: 'workshop:app-canonical38', title: 'Canonical App38', type: ' Application ' as never })).resolves.toBe(true);
+    expect(confirmMock).toHaveBeenCalledTimes(1);
+    expect(confirmMock).toHaveBeenCalledWith(
+      'Run “Canonical App38”?',
+      'Trust and run',
+      expect.stringContaining('This Application wallpaper is a program'),
+    );
+    expect(calls.find(([c]) => c === 'application_set_trusted')?.[1]).toEqual({
+      wallpaperId: 'workshop:app-canonical38', expectedFingerprint: 'fp-canonical38',
+    });
+    expect(countCmd(calls, 'application_is_trusted')).toBe(3);
+  });
+
+  it('round-40 #39: set_trusted RETURNS a different fingerprint → abort false (no re-read, no final verdict — returned mismatch decides)', async () => {
+    // The write resolves Ok but returns a fingerprint that is NOT the
+    // prompt-time one: refusing to run is the only safe verdict, and it
+    // must come from the RETURNED mismatch alone (before any
+    // current-fingerprint re-read or final is_trusted verdict).
+    const calls = scriptBackend({
+      trusted: [false, false, true],
+      fingerprints: ['fp-reviewed39'],
+      setTrustedReturn: 'fp-other39',
+    });
+    confirmMock.mockResolvedValue(true);
+    await expect(ensureApplicationTrusted(app('workshop:app-returned-mismatch39'))).resolves.toBe(false);
+    expect(countCmd(calls, 'application_set_trusted')).toBe(1);
+    expect(countCmd(calls, 'application_is_trusted')).toBe(2); // initial + recheck only: no final verdict
+    expect(countCmd(calls, 'application_fingerprint')).toBe(1); // prompt capture only: no post-write re-read
+  });
+
+  it('round-40 #39 twin: set_trusted returns the prompt fingerprint PADDED → trim-match proceeds (re-read + verdict consumed, resolves true)', async () => {
+    // fingerprintMatches trims both sides: a returned value differing
+    // only by surrounding whitespace is still the reviewed bytes, so
+    // the flow proceeds to the re-read + final verdict like the null
+    // return. A strict-equality return check would abort false here.
+    const calls = scriptBackend({
+      trusted: [false, false, true],
+      fingerprints: ['fp-reviewed39twin'],
+      setTrustedReturn: '  fp-reviewed39twin  ',
+    });
+    confirmMock.mockResolvedValue(true);
+    await expect(ensureApplicationTrusted(app('workshop:app-returned-padded39'))).resolves.toBe(true);
+    expect(countCmd(calls, 'application_is_trusted')).toBe(3); // final verdict consumed
+    expect(countCmd(calls, 'application_fingerprint')).toBe(2); // prompt capture + post-write re-read
+  });
+
+  it('round-40 #40: dedup keys on ID alone — same id with DIFFERENT titles still shares one flight (first title prompts)', async () => {
+    // Twin of the same-title dedup leg (round-30 #16 covers different
+    // ids / same title): here the ID matches but the caller-held objects
+    // carry different titles (stale list vs fresh detail). Dedup must
+    // key on the id only — one prompt (the FIRST caller's title), one
+    // write, both callers resolving together.
+    const calls = scriptBackend({ trusted: [false, false, true], fingerprints: ['fp-sameid40'] });
+    let resolveConfirm!: (ok: boolean) => void;
+    confirmMock.mockImplementation(() => new Promise<boolean>((resolve) => { resolveConfirm = resolve; }));
+    const first = ensureApplicationTrusted({ wallpaperId: 'workshop:app-sameid40', title: 'First Title40', type: 'application' });
+    const second = ensureApplicationTrusted({ wallpaperId: 'workshop:app-sameid40', title: 'Second Title40', type: 'application' });
+    expect(second).toBe(first);
+    await vi.waitFor(() => expect(confirmMock).toHaveBeenCalledTimes(1));
+    expect(confirmMock).toHaveBeenCalledWith(
+      'Run “First Title40”?',
+      'Trust and run',
+      expect.stringContaining('This Application wallpaper is a program'),
+    );
+    resolveConfirm(true);
+    await expect(first).resolves.toBe(true);
+    await expect(second).resolves.toBe(true);
+    expect(countCmd(calls, 'application_set_trusted')).toBe(1);
+    expect(calls.find(([c]) => c === 'application_set_trusted')?.[1]).toEqual({
+      wallpaperId: 'workshop:app-sameid40', expectedFingerprint: 'fp-sameid40',
+    });
   });
 
   it('non-Application wallpapers short-circuit true with no IPC at all', async () => {

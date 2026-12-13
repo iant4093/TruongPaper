@@ -225,27 +225,6 @@ const noteKnownConfirmToken = (token: object | undefined, id: number): void => {
   if (token && rawResolversByToken.has(token)) knownUnsettledConfirmTokens.set(token, id);
 };
 
-/** Orphan-settle every known token in `knownSnapshot` that is absent from
- *  `presentTokens` (strict WeakMap tokens of the entries a publish/subscription
- *  snapshot actually kept) as `false`: any token removed from the queue without
- *  an answer is settled by the very publish that removed it, so no ask hangs.
- *  Pinned tokens (a publish still in flight on an ancestor stack frame) and
- *  explicit exclusions are skipped — their own publish path settles them. A
- *  token whose resolver is already gone is dropped from the set instead. */
-const settleKnownConfirmTokensAbsent = (
-  presentTokens: ReadonlySet<object>,
-  knownSnapshot: Iterable<object>,
-  exclude?: ReadonlySet<object>,
-): void => {
-  for (const token of knownSnapshot) {
-    try {
-      if (presentTokens.has(token) || exclude?.has(token) || pinnedConfirmTokens.has(token)) continue;
-      if (!knownUnsettledConfirmTokens.has(token)) continue;
-      if (!settleConfirmByToken(token, false)) knownUnsettledConfirmTokens.delete(token);
-    } catch { /* per-token isolation: keep settling the rest */ }
-  }
-};
-
 /** Non-array toasts (external partial reset) read as an empty list. */
 const safeToastsOf = (state: FeedbackState): Toast[] => {
   try { return Array.isArray(state.toasts) ? state.toasts : []; }
@@ -496,6 +475,32 @@ const settleKnownConfirmTokensAbsentFromCurrentState = (exclude?: ReadonlySet<ob
   }
 };
 
+/** Settle ONLY the collected candidate tokens (a publish's incomplete-snapshot
+ *  suffix, gathered INSIDE the updater) — and only AFTER the publish verified
+ *  applied. Presence is rechecked per token against a fresh, version-stable
+ *  read (like the mop-up above): a token a reentrant publish re-seeded during
+ *  the merge/notification is present and never settled by this older publish,
+ *  and unknown presence settles nothing. Pinned in-flight publishes are
+ *  skipped (their own publish path settles them). */
+const settleCollectedConfirmTokensAbsentFromCurrentState = (
+  tokens: Iterable<object>,
+  exclude?: ReadonlySet<object>,
+): void => {
+  const seen = new Set<object>();
+  for (const token of tokens) {
+    try {
+      if (seen.has(token)) continue;
+      seen.add(token);
+      if (exclude?.has(token) || pinnedConfirmTokens.has(token)) continue;
+      if (!knownUnsettledConfirmTokens.has(token)) continue;
+      const freshInfo = freshPresentConfirmInfoOfCurrentState();
+      if (!freshInfo) continue;
+      if (freshInfo.tokens.has(token)) continue;
+      if (!settleConfirmByToken(token, false)) knownUnsettledConfirmTokens.delete(token);
+    } catch { /* per-token isolation: keep settling the rest */ }
+  }
+};
+
 /** The store's ORIGINAL actions, captured at creation (populated right after
  *  `create` below, before any caller can run). `dismiss`'s replace-mode
  *  force fallback installs a fresh state object field-by-field; a field read
@@ -572,6 +577,14 @@ export const useFeedback = create<FeedbackState>((set, get) => {
             ?? (visibleSnap && visibleSnap.id === id ? tokenForConfirmEntry(visibleSnap.entry, visibleSnap.id) : undefined);
           if (!settleConfirmByToken(effectiveToken, ok) && effectiveToken === undefined) settleConfirmById(id, ok);
         }
+        // Suffix tokens dropped by an incomplete snapshot are only
+        // COLLECTED inside the updater (below): zustand merges the
+        // updater's partial AFTER it returns, so settling them inside
+        // would resolve asks `false` even when that merge throws and the
+        // queue is never replaced (phantoms kept, promises already
+        // settled). They settle post-publish, only once the removal
+        // verified landed (the post-set check below).
+        const suffixTokensHolder: { tokens: object[] } = { tokens: [] };
         safeSet(() => set((latest) => {
           // Version recheck INSIDE the updater (the pre-set check above only
           // covers the probe reads): a nested ask()/seed during the snapshot
@@ -594,14 +607,16 @@ export const useFeedback = create<FeedbackState>((set, get) => {
             if (confirmStateVersion !== versionAtUpdater) return {};
             if (detailed.incomplete) {
               // This publish drops every suffix token the partial snapshot
-              // never yielded: settle them false here (the publish that
-              // removed them) instead of leaving their asks hanging.
+              // never yielded: COLLECT them for the publish that removed
+              // them (settled post-verify below, never inside the updater
+              // — a merge throw must leave them unsettled for the retry).
               const presentTokens = new Set<object>();
               for (const entry of live) {
                 const t = tokenForConfirmEntryStrict(entry);
                 if (t) presentTokens.add(t);
               }
-              settleKnownConfirmTokensAbsent(presentTokens, [...knownUnsettledConfirmTokens.keys()]);
+              suffixTokensHolder.tokens = [...knownUnsettledConfirmTokens.keys()]
+                .filter((candidate) => !presentTokens.has(candidate));
             }
             return { confirm: live[0] ?? null, confirmQueue: live.slice(1) };
           }
@@ -620,7 +635,9 @@ export const useFeedback = create<FeedbackState>((set, get) => {
               const t = tokenForConfirmEntryStrict(entry);
               if (t) presentTokens.add(t);
             }
-            settleKnownConfirmTokensAbsent(presentTokens, [...knownUnsettledConfirmTokens.keys()]);
+            // Collected, not settled: see the visible-branch note above.
+            suffixTokensHolder.tokens = [...knownUnsettledConfirmTokens.keys()]
+              .filter((candidate) => !presentTokens.has(candidate));
           }
           return { confirmQueue: remainingEntries };
         }));
@@ -633,9 +650,11 @@ export const useFeedback = create<FeedbackState>((set, get) => {
         const stillVisible = !!afterVisible && matches(afterVisible.id, afterVisibleToken, afterVisible.entry);
         const stillQueued = queueSnapshotsOf(safeQueueOf(after), !!strictInfo).some((snap) => matches(snap.id, snap.token, snap.entry));
         if (!stillVisible && !stillQueued) {
-          // The removal landed: any other known token this publish dropped
-          // from the queue without an answer (incomplete-snapshot suffix,
-          // malformed entry filtered out) is settled by this publish.
+          // The removal verified landed (post-set check): now — and only
+          // now — settle the collected suffix tokens, then any other
+          // known token this publish dropped from the queue without an
+          // answer (malformed entry filtered out) via the fresh mop-up.
+          settleCollectedConfirmTokensAbsentFromCurrentState(suffixTokensHolder.tokens);
           settleKnownConfirmTokensAbsentFromCurrentState();
           return;
         }
@@ -674,6 +693,77 @@ export const useFeedback = create<FeedbackState>((set, get) => {
           matchedEntryHolder.entry = matchedSnap.entry;
           return { confirmQueue: snaps.filter((snap) => !matches(snap.id, snap.token, snap.entry)).map((snap) => snap.entry) };
         }));
+        // Replace-mode fallback (mirroring `dismiss`): every merge above
+        // can throw before applying when the live state carries a throwing
+        // enumerable getter — `safeSet` swallows it with the phantom entry
+        // still in place. When the matched entry is STILL present after
+        // the forced merge, install a fresh state directly (replace mode
+        // never copies the poisoned state), built field-by-field from
+        // individually read known keys with the original actions as the
+        // fallback for unreadable/non-function action fields.
+        {
+          const stillPresentAfterMerge = ((): boolean => {
+            const fresh = safeGetState();
+            if (!fresh) return false;
+            const freshVisible = (() => { try { return safeEntryWithId<ConfirmRequest>(fresh.confirm); } catch { return null; } })();
+            const freshVisibleToken = freshVisible
+              ? (strictInfo
+                ? tokenForConfirmEntryStrict(freshVisible.entry)
+                : tokenForConfirmEntry(freshVisible.entry, freshVisible.id)) : undefined;
+            if (freshVisible && matches(freshVisible.id, freshVisibleToken, freshVisible.entry)) return true;
+            return queueSnapshotsOf(safeQueueOf(fresh), !!strictInfo)
+              .some((snap) => matches(snap.id, snap.token, snap.entry));
+          })();
+          if (stillPresentAfterMerge) {
+            safeSet(() => set((latest) => {
+              const field = (key: keyof FeedbackState): unknown => {
+                try { return latest[key]; } catch { return undefined; }
+              };
+              const actionField = (key: 'push' | 'dismiss' | 'ask' | 'answer'): unknown => {
+                const value = field(key);
+                return typeof value === 'function' ? value : originalFeedbackActions[key];
+              };
+              const toastsField = field('toasts');
+              let toasts: Toast[] = [];
+              if (Array.isArray(toastsField)) {
+                toasts = safeArraySnapshotDetailed(toastsField).incomplete ? toastsField as Toast[] : [...toastsField];
+              } else if (safeArraySnapshotDetailed(toastsField).incomplete) {
+                toasts = toastsField as Toast[];
+              }
+              const confirmField = field('confirm');
+              const queueField = field('confirmQueue');
+              const visibleSnap = (() => { try { return safeEntryWithId<ConfirmRequest>(confirmField); } catch { return null; } })();
+              const visibleToken = visibleSnap
+                ? (strictInfo
+                  ? tokenForConfirmEntryStrict(visibleSnap.entry)
+                  : tokenForConfirmEntry(visibleSnap.entry, visibleSnap.id)) : undefined;
+              let nextConfirm: unknown = confirmField ?? null;
+              let nextQueue: unknown = queueField ?? [];
+              if (visibleSnap && matches(visibleSnap.id, visibleToken, visibleSnap.entry)) {
+                matchedEntryHolder.entry = visibleSnap.entry;
+                const live = liveQueueOf(queueField);
+                nextConfirm = live[0] ?? null;
+                nextQueue = live.slice(1);
+              } else {
+                const snaps = queueSnapshotsOf(queueField, !!strictInfo);
+                const matchedSnap = snaps.find((snap) => matches(snap.id, snap.token, snap.entry));
+                if (matchedSnap) {
+                  matchedEntryHolder.entry = matchedSnap.entry;
+                  nextQueue = snaps.filter((snap) => !matches(snap.id, snap.token, snap.entry)).map((snap) => snap.entry);
+                }
+              }
+              return {
+                toasts,
+                confirm: nextConfirm,
+                confirmQueue: nextQueue,
+                push: actionField('push'),
+                dismiss: actionField('dismiss'),
+                ask: actionField('ask'),
+                answer: actionField('answer'),
+              } as FeedbackState;
+            }, true));
+          }
+        }
         if (exhaustedToken) {
           rawResolversByToken.delete(exhaustedToken);
           knownUnsettledConfirmTokens.delete(exhaustedToken);
@@ -718,6 +808,11 @@ export const useFeedback = create<FeedbackState>((set, get) => {
       void queueSnapshotsOf(safeQueueOf(state));
       if (confirmStateVersion !== versionAtCompute) continue;
       if (isConfirmTokenSettled(token)) return;
+      // Incomplete-suffix tokens are COLLECTED in the updater and settled
+      // only after this publish verifies landed (the post-set checks
+      // below): settling inside would resolve them `false` even when the
+      // merge throws and the queue is never replaced.
+      const suffixTokensHolder: { tokens: object[] } = { tokens: [] };
       safeSet(() => set((latest) => {
         // Version recheck INSIDE the updater: the pre-set check above only
         // covers the probe reads. A nested ask() during the snapshot reads
@@ -758,11 +853,13 @@ export const useFeedback = create<FeedbackState>((set, get) => {
         if (rawDetailed.incomplete) {
           // This publish replaces the queue with the partial prefix (+ this
           // entry): every previously-known token the throwing iterator never
-          // yielded is removed by THIS publish, so settle it false here
-          // instead of leaving its ask hanging on an empty `prev` snapshot.
-          // The resulting present set is exactly what the branches below
-          // publish (visible kept/promoted head, live queue, this entry);
-          // pinned ancestor publishes and this token are excluded.
+          // yielded is removed by THIS publish, so its ask must settle false
+          // instead of hanging on an empty `prev` snapshot — but only once
+          // the merge verifies applied (post-set below), never here inside
+          // the updater. The resulting present set is exactly what the
+          // branches below publish (visible kept/promoted head, live queue,
+          // this entry); pinned ancestor publishes and this token are
+          // excluded at settle time.
           const presentTokens = new Set<object>([token]);
           if (visible) {
             const t = tokenForConfirmEntryStrict(visible);
@@ -772,7 +869,8 @@ export const useFeedback = create<FeedbackState>((set, get) => {
             const t = tokenForConfirmEntryStrict(liveEntry);
             if (t) presentTokens.add(t);
           }
-          settleKnownConfirmTokensAbsent(presentTokens, [...knownUnsettledConfirmTokens.keys()]);
+          suffixTokensHolder.tokens = [...knownUnsettledConfirmTokens.keys()]
+            .filter((candidate) => !presentTokens.has(candidate));
         }
         if (visible) return { confirmQueue: [...live, entry] };
         if (live.length > 0) return { confirm: live[0], confirmQueue: [...live.slice(1), entry] };
@@ -787,6 +885,9 @@ export const useFeedback = create<FeedbackState>((set, get) => {
         const settledVisible = (() => { try { return safeEntryWithId<ConfirmRequest>(afterSettled.confirm); } catch { return null; } })();
         if ((settledVisible && isOwnEntry(settledVisible.entry))
           || queueSnapshotsOf(safeQueueOf(afterSettled)).some((snap) => isOwnEntry(snap.entry))) {
+          // The publish verified landed (this entry is present): the
+          // collected suffix tokens may now settle.
+          settleCollectedConfirmTokensAbsentFromCurrentState(suffixTokensHolder.tokens, new Set([token]));
           settlePublishedConfirm(token, entryId, false);
         }
         return;
@@ -794,10 +895,14 @@ export const useFeedback = create<FeedbackState>((set, get) => {
       const after = get();
       const afterVisible = (() => { try { return safeEntryWithId<ConfirmRequest>(after.confirm); } catch { return null; } })();
       if (afterVisible && isOwnEntry(afterVisible.entry)) {
+        // This entry verified landed: settle the collected suffix tokens
+        // (and the fresh mop-up set) only now.
+        settleCollectedConfirmTokensAbsentFromCurrentState(suffixTokensHolder.tokens, new Set([token]));
         settleKnownConfirmTokensAbsentFromCurrentState(new Set([token]));
         return;
       }
       if (queueSnapshotsOf(safeQueueOf(after)).some((snap) => isOwnEntry(snap.entry))) {
+        settleCollectedConfirmTokensAbsentFromCurrentState(suffixTokensHolder.tokens, new Set([token]));
         settleKnownConfirmTokensAbsentFromCurrentState(new Set([token]));
         return;
       }
@@ -1635,7 +1740,16 @@ useFeedback.subscribe((state, prev) => {
               if (headToken && isConfirmTokenSettled(headToken)) promoted = true;
             }
           }
-          if (promoted) promotionSettled = true;
+          if (promoted) {
+            promotionSettled = true;
+            // Mop-up (like the publish paths at the settle/publish sites):
+            // the promotion merge can overwrite a reentrant ask that
+            // landed DURING the merge (`Object.assign` getter re-entry)
+            // — that token registered after this pass's
+            // `knownAtSubscriptionStart`, so the outer pass misses it.
+            // Fresh presence rechecks protect any ask still present.
+            settleKnownConfirmTokensAbsentFromCurrentState();
+          }
         } else if (liveQueue.length !== freshQueue.length) {
           safeSet(() => useFeedback.setState({ confirmQueue: liveQueue }));
           // Same verify for the prune-only publish: the post-state queue
@@ -1648,7 +1762,11 @@ useFeedback.subscribe((state, prev) => {
             pruned = queueAfterPrune.length === liveQueue.length
               && queueAfterPrune.every((entry, index) => entry === liveQueue[index]);
           }
-          if (pruned) promotionSettled = true;
+          if (pruned) {
+            promotionSettled = true;
+            // Same merge-overwrite mop-up as the promotion publish above.
+            settleKnownConfirmTokensAbsentFromCurrentState();
+          }
         } else {
           promotionSettled = true;
         }
@@ -1667,6 +1785,8 @@ useFeedback.subscribe((state, prev) => {
             } else if (finalLive.length !== finalQueue.length) {
               safeSet(() => useFeedback.setState({ confirmQueue: finalLive }));
             }
+            // Merge-overwrite mop-up (see the verified promotion above).
+            settleKnownConfirmTokensAbsentFromCurrentState();
           }
         } catch { /* the promotion fallback is best-effort */ }
       }
@@ -1737,6 +1857,11 @@ useFeedback.subscribe((state, prev) => {
         // `clearedWithoutPromotion` is false there and this cannot loop.)
         if (remaining.length !== freshQueue.length) {
           safeSet(() => useFeedback.setState({ confirmQueue: remaining }));
+          // Mop-up: the prune merge can overwrite a reentrant ask that
+          // landed DURING `Object.assign` — registered after this pass's
+          // `knownAtSubscriptionStart`, so the outer pass misses it.
+          // Fresh presence rechecks protect any ask still present.
+          settleKnownConfirmTokensAbsentFromCurrentState();
         }
         flushSettled = true;
       }
@@ -1774,6 +1899,8 @@ useFeedback.subscribe((state, prev) => {
             if (finalRemaining.length !== finalQueue.length) {
               safeSet(() => useFeedback.setState({ confirmQueue: finalRemaining }));
             }
+            // Merge-overwrite mop-up (see the verified flush prune above).
+            settleKnownConfirmTokensAbsentFromCurrentState();
           }
         } catch { /* the flush fallback is best-effort */ }
       }

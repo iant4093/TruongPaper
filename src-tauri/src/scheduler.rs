@@ -63,6 +63,28 @@ const LOCK_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 const RETRY_DELAY: Duration = Duration::from_secs(45);
 /// Retries of one rotation before the scheduler waits for the next interval.
 const MAX_RETRIES: u8 = 3;
+/// Failed playlist-position database writes re-queued by
+/// `persist_position_changes_with_origins` before the entry is dropped
+/// (see `RotationScheduler::queue_position_persist_retry`): a permanently
+/// failing write (locked/corrupt database) must not retry on every tick
+/// forever. After the cap the entry is dropped and only a fresh position
+/// change (the next trigger) surfaces a new persist attempt.
+const MAX_POSITION_PERSIST_ATTEMPTS: u32 = 5;
+/// First re-queue delay for a failed position write; doubles per failed
+/// attempt up to `POSITION_PERSIST_RETRY_MAX`.
+const POSITION_PERSIST_RETRY_BASE: Duration = Duration::from_secs(2);
+/// Longest re-queue delay for a failed position write.
+const POSITION_PERSIST_RETRY_MAX: Duration = Duration::from_secs(60);
+
+/// Delay before a position entry whose `attempt`-th persist failed (1-based)
+/// is drained again: exponential from `POSITION_PERSIST_RETRY_BASE`, capped
+/// at `POSITION_PERSIST_RETRY_MAX`. Pure; unit tested.
+fn position_persist_retry_delay(attempt: u32) -> Duration {
+    let shift = attempt.saturating_sub(1).min(16);
+    POSITION_PERSIST_RETRY_BASE
+        .saturating_mul(1u32 << shift)
+        .min(POSITION_PERSIST_RETRY_MAX)
+}
 /// Pause before the supervisor restarts a scheduler loop that panicked.
 const RESTART_DELAY: Duration = Duration::from_secs(5);
 /// How long a forced Next for a currently-absent monitor is kept queued for it to
@@ -306,6 +328,19 @@ pub struct RotationScheduler {
     positions: HashMap<String, (String, usize)>,
     /// Positions that changed since [`Self::take_position_changes`].
     position_changes: Vec<(String, String, usize)>,
+    /// Consecutive failed persist attempts per queued position entry
+    /// (see [`MAX_POSITION_PERSIST_ATTEMPTS`]): incremented by
+    /// `queue_position_persist_retry` on each failed database write,
+    /// cleared on a successful write or by a fresh queue of the same
+    /// entry (the next trigger surfaces a new attempt).
+    position_persist_attempts: HashMap<(String, String, usize), u32>,
+    /// Earliest instant a failed entry may be drained for its next
+    /// persist attempt (exponential backoff, see
+    /// [`position_persist_retry_delay`]): the drains hold the entry
+    /// queued until then, and `next_wake` surfaces the earliest time so
+    /// the loop runs a full tick when it comes due instead of spinning
+    /// on every `request_replan`.
+    position_persist_retry_at: HashMap<(String, String, usize), Instant>,
     /// Monitors whose pending `position_changes` belong to a
     /// revision-stamped playlist plan that has not executed successfully
     /// yet. Their changes stay queued (unpersisted) until a success outcome
@@ -385,6 +420,8 @@ impl RotationScheduler {
             forced: Vec::new(),
             positions: HashMap::new(),
             position_changes: Vec::new(),
+            position_persist_attempts: HashMap::new(),
+            position_persist_retry_at: HashMap::new(),
             revision_deferred_positions: std::collections::BTreeSet::new(),
             deferred_tags: HashMap::new(),
             position_prev: HashMap::new(),
@@ -859,8 +896,13 @@ impl RotationScheduler {
     /// [`Self::queue_position_change_with_origin`] with the entry's deferred
     /// tag explicit: `Some(seq)` re-queues it as that plan's deferred change
     /// (mark restored), `None` as a freely persistable change (any tag
-    /// dropped).
+    /// dropped). This is the fresh-change path: it clears any failed-persist
+    /// backoff for the entry, so a new trigger surfaces a persist attempt
+    /// immediately instead of inheriting the previous entry's backoff (the
+    /// persist-failure path uses `queue_position_persist_retry` instead,
+    /// which must not reset its own counters).
     fn queue_position_change_tagged(&mut self, entry: (String, String, usize), tag: Option<u64>) {
+        self.clear_position_persist_state(&entry);
         let monitor_id = entry.0.clone();
         match tag {
             Some(seq) => {
@@ -875,6 +917,76 @@ impl RotationScheduler {
             self.position_changes.push(entry);
         }
         request_replan();
+    }
+
+    /// Clears a position entry's failed-persist attempt count and backoff
+    /// timestamp (a successful write, a superseded drop, or a fresh queue —
+    /// see the callers).
+    fn clear_position_persist_state(&mut self, entry: &(String, String, usize)) {
+        self.position_persist_attempts.remove(entry);
+        self.position_persist_retry_at.remove(entry);
+    }
+
+    /// Whether a queued entry's persist backoff has elapsed at `now` (no
+    /// timestamp recorded = due now).
+    fn position_persist_due(&self, entry: &(String, String, usize), now: Instant) -> bool {
+        self.position_persist_retry_at
+            .get(entry)
+            .is_none_or(|at| *at <= now)
+    }
+
+    /// Re-queues a position entry whose database write just failed, with
+    /// bounded exponential backoff: the attempt count grows, the entry is
+    /// held by the drains until `now + position_persist_retry_delay(attempt)`
+    /// (`next_wake` surfaces that time), and once the count reaches
+    /// [`MAX_POSITION_PERSIST_ATTEMPTS`] the entry is dropped instead —
+    /// its tag and backoff state are cleared, so only a fresh position
+    /// change (the next trigger) surfaces a new persist attempt for it.
+    /// Returns whether the entry was re-queued. Unlike
+    /// `queue_position_change_tagged` this never clears the entry's own
+    /// attempt count and does not `request_replan` (the backoff timestamp,
+    /// surfaced via `next_wake`, paces the retry tick).
+    fn queue_position_persist_retry(
+        &mut self,
+        entry: (String, String, usize),
+        tag: Option<u64>,
+        now: Instant,
+    ) -> bool {
+        let attempts = self
+            .position_persist_attempts
+            .entry(entry.clone())
+            .or_insert(0);
+        *attempts = attempts.saturating_add(1);
+        let attempts = *attempts;
+        if attempts >= MAX_POSITION_PERSIST_ATTEMPTS {
+            self.clear_position_persist_state(&entry);
+            self.deferred_tags.remove(&entry);
+            let monitor_id = entry.0.clone();
+            if !self
+                .deferred_tags
+                .keys()
+                .any(|change| change.0 == monitor_id)
+            {
+                self.revision_deferred_positions.remove(&monitor_id);
+            }
+            return false;
+        }
+        self.position_persist_retry_at
+            .insert(entry.clone(), now + position_persist_retry_delay(attempts));
+        let monitor_id = entry.0.clone();
+        match tag {
+            Some(seq) => {
+                self.deferred_tags.insert(entry.clone(), seq);
+                self.revision_deferred_positions.insert(monitor_id);
+            }
+            None => {
+                self.deferred_tags.remove(&entry);
+            }
+        }
+        if !self.position_changes.contains(&entry) {
+            self.position_changes.push(entry);
+        }
+        true
     }
 
     /// Loads persisted per-display playlist positions (call before the first [`Self::plan`]).
@@ -901,7 +1013,11 @@ impl RotationScheduler {
     /// Positions to persist: `(monitor_id, playlist_id, index)`.
     pub fn take_position_changes(&mut self) -> Vec<(String, String, usize)> {
         self.deferred_tags.clear();
-        std::mem::take(&mut self.position_changes)
+        let taken = std::mem::take(&mut self.position_changes);
+        for entry in &taken {
+            self.clear_position_persist_state(entry);
+        }
+        taken
     }
 
     /// Drains the `position_changes` `run_tick` may persist *before*
@@ -967,6 +1083,17 @@ impl RotationScheduler {
         let mut persist = Vec::new();
         let mut held = Vec::new();
         for change in std::mem::take(&mut self.position_changes) {
+            // A failed-persist backoff that has not elapsed yet holds the
+            // entry queued as-is (tag and mark untouched): draining it
+            // now would retry the failing write on this tick instead of
+            // at its paced due time. A due entry's timestamp is consumed
+            // here (its attempt count survives for the cap in
+            // `queue_position_persist_retry` if this attempt also fails).
+            if !self.position_persist_due(&change, Instant::now()) {
+                held.push(change);
+                continue;
+            }
+            self.position_persist_retry_at.remove(&change);
             let monitor_id = &change.0;
             let revision_pending = plans
                 .iter()
@@ -1022,12 +1149,18 @@ impl RotationScheduler {
         let mut kept = Vec::new();
         for change in std::mem::take(&mut self.position_changes) {
             let tag = self.deferred_tags.get(&change).copied();
+            // A failed-persist backoff not yet elapsed keeps the entry
+            // queued (tag intact) even for a releasing success: the
+            // write is retried at its paced due time, not on this tick.
+            let due = self.position_persist_due(&change, Instant::now());
             let releasable = !restore
+                && due
                 && change.0 == monitor_id
                 && tag.is_some_and(|t| t == 0 || t == succeeded_seq);
             if releasable {
                 // The tag transfers to the caller's persist re-queue.
                 self.deferred_tags.remove(&change);
+                self.position_persist_retry_at.remove(&change);
                 taken.push((change, tag.unwrap_or(0)));
             } else {
                 kept.push(change);
@@ -1055,6 +1188,10 @@ impl RotationScheduler {
         self.revision_deferred_positions.remove(monitor_id);
         self.deferred_tags.retain(|(id, _, _), _| id != monitor_id);
         self.position_changes.retain(|(id, _, _)| id != monitor_id);
+        self.position_persist_attempts
+            .retain(|(id, _, _), _| id != monitor_id);
+        self.position_persist_retry_at
+            .retain(|(id, _, _), _| id != monitor_id);
     }
 
     /// Discards `monitor_id`'s deferred position entries tagged with a
@@ -1093,6 +1230,7 @@ impl RotationScheduler {
         }
         for change in &stale {
             self.deferred_tags.remove(change);
+            self.clear_position_persist_state(change);
         }
         self.position_changes
             .retain(|change| !stale.contains(change));
@@ -1142,6 +1280,7 @@ impl RotationScheduler {
         }
         for change in &stale {
             self.deferred_tags.remove(change);
+            self.clear_position_persist_state(change);
         }
         self.position_changes
             .retain(|change| !stale.contains(change));
@@ -1154,9 +1293,18 @@ impl RotationScheduler {
         }
     }
 
-    /// When the next timed rotation (or a visibility re-check) is due after the last plan.
+    /// When the next timed rotation (or a visibility re-check) is due after the last plan,
+    /// or when the earliest failed-persist backoff comes due — whichever is sooner, so
+    /// the loop runs a full tick for the paced position retry instead of waiting for a
+    /// rotation or the idle safety net.
     pub fn next_wake(&self) -> Option<Instant> {
-        self.next_wake
+        let persist_retry = self.position_persist_retry_at.values().min().copied();
+        match (self.next_wake, persist_retry) {
+            (Some(due), Some(retry)) => Some(due.min(retry)),
+            (Some(due), None) => Some(due),
+            (None, Some(retry)) => Some(retry),
+            (None, None) => None,
+        }
     }
 
     /// The user asked for the next item of `monitor_id` now; applied by the next [`Self::plan`].
@@ -4119,17 +4267,36 @@ fn persist_position_changes_with_origins(
     }
     for i in 0..changes.len() {
         if succeeded[i] {
+            scheduler.clear_position_persist_state(&changes[i].0);
             continue;
         }
         let (change, tag) = changes[i].clone();
         let superseded = (i + 1..changes.len())
             .any(|j| succeeded[j] && changes[j].0 .0 == change.0 && changes[j].0 .1 == change.1);
-        if !superseded {
+        if superseded {
+            scheduler.clear_position_persist_state(&change);
+        } else {
             // Retag to untagged legacy (0): the original tag is an
             // already-succeeded (or exhausted) plan's seq that no future
             // success will ever match, which would strand this entry
-            // permanently behind the deferred mark.
-            scheduler.queue_position_change_tagged(change, tag.map(|_| 0));
+            // permanently behind the deferred mark. The re-queue goes
+            // through the bounded backoff (never the fresh-queue path,
+            // which would reset the attempt count): retries pace
+            // exponentially and stop after
+            // `MAX_POSITION_PERSIST_ATTEMPTS`, after which only a fresh
+            // position change surfaces a new attempt.
+            if !scheduler.queue_position_persist_retry(
+                change.clone(),
+                tag.map(|_| 0),
+                Instant::now(),
+            ) {
+                tracing::warn!(
+                    "rotation scheduler: giving up persisting position of {} after \
+                     {MAX_POSITION_PERSIST_ATTEMPTS} attempts; the next position change \
+                     will retry it",
+                    change.0
+                );
+            }
         }
     }
 }
@@ -4365,12 +4532,31 @@ const PLAN_PAUSE_SUPERSEDED: PlanOutcome = PlanOutcome {
 /// superseded outright, or pause-superseded (the suspended/renderable
 /// recheck under the apply lock, like `execute_plan`'s), which the caller
 /// maps to [`PLAN_PAUSE_SUPERSEDED`] so the discard re-marks the monitor
-/// overdue instead of waiting a full interval after unpause.
+/// overdue instead of waiting a full interval after unpause — or failed,
+/// which the caller maps to a failed outcome so the plan retries (its
+/// timer is not consumed as a success).
 enum ClonedDrawOutcome {
     Drawn,
     Superseded,
     PauseSuperseded,
+    /// The per-monitor apply lock stayed busy past `LOCK_WAIT_TIMEOUT`
+    /// before the draw could even recheck. Not a supersede: nobody took
+    /// this monitor over, so the caller maps it to a failed (retry)
+    /// outcome like the non-clone lock timeout in `run_plan_with_timeout`
+    /// — a forced Next / timer must not be lost as superseded.
+    LockTimedOut,
 }
+
+/// The failed outcome a locked-out cloned draw maps to (retry, timer not
+/// consumed as a success).
+const CLONED_DRAW_FAILED: PlanOutcome = PlanOutcome {
+    cloned_draw: true,
+    failed: true,
+    still_running: false,
+    revision_dropped: false,
+    superseded: false,
+    pause_superseded: false,
+};
 
 /// Runs the planned rotations of different monitors in parallel. Each plan's wait is bounded so
 /// a slow display does not delay the others; the rotation itself keeps running in its own task.
@@ -4483,15 +4669,19 @@ async fn execute(
                 // (`lock_within`, [`LOCK_WAIT_TIMEOUT`]): a monitor stuck in
                 // a long manual apply must not park this draw task forever
                 // (the detached watcher would wait with it). Timeout =
-                // skipped, superseded outcome, like the pre-spawn skip.
-                // `Superseded` = skipped as superseded/timed out; the
-                // suspended recheck below reports `PauseSuperseded`.
+                // failed outcome (retry), like the non-clone lock timeout
+                // in `run_plan_with_timeout`: a busy lock is not a
+                // supersede — nobody took this monitor over — so
+                // reporting `Superseded` would discard the plan and lose
+                // a forced Next / consume its timer as if dropped.
+                // `Superseded` = skipped as superseded; the suspended
+                // recheck below reports `PauseSuperseded`.
                 let Some(_apply) = lock_within(&monitor_id, LOCK_WAIT_TIMEOUT).await else {
-                    tracing::debug!(
-                        "rotation scheduler: {} stayed busy for {LOCK_WAIT_TIMEOUT:?}; cloned draw skipped for this monitor",
+                    tracing::warn!(
+                        "rotation scheduler: {} stayed busy for {LOCK_WAIT_TIMEOUT:?}; cloned draw will be retried",
                         draw_plan.monitor_id
                     );
-                    return Ok(ClonedDrawOutcome::Superseded);
+                    return Ok(ClonedDrawOutcome::LockTimedOut);
                 };
                 let Some(manual_current) = app2
                     .try_state::<AppState>()
@@ -4600,6 +4790,9 @@ async fn execute(
                 },
                 Ok(Ok(Ok(ClonedDrawOutcome::Superseded))) => PLAN_SUPERSEDED,
                 Ok(Ok(Ok(ClonedDrawOutcome::PauseSuperseded))) => PLAN_PAUSE_SUPERSEDED,
+                // Apply-lock timeout: a retry (failed), not a supersede —
+                // see the draw task's lock arm.
+                Ok(Ok(Ok(ClonedDrawOutcome::LockTimedOut))) => CLONED_DRAW_FAILED,
                 Ok(Ok(Err(err))) => {
                     tracing::warn!(
                         "rotation scheduler: cloned photo rotation for {} failed: {err}",
@@ -4653,6 +4846,7 @@ async fn execute(
                             // inline arm above.
                             Ok(Ok(ClonedDrawOutcome::Superseded)) => PLAN_SUPERSEDED,
                             Ok(Ok(ClonedDrawOutcome::PauseSuperseded)) => PLAN_PAUSE_SUPERSEDED,
+                            Ok(Ok(ClonedDrawOutcome::LockTimedOut)) => CLONED_DRAW_FAILED,
                             Ok(Err(err)) => {
                                 tracing::warn!(
                                     "rotation scheduler: detached cloned photo rotation for {} failed: {err}",
@@ -5819,6 +6013,101 @@ mod tests {
         other.restore_positions(HashMap::from([("A".to_string(), ("zzz".to_string(), 2))]));
         other.plan(t0, &ticks, 0, false);
         assert_eq!(other.playlist_index("A"), Some(1));
+    }
+
+    #[test]
+    fn position_persist_retry_delay_doubles_and_caps() {
+        assert_eq!(position_persist_retry_delay(1), Duration::from_secs(2));
+        assert_eq!(position_persist_retry_delay(2), Duration::from_secs(4));
+        assert_eq!(position_persist_retry_delay(3), Duration::from_secs(8));
+        assert_eq!(position_persist_retry_delay(4), Duration::from_secs(16));
+        assert_eq!(position_persist_retry_delay(5), Duration::from_secs(32));
+        assert_eq!(position_persist_retry_delay(6), Duration::from_secs(60));
+        assert_eq!(position_persist_retry_delay(100), Duration::from_secs(60));
+    }
+
+    #[test]
+    fn failed_position_persist_backs_off_holds_then_drops_after_cap() {
+        let mut sch = RotationScheduler::new(0);
+        let entry = ("A".to_string(), "p1".to_string(), 2);
+        let t0 = Instant::now();
+        // First failure: re-queued, held until its backoff due time, and
+        // `next_wake` surfaces that due time.
+        // A freely persistable entry (no deferred tag): the persistable
+        // drain is what releases it once due.
+        assert!(sch.queue_position_persist_retry(entry.clone(), None, t0));
+        assert_eq!(sch.position_changes, vec![entry.clone()]);
+        assert_eq!(
+            sch.position_persist_retry_at.get(&entry).copied(),
+            Some(t0 + Duration::from_secs(2))
+        );
+        assert_eq!(sch.next_wake(), Some(t0 + Duration::from_secs(2)));
+        // The persistable drain holds a not-yet-due entry instead of
+        // retrying the failing write this tick.
+        assert!(sch.take_persistable_position_changes(&[]).is_empty());
+        assert_eq!(sch.position_changes, vec![entry.clone()]);
+        // Once due, the drain releases it (consuming the timestamp but
+        // keeping the attempt count for the cap).
+        sch.position_persist_retry_at
+            .insert(entry.clone(), Instant::now());
+        assert_eq!(
+            sch.take_persistable_position_changes(&[]),
+            vec![entry.clone()]
+        );
+        assert!(!sch.position_persist_retry_at.contains_key(&entry));
+        assert_eq!(sch.position_persist_attempts.get(&entry).copied(), Some(1));
+        // Attempts 2..MAX-1 re-queue with growing delays; the MAX-th
+        // failure drops the entry and clears its state.
+        for attempt in 2..MAX_POSITION_PERSIST_ATTEMPTS {
+            assert!(sch.queue_position_persist_retry(entry.clone(), None, t0));
+            assert_eq!(
+                sch.position_persist_retry_at.get(&entry).copied(),
+                Some(t0 + position_persist_retry_delay(attempt))
+            );
+            // Consume the drain between attempts (due immediately).
+            sch.position_persist_retry_at
+                .insert(entry.clone(), Instant::now());
+            assert_eq!(
+                sch.take_persistable_position_changes(&[]),
+                vec![entry.clone()]
+            );
+        }
+        assert!(!sch.queue_position_persist_retry(entry.clone(), None, t0));
+        assert!(sch.position_changes.is_empty());
+        assert!(!sch.position_persist_attempts.contains_key(&entry));
+        assert!(!sch.position_persist_retry_at.contains_key(&entry));
+        assert_eq!(sch.next_wake(), None);
+        // A fresh queue (the next trigger) starts a new attempt cycle:
+        // it clears any backoff and drains immediately.
+        sch.queue_position_change_tagged(entry.clone(), None);
+        assert!(sch.position_persist_attempts.is_empty());
+        assert!(sch.position_persist_retry_at.is_empty());
+        assert_eq!(
+            sch.take_persistable_position_changes(&[]),
+            vec![entry.clone()]
+        );
+    }
+
+    #[test]
+    fn deferred_position_releases_only_after_persist_backoff_due() {
+        let mut sch = RotationScheduler::new(0);
+        let entry = ("A".to_string(), "p1".to_string(), 2);
+        let t0 = Instant::now();
+        assert!(sch.queue_position_persist_retry(entry.clone(), Some(0), t0));
+        // A releasing success does not drain the entry while its failed
+        // persist backoff is still pending.
+        assert!(sch
+            .take_deferred_position_changes("A", 999, false)
+            .is_empty());
+        assert_eq!(sch.position_changes, vec![entry.clone()]);
+        // Once due, the untagged (0) re-queue releases like any other.
+        sch.position_persist_retry_at
+            .insert(entry.clone(), Instant::now());
+        assert_eq!(
+            sch.take_deferred_position_changes("A", 999, false),
+            vec![(entry.clone(), 0)]
+        );
+        assert!(!sch.position_persist_retry_at.contains_key(&entry));
     }
 
     #[test]

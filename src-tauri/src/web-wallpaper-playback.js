@@ -1737,8 +1737,14 @@
     const key = Number(id);
     const frame = frames.get(key);
     if (!frame) return;
-    if (frame.handle !== null) cancelFrame(frame.handle);
-    frames.delete(key);
+    // Guarded native cancel (round-40): a throwing `cancelFrame` must
+    // not keep the entry in `frames` (the delete used to run only after
+    // the cancel succeeded) or escape into the page's cancel call.
+    try {
+      if (frame.handle !== null) cancelFrame(frame.handle);
+    } catch {} finally {
+      frames.delete(key);
+    }
   };
 
   // Idle callbacks freeze with the page clock like rAF/timers: an
@@ -2010,6 +2016,11 @@
     // reattach opportunity for drained records; the backstop after it
     // still catches disconnections/reinsertions no record delivered.
     for (const root of [...wiredShadowRoots]) {
+      // Per-root guard (round-40): a throwing `host.isConnected`
+      // accessor (previously read outside any try) escaped this prune
+      // and aborted `collectAnimations`/`pauseAnimations`; one bad
+      // root now skips only itself.
+      try {
       let host = null;
       try { host = wiredShadowHosts.get(root) ?? root.host ?? null; } catch {}
       if (host && host.isConnected === false) {
@@ -2050,6 +2061,7 @@
           if (shadowObserver && typeof shadowObserver.unobserve === 'function') shadowObserver.unobserve(root);
         } catch {}
       }
+      } catch {}
     }
     // Drain queued records *through the scan* instead of discarding them:
     // takeRecords() alone dropped insertions queued before this prune (a new
@@ -3241,8 +3253,14 @@
     const clearTimer = (id) => {
       const entry = pendingTimers.get(Number(id));
       if (!entry) return;
-      if (entry.handle !== null) realClearTimeout(entry.handle);
-      pendingTimers.delete(entry.id);
+      // Guarded native clear (round-40): a throwing `realClearTimeout`
+      // must not keep the entry pending (the delete used to run only
+      // after it succeeded) or escape into the page's clear call.
+      try {
+        if (entry.handle !== null) realClearTimeout(entry.handle);
+      } catch {} finally {
+        pendingTimers.delete(entry.id);
+      }
     };
     window.clearTimeout = clearTimer;
     window.clearInterval = clearTimer;
@@ -3293,19 +3311,32 @@
         scheduleTimer(entry);
       }
     }
-    const root = document.documentElement;
-    if (!root) return;
-    const zoom = Number(adj?.zoom ?? 1);
-    const x = Number(adj?.offsetX ?? 0) * 50;
-    const y = Number(adj?.offsetY ?? 0) * 50;
-    const brightness = 1 + Number(adj?.brightness ?? 0);
-    const contrast = Number(adj?.contrast ?? 1);
-    const saturation = Number(adj?.saturation ?? 1);
-    const hue = Number(adj?.hueShift ?? 0);
-    root.style.transformOrigin = 'center center';
-    root.style.transform = zoom === 1 && x === 0 && y === 0 ? '' : `scale(${zoom}) translate(${x}vw, ${y}vh)`;
-    root.style.filter = brightness === 1 && contrast === 1 && saturation === 1 && hue === 0
-      ? '' : `brightness(${brightness}) contrast(${contrast}) saturate(${saturation}) hue-rotate(${hue}rad)`;
+    // Guarded style legs (round-40): a null `documentElement` (the old
+    // early return) or a throwing `root.style` getter/setter for one
+    // property must not skip the remaining properties or the subframe
+    // propagation below — the top frame's rate/style state already
+    // changed above, so subframes must still receive the adjustment.
+    let root = null;
+    try { root = document.documentElement; } catch { root = null; }
+    try {
+      if (root) {
+        const zoom = Number(adj?.zoom ?? 1);
+        const x = Number(adj?.offsetX ?? 0) * 50;
+        const y = Number(adj?.offsetY ?? 0) * 50;
+        const brightness = 1 + Number(adj?.brightness ?? 0);
+        const contrast = Number(adj?.contrast ?? 1);
+        const saturation = Number(adj?.saturation ?? 1);
+        const hue = Number(adj?.hueShift ?? 0);
+        try { root.style.transformOrigin = 'center center'; } catch {}
+        try {
+          root.style.transform = zoom === 1 && x === 0 && y === 0 ? '' : `scale(${zoom}) translate(${x}vw, ${y}vh)`;
+        } catch {}
+        try {
+          root.style.filter = brightness === 1 && contrast === 1 && saturation === 1 && hue === 0
+            ? '' : `brightness(${brightness}) contrast(${contrast}) saturate(${saturation}) hue-rotate(${hue}rad)`;
+        } catch {}
+      }
+    } catch {}
     propagateAdjustmentsToSubframes(adj);
   });
 
@@ -3374,7 +3405,12 @@
   function syncInsertedSubframe(frameEl) {
     if (!frameEl || syncedSubframes.has(frameEl)) return;
     syncedSubframes.add(frameEl);
-    try { frameEl.addEventListener('load', () => applyStateToSubframe(frameEl)); } catch {}
+    // Drop the synced mark when the load-listener install throws
+    // (round-40): the mark alone made the failure permanent, so no
+    // later sync could ever retry installing the listener.
+    try { frameEl.addEventListener('load', () => applyStateToSubframe(frameEl)); } catch {
+      try { syncedSubframes.delete(frameEl); } catch {}
+    }
     applyStateToSubframe(frameEl);
   }
   function syncInsertedSubframes(node, batchSeen) {
@@ -3413,13 +3449,38 @@
   defineHostControl('__truongpaper_set_paused', (token, next) => {
     if (!hostToken || token !== hostToken) return;
     if (paused === next) return;
+    // Guarded clock reads BEFORE flipping `paused` (round-40): a
+    // throwing `realPerfNow`/`realDateNow` used to escape after the
+    // flip, latching a half-toggle (every host retry then no-opped
+    // behind `paused === next` and the sweep never ran). Compute both
+    // timestamps (pause) / the paused delta (thaw) up front instead;
+    // a throw falls back to the last value (or 0) so the toggle and
+    // its sweep/replay always continue.
+    let togglePerf = pausedSincePerf;
+    let toggleDate = pausedSinceDate;
+    let thawPerfDelta = 0;
+    if (next) {
+      try {
+        const v = realPerfNow();
+        togglePerf = typeof v === 'number' && Number.isFinite(v) ? v : (pausedSincePerf ?? 0);
+      } catch { togglePerf = pausedSincePerf ?? 0; }
+      try {
+        const v = realDateNow();
+        toggleDate = typeof v === 'number' && Number.isFinite(v) ? v : (pausedSinceDate ?? 0);
+      } catch { toggleDate = pausedSinceDate ?? 0; }
+    } else if (pausedSincePerf !== null) {
+      try {
+        const v = realPerfNow();
+        thawPerfDelta = typeof v === 'number' && Number.isFinite(v) ? v - pausedSincePerf : 0;
+      } catch { thawPerfDelta = 0; }
+    }
     paused = next;
     hostToggleSeq += 1;
     propagatePausedToSubframes(next);
     syncMasterNodes();
     if (paused) {
-      pausedSincePerf = realPerfNow();
-      pausedSinceDate = realDateNow();
+      pausedSincePerf = togglePerf;
+      pausedSinceDate = toggleDate;
       // WE calls `setPaused(true)` just before freezing the page: notify
       // the property-listener bridge now (guarded; see
       // `notifyHostPausedChanged`), before timers/media/animations are
@@ -3444,8 +3505,12 @@
           }
         } catch {}
       }
+      // Per-entry guard (round-40): a throwing native cancel skips
+      // only that entry (its handle is still nulled) instead of
+      // aborting the remaining cancels and the media/animation pause
+      // sweep below.
       for (const frame of frames.values()) {
-        if (frame.handle !== null) cancelFrame(frame.handle);
+        try { if (frame.handle !== null) cancelFrame(frame.handle); } catch {}
         frame.handle = null;
       }
       // Pending idle callbacks stay queued (native handles cancelled)
@@ -3469,7 +3534,9 @@
       for (const element of liveDetachedPlaying()) { try { pauseMedia(element); } catch {} }
       pauseAnimations();
     } else {
-      if (pausedSincePerf !== null) pausedAccum += realPerfNow() - pausedSincePerf;
+      // Precomputed guarded delta (round-40, see above): a throwing
+      // clock read at thaw adds 0 and never blocks the replay below.
+      if (pausedSincePerf !== null) pausedAccum += thawPerfDelta;
       pausedSincePerf = null;
       pausedSinceDate = null;
       thawTimers();
@@ -3497,7 +3564,13 @@
         try { closed = live.state === 'closed'; } catch { continue; }
         if (closed) pageSuspendedContexts.delete(ref);
       }
-      for (const [id, frame] of frames) schedule(id, frame);
+      // Per-entry guard (round-40): a throwing native rAF in
+      // `schedule` skips only that entry instead of aborting the
+      // remaining frame reschedules and the idle/media/animation
+      // replay below.
+      for (const [id, frame] of frames) {
+        try { schedule(id, frame); } catch {}
+      }
       // Flush queued idle callbacks: reschedule each pending entry
       // natively (their timeout budget starts now, on the thawed page
       // clock, not at the real time they were requested).

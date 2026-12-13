@@ -127,16 +127,27 @@ export function parseImportLink(raw: string): ImportTarget | null {
   }
 
   // Album matching is a literal port of the backend `parse_album_slug`
-  // (truongpaper-core models.rs): Rust-trim, strip trailing slashes, take the
-  // segment after the LAST `/album/` (else after the last `/`, else the whole
-  // input), cut at the first `?`/`#`, Rust-trim + lowercase the segment, and
-  // accept only ASCII letters/digits/`-`. A regex approximation diverged:
+  // (truongpaper-core models.rs): Rust-trim, cut at the first `?`/`#`
+  // FIRST, strip trailing slashes, take the segment after the FIRST
+  // `/album/` (else after the last `/`, else the whole input) with any
+  // further path segment rejecting, Rust-trim + lowercase the segment,
+  // and accept only ASCII letters/digits/`-` within the hyphen shape and
+  // 256-char cap. A regex approximation diverged:
   // case-insensitive `[a-z]` folds ſ to s (the backend rejects it), the
   // host-anchored pattern rejected inputs the backend accepts (any `/album/`
   // segment, bare slugs without a hyphen), and it allowed slashes before the
   // query cut that the backend's slash-strip-then-cut order rejects.
   // `toLowerCase` matches Rust here: Kelvin sign folds to `k` on both sides,
   // while ſ/ı stay non-ASCII and fail the final character check.
+  // A workshop URL whose id failed to parse must not fall through to the
+  // album parser: with the query cut first (backend order), its terminal
+  // `filedetails`/`CommunityFilePage` segment would otherwise become a
+  // bogus album slug. A trailing extra segment after the id still falls
+  // through (backend-accepted album form).
+  const pathOnly = trimmed.split(/[?#]/)[0]?.replace(/\/+$/, '') ?? '';
+  const lastSeg = pathOnly.slice(pathOnly.lastIndexOf('/') + 1).toLowerCase();
+  if (lastSeg === 'filedetails' || lastSeg === 'communityfilepage') return null;
+
   const albumSlug = parseAlbumSlug(raw);
   if (albumSlug) {
     return { kind: 'photo_album', albumSlug };
@@ -145,14 +156,28 @@ export function parseImportLink(raw: string): ImportTarget | null {
   return null;
 }
 
-/** Literal port of backend `parse_album_slug` (see `parseImportLink`). */
+/** Literal port of backend `parse_album_slug` (see `parseImportLink`):
+ *  query/fragment cut FIRST, trailing slashes stripped, FIRST `/album/`
+ *  segment (extra segments reject), the literal `album` slug rejected
+ *  (Rust rejects bare `album` and `…/album[/]` alike), 256-char cap, and
+ *  no leading/trailing/consecutive hyphens. Kept in sync with the store
+ *  and mockTauri copies. */
 function parseAlbumSlug(input: string): string | null {
-  const trimmed = rustTrim(input).replace(/\/+$/, '');
-  if (!trimmed) return null;
-  const afterAlbum = trimmed.lastIndexOf('/album/');
-  const tail = afterAlbum >= 0
-    ? trimmed.slice(afterAlbum + '/album/'.length)
-    : trimmed.includes('/') ? trimmed.slice(trimmed.lastIndexOf('/') + 1) : trimmed;
-  const slug = rustTrim(tail.split(/[?#]/)[0]).toLowerCase();
-  return slug && /^[a-z0-9-]+$/.test(slug) ? slug : null;
+  const path = rustTrim(input).split(/[?#]/)[0]?.replace(/\/+$/, '') ?? '';
+  if (!path) return null;
+  const afterAlbum = path.indexOf('/album/');
+  let tail: string;
+  if (afterAlbum >= 0) {
+    const after = path.slice(afterAlbum + '/album/'.length);
+    if (after.includes('/')) return null;
+    tail = after;
+  } else if (path.includes('/')) {
+    tail = path.slice(path.lastIndexOf('/') + 1);
+  } else {
+    tail = path;
+  }
+  const slug = rustTrim(tail).toLowerCase();
+  if (!slug || slug === 'album') return null;
+  if ([...slug].length > 256 || slug.startsWith('-') || slug.endsWith('-') || slug.includes('--')) return null;
+  return /^[a-z0-9-]+$/.test(slug) ? slug : null;
 }

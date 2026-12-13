@@ -6,5 +6,8 @@
 	     wallpaper starts listening to a loopback input such as BlackHole. -->
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Audio-reactive wallpapers listen to your system audio through a loopback input device such as BlackHole. Nothing is recorded or sent anywhere.</string>
+	<!-- Tells TruongLauncher this build handles --uninstall-cleanup. -->
+	<key>TruongUninstallCleanup</key>
+	<true/>
 </dict>
 </plist>

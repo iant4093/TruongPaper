@@ -6485,6 +6485,7 @@ dependencies = [
  "tracing",
  "truongpaper-core",
  "url",
+ "windows 0.62.2",
  "winreg",
  "zip",
 ]

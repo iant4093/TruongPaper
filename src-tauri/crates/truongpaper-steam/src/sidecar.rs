@@ -424,6 +424,45 @@ impl Drop for ReleaseChild<'_> {
     }
 }
 
+/// Puts the downloader in an app-lifetime Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`,
+/// so Windows ends it if TruongPaper crashes or is killed before [`SidecarHandle::kill`] runs.
+#[cfg(target_os = "windows")]
+fn assign_to_kill_on_close_job(process: std::os::windows::io::RawHandle) {
+    use std::sync::OnceLock;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+
+    static JOB_HANDLE: OnceLock<isize> = OnceLock::new();
+    let job_raw = *JOB_HANDLE.get_or_init(|| unsafe {
+        let Ok(job) = CreateJobObjectW(None, PCWSTR::null()) else {
+            return 0;
+        };
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let ok = SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &info as *const _ as *const core::ffi::c_void,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        );
+        if ok.is_err() {
+            return 0;
+        }
+        job.0 as isize
+    });
+    if job_raw != 0 {
+        let job = HANDLE(job_raw as *mut core::ffi::c_void);
+        unsafe {
+            let _ = AssignProcessToJobObject(job, HANDLE(process));
+        }
+    }
+}
+
 /// Spawns `sidecar_bin` with `args`, streams events, and errors on a non-zero exit.
 ///
 /// `password` is answered on stdin when DepotDownloader asks for it, so it never appears in the
@@ -457,6 +496,10 @@ pub async fn run_depot_downloader_sidecar(
     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
 
     let mut child = cmd.spawn()?;
+    #[cfg(target_os = "windows")]
+    if let Some(process) = child.raw_handle() {
+        assign_to_kill_on_close_job(process);
+    }
     let stdin = child.stdin.take();
     let stdout = child
         .stdout

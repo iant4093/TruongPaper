@@ -76,6 +76,19 @@ export function Dropdown<T extends string | number>({
 
   useEffect(() => {
     if (!open) return;
+    const button = trigger.current;
+    if (!button || typeof IntersectionObserver === 'undefined') return;
+    // Close once the button leaves the screen: its view was hidden (a shortcut opened Settings or
+    // another tab) or scrolled away, so the menu never floats over a page it doesn't belong to.
+    const watcher = new IntersectionObserver(([entry]) => {
+      if (entry && !entry.isIntersecting) setOpen(false);
+    });
+    watcher.observe(button);
+    return () => watcher.disconnect();
+  }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
     const layer = pushEscapeLayer();
     const dismiss = (event: Event) => {
       if (

@@ -1,6 +1,16 @@
 // src-tauri/src/main.rs
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+/// Whether a `"` at this point *starts* a quoted field value (as opposed
+/// to a bare quote in regex content): the previous significant (non-space,
+/// unescaped) char is the field's `=` — or, inside a brace frame, the comma
+/// that begins the next field. A bare mid-value quote (`{msg=a"b,c}`) is
+/// regex content and must not toggle quote state, or it pairs with a later
+/// quote across directives and swallows their separating commas.
+fn quote_starts_field_value(prev_significant: Option<char>, inside_braces: bool) -> bool {
+    prev_significant == Some('=') || (prev_significant == Some(',') && inside_braces)
+}
+
 /// Splits a `RUST_LOG` value on commas that sit at bracket depth zero:
 /// commas inside span/filter brackets or braces (`target[{a=1,b=2}]`) or
 /// inside a quoted span value belong to that one directive, so a naive
@@ -14,6 +24,7 @@ fn split_directives(raw: &str) -> Vec<&str> {
     let mut stack: Vec<char> = Vec::new();
     let mut in_quote = false;
     let mut escaped = false;
+    let mut prev_significant: Option<char> = None;
     let mut start = 0;
     for (i, ch) in raw.char_indices() {
         if in_quote {
@@ -23,6 +34,7 @@ fn split_directives(raw: &str) -> Vec<&str> {
                 escaped = true;
             } else if ch == '"' {
                 in_quote = false;
+                prev_significant = Some('"');
             }
             continue;
         }
@@ -30,6 +42,9 @@ fn split_directives(raw: &str) -> Vec<&str> {
             // Backslash-escaped char outside a quote (e.g. `\{`/`\}` in a
             // regex value): content, never structure.
             escaped = false;
+            if !ch.is_whitespace() {
+                prev_significant = Some(ch);
+            }
             continue;
         }
         if ch == '\\' {
@@ -37,19 +52,35 @@ fn split_directives(raw: &str) -> Vec<&str> {
             continue;
         }
         match ch {
-            '"' => in_quote = true,
-            '[' | '{' => stack.push(ch),
+            '"' if quote_starts_field_value(
+                prev_significant,
+                stack.iter().any(|opener| *opener == '{'),
+            ) =>
+            {
+                in_quote = true;
+            }
+            '[' | '{' => {
+                stack.push(ch);
+                prev_significant = Some(ch);
+            }
             ']' if stack.last() == Some(&'[') => {
                 stack.pop();
+                prev_significant = Some(ch);
             }
             '}' if stack.last() == Some(&'{') => {
                 stack.pop();
+                prev_significant = Some(ch);
             }
             ',' if stack.is_empty() => {
                 parts.push(&raw[start..i]);
                 start = i + ch.len_utf8();
+                prev_significant = Some(ch);
             }
-            _ => {}
+            _ => {
+                if !ch.is_whitespace() {
+                    prev_significant = Some(ch);
+                }
+            }
         }
     }
     parts.push(&raw[start..]);
@@ -134,7 +165,14 @@ fn trim_punctuation_padding(directive: &str) -> String {
             continue;
         }
         if ch == '"' {
-            in_quote = true;
+            // Only a quote that starts a field value (after `=`, or after a
+            // `,` inside braces) opens quote state; a bare mid-value quote
+            // is regex content (see `quote_starts_field_value`).
+            let prev_significant = out.chars().rev().find(|c| !c.is_whitespace());
+            let inside_braces = stack.iter().any(|frame| matches!(frame, Frame::Brace));
+            if quote_starts_field_value(prev_significant, inside_braces) {
+                in_quote = true;
+            }
             out.push(ch);
             i += 1;
             continue;
@@ -252,6 +290,7 @@ fn level_separator_index(directive: &str) -> Option<usize> {
     let mut stack: Vec<char> = Vec::new();
     let mut in_quote = false;
     let mut escaped = false;
+    let mut prev_significant: Option<char> = None;
     for (i, ch) in directive.char_indices() {
         if in_quote {
             if escaped {
@@ -260,11 +299,15 @@ fn level_separator_index(directive: &str) -> Option<usize> {
                 escaped = true;
             } else if ch == '"' {
                 in_quote = false;
+                prev_significant = Some('"');
             }
             continue;
         }
         if escaped {
             escaped = false;
+            if !ch.is_whitespace() {
+                prev_significant = Some(ch);
+            }
             continue;
         }
         if ch == '\\' {
@@ -272,16 +315,31 @@ fn level_separator_index(directive: &str) -> Option<usize> {
             continue;
         }
         match ch {
-            '"' => in_quote = true,
-            '[' | '{' => stack.push(ch),
+            '"' if quote_starts_field_value(
+                prev_significant,
+                stack.iter().any(|opener| *opener == '{'),
+            ) =>
+            {
+                in_quote = true;
+            }
+            '[' | '{' => {
+                stack.push(ch);
+                prev_significant = Some(ch);
+            }
             ']' if stack.last() == Some(&'[') => {
                 stack.pop();
+                prev_significant = Some(ch);
             }
             '}' if stack.last() == Some(&'{') => {
                 stack.pop();
+                prev_significant = Some(ch);
             }
             '=' if stack.is_empty() => return Some(i),
-            _ => {}
+            _ => {
+                if !ch.is_whitespace() {
+                    prev_significant = Some(ch);
+                }
+            }
         }
     }
     None
@@ -323,6 +381,7 @@ fn directive_has_unbalanced(segment: &str) -> bool {
     let mut stack: Vec<char> = Vec::new();
     let mut in_quote = false;
     let mut escaped = false;
+    let mut prev_significant: Option<char> = None;
     for ch in segment.chars() {
         if in_quote {
             if escaped {
@@ -331,11 +390,15 @@ fn directive_has_unbalanced(segment: &str) -> bool {
                 escaped = true;
             } else if ch == '"' {
                 in_quote = false;
+                prev_significant = Some('"');
             }
             continue;
         }
         if escaped {
             escaped = false;
+            if !ch.is_whitespace() {
+                prev_significant = Some(ch);
+            }
             continue;
         }
         if ch == '\\' {
@@ -343,15 +406,30 @@ fn directive_has_unbalanced(segment: &str) -> bool {
             continue;
         }
         match ch {
-            '"' => in_quote = true,
-            '[' | '{' => stack.push(ch),
+            '"' if quote_starts_field_value(
+                prev_significant,
+                stack.iter().any(|opener| *opener == '{'),
+            ) =>
+            {
+                in_quote = true;
+            }
+            '[' | '{' => {
+                stack.push(ch);
+                prev_significant = Some(ch);
+            }
             ']' if stack.last() == Some(&'[') => {
                 stack.pop();
+                prev_significant = Some(ch);
             }
             '}' if stack.last() == Some(&'{') => {
                 stack.pop();
+                prev_significant = Some(ch);
             }
-            _ => {}
+            _ => {
+                if !ch.is_whitespace() {
+                    prev_significant = Some(ch);
+                }
+            }
         }
     }
     !stack.is_empty() || in_quote
@@ -364,8 +442,10 @@ fn directive_has_unbalanced(segment: &str) -> bool {
 /// escapes are consumed like in [`split_directives`].
 fn split_salvage_pieces(segment: &str) -> Vec<&str> {
     let mut pieces = Vec::new();
+    let mut stack: Vec<char> = Vec::new();
     let mut in_quote = false;
     let mut escaped = false;
+    let mut prev_significant: Option<char> = None;
     let mut start = 0;
     for (i, ch) in segment.char_indices() {
         if in_quote {
@@ -375,42 +455,132 @@ fn split_salvage_pieces(segment: &str) -> Vec<&str> {
                 escaped = true;
             } else if ch == '"' {
                 in_quote = false;
+                prev_significant = Some('"');
             }
             continue;
         }
         if escaped {
             escaped = false;
+            if !ch.is_whitespace() {
+                prev_significant = Some(ch);
+            }
             continue;
         }
         match ch {
             '\\' => escaped = true,
-            '"' => in_quote = true,
+            '"' if quote_starts_field_value(
+                prev_significant,
+                stack.iter().any(|opener| *opener == '{'),
+            ) =>
+            {
+                in_quote = true;
+            }
+            '[' | '{' => {
+                stack.push(ch);
+                prev_significant = Some(ch);
+            }
+            ']' if stack.last() == Some(&'[') => {
+                stack.pop();
+                prev_significant = Some(ch);
+            }
+            '}' if stack.last() == Some(&'{') => {
+                stack.pop();
+                prev_significant = Some(ch);
+            }
             ',' => {
                 pieces.push(&segment[start..i]);
                 start = i + ch.len_utf8();
+                prev_significant = Some(ch);
             }
-            _ => {}
+            _ => {
+                if !ch.is_whitespace() {
+                    prev_significant = Some(ch);
+                }
+            }
         }
     }
-    pieces.push(&segment[start..]);
+    if in_quote {
+        // Unclosed quote at the end: the quote-aware scan above never split
+        // on commas after the quote opened, so the whole tail is one piece
+        // and no sibling after it can salvage. Fall back to a raw comma
+        // split for the current piece (the one holding the quote): pieces
+        // already split before it stay as they are, and the raw split of
+        // the tail at least exposes the absorbed siblings as pieces.
+        for piece in segment[start..].split(',') {
+            pieces.push(piece);
+        }
+    } else {
+        pieces.push(&segment[start..]);
+    }
     pieces
 }
 
 /// Whether `piece` (one comma-separated salvage piece after the first)
-/// starts a fresh bracketed directive: a bare target head immediately
-/// followed by `[{` (`valid[{y=2}]=debug`). A field continuation piece
-/// either carries its own `=` before any `[{` or has brackets/`=` in
-/// the head, so it does not qualify.
+/// starts a fresh bracketed directive — any directive-start bracket
+/// pattern, so an absorbed sibling is detected in every spelling:
+/// `valid[{y=2}]=debug` (target + fields), `valid[span{y=2}]=debug`
+/// (target + named span), `valid[span]=debug` (span-only, no fields),
+/// `[{y=2}]=debug` (empty target), `[span{y=2}]=debug` /
+/// `[span]=debug` (empty-target span-only), and padded forms of any of
+/// these (` valid [{y=2}]`, `[ span {y=2} ]`, ...). A field continuation
+/// piece either carries its own `=` before any bracket or has
+/// brackets/`=` in the head, so it does not qualify: the head scan stops
+/// at the first `=`/brace and requires a `[` next.
 fn fresh_bracketed_directive_piece(piece: &str) -> bool {
     let piece = piece.trim_start();
-    let Some(at) = piece.find("[{") else {
+    if piece.is_empty() {
         return false;
-    };
-    let head = &piece[..at];
-    !head.is_empty()
-        && head
-            .chars()
-            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | ':' | '.'))
+    }
+    // One `[...]` group starting at `at` (pointing at `[`): after `[` and
+    // any padding, either `{` (field list) or a span name followed by
+    // padding and `{`/`]`. Anything else (a regex class, `[]=`, ...) is
+    // not a directive start.
+    fn bracket_group_is_directive_start(bytes: &[u8], at: usize) -> bool {
+        let skip_ws = |mut i: usize| {
+            while i < bytes.len() && (bytes[i] as char).is_whitespace() {
+                i += 1;
+            }
+            i
+        };
+        let mut i = skip_ws(at + 1);
+        if bytes.get(i) == Some(&b'{') {
+            return true;
+        }
+        // Span name: identifier-ish run (letters/digits/`_`/`-`/`.`).
+        let name_start = i;
+        while i < bytes.len()
+            && ((bytes[i] as char).is_ascii_alphanumeric()
+                || matches!(bytes[i], b'_' | b'-' | b'.'))
+        {
+            i += 1;
+        }
+        if i == name_start {
+            return false;
+        }
+        let i = skip_ws(i);
+        matches!(bytes.get(i), Some(b'{') | Some(b']'))
+    }
+    let bytes = piece.as_bytes();
+    if bytes[0] == b'[' {
+        return bracket_group_is_directive_start(bytes, 0);
+    }
+    // Bare target head: identifier/path chars up to the first `[`, with
+    // padding allowed between the head and the bracket. An `=` or brace
+    // in the head means this piece is a field continuation, not a head.
+    let mut i = 0;
+    while i < bytes.len()
+        && ((bytes[i] as char).is_ascii_alphanumeric()
+            || matches!(bytes[i], b'_' | b'-' | b':' | b'.'))
+    {
+        i += 1;
+    }
+    if i == 0 {
+        return false;
+    }
+    while i < bytes.len() && (bytes[i] as char).is_whitespace() {
+        i += 1;
+    }
+    i < bytes.len() && bytes[i] == b'[' && bracket_group_is_directive_start(bytes, i)
 }
 
 /// Parses one directive segment into `valid`, salvaging absorbed siblings
@@ -423,7 +593,98 @@ fn fresh_bracketed_directive_piece(piece: &str) -> bool {
 /// joining validated segments and re-parsing the whole string. Parsing
 /// each segment as one `Directive` and adding the directives to the
 /// filter one by one avoids that re-split entirely.
+/// Bounded piece salvage for an unbalanced segment (see the salvage
+/// comment in [`collect_directives`]): re-split on raw commas and try
+/// longest combinations first. The candidate-byte budget is *per start
+/// piece*: an oversized candidate is skipped (shorter combinations from
+/// the same start, then later starts, still get their turn) instead of
+/// aborting the whole salvage, and the budget resets at each start so
+/// early longest joins from a broken head cannot exhaust it for the
+/// valid directives starting later.
+fn salvage_unbalanced_directive(
+    directive: &str,
+    valid: &mut Vec<tracing_subscriber::filter::Directive>,
+) {
+    if !directive_has_unbalanced(directive) {
+        return;
+    }
+    let pieces: Vec<&str> = split_salvage_pieces(directive);
+    // Bounded salvage: the longest-first search below is O(pieces^3) in
+    // candidate bytes, so a multi-KB unbalanced `RUST_LOG` (one segment
+    // absorbing thousands of comma pieces) would stall startup joining
+    // and re-parsing ever-longer candidates. Cap the pieces considered,
+    // the parse attempts, and the candidate bytes joined per start; past
+    // the pieces/attempts caps the segment simply yields nothing more
+    // (the caller falls back to the default filter when nothing else
+    // parsed).
+    const MAX_SALVAGE_PIECES: usize = 64;
+    const MAX_SALVAGE_ATTEMPTS: usize = 256;
+    const MAX_SALVAGE_CANDIDATE_BYTES: usize = 64 * 1024;
+    if pieces.len() < 2 || pieces.len() > MAX_SALVAGE_PIECES {
+        return;
+    }
+    let mut attempts = 0usize;
+    let mut start = 0;
+    while start < pieces.len() {
+        // Per-start budget (reset): see the fn doc above.
+        let mut candidate_bytes = 0usize;
+        let mut consumed = None;
+        for end in (start + 1..=pieces.len()).rev() {
+            attempts += 1;
+            if attempts > MAX_SALVAGE_ATTEMPTS {
+                return;
+            }
+            let joined = pieces[start..end].join(",");
+            if joined.len() > MAX_SALVAGE_CANDIDATE_BYTES {
+                // Oversized candidate: skip it and try shorter
+                // combinations from this start (and later starts),
+                // instead of returning and losing every later sibling.
+                continue;
+            }
+            candidate_bytes += joined.len();
+            if candidate_bytes > MAX_SALVAGE_CANDIDATE_BYTES {
+                // This start exhausted its budget: move on to the next
+                // start with a fresh budget (not a whole-salvage abort).
+                break;
+            }
+            let candidate = normalize_directive(&joined);
+            if candidate.is_empty() {
+                continue;
+            }
+            if let Ok(parsed) = candidate.parse::<tracing_subscriber::filter::Directive>() {
+                // Longest-first must not let a broken head swallow a
+                // bracketed sibling as one of its fields
+                // (`bad[{x=1,valid[{y=2}]=debug` parses as `bad` with a
+                // bogus field instead of yielding `valid[...]`): when
+                // a later piece starts a fresh bracketed directive,
+                // split there first and let the sibling parse on its
+                // own instead of accepting the swallowing candidate.
+                if let Some(split_at) =
+                    (start + 1..end).find(|&k| fresh_bracketed_directive_piece(pieces[k]))
+                {
+                    consumed = Some(split_at);
+                    break;
+                }
+                valid.push(parsed);
+                consumed = Some(end);
+                break;
+            }
+        }
+        start = consumed.unwrap_or(start + 1);
+    }
+}
+
 fn collect_directives(segment: &str, valid: &mut Vec<tracing_subscriber::filter::Directive>) {
+    // Oversized segments normalize to empty (the >64 KiB guard in
+    // `normalize_directive`), but that must not drop absorbed siblings
+    // sight-unseen: route the raw segment through the bounded piece
+    // salvage above instead (its piece/attempt/byte caps bound the
+    // work, and each candidate is normalized — and so size-guarded —
+    // on its own).
+    if segment.len() > MAX_NORMALIZE_DIRECTIVE_BYTES {
+        salvage_unbalanced_directive(segment, valid);
+        return;
+    }
     let directive = normalize_directive(segment);
     if directive.is_empty() {
         return;
@@ -454,63 +715,7 @@ fn collect_directives(segment: &str, valid: &mut Vec<tracing_subscriber::filter:
     // every absorbed sibling to the one broken segment. A *balanced*
     // but invalid segment (a typo'd level) yields no salvage: its pieces
     // are fragments of the one directive, not siblings.
-    if !directive_has_unbalanced(&directive) {
-        return;
-    }
-    let pieces: Vec<&str> = split_salvage_pieces(&directive);
-    // Bounded salvage: the longest-first search below is O(pieces^3) in
-    // candidate bytes, so a multi-KB unbalanced `RUST_LOG` (one segment
-    // absorbing thousands of comma pieces) would stall startup joining
-    // and re-parsing ever-longer candidates. Cap the pieces considered,
-    // the parse attempts, and the total candidate bytes joined; past
-    // any cap the segment simply yields nothing (the caller falls back
-    // to the default filter when nothing else parsed).
-    const MAX_SALVAGE_PIECES: usize = 64;
-    const MAX_SALVAGE_ATTEMPTS: usize = 256;
-    const MAX_SALVAGE_CANDIDATE_BYTES: usize = 64 * 1024;
-    if pieces.len() < 2 || pieces.len() > MAX_SALVAGE_PIECES {
-        return;
-    }
-    let mut attempts = 0usize;
-    let mut candidate_bytes = 0usize;
-    let mut start = 0;
-    while start < pieces.len() {
-        let mut consumed = None;
-        for end in (start + 1..=pieces.len()).rev() {
-            attempts += 1;
-            if attempts > MAX_SALVAGE_ATTEMPTS {
-                return;
-            }
-            let joined = pieces[start..end].join(",");
-            candidate_bytes += joined.len();
-            if candidate_bytes > MAX_SALVAGE_CANDIDATE_BYTES {
-                return;
-            }
-            let candidate = normalize_directive(&joined);
-            if candidate.is_empty() {
-                continue;
-            }
-            if let Ok(parsed) = candidate.parse::<tracing_subscriber::filter::Directive>() {
-                // Longest-first must not let a broken head swallow a
-                // bracketed sibling as one of its fields
-                // (`bad[{x=1,valid[{y=2}]=debug` parses as `bad` with a
-                // bogus field instead of yielding `valid[...]`): when
-                // a later piece starts a fresh bracketed directive,
-                // split there first and let the sibling parse on its
-                // own instead of accepting the swallowing candidate.
-                if let Some(split_at) =
-                    (start + 1..end).find(|&k| fresh_bracketed_directive_piece(pieces[k]))
-                {
-                    consumed = Some(split_at);
-                    break;
-                }
-                valid.push(parsed);
-                consumed = Some(end);
-                break;
-            }
-        }
-        start = consumed.unwrap_or(start + 1);
-    }
+    salvage_unbalanced_directive(&directive, valid);
 }
 
 /// Builds the launch `EnvFilter` from a `RUST_LOG` value: each segment is
@@ -730,6 +935,102 @@ mod tests {
     fn oversized_directive_normalizes_to_nothing() {
         let huge = "t".repeat(MAX_NORMALIZE_DIRECTIVE_BYTES + 1);
         assert_eq!(normalize_directive(&huge), "");
+    }
+
+    #[test]
+    fn fresh_bracketed_piece_covers_span_and_empty_target_forms() {
+        // Every directive-start bracket pattern counts: target+fields,
+        // target+named span, span-only (no fields), empty target, and
+        // padded spellings of each.
+        for piece in [
+            "valid[{y=2}]=debug",
+            "valid[span{y=2}]=debug",
+            "valid[span]=debug",
+            "[{y=2}]=debug",
+            "[span{y=2}]=debug",
+            "[span]=debug",
+            " valid [{y=2}]=debug",
+            " valid [ span {y=2} ]=debug",
+            "[ {y=2} ]=debug",
+            "[ span ]=debug",
+        ] {
+            assert!(fresh_bracketed_directive_piece(piece), "{piece:?}");
+        }
+        // Field continuations are not fresh directive starts.
+        for piece in ["y=2", "msg=foo[bar]", "plain"] {
+            assert!(!fresh_bracketed_directive_piece(piece), "{piece:?}");
+        }
+    }
+
+    #[test]
+    fn bracketed_span_sibling_is_not_swallowed_as_a_field() {
+        let filter = build_env_filter("bad[{x=1,valid[span{y=2}]=debug", "truongpaper=info");
+        let text = filter.to_string();
+        assert!(text.contains("valid[span{y=2}]=debug"), "{text}");
+        assert!(!text.contains("bad"), "{text}");
+    }
+
+    #[test]
+    fn unclosed_quote_falls_back_to_raw_split_for_salvage() {
+        assert_eq!(
+            split_salvage_pieces(r#"bad[{msg="a,valid=debug"#),
+            vec![r#"bad[{msg="a"#, "valid=debug"]
+        );
+        let filter = build_env_filter(r#"bad[{msg="a,valid=debug"#, "truongpaper=info");
+        let text = filter.to_string();
+        assert!(text.contains("valid=debug"), "{text}");
+        assert!(!text.contains("bad"), "{text}");
+    }
+
+    #[test]
+    fn bare_mid_value_quote_does_not_toggle_quote_state() {
+        // A bare `"` inside an unquoted regex value is literal: it must
+        // not pair across directives and swallow their commas.
+        assert_eq!(
+            split_directives(r#"t[{msg=a"b}]=info, valid=debug"#),
+            vec![r#"t[{msg=a"b}]=info"#, " valid=debug"]
+        );
+        assert_eq!(
+            split_directives(r#"t[{msg=a"b}]=info, u[{msg=c"d}]=info, valid=debug"#),
+            vec![
+                r#"t[{msg=a"b}]=info"#,
+                r#" u[{msg=c"d}]=info"#,
+                " valid=debug"
+            ]
+        );
+        assert!(!directive_has_unbalanced(r#"t[{msg=a"b}]=info"#));
+        // A quote that starts the field value (after `=`) still quotes.
+        assert_eq!(
+            split_directives(r#"t[{msg="a,b"}]=info, valid=debug"#),
+            vec![r#"t[{msg="a,b"}]=info"#, " valid=debug"]
+        );
+    }
+
+    #[test]
+    fn salvage_budget_is_per_start_not_cumulative_abort() {
+        // Early longest joins from the broken head each fit the byte cap
+        // individually but exhaust it cumulatively; the valid sibling at
+        // a later start must still salvage on its fresh budget.
+        let raw = format!(
+            "bad[,p={},q={},valid=debug",
+            "a".repeat(30_000),
+            "b".repeat(30_000)
+        );
+        let filter = build_env_filter(&raw, "truongpaper=info");
+        let text = filter.to_string();
+        assert!(text.contains("valid=debug"), "{text}");
+        assert!(!text.contains("bad"), "{text}");
+    }
+
+    #[test]
+    fn oversized_segment_routes_through_bounded_salvage() {
+        // >64 KiB segment normalizes to empty, but its absorbed sibling
+        // past the huge piece must still salvage (bounded caps apply).
+        let raw = format!("bad[{{x=1,{},valid=debug", "a".repeat(70_000));
+        let filter = build_env_filter(&raw, "truongpaper=info");
+        let text = filter.to_string();
+        assert!(text.contains("valid=debug"), "{text}");
+        assert!(!text.contains("bad"), "{text}");
     }
 
     #[test]

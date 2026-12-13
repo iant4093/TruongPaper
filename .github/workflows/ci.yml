@@ -27,6 +27,17 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
+      # Round-36 #27: publish=true on a non-main ref must FAIL the run, not
+      # silently skip the release job (its `if` requires main) and report a
+      # green run that published nothing. Guard first, before any work.
+      - name: Guard publish flag (publish=true requires main)
+        if: github.event_name == 'workflow_dispatch' && inputs.publish
+        shell: bash
+        run: |
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::error::inputs.publish=true requires refs/heads/main (got $GITHUB_REF); refusing a successful run that publishes nothing."
+            exit 1
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -176,6 +187,12 @@ jobs:
     needs: build
     # First builds are test installers. Publishing is an explicit action after live testing.
     if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main'
+    # Round-36 #27: publish runs in its OWN concurrency group, never
+    # cancelled-grouped with ci — a new ci push must never cancel an
+    # in-flight release publish (and vice versa).
+    concurrency:
+      group: publish-${{ github.ref }}
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:

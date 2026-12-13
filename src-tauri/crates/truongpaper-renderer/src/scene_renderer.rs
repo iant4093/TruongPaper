@@ -1300,6 +1300,10 @@ type WePassCacheKey = (
     String,
     wgpu::TextureFormat,
     BlendMode,
+    // FNV-1a hash of the two stage files' current VFS contents: without
+    // it a shader edited on disk (same path/combos) kept hitting the
+    // stale compiled pipeline for the whole session.
+    u64,
 );
 
 /// A compiled WE pass pipeline shared by every pass with the same
@@ -4725,6 +4729,12 @@ impl SceneRenderer {
         if let Some(pass) = base.as_mut() {
             let bindings = self.base_slot_bindings(layer, targets, plan);
             self.rebind_pass_texture_bind_group(device, pass, &bindings);
+            if let (Some(d), Some(t)) = (
+                plan.all_fbos().find(|f| f.id == RenderTargetId::FboA),
+                targets.get(&RenderTargetId::FboA),
+            ) {
+                pass.texel_scale = shrink_ratio((d.width, d.height), (t.width, t.height));
+            }
         }
         for (gpu_step, plan_step) in steps.iter_mut().zip(plan.steps.iter()) {
             match gpu_step {
@@ -5257,6 +5267,31 @@ impl SceneRenderer {
         let mut combo_pairs: Vec<(String, i32)> =
             combos.iter().map(|(k, v)| (k.clone(), *v)).collect();
         combo_pairs.sort();
+        // Content identity of the stage files (FNV-1a over path +
+        // bytes): the cache must miss when a shader file's contents
+        // change under the same path.
+        let (cvpath, cfpath) = shader_stage_paths(shader);
+        let mut content_hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for part in [cvpath.as_str(), cfpath.as_str()] {
+            for b in part.bytes() {
+                content_hash ^= u64::from(b);
+                content_hash = content_hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            match vfs.read_bytes(part) {
+                Ok(bytes) => {
+                    content_hash ^= bytes.len() as u64;
+                    content_hash = content_hash.wrapping_mul(0x0000_0100_0000_01b3);
+                    for &b in &bytes {
+                        content_hash ^= u64::from(b);
+                        content_hash = content_hash.wrapping_mul(0x0000_0100_0000_01b3);
+                    }
+                }
+                Err(_) => {
+                    content_hash ^= 0xff;
+                    content_hash = content_hash.wrapping_mul(0x0000_0100_0000_01b3);
+                }
+            }
+        }
         let cache_key: WePassCacheKey = (
             shader.to_string(),
             combo_pairs,
@@ -5264,6 +5299,7 @@ impl SceneRenderer {
             format!("{tex0_format:?}"),
             target_format,
             blending,
+            content_hash,
         );
         // Owned lookup first: holding the `RefCell` borrow in the
         // `if let` scrutinee kept it live through the `else` arm, so
@@ -5548,6 +5584,11 @@ impl SceneRenderer {
         self.model3d = None;
         self.model_depth_live_synced = 0;
         self.puppet_cache.clear();
+        // Reloads rebuild every shader pass below: drop the compiled
+        // pipeline cache so no stale pipeline survives into the new
+        // scene (the content hash in each key covers on-disk edits
+        // within a load; this covers scene-to-scene retention).
+        self.we_pass_pipelines.borrow_mut().clear();
         self.diagnostics = DiagnosticsLog::default();
 
         let mut plans: Vec<_> = graph
@@ -6636,6 +6677,14 @@ impl SceneRenderer {
                 ) {
                     Ok(mut p) => {
                         p.sprite = tex0.and_then(|t| t.sprite.clone());
+                        // Shrunk-FboA texel scale like the effect passes:
+                        // the base pass writes into FboA too.
+                        if let (Some(d), Some(t)) = (
+                            plan.all_fbos().find(|f| f.id == RenderTargetId::FboA),
+                            targets.get(&RenderTargetId::FboA),
+                        ) {
+                            p.texel_scale = shrink_ratio((d.width, d.height), (t.width, t.height));
+                        }
                         base = Some(p);
                     }
                     Err(e) => {
@@ -8317,13 +8366,17 @@ impl SceneRenderer {
             }
             need
         };
-        if into_scene
-            && (fx.plan.uses_full_frame_buffer
-                || fx.base_uses_full_frame
-                || fx.samples_scene
-                || members_need_full_frame
-                || color_blend
-                || backdrop)
+        // The entry copy also fires for a nested group's backdrop at any
+        // destination: a copybackground group inside a parent target
+        // still needs a fresh scene snapshot behind it (its backdrop
+        // draw below is not gated on `into_scene` either).
+        if backdrop
+            || (into_scene
+                && (fx.plan.uses_full_frame_buffer
+                    || fx.base_uses_full_frame
+                    || fx.samples_scene
+                    || members_need_full_frame
+                    || color_blend))
         {
             self.copy_scene_to_full_frame(encoder);
         }
@@ -8340,7 +8393,10 @@ impl SceneRenderer {
                     Some(wgpu::Color::TRANSPARENT),
                     |_| {},
                 );
-                if let (Some(draw), true) = (&group.backdrop, into_scene) {
+                // Backdrop copy for ANY destination (not only into the
+                // scene): a nested copybackground group's backdrop was
+                // never drawn when its parent target was the dest.
+                if let Some(draw) = &group.backdrop {
                     queue.write_buffer(
                         &draw.uniform,
                         0,
@@ -8502,7 +8558,18 @@ impl SceneRenderer {
                         continue;
                     };
                     if let Some(base) = &fx.base {
-                        Self::write_we_uniforms(queue, base, &local_values, None);
+                        // Shrunk FboA: coarser texels, like effect passes.
+                        let shrunk = (base.texel_scale != Vec2::ONE).then(|| {
+                            let mut v = local_values.clone();
+                            v.texel_size *= base.texel_scale;
+                            v
+                        });
+                        Self::write_we_uniforms(
+                            queue,
+                            base,
+                            shrunk.as_ref().unwrap_or(&local_values),
+                            None,
+                        );
                         run_pass(encoder, "scene_layer_base", view, transparent, |rp| {
                             rp.set_pipeline(&base.pipeline);
                             rp.set_bind_group(0, &base.uniform_bind_group, &[]);

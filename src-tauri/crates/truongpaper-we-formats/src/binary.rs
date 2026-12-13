@@ -2921,8 +2921,9 @@ fn embedded_png_text_valid(data: &[u8], ty: &[u8]) -> bool {
 /// copy + string capacity, `tEXt` at raw growth peak + retained-text
 /// growth peak (up to 2 B/byte expanded), `eXIf` at raw growth peak +
 /// cloned retained copy — every counted entry also charged
-/// [`PNG_ENTRY_OVERHEAD_BYTES`] (for `iTXt`, capacity-bound for the
-/// whole Vec: `png_capacity_bound(entries) * PNG_ENTRY_OVERHEAD_BYTES`),
+/// [`PNG_ENTRY_OVERHEAD_BYTES`] (flat for `iCCP`/`eXIf`; for the text
+/// kinds `zTXt`/`iTXt`/`tEXt`, capacity-bound per kind Vec:
+/// `png_capacity_bound(entries) * PNG_ENTRY_OVERHEAD_BYTES` each),
 /// and the chunk walk capped at 1<<20
 /// chunks (fail closed past it) like photo-api. `0` for other formats.
 fn embedded_retained_bound(raw: &[u8]) -> u64 {
@@ -2947,6 +2948,11 @@ fn embedded_retained_bound(raw: &[u8]) -> u64 {
     // of a flat per-entry charge that undercounts the Vec capacity
     // by up to ~44 MiB at 524289 entries.
     let mut itxt_entries: u64 = 0;
+    // zTXt/tEXt entries are likewise retained in per-kind Vecs in png:
+    // their 112 B entry overhead is capacity-bound for each Vec
+    // (charged after the walk like iTXt), not flat per entry.
+    let mut ztxt_entries: u64 = 0;
+    let mut txt_entries: u64 = 0;
     // png accepts only the FIRST iCCP (first wins, duplicates are
     // benign-rejected pre-inflate): duplicates charge their compressed
     // growth peak only, never inflated/retained.
@@ -3015,14 +3021,15 @@ fn embedded_retained_bound(raw: &[u8]) -> u64 {
                 }
             }
             // Raw chunk buffer growth peak + retained compressed copy
-            // + string capacities (next-pow2) + entry overhead.
-            // Invalid: compressed growth peak only (see `text_valid`).
+            // + string capacities (next-pow2); the entry overhead is
+            // capacity-bound for the whole Vec after the walk (like
+            // iTXt). Invalid: compressed growth peak only.
             b"zTXt" => {
                 if text_valid {
+                    ztxt_entries = ztxt_entries.saturating_add(1);
                     png_growth_peak(u64::from(chunk_len))
                         .saturating_add(u64::from(chunk_len))
                         .saturating_add(png_capacity_bound(u64::from(chunk_len)))
-                        .saturating_add(PNG_ENTRY_OVERHEAD_BYTES)
                 } else {
                     png_growth_peak(u64::from(chunk_len))
                 }
@@ -3042,13 +3049,13 @@ fn embedded_retained_bound(raw: &[u8]) -> u64 {
                 }
             }
             // Raw chunk buffer growth peak + retained text growth peak
-            // (up to 2 B/byte as UTF-8) + entry overhead.
-            // Invalid: compressed growth peak only.
+            // (up to 2 B/byte as UTF-8); entry overhead capacity-bound
+            // after the walk (like iTXt). Invalid: peak only.
             b"tEXt" => {
                 if text_valid {
+                    txt_entries = txt_entries.saturating_add(1);
                     png_growth_peak(u64::from(chunk_len))
                         .saturating_add(png_growth_peak(u64::from(chunk_len).saturating_mul(2)))
-                        .saturating_add(PNG_ENTRY_OVERHEAD_BYTES)
                 } else {
                     png_growth_peak(u64::from(chunk_len))
                 }
@@ -3083,9 +3090,12 @@ fn embedded_retained_bound(raw: &[u8]) -> u64 {
             _ => break,
         }
     }
-    // Vec<ITXtChunk> capacity charge (see `itxt_entries` above).
+    // Per-kind Vec capacity charges (see `itxt_entries` above): each
+    // text kind's Vec retains next-pow2 capacity slots at 112 B each.
     bound = bound
-        .saturating_add(png_capacity_bound(itxt_entries).saturating_mul(PNG_ENTRY_OVERHEAD_BYTES));
+        .saturating_add(png_capacity_bound(itxt_entries).saturating_mul(PNG_ENTRY_OVERHEAD_BYTES))
+        .saturating_add(png_capacity_bound(ztxt_entries).saturating_mul(PNG_ENTRY_OVERHEAD_BYTES))
+        .saturating_add(png_capacity_bound(txt_entries).saturating_mul(PNG_ENTRY_OVERHEAD_BYTES));
     bound.min(CAP)
 }
 

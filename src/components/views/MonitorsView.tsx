@@ -334,6 +334,23 @@ export const MonitorsView: React.FC = () => {
         const r = results[i]; return !r || r.status !== 'fulfilled' || r.value === false;
       }).map((w) => w.wallpaperId));
       setUntrustedApps(next);
+      // Re-derive the recheck watch set from CURRENT pending state, not
+      // only this run's clearedPendingId delta: a superseding run starts
+      // after the previous commit already advanced the slots to null, so
+      // its clearedPendingId is null even though the item is still
+      // untrusted and awaiting its grant. Candidates: the cleared id,
+      // the pending park at run start / as of last commit, the pending
+      // slot read fresh at commit time, and any id a prior loop is still
+      // watching — each only while this commit lists it untrusted.
+      const watchCandidates = new Set<string>();
+      const considerWatch = (id: string | null | undefined) => {
+        if (id && next.has(id)) watchCandidates.add(id);
+      };
+      considerWatch(clearedPendingId);
+      considerWatch(pendingAtStart?.wallpaperId);
+      considerWatch(prevPending?.wallpaperId);
+      considerWatch(useAppStore.getState().pendingUntrustedApplication?.wallpaperId);
+      for (const pendingId of sharedTrustRecheckIds) considerWatch(pendingId);
       // An authoritative commit that no longer lists a recheck target as
       // untrusted retires the landing watch for it (per id: other parks
       // still awaiting recheck keep their watches).
@@ -346,32 +363,36 @@ export const MonitorsView: React.FC = () => {
       // its label must clear once the grant lands, not stick as
       // "(Application — not trusted)" forever. A dismiss also clears the
       // slot; the retries then simply keep answering false and stop.
-      if (clearedPendingId && next.has(clearedPendingId)) {
+      for (const watchId of watchCandidates) {
         // Add to the watch set rather than overwriting a single target: an
         // earlier park whose timed recheck was seq-aborted keeps its
         // landing watch below until its own grant lands.
-        sharedTrustRecheckIds.add(clearedPendingId);
+        sharedTrustRecheckIds.add(watchId);
         void (async () => {
-          // Retire this id's landing watch on EVERY exit (seq-abort,
-          // unmount, trusted, bound exhausted) via finally: leaving it set
-          // on an aborted/orphaned exit would keep the full hash IPC
-          // running on EVERY monitors change — including per-tick volume
-          // drags — indefinitely. A superseding run that still sees the
-          // item untrusted re-adds its own watch when its verdict commits.
+          // Retire this id's landing watch only when THIS loop still owns
+          // the run (trusted / bound exhausted while current): an aborted
+          // exit (superseded seq or unmount) must NOT delete it here —
+          // the superseding commit re-derives the candidate set above
+          // (recheckIds ∩ next, plus current pending state) and restarts
+          // its own loop. The previous unconditional finally-delete
+          // removed the watch the superseding commit then had no way to
+          // re-derive (its clearedPendingId was null), stranding the
+          // stale untrusted label. A current loop's exit still retires
+          // the watch, so the landing IPC cannot run indefinitely.
           try {
             for (const delay of [0, 100, 250, 500, 1000, 2000]) {
               await new Promise((resolve) => { setTimeout(resolve, delay); });
               if (!alive || seq !== sharedTrustCheckSeq) return;
               try {
-                if (await isApplicationTrusted(clearedPendingId)) {
+                if (await isApplicationTrusted(watchId)) {
                   if (!alive || seq !== sharedTrustCheckSeq) return;
-                  forgetUntrusted(clearedPendingId);
+                  forgetUntrusted(watchId);
                   return;
                 }
               } catch { /* keep rechecking within the bound */ }
             }
           } finally {
-            sharedTrustRecheckIds.delete(clearedPendingId);
+            if (alive && seq === sharedTrustCheckSeq) sharedTrustRecheckIds.delete(watchId);
           }
         })();
       }

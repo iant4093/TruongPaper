@@ -9,6 +9,12 @@ import type { WallpaperSource } from '../types/ipc';
 /** At most this many toasts on screen; the rest wait their turn in the queue below. */
 const MAX_VISIBLE_TOASTS = 3;
 
+/** Short re-check grace when the auto-dismiss timer fires while the toast /
+ *  banner is hovered or focused: re-arming the FULL duration (the old
+ *  behaviour) kept a just-unhovered toast alive for another whole
+ *  TOAST_MS, contradicting the stated "short grace period" intent. */
+const TOAST_REARM_GRACE_MS = 500;
+
 /** Stable empty-list fallback for selectors: a fresh `[]` per render reads
  *  as a changed value on every check, so a throwing `state.toasts` getter
  *  (fallback on every render) rerendered forever. One module-level array
@@ -49,18 +55,21 @@ const isValidToast = (entry: unknown): entry is Toast => snapshotToast(entry) !=
 // Deduped by finite id within the batch (first wins): duplicate-id entries
 // never both enter the host queue / banner (seen-sets stay aligned).
 const safeToasts = (list: unknown): Toast[] => {
+  // `out` lives OUTSIDE the try: a mid-array iterator throw must preserve
+  // the valid prefix already yielded, not discard it to [] (losing every
+  // toast before the throwing entry).
+  const seen = new Set<number>();
+  const out: Toast[] = [];
   try {
     if (!Array.isArray(list)) return [];
-    const seen = new Set<number>();
-    const out: Toast[] = [];
     for (const entry of list) {
       const snap = snapshotToast(entry);
       if (!snap || seen.has(snap.id)) continue;
       seen.add(snap.id);
       out.push(snap);
     }
-    return out;
-  } catch { return []; }
+  } catch { /* preserve the yielded prefix below */ }
+  return out;
 };
 /** Single-read confirm snapshot: the id and the render shape are decided by
  *  ONE pass over the entry, so a malformed entry's authoritative id (used
@@ -130,8 +139,14 @@ const snapshotPending = (entry: unknown): PendingUntrustedApplication | null => 
     if (fingerprint !== undefined && fingerprint !== null && typeof fingerprint !== 'string') return null;
     const expectedFingerprint = p.expectedFingerprint;
     if (expectedFingerprint !== undefined && expectedFingerprint !== null && typeof expectedFingerprint !== 'string') return null;
-    const applySeq = p.applySeq;
-    const probeParked = p.probeParked;
+    // Optional fields read in their OWN guarded passes: a throwing getter
+    // must default them to undefined, not null the whole (otherwise valid)
+    // entry via the outer catch — losing it made eviction clear the prompt
+    // silently instead of rendering it without the optionals.
+    let applySeq: unknown;
+    try { applySeq = p.applySeq; } catch { applySeq = undefined; }
+    let probeParked: unknown;
+    try { probeParked = p.probeParked; } catch { probeParked = undefined; }
     return {
       wallpaperId, monitorId, source, fingerprint, expectedFingerprint,
       ...(typeof applySeq === 'number' && Number.isFinite(applySeq) ? { applySeq } : {}),
@@ -330,12 +345,13 @@ const ToastItem: React.FC<{ toast: Toast; onDismiss: (id: number) => void; stack
     // toast away underneath the pending undo.
     if (undoing) return;
     let timer: number;
-    const arm = () => {
+    const arm = (delay: number = snap?.tone === 'error' ? TOAST_ERROR_MS : TOAST_MS) => {
       timer = window.setTimeout(() => {
         // Keep it while the pointer is over it (or keyboard focus is inside it —
-        // focus sits on Undo while operating it), then give a short grace period.
-        if (hovered.current || focused.current) arm(); else dismissSelf();
-      }, snap?.tone === 'error' ? TOAST_ERROR_MS : TOAST_MS);
+        // focus sits on Undo while operating it), re-checking after a short
+        // grace period rather than re-arming the full duration.
+        if (hovered.current || focused.current) arm(TOAST_REARM_GRACE_MS); else dismissSelf();
+      }, delay);
     };
     arm();
     return () => window.clearTimeout(timer);
@@ -449,15 +465,29 @@ const ConfirmDialogContent: React.FC<{ request: ConfirmRequest }> = ({ request }
       if (typeof fresh === 'function') { fresh(ok, id); dispatched = true; }
     } catch { dispatched = false; }
     if (dispatched) {
-      // Verify the prompt actually left (a foreign no-op answer leaves it):
-      // a promoted successor (different id) or an empty slot means success.
+      // Verify the prompt actually left via the ANSWER path: success is an
+      // EMPTY slot, or a different VALID occupant (a successor promoted by
+      // a settling answer). Any other occupant change — a malformed
+      // replacement (e.g. a NaN-id entry, whose snapshot id is null), a
+      // same-id entry, or the original still parked after a foreign no-op
+      // answer — is NOT success: the old `snapshot.id !== id` check read a
+      // malformed occupant's null id as "gone", skipped the token settle
+      // below, and left the ask hanging forever. Fall through instead so
+      // the original occupant's token is resolved with this answer.
       // UNKNOWN state (getState threw / returned null, or the confirm read
-      // threw) is NOT success: `null !== id` used to skip the fallback and
-      // strand the dialog on every click — fall through instead.
+      // threw) is likewise NOT success — fall through.
       let verifiedGone = false;
       try {
         const state = safeFeedbackState();
-        if (state) verifiedGone = snapshotConfirmEntry(state.confirm).id !== id;
+        if (state) {
+          const rawConfirm = state.confirm;
+          if (rawConfirm == null) {
+            verifiedGone = true;
+          } else {
+            const occupantSnap = snapshotConfirmEntry(rawConfirm);
+            verifiedGone = occupantSnap.snapshot !== null && occupantSnap.id !== id;
+          }
+        }
       } catch { verifiedGone = false; }
       if (verifiedGone) return;
     }
@@ -479,6 +509,22 @@ const ConfirmDialogContent: React.FC<{ request: ConfirmRequest }> = ({ request }
         settledViaOccupant = true;
       }
     } catch { /* resolve guarded: fall through to the request snapshot */ }
+    if (!settledViaOccupant) {
+      // The occupant captured BEFORE dispatch is the original again: a
+      // non-settling answer may have replaced it (malformed NaN-id entry,
+      // same-id successor) before the re-read above, so the post-dispatch
+      // occupant no longer names this prompt — resolve the ORIGINAL
+      // occupant token directly (token-matched, so a successor reusing
+      // the id is never settled through it).
+      try {
+        const startSnapshot = snapshotConfirmEntry(occupantAtStart);
+        if (startSnapshot.id === id && startSnapshot.snapshot
+          && matchesStartToken(occupantAtStart, startSnapshot.id, startSnapshot.snapshot.resolve)) {
+          startSnapshot.snapshot.resolve(ok);
+          settledViaOccupant = true;
+        }
+      } catch { /* resolve guarded: fall through to the request snapshot */ }
+    }
     if (!settledViaOccupant) {
       try {
         const req = requestRef.current;
@@ -1134,10 +1180,16 @@ export const StatusBanner: React.FC = () => {
     if (toastsReadFailedRef.current || toastsRaw === EMPTY_TOASTS) return;
     if (!Array.isArray(toastsRaw)) return;
     const presentIds = new Set<number>();
-    for (const entry of toastsRaw) {
-      const id = safeToastId(entry);
-      if (id !== null) presentIds.add(id);
-    }
+    // A throwing iterator (foreign array/proxy whose next() throws
+    // mid-walk) must skip the prune entirely: unguarded, it escaped the
+    // effect and unmounted the banner/root, and the partially-walked
+    // present-set would also have pruned ids still in the list.
+    try {
+      for (const entry of toastsRaw) {
+        const id = safeToastId(entry);
+        if (id !== null) presentIds.add(id);
+      }
+    } catch { return; }
     setLocallyDismissedIds((prev) => {
       if (prev.size === 0) return prev;
       let pruned = false;
@@ -1323,6 +1375,12 @@ export const StatusBanner: React.FC = () => {
   // must not inherit focus through the stale record. A transient shown=null
   // with toasts still present (successor selection in flight) keeps it.
   useEffect(() => {
+    // Unreadable list (EMPTY fallback after a throwing getter) is NOT an
+    // empty slot: clearing shownIds / the focus-held record there would
+    // resurrect dismissed predecessors and strand successor refocus when
+    // the getter recovers. Skip the clear until the list reads empty for
+    // real.
+    if (toastsReadFailedRef.current || toastsRaw === EMPTY_TOASTS) return;
     if (toasts.length === 0) {
       bannerFocusHeldRef.current = false;
       bannerFocusHeldForRef.current = null;
@@ -1330,7 +1388,7 @@ export const StatusBanner: React.FC = () => {
       // resets instead of growing across every toast ever shown.
       shownIdsRef.current.clear();
     }
-  }, [toasts.length]);
+  }, [toasts.length, toastsRaw]);
   // A new banner message gets fresh pause state — but recomputed, not
   // blanket-reset: under a stationary cursor the replacement banner mounts
   // beneath the pointer without any mouseenter, and clearing hover would
@@ -1394,10 +1452,13 @@ export const StatusBanner: React.FC = () => {
     const shownIdNow = shown.id;
     const duration = shown.tone === 'error' ? TOAST_ERROR_MS : shown.undo ? TOAST_MS : STATUS_MS;
     let timer: number;
-    const arm = () => {
+    const arm = (delay: number = duration) => {
       timer = window.setTimeout(() => {
-        if (hoverPausedRef.current || focusPausedRef.current) arm(); else dismiss(shownIdNow);
-      }, duration);
+        // Hovered/focused at fire time: re-check after a short grace, not
+        // another full duration (a just-unhovered banner would otherwise
+        // linger a whole TOAST_MS past the pointer leaving).
+        if (hoverPausedRef.current || focusPausedRef.current) arm(TOAST_REARM_GRACE_MS); else dismiss(shownIdNow);
+      }, delay);
     };
     arm();
     return () => window.clearTimeout(timer);

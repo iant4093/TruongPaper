@@ -49,12 +49,19 @@ const composedParentOf = (node: Element): Element | null => {
     return rootNode && 'host' in rootNode ? rootNode.host : null;
   } catch { return null; }
 };
+/** Depth cap for composed-ancestor walks (mirrors useModalFocus's
+ *  MAX_ANCESTOR_WALK_DEPTH): a seen-set alone cannot stop a hostile
+ *  fixture whose parent/slot getters fabricate a fresh element per
+ *  read (never repeating identity). */
+const MAX_COMPOSED_WALK_DEPTH = 1000;
 const composedContainsEl = (ancestor: Element, el: Element): boolean => {
   let node: Element | null = el;
   const seen = new Set<Element>();
-  while (node && !seen.has(node)) {
+  let depth = 0;
+  while (node && !seen.has(node) && depth < MAX_COMPOSED_WALK_DEPTH) {
     if (node === ancestor) return true;
     seen.add(node);
+    depth += 1;
     node = composedParentOf(node);
   }
   return false;
@@ -63,9 +70,11 @@ const composedContainsEl = (ancestor: Element, el: Element): boolean => {
 const topmostComposedAncestorEl = (el: Element): Element => {
   let node: Element = el;
   const seen = new Set<Element>();
+  let depth = 0;
   for (;;) {
-    if (seen.has(node)) return node;
+    if (seen.has(node) || depth >= MAX_COMPOSED_WALK_DEPTH) return node;
     seen.add(node);
+    depth += 1;
     const parent = composedParentOf(node);
     if (!parent || parent === node) return node;
     node = parent;
@@ -219,7 +228,16 @@ export const pushEscapeLayerBelowNewerThan = (batchStartSeq: number, alreadyPlac
   for (let i = 0; i < layers.length; i += 1) {
     const t = layers[i];
     if (alreadyPlaced.has(t) || (layerSeqByToken.get(t) ?? 0) <= batchStartSeq) continue;
-    if (!anchor) { at = i; break; }
+    if (!anchor) {
+      // No anchor to tree-order against: seq decides (earlier queued push
+      // slots below the later direct push; a later queued push stays above
+      // this direct layer and keeps scanning) instead of blindly taking
+      // the first same-batch direct layer as the boundary.
+      const queuedSeqForNullAnchor = layerSeqByToken.get(token) ?? Number.POSITIVE_INFINITY;
+      const directSeqForNullAnchor = layerSeqByToken.get(t) ?? 0;
+      if (queuedSeqForNullAnchor < directSeqForNullAnchor) { at = i; break; }
+      continue;
+    }
     const directAnchor = layerAnchorByToken.get(t) ?? null;
     if (!directAnchor) { at = i; break; }
     const cmp = compareTreeOrder(anchor, directAnchor);
@@ -265,11 +283,24 @@ export const pushEscapeLayer = (anchor?: Element | null): symbol => {
   const token = Symbol('escape-layer');
   layerSeqByToken.set(token, ++layerPushSeq);
   layerAnchorByToken.set(token, anchor ?? null);
+  // Tokens the pre-push flush placed during THIS push (the queued batch it
+  // flushed): the slotting below must consider them even across a turn
+  // boundary (the hook's tree-order insertion is their criterion).
+  let flushedTokens: ReadonlySet<symbol> = new Set();
   if (prePushFlush && !flushingPrePush) {
+    const layersBeforeFlush = new Set(layers);
     flushingPrePush = true;
     try { prePushFlush(token, anchor ?? null); } catch { /* a flush failure must not lose this layer */ } finally { flushingPrePush = false; }
-    // The flush hook may have inserted the token at its tree position.
-    if (layers.includes(token)) return token;
+    // The flush hook may have inserted the token below a flushed layer.
+    // Do NOT return it there: that insertion only compared against the
+    // FLUSHED layers, bypassing pre-existing same-turn layers sitting
+    // BELOW the flushed token (this token would land above them even
+    // when its anchor follows theirs — wrong Escape order). Lift it back
+    // out and let the tree-slotting below re-place it at the earliest
+    // correct index over ALL layers (flushed, same-turn, containment).
+    const insertedAt = layers.indexOf(token);
+    if (insertedAt >= 0) layers.splice(insertedAt, 1);
+    flushedTokens = new Set(layers.filter((t) => !layersBeforeFlush.has(t)));
   }
   // Tree-slot against ALL existing same-turn layers by anchor tree order —
   // not only the layers THIS push's pre-push hook flushed: an intervening
@@ -296,6 +327,10 @@ export const pushEscapeLayer = (anchor?: Element | null): symbol => {
       const existingAnchor = layerAnchorByToken.get(t) ?? null;
       if (!existingAnchor || existingAnchor === anchor) continue;
       const sameTurn = (layerSeqByToken.get(t) ?? 0) > turnStartSeq;
+      if (flushedTokens.has(t) && compareTreeOrder(anchor, existingAnchor) < 0) {
+        layers.splice(i, 0, token);
+        return token;
+      }
       if (sameTurn && compareTreeOrder(anchor, existingAnchor) < 0) {
         layers.splice(i, 0, token);
         return token;

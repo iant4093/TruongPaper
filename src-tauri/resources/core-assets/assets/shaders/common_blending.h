@@ -17,38 +17,6 @@ vec3 TpBlendSetSat(vec3 c, float s) {
     float x = max(max(c.r, c.g), c.b);
     return x > n ? (c - n) * s / (x - n) : vec3(0.0);
 }
-vec3 ApplyBlending(int mode, vec3 base, vec3 layer, float amount) {
-    vec3 result = layer;
-    if (mode == 1 || mode == 5) result = min(base, layer);
-    else if (mode == 2) result = base * layer;
-    else if (mode == 3) result = 1.0 - min(vec3(1.0), (1.0 - base) / max(layer, vec3(1e-4)));
-    else if (mode == 4) result = max(base + layer - 1.0, vec3(0.0));
-    else if (mode == 6 || mode == 10) result = max(base, layer);
-    else if (mode == 7) result = base + layer - base * layer;
-    else if (mode == 8) result = min(vec3(1.0), base / max(1.0 - layer, vec3(1e-4)));
-    else if (mode == 9) result = min(base + layer, vec3(1.0));
-    else if (mode == 11) result = mix(2.0 * base * layer, 1.0 - 2.0 * (1.0 - base) * (1.0 - layer), step(vec3(0.5), base));
-    else if (mode == 12) result = mix(base - (1.0 - 2.0 * layer) * base * (1.0 - base), base + (2.0 * layer - 1.0) * (sqrt(max(base, vec3(0.0))) - base), step(vec3(0.5), layer));
-    else if (mode == 13) result = mix(2.0 * base * layer, 1.0 - 2.0 * (1.0 - base) * (1.0 - layer), step(vec3(0.5), layer));
-    else if (mode == 18) result = abs(base - layer);
-    else if (mode == 19) result = base + layer - 2.0 * base * layer;
-    else if (mode == 20) result = max(base - layer, vec3(0.0));
-    else if (mode == 24) result = (base + layer) * 0.5;
-    else if (mode == 25) result = 1.0 - abs(1.0 - base - layer);
-    else if (mode == 26) result = TpBlendSetLum(TpBlendSetSat(layer, TpBlendSat(base)), TpBlendLum(base));
-    else if (mode == 27) result = TpBlendSetLum(TpBlendSetSat(base, TpBlendSat(layer)), TpBlendLum(base));
-    else if (mode == 28) result = TpBlendSetLum(layer, TpBlendLum(base));
-    else if (mode == 29) result = TpBlendSetLum(base, TpBlendLum(layer));
-    // 30 is the effect default of `tint`: the colour multiplies the image (white = no change).
-    else if (mode == 30) result = base * layer;
-    // 31 is the default of workshop bloom combines (2822917890 `apply`): the light adds on top.
-    else if (mode == 31) result = base + layer;
-    // 32 is the default of the stock caustics effect: light on water. Screen keeps the bright
-    // lines from clipping to white (WE's exact formula for 32 is not documented).
-    else if (mode == 32) result = 1.0 - (1.0 - base) * (1.0 - layer);
-    if (mode == 5 || mode == 10) return result;
-    return mix(base, result, amount);
-}
 // Per-mode blend functions (WE common_blending.h interface): Blend<Mode>f works on floats,
 // Blend<Mode> on vec2/vec3/vec4 per channel; a float blend operand is splatted.
 float BlendNormalf(float b, float l) { return l; }
@@ -227,4 +195,44 @@ vec2 BlendLinearBurn(vec2 b, float l) { return BlendLinearBurn(b, vec2(l)); }
 vec3 BlendLinearBurn(vec3 b, float l) { return BlendLinearBurn(b, vec3(l)); }
 vec4 BlendLinearBurn(vec4 b, float l) { return BlendLinearBurn(b, vec4(l)); }
 #define BlendOpacity(base, blend, F, opacity) mix(base, F(base, blend), opacity)
+vec3 ApplyBlending(int mode, vec3 base, vec3 layer, float amount) {
+    vec3 result = layer;
+    if (mode == 1 || mode == 5) result = min(base, layer);
+    else if (mode == 2) result = base * layer;
+    else if (mode == 3) result = 1.0 - min(vec3(1.0), (1.0 - base) / max(layer, vec3(1e-4)));
+    else if (mode == 4) result = max(base + layer - 1.0, vec3(0.0));
+    else if (mode == 6 || mode == 10) result = max(base, layer);
+    else if (mode == 7) result = base + layer - base * layer;
+    else if (mode == 8) result = min(vec3(1.0), base / max(1.0 - layer, vec3(1e-4)));
+    else if (mode == 9) result = min(base + layer, vec3(1.0));
+    else if (mode == 11) result = mix(2.0 * base * layer, 1.0 - 2.0 * (1.0 - base) * (1.0 - layer), step(vec3(0.5), base));
+    else if (mode == 12) result = mix(base - (1.0 - 2.0 * layer) * base * (1.0 - base), base + (2.0 * layer - 1.0) * (sqrt(max(base, vec3(0.0))) - base), step(vec3(0.5), layer));
+    else if (mode == 13) result = mix(2.0 * base * layer, 1.0 - 2.0 * (1.0 - base) * (1.0 - layer), step(vec3(0.5), layer));
+    else if (mode == 14) result = BlendLinearLight(base, layer);
+    else if (mode == 15) result = BlendVividLight(base, layer);
+    else if (mode == 16) result = BlendPinLight(base, layer);
+    else if (mode == 17) result = BlendHardMix(base, layer);
+    else if (mode == 18) result = abs(base - layer);
+    else if (mode == 19) result = base + layer - 2.0 * base * layer;
+    else if (mode == 20) result = max(base - layer, vec3(0.0));
+    else if (mode == 21) result = BlendReflect(base, layer);
+    else if (mode == 22) result = BlendGlow(base, layer);
+    else if (mode == 23) result = BlendPhoenix(base, layer);
+    else if (mode == 24) result = (base + layer) * 0.5;
+    else if (mode == 25) result = 1.0 - abs(1.0 - base - layer);
+    else if (mode == 26) result = TpBlendSetLum(TpBlendSetSat(layer, TpBlendSat(base)), TpBlendLum(base));
+    else if (mode == 27) result = TpBlendSetLum(TpBlendSetSat(base, TpBlendSat(layer)), TpBlendLum(base));
+    else if (mode == 28) result = TpBlendSetLum(layer, TpBlendLum(base));
+    else if (mode == 29) result = TpBlendSetLum(base, TpBlendLum(layer));
+    // 30 is the effect default of `tint`: the colour multiplies the image (white = no change).
+    else if (mode == 30) result = base * layer;
+    // 31 is the default of workshop bloom combines (2822917890 `apply`): the light adds on top.
+    else if (mode == 31) result = base + layer;
+    // 32 is the default of the stock caustics effect: light on water. Screen keeps the bright
+    // lines from clipping to white (WE's exact formula for 32 is not documented).
+    else if (mode == 32) result = 1.0 - (1.0 - base) * (1.0 - layer);
+    if (mode == 5 || mode == 10) return result;
+    return mix(base, result, amount);
+}
+
 #endif

@@ -74,10 +74,21 @@ fn check_len(what: &'static str, len: usize, max: usize) -> Result<(), SceneAsse
 fn unwrap_value(mut v: &Value) -> &Value {
     loop {
         match v {
+            // Sole-value wrappers (`{"value": …}`, repeated keys all
+            // `value`) and binding-shaped wrappers (`{"user": …, "value":
+            // …}`, `{"script": …, "value": …}`): both strip to the last
+            // `value`, recursively (a binding whose value is itself a
+            // binding/wrapper unwraps all the way down). An object with
+            // any other key (a real spec: `{"op": …, "value": …}`, an FBO
+            // entry, …) is itself, never stripped.
             Value::Object(entries)
-                if !entries.is_empty() && entries.iter().all(|(k, _)| k == "value") =>
+                if !entries.is_empty()
+                    && entries.iter().any(|(k, _)| k == "value")
+                    && entries
+                        .iter()
+                        .all(|(k, _)| matches!(k.as_str(), "value" | "user" | "script")) =>
             {
-                match entries.last() {
+                match entries.iter().rev().find(|(k, _)| k == "value") {
                     Some((_, inner)) => v = inner,
                     None => return v,
                 }
@@ -148,7 +159,7 @@ fn get_bool_loose(v: &Value, key: &str) -> Option<bool> {
 
 /// `[u0, v0, u1, v1]` UV sub-rectangle, when declared as four numbers.
 fn get_uvs(v: &Value) -> Option<[f32; 4]> {
-    let items = v.get("uvs")?.as_array()?;
+    let items = get_unwrapped(v, "uvs")?.as_array()?;
     if items.len() != 4 {
         return None;
     }
@@ -174,7 +185,9 @@ fn get_number(v: &Value, key: &str) -> Option<f64> {
 }
 
 fn get_array<'a>(v: &'a Value, key: &str) -> &'a [Value] {
-    v.get(key).and_then(Value::as_array).unwrap_or(&[])
+    get_unwrapped(v, key)
+        .and_then(Value::as_array)
+        .unwrap_or(&[])
 }
 
 fn expect_object(v: &Value, what: &'static str) -> Result<(), SceneAssetError> {
@@ -194,7 +207,7 @@ fn parse_texture_slots(v: &Value) -> Vec<Option<String>> {
         .map(|t| {
             // Whitespace-only slots are no texture at all (trim-empty ->
             // `None`, position preserved); a padded real name is trimmed.
-            t.as_str().and_then(|s| {
+            unwrap_value(t).as_str().and_then(|s| {
                 let s = s.trim();
                 (!s.is_empty()).then(|| s.to_string())
             })
@@ -205,14 +218,14 @@ fn parse_texture_slots(v: &Value) -> Vec<Option<String>> {
 /// `combos: { "NAME": 1 }`. Booleans map to 0/1; non-numeric values are skipped.
 fn parse_combos(v: &Value) -> HashMap<String, i32> {
     let mut out = HashMap::new();
-    if let Some(Value::Object(entries)) = v.get("combos") {
+    if let Some(Value::Object(entries)) = get_unwrapped(v, "combos") {
         // Capped like the other per-pass maps: an uncapped clone of a huge crafted
         // combos object would double its memory for nothing.
         for (k, val) in entries.iter().take(MAX_COMBOS) {
             // Fractional combo values are rejected, not truncated (`1.9`
             // must not silently become combo 1); out-of-i32-range saturates
             // in an `as` cast, so those are rejected too.
-            let n = match val {
+            let n = match unwrap_value(val) {
                 Value::Number(n) | Value::BigNumber(n, _)
                     if n.is_finite()
                         && n.fract() == 0.0
@@ -368,7 +381,7 @@ impl EffectCondition {
 }
 
 fn condition_number(v: &Value) -> Option<f64> {
-    match v {
+    match unwrap_value(v) {
         Value::Number(n) | Value::BigNumber(n, _) if n.is_finite() => Some(*n),
         Value::Bool(b) => Some(f64::from(*b)),
         Value::String(s) => s.trim().parse::<f64>().ok().filter(|n| n.is_finite()),
@@ -377,6 +390,7 @@ fn condition_number(v: &Value) -> Option<f64> {
 }
 
 fn condition_from_value(name: &str, v: &Value) -> Option<EffectCondition> {
+    let v = unwrap_value(v);
     let name = name.trim().to_string();
     if name.is_empty() {
         return None;
@@ -524,6 +538,7 @@ fn parse_conditions(v: &Value) -> Vec<EffectCondition> {
     match raw {
         Value::Array(items) => {
             for item in items {
+                let item = unwrap_value(item);
                 if let Value::Object(_) = item {
                     if let Some(name) = get_str(item, "name") {
                         push_plain(condition_from_value(&name, item), &mut out);
@@ -646,11 +661,11 @@ impl EffectFile {
         )?;
         let fbos = get_array(v, "fbos")
             .iter()
-            .map(EffectFboSpec::from_json)
+            .map(|e| EffectFboSpec::from_json(unwrap_value(e)))
             .collect::<Result<_, _>>()?;
         let passes = get_array(v, "passes")
             .iter()
-            .map(EffectPassSpec::from_json)
+            .map(|e| EffectPassSpec::from_json(unwrap_value(e)))
             .collect::<Result<_, _>>()?;
         Ok(Self {
             name: get_string_or(v, "name", ""),
@@ -708,7 +723,7 @@ impl EffectPassSpec {
         )?;
         let bind = get_array(v, "bind")
             .iter()
-            .map(EffectBindSlot::from_json)
+            .map(|e| EffectBindSlot::from_json(unwrap_value(e)))
             .collect::<Result<_, _>>()?;
         Ok(Self {
             material: get_str(v, "material"),
@@ -764,14 +779,13 @@ impl MaterialFile {
 
     pub fn from_json(v: &Value) -> Result<Self, SceneAssetError> {
         expect_object(v, "material")?;
-        let pass_values = v
-            .get("passes")
+        let pass_values = get_unwrapped(v, "passes")
             .and_then(Value::as_array)
             .ok_or(SceneAssetError::MissingField("material", "passes"))?;
         check_len("material passes", pass_values.len(), MAX_MATERIAL_PASSES)?;
         let passes = pass_values
             .iter()
-            .map(MaterialPassSpec::from_json)
+            .map(|e| MaterialPassSpec::from_json(unwrap_value(e)))
             .collect::<Result<_, _>>()?;
         Ok(Self { passes })
     }

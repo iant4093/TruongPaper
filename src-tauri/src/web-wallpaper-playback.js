@@ -2216,12 +2216,14 @@
     for (const root of [...wiredShadowRoots]) {
       try { root.querySelectorAll?.('svg')?.forEach?.(pushSvg); } catch {}
     }
-    try {
-      for (const el of [...liveDetachedPlaying(), ...liveDetachedResumes()]) {
+    for (const el of [...liveDetachedPlaying(), ...liveDetachedResumes()]) {
+      // Per-element guard: one parked subtree whose query throws must
+      // not skip later parked SMIL timelines (round-36 tests).
+      try {
         if (usable(el) && el.localName === 'svg') pushSvg(el);
         el.querySelectorAll?.('svg')?.forEach?.(pushSvg);
-      }
-    } catch {}
+      } catch {}
+    }
     return svgs;
   }
   function pauseSmilAnimations() {
@@ -3267,7 +3269,7 @@
       // Pending idle callbacks stay queued (native handles cancelled)
       // until the thaw reschedules them.
       for (const entry of idleCallbacks.values()) unscheduleIdle(entry);
-      for (const element of activeMedia) pauseMedia(element);
+      for (const element of activeMedia) { try { pauseMedia(element); } catch {} }
       // Unguarded, this aborted the rest of the pause sweep
       // (round-32, item 5): a throwing query — or one throwing element
       // — must not skip the detached-park pause or `pauseAnimations`
@@ -3282,7 +3284,7 @@
       // `pauseMedia` records the resume intent in `playingMedia`
       // without touching the park, so a later reinsertion (or the
       // thaw's prune converting it to a resume park) still resumes.
-      for (const element of liveDetachedPlaying()) pauseMedia(element);
+      for (const element of liveDetachedPlaying()) { try { pauseMedia(element); } catch {} }
       pauseAnimations();
     } else {
       if (pausedSincePerf !== null) pausedAccum += realPerfNow() - pausedSincePerf;

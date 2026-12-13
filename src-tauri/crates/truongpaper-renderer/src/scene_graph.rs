@@ -1317,8 +1317,28 @@ where
         }
         let inner = v.get("value")?;
         let inner_bound = raw_bound_depth(inner, conv, depth + 1, props);
-        let user = match v.get("user") {
-            Some(Value::String(name)) => Some(UserConditionSpec::PropertyName(name.clone())),
+        // Unwrap a sole-`value`-wrapped user spec first (`{"user":
+        // {"value": "x"}}`, `{"user": {"value": {"name": …, "condition":
+        // …}}}`): both spellings carry the same spec as their bare forms
+        // and dropped to `user = None` (losing the whole binding) before.
+        let mut user_v = v.get("user");
+        loop {
+            match user_v {
+                Some(Value::Object(entries))
+                    if !entries.is_empty() && entries.iter().all(|(k, _)| k == "value") =>
+                {
+                    match entries.last() {
+                        Some((_, inner_user)) => {
+                            user_v = Some(inner_user);
+                            continue;
+                        }
+                        _ => break,
+                    }
+                }
+                _ => break,
+            }
+        }
+        let user = match user_v {
             Some(obj @ Value::Object(_)) => {
                 // The conditional name accepts the same wrapped /
                 // scalar forms as the condition below (see
@@ -1381,6 +1401,10 @@ where
                     }
                 })
             }
+            // Bare scalar user spec (string/bool/number name): the same
+            // `condition_name_string` normalisation the conditional name
+            // gets, so wrapped and numeric property names survive.
+            Some(other) => condition_name_string(other).map(UserConditionSpec::PropertyName),
             _ => None,
         };
         if user.is_none() {

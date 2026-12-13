@@ -221,6 +221,89 @@ fn find_id3v2_in_window(slice: &[u8], search_limit: usize) -> Option<usize> {
         .filter(|&pos| pos < limit && pos + 10 <= slice.len())
 }
 
+/// Absolute position just past the WAV chunk at `pos` (8-byte header +
+/// `chunk_len` declared bytes + every pad byte symphonia's RIFF reader
+/// physically consumes), mirroring `ChunksReader` byte-for-byte:
+///
+/// - ordinary chunks: one alignment pad when the declared length is odd
+///   (consumed by the outer reader's next `next()` align step);
+/// - non-INFO `LIST`: the inner `ChunksReader::finish` pad (inner length
+///   `chunk_len - 4`, odd exactly when `chunk_len` is odd) PLUS the outer
+///   alignment pad — two pads after an odd LIST;
+/// - `LIST`/`INFO`: the inner reader's walk is simulated: each inner
+///   `next()` first consumes an align pad when its consumed count is
+///   odd, then a header + `sub_len` data bytes (a sub-length exceeding
+///   the remaining inner length errors in symphonia, so `None` — the
+///   walk stops). After the inner loop ends, `finish()` skips any
+///   remaining inner bytes and consumes its pad when the inner length
+///   is odd, and the outer reader consumes its own alignment pad when
+///   `chunk_len` is odd. When the inner chunks EXACTLY fill an odd
+///   inner length, the final inner `next()` align pad is consumed too:
+///   three pad bytes after the LIST payload, not two — the old
+///   flat two-pad advance landed one byte early and missed the chunk
+///   symphonia parses next.
+///
+/// Returns `None` on arithmetic overflow or a truncated inner header
+/// (symphonia errors there; callers end their walks).
+fn wav_next_chunk_pos(bytes: &[u8], pos: usize, chunk_len: usize, is_list: bool) -> Option<usize> {
+    let payload_end = pos.checked_add(8)?.checked_add(chunk_len)?;
+    if !is_list || chunk_len < 4 {
+        let pads = if is_list {
+            // Malformed short LIST: keep the walk's previous advance
+            // (finish pad + outer pad, both `chunk_len & 1`).
+            2 * (chunk_len & 1)
+        } else {
+            chunk_len & 1
+        };
+        return payload_end.checked_add(pads);
+    }
+    if bytes.get(pos + 8..pos + 12) != Some(b"INFO") {
+        // `ListChunk::skip`: `finish()` over `chunk_len - 4` bytes
+        // (skips the rest of the payload, then one pad when odd),
+        // then the outer reader's alignment pad.
+        let finish_pad = (chunk_len - 4) & 1;
+        let outer_pad = chunk_len & 1;
+        return payload_end
+            .checked_add(finish_pad)
+            .and_then(|p| p.checked_add(outer_pad));
+    }
+    // INFO list: simulate the inner ChunksReader's physical reads.
+    let inner_len = (chunk_len - 4) as u64;
+    let mut cur = pos.checked_add(12)?;
+    let mut consumed: u64 = 0;
+    loop {
+        if consumed & 1 == 1 {
+            // Inner `next()` alignment pad (read even when it lands
+            // past the inner length — the count check below ends the
+            // loop after consuming it).
+            cur = cur.checked_add(1)?;
+            consumed += 1;
+        }
+        if consumed + 8 > inner_len {
+            break;
+        }
+        let sub_len = u64::from(le32_at(bytes, cur.checked_add(4)?)?);
+        consumed += 8;
+        if sub_len > inner_len - consumed {
+            // symphonia: "chunk length exceeds parent (list) chunk
+            // length" — construction fails, no outer chunk follows.
+            return None;
+        }
+        consumed += sub_len;
+        cur = cur.checked_add(8)?.checked_add(sub_len as usize)?;
+    }
+    if consumed < inner_len {
+        cur = cur.checked_add((inner_len - consumed) as usize)?;
+    }
+    if inner_len & 1 == 1 {
+        cur = cur.checked_add(1)?; // inner `finish()` pad
+    }
+    if chunk_len & 1 == 1 {
+        cur = cur.checked_add(1)?; // outer reader alignment pad
+    }
+    Some(cur)
+}
+
 /// Whether ANY `fmt ` chunk before the `data` chunk declares a zero
 /// sample rate. Symphonia's WAV reader applies EVERY fmt chunk before
 /// data (later ones overwrite its params), and a zero anywhere in that
@@ -406,22 +489,9 @@ fn wav_any_fmt_zero_rate(bytes: &[u8]) -> bool {
                 }
             }
         }
-        // Advance like symphonia's ChunksReader: one alignment pad for
-        // an odd declared length — plus, for LIST chunks, the inner
-        // list reader's own finish pad (its length is declared - 4,
-        // odd exactly when the declared length is odd), which symphonia
-        // consumes IN ADDITION to the top-level alignment pad. A
-        // single-pad walk lands one byte early after an odd LIST and
-        // misses the fmt symphonia parses next.
-        let mut pad = chunk_len & 1;
-        if id == b"LIST" {
-            pad += chunk_len & 1;
-        }
-        match pos
-            .checked_add(8)
-            .and_then(|p| p.checked_add(chunk_len))
-            .and_then(|p| p.checked_add(pad))
-        {
+        // Advance exactly as symphonia's ChunksReader consumes bytes
+        // (see `wav_next_chunk_pos`: LIST inner-walk pads included).
+        match wav_next_chunk_pos(bytes, pos, chunk_len, id == b"LIST") {
             Some(next) => pos = next,
             None => return false,
         }
@@ -610,18 +680,10 @@ fn wav_decoded_bound(bytes: &[u8]) -> Option<u64> {
             }
             _ => {}
         }
-        // LIST chunks consume TWO pads in symphonia when odd (inner
-        // finish pad + top-level alignment pad) — mirror
-        // `wav_any_fmt_zero_rate` so the data chunk is found.
-        let mut pad = chunk_len & 1;
-        if &bytes[pos..pos + 4] == b"LIST" {
-            pad += chunk_len & 1;
-        }
-        match pos
-            .checked_add(8)
-            .and_then(|p| p.checked_add(chunk_len))
-            .and_then(|p| p.checked_add(pad))
-        {
+        // Advance exactly as symphonia consumes bytes (LIST inner-walk
+        // pads included; see `wav_next_chunk_pos`) so the data chunk
+        // is found where symphonia looks for it.
+        match wav_next_chunk_pos(bytes, pos, chunk_len, &bytes[pos..pos + 4] == b"LIST") {
             Some(next) => pos = next,
             None => return None,
         }
@@ -1691,17 +1753,9 @@ fn wav_list_info_lengths_dangerous(bytes: &[u8]) -> bool {
                 }
             }
         }
-        // Advance like `wav_any_fmt_zero_rate`: alignment pad, plus the
-        // LIST inner reader's finish pad.
-        let mut pad = chunk_len & 1;
-        if id == b"LIST" {
-            pad += chunk_len & 1;
-        }
-        match pos
-            .checked_add(8)
-            .and_then(|p| p.checked_add(chunk_len))
-            .and_then(|p| p.checked_add(pad))
-        {
+        // Advance exactly as symphonia consumes bytes (LIST inner-walk
+        // pads included; see `wav_next_chunk_pos`).
+        match wav_next_chunk_pos(bytes, pos, chunk_len, id == b"LIST") {
             Some(next) => pos = next,
             None => return false,
         }
@@ -2177,6 +2231,12 @@ fn ogg_any_setup_packet_dangerous(bytes: &[u8], max_alloc: u64) -> bool {
     // from the `\x01vorbis` packet preceding each setup packet (see below).
     let mut ident_by_serial: std::collections::HashMap<u32, Option<(u32, u32, u32)>> =
         std::collections::HashMap::new();
+    // Serials whose FIRST `\x01vorbis` packet has been seen: symphonia
+    // consumes exactly one ident per stream, so only that first packet
+    // decides the recorded ident — later ident packets on the same
+    // serial are ignored even when the first was invalid (the ident
+    // then stays `None` for the serial).
+    let mut seen_ident_by_serial: std::collections::HashSet<u32> = std::collections::HashSet::new();
     let mut setup_packets = 0usize;
     while let Some(page) = ogg_next_valid_page_budgeted(bytes, &mut pos, &mut scan_budget) {
         let serial = page.serial;
@@ -2200,16 +2260,23 @@ fn ogg_any_setup_packet_dangerous(bytes: &[u8], max_alloc: u64) -> bool {
                 // walk in the setup tail knows); anything else leaves the
                 // setup checks that need it skipped (symphonia rejects
                 // such an ident gracefully before ever reading setup).
-                if packet.starts_with(b"\x01vorbis") && packet.len() >= 29 {
-                    let channels = u32::from(packet[11]);
-                    let bs0_exp = u32::from(packet[28] & 0x0F);
-                    let bs1_exp = u32::from((packet[28] >> 4) & 0x0F);
-                    if (1..=32).contains(&channels)
-                        && (6..=13).contains(&bs0_exp)
-                        && (6..=13).contains(&bs1_exp)
-                        && bs0_exp <= bs1_exp
-                    {
-                        ident_by_serial.insert(serial, Some((channels, bs0_exp, bs1_exp)));
+                if packet.starts_with(b"\x01vorbis") && seen_ident_by_serial.insert(serial) {
+                    // First ident packet for this serial only (see
+                    // `seen_ident_by_serial`): a later `\x01vorbis`
+                    // packet never overwrites this verdict, valid or not.
+                    if packet.len() >= 29 {
+                        let channels = u32::from(packet[11]);
+                        let bs0_exp = u32::from(packet[28] & 0x0F);
+                        let bs1_exp = u32::from((packet[28] >> 4) & 0x0F);
+                        if (1..=32).contains(&channels)
+                            && (6..=13).contains(&bs0_exp)
+                            && (6..=13).contains(&bs1_exp)
+                            && bs0_exp <= bs1_exp
+                        {
+                            ident_by_serial.insert(serial, Some((channels, bs0_exp, bs1_exp)));
+                        } else {
+                            ident_by_serial.insert(serial, None);
+                        }
                     } else {
                         ident_by_serial.insert(serial, None);
                     }

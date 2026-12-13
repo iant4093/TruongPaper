@@ -358,14 +358,34 @@ fn on_main_impl<R: Send + 'static>(
 /// so leaving it unset produces a composition with no frame timing at all.
 fn composition_frame_duration(nominal_frame_rate: f32) -> CMTime {
     if nominal_frame_rate.is_finite() && nominal_frame_rate > 0.0 {
-        // 1000 / round(fps * 1000) == 1/fps at millisecond timescale precision
-        // (29.97 -> 1000/29970), exact enough for composition frame timing.
-        let timescale = (nominal_frame_rate * 1000.0).round().max(1.0) as i32;
-        CMTime {
-            value: 1000,
-            timescale,
-            flags: K_CM_TIME_FLAGS_VALID,
-            epoch: 0,
+        if nominal_frame_rate < 1.5 {
+            // Tiny rates: swapping value/timescale keeps millisecond
+            // precision. The normal form's timescale round(fps * 1000)
+            // collapses to the clamped 1 below ~0.0015 fps (a 1000 s
+            // frame regardless of the true rate) and loses precision
+            // well before that. At a 1000 timescale the duration is
+            // round(1000 / fps) ms — at least 667 counts here, so the
+            // rounding error is <= ~0.075% at the 1.5 fps boundary and
+            // shrinks as fps drops; the saturating cast clamps absurd
+            // rates (1000 / fps beyond i64) to i64::MAX instead of
+            // wrapping.
+            let value = (1000.0 / f64::from(nominal_frame_rate)).round().max(1.0) as i64;
+            CMTime {
+                value,
+                timescale: 1000,
+                flags: K_CM_TIME_FLAGS_VALID,
+                epoch: 0,
+            }
+        } else {
+            // 1000 / round(fps * 1000) == 1/fps at millisecond timescale precision
+            // (29.97 -> 1000/29970), exact enough for composition frame timing.
+            let timescale = (nominal_frame_rate * 1000.0).round().max(1.0) as i32;
+            CMTime {
+                value: 1000,
+                timescale,
+                flags: K_CM_TIME_FLAGS_VALID,
+                epoch: 0,
+            }
         }
     } else {
         CMTime {
@@ -1653,6 +1673,40 @@ mod tests {
         // 29.97 fps: millisecond-timescale rational, not the trimmed 30.
         let d = composition_frame_duration(29.97);
         assert_eq!((d.value, d.timescale), (1000, 29970));
+        // Boundary: 1.5 fps and up keep the normal form unchanged.
+        let d = composition_frame_duration(1.5);
+        assert_eq!((d.value, d.timescale), (1000, 1500));
+        let d = composition_frame_duration(24.0);
+        assert_eq!((d.value, d.timescale), (1000, 24000));
+        // Ultra-low rates (< 1.5 fps): timescale 1000 with the duration in
+        // milliseconds, so the reciprocal is represented accurately where
+        // round(fps * 1000) clamped to 1 (e.g. 0.0001 fps must be a
+        // 10000 s frame, not the clamped 1000 s).
+        for (fps, value, timescale) in [
+            (1.0f32, 1000i64, 1000i32),
+            (0.5, 2000, 1000),
+            (0.001, 1_000_000, 1000),
+            (0.0014, 714_286, 1000),
+            (0.0005, 2_000_000, 1000),
+            (0.0001, 10_000_000, 1000),
+        ] {
+            let d = composition_frame_duration(fps);
+            assert_eq!((d.value, d.timescale), (value, timescale), "fps {fps}");
+            assert!(d.is_valid(), "fps {fps}");
+        }
+        // The represented duration tracks 1/fps closely across the whole
+        // tiny range, and an absurdly tiny rate saturates the value
+        // instead of wrapping or producing an invalid time.
+        for fps in [1e-6f32, 0.0001, 0.0014, 0.01, 0.1, 0.333, 0.5, 0.999, 1.49] {
+            let d = composition_frame_duration(fps);
+            let seconds = d.value as f64 / f64::from(d.timescale);
+            let expected = 1.0 / f64::from(fps);
+            let rel_err = (seconds - expected).abs() / expected;
+            assert!(rel_err < 0.001, "fps {fps}: {seconds}s vs {expected}s");
+        }
+        let d = composition_frame_duration(1e-30);
+        assert_eq!((d.value, d.timescale), (i64::MAX, 1000));
+        assert!(d.is_valid());
         // Unknown rates (0 / negative / NaN / infinite) fall back to 1/30.
         for fps in [0.0, -24.0, f32::NAN, f32::INFINITY] {
             let d = composition_frame_duration(fps);

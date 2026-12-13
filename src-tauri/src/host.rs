@@ -1312,6 +1312,52 @@ impl WallpaperHost {
             .collect()
     }
 
+    /// One atomic snapshot pairing [`Self::routed_entry_id`]'s installed
+    /// decision for `monitor_id` with the [`Self::routed_group_entries`]
+    /// attribution map over every host-entry id plus `extra_ids` (and
+    /// `monitor_id` itself): a single stash -> monitors hold builds the
+    /// candidate set from the live monitors map and partitions it, so a
+    /// span publish cannot land between an entry sample and a group
+    /// sample taken as two reads (the pre-move entry paired with the
+    /// post-move group gen-0-defeated a supersede check). Returns
+    /// `(installed_routed_entry_id, routed_of_by_candidate)`.
+    pub fn routed_entry_and_group_entries(
+        &self,
+        monitor_id: &str,
+        extra_ids: &[String],
+    ) -> (String, HashMap<String, String>) {
+        let _stash = self.clobbered_span_source.lock();
+        let monitors = self.monitors.lock();
+        let source = self.span_source.lock().clone();
+        let connected = self.connected_monitors.lock().clone();
+        let mut candidates: Vec<String> = monitors.keys().cloned().collect();
+        candidates.sort();
+        for id in extra_ids {
+            if !candidates.iter().any(|c| c == id) {
+                candidates.push(id.clone());
+            }
+        }
+        if !candidates.iter().any(|c| c == monitor_id) {
+            candidates.push(monitor_id.to_string());
+        }
+        let installed_monitor =
+            Self::installed_routed_entry_from(source.as_deref(), &connected, &monitors, monitor_id);
+        let routed_of = candidates
+            .iter()
+            .map(|id| {
+                let installed =
+                    Self::installed_routed_entry_from(source.as_deref(), &connected, &monitors, id);
+                let routed = if installed != *id {
+                    installed
+                } else {
+                    Self::route_apply_from(source.as_deref(), &connected, &monitors, id, true)
+                };
+                (id.clone(), routed)
+            })
+            .collect();
+        (installed_monitor, routed_of)
+    }
+
     /// [`Self::route_apply`] against an already-locked monitors map. Callers
     /// hold stash -> monitors across the decision *and* the write it steers,
     /// so no span publish/drain or routed write can interleave between the
@@ -2084,6 +2130,16 @@ impl WallpaperHost {
                 });
                 if !standing || paired_diverged {
                     paired_fields = Some(entry.landing_snapshot());
+                } else if entry.paired_uniforms.is_none() {
+                    // Standing, but the entry carries no paired fields (a
+                    // transition-only entry): the paired `set_source` landed
+                    // directly on this target (see the no-entry rescue
+                    // below), so its fields are on the target's own entry —
+                    // capture them instead of landing this runtime under
+                    // the span source's old fields/id.
+                    if let Some(target_rt) = monitors.get(monitor_id) {
+                        paired_fields = Some(SpanSourceSnapshot::of(target_rt));
+                    }
                 }
             } else if let Some(target_rt) = monitors.get(monitor_id) {
                 // No stash entry for this pairing: the span source changed between
@@ -2179,11 +2235,15 @@ impl WallpaperHost {
             // must keep its link to the original fields for the chain unwind.
             if routed != monitor_id {
                 let key = (routed.clone(), monitor_id.to_string());
-                let standing = stash.get(&key).is_some_and(|entry| {
-                    monitors
-                        .get(&routed)
-                        .is_some_and(|rt| entry.written.matches(rt))
-                });
+                // Standing must use the chain-head rule (`restore_chain_head`:
+                // seq-max among same-source entries whose `written` matches),
+                // not a bare guard match on this entry alone: with identical
+                // adjacent routed writes an earlier target's entry also
+                // matches the source, and removing it here instead of
+                // marking it landed-deferred strands the later write's
+                // cascade (its restore never exposes this entry again).
+                let standing = restore_chain_head(&stash, &monitors, |key, _| key.0 == routed)
+                    == Some(key.clone());
                 if standing {
                     stash.remove(&key);
                 } else if let Some(entry) = stash.get_mut(&key) {
@@ -4678,6 +4738,112 @@ mod tests {
             Some(1.75),
             "entry-less span source gets an entry carrying the transition"
         );
+    }
+
+    #[test]
+    fn ensure_photo_runtime_keeps_nonstanding_identical_write_landed_for_the_cascade() {
+        let host = WallpaperHost::new();
+        host.set_span_source(Some("A".into()));
+        // A already shows a photo under its own fields.
+        host.set_source(
+            "A",
+            WallpaperSource::PhotoApi,
+            None,
+            CompositorUniforms {
+                zoom: 1.0,
+                ..Default::default()
+            },
+        );
+        host.set_runtime(
+            "A",
+            ActiveRuntime::Photo { path: None },
+            UniversalAdjustments::default(),
+            false,
+        );
+        // Two identical adjacent routed writes (B, then C) clobber A with
+        // the same fields: both entries' `written` match A, but only C's
+        // (seq-max) is the standing chain head.
+        for target in ["B", "C"] {
+            host.set_source(
+                target,
+                WallpaperSource::Workshop {
+                    wallpaper_id: "scene-x".into(),
+                },
+                Some("scene-x".into()),
+                CompositorUniforms {
+                    zoom: 2.0,
+                    ..Default::default()
+                },
+            );
+        }
+        // Ensuring B's photo (already showing on A) must NOT remove B's
+        // earlier entry as standing: it marks it landed-deferred so C's
+        // later restore cascade unwinds through it to the original fields.
+        host.ensure_photo_runtime("B");
+        {
+            let stash = host.clobbered_span_source.lock();
+            let entry = &stash[&("A".to_string(), "B".to_string())];
+            assert!(
+                entry.landed,
+                "non-standing identical write stays as landed-deferred"
+            );
+        }
+        // C lands per-display: its restore exposes B's landed entry, and
+        // the cascade restores A's original photo fields.
+        host.set_runtime(
+            "C",
+            webview(WebviewKind::Web, "C"),
+            UniversalAdjustments::default(),
+            false,
+        );
+        let a = host.monitor("A").unwrap();
+        assert_eq!(a.source, WallpaperSource::PhotoApi);
+        assert_eq!(a.wallpaper_id, None);
+        assert_eq!(a.uniforms.zoom, 1.0);
+    }
+
+    #[test]
+    fn landing_under_transition_only_entry_rescues_pending_direct_source_fields() {
+        let host = WallpaperHost::new();
+        host.set_span_source(Some("A".into()));
+        host.set_source(
+            "A",
+            WallpaperSource::Workshop {
+                wallpaper_id: "orig".into(),
+            },
+            Some("orig".into()),
+            CompositorUniforms {
+                zoom: 1.25,
+                ..Default::default()
+            },
+        );
+        host.set_runtime("A", scene(), UniversalAdjustments::default(), false);
+        // A transition-only routed entry for B (no paired uniforms).
+        host.set_transition_secs("B", Some(2.5));
+        // The paired `set_source` for B's incoming wallpaper landed
+        // directly on B itself (pending direct record).
+        {
+            let mut monitors = host.monitors.lock();
+            let rt = monitors
+                .entry("B".to_string())
+                .or_insert_with(MonitorRuntime::default);
+            rt.source = WallpaperSource::Workshop {
+                wallpaper_id: "incoming".into(),
+            };
+            rt.wallpaper_id = Some("incoming".into());
+            rt.uniforms = CompositorUniforms {
+                zoom: 3.0,
+                ..Default::default()
+            };
+        }
+        // B's runtime lands routed on A: the transition-only entry must
+        // not block the rescue — A installs under B's pending fields, not
+        // its own old wallpaper/zoom.
+        host.set_runtime("B", scene(), UniversalAdjustments::default(), false);
+        let a = host.monitor("A").unwrap();
+        assert_eq!(a.wallpaper_id.as_deref(), Some("incoming"));
+        assert_eq!(a.uniforms.zoom, 3.0);
+        assert!(a.active.is_scene());
     }
 
     #[test]

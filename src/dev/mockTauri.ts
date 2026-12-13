@@ -2924,6 +2924,13 @@ export function createMockBackend(
       // refuses without superseding any pending attempt.
       ensureNotUpdaterShutdown();
       supersedePendingSteamLogins();
+      // Quiesce in-flight downloads BEFORE the token wipe/account switch
+      // (backend `quiesce_downloads` at credentials login, after cancelling
+      // pending logins): cancel every in-flight download — Steam-source and
+      // GGNetwork guest alike — emitting each one's terminal 0% `cancelled`
+      // progress and clearing the registry, so no scheduled step can
+      // complete or add its wallpaper under the account being replaced.
+      cancelActiveDownloads(false);
       const generation = ++steamLoginGeneration;
       const promise = new Promise<string>((resolve, reject) => {
         finishSteamLogin = () => {

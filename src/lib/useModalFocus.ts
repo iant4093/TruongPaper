@@ -65,9 +65,11 @@ function composedParent(node: Element): Element | null {
 function composedContains(ancestor: Element, el: Element): boolean {
   let node: Element | null = el;
   const seen = new Set<Element>();
-  while (node && !seen.has(node)) {
+  let depth = 0;
+  while (node && !seen.has(node) && depth < MAX_ANCESTOR_WALK_DEPTH) {
     if (node === ancestor) return true;
     seen.add(node);
+    depth += 1;
     node = composedParent(node);
   }
   return false;
@@ -80,8 +82,10 @@ function deepActiveElement(doc: Document | null | undefined): Element | null {
   try {
     let el: Element | null = doc?.activeElement ?? null;
     const seen = new Set<Element>();
-    while (el && !seen.has(el)) {
+    let depth = 0;
+    while (el && !seen.has(el) && depth < MAX_ANCESTOR_WALK_DEPTH) {
       seen.add(el);
+      depth += 1;
       let inner: Element | null = null;
       try { inner = (el as HTMLElement).shadowRoot?.activeElement ?? null; } catch { inner = null; }
       if (!inner || inner === el) break;
@@ -132,9 +136,11 @@ function flatElements(root: Element): Element[] {
 function topmostComposedAncestor(el: Element): Element {
   let node: Element = el;
   const seen = new Set<Element>();
+  let depth = 0;
   for (;;) {
-    if (seen.has(node)) return node;
+    if (seen.has(node) || depth >= MAX_ANCESTOR_WALK_DEPTH) return node;
     seen.add(node);
+    depth += 1;
     const parent = composedParent(node);
     if (!parent || parent === node) return node;
     node = parent;
@@ -446,27 +452,6 @@ function hasAuthorRuleForProperty(el: Element, property: string): boolean {
     const supportsMatches = (rec: Record<string, unknown>): boolean => {
       const cond = conditionTextOf(rec);
       if (cond === null) return true;
-      try {
-        const cssObj = (typeof window !== 'undefined' ? (window as { CSS?: unknown }).CSS : undefined)
-          ?? (globalThis as { CSS?: unknown }).CSS;
-        const supports = cssObj && typeof cssObj === 'object' ? (cssObj as { supports?: unknown }).supports : undefined;
-        if (typeof supports === 'function') {
-          try {
-            const r = (supports as (c: string) => unknown).call(cssObj, cond);
-            if (typeof r === 'boolean') return r;
-          } catch { /* try the declaration form below */ }
-          const m = cond.match(/\(\s*([a-zA-Z-]+)\s*:\s*([^)]+)\)/);
-          if (m) {
-            try {
-              const r = (supports as (p: string, v: string) => unknown).call(cssObj, m[1], (m[2] ?? '').trim());
-              if (typeof r === 'boolean') return r;
-            } catch { /* fall through */ }
-          }
-        }
-      } catch { /* CSS.supports unavailable: simple fallback below */ }
-      // Fallback without CSS.supports: a declaration for an unknown
-      // property name cannot be supported; known properties (and
-      // non-declaration conditions) stay permissive.
       const KNOWN_PROPS = new Set([
         'display', 'order', 'reading-order', 'position', 'width', 'height', 'min-width', 'min-height', 'max-width', 'max-height',
         'margin', 'padding', 'color', 'background', 'background-color', 'border', 'flex', 'flex-direction', 'flex-wrap', 'gap',
@@ -483,16 +468,152 @@ function hasAuthorRuleForProperty(el: Element, property: string): boolean {
         'contain', 'container', 'content-visibility', 'view-timeline', 'scroll-timeline', 'animation-timeline',
         'inset-area', 'position-area', 'position-anchor', 'anchor-name', 'reading-flow',
       ]);
-      let text = cond.trim().toLowerCase();
-      let negate = false;
-      if (text.startsWith('not ')) { negate = true; text = text.slice(4).trim(); }
-      const decls = [...text.matchAll(/\(\s*([a-zA-Z-]+)\s*:[^)]*\)/g)];
-      if (decls.length === 0) return true;
-      const allKnown = decls.every((m) => {
-        const p = (m[1] ?? '').toLowerCase();
-        return p.startsWith('-') || KNOWN_PROPS.has(p);
-      });
-      return negate ? !allKnown : allKnown;
+      // Structural fallback evaluator (CSS.supports unavailable): evaluates
+      // the or/and/not tree instead of requiring EVERY declaration to be
+      // known — an `or` branch is true when ANY branch is known-true, a
+      // `not` branch negates its operand, and an `and` needs all branches.
+      // A leaf declaration is known-true when its property is known (or a
+      // custom property); non-declaration leaves (selector(...), font-*())
+      // stay permissive, as before.
+      const evalSupportsCondition = (raw: string): boolean => {
+        const s = raw.toLowerCase();
+        let pos = 0;
+        const skipWs = (): void => { while (pos < s.length && /\s/.test(s[pos] as string)) pos += 1; };
+        const peekWord = (w: string): boolean => {
+          skipWs();
+          if (!s.startsWith(w, pos)) return false;
+          const after = s[pos + w.length];
+          return after === undefined || /[\s(]/.test(after);
+        };
+        const consumeWord = (w: string): boolean => {
+          if (!peekWord(w)) return false;
+          pos += w.length;
+          return true;
+        };
+        const matchingParen = (open: number): number => {
+          let depth = 0;
+          for (let i = open; i < s.length; i += 1) {
+            if (s[i] === '(') depth += 1;
+            else if (s[i] === ')') { depth -= 1; if (depth === 0) return i; }
+          }
+          return s.length - 1;
+        };
+        const hasTopLevelCombinator = (inner: string): boolean => {
+          let depth = 0;
+          for (let i = 0; i < inner.length; i += 1) {
+            const ch = inner[i];
+            if (ch === '(') depth += 1;
+            else if (ch === ')') depth -= 1;
+            else if (depth === 0) {
+              for (const w of ['and', 'or', 'not']) {
+                if (inner.startsWith(w, i)
+                  && (i === 0 || /[\s()]/.test(inner[i - 1] as string))
+                  && (i + w.length >= inner.length || /[\s()]/.test(inner[i + w.length] as string))) return true;
+              }
+            }
+          }
+          return false;
+        };
+        const leafKnown = (inner: string): boolean => {
+          const propM = inner.trim().match(/^(-{0,2}[a-z-]+)\s*:/);
+          if (!propM) return true;
+          const p = propM[1] as string;
+          return p.startsWith('-') || KNOWN_PROPS.has(p);
+        };
+        function parsePrimary(): boolean {
+          skipWs();
+          if (s[pos] === '(') {
+            const open = pos;
+            const close = matchingParen(open);
+            const inner = s.slice(open + 1, close);
+            pos = close + 1;
+            const trimmed = inner.trim();
+            if (!trimmed) return true;
+            // A declaration leaf (prop at the start) decides by its
+            // property alone, whatever its value contains.
+            if (/^-{0,2}[a-z-]+\s*:/.test(trimmed)) return leafKnown(trimmed);
+            if (trimmed.startsWith('(') || hasTopLevelCombinator(trimmed)) return evalSupportsCondition(trimmed);
+            return leafKnown(trimmed);
+          }
+          const fnM = /^[a-z-]+/.exec(s.slice(pos));
+          if (fnM) {
+            pos += fnM[0].length;
+            skipWs();
+            if (s[pos] === '(') pos = matchingParen(pos) + 1;
+            return true;
+          }
+          pos += 1;
+          return true;
+        }
+        function parseNot(): boolean {
+          if (consumeWord('not')) return !parseNot();
+          return parsePrimary();
+        }
+        function parseAnd(): boolean {
+          let value = parseNot();
+          while (consumeWord('and')) {
+            const rhs = parseNot();
+            value = value && rhs;
+          }
+          return value;
+        }
+        function parseOr(): boolean {
+          let value = parseAnd();
+          while (consumeWord('or')) {
+            const rhs = parseAnd();
+            value = value || rhs;
+          }
+          return value;
+        }
+        return parseOr();
+      };
+      try {
+        const cssObj = (typeof window !== 'undefined' ? (window as { CSS?: unknown }).CSS : undefined)
+          ?? (globalThis as { CSS?: unknown }).CSS;
+        const supports = cssObj && typeof cssObj === 'object' ? (cssObj as { supports?: unknown }).supports : undefined;
+        if (typeof supports === 'function') {
+          try {
+            const r = (supports as (c: string) => unknown).call(cssObj, cond);
+            if (typeof r === 'boolean') return r;
+          } catch { /* try the declaration form below */ }
+          // Declaration form for a SINGLE-declaration condition only
+          // (leading `not`s negated, redundant outer parens stripped):
+          // applying it to the FIRST declaration of a multi-declaration
+          // or/and condition discarded every other branch — those go
+          // through the structural fallback instead.
+          let singleText = cond.trim().toLowerCase();
+          let singleNegate = false;
+          for (;;) {
+            singleText = singleText.trim();
+            if (singleText.startsWith('not ') || singleText.startsWith('not(')) {
+              singleNegate = !singleNegate;
+              singleText = singleText.slice(3);
+              continue;
+            }
+            break;
+          }
+          for (;;) {
+            singleText = singleText.trim();
+            if (!singleText.startsWith('(')) break;
+            let depth = 0;
+            let closeAt = -1;
+            for (let i = 0; i < singleText.length; i += 1) {
+              if (singleText[i] === '(') depth += 1;
+              else if (singleText[i] === ')') { depth -= 1; if (depth === 0) { closeAt = i; break; } }
+            }
+            if (closeAt !== singleText.length - 1) break;
+            singleText = singleText.slice(1, -1);
+          }
+          const singleMatch = singleText.trim().match(/^(-{0,2}[a-z-]+)\s*:\s*([\s\S]*)$/);
+          if (singleMatch) {
+            try {
+              const r = (supports as (p: string, v: string) => unknown).call(cssObj, singleMatch[1], (singleMatch[2] ?? '').trim());
+              if (typeof r === 'boolean') return singleNegate ? !r : r;
+            } catch { /* fall through to the structural fallback */ }
+          }
+        }
+      } catch { /* CSS.supports unavailable: structural fallback below */ }
+      return evalSupportsCondition(cond);
     };
     const visitedImportSheets = new Set<unknown>(sheets);
     const seenRuleLists = new Set<object>();
@@ -522,6 +643,18 @@ function hasAuthorRuleForProperty(el: Element, property: string): boolean {
                 if (importRules && visitRules(importRules, depth + 1)) return true;
               }
               continue;
+            }
+            // Own selector/style FIRST: a style rule bearing BOTH its own
+            // declarations and nested rules (CSS nesting) declares for
+            // matching elements itself — recursing into cssRules and
+            // `continue`-ing skipped its own selector/style entirely.
+            if (ruleDeclaresZero(rec.style)) {
+              const ownSelector = rec.selectorText;
+              if (typeof ownSelector === 'string' && ownSelector) {
+                try {
+                  if (typeof (el as HTMLElement).matches === 'function' && el.matches(ownSelector)) return true;
+                } catch { /* unmatchable selector: keep scanning */ }
+              }
             }
             // Grouping rules: evaluate @media/@supports conditions
             // before descending (a non-matching block's declarations
@@ -602,8 +735,10 @@ function effectiveReadingOrderOf(el: Element | null, scopeEl: Element | null): n
   if (!el) return 0;
   let node: Element | null = el;
   const seen = new Set<Element>();
-  while (node && node !== scopeEl && !seen.has(node)) {
+  let depth = 0;
+  while (node && node !== scopeEl && !seen.has(node) && depth < MAX_ANCESTOR_WALK_DEPTH) {
     seen.add(node);
+    depth += 1;
     const explicit = explicitReadingOrderOf(node);
     if (explicit !== null) return explicit;
     node = composedParent(node);
@@ -659,8 +794,10 @@ function effectiveCssOrderOf(el: Element | null, scopeEl: Element | null): numbe
   if (!el) return 0;
   let node: Element | null = el;
   const seen = new Set<Element>();
-  while (node && node !== scopeEl && !seen.has(node)) {
+  let depth = 0;
+  while (node && node !== scopeEl && !seen.has(node) && depth < MAX_ANCESTOR_WALK_DEPTH) {
     seen.add(node);
+    depth += 1;
     const explicit = explicitCssOrderOf(node);
     if (explicit !== null) return explicit;
     node = composedParent(node);
@@ -713,6 +850,28 @@ function mutationAddsIframeOrPopover(mutations: ReadonlyArray<MutationRecord>): 
         } catch { /* keep scanning the added subtree */ }
       }
     }
+  }
+  return false;
+}
+
+/** Whether these mutations REMOVE an iframe (or a popover) from the tree:
+ *  a frame moved out of the dialog arrives as a removal with no added
+ *  nodes, and the adds-gate above alone would never rescan — leaving its
+ *  listeners attached until cleanup. The scan observers also trigger on
+ *  removals so scanIframes can detach the absent frame promptly. */
+function mutationRemovesIframeOrPopover(mutations: ReadonlyArray<MutationRecord>): boolean {
+  for (const record of mutations) {
+    try {
+      for (const node of record.removedNodes) {
+        if (!node || node.nodeType !== 1) continue;
+        for (const el of allTreeElements(node as Element)) {
+          try {
+            if (el.tagName === 'IFRAME') return true;
+            if (isPopoverElement(el)) return true;
+          } catch { /* keep scanning the removed subtree */ }
+        }
+      }
+    } catch { /* keep scanning the batch */ }
   }
   return false;
 }
@@ -997,8 +1156,10 @@ function focusScopeOwner(el: Element, startNode: Element | null = el): object {
   // scope/order. Only when no such boundary exists up to the top does the
   // innermost shadow host own the scope.
   let shadowCandidate: object | null = null;
-  while (node && !seen.has(node)) {
+  let depth = 0;
+  while (node && !seen.has(node) && depth < MAX_ANCESTOR_WALK_DEPTH) {
     seen.add(node);
+    depth += 1;
     if (node !== el) {
       try {
         if (node.tagName === 'SLOT') return node;
@@ -1132,8 +1293,10 @@ function hasInertAncestorOrSelf(el: Element): boolean {
   let inertBeforeModal = false;
   let inertAfterModal = false;
   const modalStops: Element[] = [];
-  while (node && !seen.has(node)) {
+  let depth = 0;
+  while (node && !seen.has(node) && depth < MAX_ANCESTOR_WALK_DEPTH) {
     seen.add(node);
+    depth += 1;
     try {
       if (node.hasAttribute?.('inert')) {
         if (modalStops.length === 0) inertBeforeModal = true;
@@ -1169,8 +1332,10 @@ function hasInertAncestorOrSelf(el: Element): boolean {
     // dialogs wrongly escaped that inert. Only found-none (no stop on the
     // walk from the ref) uses the containment association.
     let walkFoundStop = false;
-    while (node && !seenTop.has(node)) {
+    let topDepth = 0;
+    while (node && !seenTop.has(node) && topDepth < MAX_ANCESTOR_WALK_DEPTH) {
       seenTop.add(node);
+      topDepth += 1;
       if (isModalDialogStop(node)) { resolvedTop = node; walkFoundStop = true; break; }
       node = composedParent(node);
     }
@@ -1211,8 +1376,10 @@ function isVisiblyRendered(el: Element): boolean {
     let node: Element | null = el;
     const seen = new Set<Element>();
     let visibilityDecided = false;
-    while (node && !seen.has(node)) {
+    let depth = 0;
+    while (node && !seen.has(node) && depth < MAX_ANCESTOR_WALK_DEPTH) {
       seen.add(node);
+      depth += 1;
       let style: CSSStyleDeclaration;
       try { style = window.getComputedStyle(node as HTMLElement); } catch { return true; }
       const styled = style as CSSStyleDeclaration & { contentVisibility?: string };
@@ -1474,8 +1641,10 @@ function isTabbable(el: HTMLElement): boolean {
           if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
             let node: Element | null = visibilityEl;
             const seen = new Set<Element>();
-            while (node && !seen.has(node)) {
+            let visibilityDepth = 0;
+            while (node && !seen.has(node) && visibilityDepth < MAX_ANCESTOR_WALK_DEPTH) {
               seen.add(node);
+              visibilityDepth += 1;
               const visibility = window.getComputedStyle(node as HTMLElement).visibility;
               if (visibility) {
                 if (visibility === 'hidden' || visibility === 'collapse') return false;
@@ -1774,8 +1943,10 @@ function tabbableIn(root: HTMLElement, includeForOrder?: HTMLElement | null): HT
   const containingScopeOf = (el: Element): object => {
     let cur: Element | null = el;
     const guard = new Set<Element>();
-    while (cur && !guard.has(cur)) {
+    let depth = 0;
+    while (cur && !guard.has(cur) && depth < MAX_ANCESTOR_WALK_DEPTH) {
       guard.add(cur);
+      depth += 1;
       const scope = focusScopeOwner(cur);
       if (scope !== cur) return scope;
       // `cur` is its OWN scope owner (a shadow host: focusScopeOwner returns
@@ -1835,8 +2006,10 @@ function tabbableIn(root: HTMLElement, includeForOrder?: HTMLElement | null): HT
         let curScope: object = containingScopeOf(trigger);
         const seenScopes = new Set<object>();
         let cycles = false;
-        while (curScope && !seenScopes.has(curScope)) {
+        let scopeDepth = 0;
+        while (curScope && !seenScopes.has(curScope) && scopeDepth < MAX_ANCESTOR_WALK_DEPTH) {
           seenScopes.add(curScope);
+          scopeDepth += 1;
           if (curScope === scopeKey) { cycles = true; break; }
           const curOwner = scopeOwnerElement(curScope);
           if (!curOwner) break;
@@ -1860,8 +2033,10 @@ function tabbableIn(root: HTMLElement, includeForOrder?: HTMLElement | null): HT
   const resolvedContainingScopeOf = (scopeKey: object): object => {
     let curScope: object = scopeKey;
     const guard = new Set<object>();
-    while (!guard.has(curScope)) {
+    let depth = 0;
+    while (!guard.has(curScope) && depth < MAX_ANCESTOR_WALK_DEPTH) {
       guard.add(curScope);
+      depth += 1;
       const ownerEl = scopeOwnerElement(curScope);
       if (!ownerEl) return curScope;
       const parent = scopeParent(curScope);
@@ -1875,8 +2050,10 @@ function tabbableIn(root: HTMLElement, includeForOrder?: HTMLElement | null): HT
   const resolvedContainingScopeOfElement = (el: Element): object => {
     let curScope = containingScopeOf(el);
     const guard = new Set<object>();
-    while (!guard.has(curScope) && !scoped.has(curScope)) {
+    let depth = 0;
+    while (!guard.has(curScope) && !scoped.has(curScope) && depth < MAX_ANCESTOR_WALK_DEPTH) {
       guard.add(curScope);
+      depth += 1;
       const ownerEl = scopeOwnerElement(curScope);
       if (!ownerEl) break;
       const parent = scopeParent(curScope);
@@ -1892,8 +2069,10 @@ function tabbableIn(root: HTMLElement, includeForOrder?: HTMLElement | null): HT
   const effectiveAnchorForScopeIn = (scopeKey: object, targetScope: object): HTMLElement | null => {
     let curScope: object = scopeKey;
     const guard = new Set<object>();
-    while (!guard.has(curScope)) {
+    let depth = 0;
+    while (!guard.has(curScope) && depth < MAX_ANCESTOR_WALK_DEPTH) {
       guard.add(curScope);
+      depth += 1;
       const ownerEl = scopeOwnerElement(curScope);
       if (!ownerEl) return anchorForScope(scopeKey);
       const parent = scopeParent(curScope);
@@ -2312,8 +2491,10 @@ function ensureFocusOutsideTracker(): void {
       if (el === document.body || el === document.documentElement) return;
       let node: Element | null = el;
       const seen = new Set<Element>();
-      while (node && !seen.has(node)) {
+      let depth = 0;
+      while (node && !seen.has(node) && depth < MAX_ANCESTOR_WALK_DEPTH) {
         seen.add(node);
+        depth += 1;
         if (isModalDialogStop(node)) return;
         node = composedParent(node);
       }
@@ -2793,11 +2974,30 @@ export function useModalFocus(
     const observedFrameShadowRoots = new Set<ShadowRoot>();
     const inaccessibleIframes = new Set<HTMLIFrameElement>();
     const loadWatchedFrames = new Set<HTMLIFrameElement>();
+    // Per-frame attachment registries for rescan detach: a frame moved OUT
+    // of the dialog tree must have its load/keydown listeners and frame
+    // observers removed on the next scan, not leak until effect cleanup
+    // (its inner keydowns would otherwise keep driving this dialog).
+    const frameLoadHandlers = new Map<HTMLIFrameElement, () => void>();
+    const frameKeyHandlers = new Map<HTMLIFrameElement, Array<{ doc: Document; handler: (event: KeyboardEvent) => void }>>();
+    const frameDocObservers = new Map<HTMLIFrameElement, MutationObserver[]>();
+    const frameShadowRoots = new Map<HTMLIFrameElement, Set<ShadowRoot>>();
+    const docFrameOwner = new Map<Document, HTMLIFrameElement>();
+    // Dialog-scope frames from the LAST scanIframes pass (subframes nested
+    // inside a frame document are not dialog-scope and are detached
+    // recursively through their owning frame, not by this set).
+    const scannedFrames = new Set<HTMLIFrameElement>();
+    const registerFrameDocObserver = (frame: HTMLIFrameElement, observer: MutationObserver): void => {
+      const list = frameDocObservers.get(frame) ?? [];
+      list.push(observer);
+      frameDocObservers.set(frame, list);
+    };
     const watchFrameLoad = (frame: HTMLIFrameElement) => {
       if (loadWatchedFrames.has(frame)) return;
       loadWatchedFrames.add(frame);
       const onLoad = () => attachIframeListeners(frame);
       frame.addEventListener('load', onLoad);
+      frameLoadHandlers.set(frame, onLoad);
       iframeCleanups.push(() => frame.removeEventListener('load', onLoad));
     };
     // Subframe discovery inside a frame document, shared by attach-time
@@ -2830,6 +3030,16 @@ export function useModalFocus(
           if (mutationAddsIframeOrPopover(mutations)) discoverSubframesInDoc(doc);
         });
         observer.observe(shadowRoot, { childList: true, subtree: true, attributes: true, attributeFilter: ['popover', 'popovertarget'] });
+        // Registered under the owning frame (when known) so a rescan that
+        // finds the frame moved out can disconnect this observer (and
+        // stop suppressing a re-observe if the frame returns).
+        const ownerFrame = docFrameOwner.get(doc);
+        if (ownerFrame) {
+          registerFrameDocObserver(ownerFrame, observer);
+          const roots = frameShadowRoots.get(ownerFrame) ?? new Set<ShadowRoot>();
+          roots.add(shadowRoot);
+          frameShadowRoots.set(ownerFrame, roots);
+        }
         iframeCleanups.push(() => {
           observer.disconnect();
           observedFrameShadowRoots.delete(shadowRoot);
@@ -2843,8 +3053,12 @@ export function useModalFocus(
       inaccessibleIframes.delete(iframe);
       if (attachedIframeDocs.has(doc)) return;
       attachedIframeDocs.add(doc);
+      docFrameOwner.set(doc, iframe);
       const handler = (event: KeyboardEvent) => onKey(event, iframe);
       doc.addEventListener('keydown', handler, true);
+      const keyHandlers = frameKeyHandlers.get(iframe) ?? [];
+      keyHandlers.push({ doc, handler });
+      frameKeyHandlers.set(iframe, keyHandlers);
       iframeCleanups.push(() => {
         doc.removeEventListener('keydown', handler, true);
         attachedIframeDocs.delete(doc);
@@ -2860,6 +3074,7 @@ export function useModalFocus(
             discoverSubframesInDoc(doc);
           });
           frameObserver.observe(doc, { childList: true, subtree: true, attributes: true, attributeFilter: ['popover', 'popovertarget'] });
+          registerFrameDocObserver(iframe, frameObserver);
           iframeCleanups.push(() => frameObserver.disconnect());
         }
       } catch { /* frame document unobservable: attach-time recursion stands */ }
@@ -2873,6 +3088,44 @@ export function useModalFocus(
       // never reach the document observer above).
       discoverSubframesInDoc(doc);
     };
+    // Detach one frame (recursively its subframes): remove its load
+    // watcher, inner-document keydown handler, and frame/shadow
+    // observers, and drop it from the inaccessible set — used by
+    // scanIframes when a rescan finds the frame no longer contained in
+    // the dialog tree (moved out / removed), so its listeners stop
+    // driving this dialog immediately instead of leaking to cleanup.
+    // Registries clear so a frame that returns gets a fresh attach.
+    const detachIframeFrame = (frame: HTMLIFrameElement, visited: Set<HTMLIFrameElement> = new Set()): void => {
+      if (visited.has(frame)) return;
+      visited.add(frame);
+      try {
+        const doc = frame.contentDocument;
+        if (doc?.documentElement) {
+          for (const el of flatElements(doc.documentElement)) {
+            if (el !== (frame as Element) && isIframeElement(el as HTMLElement)) detachIframeFrame(el as HTMLIFrameElement, visited);
+          }
+        }
+      } catch { /* inaccessible/dead frame document: no subframes reachable */ }
+      try {
+        const onLoad = frameLoadHandlers.get(frame);
+        if (onLoad) frame.removeEventListener('load', onLoad);
+      } catch { /* frame gone */ }
+      frameLoadHandlers.delete(frame);
+      loadWatchedFrames.delete(frame);
+      for (const { doc, handler } of frameKeyHandlers.get(frame) ?? []) {
+        try { doc.removeEventListener('keydown', handler, true); } catch { /* document gone */ }
+        attachedIframeDocs.delete(doc);
+        if (docFrameOwner.get(doc) === frame) docFrameOwner.delete(doc);
+      }
+      frameKeyHandlers.delete(frame);
+      for (const observer of frameDocObservers.get(frame) ?? []) {
+        try { observer.disconnect(); } catch { /* observer gone */ }
+      }
+      frameDocObservers.delete(frame);
+      for (const shadowRoot of frameShadowRoots.get(frame) ?? []) observedFrameShadowRoots.delete(shadowRoot);
+      frameShadowRoots.delete(frame);
+      inaccessibleIframes.delete(frame);
+    };
     // Shadow roots discovered by flat-tree scans are observed too (the dialog-root
     // observer cannot see inside them), so frames inserted into a shadow tree
     // later are still found and attached.
@@ -2881,7 +3134,7 @@ export function useModalFocus(
       if (observedShadowRoots.has(shadowRoot) || typeof MutationObserver === 'undefined') return;
       observedShadowRoots.add(shadowRoot);
       const observer = new MutationObserver((mutations) => {
-        if (mutationAddsIframeOrPopover(mutations)) scanIframes();
+        if (mutationAddsIframeOrPopover(mutations) || mutationRemovesIframeOrPopover(mutations)) scanIframes();
       });
       observer.observe(shadowRoot, { childList: true, subtree: true, attributes: true, attributeFilter: ['popover', 'popovertarget'] });
       iframeCleanups.push(() => {
@@ -2956,6 +3209,14 @@ export function useModalFocus(
           }
         }
       } catch { /* document popover scan is best-effort */ }
+      // Detach frames a previous scan attached that are no longer in the
+      // dialog scope (moved out / removed): their listeners/observers
+      // must not keep driving this dialog until cleanup.
+      for (const staleFrame of [...scannedFrames]) {
+        if (!frames.has(staleFrame)) detachIframeFrame(staleFrame);
+      }
+      scannedFrames.clear();
+      frames.forEach((frame) => scannedFrames.add(frame));
       for (const frame of frames) {
         watchFrameLoad(frame);
         attachIframeListeners(frame);
@@ -2965,7 +3226,7 @@ export function useModalFocus(
     let iframeObserver: MutationObserver | null = null;
     if (typeof MutationObserver !== 'undefined' && dialogRef.current) {
       iframeObserver = new MutationObserver((mutations) => {
-        if (mutationAddsIframeOrPopover(mutations)) scanIframes();
+        if (mutationAddsIframeOrPopover(mutations) || mutationRemovesIframeOrPopover(mutations)) scanIframes();
       });
       iframeObserver.observe(dialogRef.current, { childList: true, subtree: true, attributes: true, attributeFilter: ['popover', 'popovertarget'] });
     }
@@ -2986,7 +3247,7 @@ export function useModalFocus(
           ?? (typeof document !== 'undefined' ? document.body ?? document.documentElement : null);
         if (docRoot) {
           documentPopoverObserver = new MutationObserver((mutations) => {
-            if (mutationAddsIframeOrPopover(mutations)) scanIframes();
+            if (mutationAddsIframeOrPopover(mutations) || mutationRemovesIframeOrPopover(mutations)) scanIframes();
           });
           documentPopoverObserver.observe(docRoot, { childList: true, subtree: true, attributes: true, attributeFilter: ['popover', 'popovertarget'] });
         }
@@ -3093,6 +3354,11 @@ export function useModalFocus(
       if (!enteredInaccessibleFrame) return;
       const frame = enteredInaccessibleFrame;
       enteredInaccessibleFrame = null;
+      // Stale entry: the frame was detached by a rescan (moved out of the
+      // dialog — its load watch and handlers are gone) since it was
+      // entered; no boundary rescue through a frame this dialog no
+      // longer contains.
+      if (!loadWatchedFrames.has(frame)) return;
       const items = focusable();
       // Gathered-items exception (Tab-path parity): a body-portaled
       // popover's item is part of `items` (gathered in tabbableIn) even
@@ -3174,7 +3440,37 @@ export function useModalFocus(
           }
         }
       }
-      rescue?.focus();
+      if (!rescue || rescue === frame) {
+        // No tabbable rescue exists (e.g. the dialog holds only this
+        // tabindex=-1 frame): leaving focus outside would escape the
+        // trap, so land on the dialog container itself when it is
+        // programmatically focusable, else its first programmatically
+        // focusable (-1) descendant — the initial-focus path's fallback.
+        const dialogEl = dialogRef.current;
+        const fallbackCandidates: HTMLElement[] = [];
+        try {
+          if (dialogEl && isProgrammaticallyFocusable(dialogEl)) fallbackCandidates.push(dialogEl);
+        } catch { /* dialog not focusable */ }
+        try {
+          if (dialogEl) {
+            for (const el of flatElements(dialogEl)) {
+              if (el === dialogEl) continue;
+              const hel = el as HTMLElement;
+              if (parsedTabIndex(hel) === -1 && isProgrammaticallyFocusable(hel)) { fallbackCandidates.push(hel); break; }
+            }
+          }
+        } catch { /* no -1 descendant */ }
+        let landedOnFallback = false;
+        for (const candidate of fallbackCandidates) {
+          try { candidate.focus(); } catch { continue; }
+          try {
+            if (deepActiveElement(document) === candidate || document.activeElement === candidate) { landedOnFallback = true; break; }
+          } catch { /* keep trying */ }
+        }
+        if (!landedOnFallback) rescue?.focus();
+      } else {
+        rescue?.focus();
+      }
     };
     document.addEventListener('focusin', onFocusInBoundary, true);
     return () => {

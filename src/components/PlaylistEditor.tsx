@@ -177,8 +177,18 @@ export const PlaylistEditor: React.FC<{
   const [limitHitState, setLimitHitState] = useState<{ playlistId: string; hit: boolean }>({ playlistId: draft.playlistId, hit: false });
   const setLimitHit = (hit: boolean) => setLimitHitState({ playlistId: draft.playlistId, hit });
   const limitHitAttempt = limitHitState.playlistId === draft.playlistId && limitHitState.hit;
+  // Full stash total, computed exactly as toggle's guard computes it
+  // (full workshop list + effective photos list): the toggle-on guard
+  // refuses at this total even when the draft VIEW sits under the cap
+  // (past-cap items live only in the stash), so the hint condition must
+  // align with the guard — draft length alone never reaches the cap in
+  // that case and the refusal stayed silent.
+  const renderDraftWorkshop = draft.items.filter((i) => i.kind === 'workshop');
+  const renderDraftPhotos = draft.items.filter((i) => i.kind === 'photo_api_draw');
+  const stashTotalItems = fullList(renderDraftWorkshop, stash.workshop).length
+    + (renderDraftPhotos.length > 0 ? fullList(renderDraftPhotos, stash.photos) : stash.photos).length;
   const limitHit = draft.items.length > MAX_PLAYLIST_ITEMS
-    || (limitHitAttempt && draft.items.length >= MAX_PLAYLIST_ITEMS);
+    || (limitHitAttempt && (draft.items.length >= MAX_PLAYLIST_ITEMS || stashTotalItems >= MAX_PLAYLIST_ITEMS));
   const capItems = (items: PlaylistItem[]): PlaylistItem[] => {
     const capped = items.length > MAX_PLAYLIST_ITEMS;
     setLimitHit(capped);
@@ -319,7 +329,7 @@ export const PlaylistEditor: React.FC<{
         )}
       </div>
       {limitHit && (
-        <div role="status" className="view-subtitle">Playlist limit of {MAX_PLAYLIST_ITEMS} items reached — remove an item before adding more.</div>
+        <div role="status" className="view-subtitle">Playlist limit of {MAX_PLAYLIST_ITEMS} items reached{stashTotalItems > draft.items.length ? ` (${stashTotalItems} picks including picks hidden in the other mode)` : ''} — remove an item before adding more.</div>
       )}
 
       <div className="playlist-editor-row">

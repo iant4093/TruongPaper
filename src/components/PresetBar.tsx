@@ -54,6 +54,10 @@ export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) =>
   const applyPreset = useAppStore((s) => s.applyPreset);
   const [name, setNameState] = useState('');
   const [selected, setSelectedState] = useState('');
+  // Bumped to remount the Dropdown when a rollback target equals the
+  // failing preset (see rollbackSelection): a controlled value that never
+  // changes leaves the Dropdown suppressing a re-pick of the same preset.
+  const [dropdownNonce, setDropdownNonce] = useState(0);
   const [msg, setMsg] = useState<string | null>(null);
   const [msgError, setMsgError] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -66,6 +70,22 @@ export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) =>
   const [applyPending, setApplyPending] = useState(0);
   const setName = (value: string) => { nameRef.current = value; setNameState(value); };
   const setSelected = (value: string) => { selectedRef.current = value; setSelectedState(value); };
+  // Roll the selection back to the last applied preset after a failed /
+  // bailed apply. When that target IS the failing preset, restoring it
+  // would leave the failed preset selected with an unchanged Dropdown
+  // value — and the Dropdown suppresses same-value changes, so the user
+  // could never re-pick it to retry. Clear to the "Choose a preset"
+  // placeholder and remount the Dropdown (nonce key) instead, so the
+  // same preset can be picked again.
+  const rollbackSelection = (failingId: string) => {
+    const target = appliedIdRef.current;
+    if (target === failingId) {
+      setSelected('');
+      setDropdownNonce((n) => n + 1);
+    } else {
+      setSelected(target);
+    }
+  };
   // Reconcile the selection (and the applied rollback target) against the
   // CURRENT preset list: a wholesale replacement (e.g. a backup restore
   // into an inert drawer) can delete the selected/applied id, and keeping
@@ -232,7 +252,7 @@ export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) =>
         // Busy by OTHERS only (excluding this apply's own claim, which
         // holds the flag): a mid-queue restore/other claim must bail here.
         if (busyByOthers()) {
-          if (selectedRef.current === presetId) setSelected(appliedIdRef.current);
+          if (selectedRef.current === presetId) rollbackSelection(presetId);
           return;
         }
         await applyPreset(wallpaperId, presetId);
@@ -245,8 +265,10 @@ export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) =>
         // Roll back to the last preset that actually applied (not the previous
         // selection, which may have been seq-skipped in an A→B→C queue), so
         // picking the same preset again retries the apply (the Dropdown
-        // suppresses same-value changes).
-        setSelected(appliedIdRef.current);
+        // suppresses same-value changes). When the rollback target is the
+        // failing preset itself, rollbackSelection clears to the
+        // placeholder (+ Dropdown remount) instead so a re-pick can fire.
+        rollbackSelection(presetId);
         toast.error(err, 'Could not apply the preset');
       })
       .finally(() => { releasePresetBusy(busyToken); setApplyPending((n) => Math.max(0, n - 1)); });
@@ -266,7 +288,7 @@ export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) =>
             focusedControlRef.current = null;
           }
         }}>
-        <Dropdown label="Preset" value={selected} disabled={saving || sharedBusy}
+        <Dropdown key={dropdownNonce} label="Preset" value={selected} disabled={saving || sharedBusy}
           options={[['', 'Choose a preset'], ...presets.map((preset) => [preset.presetId, `Preset: ${preset.name}`] as const)]}
           onChange={onApply}
         />

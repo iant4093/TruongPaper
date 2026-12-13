@@ -314,7 +314,19 @@ impl AtlasPacker {
             }
         };
         for f in frames.iter_mut() {
-            let id = f.image_id.clamp(0, self.n as i32 - 1) as u32;
+            // A frame naming an atlas that was not packed has no slot:
+            // zero-size it (invisible) instead of clamping its id to the
+            // last slot and sampling that atlas's region. The unstacked
+            // fallback drops such frames entirely; zero-size is the
+            // slice-preserving equivalent here.
+            if !(0..self.n as i32).contains(&f.image_id) {
+                f.width = 0.0;
+                f.width_y = 0.0;
+                f.height_x = 0.0;
+                f.height = 0.0;
+                continue;
+            }
+            let id = f.image_id as u32;
             // Sanitize components first: a non-finite component used to floor to 0
             // only via the sums below, collapsing that axis (origin and far edge
             // both landed on 0) even when the other component was finite.

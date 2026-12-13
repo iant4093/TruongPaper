@@ -321,6 +321,44 @@ describe('store → invoke() contract', () => {
     expect(useAppStore.getState().pendingUntrustedApplication?.applySeq).toBe(1);
   });
 
+  it('round-36 #8: dismissUntrustedApplication PROMOTES the queued prompt (occupant dismissed → queued surfaces; second dismiss clears)', async () => {
+    const appA = 'workshop:trust-dismiss36-a';
+    const appB = 'workshop:trust-dismiss36-b';
+    const monA = 'MD1-36';
+    const monB = 'MD2-36';
+    useAppStore.setState({
+      monitors: [
+        { monitorId: monA, userPaused: false, activeSource: { kind: 'photo_api' } } as never,
+        { monitorId: monB, userPaused: false, activeSource: { kind: 'photo_api' } } as never,
+      ],
+      wallpapers: [
+        { wallpaperId: appA, title: 'Dismiss36 App A', type: 'application', userProperties: {}, adjustments: {} } as never,
+        { wallpaperId: appB, title: 'Dismiss36 App B', type: 'application', userProperties: {}, adjustments: {} } as never,
+      ],
+    });
+    invokeMock.mockImplementation(async (cmd: string, args?: never) => {
+      const a = (args ?? {}) as { wallpaperId?: string };
+      if (cmd === 'application_is_trusted') return false;
+      if (cmd === 'application_fingerprint') return a.wallpaperId === appA ? 'fp-dismiss36-a' : 'fp-dismiss36-b';
+      return responses[cmd] ?? null;
+    });
+    await expect(useAppStore.getState().applyMonitorSource(monA, { kind: 'workshop', wallpaperId: appA }))
+      .rejects.toMatchObject({ name: 'CancelledError' });
+    await expect(useAppStore.getState().applyMonitorSource(monB, { kind: 'workshop', wallpaperId: appB }))
+      .rejects.toMatchObject({ name: 'CancelledError' });
+    expect(useAppStore.getState().pendingUntrustedApplication).toMatchObject({ wallpaperId: appA, monitorId: monA });
+    // Dismissing the OCCUPANT must promote the queued B (not leave the slot
+    // empty with B stranded in the queue): B surfaces with its own shape.
+    useAppStore.getState().dismissUntrustedApplication();
+    expect(useAppStore.getState().pendingUntrustedApplication).toMatchObject({
+      wallpaperId: appB, monitorId: monB, fingerprint: 'fp-dismiss36-b', expectedFingerprint: 'fp-dismiss36-b',
+    });
+    expect(useAppStore.getState().pendingUntrustedApplication?.source).toEqual({ kind: 'workshop', wallpaperId: appB });
+    // Dismissing the promoted prompt with an empty queue clears the slot.
+    useAppStore.getState().dismissUntrustedApplication();
+    expect(useAppStore.getState().pendingUntrustedApplication).toBeNull();
+  });
+
   it('applyMonitorSource probe-parks a locally-unknown Application (list miss + readable fingerprint); confirm replays the apply', async () => {
     const appId = 'workshop:trust-probe-92a';
     useAppStore.setState({
@@ -604,6 +642,81 @@ describe('store → invoke() contract', () => {
     expect(calls()).toContainEqual(['monitor_apply_wallpaper', { monitorId: 'M1', source: { kind: 'workshop', wallpaperId: appId } }]);
   });
 
+  it('round-36 #5: generic-failure restore BEHIND an occupant — occupied slot queues the restored candidate (occupant intact, candidate promoted after)', async () => {
+    const appA = 'workshop:trust-restore-occ36-a';
+    const appB = 'workshop:trust-restore-occ36-b';
+    const monA = 'MRO1-36';
+    const monB = 'MRO2-36';
+    useAppStore.setState({
+      monitors: [
+        { monitorId: monA, userPaused: false, activeSource: { kind: 'photo_api' } } as never,
+        { monitorId: monB, userPaused: false, activeSource: { kind: 'photo_api' } } as never,
+      ],
+      wallpapers: [
+        { wallpaperId: appA, title: 'Restore Occ36 A', type: 'application', userProperties: {}, adjustments: {} } as never,
+        { wallpaperId: appB, title: 'Restore Occ36 B', type: 'application', userProperties: {}, adjustments: {} } as never,
+      ],
+    });
+    const trusted = new Set<string>();
+    let failA = true;
+    let releaseSetA!: () => void;
+    const setAGate = new Promise<void>((resolve) => { releaseSetA = resolve; });
+    let gateArmed = true;
+    invokeMock.mockImplementation(async (cmd: string, args?: never) => {
+      const a = (args ?? {}) as { wallpaperId?: string };
+      const id = a.wallpaperId ?? '';
+      if (cmd === 'application_is_trusted') return trusted.has(id);
+      if (cmd === 'application_fingerprint') return id === appA ? 'fp-restore-occ36-a' : 'fp-restore-occ36-b';
+      if (cmd === 'application_set_trusted') {
+        if (id === appA && gateArmed) { gateArmed = false; await setAGate; }
+        if (id === appA && failA) throw new Error('trust backend generic refusal (occupant)');
+        trusted.add(id);
+        return null;
+      }
+      if (cmd === 'monitors_list') return [
+        { monitorId: monA, userPaused: false, activeSource: { kind: 'workshop', wallpaperId: appA }, activeWallpaperId: appA },
+        { monitorId: monB, userPaused: false, activeSource: { kind: 'workshop', wallpaperId: appB }, activeWallpaperId: appB },
+      ];
+      return responses[cmd] ?? null;
+    });
+    // Real park for A (seq-present, so the queued restore can promote).
+    await expect(useAppStore.getState().applyMonitorSource(monA, { kind: 'workshop', wallpaperId: appA }))
+      .rejects.toMatchObject({ name: 'CancelledError' });
+    expect(useAppStore.getState().pendingUntrustedApplication).toMatchObject({ wallpaperId: appA, monitorId: monA });
+    invokeMock.mockClear();
+    // Start A's confirm; it hangs in the gated set_trusted (slot cleared).
+    const confirming = useAppStore.getState().confirmApplicationTrust(appA);
+    await vi.waitFor(() => expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'application_set_trusted')).toBe(true));
+    expect(useAppStore.getState().pendingUntrustedApplication).toBeNull();
+    // B parks on a DIFFERENT monitor and OCCUPIES the freed slot.
+    await expect(useAppStore.getState().applyMonitorSource(monB, { kind: 'workshop', wallpaperId: appB }))
+      .rejects.toMatchObject({ name: 'CancelledError' });
+    expect(useAppStore.getState().pendingUntrustedApplication).toMatchObject({ wallpaperId: appB, monitorId: monB });
+    // Release A's failure: the generic restore must QUEUE A behind the
+    // valid occupant B — not overwrite B, not drop A.
+    releaseSetA();
+    await expect(confirming).rejects.toThrow('trust backend generic refusal (occupant)');
+    expect(useAppStore.getState().pendingUntrustedApplication).toMatchObject({
+      wallpaperId: appB, monitorId: monB, fingerprint: 'fp-restore-occ36-b',
+    });
+    expect(calls().filter(([cmd]) => cmd === 'application_set_trusted')).toHaveLength(1);
+    // Settling B (dismiss) promotes the queued restored A with its shape.
+    useAppStore.getState().dismissUntrustedApplication();
+    expect(useAppStore.getState().pendingUntrustedApplication).toMatchObject({
+      wallpaperId: appA, monitorId: monA, fingerprint: 'fp-restore-occ36-a', expectedFingerprint: 'fp-restore-occ36-a',
+    });
+    expect(useAppStore.getState().pendingUntrustedApplication?.source).toEqual({ kind: 'workshop', wallpaperId: appA });
+    // Retry the restored A now that the backend accepts: single fresh write + replay.
+    invokeMock.mockClear();
+    failA = false;
+    await useAppStore.getState().confirmApplicationTrust(appA);
+    expect(calls().filter(([cmd]) => cmd === 'application_set_trusted')).toEqual([
+      ['application_set_trusted', { wallpaperId: appA, expectedFingerprint: 'fp-restore-occ36-a' }],
+    ]);
+    expect(calls().filter(([cmd]) => cmd === 'monitor_apply_wallpaper')).toHaveLength(1);
+    expect(useAppStore.getState().pendingUntrustedApplication).toBeNull();
+  });
+
   it('round-30 #17 generic failure with a SEQ-PRESENT park (real applyMonitorSource park): restore carries the parked applySeq', async () => {
     // The generic leg above seeds `pendingUntrustedApplication` by hand
     // WITHOUT an applySeq, so `stillLatestParkedApply()` short-circuits
@@ -712,6 +825,162 @@ describe('store → invoke() contract', () => {
     ]);
   });
 
+  it('round-36 #4: POST-RECORD gates — seq/tombstone/monitor mutated DURING application_set_trusted cancels the replay (trust stands, no stale apply, no restore; occupant+queue undisturbed)', async () => {
+    const runLeg = async (kind: 'seq' | 'tombstone' | 'monitor') => {
+      const appA = `workshop:trust-postrec36-${kind}-a`;
+      const appB = `workshop:trust-postrec36-${kind}-b`;
+      const appC = `workshop:trust-postrec36-${kind}-c`;
+      const monA = `MPR-A-${kind}36`;
+      const monB = `MPR-B-${kind}36`;
+      const monC = `MPR-C-${kind}36`;
+      const fps = new Map<string, string>([[appA, `fp-postrec36-${kind}-a`], [appB, `fp-postrec36-${kind}-b`], [appC, `fp-postrec36-${kind}-c`]]);
+      useAppStore.setState({
+        monitors: [
+          { monitorId: monA, userPaused: false, activeSource: { kind: 'photo_api' } } as never,
+          { monitorId: monB, userPaused: false, activeSource: { kind: 'photo_api' } } as never,
+          { monitorId: monC, userPaused: false, activeSource: { kind: 'photo_api' } } as never,
+        ],
+        wallpapers: [
+          { wallpaperId: appA, title: `PostRec36 ${kind} A`, type: 'application', userProperties: {}, adjustments: {} } as never,
+          { wallpaperId: appB, title: `PostRec36 ${kind} B`, type: 'application', userProperties: {}, adjustments: {} } as never,
+          { wallpaperId: appC, title: `PostRec36 ${kind} C`, type: 'application', userProperties: {}, adjustments: {} } as never,
+        ],
+      });
+      const trusted = new Set<string>();
+      let releaseSet!: () => void;
+      const setGate = new Promise<void>((resolve) => { releaseSet = resolve; });
+      let gateArmed = true;
+      invokeMock.mockImplementation(async (cmd: string, args?: never) => {
+        const a = (args ?? {}) as { wallpaperId?: string; monitorId?: string; source?: { wallpaperId?: string } };
+        if (cmd === 'application_is_trusted') return trusted.has(a.wallpaperId ?? '');
+        if (cmd === 'application_fingerprint') return fps.get(a.wallpaperId ?? '') ?? null;
+        if (cmd === 'application_set_trusted') {
+          if (a.wallpaperId === appA && gateArmed) { gateArmed = false; await setGate; }
+          trusted.add(a.wallpaperId ?? '');
+          return null;
+        }
+        if (cmd === 'monitors_list') return [
+          { monitorId: monA, userPaused: false, activeSource: { kind: 'workshop', wallpaperId: appA }, activeWallpaperId: appA },
+          { monitorId: monB, userPaused: false, activeSource: { kind: 'workshop', wallpaperId: appB }, activeWallpaperId: appB },
+          { monitorId: monC, userPaused: false, activeSource: { kind: 'workshop', wallpaperId: appC }, activeWallpaperId: appC },
+        ];
+        return responses[cmd] ?? null;
+      });
+      // Real seq-present park for the confirm target.
+      await expect(useAppStore.getState().applyMonitorSource(monA, { kind: 'workshop', wallpaperId: appA }))
+        .rejects.toMatchObject({ name: 'CancelledError' });
+      expect(useAppStore.getState().pendingUntrustedApplication).toMatchObject({ wallpaperId: appA, monitorId: monA });
+      invokeMock.mockClear();
+      const confirming = useAppStore.getState().confirmApplicationTrust(appA);
+      const confirmingAssert = expect(confirming).rejects.toMatchObject({ name: 'CancelledError' });
+      await vi.waitFor(() => expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'application_set_trusted')).toBe(true));
+      expect(useAppStore.getState().pendingUntrustedApplication).toBeNull(); // confirm owns the cleared slot
+      // Occupant B + queued C park behind the in-flight confirm.
+      await expect(useAppStore.getState().applyMonitorSource(monB, { kind: 'workshop', wallpaperId: appB }))
+        .rejects.toMatchObject({ name: 'CancelledError' });
+      await expect(useAppStore.getState().applyMonitorSource(monC, { kind: 'workshop', wallpaperId: appC }))
+        .rejects.toMatchObject({ name: 'CancelledError' });
+      expect(useAppStore.getState().pendingUntrustedApplication).toMatchObject({ wallpaperId: appB, monitorId: monB });
+      // Mutate the confirm's own gate DURING application_set_trusted (the
+      // pre-record canRestoreParked check already passed — only the
+      // post-record rechecks can stop the replay now).
+      if (kind === 'seq') {
+        await useAppStore.getState().applyMonitorSource(monA, { kind: 'photo_api' });
+      } else if (kind === 'tombstone') {
+        await useAppStore.getState().deleteWallpaper(appA);
+      } else {
+        useAppStore.setState((s) => ({ monitors: s.monitors.filter((m) => m.monitorId !== monA) }));
+      }
+      releaseSet();
+      await confirmingAssert;
+      // The trust STANDS (recorded for the confirmed bytes) …
+      expect(trusted.has(appA)).toBe(true);
+      expect(calls().filter(([cmd]) => cmd === 'application_set_trusted')).toEqual([
+        ['application_set_trusted', { wallpaperId: appA, expectedFingerprint: fps.get(appA) }],
+      ]);
+      // …but the replay NEVER applies the stale source, and the prompt is
+      // NOT restored: occupant B stands, queued C survives behind it.
+      expect(calls().filter(([cmd, args]) => cmd === 'monitor_apply_wallpaper'
+        && (args as { source?: { wallpaperId?: string } }).source?.wallpaperId === appA)).toEqual([]);
+      expect(useAppStore.getState().pendingUntrustedApplication).toMatchObject({ wallpaperId: appB, monitorId: monB });
+      useAppStore.getState().dismissUntrustedApplication();
+      expect(useAppStore.getState().pendingUntrustedApplication).toMatchObject({ wallpaperId: appC, monitorId: monC });
+      useAppStore.getState().dismissUntrustedApplication();
+      expect(useAppStore.getState().pendingUntrustedApplication).toBeNull();
+    };
+    await runLeg('seq');
+    await runLeg('tombstone');
+    await runLeg('monitor');
+
+    // Replay-rejects twin: gates pass, trust records, then the REPLAY apply
+    // itself rejects — that error (not CancelledError) surfaces, the prompt
+    // is not restored, and promotion leaves the occupant/queue correct.
+    const appA = 'workshop:trust-postrec36-replay-a';
+    const appB = 'workshop:trust-postrec36-replay-b';
+    const appC = 'workshop:trust-postrec36-replay-c';
+    const monA = 'MPRR-A36';
+    const monB = 'MPRR-B36';
+    const monC = 'MPRR-C36';
+    const fps = new Map<string, string>([[appA, 'fp-postrec36-replay-a'], [appB, 'fp-postrec36-replay-b'], [appC, 'fp-postrec36-replay-c']]);
+    useAppStore.setState({
+      monitors: [
+        { monitorId: monA, userPaused: false, activeSource: { kind: 'photo_api' } } as never,
+        { monitorId: monB, userPaused: false, activeSource: { kind: 'photo_api' } } as never,
+        { monitorId: monC, userPaused: false, activeSource: { kind: 'photo_api' } } as never,
+      ],
+      wallpapers: [
+        { wallpaperId: appA, title: 'PostRec36 Replay A', type: 'application', userProperties: {}, adjustments: {} } as never,
+        { wallpaperId: appB, title: 'PostRec36 Replay B', type: 'application', userProperties: {}, adjustments: {} } as never,
+        { wallpaperId: appC, title: 'PostRec36 Replay C', type: 'application', userProperties: {}, adjustments: {} } as never,
+      ],
+    });
+    const trusted = new Set<string>();
+    let releaseReplay!: () => void;
+    const replayGate = new Promise<void>((resolve) => { releaseReplay = resolve; });
+    let replayGateArmed = true;
+    invokeMock.mockImplementation(async (cmd: string, args?: never) => {
+      const a = (args ?? {}) as { wallpaperId?: string; source?: { wallpaperId?: string } };
+      if (cmd === 'application_is_trusted') return trusted.has(a.wallpaperId ?? '');
+      if (cmd === 'application_fingerprint') return fps.get(a.wallpaperId ?? '') ?? null;
+      if (cmd === 'application_set_trusted') { trusted.add(a.wallpaperId ?? ''); return null; }
+      if (cmd === 'monitor_apply_wallpaper' && a.source?.wallpaperId === appA) {
+        if (replayGateArmed) { replayGateArmed = false; await replayGate; }
+        throw new Error('replay backend exploded');
+      }
+      if (cmd === 'monitors_list') return [
+        { monitorId: monA, userPaused: false, activeSource: { kind: 'workshop', wallpaperId: appA }, activeWallpaperId: appA },
+        { monitorId: monB, userPaused: false, activeSource: { kind: 'workshop', wallpaperId: appB }, activeWallpaperId: appB },
+        { monitorId: monC, userPaused: false, activeSource: { kind: 'workshop', wallpaperId: appC }, activeWallpaperId: appC },
+      ];
+      return responses[cmd] ?? null;
+    });
+    await expect(useAppStore.getState().applyMonitorSource(monA, { kind: 'workshop', wallpaperId: appA }))
+      .rejects.toMatchObject({ name: 'CancelledError' });
+    invokeMock.mockClear();
+    const confirming = useAppStore.getState().confirmApplicationTrust(appA);
+    const confirmingAssert = expect(confirming).rejects.toThrow('replay backend exploded');
+    await vi.waitFor(() => expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'monitor_apply_wallpaper')).toBe(true));
+    // During the gated replay: occupant B + queued C.
+    await expect(useAppStore.getState().applyMonitorSource(monB, { kind: 'workshop', wallpaperId: appB }))
+      .rejects.toMatchObject({ name: 'CancelledError' });
+    await expect(useAppStore.getState().applyMonitorSource(monC, { kind: 'workshop', wallpaperId: appC }))
+      .rejects.toMatchObject({ name: 'CancelledError' });
+    expect(useAppStore.getState().pendingUntrustedApplication).toMatchObject({ wallpaperId: appB, monitorId: monB });
+    releaseReplay();
+    await confirmingAssert;
+    expect(trusted.has(appA)).toBe(true);
+    expect(calls().filter(([cmd]) => cmd === 'application_set_trusted')).toHaveLength(1);
+    expect(calls().filter(([cmd, args]) => cmd === 'monitor_apply_wallpaper'
+      && (args as { source?: { wallpaperId?: string } }).source?.wallpaperId === appA)).toHaveLength(1);
+    // No restore of A; promotion in the replay finally leaves B standing,
+    // and dismissing B promotes the queued C.
+    expect(useAppStore.getState().pendingUntrustedApplication).toMatchObject({ wallpaperId: appB, monitorId: monB });
+    useAppStore.getState().dismissUntrustedApplication();
+    expect(useAppStore.getState().pendingUntrustedApplication).toMatchObject({ wallpaperId: appC, monitorId: monC });
+    useAppStore.getState().dismissUntrustedApplication();
+    expect(useAppStore.getState().pendingUntrustedApplication).toBeNull();
+  });
+
   it('confirmApplicationTrust changed-since- reviewed REFRESHES the parked fingerprint and re-surfaces the prompt for the new bytes', async () => {
     const appId = 'workshop:trust-confirm-changed-92f';
     useAppStore.setState({
@@ -803,6 +1072,155 @@ describe('store → invoke() contract', () => {
     expect(useAppStore.getState().pendingUntrustedApplication).toBeNull();
     expect(calls()).toContainEqual(['monitor_apply_wallpaper', { monitorId, source: { kind: 'workshop', wallpaperId: appId } }]);
     expect(calls().some(([cmd]) => cmd === 'application_set_trusted')).toBe(false);
+  });
+
+  it('round-36 #3: shortcut FALLTHROUGH — trusted recheck ok but fingerprint THROWS / returns EMPTY → atomic set_trusted path (not prompt-lost, not verified-replay shortcut)', async () => {
+    const runLeg = async (kind: 'throws' | 'empty') => {
+      invokeMock.mockClear();
+      const appId = `workshop:trust-shortcut36-${kind}`;
+      const monitorId = `M-shortcut36-${kind}`;
+      useAppStore.setState({
+        monitors: [{ monitorId, userPaused: false, activeSource: { kind: 'photo_api' } } as never],
+        wallpapers: [],
+        pendingUntrustedApplication: {
+          wallpaperId: appId, monitorId, source: { kind: 'workshop', wallpaperId: appId },
+          fingerprint: `fp-shortcut36-${kind}`, expectedFingerprint: `fp-shortcut36-${kind}`,
+        } as never,
+      });
+      let fpCalls = 0;
+      invokeMock.mockImplementation(async (cmd: string) => {
+        if (cmd === 'application_is_trusted') return true;
+        if (cmd === 'application_fingerprint') {
+          fpCalls += 1;
+          // First read = the shortcut compare: it THROWS / comes back empty,
+          // so no verified shortcut can stand. Later reads (the replay's
+          // own gate) read the reviewed bytes again.
+          if (fpCalls === 1) {
+            if (kind === 'throws') throw new Error('fingerprint read exploded');
+            return '';
+          }
+          return `fp-shortcut36-${kind}`;
+        }
+        if (cmd === 'application_set_trusted') return null;
+        if (cmd === 'library_list_wallpapers') return [];
+        if (cmd === 'monitors_list') return [{ monitorId, userPaused: false, activeSource: { kind: 'workshop', wallpaperId: appId }, activeWallpaperId: appId }];
+        return responses[cmd] ?? null;
+      });
+      await useAppStore.getState().confirmApplicationTrust(appId);
+      // Atomic write path taken bound to the PARKED fingerprint — a
+      // verified-replay shortcut mutant (treating the unreadable compare
+      // as a match) would skip this write entirely.
+      expect(calls().filter(([cmd]) => cmd === 'application_set_trusted')).toEqual([
+        ['application_set_trusted', { wallpaperId: appId, expectedFingerprint: `fp-shortcut36-${kind}` }],
+      ]);
+      expect(calls().filter(([cmd]) => cmd === 'monitor_apply_wallpaper')).toEqual([
+        ['monitor_apply_wallpaper', { monitorId, source: { kind: 'workshop', wallpaperId: appId } }],
+      ]);
+      expect(useAppStore.getState().pendingUntrustedApplication).toBeNull();
+      // Shortcut attempt + replay gate probe.
+      expect(fpCalls).toBe(2);
+    };
+    await runLeg('throws');
+    await runLeg('empty');
+  });
+
+  it('round-36 #7a: changed-since REFRESH re-read throws / empty / null → slot stays CLEARED (no stale restore)', async () => {
+    const runLeg = async (kind: 'throws' | 'empty' | 'null') => {
+      invokeMock.mockClear();
+      const appId = `workshop:trust-refresh36-${kind}`;
+      const monitorId = `M-refresh36-${kind}`;
+      useAppStore.setState({
+        monitors: [{ monitorId, userPaused: false, activeSource: { kind: 'photo_api' } } as never],
+        wallpapers: [],
+        pendingUntrustedApplication: {
+          wallpaperId: appId, monitorId, source: { kind: 'workshop', wallpaperId: appId },
+          fingerprint: `fp-old-refresh36-${kind}`, expectedFingerprint: `fp-old-refresh36-${kind}`,
+        } as never,
+      });
+      let fpCalls = 0;
+      invokeMock.mockImplementation(async (cmd: string) => {
+        if (cmd === 'application_is_trusted') return true;
+        if (cmd === 'application_fingerprint') {
+          fpCalls += 1;
+          if (fpCalls === 1) return `fp-new-refresh36-${kind}`; // shortcut mismatch → changed-since
+          if (kind === 'throws') throw new Error('refresh read exploded');
+          if (kind === 'empty') return '';
+          return null;
+        }
+        if (cmd === 'application_set_trusted') throw new Error('set_trusted must not be reached');
+        return responses[cmd] ?? null;
+      });
+      await expect(useAppStore.getState().confirmApplicationTrust(appId)).rejects.toThrow(/changed since it was reviewed/);
+      // No refreshed value could be read: the slot stays cleared instead
+      // of restoring the STALE parked fingerprint (a retry against it
+      // could only mismatch forever) — applying again re-parks fresh.
+      expect(useAppStore.getState().pendingUntrustedApplication).toBeNull();
+      expect(fpCalls).toBe(2); // shortcut compare + the failed refresh re-read
+      expect(calls().some(([cmd]) => cmd === 'application_set_trusted')).toBe(false);
+      expect(calls().some(([cmd]) => cmd === 'monitor_apply_wallpaper')).toBe(false);
+    };
+    await runLeg('throws');
+    await runLeg('empty');
+    await runLeg('null');
+  });
+
+  it('round-36 #7b: changed-since refresh POST-AWAIT recheck — seq/tombstone/monitor mutated DURING the refresh read → refreshed slot NOT restored', async () => {
+    const runLeg = async (kind: 'seq' | 'tombstone' | 'monitor') => {
+      const appId = `workshop:trust-refresh36-post-${kind}`;
+      const monitorId = `M-refresh36-post-${kind}`;
+      useAppStore.setState({
+        monitors: [{ monitorId, userPaused: false, activeSource: { kind: 'photo_api' } } as never],
+        wallpapers: [{ wallpaperId: appId, title: `Refresh36 Post ${kind}`, type: 'application', userProperties: {}, adjustments: {} } as never],
+      });
+      let trusted = false;
+      let currentFp = `fp-old-post36-${kind}`;
+      let refreshRelease!: (v: string) => void;
+      const refreshGate = new Promise<string>((resolve) => { refreshRelease = resolve; });
+      let fpCalls = 0;
+      invokeMock.mockImplementation(async (cmd: string) => {
+        if (cmd === 'application_is_trusted') return trusted;
+        if (cmd === 'application_fingerprint') {
+          fpCalls += 1;
+          // Call 1 = park capture. Call 2 = shortcut compare (mismatch →
+          // changed-since). Call 3 = the gated refresh re-read.
+          if (fpCalls === 3) return refreshGate;
+          return currentFp;
+        }
+        if (cmd === 'application_set_trusted') { trusted = true; return null; }
+        if (cmd === 'monitors_list') return [{ monitorId, userPaused: false, activeSource: { kind: 'workshop', wallpaperId: appId }, activeWallpaperId: appId }];
+        return responses[cmd] ?? null;
+      });
+      await expect(useAppStore.getState().applyMonitorSource(monitorId, { kind: 'workshop', wallpaperId: appId }))
+        .rejects.toMatchObject({ name: 'CancelledError' });
+      expect(useAppStore.getState().pendingUntrustedApplication).toMatchObject({ wallpaperId: appId, monitorId });
+      // Bytes swap after the prompt; trusted elsewhere → shortcut mismatch.
+      currentFp = `fp-new-post36-${kind}`;
+      trusted = true;
+      invokeMock.mockClear();
+      fpCalls = 1; // count only confirm-phase reads from here (park read was #1)
+      const confirming = useAppStore.getState().confirmApplicationTrust(appId);
+      const confirmingAssert = expect(confirming).rejects.toThrow(/changed since it was reviewed/);
+      await vi.waitFor(() => expect(fpCalls).toBe(3));
+      // Mutate a restore gate WHILE the refresh read is in flight.
+      if (kind === 'seq') {
+        await useAppStore.getState().applyMonitorSource(monitorId, { kind: 'photo_api' });
+      } else if (kind === 'tombstone') {
+        await useAppStore.getState().deleteWallpaper(appId);
+      } else {
+        useAppStore.setState((s) => ({ monitors: s.monitors.filter((m) => m.monitorId !== monitorId) }));
+      }
+      refreshRelease(`fp-new-post36-${kind}`);
+      await confirmingAssert;
+      // Post-await canRestoreParked recheck: the refreshed candidate must
+      // NOT resurface (a pre-await-only check would restore it here).
+      expect(useAppStore.getState().pendingUntrustedApplication).toBeNull();
+      expect(calls().some(([cmd]) => cmd === 'application_set_trusted')).toBe(false);
+      expect(calls().filter(([cmd, args]) => cmd === 'monitor_apply_wallpaper'
+        && (args as { source?: { wallpaperId?: string } }).source?.wallpaperId === appId)).toEqual([]);
+    };
+    await runLeg('seq');
+    await runLeg('tombstone');
+    await runLeg('monitor');
   });
 
   it('confirmApplicationTrust with a MISSING parked fingerprint stays cleared (require re-park; fingerprint never re-read at click time)', async () => {
@@ -1005,6 +1423,72 @@ describe('store → invoke() contract', () => {
     expect(useAppStore.getState().monitors[0].activeSource).toEqual({ kind: 'workshop', wallpaperId: appId });
   });
 
+  it('round-36 #1: CONCURRENT confirm failure-sharing — second same-pending caller joins the gated failing run; both reject with the SAME error, prompt restored ONCE, retry writes once', async () => {
+    const appId = 'workshop:trust-conc-fail36';
+    const monitorId = 'M-conc-fail36';
+    useAppStore.setState({
+      monitors: [{ monitorId, userPaused: false, activeSource: { kind: 'photo_api' } } as never],
+      wallpapers: [{ wallpaperId: appId, title: 'Concurrent Fail36 App', type: 'application', userProperties: {}, adjustments: {} } as never],
+      pendingUntrustedApplication: {
+        wallpaperId: appId, monitorId, source: { kind: 'workshop', wallpaperId: appId },
+        fingerprint: 'fp-conc-fail36', expectedFingerprint: 'fp-conc-fail36',
+      } as never,
+    });
+    let trusted = false;
+    let failTrust = true;
+    let releaseRecheck!: () => void;
+    const recheckGate = new Promise<void>((resolve) => { releaseRecheck = resolve; });
+    let gateArmed = true;
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'application_is_trusted') {
+        if (gateArmed) { gateArmed = false; await recheckGate; }
+        return trusted;
+      }
+      if (cmd === 'application_fingerprint') return 'fp-conc-fail36';
+      if (cmd === 'application_set_trusted') {
+        if (failTrust) throw new Error('trust backend generic refusal (concurrent)');
+        trusted = true;
+        return null;
+      }
+      if (cmd === 'monitors_list') return [{ monitorId, userPaused: false, activeSource: { kind: 'workshop', wallpaperId: appId }, activeWallpaperId: appId }];
+      return responses[cmd] ?? null;
+    });
+    const first = useAppStore.getState().confirmApplicationTrust(appId);
+    await vi.waitFor(() => expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'application_is_trusted')).toBe(true));
+    expect(useAppStore.getState().pendingUntrustedApplication).toBeNull(); // first run owns (and cleared) the slot
+    // Second caller for the SAME pending joins the in-flight run: it must
+    // share the failure outcome, not start a second confirm attempt.
+    const second = useAppStore.getState().confirmApplicationTrust(appId);
+    // Capture rejections as values so identity (same error object) is pinned.
+    const firstOutcome = first.then(() => null, (e: unknown) => e);
+    const secondOutcome = second.then(() => null, (e: unknown) => e);
+    releaseRecheck();
+    const [firstError, secondError] = await Promise.all([firstOutcome, secondOutcome]);
+    expect(firstError).toBeInstanceOf(Error);
+    expect((firstError as Error).message).toBe('trust backend generic refusal (concurrent)');
+    expect(secondError).toBe(firstError); // same failure object, shared run
+    // Exactly ONE set_trusted attempt across both callers before the retry.
+    expect(calls().filter(([cmd]) => cmd === 'application_set_trusted')).toEqual([
+      ['application_set_trusted', { wallpaperId: appId, expectedFingerprint: 'fp-conc-fail36' }],
+    ]);
+    expect(calls().some(([cmd]) => cmd === 'monitor_apply_wallpaper')).toBe(false);
+    // Prompt restored ONCE (visible again for retry, whole shape intact).
+    expect(useAppStore.getState().pendingUntrustedApplication).toMatchObject({
+      wallpaperId: appId, monitorId, fingerprint: 'fp-conc-fail36', expectedFingerprint: 'fp-conc-fail36',
+    });
+    expect(useAppStore.getState().pendingUntrustedApplication?.source).toEqual({ kind: 'workshop', wallpaperId: appId });
+    // Retry the restored prompt with the backend now accepting: one more
+    // write (second total) and the single replay.
+    invokeMock.mockClear();
+    failTrust = false;
+    await useAppStore.getState().confirmApplicationTrust(appId);
+    expect(calls().filter(([cmd]) => cmd === 'application_set_trusted')).toEqual([
+      ['application_set_trusted', { wallpaperId: appId, expectedFingerprint: 'fp-conc-fail36' }],
+    ]);
+    expect(calls().filter(([cmd]) => cmd === 'monitor_apply_wallpaper')).toHaveLength(1);
+    expect(useAppStore.getState().pendingUntrustedApplication).toBeNull();
+  });
+
   it('round-33: concurrent confirmApplicationTrust for DIFFERENT ids serializes (B waits for A, then runs its own confirm)', async () => {
     const appA = 'workshop:trust-conc-a-33';
     const appB = 'workshop:trust-conc-b-33';
@@ -1197,6 +1681,113 @@ describe('store → invoke() contract', () => {
       cmd === 'photo_set_cache_limit' ? (args as { maxBytes: number }).maxBytes : 'status'))
       .toEqual([200 * MB, 'status', 400 * MB, 'status']);
     expect(useAppStore.getState().settings?.maxPhotoCacheBytes).toBe(400 * MB);
+  });
+
+  it('round-36 #6a: setCacheLimit SUCCESS with a settings write in flight — mirror SKIPPED, deferred converge lands the backend-final value after the write settles', async () => {
+    const MB = 1024 * 1024;
+    useAppStore.setState({
+      settings: { maxPhotoCacheBytes: 100 * MB, transitionType: 'crossfade', fpsCap: 30 } as never,
+      photoStatus: status as never,
+    });
+    let backend: Record<string, unknown> = { maxPhotoCacheBytes: 100 * MB, transitionType: 'crossfade', fpsCap: 30 };
+    let releaseWrite!: () => void;
+    const writeGate = new Promise<void>((resolve) => { releaseWrite = resolve; });
+    let releaseCache!: () => void;
+    const cacheGate = new Promise<void>((resolve) => { releaseCache = resolve; });
+    let updates = 0;
+    let cacheStarted = false;
+    let reads = 0;
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'settings_update') {
+        updates += 1;
+        if (updates === 1) { await writeGate; backend = { ...backend, fpsCap: 60 }; }
+        return null;
+      }
+      if (cmd === 'photo_set_cache_limit') {
+        cacheStarted = true;
+        await cacheGate;
+        backend = { ...backend, maxPhotoCacheBytes: 200 * MB }; // backend commits before returning
+        return null;
+      }
+      if (cmd === 'settings_get') { reads += 1; return { ...backend }; }
+      if (cmd === 'photo_get_status') return { ...status, maxCacheBytes: 200 * MB };
+      return responses[cmd] ?? null;
+    });
+    const write = useAppStore.getState().updateSettings({ fpsCap: 60 } as never);
+    await vi.waitFor(() => expect(updates).toBe(1));
+    const cachePromise = useAppStore.getState().setCacheLimit(200 * MB);
+    await vi.waitFor(() => expect(cacheStarted).toBe(true));
+    releaseCache();
+    await cachePromise;
+    // Mirror SKIPPED while the write owns the settings: the local cache
+    // field is still the pre-commit 100MB under the write's optimistic
+    // fpsCap — a blind mirror would have patched 200MB over it now (and
+    // the write's later re-read/rollback could have republished the
+    // pre-commit limit over that mirror). No converge read ran yet.
+    expect(useAppStore.getState().settings).toMatchObject({ fpsCap: 60, maxPhotoCacheBytes: 100 * MB });
+    expect(reads).toBe(0);
+    // The write settles (its verify read publishes the backend snapshot
+    // {fps60, 200MB}); the DEFERRED converge then re-reads afresh and
+    // lands the same backend-final value — never the stale 100MB.
+    releaseWrite();
+    await write;
+    await vi.waitFor(() => expect(reads).toBe(2));
+    await vi.waitFor(() => expect(useAppStore.getState().settings?.maxPhotoCacheBytes).toBe(200 * MB));
+    expect(useAppStore.getState().settings).toMatchObject({ fpsCap: 60, maxPhotoCacheBytes: 200 * MB, transitionType: 'crossfade' });
+    expect(reads).toBe(2); // write verify + deferred converge re-read
+  });
+
+  it('round-36 #6b: DEFERRED converge RETRY — cache-limit error during a settings write defers; first retry read fails transiently, the requeued retry converges to the backend-final settings', async () => {
+    const MB = 1024 * 1024;
+    useAppStore.setState({
+      settings: { maxPhotoCacheBytes: 100 * MB, transitionType: 'crossfade', fpsCap: 30 } as never,
+      photoStatus: status as never,
+    });
+    let backend: Record<string, unknown> = { maxPhotoCacheBytes: 100 * MB, transitionType: 'crossfade', fpsCap: 30 };
+    let releaseWrite!: () => void;
+    const writeGate = new Promise<void>((resolve) => { releaseWrite = resolve; });
+    let updates = 0;
+    let reads = 0;
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'settings_update') {
+        updates += 1;
+        if (updates === 1) { await writeGate; backend = { ...backend, fpsCap: 60 }; }
+        return null;
+      }
+      if (cmd === 'photo_set_cache_limit') {
+        backend = { ...backend, maxPhotoCacheBytes: 200 * MB }; // committed BEFORE the failing eviction
+        throw new Error('eviction exploded during write');
+      }
+      if (cmd === 'settings_get') {
+        reads += 1;
+        // Read 1 = the write's verify snapshot (predates the cache commit:
+        // stale 100MB limit, distinct marker). Read 2 = deferred converge
+        // pass 1 (transient failure → requeue). Read 3 = retry pass 2
+        // (backend-final).
+        if (reads === 1) return { maxPhotoCacheBytes: 100 * MB, transitionType: 'write-read', fpsCap: 60 };
+        if (reads === 2) throw new Error('converge read transiently down');
+        return { ...backend };
+      }
+      if (cmd === 'photo_get_status') return { ...status, maxCacheBytes: 200 * MB };
+      return responses[cmd] ?? null;
+    });
+    const write = useAppStore.getState().updateSettings({ fpsCap: 60 } as never);
+    await vi.waitFor(() => expect(updates).toBe(1));
+    // The ORIGINAL cache error surfaces while the write is still in
+    // flight; the converge is deferred (no read yet, local limit stale).
+    await expect(useAppStore.getState().setCacheLimit(200 * MB)).rejects.toThrow('eviction exploded during write');
+    expect(useAppStore.getState().settings).toMatchObject({ fpsCap: 60, maxPhotoCacheBytes: 100 * MB });
+    expect(reads).toBe(0);
+    releaseWrite();
+    await write;
+    // The write's stale verify snapshot stands momentarily (100MB limit).
+    expect(useAppStore.getState().settings).toMatchObject({ fpsCap: 60, maxPhotoCacheBytes: 100 * MB, transitionType: 'write-read' });
+    // Deferred retry: pass 1 read fails and requeues; pass 2 converges to
+    // the backend-final settings (200MB, crossfade) — a dropped-once
+    // converge would strand the stale write-read snapshot forever.
+    await vi.waitFor(() => expect(useAppStore.getState().settings?.maxPhotoCacheBytes).toBe(200 * MB));
+    expect(reads).toBe(3);
+    expect(useAppStore.getState().settings).toMatchObject({ fpsCap: 60, maxPhotoCacheBytes: 200 * MB, transitionType: 'crossfade' });
   });
 
   it('best-effort refresh failure: photo_get_status rejecting AFTER a landed mutation does not reject the rotate wrapper (and rotate never re-executes)', async () => {
@@ -1976,6 +2567,59 @@ describe('store → invoke() contract', () => {
     await expect(useAppStore.getState().updateSettings({ fpsCap: 99 } as never)).rejects.toThrow('third write refused');
     expect(reads).toBe(5);
     expect(useAppStore.getState().settings).toMatchObject({ fpsCap: 60, qualityPreset: 'high' });
+  });
+
+  it('round-36 #2: CHAINED synthesized writes — write2 synthesizes FIRST (both reads fail) with write1 landed patch still tracked → merged published/confirmed retains write1 field; slower write1 synthesis then resolves gated without clobbering', async () => {
+    useAppStore.setState({ settings: { fpsCap: 30, qualityPreset: 'low', transitionType: 'crossfade' } as never });
+    let rejectFirstVerify!: (error: Error) => void;
+    const firstVerifyGate = new Promise<unknown>((_resolve, reject) => { rejectFirstVerify = reject; });
+    let updates = 0;
+    let reads = 0;
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'settings_update') {
+        updates += 1;
+        if (updates === 3) throw new Error('third write refused');
+        return null; // writes 1+2 LAND backend-side
+      }
+      if (cmd === 'settings_get') {
+        reads += 1;
+        // Read 1 = write1 verify (held, then rejected → its rollback is
+        // read 4, also rejected). Reads 2+3 = write2 verify + rollback,
+        // BOTH rejecting FAST: write2 synthesizes while write1's patch is
+        // still in landedUnverifiedSettingsPatches (non-empty, seq <
+        // write2's) — its synthesis must merge that earlier patch over
+        // the pre-write1 confirmed base. Read 5 = the poison-check
+        // write3's rollback read.
+        if (reads === 1) return firstVerifyGate;
+        throw new Error(reads === 2 ? 'write2 verify down' : reads === 3 ? 'write2 rollback down' : reads === 4 ? 'write1 rollback down' : 'later read down');
+      }
+      return null;
+    });
+    const first = useAppStore.getState().updateSettings({ fpsCap: 120 } as never);
+    await vi.waitFor(() => expect(reads).toBe(1));
+    // Write2 starts (optimistic quality over write1's fps) and its update
+    // lands; both its reads fail → it SYNTHESIZES first.
+    const second = useAppStore.getState().updateSettings({ qualityPreset: 'high' } as never);
+    await second;
+    expect(reads).toBe(3);
+    // Published synthesis = write2 patch MERGED with write1's tracked
+    // landed patch (fpsCap 31 retained) over the confirmed base.
+    expect(useAppStore.getState().settings).toMatchObject({ fpsCap: 120, qualityPreset: 'high', transitionType: 'crossfade' });
+    // NOW write1's verify fails and its rollback read fails too: write1
+    // synthesizes second (its update had landed), but seq-gated — it must
+    // RESOLVE without publishing over write2's merged value (a synthesis
+    // that rebuilt from the pre-write1 base would drop qualityPreset).
+    rejectFirstVerify(new Error('write1 verify down'));
+    await first;
+    expect(reads).toBe(4);
+    expect(useAppStore.getState().settings).toMatchObject({ fpsCap: 120, qualityPreset: 'high' });
+    // Confirmed-target check: a later REFUSED write with a failing
+    // rollback read publishes the confirmed rollback target — it must
+    // retain BOTH chained fields (write1's fpsCap survived into the
+    // noted confirmed settings via write2's merge), not the stale base.
+    await expect(useAppStore.getState().updateSettings({ fpsCap: 99 } as never)).rejects.toThrow('third write refused');
+    expect(reads).toBe(5);
+    expect(useAppStore.getState().settings).toMatchObject({ fpsCap: 120, qualityPreset: 'high', transitionType: 'crossfade' });
   });
 
   it('a queued settings://changed re-read superseded by a NEWER WRITE during consumption does not publish its stale read (stillCurrent guard)', async () => {
@@ -4348,6 +4992,76 @@ describe('round-9 landing/tombstone race pins', () => {
     await second;
     expect(useAppStore.getState().settings).toMatchObject({ photoSchemeColor: '#112233' });
     expect(reads).toBe(3);
+  });
+
+  it('round-36 #9a: rollback canonical f32 — transitionDurationSeconds wire value (1.2) and CLAMPED bounds (7.5→3, 0.1→0.3) with failing verify read are accepted as landed', async () => {
+    const runLeg = async (patchSeconds: number, backendSeconds: number) => {
+      invokeMock.mockClear();
+      useAppStore.setState({ settings: { fpsCap: 30, transitionDurationSeconds: 2.5 } as never });
+      let reads = 0;
+      invokeMock.mockImplementation(async (cmd: string) => {
+        if (cmd === 'settings_update') return null; // the write LANDS backend-side
+        if (cmd === 'settings_get') {
+          reads += 1;
+          if (reads === 1) throw new Error('verify read transiently down');
+          // Backend wire form: the shortest repr of the stored f32,
+          // clamped to 0.3..=3.0. For 1.2 that is `1.2`, while the
+          // canonical intended is Math.fround(1.2) widened to a double —
+          // only the fround-both-sides compare accepts this as landed.
+          return { fpsCap: 30, transitionDurationSeconds: backendSeconds };
+        }
+        return null;
+      });
+      await expect(useAppStore.getState().updateSettings({ transitionDurationSeconds: patchSeconds } as never)).resolves.toBeUndefined();
+      expect(reads).toBe(2);
+      expect(useAppStore.getState().settings?.transitionDurationSeconds).toBe(backendSeconds);
+    };
+    await runLeg(1.2, 1.2); // f32 shortest-repr wire vs widened canonical
+    await runLeg(7.5, 3); // clamped to the 3.0 ceiling
+    await runLeg(0.1, 0.3); // clamped to the fround(0.3) floor, wire 0.3
+  });
+
+  it('round-36 #9b: rollback canonical CLAMPED/LEGACY fields — landed update + failing verify read showing canonical backend values for every field resolves (not rejects)', async () => {
+    useAppStore.setState({
+      settings: {
+        fpsCap: 30, transitionType: 'blur_dissolve', batteryPolicy: 'pause_animations', qualityPreset: 'low',
+        rotationIntervalSeconds: 3600, maxPhotoCacheBytes: 500 * 1024 * 1024, photoDownloadsPerDay: 48,
+        defaultFitMode: 'stretch', multiMonitorMode: 'span', photoSchemeColor: '',
+      } as never,
+    });
+    const canonical = {
+      fpsCap: 60, // 999 invalid → 60
+      transitionType: 'crossfade', // legacy 'smooth_crossfade' → 'crossfade'
+      batteryPolicy: 'continue_playing', // legacy 'continue' → 'continue_playing'
+      qualityPreset: 'high', // 'bogus' invalid → 'high'
+      rotationIntervalSeconds: 300, // 10 clamped to the 5-minute floor
+      maxPhotoCacheBytes: 100 * 1024 * 1024, // 1 clamped to the 100MB floor
+      photoDownloadsPerDay: 50, // 999 clamped to 50
+      defaultFitMode: 'fill', // 'bogus-fit' invalid → 'fill'
+      multiMonitorMode: 'independent', // 'bogus-mode' invalid → 'independent'
+      photoSchemeColor: '#38bdf8', // bare uppercase hex → lowercase '#rrggbb'
+    };
+    let reads = 0;
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'settings_update') return null; // the write LANDS backend-side
+      if (cmd === 'settings_get') {
+        reads += 1;
+        if (reads === 1) throw new Error('verify read transiently down');
+        return { ...canonical };
+      }
+      return null;
+    });
+    // Every field differs verbatim from its canonical backend form, so a
+    // verbatim intended-compare would falsely reject this landed write on
+    // the first mismatching field; the canonical compare must resolve it
+    // and publish the backend (canonical) settings wholesale.
+    await expect(useAppStore.getState().updateSettings({
+      fpsCap: 999, transitionType: 'smooth_crossfade', batteryPolicy: 'continue', qualityPreset: 'bogus',
+      rotationIntervalSeconds: 10, maxPhotoCacheBytes: 1, photoDownloadsPerDay: 999,
+      defaultFitMode: 'bogus-fit', multiMonitorMode: 'bogus-mode', photoSchemeColor: '38BDF8',
+    } as never)).resolves.toBeUndefined();
+    expect(reads).toBe(2);
+    expect(useAppStore.getState().settings).toMatchObject(canonical);
   });
 
   it('migration invalid-slug skip + "Invalid album" wording: flag written, legacy keys removed, no retry next launch', async () => {

@@ -428,40 +428,78 @@ fn canonical_dir_string(path: &Path) -> String {
 /// physical spelling, which is the form stored marker suffixes / deleting
 /// keys under a junction alias carry.
 fn symlink_target_variants(path: &Path) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    let push = |out: &mut Vec<String>, value: String| {
+    fn push(out: &mut Vec<String>, value: String) -> bool {
         if !value.is_empty() && !out.contains(&value) {
             out.push(value);
-        }
-    };
-    for ancestor in path.ancestors() {
-        let Ok(meta) = std::fs::symlink_metadata(ancestor) else {
-            continue;
-        };
-        if !meta.file_type().is_symlink() {
-            continue;
-        }
-        let Ok(target) = std::fs::read_link(ancestor) else {
-            continue;
-        };
-        let base = if target.is_absolute() {
-            target
+            true
         } else {
-            ancestor
-                .parent()
-                .unwrap_or_else(|| Path::new(""))
-                .join(target)
-        };
-        let mut candidate = base;
-        if let Ok(rest) = path.strip_prefix(ancestor) {
-            candidate.push(rest);
+            false
         }
-        push(&mut out, candidate.to_string_lossy().into_owned());
-        push(&mut out, canonical_dir_string(&candidate));
-        // Only the deepest symlink component: any alias still left in the
-        // candidate is resolved by the canonical form pushed above when it
-        // exists, and by `expanded_dir_variants` on the caller side.
-        break;
+    }
+    // One resolution step: substitute the target of the deepest
+    // symlink/junction component of `path` (target + remaining tail).
+    fn resolve_deepest(path: &Path) -> Option<PathBuf> {
+        for ancestor in path.ancestors() {
+            let Ok(meta) = std::fs::symlink_metadata(ancestor) else {
+                continue;
+            };
+            if !meta.file_type().is_symlink() {
+                continue;
+            }
+            let Ok(target) = std::fs::read_link(ancestor) else {
+                continue;
+            };
+            let base = if target.is_absolute() {
+                target
+            } else {
+                ancestor
+                    .parent()
+                    .unwrap_or_else(|| Path::new(""))
+                    .join(target)
+            };
+            let mut candidate = base;
+            if let Ok(rest) = path.strip_prefix(ancestor) {
+                candidate.push(rest);
+            }
+            return Some(candidate);
+        }
+        None
+    }
+    // Expand iteratively to a fixpoint (bounded): resolving the deepest
+    // component can leave another symlink component in the candidate —
+    // a doubly-junctioned spelling (`link_a/link_b/...` where the target
+    // is itself reached through a junction, the target folder gone so
+    // canonicalization collapses) — whose physical spelling must also
+    // become a variant, or the doubly-junctioned and physical spellings
+    // never share a variant key. Newly pushed variants (only) are queued
+    // for the next round; repeats (including link cycles) stop the
+    // expansion, and the round/variant caps bound the work regardless.
+    const MAX_ROUNDS: usize = 16;
+    const MAX_VARIANTS: usize = 64;
+    let mut out: Vec<String> = Vec::new();
+    let mut frontier: Vec<PathBuf> = vec![path.to_path_buf()];
+    for _ in 0..MAX_ROUNDS {
+        if frontier.is_empty() || out.len() >= MAX_VARIANTS {
+            break;
+        }
+        let mut next: Vec<PathBuf> = Vec::new();
+        for current in &frontier {
+            let Some(candidate) = resolve_deepest(current) else {
+                continue;
+            };
+            for variant in [
+                candidate.to_string_lossy().into_owned(),
+                canonical_dir_string(&candidate),
+            ] {
+                if push(&mut out, variant.clone()) {
+                    next.push(PathBuf::from(variant));
+                }
+            }
+            if out.len() >= MAX_VARIANTS {
+                break;
+            }
+        }
+        frontier = next;
     }
     out
 }
@@ -1913,12 +1951,26 @@ pub fn rewrite_moved_paths(
                     final_value = merged_marker_value(marker, &final_value, merged_json);
                 }
                 let final_value_for_index = final_value.clone();
+                // The merged row keys at the canonical key (the winner
+                // spelling exact-key readers look up) whenever this is a
+                // merge — a junk-spelled rewritten suffix (`new_key`)
+                // must not be inserted while the canonical row is
+                // deleted beside it, or exact-key readers miss the
+                // merged proof entirely. Only junk keys are deleted
+                // below; the canonical row is overwritten in place. A
+                // lone rename (no merge participants) keeps `new_key`,
+                // the supplied-new-root spelling its rewrite produced.
+                let merged_key = if !existing_rows.is_empty() || key == canonical_key {
+                    canonical_key.clone()
+                } else {
+                    new_key.clone()
+                };
                 tx.execute(
                     "INSERT OR REPLACE INTO settings (key, value_json) VALUES (?1, ?2)",
-                    params![new_key, final_value],
+                    params![merged_key, final_value],
                 )?;
                 for (existing_key, _) in &existing_rows {
-                    if *existing_key != new_key {
+                    if *existing_key != merged_key {
                         tx.execute("DELETE FROM settings WHERE key = ?1", params![existing_key])?;
                     }
                     // Merged away (deleted here, or overwritten in place at
@@ -1928,18 +1980,20 @@ pub fn rewrite_moved_paths(
                 for &idx in &existing_indices {
                     active[idx] = false;
                 }
-                tx.execute("DELETE FROM settings WHERE key = ?1", params![key])?;
+                if key != merged_key {
+                    tx.execute("DELETE FROM settings WHERE key = ?1", params![key])?;
+                }
                 consumed_keys.insert(key.clone());
                 active[candidate_idx] = false;
                 // Index the merged row: a later candidate whose suffix
                 // groups with this one must find it here exactly like
                 // the old per-candidate live scan found the row just
                 // written (its value is the merged final value, even
-                // when it overwrote an existing row at `new_key`).
+                // when it overwrote an existing row at `merged_key`).
                 let merged_idx = indexed_rows.len();
-                indexed_rows.push((new_key.clone(), final_value_for_index));
+                indexed_rows.push((merged_key.clone(), final_value_for_index));
                 active.push(true);
-                if let Some((_, merged_suffix)) = marker_key_suffix(&new_key, marker) {
+                if let Some((_, merged_suffix)) = marker_key_suffix(&merged_key, marker) {
                     for variant_key in suffix_variant_keys(merged_suffix) {
                         by_variant.entry(variant_key).or_default().push(merged_idx);
                     }
@@ -2074,7 +2128,22 @@ pub fn rewrite_moved_paths(
                     if marker_suffix_after_rewrite(suffix, &old_variants, &new_variants, &new)
                         != suffix
                     {
-                        remaining += 1;
+                        // Terminal canonical form: a merged row now keys
+                        // at the canonical spelling (see the rename
+                        // above), whose suffix `marker_suffix_after_rewrite`
+                        // would still rewrite to the supplied new-root
+                        // spelling when the new root is a symlink/junction
+                        // alias. A suffix already in its canonical form
+                        // under a new-root variant is covered (its own
+                        // canonicalization is itself), not a leftover —
+                        // otherwise the marker would retry forever.
+                        let canonical_terminal = canonical_dir_string(Path::new(suffix)) == suffix
+                            && new_variants.iter().any(|variant| {
+                                dir_is_under_root(&lexical_normalize_dir(suffix), variant)
+                            });
+                        if !canonical_terminal {
+                            remaining += 1;
+                        }
                     }
                 }
             }
@@ -2785,6 +2854,34 @@ mod tests {
             &format!("{}/sub", link.display()),
             &format!("{}/other", real.display()),
         ));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_target_variants_expand_doubly_junctioned_spellings() {
+        // link_outer/link_inner/sub where link_inner -> link_mid and
+        // link_mid -> real_final (gone, so canonicalization collapses):
+        // resolving only the deepest link leaves link_mid unresolved.
+        // The iterative expansion must reach the physical spelling, so
+        // doubly-junctioned and physical spellings share variant keys.
+        let root = temp("double-junction");
+        std::fs::create_dir_all(&root).unwrap();
+        let real_final = root.join("real-final");
+        let link_mid = root.join("link-mid");
+        let link_inner = root.join("link-inner");
+        std::os::unix::fs::symlink(&real_final, &link_mid).unwrap();
+        std::os::unix::fs::symlink(&link_mid, &link_inner).unwrap();
+        // real_final is deliberately never created (dangling chain), so
+        // canonicalization collapses at every step of the chain.
+        let via_inner = format!("{}/sub", link_inner.display());
+        let physical = format!("{}/sub", real_final.display());
+        let variants = symlink_target_variants(Path::new(&via_inner));
+        assert!(
+            variants.iter().any(|v| v.replace('\\', "/") == physical),
+            "physical spelling reached through both links: {variants:?}"
+        );
+        assert!(same_dir_suffix_canonical(&via_inner, &physical));
         let _ = std::fs::remove_dir_all(&root);
     }
 

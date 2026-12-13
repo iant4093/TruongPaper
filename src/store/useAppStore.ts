@@ -729,7 +729,7 @@ export const useAppStore = create<AppState>((set, get) => {
   /** `wallpaper://changed` re-adds deferred while a delete invoke is in
    *  flight (declared here so the tombstone-spend helper below can drop a
    *  deferral a fresher landing has superseded). */
-  const pendingWallpaperChangedReAdds = new Map<string, WallpaperItem>();
+  const pendingWallpaperChangedReAdds = new Map<string, { item: WallpaperItem; favoriteEpochAtCapture: FavoriteEpochSnapshot }>();
   /** Counts of `library_delete_wallpaper` invokes not yet settled, per id.
    *  A snapshot landing spends tombstones only for ids whose delete invoke has
    *  already settled: a snapshot read while that delete was still in flight
@@ -804,6 +804,26 @@ export const useAppStore = create<AppState>((set, get) => {
   const noteFavoriteSettled = (wallpaperId: string): void => {
     favoriteSettledSeq += 1;
     favoriteSettledSeqByWallpaper.set(wallpaperId, favoriteSettledSeq);
+  };
+  /** A wallpaper's favorite epochs (call seq + settled seq) at one instant: a
+   *  landing whose snapshot predates a favorite landing/settling after that
+   *  instant must keep the local `isFavorite` over its stale value (the same
+   *  guard the import landing applies). */
+  type FavoriteEpochSnapshot = { seq: number; settled: number };
+  const favoriteEpochsFor = (wallpaperId: string): FavoriteEpochSnapshot => ({
+    seq: favoriteSeqByWallpaper.get(wallpaperId) ?? 0,
+    settled: favoriteSettledSeqByWallpaper.get(wallpaperId) ?? 0,
+  });
+  const preserveLocalFavoriteIfChangedSince = (
+    local: WallpaperItem | undefined,
+    candidate: WallpaperItem,
+    epochAtSnapshot: FavoriteEpochSnapshot,
+  ): WallpaperItem => {
+    if (!local) return candidate;
+    const now = favoriteEpochsFor(candidate.wallpaperId);
+    return now.seq > epochAtSnapshot.seq || now.settled > epochAtSnapshot.settled
+      ? { ...candidate, isFavorite: local.isFavorite }
+      : candidate;
   };
   /** Per-playlist save counters + delete tombstones: a slow `playlist_save` ack must
    *  not upsert over a newer save (or resurrect a playlist deleted while it flew). */
@@ -1384,8 +1404,8 @@ export const useAppStore = create<AppState>((set, get) => {
    *  pending-writes guard. A still-flying concurrent delete keeps it
    *  deferred. */
   const flushPendingWallpaperChangedReAdd = (wallpaperId: string): void => {
-    const pendingItem = pendingWallpaperChangedReAdds.get(wallpaperId);
-    if (!pendingItem) return;
+    const pending = pendingWallpaperChangedReAdds.get(wallpaperId);
+    if (!pending) return;
     if ((wallpaperDeleteInvokeInFlight.get(wallpaperId) ?? 0) > 0) return;
     pendingWallpaperChangedReAdds.delete(wallpaperId);
     spendDeletedWallpaperTombstones([wallpaperId]);
@@ -1394,7 +1414,12 @@ export const useAppStore = create<AppState>((set, get) => {
       if (state.wallpapers.some((w) => w.wallpaperId === wallpaperId) && hasPendingWrites(wallpaperId)) {
         return state;
       }
-      return { wallpapers: upsertWallpaper(state.wallpapers, pendingItem) };
+      // A favorite that landed/settled during the delete flight (after the
+      // deferred payload was captured) is fresher than its stale
+      // `isFavorite`: keep the local value over the re-added item's.
+      const localItem = state.wallpapers.find((w) => w.wallpaperId === wallpaperId);
+      const item = preserveLocalFavoriteIfChangedSince(localItem, pending.item, pending.favoriteEpochAtCapture);
+      return { wallpapers: upsertWallpaper(state.wallpapers, item) };
     });
   };
 
@@ -2334,6 +2359,12 @@ export const useAppStore = create<AppState>((set, get) => {
       // after this fetch started are fresher than the re-list and survive its prune.
       const startDiagnosticsSeq = diagnosticsArrivalSeq;
       const diagnosticsAtRecoveryStart = new Set(Object.keys(get().diagnosticsByWallpaper ?? {}));
+      // Favorite-mutation epochs at recovery start (call-time seq + settled
+      // seq), like the import landing: a favorite toggle for the item this
+      // re-list lands that landed/settled during the flight is fresher than the
+      // snapshot's `isFavorite`, checked against these at landing below.
+      const favoriteSeqAtRecoveryStart = new Map(favoriteSeqByWallpaper);
+      const favoriteSettledSeqAtRecoveryStart = new Map(favoriteSettledSeqByWallpaper);
       try {
         const listed = await invoke<WallpaperItem[]>('library_list_wallpapers');
         // Landed during this fetch (a favorite mark, a delete scrub, a load): that
@@ -2356,8 +2387,26 @@ export const useAppStore = create<AppState>((set, get) => {
               || (presentAtStart.has(item.wallpaperId)
                 && !state.wallpapers.some((w) => w.wallpaperId === item.wallpaperId));
             const fresh = wallpaperId ? listed.find((w) => w.wallpaperId === wallpaperId) : undefined;
-            wallpapers = fresh && !resurrectsDeleted(fresh)
-              ? replaceWallpaper(state.wallpapers, mergeListedWallpapers(state.wallpapers, [fresh], pendingWrites), fresh.wallpaperId)
+            // `mergeListedWallpapers` preserves only pending property/adjustment
+            // fields: a favorite toggle that landed/settled during this recovery
+            // re-list is fresher than the snapshot's stale `isFavorite` (the
+            // backend read predates that toggle's commit), so preserve the
+            // locally-settled value over it — the same guard as the import landing.
+            const mergedFresh = fresh
+              ? (mergeListedWallpapers(state.wallpapers, [fresh], pendingWrites)[0] ?? fresh)
+              : undefined;
+            const preservedFresh = mergedFresh
+              ? preserveLocalFavoriteIfChangedSince(
+                state.wallpapers.find((w) => w.wallpaperId === mergedFresh.wallpaperId),
+                mergedFresh,
+                {
+                  seq: favoriteSeqAtRecoveryStart.get(mergedFresh.wallpaperId) ?? 0,
+                  settled: favoriteSettledSeqAtRecoveryStart.get(mergedFresh.wallpaperId) ?? 0,
+                },
+              )
+              : undefined;
+            wallpapers = fresh && !resurrectsDeleted(fresh) && preservedFresh
+              ? replaceWallpaper(state.wallpapers, [preservedFresh], fresh.wallpaperId)
               : mergeNewWallpapers(state.wallpapers, listed.filter((item) => !resurrectsDeleted(item)));
             // Items this stale snapshot actually re-adds spend their tombstones.
             spendDeletedWallpaperTombstones(
@@ -2762,6 +2811,14 @@ export const useAppStore = create<AppState>((set, get) => {
           const { monitorId, source, currentItem } = payload;
           const wallpaper = currentItem && 'wallpaperId' in currentItem ? currentItem : null;
           const photo = currentItem && 'albumSlug' in currentItem ? currentItem : null;
+          // Favorite epochs at this payload's ARRIVAL (its snapshot point for
+          // the frontend): the landing below may be deferred behind the
+          // initial load (`updateDisplay` queue), and a favorite that
+          // lands/settles after this arrival but before the deferred flush
+          // is fresher than the payload's possibly-stale `isFavorite`.
+          const favoriteEpochAtArrival: FavoriteEpochSnapshot = wallpaper
+            ? favoriteEpochsFor(wallpaper.wallpaperId)
+            : { seq: 0, settled: 0 };
           updateDisplay(() => {
             // Fresher than any live fetch still in flight: stale responses must not land.
             photoStatusSeq += 1;
@@ -2782,7 +2839,10 @@ export const useAppStore = create<AppState>((set, get) => {
             const wallpaperBlocked = wallpaperTombstoned && !wallpaperDeleteInFlight;
             const wallpaperDeferred = wallpaperTombstoned && wallpaperDeleteInFlight;
             if (wallpaper && wallpaperDeferred) {
-              pendingWallpaperChangedReAdds.set(wallpaper.wallpaperId, wallpaper);
+              pendingWallpaperChangedReAdds.set(wallpaper.wallpaperId, {
+                item: wallpaper,
+                favoriteEpochAtCapture: favoriteEpochAtArrival,
+              });
             }
             if (wallpaper && !wallpaperBlocked && !wallpaperDeferred && !(get().wallpapers.some((w) => w.wallpaperId === wallpaper.wallpaperId) && hasPendingWrites(wallpaper.wallpaperId))) {
               liveWallpapersLandedSeq += 1;
@@ -2810,10 +2870,17 @@ export const useAppStore = create<AppState>((set, get) => {
               ),
               // Insert in backend (title) order; an item with pending edits keeps its local value.
               // Tombstone-blocked/deferred wallpapers (above) never upsert here.
+              // A favorite that landed/settled after this payload arrived (but
+              // before a deferred flush landed it) keeps its local value over
+              // the payload's stale `isFavorite`.
               wallpapers: wallpaper && !wallpaperBlocked && !wallpaperDeferred
                 ? (state.wallpapers.some((w) => w.wallpaperId === wallpaper.wallpaperId) && hasPendingWrites(wallpaper.wallpaperId)
                     ? state.wallpapers
-                    : upsertWallpaper(state.wallpapers, wallpaper))
+                    : upsertWallpaper(state.wallpapers, preserveLocalFavoriteIfChangedSince(
+                        state.wallpapers.find((w) => w.wallpaperId === wallpaper.wallpaperId),
+                        wallpaper,
+                        favoriteEpochAtArrival,
+                      )))
                 : state.wallpapers,
               photoStatus: wallpaperBlocked ? state.photoStatus : state.photoStatus && {
                 ...state.photoStatus,
@@ -3606,6 +3673,12 @@ export const useAppStore = create<AppState>((set, get) => {
             && (wallpaperDeleteInvokeInFlight.get(wallpaperId) ?? 0) <= 1) {
             deletedWallpaperTombstones.delete(wallpaperId);
           }
+          // Promote/evict queued trust prompts here too, like the
+          // row-gone and success paths below: on the uncertain-failure
+          // throw the tombstone stays, so a slot occupant for this
+          // wallpaper is tombstone-stale and must be evicted (and the
+          // queue promoted) instead of stranding behind this throw.
+          promoteQueuedUntrustedApplication();
           throw error;
         }
         // Wallpaper/monitor data that landed while this re-list was in flight is

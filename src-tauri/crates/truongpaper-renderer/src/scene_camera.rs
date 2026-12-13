@@ -39,18 +39,50 @@ pub struct CameraView {
     pub view_matrix: Option<Mat4>,
 }
 
+/// Strips repeated sole-`value` wrappers (`{"value": …}`, last duplicate
+/// wins) — the wrapped spellings project files use for whole subtrees.
+fn unwrap_sole_value(mut v: &Value) -> &Value {
+    loop {
+        match v {
+            Value::Object(entries)
+                if !entries.is_empty() && entries.iter().all(|(k, _)| k == "value") =>
+            {
+                match entries.last() {
+                    Some((_, inner)) => v = inner,
+                    None => return v,
+                }
+            }
+            _ => return v,
+        }
+    }
+}
+
 /// Collects every object with a `camera` key from the raw scene JSON, in scene order.
+/// The scene, its `objects` array and each entry may sit behind
+/// sole-`value` wrappers; unwrapping all three levels keeps the
+/// collection (and the entry indices, which stay array positions)
+/// identical to the bare spelling.
 pub fn collect_camera_objects(raw_scene: &Value) -> Vec<CameraObjectRef> {
-    let Some(objects) = raw_scene.get("objects").and_then(Value::as_array) else {
+    let Some(objects) = unwrap_sole_value(raw_scene)
+        .get("objects")
+        .map(unwrap_sole_value)
+        .and_then(Value::as_array)
+    else {
         return Vec::new();
     };
     objects
         .iter()
         .enumerate()
-        .filter(|(_, o)| o.get("camera").is_some_and(|c| !c.is_null()))
-        .map(|(object_index, o)| CameraObjectRef {
-            object_index,
-            fov: o.get("fov").cloned(),
+        .filter_map(|(object_index, o)| {
+            let o = unwrap_sole_value(o);
+            let is_camera = o
+                .get("camera")
+                .map(unwrap_sole_value)
+                .is_some_and(|c| !c.is_null());
+            is_camera.then(|| CameraObjectRef {
+                object_index,
+                fov: o.get("fov").cloned(),
+            })
         })
         .collect()
 }
@@ -621,10 +653,14 @@ fn active_camera_inner(
             // `a_mat` is already R*S: apply it ONCE to the eye (scaling
             // first and multiplying again applied S twice).
             let rotated = apply_mat3(&a_mat, eye64);
+            // Unclamped through the composition: clamping each ancestor
+            // step to the f32 range destroys opposite-huge cancellation
+            // (a huge rotated eye brought back into range by the next
+            // ancestor's origin). Only the final eye casts/clamps.
             eye64 = [
-                clamp64(a_origin.x as f64 + a_att.x as f64 + rotated[0]),
-                clamp64(a_origin.y as f64 + a_att.y as f64 + rotated[1]),
-                clamp64(a_origin.z as f64 + a_att.z as f64 + rotated[2]),
+                a_origin.x as f64 + a_att.x as f64 + rotated[0],
+                a_origin.y as f64 + a_att.y as f64 + rotated[1],
+                a_origin.z as f64 + a_att.z as f64 + rotated[2],
             ];
             orient = mul_mat3(&a_mat, &orient);
         }
@@ -633,53 +669,60 @@ fn active_camera_inner(
             clamp64(eye64[1]) as f32,
             clamp64(eye64[2]) as f32,
         );
-        let orient = Mat3::from_cols(
-            Vec3::new(
-                clamp64(orient[0][0]) as f32,
-                clamp64(orient[0][1]) as f32,
-                clamp64(orient[0][2]) as f32,
-            ),
-            Vec3::new(
-                clamp64(orient[1][0]) as f32,
-                clamp64(orient[1][1]) as f32,
-                clamp64(orient[1][2]) as f32,
-            ),
-            Vec3::new(
-                clamp64(orient[2][0]) as f32,
-                clamp64(orient[2][1]) as f32,
-                clamp64(orient[2][2]) as f32,
-            ),
-        );
-        let (eye, center, up) = camera_basis_from_axes(
-            eye,
-            orient * Vec3::NEG_Z,
-            orient * Vec3::Y,
-            orient * Vec3::X,
-        );
-        // Mirrored ancestor chain (`det(orient) < 0`): carry the inverse
-        // world matrix as the view instead of reducing to
-        // eye/center/up, whose look-at basis would silently un-mirror
-        // the image. Non-finite inverses fall back to the basis triple.
-        let view_matrix = {
-            // `orient` here is the f32 Mat3 of composed axis columns.
-            let cols64: [[f64; 3]; 3] = [orient.x_axis, orient.y_axis, orient.z_axis]
-                .map(|v| [v.x as f64, v.y as f64, v.z as f64]);
-            let (c0, c1, c2) = (cols64[0], cols64[1], cols64[2]);
-            let det = c0[0] * (c1[1] * c2[2] - c1[2] * c2[1])
-                - c0[1] * (c1[0] * c2[2] - c1[2] * c2[0])
-                + c0[2] * (c1[0] * c2[1] - c1[1] * c2[0]);
-            if det < 0.0 {
-                let world = Mat4::from_cols(
-                    orient.x_axis.extend(0.0),
-                    orient.y_axis.extend(0.0),
-                    orient.z_axis.extend(0.0),
-                    Vec4::new(eye.x, eye.y, eye.z, 1.0),
-                );
-                let inv = world.inverse();
-                inv.is_finite().then_some(inv)
+        // Basis axes and determinant from the f64 composed orientation:
+        // casting each entry to f32 first clamps opposite-huge columns
+        // to f32::MAX, destroying their ratio (and the determinant's
+        // sign at extreme scales) before normalisation ever sees them.
+        // Normalise each column in f64, then cast the unit axes.
+        let orient64 = orient;
+        let det64 = {
+            let (c0, c1, c2) = (orient64[0], orient64[1], orient64[2]);
+            c0[0] * (c1[1] * c2[2] - c1[2] * c2[1]) - c0[1] * (c1[0] * c2[2] - c1[2] * c2[0])
+                + c0[2] * (c1[0] * c2[1] - c1[1] * c2[0])
+        };
+        let unit_axis = |col: [f64; 3], fallback: Vec3| -> Vec3 {
+            let len = (col[0] * col[0] + col[1] * col[1] + col[2] * col[2]).sqrt();
+            if len > 0.0 && len.is_finite() {
+                Vec3::new(
+                    (col[0] / len) as f32,
+                    (col[1] / len) as f32,
+                    (col[2] / len) as f32,
+                )
             } else {
-                None
+                fallback
             }
+        };
+        let forward = unit_axis(
+            [-orient64[2][0], -orient64[2][1], -orient64[2][2]],
+            Vec3::NEG_Z,
+        );
+        let up_axis = unit_axis(orient64[1], Vec3::Y);
+        let right_axis = unit_axis(orient64[0], Vec3::X);
+        let (eye, center, up) = camera_basis_from_axes(eye, forward, up_axis, right_axis);
+        // Mirrored ancestor chain (`det(orient) < 0`, computed in f64
+        // above): carry the inverse world matrix as the view instead of
+        // reducing to eye/center/up, whose look-at basis would silently
+        // un-mirror the image. Non-finite inverses fall back to the
+        // basis triple. The world columns cast from the f64 orientation
+        // (clamped to the f32 result range) as before.
+        let view_matrix = if det64 < 0.0 {
+            let cast_col = |col: [f64; 3]| {
+                Vec3::new(
+                    clamp64(col[0]) as f32,
+                    clamp64(col[1]) as f32,
+                    clamp64(col[2]) as f32,
+                )
+            };
+            let world = Mat4::from_cols(
+                cast_col(orient64[0]).extend(0.0),
+                cast_col(orient64[1]).extend(0.0),
+                cast_col(orient64[2]).extend(0.0),
+                Vec4::new(eye.x, eye.y, eye.z, 1.0),
+            );
+            let inv = world.inverse();
+            inv.is_finite().then_some(inv)
+        } else {
+            None
         };
         Some(CameraView {
             eye,

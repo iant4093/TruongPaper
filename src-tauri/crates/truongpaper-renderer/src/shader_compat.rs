@@ -1818,7 +1818,9 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                 })
         });
             let Some((prefix, indent, ty, declarators_src, trailing_src)) = const_parts else {
-                let seg_code = segment_text.split("//").next().unwrap_or("");
+                // Depth on the comment-stripped segment: braces inside
+                // `/* … */` spans are comment text, not structure.
+                let seg_code = stripped_segment.as_str();
                 running_depth +=
                     seg_code.matches('{').count() as i32 - seg_code.matches('}').count() as i32;
                 seg_idx += 1;
@@ -1970,7 +1972,9 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                     seg_idx += 1;
                     continue;
                 }
-                let seg_code = segment_text.split("//").next().unwrap_or("");
+                // Depth on the comment-stripped segment: braces inside
+                // `/* … */` spans are comment text, not structure.
+                let seg_code = stripped_segment.as_str();
                 running_depth +=
                     seg_code.matches('{').count() as i32 - seg_code.matches('}').count() as i32;
                 seg_idx += 1;
@@ -2533,16 +2537,72 @@ fn vector_widths(body: &str) -> HashMap<String, usize> {
                 );
                 let width = if first_is_type { type_width(first) } else { 0 };
                 if first_is_type {
-                    inherited = Some(width);
-                    if let Some(name_tok) = tokens.next() {
+                    // Validate the segment is a declaration (a real name
+                    // token follows the type) BEFORE inheriting its
+                    // width: a spaced constructor (`vec3 (x)`) or a known
+                    // ctor name in the name slot is a call, not a
+                    // declarator — inheriting here recorded the next
+                    // bare argument at this segment's type width, and a
+                    // ctor name recorded at the decl width shadowed the
+                    // ctor's own width. Such segments reset inheritance.
+                    let valid_decl = tokens.next().is_some_and(|name_tok| {
                         let name = clean_name(name_tok);
-                        if !name.is_empty()
+                        !name_tok.trim_start().starts_with('(')
+                            && !name.is_empty()
                             && name
                                 .chars()
                                 .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
-                        {
+                            && !matches!(
+                                name.as_str(),
+                                "mat2"
+                                    | "mat3"
+                                    | "mat4"
+                                    | "float"
+                                    | "int"
+                                    | "uint"
+                                    | "bool"
+                                    | "vec2"
+                                    | "vec3"
+                                    | "vec4"
+                                    | "ivec2"
+                                    | "ivec3"
+                                    | "ivec4"
+                                    | "uvec2"
+                                    | "uvec3"
+                                    | "uvec4"
+                                    | "bvec2"
+                                    | "bvec3"
+                                    | "bvec4"
+                                    | "bool2"
+                                    | "bool3"
+                                    | "bool4"
+                                    | "float2"
+                                    | "float3"
+                                    | "float4"
+                                    | "int2"
+                                    | "int3"
+                                    | "int4"
+                                    | "uint2"
+                                    | "uint3"
+                                    | "uint4"
+                            )
+                    });
+                    if valid_decl {
+                        inherited = Some(width);
+                        // `tokens` was consumed by the probe above via a
+                        // fresh iterator in the closure; re-derive the
+                        // name from the segment instead of recording
+                        // here (recorded below by name re-parse).
+                        let name = rest
+                            .split_whitespace()
+                            .nth(1)
+                            .map(clean_name)
+                            .unwrap_or_default();
+                        if !name.is_empty() {
                             record(&name, width, &mut widths);
                         }
+                    } else {
+                        inherited = None;
                     }
                 } else if let Some(width) = inherited {
                     // Grouped continuation declarator (`vec3 a, b`): bare name
@@ -6297,6 +6357,71 @@ fn negate_non_bool_inner(
             // top-level `&&`/`||`).
             let mut inner = lhs.trim();
             let mut paren_wrapped = false;
+            // Call LHS (`isReady() == !h`, `make().flag == !h`): the
+            // trailing-chain walk above stops at `)` with an empty
+            // token, and the unwrap loop below breaks on a call instead
+            // of testing the callee. Classify by the callee here: a
+            // bool-returning callee (in `bools`) types the comparison,
+            // and a member/index chain after the call types by its last
+            // segment (a bool field name in `bools`).
+            let mut call_bool = false;
+            let mut tail_bool = false;
+            {
+                let mut e = lhs.trim();
+                if !e.ends_with(')') {
+                    if let Some(close) = e.rfind(')') {
+                        let tail = e[close + 1..].trim();
+                        if !tail.is_empty()
+                            && (tail.starts_with('.') || tail.starts_with('['))
+                            && !tail.contains('(')
+                        {
+                            let last_ident: String = tail
+                                .chars()
+                                .rev()
+                                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                                .collect::<String>()
+                                .chars()
+                                .rev()
+                                .collect();
+                            if !last_ident.is_empty() && bools.contains(&last_ident) {
+                                tail_bool = true;
+                            }
+                            e = e[..=close].trim();
+                        }
+                    }
+                }
+                if e.ends_with(')') {
+                    let mut depth = 0i32;
+                    let mut open = None;
+                    for (idx, ch) in e.char_indices().rev() {
+                        match ch {
+                            ')' => depth += 1,
+                            '(' => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    open = Some(idx);
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if let Some(o) = open {
+                        let callee: String = e[..o]
+                            .trim_end()
+                            .chars()
+                            .rev()
+                            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                            .collect::<String>()
+                            .chars()
+                            .rev()
+                            .collect();
+                        if bools.contains(&callee) {
+                            call_bool = true;
+                        }
+                    }
+                }
+            }
             loop {
                 let t = inner.trim();
                 if !t.ends_with(')') {
@@ -6320,12 +6445,26 @@ fn negate_non_bool_inner(
                 }
                 let Some(o) = open else { break };
                 // A call's argument list is not a grouping paren:
-                // `f(x) == !h` types by the callee, not the argument.
+                // `f(x) == !h` types by the callee, not the argument —
+                // test the callee against the bool set instead of
+                // breaking with no verdict.
                 if t[..o]
                     .chars()
                     .next_back()
                     .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
                 {
+                    let callee: String = t[..o]
+                        .trim_end()
+                        .chars()
+                        .rev()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        .collect::<String>()
+                        .chars()
+                        .rev()
+                        .collect();
+                    if bools.contains(&callee) {
+                        call_bool = true;
+                    }
                     break;
                 }
                 paren_wrapped = true;
@@ -6338,6 +6477,8 @@ fn negate_non_bool_inner(
             bools.contains(&token)
                 || bools.contains(&base)
                 || paren_bool
+                || call_bool
+                || tail_bool
                 || matches!(token.as_str(), "true" | "false")
         };
         // Target typing: a negation that is the direct RHS of a declaration or
@@ -7291,6 +7432,174 @@ fn is_scalar_wrapped_source_depth(
     false
 }
 
+/// Float-evidence classification for an integral-preserving builtin's
+/// (`abs`/`sign`) argument, by the argument's OUTERMOST callee rather
+/// than a token grep over its text: a known int-returning call
+/// (`hash`, bitcast/bitfield builtins, integer constructors) is never
+/// float evidence however float-typed its own arguments are, a
+/// float-returning builtin/constructor always is, and `abs`/`sign`
+/// recurse into their argument. A bare head operand types by its
+/// declared type / literal form. Unknown callees give no evidence.
+fn int_flip_arg_is_float(arg: &str, decl_types: &HashMap<String, &'static str>) -> bool {
+    fn is_float_ctor(name: &str) -> bool {
+        matches!(
+            name,
+            "float" | "vec2" | "vec3" | "vec4" | "float2" | "float3" | "float4"
+        )
+    }
+    fn is_int_ctor(name: &str) -> bool {
+        matches!(
+            name,
+            "int"
+                | "uint"
+                | "ivec2"
+                | "ivec3"
+                | "ivec4"
+                | "uvec2"
+                | "uvec3"
+                | "uvec4"
+                | "bvec2"
+                | "bvec3"
+                | "bvec4"
+                | "bool"
+                | "bool2"
+                | "bool3"
+                | "bool4"
+                | "int2"
+                | "int3"
+                | "int4"
+                | "uint2"
+                | "uint3"
+                | "uint4"
+        )
+    }
+    let mut s = arg.trim();
+    loop {
+        let t = s.trim_start();
+        if let Some(rest) = t.strip_prefix('(') {
+            s = rest;
+        } else if let Some(rest) = t.strip_prefix('-').or_else(|| t.strip_prefix('+')) {
+            s = rest;
+        } else {
+            s = t;
+            break;
+        }
+    }
+    // Numeric literal head: float spellings only.
+    let first = s.chars().next().unwrap_or(' ');
+    if first.is_ascii_digit()
+        || (first == '.' && s.chars().nth(1).is_some_and(|c| c.is_ascii_digit()))
+    {
+        let tok_end = s
+            .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '.' || ch == '_'))
+            .unwrap_or(s.len());
+        let tok = &s[..tok_end];
+        return tok.contains('.')
+            || (!tok.starts_with("0x") && !tok.starts_with("0X") && tok.contains(['e', 'E']));
+    }
+    let word_end = s
+        .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+        .unwrap_or(s.len());
+    let name = &s[..word_end];
+    if name.is_empty() {
+        return false;
+    }
+    let rest = s[word_end..].trim_start();
+    if rest.starts_with('(') {
+        if is_int_ctor(name) {
+            return false;
+        }
+        if is_float_ctor(name) {
+            return true;
+        }
+        const INT_RETURNING_CALLS: &[&str] = &[
+            "hash",
+            "bitCount",
+            "findLSB",
+            "findMSB",
+            "bitfieldExtract",
+            "bitfieldReverse",
+            "bitfieldInsert",
+            "floatBitsToInt",
+            "floatBitsToUint",
+            "packHalf2x16",
+            "packUnorm2x16",
+            "packSnorm2x16",
+            "packUnorm4x8",
+            "packSnorm4x8",
+        ];
+        if INT_RETURNING_CALLS.contains(&name) {
+            return false;
+        }
+        if matches!(name, "abs" | "sign") {
+            let open = s.len() - rest.len();
+            let Some(close) = matching_close_paren(s, open) else {
+                return false;
+            };
+            let inner = &s[open + 1..close];
+            return split_top_level(inner)
+                .first()
+                .is_some_and(|a| int_flip_arg_is_float(a, decl_types));
+        }
+        // Strictly float-returning builtins (the `floor` family
+        // included): evidence regardless of their arguments.
+        const FLOAT_RETURNING_CALLS: &[&str] = &[
+            "step",
+            "smoothstep",
+            "saturate",
+            "lerp",
+            "mix",
+            "clamp",
+            "min",
+            "max",
+            "pow",
+            "floor",
+            "ceil",
+            "trunc",
+            "round",
+            "roundEven",
+            "fract",
+            "frac",
+            "mod",
+            "modf",
+            "fmod",
+            "fma",
+            "sqrt",
+            "rsqrt",
+            "inversesqrt",
+            "sin",
+            "cos",
+            "tan",
+            "asin",
+            "acos",
+            "atan",
+            "sinh",
+            "cosh",
+            "tanh",
+            "exp",
+            "exp2",
+            "log",
+            "log2",
+            "log10",
+            "radians",
+            "degrees",
+            "length",
+            "distance",
+            "dot",
+            "cross",
+            "normalize",
+            "reflect",
+            "refract",
+            "faceforward",
+        ];
+        return FLOAT_RETURNING_CALLS.contains(&name);
+    }
+    matches!(
+        decl_types.get(name).copied(),
+        Some("float" | "vec2" | "vec3" | "vec4")
+    )
+}
+
 /// Whether `expr` starts (after leading grouping parens / unary
 /// `-`/`+`) with a float-returning builtin call (`step`, `lerp`, …):
 /// `(step(…))` and `-step(…)` are float-valued initialisers exactly
@@ -7700,6 +8009,17 @@ fn convert_vector_statement_typed_depth(
             ) {
                 return true;
             }
+            // Strictly float-returning builtins flip regardless of
+            // their arguments (`int a = floor(i);` stores a float
+            // result in HLSL terms); only the polymorphic `abs`/`sign`
+            // consult their argument — by its outermost callee
+            // (`int_flip_arg_is_float`), not a token grep over it.
+            if matches!(name, "floor" | "ceil" | "trunc" | "round" | "roundEven") {
+                return true;
+            }
+            if !matches!(name, "abs" | "sign") {
+                return true;
+            }
             let Some(open_rel) = s[word_end..].find('(') else {
                 return true;
             };
@@ -7708,102 +8028,9 @@ fn convert_vector_statement_typed_depth(
                 return true;
             };
             let args = &s[open + 1..close];
-            let bytes = args.as_bytes();
-            let mut float_evidence = false;
-            let mut i = 0usize;
-            while i < bytes.len() {
-                let b = bytes[i];
-                if b.is_ascii_alphabetic() || b == b'_' {
-                    let start = i;
-                    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_')
-                    {
-                        i += 1;
-                    }
-                    let ident = &args[start..i];
-                    if args[i..].trim_start().starts_with('(') {
-                        if matches!(
-                            ident,
-                            "float"
-                                | "vec2"
-                                | "vec3"
-                                | "vec4"
-                                | "float2"
-                                | "float3"
-                                | "float4"
-                                | "step"
-                                | "smoothstep"
-                                | "saturate"
-                                | "lerp"
-                                | "mix"
-                                | "pow"
-                                | "fract"
-                                | "frac"
-                                | "mod"
-                                | "modf"
-                                | "fma"
-                                | "sqrt"
-                                | "rsqrt"
-                                | "inversesqrt"
-                                | "sin"
-                                | "cos"
-                                | "tan"
-                                | "asin"
-                                | "acos"
-                                | "atan"
-                                | "sinh"
-                                | "cosh"
-                                | "tanh"
-                                | "exp"
-                                | "exp2"
-                                | "log"
-                                | "log2"
-                                | "log10"
-                                | "radians"
-                                | "degrees"
-                                | "length"
-                                | "distance"
-                                | "dist"
-                                | "dot"
-                                | "cross"
-                                | "normalize"
-                                | "reflect"
-                                | "refract"
-                                | "faceforward"
-                        ) {
-                            float_evidence = true;
-                        }
-                    } else if matches!(
-                        decl_types.get(ident).copied(),
-                        Some("float" | "vec2" | "vec3" | "vec4")
-                    ) {
-                        float_evidence = true;
-                    }
-                    continue;
-                }
-                if b.is_ascii_digit()
-                    || (b == b'.' && bytes.get(i + 1).is_some_and(|c| c.is_ascii_digit()))
-                {
-                    let start = i;
-                    while i < bytes.len()
-                        && (bytes[i].is_ascii_alphanumeric()
-                            || bytes[i] == b'.'
-                            || bytes[i] == b'_')
-                    {
-                        i += 1;
-                    }
-                    let tok = &args[start..i];
-                    if tok.contains('.')
-                        || (!tok.starts_with("0x")
-                            && !tok.starts_with("0X")
-                            && tok.contains(['e', 'E']))
-                    {
-                        float_evidence = true;
-                    }
-                    continue;
-                }
-                i += 1;
-            }
-            float_evidence
+            split_top_level(args)
+                .first()
+                .is_some_and(|a| int_flip_arg_is_float(a, decl_types))
         };
         let rest = &c[3];
         let semi = rest.find(';');
@@ -8767,17 +8994,20 @@ pub fn localize_fragment_varyings(vert: &str, frag: &str) -> String {
     // whole declarator list (a newline inside the list previously made
     // the declaration invisible and its writes unlocalized).
     let join_wrapped = |text: &str, storage: &str| -> String {
-        let pat = Regex::new(&format!(
-            r"(?m)(?:^|[;{{}}])[ \t]*(?:(?:highp|mediump|lowp|flat|smooth|centroid|noperspective|sample)\s+)*(?:{storage})(?:\s+(?:highp|mediump|lowp|flat|smooth|centroid|noperspective|sample))*\s+\w+\s+[^;]+;"
+        // Declaration-start pattern only; the terminating `;` is found
+        // by scanning outside comments (the old `[^;]+;` regex stopped
+        // at a `;` inside a `//` comment on a wrapped line, truncating
+        // the declaration and dropping its continuation declarators).
+        let start_pat = Regex::new(&format!(
+            r"(?m)(?:^|[;{{}}])[ \t]*(?:(?:highp|mediump|lowp|flat|smooth|centroid|noperspective|sample)\s+)*(?:{storage})(?:\s+(?:highp|mediump|lowp|flat|smooth|centroid|noperspective|sample))*\s+\w+\s+"
         ))
         .expect("valid regex");
-        pat.replace_all(text, |caps: &regex::Captures| {
+        let clean_match = |matched: &str| -> String {
             // Strip `//` line comments before joining: replacing the
             // newline at a comment's end with a space moved the next
             // wrapped declarator (`v_A, //note\n v_B;`) into the
             // comment, dropping `v_B` from the declaration entirely.
             // `/* … */` block comments are preserved verbatim.
-            let matched = &caps[0];
             let mut cleaned = String::with_capacity(matched.len());
             let mut i = 0usize;
             while i < matched.len() {
@@ -8799,8 +9029,58 @@ pub fn localize_fragment_varyings(vert: &str, frag: &str) -> String {
                 }
             }
             cleaned.replace('\n', " ")
-        })
-        .into_owned()
+        };
+        let bytes = text.as_bytes();
+        let mut out = String::with_capacity(text.len());
+        let mut pos = 0usize;
+        for m in start_pat.find_iter(text) {
+            if m.start() < pos {
+                continue;
+            }
+            // First `;` outside `//` / `/* … */` comments and strings.
+            let mut i = m.end();
+            let mut semi = None;
+            while i < bytes.len() {
+                if bytes[i..].starts_with(b"//") {
+                    match text[i..].find('\n') {
+                        Some(nl) => i += nl + 1,
+                        None => break,
+                    }
+                    continue;
+                }
+                if bytes[i..].starts_with(b"/*") {
+                    match text[i + 2..].find("*/") {
+                        Some(end) => i += 2 + end + 2,
+                        None => break,
+                    }
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    while i < bytes.len() && bytes[i] != b'"' && bytes[i] != b'\n' {
+                        if bytes[i] == b'\\' {
+                            i += 1;
+                        }
+                        i += 1;
+                    }
+                    if i < bytes.len() && bytes[i] == b'"' {
+                        i += 1;
+                    }
+                    continue;
+                }
+                if bytes[i] == b';' {
+                    semi = Some(i);
+                    break;
+                }
+                i += 1;
+            }
+            let Some(semi) = semi else { continue };
+            out.push_str(&text[pos..m.start()]);
+            out.push_str(&clean_match(&text[m.start()..=semi]));
+            pos = semi + 1;
+        }
+        out.push_str(&text[pos..]);
+        out
     };
     let frag_joined = join_wrapped(frag, "varying|in");
     let vert_joined = join_wrapped(vert, "varying|out");
@@ -8882,7 +9162,12 @@ pub fn localize_fragment_varyings(vert: &str, frag: &str) -> String {
                 split_top_level(params)
                     .iter()
                     .map(|seg| {
-                        let toks: Vec<&str> = seg.split_whitespace().collect();
+                        // Classify on the comment-stripped segment: a
+                        // continuator carrying trailing comment tokens
+                        // (`b /* writable */`) read as an unknown typed
+                        // segment instead of inheriting `out`.
+                        let clean = strip_comments(seg);
+                        let toks: Vec<&str> = clean.split_whitespace().collect();
                         let has_out = toks.iter().any(|tok| *tok == "out" || *tok == "inout");
                         let has_in = toks.iter().any(|tok| *tok == "in");
                         let has_type = toks.iter().any(|tok| {

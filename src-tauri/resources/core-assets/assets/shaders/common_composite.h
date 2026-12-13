@@ -14,26 +14,41 @@
 #define BLENDMODE 0
 #endif
 
-// Sampling offset for the processed texture; both halves share one coordinate space here.
+// Composite-pass uniforms (WE `common_composite.h` interface): the combine
+// pass's material sets them per pass (alpha multiplier, pixel offset of the
+// processed texture, colour tint).
+uniform float g_CompositeAlpha;
+uniform vec2 g_CompositeOffset;
+uniform vec3 g_CompositeColor;
+
+// Sampling offset for the processed texture: `g_CompositeOffset` is authored
+// in pixels, so converting by the texture resolution moves the sample by
+// exactly that many texels in both halves' shared coordinate space.
 vec2 ApplyCompositeOffset(vec2 coords, vec2 resolution) {
-    return coords;
+    return coords + g_CompositeOffset / max(resolution, vec2(1.0));
 }
 
 vec4 ApplyComposite(vec4 base, vec4 layer) {
 #if COMPOSITEMONO
     layer.rgb = vec3(dot(layer.rgb, vec3(0.299, 0.587, 0.114)));
 #endif
+    vec4 result;
 #if COMPOSITE == 1
     vec3 rgb = ApplyBlending(BLENDMODE, base.rgb, layer.rgb, 1.0);
-    return vec4(mix(base.rgb, rgb, layer.a), max(base.a, layer.a));
+    result = vec4(mix(base.rgb, rgb, layer.a), max(base.a, layer.a));
 #elif COMPOSITE == 2
     float a = base.a + layer.a * (1.0 - base.a);
     vec3 rgb = (base.rgb * base.a + layer.rgb * layer.a * (1.0 - base.a)) / max(a, 0.0001);
-    return vec4(rgb, a);
+    result = vec4(rgb, a);
 #elif COMPOSITE == 3
-    return vec4(base.rgb, base.a * layer.a);
+    // Effect only: the processed layer replaces the base outright (the
+    // base contributes nothing, not even its colour).
+    result = layer;
 #else
-    return layer;
+    result = layer;
 #endif
+    result.rgb *= g_CompositeColor;
+    result.a *= g_CompositeAlpha;
+    return result;
 }
 #endif

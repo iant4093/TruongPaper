@@ -1426,6 +1426,18 @@ fn webp_prescan<R: BufRead + Seek>(reader: &mut R) -> WebpPrescan {
     let mut first_frame_dims: Option<(u32, u32)> = None;
     let mut frame_real: Vec<([u8; 4], u64, u64, Option<bool>)> = Vec::new();
     let mut frame_reg: Vec<([u8; 4], u64, u64, Option<bool>)> = Vec::new();
+    // EXIF size candidates for the REGISTERED chunk (image-webp's
+    // chunk map `entry().or_insert()`: first-wins). The first top-level
+    // EXIF in scan order wins registration regardless of where an ANMF
+    // sits in the file (the first ANMF's subchunks register only
+    // post-loop, when no top-level EXIF was registered); within the
+    // first ANMF's first two subchunks, the first EXIF subchunk wins.
+    // Only the registered candidate's size convicts (resolved after
+    // the walk): an oversized UNREGISTERED EXIF (a duplicate top-level
+    // EXIF, or an ANMF EXIF shadowed by any top-level EXIF) is never
+    // materialized by `orientation()` and must not fail closed.
+    let mut first_top_exif_size: Option<u64> = None;
+    let mut first_anmf_exif_size: Option<u64> = None;
     let mut offset = 12u64;
     // The simple (non-VP8X) path ignores the RIFF size entirely: the
     // vendored decoder reads the first chunk header at offset 12
@@ -1502,10 +1514,8 @@ fn webp_prescan<R: BufRead + Seek>(reader: &mut R) -> WebpPrescan {
             };
             top_alph = Some((offset + 8, size, lossless));
         }
-        if &fourcc == b"EXIF" && size > MAX_WEBP_EXIF_BYTES {
-            out.over_exif_limit = true;
-            restore(reader);
-            return out;
+        if &fourcc == b"EXIF" && first_top_exif_size.is_none() {
+            first_top_exif_size = Some(size);
         }
         // Descend ANMF frames: image-webp registers the first frame's subchunks as
         // top-level chunks, so an oversized EXIF subchunk inside an ANMF payload
@@ -1626,17 +1636,18 @@ fn webp_prescan<R: BufRead + Seek>(reader: &mut R) -> WebpPrescan {
                 let _ = anmf_frame_dims;
                 // Only the materialized subchunks (first ANMF, first two —
                 // the ones the decoder registers/reads) can reach
-                // `orientation()`; an oversized EXIF header in a later
-                // frame or a later subchunk is never materialized, so it
-                // must not fail this prescan closed.
+                // `orientation()`; an EXIF header in a later frame or a
+                // later subchunk is never materialized. Record only the
+                // FIRST such EXIF subchunk (registration first-wins);
+                // whether it convicts is resolved after the walk,
+                // against any top-level EXIF (see
+                // `first_top_exif_size`).
                 if is_first_anmf
                     && seen < 2
                     && &sub_fourcc == b"EXIF"
-                    && sub_size > MAX_WEBP_EXIF_BYTES
+                    && first_anmf_exif_size.is_none()
                 {
-                    out.over_exif_limit = true;
-                    restore(reader);
-                    return out;
+                    first_anmf_exif_size = Some(sub_size);
                 }
                 sub = sub
                     .saturating_add(8)
@@ -1647,6 +1658,15 @@ fn webp_prescan<R: BufRead + Seek>(reader: &mut R) -> WebpPrescan {
         offset = offset
             .saturating_add(8)
             .saturating_add(size.saturating_add(size & 1));
+    }
+    // Registered-EXIF resolution (see the candidate notes above): the
+    // first top-level EXIF anywhere in the scan wins; only when there
+    // is none does the first ANMF's first EXIF subchunk register. An
+    // oversized unregistered EXIF never reaches `orientation()`.
+    if let Some(registered_size) = first_top_exif_size.or(first_anmf_exif_size) {
+        if registered_size > MAX_WEBP_EXIF_BYTES {
+            out.over_exif_limit = true;
+        }
     }
     // Path-prioritized resolution (mirroring image-webp's consumed paths):
     // only the stream the vendored decoder would actually decode charges
@@ -2947,7 +2967,10 @@ fn planned_fit_dims(w: u32, h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
 }
 
 /// Whether the post-decode pipeline (resize -> orient -> RGBA convert)
-/// peaks over [`MAX_DECODE_BYTES`], given the decode retained peak, the
+/// peaks over [`MAX_DECODE_BYTES`], given the decode retained peak
+/// (already bounded at decode; its buffers are dropped with the
+/// decoder, so post-decode phases charge only the retained output
+/// plus one working copy), the
 /// source dims and the PLANNED raw destination dims (known before any
 /// pixel buffer exists). `imageops::resize` is two-pass: its vertical
 /// sample allocates an `Rgba32FImage` of `src_w * dest_h` pixels (16
@@ -2958,20 +2981,31 @@ fn planned_fit_dims(w: u32, h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
 /// RGBA copy when the decoded variant is not already Rgba8; each phase's
 /// peak is computed with only the buffers alive at that phase.
 fn post_decode_peak_over(
-    retained_peak: u64,
+    _retained_peak: u64,
     src_dims: (u32, u32),
     dest_raw: (u32, u32),
     orientation: Orientation,
     color_type: image::ColorType,
 ) -> bool {
     let bpp = u64::from(color_type.bytes_per_pixel()).max(1);
+    // The decode-phase peak (`_retained_peak`, already bounded by
+    // `check_decoder_limits`) does NOT carry into the post-decode
+    // phases: `from_decoder` consumes and drops the decoder, freeing
+    // every retained decode buffer (input copy, YUV/coeff planes,
+    // canvas/frame buffers). What survives is only the decoded output
+    // image, so each post-decode phase peaks at the retained OUTPUT
+    // plus at most one working copy — never at the stale decode peak
+    // plus a copy.
+    let retained_output = u64::from(src_dims.0)
+        .saturating_mul(u64::from(src_dims.1))
+        .saturating_mul(bpp);
     let dest_px = u64::from(dest_raw.0).saturating_mul(u64::from(dest_raw.1));
     let dest_bytes = dest_px.saturating_mul(bpp);
     let resizing = dest_raw != src_dims;
-    // Resize phase: retained decode buffers (incl. the source) +
-    // Rgba32F intermediate (src_w x dest_h x 16) + destination buffer.
+    // Resize phase: retained output (the source image) + Rgba32F
+    // intermediate (src_w x dest_h x 16) + destination buffer.
     let resize_peak = if resizing {
-        retained_peak
+        retained_output
             .saturating_add(
                 u64::from(src_dims.0)
                     .saturating_mul(u64::from(dest_raw.1))
@@ -2979,11 +3013,11 @@ fn post_decode_peak_over(
             )
             .saturating_add(dest_bytes)
     } else {
-        retained_peak
+        retained_output
     };
-    // Buffers alive after the resize/orient phases: the destination
-    // itself (already counted in `retained_peak` when not resized).
-    let dest_alive = if resizing { dest_bytes } else { retained_peak };
+    // Buffers alive after the decode/resize phases: the destination
+    // itself (`dest_bytes == retained_output` when not resized).
+    let dest_alive = dest_bytes;
     let rotate_peak = if matches!(
         orientation,
         Orientation::Rotate90
@@ -3375,19 +3409,24 @@ pub fn encode_photo_preview(path: &Path) -> PhotoApiResult<Vec<u8>> {
     let mut decoder = reader
         .into_decoder()
         .map_err(|e| PhotoApiError::Decode(e.to_string()))?;
-    let retained_peak = check_decoder_limits(&decoder, &prescan)?;
+    let _retained_peak = check_decoder_limits(&decoder, &prescan)?;
     let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
     // Charge the thumbnail destination BEFORE `from_decoder` allocates:
-    // `thumbnail(800, 800)` allocates its destination while the near-cap
-    // decoded source is still alive, so retained peak + dest bytes must
-    // fit the budget (the old flow discarded the retained peak here).
+    // `thumbnail(800, 800)` allocates its destination while the decoded
+    // source is still alive, so retained OUTPUT + dest bytes must fit
+    // the budget. The decode-phase retained peak does not carry over:
+    // `from_decoder` drops the decoder and its retained buffers.
     let src_dims = decoder.dimensions();
     if src_dims.0.max(src_dims.1) > 800 {
         let (tw, th) = planned_fit_dims(src_dims.0, src_dims.1, 800, 800);
+        let bpp = u64::from(decoder.color_type().bytes_per_pixel()).max(1);
         let dest_bytes = u64::from(tw)
             .saturating_mul(u64::from(th))
-            .saturating_mul(u64::from(decoder.color_type().bytes_per_pixel()).max(1));
-        if retained_peak.saturating_add(dest_bytes) > MAX_DECODE_BYTES {
+            .saturating_mul(bpp);
+        let retained_output = u64::from(src_dims.0)
+            .saturating_mul(u64::from(src_dims.1))
+            .saturating_mul(bpp);
+        if retained_output.saturating_add(dest_bytes) > MAX_DECODE_BYTES {
             return Err(PhotoApiError::Rejected(format!(
                 "image decodes to over {MAX_DECODE_BYTES} retained bytes, over the {MAX_DECODE_BYTES}-byte limit"
             )));

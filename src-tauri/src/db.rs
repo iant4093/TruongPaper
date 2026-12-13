@@ -434,6 +434,10 @@ pub fn save_preset(
 
 /// Copies a preset back onto its wallpaper.
 pub fn apply_preset(conn: &Connection, wallpaper_id: &str, preset_id: &str) -> DbResult<()> {
+    // The wallpaper row must exist (a preset orphaned by a manual/corrupt
+    // delete must not read as a successful apply); the UPDATE rowcount
+    // below is the second line of that check.
+    require_wallpaper(conn, wallpaper_id)?;
     let found: Option<(String, String)> = conn
         .query_row(
             "SELECT user_properties_json, adjustments_json FROM wallpaper_presets
@@ -445,13 +449,17 @@ pub fn apply_preset(conn: &Connection, wallpaper_id: &str, preset_id: &str) -> D
         .map_err(e)?;
     let (props, adjustments) =
         found.ok_or_else(|| format!("Preset '{preset_id}' not found for '{wallpaper_id}'"))?;
-    conn.execute(
-        "UPDATE wallpaper_configs
-         SET user_properties_json = ?1, adjustments_json = ?2, updated_at = ?3
-         WHERE wallpaper_id = ?4",
-        params![props, adjustments, now_ms(), wallpaper_id],
-    )
-    .map_err(e)?;
+    let updated = conn
+        .execute(
+            "UPDATE wallpaper_configs
+             SET user_properties_json = ?1, adjustments_json = ?2, updated_at = ?3
+             WHERE wallpaper_id = ?4",
+            params![props, adjustments, now_ms(), wallpaper_id],
+        )
+        .map_err(e)?;
+    if updated == 0 {
+        return Err(format!("Wallpaper '{wallpaper_id}' is not in the library"));
+    }
     Ok(())
 }
 
@@ -483,7 +491,7 @@ fn playlist_from_row(
     // Corrupt rows are logged with their id instead of silently degrading: a
     // re-save from the editor would otherwise permanently overwrite the original
     // items/mode with the empty fallback.
-    let mode: crate::models::PlaylistMode =
+    let mut mode: crate::models::PlaylistMode =
         match serde_json::from_value(Value::String(mode.clone())) {
             Ok(m) => m,
             Err(err) => {
@@ -495,14 +503,48 @@ fn playlist_from_row(
                 Default::default()
             }
         };
-    let items = match serde_json::from_str(&items) {
-        Ok(items) => items,
-        Err(err) => {
-            tracing::warn!(
-                playlist_id = %playlist_id,
-                "playlist has unreadable items_json, treating as empty: {err}"
-            );
-            Vec::new()
+    // Per-item salvage parse: one malformed item must not empty the whole
+    // playlist (a re-save of the empty fallback would permanently lose
+    // every valid item). Parse the blob tolerantly, then each element on
+    // its own, dropping (and tallies-warn) only the malformed items.
+    let mut items: Vec<crate::models::PlaylistItem> = {
+        let parsed = serde_json::from_str::<Value>(&items)
+            .ok()
+            .or_else(|| crate::models::tolerant_json_value(&items));
+        match parsed {
+            Some(Value::Array(elements)) => {
+                let mut kept = Vec::with_capacity(elements.len());
+                let mut dropped = 0usize;
+                for element in elements {
+                    match serde_json::from_value::<crate::models::PlaylistItem>(element) {
+                        Ok(item) => kept.push(item),
+                        Err(_) => dropped += 1,
+                    }
+                }
+                if dropped > 0 {
+                    tracing::warn!(
+                        playlist_id = %playlist_id,
+                        "playlist items_json has {dropped} malformed item(s); \
+                         keeping the {} valid item(s)",
+                        kept.len()
+                    );
+                }
+                kept
+            }
+            Some(_) => {
+                tracing::warn!(
+                    playlist_id = %playlist_id,
+                    "playlist items_json is not an array, treating as empty"
+                );
+                Vec::new()
+            }
+            None => {
+                tracing::warn!(
+                    playlist_id = %playlist_id,
+                    "playlist has unreadable items_json, treating as empty"
+                );
+                Vec::new()
+            }
         }
     };
     let mut transition: Option<crate::models::PlaylistTransition> =
@@ -530,6 +572,59 @@ fn playlist_from_row(
         } else {
             1.2
         };
+    }
+    // Read-sanitize the items with the tolerant variant of the
+    // `save_playlist` validation (save rejects; read filters): trim
+    // Workshop ids and drop blank/over-cap ones, cap the item count, and
+    // fall back to Mixed mode when no surviving item is mode-allowed —
+    // so the row handed to the editor/scheduler is already one a re-save
+    // would accept unchanged (instead of items the save path rejects).
+    {
+        for item in &mut items {
+            if let crate::models::PlaylistItem::Workshop { wallpaper_id } = item {
+                *wallpaper_id = wallpaper_id.trim().to_string();
+            }
+        }
+        let mut dropped_invalid = 0usize;
+        items.retain(|item| {
+            let invalid = matches!(
+                item,
+                crate::models::PlaylistItem::Workshop { wallpaper_id }
+                    if wallpaper_id.is_empty()
+                        || wallpaper_id.chars().count() > MAX_PLAYLIST_ID_LEN
+            );
+            if invalid {
+                dropped_invalid += 1;
+            }
+            !invalid
+        });
+        if dropped_invalid > 0 {
+            tracing::warn!(
+                playlist_id = %playlist_id,
+                "playlist has {dropped_invalid} item(s) with blank/over-long workshop \
+                 ids; dropping them at read"
+            );
+        }
+        if items.len() > MAX_PLAYLIST_ITEMS {
+            tracing::warn!(
+                playlist_id = %playlist_id,
+                "playlist has {} items over the {MAX_PLAYLIST_ITEMS}-item cap; \
+                 truncating at read",
+                items.len()
+            );
+            items.truncate(MAX_PLAYLIST_ITEMS);
+        }
+        if !items.is_empty()
+            && !items
+                .iter()
+                .any(|item| crate::scheduler::playlist_item_allowed(mode, item))
+        {
+            tracing::warn!(
+                playlist_id = %playlist_id,
+                "playlist mode allows none of its items; falling back to mixed at read"
+            );
+            mode = Default::default();
+        }
     }
     let raw_interval = interval.max(0) as u64;
     Playlist {
@@ -1297,6 +1392,67 @@ mod tests {
         assert_eq!(sources["M2"], src(&b));
         assert_eq!(list_playlists(&conn).unwrap().len(), 1);
         assert!(load_playlist_positions(&conn).unwrap().is_empty());
+    }
+
+    #[test]
+    fn playlist_read_salvages_valid_items_and_sanitizes() {
+        let conn = test_db();
+        // One malformed item (Workshop without wallpaperId) between valid
+        // ones, a blank-id item, and a mode (PhotosOnly) that allows none
+        // of the surviving Workshop items.
+        conn.execute(
+            "INSERT INTO playlists (playlist_id, name, mode, interval_seconds, items_json, updated_at, transition_json)
+             VALUES ('pl-salvage', 'Salvage', 'photos_only', 60, ?1, 1, '')",
+            [r#"[{"kind":"workshop","wallpaperId":" workshop:1 "},{"kind":"workshop"},{"kind":"workshop","wallpaperId":"  "},{"kind":"photo_api_draw"}]"#],
+        )
+        .unwrap();
+        let playlist = get_playlist(&conn, "pl-salvage").unwrap().unwrap();
+        // Malformed + blank dropped, valid kept (id trimmed).
+        assert_eq!(
+            playlist.items,
+            vec![
+                PlaylistItem::Workshop {
+                    wallpaper_id: "workshop:1".into()
+                },
+                PlaylistItem::PhotoApiDraw,
+            ]
+        );
+        // PhotoApiDraw survives, so PhotosOnly still allows an item: no
+        // mode fallback.
+        assert_eq!(playlist.mode, PlaylistMode::PhotosOnly);
+
+        // Mode allows none of the surviving items -> Mixed fallback,
+        // items kept (not emptied).
+        conn.execute(
+            "INSERT INTO playlists (playlist_id, name, mode, interval_seconds, items_json, updated_at, transition_json)
+             VALUES ('pl-mode', 'Mode', 'photos_only', 60, ?1, 1, '')",
+            [r#"[{"kind":"workshop","wallpaperId":"workshop:2"}]"#],
+        )
+        .unwrap();
+        let playlist = get_playlist(&conn, "pl-mode").unwrap().unwrap();
+        assert_eq!(playlist.mode, PlaylistMode::Mixed);
+        assert_eq!(playlist.items.len(), 1);
+
+        // Over-cap item counts truncate at the cap on read.
+        let many = vec!["{\"kind\":\"photo_api_draw\"}"; MAX_PLAYLIST_ITEMS + 5].join(",");
+        conn.execute(
+            "INSERT INTO playlists (playlist_id, name, mode, interval_seconds, items_json, updated_at, transition_json)
+             VALUES ('pl-many', 'Many', 'mixed', 60, ?1, 1, '')",
+            [format!("[{many}]")],
+        )
+        .unwrap();
+        let playlist = get_playlist(&conn, "pl-many").unwrap().unwrap();
+        assert_eq!(playlist.items.len(), MAX_PLAYLIST_ITEMS);
+    }
+
+    #[test]
+    fn apply_preset_rejects_missing_wallpaper() {
+        let conn = test_db();
+        // No wallpaper row: error (not a silent ok), via the existence
+        // check before the UPDATE (the FK on wallpaper_presets prevents
+        // orphan presets in practice; the UPDATE rowcount check is the
+        // backstop if one ever exists).
+        assert!(apply_preset(&conn, "workshop:gone", "preset-x").is_err());
     }
 
     #[test]

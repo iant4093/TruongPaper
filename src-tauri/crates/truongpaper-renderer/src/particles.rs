@@ -176,6 +176,16 @@ pub struct ParticleEmitterSpec {
     pub maxperiodicdelay: f32,
     pub minperiodicduration: f32,
     pub maxperiodicduration: f32,
+    /// Emitter-velocity hemisphere sign (WE): a negative sign flips the
+    /// spawn-direction hemisphere around the `directions` forward axis.
+    pub sign: f32,
+    /// Emitter-velocity cone half-angle in degrees around the forward
+    /// axis (180 = unrestricted sphere).
+    pub cone: f32,
+    /// Emitter-velocity speed range (`0..0` = no emitter velocity;
+    /// initializers may still set velocity).
+    pub speedmin: f32,
+    pub speedmax: f32,
     /// Memoised `origin`/`directions` parses (compiled once per spec,
     /// shared by every instance): `parse_vec3_str` ran per spawn on
     /// strings that never change for a given spec.
@@ -301,6 +311,10 @@ impl Default for ParticleEmitterSpec {
             maxperiodicdelay: 2.0,
             minperiodicduration: 2.0,
             maxperiodicduration: 3.0,
+            sign: 1.0,
+            cone: 180.0,
+            speedmin: 0.0,
+            speedmax: 0.0,
             origin_vec3_cache: std::sync::OnceLock::new(),
             directions_vec3_cache: std::sync::OnceLock::new(),
             distancemin_vec3_cache: std::sync::OnceLock::new(),
@@ -332,6 +346,10 @@ impl ParticleEmitterSpec {
             maxperiodicdelay: json_f32(v, "maxperiodicdelay", d.maxperiodicdelay),
             minperiodicduration: json_f32(v, "minperiodicduration", d.minperiodicduration),
             maxperiodicduration: json_f32(v, "maxperiodicduration", d.maxperiodicduration),
+            sign: json_f32(v, "sign", d.sign),
+            cone: json_f32(v, "cone", d.cone),
+            speedmin: json_f32(v, "speedmin", d.speedmin),
+            speedmax: json_f32(v, "speedmax", d.speedmax),
             origin_vec3_cache: std::sync::OnceLock::new(),
             directions_vec3_cache: std::sync::OnceLock::new(),
             distancemin_vec3_cache: std::sync::OnceLock::new(),
@@ -932,6 +950,53 @@ impl ParticleSystemInstance {
         }
     }
 
+    /// `rand_range_f64` with the WE `exponent` skew: the uniform draw
+    /// `u` maps through `u^exponent` before lerping into the range, so
+    /// `exponent > 1` clusters draws toward `min` (and `< 1` toward
+    /// `max`). An absent/invalid exponent is the plain uniform draw.
+    #[inline]
+    fn rand_range_f64_exp(&mut self, min: f64, max: f64, exponent: f64) -> f32 {
+        let min = if min.is_finite() { min } else { 0.0 };
+        let max = if max.is_finite() { max } else { min };
+        let u = self.rand01() as f64;
+        let e = if exponent.is_finite() && exponent > 0.0 {
+            exponent
+        } else {
+            1.0
+        };
+        let t = if e == 1.0 { u } else { u.powf(e) };
+        let v = if (max - min).is_finite() {
+            min + (max - min) * t
+        } else {
+            min * (1.0 - t) + max * t
+        };
+        if v.is_nan() {
+            clamp_f64_to_f32(min)
+        } else {
+            clamp_f64_to_f32(v)
+        }
+    }
+
+    /// f32-bounds twin of [`Self::rand_range_f64_exp`].
+    #[inline]
+    fn rand_range_exp(&mut self, min: f32, max: f32, exponent: f64) -> f32 {
+        let min = if min.is_finite() { min as f64 } else { 0.0 };
+        let max = if max.is_finite() { max as f64 } else { min };
+        let u = self.rand01() as f64;
+        let e = if exponent.is_finite() && exponent > 0.0 {
+            exponent
+        } else {
+            1.0
+        };
+        let t = if e == 1.0 { u } else { u.powf(e) };
+        let v = min + (max - min) * t;
+        if v.is_finite() {
+            v.clamp(f32::MIN as f64, f32::MAX as f64) as f32
+        } else {
+            min as f32
+        }
+    }
+
     #[inline]
     fn rand_range(&mut self, min: f32, max: f32) -> f32 {
         // In f64 with finite fallbacks: a range cast from a huge f64 JSON number arrives
@@ -960,6 +1025,12 @@ impl ParticleSystemInstance {
         }
         let spec = self.spec.clone();
         self.spec_generation = spec.clone();
+        // Spec-local clock reset: emitter `delay`/`duration` windows are
+        // measured from the spec they were authored in, so a swapped-in
+        // spec's delay would otherwise already be long past (its
+        // duration window never opening) on the absolute elapsed clock.
+        self.elapsed_time_f64 = 0.0;
+        self.elapsed_time = 0.0;
         self.worldspace = spec.flags & 1 != 0;
         let mut control_points = [Vec3::ZERO; 8];
         for cp in &spec.controlpoint {
@@ -1123,6 +1194,13 @@ impl ParticleSystemInstance {
                         st.duration = self
                             .rand_range(emitter.minperiodicduration, emitter.maxperiodicduration)
                             as f64;
+                        // Re-arm this emitter's instantaneous burst for
+                        // the new on-period: without it the burst fired
+                        // only in the first on-period and later periods
+                        // never re-spawned it.
+                        if let Some(r) = self.instantaneous_remaining.get_mut(e_idx) {
+                            *r = emitter.instantaneous as usize;
+                        }
                         true
                     } else {
                         false
@@ -1462,6 +1540,78 @@ impl ParticleSystemInstance {
             id: 0,
         };
 
+        // Emitter velocity (WE `speedmin`/`speedmax`/`cone`/`sign`): the
+        // spawn offset direction, limited to a cone of `cone` degrees
+        // around the `directions` forward axis (a negative `sign` flips
+        // that axis to the opposite hemisphere), at a random speed in
+        // the authored range. Initializers below may still override or
+        // add to this velocity.
+        if emitter.speedmin.is_finite()
+            && emitter.speedmax.is_finite()
+            && (emitter.speedmin > 0.0 || emitter.speedmax > 0.0)
+        {
+            let unit64 = |v: [f64; 3]| -> Option<[f64; 3]> {
+                let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+                (len > 1e-12 && len.is_finite()).then_some([v[0] / len, v[1] / len, v[2] / len])
+            };
+            let offset = [
+                p.position.x as f64 - origin64[0],
+                p.position.y as f64 - origin64[1],
+                p.position.z as f64 - origin64[2],
+            ];
+            let fwd = unit64([dirs.x as f64, dirs.y as f64, dirs.z as f64]);
+            let mut dir = unit64(offset).or(fwd).unwrap_or([0.0, 0.0, 1.0]);
+            if let Some(fwd) = fwd {
+                let axis_sign = if emitter.sign < 0.0 { -1.0 } else { 1.0 };
+                let axis = [fwd[0] * axis_sign, fwd[1] * axis_sign, fwd[2] * axis_sign];
+                let cone_deg = if emitter.cone.is_finite() {
+                    emitter.cone.clamp(0.0, 180.0)
+                } else {
+                    180.0
+                };
+                let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+                if cone_deg < 180.0 {
+                    let angle = dot(dir, axis).clamp(-1.0, 1.0).acos();
+                    let max_angle = (cone_deg as f64).to_radians();
+                    if angle > max_angle {
+                        // dir × axis: rotating dir about it by +excess
+                        // moves dir toward the cone axis.
+                        let cross = [
+                            dir[1] * axis[2] - dir[2] * axis[1],
+                            dir[2] * axis[0] - dir[0] * axis[2],
+                            dir[0] * axis[1] - dir[1] * axis[0],
+                        ];
+                        if let Some(rot_axis) = unit64(cross) {
+                            // Rotate dir toward the axis by the excess angle.
+                            let excess = angle - max_angle;
+                            let (sin_a, cos_a) = excess.sin_cos();
+                            let cross2 = [
+                                rot_axis[1] * dir[2] - rot_axis[2] * dir[1],
+                                rot_axis[2] * dir[0] - rot_axis[0] * dir[2],
+                                rot_axis[0] * dir[1] - rot_axis[1] * dir[0],
+                            ];
+                            dir = [
+                                dir[0] * cos_a + cross2[0] * sin_a,
+                                dir[1] * cos_a + cross2[1] * sin_a,
+                                dir[2] * cos_a + cross2[2] * sin_a,
+                            ];
+                        } else {
+                            dir = axis;
+                        }
+                    }
+                } else if axis_sign < 0.0 && dot(dir, axis) < 0.0 {
+                    dir = [-dir[0], -dir[1], -dir[2]];
+                }
+            }
+            let speed =
+                self.rand_range_f64(emitter.speedmin as f64, emitter.speedmax as f64) as f64;
+            p.velocity = Vec3::new(
+                clamp_f64_to_f32(dir[0] * speed),
+                clamp_f64_to_f32(dir[1] * speed),
+                clamp_f64_to_f32(dir[2] * speed),
+            );
+        }
+
         let spec = self.spec.clone();
         // Compiled once per file (capped like the operator list):
         // initializers run per spawn, so an unbounded list is
@@ -1469,41 +1619,47 @@ impl ParticleSystemInstance {
         // JSON on every spawn.
         for init in spec.compiled_initializers().iter() {
             match init {
-                CompiledInitializer::Lifetime { min, max } => {
-                    p.lifetime = self.rand_range_f64(*min, *max).max(0.05);
+                CompiledInitializer::Lifetime { min, max, exponent } => {
+                    p.lifetime = self.rand_range_f64_exp(*min, *max, *exponent).max(0.05);
                 }
-                CompiledInitializer::Size { min, max } => {
-                    p.size = self.rand_range_f64(*min, *max);
+                CompiledInitializer::Size { min, max, exponent } => {
+                    p.size = self.rand_range_f64_exp(*min, *max, *exponent);
                     p.initial_size = p.size;
                 }
-                CompiledInitializer::Alpha { min, max } => {
-                    p.alpha = self.rand_range_f64(*min, *max);
+                CompiledInitializer::Alpha { min, max, exponent } => {
+                    p.alpha = self.rand_range_f64_exp(*min, *max, *exponent);
                     p.initial_alpha = p.alpha;
                 }
-                CompiledInitializer::Color { min, max } => {
-                    let t = self.rand01();
+                CompiledInitializer::Color { min, max, exponent } => {
+                    let u = self.rand01() as f64;
+                    let e = if exponent.is_finite() && *exponent > 0.0 {
+                        *exponent
+                    } else {
+                        1.0
+                    };
+                    let t = (if e == 1.0 { u } else { u.powf(e) }) as f32;
                     p.color = min.lerp(*max, t);
                     p.initial_color = p.color;
                 }
-                CompiledInitializer::Velocity { min, max } => {
+                CompiledInitializer::Velocity { min, max, exponent } => {
                     p.velocity = Vec3::new(
-                        self.rand_range(min.x, max.x),
-                        self.rand_range(min.y, max.y),
-                        self.rand_range(min.z, max.z),
+                        self.rand_range_exp(min.x, max.x, *exponent),
+                        self.rand_range_exp(min.y, max.y, *exponent),
+                        self.rand_range_exp(min.z, max.z, *exponent),
                     );
                 }
-                CompiledInitializer::Rotation { min, max } => {
+                CompiledInitializer::Rotation { min, max, exponent } => {
                     p.rotation = Vec3::new(
-                        self.rand_range(min.x, max.x),
-                        self.rand_range(min.y, max.y),
-                        self.rand_range(min.z, max.z),
+                        self.rand_range_exp(min.x, max.x, *exponent),
+                        self.rand_range_exp(min.y, max.y, *exponent),
+                        self.rand_range_exp(min.z, max.z, *exponent),
                     );
                 }
-                CompiledInitializer::AngularVelocity { min, max } => {
+                CompiledInitializer::AngularVelocity { min, max, exponent } => {
                     p.angular_velocity = Vec3::new(
-                        self.rand_range(min.x, max.x),
-                        self.rand_range(min.y, max.y),
-                        self.rand_range(min.z, max.z),
+                        self.rand_range_exp(min.x, max.x, *exponent),
+                        self.rand_range_exp(min.y, max.y, *exponent),
+                        self.rand_range_exp(min.z, max.z, *exponent),
                     );
                 }
                 CompiledInitializer::TurbulentVelocity {
@@ -1516,6 +1672,7 @@ impl ParticleSystemInstance {
                     phase_min,
                     phase_max,
                     right,
+                    exponent,
                 } => {
                     // Turbulent velocity: a noise-sampled direction
                     // (per-particle phase + time-shifted spawn position)
@@ -1552,8 +1709,8 @@ impl ParticleSystemInstance {
                         forward_unit
                     };
                     let right_unit = normalize_vec3_f64(*right);
-                    let speed = self.rand_range_f64(*speed_min, *speed_max) as f64;
-                    let phase = self.rand_range(*phase_min, *phase_max) as f64;
+                    let speed = self.rand_range_f64_exp(*speed_min, *speed_max, *exponent) as f64;
+                    let phase = self.rand_range_exp(*phase_min, *phase_max, *exponent) as f64;
                     let t = wrap_turbulence_time(*time_scale, self.elapsed_time_f64) as f64;
                     let sx = p.position.x as f64 * 0.1 + t + phase;
                     let sy = p.position.y as f64 * 0.1 + t + phase * 0.7;
@@ -1766,33 +1923,41 @@ impl ParticleSystemInstance {
 /// match the per-spawn reads it replaces, `/255` color scaling included).
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum CompiledInitializer {
+    /// `exponent` skews the uniform draw (`u^exponent`); 1.0 = uniform.
     Lifetime {
         min: f64,
         max: f64,
+        exponent: f64,
     },
     Size {
         min: f64,
         max: f64,
+        exponent: f64,
     },
     Alpha {
         min: f64,
         max: f64,
+        exponent: f64,
     },
     Color {
         min: Vec3,
         max: Vec3,
+        exponent: f64,
     },
     Velocity {
         min: Vec3,
         max: Vec3,
+        exponent: f64,
     },
     Rotation {
         min: Vec3,
         max: Vec3,
+        exponent: f64,
     },
     AngularVelocity {
         min: Vec3,
         max: Vec3,
+        exponent: f64,
     },
     TurbulentVelocity {
         speed_min: f64,
@@ -1804,6 +1969,7 @@ pub(crate) enum CompiledInitializer {
         phase_min: f32,
         phase_max: f32,
         right: Vec3,
+        exponent: f64,
     },
     Other,
 }
@@ -1816,34 +1982,42 @@ impl CompiledInitializer {
                 init.get(key_max).and_then(|v| v.as_f64()).unwrap_or(dmax),
             )
         };
+        // WE `exponent` skew for the uniform draws below (absent = 1.0).
+        let exponent = init.get("exponent").and_then(|v| v.as_f64()).unwrap_or(1.0);
         match init.get("name").and_then(|v| v.as_str()).unwrap_or("") {
             "lifetimerandom" => {
-                let (min, max) = range("min", "max", 1.0, 5.0);
-                Self::Lifetime { min, max }
+                // Omitted bounds take the WE defaults (0..1), not the
+                // wider development guesses used before.
+                let (min, max) = range("min", "max", 0.0, 1.0);
+                Self::Lifetime { min, max, exponent }
             }
             "sizerandom" => {
-                let (min, max) = range("min", "max", 10.0, 30.0);
-                Self::Size { min, max }
+                let (min, max) = range("min", "max", 0.0, 20.0);
+                Self::Size { min, max, exponent }
             }
             "alpharandom" => {
-                let (min, max) = range("min", "max", 0.5, 1.0);
-                Self::Alpha { min, max }
+                let (min, max) = range("min", "max", 0.05, 1.0);
+                Self::Alpha { min, max, exponent }
             }
             "colorrandom" => Self::Color {
                 min: parse_vec3_json(init.get("min"), Vec3::ZERO) / 255.0,
                 max: parse_vec3_json(init.get("max"), Vec3::splat(255.0)) / 255.0,
+                exponent,
             },
             "velocityrandom" => Self::Velocity {
-                min: parse_vec3_json(init.get("min"), Vec3::splat(-20.0)),
-                max: parse_vec3_json(init.get("max"), Vec3::splat(20.0)),
+                min: parse_vec3_json(init.get("min"), Vec3::splat(-32.0)),
+                max: parse_vec3_json(init.get("max"), Vec3::splat(32.0)),
+                exponent,
             },
             "rotationrandom" => Self::Rotation {
                 min: parse_vec3_json(init.get("min"), Vec3::ZERO),
                 max: parse_vec3_json(init.get("max"), Vec3::new(0.0, 0.0, std::f32::consts::TAU)),
+                exponent,
             },
             "angularvelocityrandom" => Self::AngularVelocity {
-                min: parse_vec3_json(init.get("min"), Vec3::ZERO),
-                max: parse_vec3_json(init.get("max"), Vec3::new(0.0, 0.0, 1.0)),
+                min: parse_vec3_json(init.get("min"), Vec3::new(0.0, 0.0, -5.0)),
+                max: parse_vec3_json(init.get("max"), Vec3::new(0.0, 0.0, 5.0)),
+                exponent,
             },
             "turbulentvelocityrandom" => {
                 let (speed_min, speed_max) = range("speedmin", "speedmax", 100.0, 250.0);
@@ -1867,6 +2041,7 @@ impl CompiledInitializer {
                         init.get("right").or_else(|| init.get("normal")),
                         Vec3::Z,
                     ),
+                    exponent,
                 }
             }
             _ => Self::Other,
@@ -1930,12 +2105,14 @@ pub(crate) enum Operator {
         phase: (f32, f32),
         mask: Vec3,
     },
-    /// Noise force of strength `speed` (the middle of `speedmin..speedmax`).
+    /// Noise force; speed and phase are drawn per particle (from its
+    /// spawn seed) inside the `speedmin..speedmax` / `phasemin..phasemax`
+    /// ranges instead of one frozen midpoint shared by every particle.
     Turbulence {
-        speed: f32,
+        speed: (f32, f32),
         scale: f32,
         time_scale: f32,
-        phase: f32,
+        phase: (f32, f32),
         mask: Vec3,
     },
     Vortex {
@@ -1946,6 +2123,17 @@ pub(crate) enum Operator {
         outer: f32,
         speed_inner: f32,
         speed_outer: f32,
+        /// `vortex_v2` flags: bit 0 = infinite (falloff continues past
+        /// the outer radius), bit 1 = m-dist (falloff distance floored
+        /// at the inner radius), bit 2 = ring (band falloff at `ring`).
+        flags: u32,
+        /// `vortex_v2` radial pull toward the centre (`centerforce`).
+        center_force: f32,
+        /// `vortex_v2` ring radius for the band falloff (0 = plain
+        /// inner..outer lerp); a boolean `ring` field or the ring flag
+        /// without a numeric field centres the band between inner and
+        /// outer.
+        ring: f32,
     },
     ControlPointAttract {
         control_point: usize,
@@ -2022,24 +2210,45 @@ impl Operator {
                 let max = num("speedmax", 50.0);
                 let min = num("speedmin", max);
                 Self::Turbulence {
-                    // f64 midpoint (via `lerp`): `(min + max) * 0.5` in f32 overflows
-                    // to infinity for opposite-huge endpoints.
-                    speed: lerp(min, max, 0.5),
+                    speed: (min, max),
                     scale: num("scale", 0.01),
                     time_scale: num("timescale", 1.0),
-                    phase: lerp(num("phasemin", 0.0), num("phasemax", 0.0), 0.5),
+                    phase: (num("phasemin", 0.0), num("phasemax", 0.0)),
                     mask: vec3("mask", Vec3::new(1.0, 1.0, 0.0)),
                 }
             }
-            "vortex" => Self::Vortex {
-                control_point: index("controlpoint"),
-                offset: vec3("offset", Vec3::ZERO),
-                axis: normalize_vec3_f64(vec3("axis", Vec3::Z)),
-                inner: num("distanceinner", 0.0),
-                outer: num("distanceouter", 250.0),
-                speed_inner: num("speedinner", 100.0),
-                speed_outer: num("speedouter", 0.0),
-            },
+            "vortex" | "vortex_v2" => {
+                let inner = num("distanceinner", 0.0);
+                let outer = num("distanceouter", 250.0);
+                let flags = op.get("flags").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                // `ring` is a radius when numeric, a centred band when
+                // boolean true / set by the ring flag, and off otherwise.
+                let ring_numeric = match op.get("ring") {
+                    Some(Value::Bool(true)) => lerp(inner, outer, 0.5),
+                    Some(Value::Bool(false)) => 0.0,
+                    Some(_) => num("ring", 0.0),
+                    None => 0.0,
+                };
+                let ring = if ring_numeric > 0.0 {
+                    ring_numeric
+                } else if flags & 4 != 0 {
+                    lerp(inner, outer, 0.5)
+                } else {
+                    0.0
+                };
+                Self::Vortex {
+                    control_point: index("controlpoint"),
+                    offset: vec3("offset", Vec3::ZERO),
+                    axis: normalize_vec3_f64(vec3("axis", Vec3::Z)),
+                    inner,
+                    outer,
+                    speed_inner: num("speedinner", 100.0),
+                    speed_outer: num("speedouter", 0.0),
+                    flags,
+                    center_force: num("centerforce", 0.0),
+                    ring,
+                }
+            }
             "controlpointattract" => Self::ControlPointAttract {
                 control_point: index("controlpoint"),
                 origin: vec3("origin", Vec3::ZERO),
@@ -2175,9 +2384,12 @@ impl Operator {
                 scale,
                 phase,
             } => {
+                // Multiply the CURRENT alpha (post fade/change this
+                // frame), not the initial: recomputing from initial
+                // discarded a paired alphafade/alphachange factor.
                 let multiplier =
                     oscillate_multiplier(p.noise_seed, p.age, frequency, scale, phase, 1.0);
-                p.alpha = clamp_f64_to_f32(p.initial_alpha as f64 * multiplier);
+                p.alpha = clamp_f64_to_f32(p.alpha as f64 * multiplier);
             }
             Self::OscillateSize {
                 frequency,
@@ -2186,7 +2398,7 @@ impl Operator {
             } => {
                 let multiplier =
                     oscillate_multiplier(p.noise_seed, p.age, frequency, scale, phase, 11.0);
-                p.size = clamp_f64_to_f32(p.initial_size as f64 * multiplier);
+                p.size = clamp_f64_to_f32(p.size as f64 * multiplier);
             }
             Self::OscillatePosition {
                 frequency,
@@ -2226,11 +2438,17 @@ impl Operator {
                 phase,
                 mask,
             } => {
+                // Per-particle speed/phase drawn from the spawn seed
+                // inside the authored ranges (stored implicitly in
+                // `noise_seed`, assigned at spawn): the frozen midpoints
+                // gave every particle the same strength and phase.
+                let speed_p = lerp(speed.0, speed.1, seeded(p.noise_seed, 21.0));
+                let phase_p = lerp(phase.0, phase.1, seeded(p.noise_seed, 22.0));
                 // t and the noise arguments in f64: `phase + wrapped` in f32
                 // overflowed to infinity for a huge phase (sin(inf) = NaN
                 // poisoned the velocity), and `q + t` in f32 lost the small
                 // time term entirely beside a huge clamped q.
-                let t = phase as f64 + wrap_turbulence_time(time_scale, time) as f64;
+                let t = phase_p as f64 + wrap_turbulence_time(time_scale, time) as f64;
                 // q in f64 (not clamped through f32): `position * scale` in
                 // f32 overflowed to infinity for huge scales/positions, and
                 // sin(inf) = NaN poisoned the velocity permanently. Keeping
@@ -2249,15 +2467,15 @@ impl Operator {
                 p.velocity = Vec3::new(
                     clamp_f64_to_f32(
                         p.velocity.x as f64
-                            + dir.x as f64 * mask.x as f64 * speed as f64 * dt as f64,
+                            + dir.x as f64 * mask.x as f64 * speed_p as f64 * dt as f64,
                     ),
                     clamp_f64_to_f32(
                         p.velocity.y as f64
-                            + dir.y as f64 * mask.y as f64 * speed as f64 * dt as f64,
+                            + dir.y as f64 * mask.y as f64 * speed_p as f64 * dt as f64,
                     ),
                     clamp_f64_to_f32(
                         p.velocity.z as f64
-                            + dir.z as f64 * mask.z as f64 * speed as f64 * dt as f64,
+                            + dir.z as f64 * mask.z as f64 * speed_p as f64 * dt as f64,
                     ),
                 );
             }
@@ -2269,6 +2487,9 @@ impl Operator {
                 outer,
                 speed_inner,
                 speed_outer,
+                flags,
+                center_force,
+                ring,
             } => {
                 // Center and r_vec in f64 *before* widening: the f32 sums
                 // overflowed to infinity for huge control-point/offset
@@ -2291,9 +2512,28 @@ impl Operator {
                 let dist = (r64[0].powi(2) + r64[1].powi(2) + r64[2].powi(2))
                     .sqrt()
                     .max(0.001);
-                let t = ((dist - inner as f64) / (outer as f64 - inner as f64).max(0.001))
+                // `vortex_v2` falloff flags: m-dist floors the falloff
+                // distance at the inner radius; infinite continues past
+                // the outer radius with inverse-distance decay from the
+                // outer speed (continuous at the outer radius); a ring
+                // band peaks at the ring radius and fades over half the
+                // inner..outer span either side.
+                let eff_dist = if flags & 2 != 0 {
+                    dist.max(inner as f64)
+                } else {
+                    dist
+                };
+                let t = ((eff_dist - inner as f64) / (outer as f64 - inner as f64).max(0.001))
                     .clamp(0.0, 1.0) as f32;
-                let speed = lerp(speed_inner, speed_outer, t);
+                let mut speed = lerp(speed_inner, speed_outer, t);
+                if flags & 1 != 0 && eff_dist > outer as f64 && outer as f64 > 0.0 {
+                    speed = clamp_f64_to_f32(speed_outer as f64 * (outer as f64 / eff_dist));
+                }
+                if ring > 0.0 {
+                    let band = ((outer as f64 - inner as f64) * 0.5).max(1.0);
+                    let factor = (1.0 - (dist - ring as f64).abs() / band).clamp(0.0, 1.0);
+                    speed = clamp_f64_to_f32(speed as f64 * factor);
+                }
                 // Tangent in f64: cross + normalise without the f32 casts
                 // (the f32 unit/axis products are bounded, but a degenerate
                 // axis or a near-parallel unit must normalise exactly here
@@ -2314,15 +2554,21 @@ impl Operator {
                 } else {
                     Vec3::ZERO
                 };
+                // Tangential spin plus the `vortex_v2` centre force
+                // (radial pull along -unit; a negative force pushes out).
+                let cf = center_force as f64 * dt as f64;
                 p.velocity = Vec3::new(
                     clamp_f64_to_f32(
-                        p.velocity.x as f64 + tangent.x as f64 * speed as f64 * dt as f64,
+                        p.velocity.x as f64 + tangent.x as f64 * speed as f64 * dt as f64
+                            - unit64[0] * cf,
                     ),
                     clamp_f64_to_f32(
-                        p.velocity.y as f64 + tangent.y as f64 * speed as f64 * dt as f64,
+                        p.velocity.y as f64 + tangent.y as f64 * speed as f64 * dt as f64
+                            - unit64[1] * cf,
                     ),
                     clamp_f64_to_f32(
-                        p.velocity.z as f64 + tangent.z as f64 * speed as f64 * dt as f64,
+                        p.velocity.z as f64 + tangent.z as f64 * speed as f64 * dt as f64
+                            - unit64[2] * cf,
                     ),
                 );
             }
@@ -3093,6 +3339,9 @@ mod round13_tests {
             outer: 250.0,
             speed_inner: 100.0,
             speed_outer: 0.0,
+            flags: 0,
+            center_force: 0.0,
+            ring: 0.0,
         };
         let mut p = particle(Vec3::new(110.0, 10.0, 0.0));
         vortex.apply_with_center_offset(&mut p, 0.01, 0.0, 0.0, &cps, Vec3::new(100.0, 0.0, 0.0));

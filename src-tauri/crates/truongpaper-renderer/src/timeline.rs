@@ -257,13 +257,19 @@ impl Timeline {
                     end_key.back_x = -first.front_x;
                     end_key.back_y = -first.front_y;
                     end_key.back_enabled = first.front_enabled;
-                    match keys.last_mut() {
-                        Some(last) if last.frame == len => {
+                    // Every duplicate key sitting at the length takes the
+                    // end-key value (overwriting only the last left the
+                    // earlier duplicates holding stale values at the
+                    // wrap point, which sampling then picked up first).
+                    let mut replaced = false;
+                    for last in keys.iter_mut() {
+                        if last.frame == len {
                             *last = end_key;
+                            replaced = true;
                         }
-                        _ => {
-                            keys.push(end_key);
-                        }
+                    }
+                    if !replaced {
+                        keys.push(end_key);
                     }
                 }
             }

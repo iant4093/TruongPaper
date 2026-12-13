@@ -200,6 +200,9 @@ const LINUX_STATUS_NOTIFIER_DESKTOPS: &[&str] = &[
     // `GNOME` does not, so `ubuntu` is listed instead of `gnome`.
     "ubuntu", // Unity's panel is a StatusNotifier host by default.
     "unity",
+    // COSMIC's panel (`cosmic-panel`) ships the StatusNotifierWatcher host
+    // (`CosmicAppletStatusArea`) by default.
+    "cosmic",
 ];
 
 /// Verified compound session tokens, matched exactly. An open
@@ -212,11 +215,18 @@ const LINUX_STATUS_NOTIFIER_DESKTOPS: &[&str] = &[
 /// `plasmawayland`/`plasmax11` (Plasma's session files, both setting
 /// `XDG_CURRENT_DESKTOP=KDE` and running Plasma's SNI host), and
 /// `ubuntu-wayland` (Ubuntu's Wayland session, which enables the bundled
-/// AppIndicators extension like the X11 `ubuntu` session). Other hyphenated
+/// AppIndicators extension like the X11 `ubuntu` session), and
+/// `cosmic-wayland` (COSMIC's Wayland session name, running cosmic-panel's
+/// StatusNotifierWatcher like plain `COSMIC`). Other hyphenated
 /// forms — `ubuntu-gnome`, `kde-wayland` as a session-file name, XFCE
 /// variants — are not verified watcher-shipping session names and stay out.
-const LINUX_STATUS_NOTIFIER_COMPOUNDS: &[&str] =
-    &["kde-plasma", "plasmawayland", "plasmax11", "ubuntu-wayland"];
+const LINUX_STATUS_NOTIFIER_COMPOUNDS: &[&str] = &[
+    "kde-plasma",
+    "plasmawayland",
+    "plasmax11",
+    "ubuntu-wayland",
+    "cosmic-wayland",
+];
 
 /// Whether a `:`-separated desktop-session value names a desktop with a
 /// StatusNotifierWatcher host. Pure core of [`linux_status_notifier_likely_present`].
@@ -297,8 +307,10 @@ pub fn tray_reopenable() -> bool {
 /// the dialog (no join, no blocking show): parking it would deadlock against a main
 /// loop its own thread is blocking. Instead this spawns a dedicated dialog thread and
 /// returns immediately; `setup_app` early-returns `Ok(())` so Tauri proceeds into its
-/// event loop, which dispatches the queued show. The dialog thread sleeps a short
-/// grace so the queued show is presented, then exits the process with code 1.
+/// event loop, which dispatches the queued show. The dialog thread then exits the
+/// process driven by *presentation*, not a fixed timer from queueing: it queues a
+/// presentation marker ahead of the dialog show (see below), and only after that
+/// signal (bounded by a timeout cap) does a short grace run out and exit(1).
 fn startup_fail(app: &tauri::App, what: &str, err: impl std::fmt::Display) {
     tracing::error!("startup failed while {what}: {err}");
     eprintln!("TruongPaper could not start ({what}): {err}");
@@ -308,6 +320,18 @@ fn startup_fail(app: &tauri::App, what: &str, err: impl std::fmt::Display) {
     let spawned = std::thread::Builder::new()
         .name("truongpaper-startup-fail".into())
         .spawn(move || {
+            // Presentation signal, created in this dialog thread before the
+            // show: the marker below is queued on the main loop ahead of
+            // the plugin's own queueing, so its firing means the loop has
+            // dispatched everything queued up to the dialog show itself
+            // (presentation is the next dispatch); the show callback is a
+            // second sender, firing once the dialog has been presented and
+            // dismissed.
+            let (presented_tx, presented_rx) = std::sync::mpsc::channel::<()>();
+            let marker_tx = presented_tx.clone();
+            let _ = handle.run_on_main_thread(move || {
+                let _ = marker_tx.send(());
+            });
             {
                 use tauri_plugin_dialog::DialogExt;
                 // Non-blocking show: queues the dialog onto the main loop and
@@ -319,12 +343,40 @@ fn startup_fail(app: &tauri::App, what: &str, err: impl std::fmt::Display) {
                         "TruongPaper could not start because it could not {what}:\n\n{err}\n\nPlease free up space / check permissions for its data folder, then try again."
                     ))
                     .title("TruongPaper")
-                    .show(|_| {});
+                    .show(move |_| {
+                        let _ = presented_tx.send(());
+                    });
             }
-            // Short grace for the main loop to dispatch/present the queued
-            // dialog, then exit: startup failed critically, so the process
-            // must not linger in its half-initialized state.
-            std::thread::sleep(std::time::Duration::from_millis(2_000));
+            // Grace-exit driven by presentation: the grace clock starts at
+            // the presented signal, not at queueing — if the main loop has
+            // not presented the dialog when a fixed timer would have fired,
+            // keep waiting until presented or the cap expires, then exit.
+            // Startup failed critically, so the process must not linger in
+            // its half-initialized state past the cap either way.
+            const STARTUP_DIALOG_GRACE: std::time::Duration =
+                std::time::Duration::from_millis(2_000);
+            const STARTUP_DIALOG_PRESENTATION_CAP: std::time::Duration =
+                std::time::Duration::from_secs(30);
+            let queued_at = std::time::Instant::now();
+            let mut grace_deadline: Option<std::time::Instant> = None;
+            loop {
+                let now = std::time::Instant::now();
+                if grace_deadline.is_some_and(|deadline| now >= deadline) {
+                    break;
+                }
+                if now >= queued_at + STARTUP_DIALOG_PRESENTATION_CAP {
+                    break;
+                }
+                match presented_rx.recv_timeout(std::time::Duration::from_millis(50)) {
+                    Ok(()) => {
+                        if grace_deadline.is_none() {
+                            grace_deadline = Some(now + STARTUP_DIALOG_GRACE);
+                        }
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
             std::process::exit(1);
         });
     match spawned {
@@ -701,9 +753,17 @@ pub fn run() {
                 let preview = if matches!(ctx.webview_label(), "main" | "tray-popover") {
                     ctx.app_handle()
                         .try_state::<state::AppState>()
-                        .map(|state| wallpaper_preview::PreviewContext {
-                            db: state.db.clone(),
-                            cache_dir: state.app_data_dir.join("cache").join("wallpaper-previews"),
+                        .and_then(|state| {
+                            // Pinned canonical cache dir: a symlinked
+                            // `cache`/`wallpaper-previews` component
+                            // refuses (no context -> forbidden) instead
+                            // of redirecting generation/eviction outside.
+                            wallpaper_preview::preview_cache_dir(&state.app_data_dir).map(
+                                |cache_dir| wallpaper_preview::PreviewContext {
+                                    db: state.db.clone(),
+                                    cache_dir,
+                                },
+                            )
                         })
                 } else {
                     None
@@ -888,6 +948,8 @@ mod tests {
             "ubuntu:GNOME",
             "LXQt",
             "Unity",
+            "COSMIC",
+            "cosmic-wayland",
         ] {
             assert!(super::status_notifier_likely_present(yes), "{yes}");
         }

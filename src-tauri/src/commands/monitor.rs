@@ -1306,11 +1306,32 @@ fn hash_open_exe_inner(
             // landing during that companion pass would go unseen (the
             // exe comparison happened before it). Re-read the exe
             // content hash once more, after the companions, and require
-            // it to equal the first pass — the exe↔companions double
-            // equality is then closed on both sides.
+            // it to equal the first pass (the final companion pass
+            // after this one, below, closes the other order).
             let mut confirm_file = open_exe_no_follow(&canon)?;
             let confirm_hex = sha256_reader(&mut confirm_file)?;
             if confirm_hex != hex {
+                continue;
+            }
+            // Final companion pass after the final exe re-read: a
+            // companion swapped during the long confirm exe hash above
+            // would otherwise return a trusted fingerprint while the
+            // spawn loads the replacement. Re-enumerate and re-hash the
+            // companions once more — after the exe — and require the
+            // same set and segment, closing the exe↔companions double
+            // equality on both orders (exe→companions→exe→companions).
+            let confirm_candidates = companion_candidates(&canon, install_root)?;
+            let confirm_companions =
+                companion_library_fingerprints(&canon, &confirm_candidates, identity.len)?;
+            let confirm_segment = confirm_companions
+                .iter()
+                .map(|(name, hash)| format!("{}={hash}", escape_fingerprint_name(name)))
+                .collect::<Vec<_>>()
+                .join(",");
+            if confirm_segment != verify_segment
+                || companion_listing_key(&confirm_candidates)
+                    != companion_listing_key(&verify_candidates)
+            {
                 continue;
             }
         }
@@ -1453,6 +1474,21 @@ fn is_executable_companion_name(name: &str) -> bool {
         || lower.ends_with(".wsc")
         || lower.ends_with(".hta")
         || lower.ends_with(".msc")
+        // Windows shell/launch artefacts a sibling process can hand to
+        // the shell by path: shortcuts (`.lnk`), URL files (`.url`),
+        // registry scripts (`.reg`), installer/setup descriptions
+        // (`.inf`), Explorer search connectors (`.scf`), DOS programs
+        // (`.pif`) and ClickOnce deployment manifests
+        // (`.application`/`.appref-ms`) — each names a target the shell
+        // then launches, so the file text itself is fingerprint-bound.
+        || lower.ends_with(".lnk")
+        || lower.ends_with(".url")
+        || lower.ends_with(".reg")
+        || lower.ends_with(".inf")
+        || lower.ends_with(".scf")
+        || lower.ends_with(".pif")
+        || lower.ends_with(".application")
+        || lower.ends_with(".appref-ms")
         || lower.ends_with(".deps.json")
         || lower.ends_with(".runtimeconfig.json")
         || lower.ends_with(".runtimeconfig.dev.json")
@@ -1470,6 +1506,11 @@ fn is_executable_companion_name(name: &str) -> bool {
         || lower.ends_with(".sh")
         || lower.ends_with(".bash")
         || lower.ends_with(".zsh")
+        // The other shells a host can be handed by path.
+        || lower.ends_with(".ksh")
+        || lower.ends_with(".csh")
+        || lower.ends_with(".tcsh")
+        || lower.ends_with(".fish")
         // AutoHotkey / AutoIt scripts an interpreter host loads by path.
         || lower.ends_with(".ahk")
         || lower.ends_with(".au3")
@@ -1512,10 +1553,33 @@ fn is_executable_companion_name(name: &str) -> bool {
         || lower.ends_with(".rpy")
         || lower.ends_with(".rpyc")
         || lower.ends_with(".rpa")
+        // Ren'Py translated-message sources (`.rpym`) and their compiled
+        // form (`.rpymc`): the engine loads these by path likewise.
+        || lower.ends_with(".rpym")
+        || lower.ends_with(".rpymc")
         // ZIP archives: a host handed a sibling archive by path can
         // load/extract code from it, and renamed archives still carry
         // the `PK` magic probed in `bytes_have_loadable_magic`.
         || lower.ends_with(".zip")
+        // Other archive containers a host/tool can extract and load code
+        // from by path (their magics are probed in
+        // `bytes_have_loadable_magic`; `.tgz` is also subsumed by `.gz`
+        // but listed for completeness).
+        || lower.ends_with(".rar")
+        || lower.ends_with(".tar")
+        || lower.ends_with(".tgz")
+        || lower.ends_with(".gz")
+        || lower.ends_with(".xz")
+        || lower.ends_with(".bz2")
+        || lower.ends_with(".zst")
+        || lower.ends_with(".lz4")
+        || lower.ends_with(".wim")
+        || lower.ends_with(".esd")
+        // Game archives: Valve Pak (`.vpk`, `PACK` magic) and Bethesda
+        // Softworks archives (`.bsa`, `BSA` magic) — the engine loads
+        // packaged code/data from these beside the executable.
+        || lower.ends_with(".vpk")
+        || lower.ends_with(".bsa")
         // 7z / CAB installer archives (their magics are probed in
         // `bytes_have_loadable_magic`) and MSI packages. MSI binds by
         // extension only: its OLE compound magic (`D0CF11E0`) is
@@ -1535,6 +1599,14 @@ fn is_executable_companion_name(name: &str) -> bool {
         || lower.ends_with(".gdextension")
         || lower.ends_with(".gd")
         || lower.ends_with(".gdc")
+        // Godot scene/resource files: text scenes/resources (`.tscn`/
+        // `.tres`, `[gd_scene`/`[gd_resource` magics) and their binary
+        // forms (`.scn`/`.res`, `RSCC`/`RSRC` magics) — the engine loads
+        // these by path, scripts included.
+        || lower.ends_with(".tscn")
+        || lower.ends_with(".tres")
+        || lower.ends_with(".scn")
+        || lower.ends_with(".res")
         // Qt QML sources, their qmlcache compiled form (`.qmlc`,
         // `.jsc` QML bytecode cache), loaded by the Qt runtime by path.
         || lower.ends_with(".qml")
@@ -1550,6 +1622,11 @@ fn is_executable_companion_name(name: &str) -> bool {
         // redirects Qt plugin/import paths, so its text is bound.
         // Exact basename only, like `package.json` above.
         || lower == "qt.conf"
+        // Python virtualenv configuration: `pyvenv.cfg` beside the
+        // executable can point a Python host at a different home/lib
+        // tree (its `home` key), redirecting imports — exact basename
+        // only, like `package.json`/`qt.conf` above.
+        || lower == "pyvenv.cfg"
 }
 
 /// The file name a symlink at `path` resolves to (its canonical target's
@@ -1629,10 +1706,47 @@ fn bytes_have_loadable_magic(bytes: &[u8]) -> bool {
     if bytes.starts_with(&[0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c]) || bytes.starts_with(b"MSCF") {
         return true;
     }
+    // Archive containers extractable/loadable by path regardless of
+    // name: RAR (`Rar!\x1a\x07`, v4/v5), gzip (`\x1f\x8b`, also `.tgz`),
+    // xz (`\xfd7zXZ\0`), bzip2 (`BZh[1-9]`), zstd, LZ4 frame, and
+    // WIM/ESD (`MSWIM\0\0\0`).
+    if bytes.starts_with(b"Rar!\x1a\x07")
+        || bytes.starts_with(&[0x1f, 0x8b])
+        || bytes.starts_with(&[0xfd, b'7', b'z', b'X', b'Z', 0x00])
+        || (bytes.len() >= 4 && bytes.starts_with(b"BZh") && matches!(bytes[3], b'1'..=b'9'))
+        || bytes.starts_with(&[0x28, 0xb5, 0x2f, 0xfd])
+        || bytes.starts_with(&[0x04, 0x22, 0x4d, 0x18])
+        || bytes.starts_with(b"MSWIM\0\0\0")
+    {
+        return true;
+    }
+    // tar (ustar): the `ustar` magic sits at offset 257 in the 512-byte
+    // header block — the caller's probe window is widened to a full
+    // header block for this check (see `file_has_loadable_magic`).
+    if bytes.get(257..262).is_some_and(|magic| magic == b"ustar") {
+        return true;
+    }
+    // Game archives regardless of name: Valve Pak (`PACK`) and Bethesda
+    // Softworks archives (`BSA`).
+    if bytes.starts_with(b"PACK") || bytes.starts_with(b"BSA") {
+        return true;
+    }
+    // Godot binary scenes/resources (`RSCC` compressed / `RSRC` plain
+    // resource headers) regardless of name; the text forms
+    // (`[gd_scene`/`[gd_resource`) likewise.
+    if bytes.starts_with(b"RSCC")
+        || bytes.starts_with(b"RSRC")
+        || bytes.starts_with(b"[gd_scene")
+        || bytes.starts_with(b"[gd_resource")
+    {
+        return true;
+    }
     bytes.starts_with(b"MZ")
 }
 
-/// Reads just enough of `path` to classify it by magic bytes. Only regular
+/// Reads just enough of `path` to classify it by magic bytes (a 512-byte
+/// probe window — a full tar header block, so the `ustar` magic at
+/// offset 257 is in window; smaller files just EOF early). Only regular
 /// files (per a fresh metadata stat, so a FIFO/device swapped onto the
 /// path cannot block the probe) are opened, and classification failure
 /// (unreadable, vanished) reads as "not loadable": hash time binds any
@@ -1671,7 +1785,7 @@ fn file_has_loadable_magic(path: &Path) -> bool {
         if !meta.is_file() || meta.len() == 0 {
             return false;
         }
-        let mut buf = [0u8; 64];
+        let mut buf = [0u8; 512];
         let mut filled = 0usize;
         while filled < buf.len() {
             match file.read(&mut buf[filled..]) {
@@ -1708,7 +1822,7 @@ fn file_has_loadable_magic(path: &Path) -> bool {
         if !file.metadata().is_ok_and(|m| m.is_file() && m.len() > 0) {
             return false;
         }
-        let mut buf = [0u8; 64];
+        let mut buf = [0u8; 512];
         let mut filled = 0usize;
         while filled < buf.len() {
             match file.read(&mut buf[filled..]) {
@@ -1730,7 +1844,7 @@ fn file_has_loadable_magic(path: &Path) -> bool {
         let Ok(mut file) = std::fs::File::open(path) else {
             return false;
         };
-        let mut buf = [0u8; 64];
+        let mut buf = [0u8; 512];
         let mut filled = 0usize;
         while filled < buf.len() {
             match file.read(&mut buf[filled..]) {
@@ -5052,7 +5166,7 @@ mod tests {
         // probing cannot see text/archive payloads).
         for ext in [
             "asar", "jar", "wasm", "pyc", "py", "lua", "tcl", "ahk", "au3", "rb", "pl", "php",
-            "sh", "bash", "zsh", "pck", "pak", "win", "pm", "luac",
+            "sh", "bash", "zsh", "ksh", "csh", "tcsh", "fish", "pck", "pak", "win", "pm", "luac",
         ] {
             assert!(
                 is_executable_companion_name(&format!("helper.{ext}")),
@@ -5104,6 +5218,32 @@ mod tests {
             "jsc",
             "mtsx",
             "ctsx",
+            "rar",
+            "tar",
+            "tgz",
+            "gz",
+            "xz",
+            "bz2",
+            "zst",
+            "lz4",
+            "wim",
+            "esd",
+            "vpk",
+            "bsa",
+            "rpym",
+            "rpymc",
+            "tscn",
+            "tres",
+            "scn",
+            "res",
+            "lnk",
+            "url",
+            "reg",
+            "inf",
+            "scf",
+            "pif",
+            "application",
+            "appref-ms",
         ] {
             assert!(
                 is_executable_companion_name(&format!("helper.{ext}")),
@@ -5120,6 +5260,12 @@ mod tests {
         assert!(!is_executable_companion_name("xqt.conf"));
         assert!(!is_executable_companion_name("qt.conf.bak"));
         assert!(!is_executable_companion_name("other.conf"));
+        // `pyvenv.cfg` binds by exact basename only.
+        assert!(is_executable_companion_name("pyvenv.cfg"));
+        assert!(is_executable_companion_name("PYVENV.CFG"));
+        assert!(!is_executable_companion_name("xpyvenv.cfg"));
+        assert!(!is_executable_companion_name("pyvenv.cfg.bak"));
+        assert!(!is_executable_companion_name("other.cfg"));
     }
 
     #[test]
@@ -5133,6 +5279,33 @@ mod tests {
             0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c, 0, 0
         ]));
         assert!(bytes_have_loadable_magic(b"MSCF\0\0\0\0"));
+        // Archive magics bind regardless of name.
+        assert!(bytes_have_loadable_magic(b"Rar!\x1a\x07\x00rest"));
+        assert!(bytes_have_loadable_magic(b"Rar!\x1a\x07\x01\x00rest"));
+        assert!(bytes_have_loadable_magic(&[0x1f, 0x8b, 0x08, 0x00]));
+        assert!(bytes_have_loadable_magic(&[
+            0xfd, b'7', b'z', b'X', b'Z', 0x00
+        ]));
+        assert!(bytes_have_loadable_magic(b"BZh9rest"));
+        assert!(!bytes_have_loadable_magic(b"BZh0rest"));
+        assert!(bytes_have_loadable_magic(&[0x28, 0xb5, 0x2f, 0xfd]));
+        assert!(bytes_have_loadable_magic(&[0x04, 0x22, 0x4d, 0x18]));
+        assert!(bytes_have_loadable_magic(b"MSWIM\0\0\0rest"));
+        // tar: ustar at offset 257 within a 512-byte header block.
+        let mut tar = vec![0u8; 512];
+        tar[257..262].copy_from_slice(b"ustar");
+        assert!(bytes_have_loadable_magic(&tar));
+        assert!(!bytes_have_loadable_magic(&vec![0u8; 512]));
+        // Game archive magics.
+        assert!(bytes_have_loadable_magic(b"PACKrest"));
+        assert!(bytes_have_loadable_magic(b"BSA\x03\x00\x00\x00rest"));
+        // Godot text/binary resource magics.
+        assert!(bytes_have_loadable_magic(b"[gd_scene load_steps=1]"));
+        assert!(bytes_have_loadable_magic(
+            b"[gd_resource type=\"Resource\"]"
+        ));
+        assert!(bytes_have_loadable_magic(b"RSCCrest"));
+        assert!(bytes_have_loadable_magic(b"RSRCrest"));
         // MSI's OLE compound magic alone does not bind: too widely shared.
         assert!(!bytes_have_loadable_magic(&[
             0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1

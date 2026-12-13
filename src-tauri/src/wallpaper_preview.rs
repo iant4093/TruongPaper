@@ -65,6 +65,79 @@ pub struct PreviewContext {
     pub cache_dir: PathBuf,
 }
 
+/// The pinned canonical wallpaper-preview cache dir for `app_data_dir`
+/// (`<app_data>/cache/wallpaper-previews`), or `None` when it cannot be
+/// confined (see [`pinned_preview_cache_dir`]). `lib.rs` constructs the
+/// serve context through here so a symlinked cache component never
+/// redirects generation/rename/serve/eviction outside the app cache.
+pub fn preview_cache_dir(app_data_dir: &Path) -> Option<PathBuf> {
+    pinned_preview_cache_dir(&app_data_dir.join("cache").join("wallpaper-previews"))
+}
+
+/// The canonical cache root for a lexical `cache_dir`, pinned like
+/// `photo_caption`'s photos root: the anchor (the app-data dir for the
+/// `cache/wallpaper-previews` layout, else the cache dir's parent) is
+/// canonicalized — the trusted creation path — then each remaining
+/// component is walked with `symlink_metadata` and *refused* if it is a
+/// symlink or not a directory. Missing components are created under the
+/// canonical anchor (fixing the not-yet-created layout), never through
+/// a symlinked path. A symlinked cache dir therefore refuses (`None`)
+/// instead of redirecting writes/renames/eviction into its target.
+fn pinned_preview_cache_dir(cache_dir: &Path) -> Option<PathBuf> {
+    let Some(file_name) = cache_dir
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+    else {
+        return std::fs::canonicalize(cache_dir).ok();
+    };
+    let parent = cache_dir.parent()?;
+    let (anchor, components): (&Path, Vec<String>) = if file_name == "wallpaper-previews"
+        && parent.file_name().is_some_and(|name| name == "cache")
+    {
+        (
+            parent.parent()?,
+            vec!["cache".to_string(), "wallpaper-previews".to_string()],
+        )
+    } else {
+        (parent, vec![file_name])
+    };
+    let anchor_for_canon = if anchor.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        anchor
+    };
+    let mut current = std::fs::canonicalize(anchor_for_canon).ok()?;
+    for component in &components {
+        let next = current.join(component);
+        match std::fs::symlink_metadata(&next) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return None;
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                // Create the missing component under the canonical
+                // anchor, then verify it is a real directory (a raced
+                // symlink swap fails the create and the re-stat).
+                if std::fs::create_dir(&next).is_err() {
+                    let meta = std::fs::symlink_metadata(&next).ok()?;
+                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                        return None;
+                    }
+                } else {
+                    let meta = std::fs::symlink_metadata(&next).ok()?;
+                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                        return None;
+                    }
+                }
+            }
+            Err(_) => return None,
+        }
+        current = next;
+    }
+    Some(current)
+}
+
 pub async fn serve(ctx: Option<PreviewContext>, request: Request<Vec<u8>>) -> Response<Vec<u8>> {
     let Some(ctx) = ctx else {
         return empty(StatusCode::FORBIDDEN);
@@ -277,6 +350,13 @@ async fn load(
     install_dir: &Path,
     preview: &Path,
 ) -> anyhow::Result<LoadedPreview> {
+    // Pin the cache root before any serve/generate/rename/evict use: a
+    // symlinked cache component refuses here instead of redirecting
+    // cache reads, writes and eviction deletions into its target.
+    let pinned_cache_dir = pinned_preview_cache_dir(cache_dir).ok_or_else(|| {
+        anyhow::anyhow!("wallpaper preview cache directory is not confined to the app cache")
+    })?;
+    let cache_dir: &Path = &pinned_cache_dir;
     let root = tokio::fs::canonicalize(install_dir).await?;
     let source = tokio::fs::canonicalize(preview).await?;
     anyhow::ensure!(
@@ -328,12 +408,12 @@ async fn load(
     // fingerprint (path + size + mtime + content hash) is the freshness test itself, so a
     // future-dated source hits its cache file like any other.
     let cached = cache_file(cache_dir, &format!("{id}\0{fingerprint}"));
-    if let Some(bytes) = fresh(&cached).await {
+    if let Some(bytes) = fresh(&cached, cache_dir).await {
         return Ok(LoadedPreview { bytes, etag });
     }
     // One decode at a time keeps a burst of new tiles from spiking memory.
     let _one = GENERATE.lock().await;
-    if let Some(bytes) = fresh(&cached).await {
+    if let Some(bytes) = fresh(&cached, cache_dir).await {
         return Ok(LoadedPreview { bytes, etag });
     }
     // A source that just failed to decode (corrupt/undecodable) is not re-decoded on
@@ -356,6 +436,17 @@ async fn load(
         .try_into_std()
         .map_err(|_| anyhow::anyhow!("preview source file is busy"))?;
     let generated = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<u8>> {
+        // Re-pin inside the writer: a cache component swapped for a
+        // symlink between the load-start pin and this write (decode /
+        // lock wait) must refuse here, not redirect the create/rename/
+        // evict below into the symlink target.
+        let pinned_cache = pinned_preview_cache_dir(&cache_dir).ok_or_else(|| {
+            anyhow::anyhow!("wallpaper preview cache directory is not confined to the app cache")
+        })?;
+        anyhow::ensure!(
+            pinned_cache == cache_dir,
+            "wallpaper preview cache directory changed while generating"
+        );
         let bytes = encode_from_open_file(
             std_file,
             &source,
@@ -364,7 +455,7 @@ async fn load(
             expected_inode,
             expected_ctime,
         )?;
-        std::fs::create_dir_all(&cache_dir)?;
+        std::fs::create_dir_all(&pinned_cache)?;
         let temp = written.with_extension("part");
         // Exclusive create (`create_new` = O_EXCL/CREATE_NEW): a pre-planted
         // symlink at the predictable `.part` path is refused instead of
@@ -400,7 +491,7 @@ async fn load(
             let _ = std::fs::remove_file(&temp);
             return Err(anyhow::anyhow!("could not cache wallpaper preview: {err}"));
         }
-        evict_cache_dir(&cache_dir, &written);
+        evict_cache_dir(&pinned_cache, &written);
         Ok(bytes)
     })
     .await;
@@ -429,7 +520,14 @@ async fn load(
 /// pair a swap could split), reads are capped at bound + 1 so a file that
 /// grows after the check is refused, not read whole, and multi-link cache
 /// files (a planted hard link naming an outside file) miss.
-async fn fresh(path: &Path) -> Option<Vec<u8>> {
+async fn fresh(path: &Path, cache_dir: &Path) -> Option<Vec<u8>> {
+    // The pinned cache root must still pin to itself: a cache component
+    // swapped for a symlink after the load-start pin resolves the
+    // canonical parent below into the target (which a parent-only
+    // confinement would happily serve from), so re-pin and miss.
+    if pinned_preview_cache_dir(cache_dir).as_deref() != Some(cache_dir) {
+        return None;
+    }
     // Open no-follow on the canonical path, confined to its canonical
     // parent: a planted symlink at the cache name resolves outside the
     // cache dir and misses instead of being followed and served.
@@ -441,6 +539,18 @@ async fn fresh(path: &Path) -> Option<Vec<u8>> {
     // a sibling file would otherwise pass a parent-only check and serve
     // the sibling's bytes as this fingerprint's preview.
     if canon != parent_canon.join(path.file_name()?) {
+        return None;
+    }
+    // The canonical parent must be the pinned cache dir itself (exact,
+    // or case-insensitively on Windows where canonicalization may
+    // respell a component's case): serving from any other resolved
+    // parent (a swapped-in symlink component's target) misses.
+    let parent_is_pinned = parent_canon == cache_dir
+        || (cfg!(windows)
+            && parent_canon
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&cache_dir.to_string_lossy()));
+    if !parent_is_pinned {
         return None;
     }
     let file = tokio::fs::File::from_std(crate::photo_preview::open_no_follow_sync(&canon).ok()?);
@@ -634,13 +744,29 @@ fn evict_cache_dir(cache_dir: &Path, keep: &Path) {
 }
 
 fn evict_cache_dir_with_limits(cache_dir: &Path, keep: &Path, max_bytes: u64, max_files: usize) {
+    // Confine eviction to the pinned canonical cache dir: a symlinked
+    // cache component refuses here (deleting nothing) instead of
+    // sweeping the symlink target's `*.jpg`/`*.part` files.
+    let Some(pinned) = pinned_preview_cache_dir(cache_dir) else {
+        return;
+    };
+    // Normalize `keep` into the pinned spelling (it may arrive under
+    // the lexical cache dir) so the just-written preview is protected.
+    let keep_pinned: PathBuf = match (keep.parent(), keep.file_name()) {
+        (Some(parent), Some(name))
+            if std::fs::canonicalize(parent).ok().as_ref() == Some(&pinned) =>
+        {
+            pinned.join(name)
+        }
+        _ => keep.to_path_buf(),
+    };
     let mut entries = Vec::new();
-    let Ok(read_dir) = std::fs::read_dir(cache_dir) else {
+    let Ok(read_dir) = std::fs::read_dir(&pinned) else {
         return;
     };
     for entry in read_dir.flatten() {
         let path = entry.path();
-        if path.extension().is_some_and(|e| e == "part") && path != keep {
+        if path.extension().is_some_and(|e| e == "part") && path != keep_pinned {
             let _ = std::fs::remove_file(&path);
             continue;
         }
@@ -653,8 +779,16 @@ fn evict_cache_dir_with_limits(cache_dir: &Path, keep: &Path, max_bytes: u64, ma
             }
         }
     }
-    for path in plan_evictions(&entries, max_bytes, max_files, keep) {
-        let _ = std::fs::remove_file(path);
+    for path in plan_evictions(&entries, max_bytes, max_files, &keep_pinned) {
+        // Belt-and-braces: only direct-child regular files of the pinned
+        // dir are ever removed (entries come from `read_dir(pinned)`,
+        // and a swap since the listing fails the re-stat).
+        let confined = path.parent() == Some(pinned.as_path())
+            && std::fs::symlink_metadata(&path)
+                .is_ok_and(|meta| meta.is_file() && !meta.file_type().is_symlink());
+        if confined {
+            let _ = std::fs::remove_file(path);
+        }
     }
 }
 
@@ -901,6 +1035,50 @@ mod tests {
             "bounded to the byte limit, got {remaining} files"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preview_cache_dir_pins_canonical_root_and_refuses_symlinks() {
+        let base =
+            std::env::temp_dir().join(format!("tp-wallpaper-preview-pin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let app = base.join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        // Missing layout is created under the canonical anchor.
+        let pinned = preview_cache_dir(&app).expect("pinned cache dir");
+        assert!(pinned.is_dir());
+        assert!(pinned.ends_with(Path::new("cache").join("wallpaper-previews")));
+        assert_eq!(
+            pinned,
+            std::fs::canonicalize(&app)
+                .unwrap()
+                .join("cache")
+                .join("wallpaper-previews")
+        );
+        // A symlinked `wallpaper-previews` component refuses, and
+        // eviction through it deletes nothing in the target.
+        let victim = base.join("victim");
+        std::fs::create_dir_all(&victim).unwrap();
+        std::fs::write(victim.join("keep.jpg"), b"keep").unwrap();
+        std::fs::write(victim.join("stale.part"), b"stale").unwrap();
+        let app2 = base.join("app2");
+        std::fs::create_dir_all(app2.join("cache")).unwrap();
+        std::os::unix::fs::symlink(&victim, app2.join("cache/wallpaper-previews")).unwrap();
+        assert!(preview_cache_dir(&app2).is_none());
+        evict_cache_dir_with_limits(
+            &app2.join("cache/wallpaper-previews"),
+            &victim.join("keep.jpg"),
+            0,
+            0,
+        );
+        assert!(victim.join("keep.jpg").is_file(), "victim jpg untouched");
+        assert!(victim.join("stale.part").is_file(), "victim part untouched");
+        // A directly symlinked cache dir also refuses.
+        let link = base.join("cache-link");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        assert!(pinned_preview_cache_dir(&link).is_none());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

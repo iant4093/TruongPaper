@@ -956,12 +956,22 @@ globalThis.__WEColor = {
         }
         return false;
     };
-    const jsonValueDepthReject = (root, replacer) => {
-        let allowed = null;
-        if (__arrIsArray(replacer)) {
-            allowed = new __Set();
-            for (const k of replacer) __setAdd(allowed, typeof k === 'string' ? k : __StringFn(k));
-        }
+    // Round-36 #5: a replacer ARRAY of ~100k unique keys made the native
+    // key filter a linear scan per visited key in C, and a sparse array
+    // value made the native serializer loop over its full (fake) length
+    // emitting nulls — neither polls the interrupt handler. The wrapper
+    // below single-reads the replacer length (cap 8192), materializes a
+    // pinned copy (each element read once, by index) for the delegation,
+    // and this prescan sums every visited frame's contribution — an
+    // array frame contributes its full length (holes included), any
+    // other frame its own-key count — rejecting past 1<<20 total BEFORE
+    // delegating. A BigInt array length (only reachable through a Proxy
+    // `get` trap on an array) skips the prescan: the native LengthOfArrayLike
+    // TypeError is preserved by delegating untouched.
+    const MAX_JSON_REPLACER_LEN36 = 8192;
+    const MAX_JSON_VISITED36 = 1 << 20;
+    const jsonValueDepthReject = (root, allowed) => {
+        let __visited36 = 0;
         const ancestors = new __Set();
         const isObj = (v) => v !== null && (typeof v === 'object' || typeof v === 'function');
         if (!isObj(root)) return false;
@@ -971,6 +981,16 @@ globalThis.__WEColor = {
             const frame = stack[stack.length - 1];
             if (frame.keys === null) {
                 try { frame.keys = __objKeys(frame.v); } catch { frame.keys = []; }
+                let __contrib36 = frame.keys.length;
+                if (__arrIsArray(frame.v)) {
+                    const __rawArrLen36 = frame.v.length;
+                    if (typeof __rawArrLen36 !== 'bigint') {
+                        const __arrLenNum36 = __NumberFn(__rawArrLen36);
+                        __contrib36 = __arrLenNum36 > 0 ? __arrLenNum36 : 0;
+                    }
+                }
+                __visited36 += __contrib36;
+                if (__visited36 > MAX_JSON_VISITED36) throw new RangeError('JSON.stringify: value too large');
             }
             if (frame.idx >= frame.keys.length) {
                 __setDelete(ancestors, frame.v);
@@ -999,8 +1019,41 @@ globalThis.__WEColor = {
     });
     __objDefineProperty(JSON, 'stringify', {
         value: function (value, replacer, space) {
-            if (jsonValueDepthReject(value, replacer)) throw new RangeError('JSON.stringify: nesting too deep');
-            return __applyVia(__origJSONStringify, JSON, [value, replacer, space]);
+            // Round-36 #5: single-read the replacer array length and cap
+            // it before anything iterates it; materialize a pinned copy
+            // (elements read once by index, holes preserved as reads of
+            // undefined) and build the prescan allow-set from those same
+            // single reads, so neither a flipping length nor a flipping
+            // element getter can feed the native linear key filter more
+            // entries than were measured. A BigInt length skips both the
+            // cap and the prescan (native TypeError preserved).
+            let __pinnedReplacer36 = replacer;
+            let __allowed36 = null;
+            let __skipScan36 = false;
+            if (__arrIsArray(replacer)) {
+                const __rawReplacerLen36 = replacer.length;
+                if (typeof __rawReplacerLen36 === 'bigint') {
+                    __skipScan36 = true;
+                } else {
+                    const __replacerLenNum36 = __NumberFn(__rawReplacerLen36);
+                    if (__replacerLenNum36 > MAX_JSON_REPLACER_LEN36) throw new RangeError('JSON.stringify: replacer too large');
+                    const __replacerLen36 = __replacerLenNum36 > 0 ? __MathFloor(__replacerLenNum36) : 0;
+                    __allowed36 = new __Set();
+                    __pinnedReplacer36 = [];
+                    for (let __ri36 = 0; __ri36 < __replacerLen36; __ri36++) {
+                        const __rel36 = replacer[__ri36];
+                        __pinnedReplacer36.push(__rel36);
+                        // Spec property-list membership: only String,
+                        // Number and BigInt elements are converted and
+                        // consulted by the native filter; every other
+                        // element type is ignored without conversion.
+                        if (typeof __rel36 === 'string') __setAdd(__allowed36, __rel36);
+                        else if (typeof __rel36 === 'number' || typeof __rel36 === 'bigint') __setAdd(__allowed36, __StringFn(__rel36));
+                    }
+                }
+            }
+            if (!__skipScan36 && jsonValueDepthReject(value, __allowed36)) throw new RangeError('JSON.stringify: nesting too deep');
+            return __applyVia(__origJSONStringify, JSON, [value, __pinnedReplacer36, space]);
         },
         writable: true, configurable: true, enumerable: false,
     });
@@ -2109,7 +2162,26 @@ globalThis.__WEColor = {
         if (nargs === 2) {
             wrapper = speciesSym
                 ? function (a, b) { const g = __reGuardSpecies(this, a); return __callVia(orig, g[1], [g[0], b]); }
-                : function (a, b) { return __callVia(orig, this, [__reGuard(this, a), b]); };
+                : sym === Symbol.replace
+                    // Round-36 #6: a non-callable replacement is converted
+                    // to its primitive string exactly once HERE (after
+                    // __reGuard has converted/measured the subject, the
+                    // native @@replace order) and capped at the string
+                    // input cap before the native per-match substitution
+                    // loop can copy it once per match. Callable
+                    // replacements pass through: their per-match results
+                    // are produced by pollable JS and the subject is
+                    // already capped.
+                    ? function (a, b) {
+                        const subj36 = __reGuard(this, a);
+                        let repl36 = b;
+                        if (typeof repl36 !== 'function') {
+                            repl36 = __reToStringOnce(repl36);
+                            if (repl36.length > MAX_REGEXP_INPUT_CHARS) throw new RangeError('Replacement string too large');
+                        }
+                        return __callVia(orig, this, [subj36, repl36]);
+                    }
+                    : function (a, b) { return __callVia(orig, this, [__reGuard(this, a), b]); };
         } else {
             wrapper = speciesSym
                 ? function (a) { const g = __reGuardSpecies(this, a); return __callVia(orig, g[1], [g[0]]); }
@@ -2579,6 +2651,330 @@ globalThis.__WEColor = {
         try { __objDefineProperty(__ArrayFromWrapper34, 'length', { value: __origArrayFrom34.length }); } catch {}
         try { __objDefineProperty(__Arr, 'from', { value: __ArrayFromWrapper34, writable: true, configurable: true, enumerable: false }); } catch {}
     }
+    // Round-36 #7: %TypedArray% constructors, their inherited `from`,
+    // and `set` ran unwrapped natively: `Uint8Array.from({length:
+    // 2^32-1})` / `new Uint8Array(fakeArrayLike)` looped over a fake
+    // length in C, an iterable argument was consumed unbounded, and
+    // `set` copied from an over-cap typed/array-like source, none of
+    // it polled by the interrupt handler. Each typed constructor is
+    // now replaced (identity preserved exactly like the Map/Set
+    // wrappers: the wrapper prototype IS the original prototype, its
+    // [[Prototype]] is %TypedArray% so the inherited wrapped `from`
+    // and species getter resolve on it, statics are copied, the
+    // original prototype constructor slot is repointed, and plain
+    // calls delegate so the native missing-new TypeError fires).
+    // Construction dispatch mirrors spec order with single reads: a
+    // genuine typed-array source (internal length getter only) is
+    // capped at 1<<20 then delegated untouched; an ArrayBuffer /
+    // SharedArrayBuffer source delegates untouched (view creation
+    // copies nothing); a DataView falls through to the object paths;
+    // an iterator argument is consumed through the round-34 counting
+    // iterable (huge genuine-array/string/typed iterators rejected by
+    // length up front); otherwise the array-like length is read once,
+    // capped, and pinned (iterator + length accessor/object-valued
+    // descriptors pinned to the measured values, Proxy surrogate or
+    // bounded materialization when pinning is impossible) so a
+    // flipping getter cannot feed native a second, unmeasured length
+    // or iterator. `from` gets the same iterator counting and the
+    // same single-read capped/pinned array-like path, with mapFn
+    // semantics staying native through the delegation. `set` first
+    // validates the receiver via the internal length getter (a
+    // non-typed receiver delegates for the native TypeError before
+    // any conversion), converts its offset once in spec order (a
+    // negative offset delegates for the native RangeError before the
+    // source is touched), then caps a typed-array source by its
+    // internal length or an array-like source by its single-read
+    // length (pinned as above) before delegating; `set` never
+    // consumes an iterator (spec sources are typed arrays or
+    // array-likes), so no iterator is read there at all.
+    {
+        const __setProtoOf36 = Object.setPrototypeOf;
+        const __ProxyCtor36 = typeof Proxy === 'function' ? Proxy : undefined;
+        const __ReflectGet36 = Reflect.get;
+        const __arrayIsView36 = (() => { try { return ArrayBuffer.isView; } catch { return undefined; } })();
+        const __typedCtorList36 = [];
+        for (const __tn36 of ['Int8Array', 'Uint8Array', 'Uint8ClampedArray', 'Int16Array', 'Uint16Array', 'Int32Array', 'Uint32Array', 'Float32Array', 'Float64Array', 'BigInt64Array', 'BigUint64Array', 'Float16Array']) {
+            try { const __tc36 = globalThis[__tn36]; if (typeof __tc36 === 'function') __typedCtorList36.push([__tn36, __tc36]); } catch {}
+        }
+        const __taCtor36 = __typedCtorList36.length > 0 ? (() => { try { return __objGetPrototypeOf(__typedCtorList36[0][1]); } catch { return undefined; } })() : undefined;
+        const __taProto36 = __taCtor36 ? __taCtor36.prototype : undefined;
+        const __getterOf36 = (protoObj, prop) => { try { const d = protoObj ? __objGetOwnPropertyDescriptor(protoObj, prop) : undefined; return d ? d.get : undefined; } catch { return undefined; } };
+        const __taLengthGet36 = __getterOf36(__taProto36, 'length');
+        const __abByteLengthGet36 = __getterOf36(globalThis.ArrayBuffer ? globalThis.ArrayBuffer.prototype : undefined, 'byteLength');
+        const __sabByteLengthGet36 = __getterOf36(globalThis.SharedArrayBuffer ? globalThis.SharedArrayBuffer.prototype : undefined, 'byteLength');
+        const __dvByteLengthGet36 = __getterOf36(globalThis.DataView ? globalThis.DataView.prototype : undefined, 'byteLength');
+        const __taDesc36 = (obj, prop) => {
+            try {
+                let o = obj;
+                while (o !== null && o !== undefined) {
+                    const d = __objGetOwnPropertyDescriptor(o, prop);
+                    if (d !== undefined) return d;
+                    o = __objGetPrototypeOf(o);
+                }
+            } catch {}
+            return undefined;
+        };
+        const __taPin36 = (obj, prop, value) => {
+            let ownDesc36;
+            try { ownDesc36 = __objGetOwnPropertyDescriptor(obj, prop); } catch { ownDesc36 = undefined; }
+            try { __objDefineProperty(obj, prop, { value: value, writable: true, configurable: true, enumerable: ownDesc36 !== undefined ? ownDesc36.enumerable : false }); } catch { return null; }
+            return () => {
+                try {
+                    if (ownDesc36 !== undefined) __objDefineProperty(obj, prop, ownDesc36);
+                    else delete obj[prop];
+                } catch {}
+            };
+        };
+        const __taNeedsLenPin36 = (obj) => {
+            const d = __taDesc36(obj, 'length');
+            return d !== undefined && (!('value' in d) || (d.value !== null && (typeof d.value === 'object' || typeof d.value === 'function')));
+        };
+        const __taNeedsIterPin36 = (obj) => {
+            const d = __taDesc36(obj, __symIteratorCap34);
+            return d !== undefined && !('value' in d);
+        };
+        const __taRestore36 = (restores) => {
+            for (let i36 = restores.length - 1; i36 >= 0; i36--) { try { restores[i36](); } catch {} }
+        };
+        const __taPinIterLen36 = (obj, iterVal, lenVal, restores) => {
+            let failed = false;
+            if (__taNeedsIterPin36(obj)) { const r = __taPin36(obj, __symIteratorCap34, iterVal); if (r) restores.push(r); else failed = true; }
+            if (__taNeedsLenPin36(obj)) { const r = __taPin36(obj, 'length', lenVal); if (r) restores.push(r); else failed = true; }
+            return failed;
+        };
+        const __taProxy36 = (obj, lenVal, iterVal, hasIterVal) => {
+            if (typeof __ProxyCtor36 !== 'function' || typeof __ReflectGet36 !== 'function') return null;
+            try {
+                return new __ProxyCtor36(obj, {
+                    get(t, p, r) {
+                        if (p === 'length') return lenVal;
+                        if (hasIterVal && p === __symIteratorCap34) return iterVal;
+                        return __ReflectGet36(t, p, r);
+                    },
+                });
+            } catch { return null; }
+        };
+        const __taToInteger36 = (v) => {
+            if (v === undefined) return 0;
+            if (typeof v === 'bigint') throw new TypeError('Cannot convert a BigInt value to a number');
+            let prim = v;
+            if (v !== null && (typeof v === 'object' || typeof v === 'function')) {
+                const exotic = v[__symToPrimitive];
+                if (exotic !== undefined && exotic !== null) {
+                    if (typeof exotic !== 'function') throw new TypeError('Cannot convert object to primitive value');
+                    prim = __callVia(exotic, v, ['number']);
+                    if (prim !== null && (typeof prim === 'object' || typeof prim === 'function')) throw new TypeError('Cannot convert object to primitive value');
+                } else {
+                    let found = false;
+                    for (const m of ['valueOf', 'toString']) {
+                        const fn = v[m];
+                        if (typeof fn !== 'function') continue;
+                        const r = __callVia(fn, v, []);
+                        if (r === null || (typeof r !== 'object' && typeof r !== 'function')) { prim = r; found = true; break; }
+                    }
+                    if (!found) throw new TypeError('Cannot convert object to primitive value');
+                }
+            }
+            if (typeof prim === 'bigint') throw new TypeError('Cannot convert a BigInt value to a number');
+            const num = __NumberFn(prim);
+            if (num !== num) return 0;
+            if (num === Infinity || num === -Infinity) return num;
+            return num < 0 ? __MathCeil(num) : __MathFloor(num);
+        };
+        const __taRestArgs36 = (args, first) => {
+            const out = [first];
+            for (let i36 = 1; i36 < args.length; i36++) out.push(args[i36]);
+            return out;
+        };
+        const __wrapTypedCtor36 = (origCtor, ctorName) => {
+            const wrapper = function (...args) {
+                if (new.target === undefined) return __applyVia(origCtor, undefined, args);
+                const nt = new.target;
+                if (args.length === 0) return __reflectConstruct(origCtor, args, nt);
+                const arg0 = args[0];
+                if (arg0 === undefined || arg0 === null || (typeof arg0 !== 'object' && typeof arg0 !== 'function')) return __reflectConstruct(origCtor, args, nt);
+                let isView = false;
+                try { isView = __arrayIsView36 ? __arrayIsView36(arg0) : false; } catch {}
+                if (isView) {
+                    let taLen;
+                    let taOk = false;
+                    try { if (__taLengthGet36) { taLen = __callVia(__taLengthGet36, arg0, []); taOk = true; } } catch {}
+                    if (taOk) {
+                        if (taLen > MAX_CTOR_ITERABLE_ITEMS34) throw new RangeError('TypedArray length too large');
+                        return __reflectConstruct(origCtor, args, nt);
+                    }
+                    let dvOk = false;
+                    try { if (__dvByteLengthGet36) { __callVia(__dvByteLengthGet36, arg0, []); dvOk = true; } } catch {}
+                    if (!dvOk) return __reflectConstruct(origCtor, args, nt);
+                } else {
+                    let abOk = false;
+                    try { if (__abByteLengthGet36) { __callVia(__abByteLengthGet36, arg0, []); abOk = true; } } catch {}
+                    if (!abOk) { try { if (__sabByteLengthGet36) { __callVia(__sabByteLengthGet36, arg0, []); abOk = true; } } catch {} }
+                    if (abOk) return __reflectConstruct(origCtor, args, nt);
+                }
+                const method = arg0[__symIteratorCap34];
+                if (method !== undefined && method !== null) {
+                    if (typeof method !== 'function') throw new TypeError(ctorName + ' value is not iterable');
+                    if (__hugeArrayIterable34(arg0, method)) throw new RangeError('Iterable too large');
+                    return __reflectConstruct(origCtor, __taRestArgs36(args, __countedIterable34(arg0, method)), nt);
+                }
+                const rawLen = arg0.length;
+                const restores = [];
+                if (typeof rawLen === 'bigint') {
+                    const failed = __taPinIterLen36(arg0, method, rawLen, restores);
+                    try {
+                        if (failed) {
+                            const surr = __taProxy36(arg0, rawLen, method, true);
+                            if (surr !== null) return __reflectConstruct(origCtor, __taRestArgs36(args, surr), nt);
+                        }
+                        return __reflectConstruct(origCtor, args, nt);
+                    } finally { __taRestore36(restores); }
+                }
+                const len = __ctorCheckedLength34(rawLen);
+                const failed = __taPinIterLen36(arg0, method, len, restores);
+                try {
+                    if (failed) {
+                        const mat = [];
+                        for (let mi = 0; mi < len; mi++) mat.push(arg0[mi]);
+                        return __reflectConstruct(origCtor, __taRestArgs36(args, mat), nt);
+                    }
+                    return __reflectConstruct(origCtor, args, nt);
+                } finally { __taRestore36(restores); }
+            };
+            try { __objDefineProperty(wrapper, 'name', { value: ctorName }); } catch {}
+            try { __objDefineProperty(wrapper, 'length', { value: origCtor.length }); } catch {}
+            try { __objDefineProperty(wrapper, 'prototype', { value: origCtor.prototype, writable: false, configurable: false, enumerable: false }); } catch {}
+            try {
+                for (const k of [...__objGetOwnPropertyNames(origCtor), ...__objGetOwnPropertySymbols(origCtor)]) {
+                    if (k === 'prototype' || k === 'name' || k === 'length') continue;
+                    const d = __objGetOwnPropertyDescriptor(origCtor, k);
+                    if (d) { try { __objDefineProperty(wrapper, k, d); } catch {} }
+                }
+            } catch {}
+            try { if (__setProtoOf36 && __taCtor36) __setProtoOf36(wrapper, __taCtor36); } catch {}
+            try { __objDefineProperty(origCtor.prototype, 'constructor', { value: wrapper, writable: true, configurable: true, enumerable: false }); } catch {}
+            return wrapper;
+        };
+        const __wrapTypedFrom36 = (origFrom) => {
+            const wrappedFrom = function (items, mapFn) {
+                'use strict';
+                const self = this;
+                if (mapFn !== undefined && typeof mapFn !== 'function') throw new TypeError('TypedArray.from: mapFunction is not callable');
+                if (typeof self !== 'function') return __applyVia(origFrom, self, [items, mapFn]);
+                if (items === null || items === undefined) return __applyVia(origFrom, self, [items, mapFn]);
+                const method = items[__symIteratorCap34];
+                if (method !== undefined && method !== null) {
+                    if (typeof method !== 'function') throw new TypeError('TypedArray.from: value is not iterable');
+                    if (__hugeArrayIterable34(items, method)) throw new RangeError('Iterable too large');
+                    return __applyVia(origFrom, self, [__countedIterable34(items, method), mapFn]);
+                }
+                const rawLen = items.length;
+                const restores = [];
+                if (typeof rawLen === 'bigint') {
+                    const failed = __taPinIterLen36(items, method, rawLen, restores);
+                    try {
+                        if (failed) {
+                            const surr = __taProxy36(items, rawLen, method, true);
+                            if (surr !== null) return __applyVia(origFrom, self, [surr, mapFn]);
+                        }
+                        return __applyVia(origFrom, self, [items, mapFn]);
+                    } finally { __taRestore36(restores); }
+                }
+                const len = __ctorCheckedLength34(rawLen);
+                const failed = __taPinIterLen36(items, method, len, restores);
+                try {
+                    if (failed) {
+                        const mat = [];
+                        for (let mi = 0; mi < len; mi++) mat.push(items[mi]);
+                        return __applyVia(origFrom, self, [mat, mapFn]);
+                    }
+                    return __applyVia(origFrom, self, [items, mapFn]);
+                } finally { __taRestore36(restores); }
+            };
+            try { __objDefineProperty(wrappedFrom, 'name', { value: origFrom.name }); } catch {}
+            try { __objDefineProperty(wrappedFrom, 'length', { value: origFrom.length }); } catch {}
+            return wrappedFrom;
+        };
+        const __wrapTypedSet36 = (origSet) => {
+            const wrappedSet = function (array, offset) {
+                'use strict';
+                const self = this;
+                let recvOk = false;
+                try { if (__taLengthGet36) { __callVia(__taLengthGet36, self, []); recvOk = true; } } catch {}
+                if (!recvOk) return __callVia(origSet, self, [array, offset]);
+                const off = __taToInteger36(offset);
+                if (off < 0) return __callVia(origSet, self, [array, off]);
+                if (array === null || array === undefined) return __callVia(origSet, self, [array, off]);
+                if (typeof array === 'object' || typeof array === 'function') {
+                    let srcTypedLen;
+                    let srcTypedOk = false;
+                    try { if (__taLengthGet36) { srcTypedLen = __callVia(__taLengthGet36, array, []); srcTypedOk = true; } } catch {}
+                    if (srcTypedOk) {
+                        if (srcTypedLen > MAX_CTOR_ITERABLE_ITEMS34) throw new RangeError('TypedArray length too large');
+                        return __callVia(origSet, self, [array, off]);
+                    }
+                }
+                const rawLen = array.length;
+                if (typeof rawLen === 'bigint') {
+                    if (typeof array !== 'object' && typeof array !== 'function') return __callVia(origSet, self, [array, off]);
+                    const restores = [];
+                    let failed = false;
+                    if (__taNeedsLenPin36(array)) { const r = __taPin36(array, 'length', rawLen); if (r) restores.push(r); else failed = true; }
+                    try {
+                        if (failed) {
+                            const surr = __taProxy36(array, rawLen, undefined, false);
+                            if (surr !== null) return __callVia(origSet, self, [surr, off]);
+                        }
+                        return __callVia(origSet, self, [array, off]);
+                    } finally { __taRestore36(restores); }
+                }
+                const len = __ctorCheckedLength34(rawLen);
+                if ((typeof array === 'object' || typeof array === 'function') && __taNeedsLenPin36(array)) {
+                    const r = __taPin36(array, 'length', len);
+                    if (r !== null) {
+                        try { return __callVia(origSet, self, [array, off]); } finally { __taRestore36([r]); }
+                    }
+                    const mat = [];
+                    for (let mi = 0; mi < len; mi++) mat.push(array[mi]);
+                    return __callVia(origSet, self, [mat, off]);
+                }
+                return __callVia(origSet, self, [array, off]);
+            };
+            try { __objDefineProperty(wrappedSet, 'name', { value: origSet.name }); } catch {}
+            try { __objDefineProperty(wrappedSet, 'length', { value: origSet.length }); } catch {}
+            return wrappedSet;
+        };
+        const __origTaFrom36 = __taCtor36 ? (() => { try { const d = __objGetOwnPropertyDescriptor(__taCtor36, 'from'); return d ? d.value : undefined; } catch { return undefined; } })() : undefined;
+        if (typeof __origTaFrom36 === 'function') {
+            try { __objDefineProperty(__taCtor36, 'from', { value: __wrapTypedFrom36(__origTaFrom36), writable: true, configurable: true, enumerable: false }); } catch {}
+        }
+        const __taProtos36 = [];
+        if (__taProto36) __taProtos36.push(__taProto36);
+        for (const __pair36 of __typedCtorList36) {
+            try {
+                const __ip36 = __pair36[1].prototype;
+                if (__ip36 && !__arrIncludes(__taProtos36, __ip36)) __taProtos36.push(__ip36);
+            } catch {}
+        }
+        for (const __p36 of __taProtos36) {
+            let __origSet36;
+            try { const d = __objGetOwnPropertyDescriptor(__p36, 'set'); __origSet36 = d ? d.value : undefined; } catch {}
+            if (typeof __origSet36 === 'function') {
+                try { __objDefineProperty(__p36, 'set', { value: __wrapTypedSet36(__origSet36), writable: true, configurable: true, enumerable: false }); } catch {}
+            }
+        }
+        for (const __pair36 of __typedCtorList36) {
+            const __ctorName36 = __pair36[0];
+            const __origCtor36 = __pair36[1];
+            const __wrapperCtor36 = __wrapTypedCtor36(__origCtor36, __ctorName36);
+            try { __objDefineProperty(globalThis, __ctorName36, { value: __wrapperCtor36, writable: true, configurable: true, enumerable: false }); } catch {}
+            let __ownFrom36;
+            try { const d = __objGetOwnPropertyDescriptor(__origCtor36, 'from'); __ownFrom36 = d ? d.value : undefined; } catch {}
+            if (typeof __ownFrom36 === 'function') {
+                try { __objDefineProperty(__wrapperCtor36, 'from', { value: __wrapTypedFrom36(__ownFrom36), writable: true, configurable: true, enumerable: false }); } catch {}
+            }
+        }
+    }
     // Round-35 #2: Set.prototype set-algebra methods drive the
     // `other` set-like in native code: a fake set-like claiming a
     // huge `size` (and yielding that many items from keys()) looped
@@ -2837,7 +3233,24 @@ globalThis.__WEColor = {
                 }
                 const subject = __strSearchSubject35(self);
                 const pat = __strSearchPattern35(searchValue);
-                return __callVia(orig, subject, [pat, replaceValue]);
+                // Round-36 #6: in this literal string-search path a
+                // non-callable replacement is converted exactly once
+                // (after the subject/search conversions, the native
+                // order) and capped at the string input cap before the
+                // native substitution loop can copy it per match; the
+                // measured primitive is delegated. Callable replacements
+                // pass through (per-match JS results are pollable and
+                // the subject is already capped). The @@replace dispatch
+                // branch above passes the replacement untouched to a
+                // custom matcher, exactly as spec; a genuine RegExp
+                // matcher lands in the @@replace wrapper, which applies
+                // this same cap in its own (post-subject) position.
+                let repl36 = replaceValue;
+                if (typeof repl36 !== 'function') {
+                    repl36 = __reToStringOnce(repl36);
+                    if (repl36.length > __MAX_STR_SEARCH35) throw new RangeError('Replacement string too large');
+                }
+                return __callVia(orig, subject, [pat, repl36]);
             };
             try { __objDefineProperty(wrapped, 'name', { value: orig.name }); } catch {}
             try { __objDefineProperty(wrapped, 'length', { value: orig.length }); } catch {}
@@ -2913,6 +3326,93 @@ globalThis.__WEColor = {
         if (typeof __origStrLastIndexOf35 === 'function') __installStrMethod35('lastIndexOf', __wrapStrSearch35(__origStrLastIndexOf35));
         const __origStrIncludes35 = String.prototype.includes;
         if (typeof __origStrIncludes35 === 'function') __installStrMethod35('includes', __wrapStrIncludes35(__origStrIncludes35));
+        // Round-36 #3: String.prototype.normalize (libunicode insertion
+        // sort, quadratic on a 200 KB input) and localeCompare (native
+        // collation over both strings) ran unwrapped in C with no
+        // interrupt poll. Both wrappers convert the receiver (and, for
+        // localeCompare, the other argument) to its primitive string
+        // exactly once in spec order, cap each at the string input cap
+        // (65536), and delegate the measured primitives; normalize's
+        // form argument is converted once (undefined passes through for
+        // the native NFC default) and localeCompare's locales/options
+        // pass through untouched for the native single read.
+        const __wrapStrNormalize36 = (orig) => {
+            const wrapped = function (form) {
+                'use strict';
+                const self = this;
+                if (self === null || self === undefined) throw new TypeError('String method called on null or undefined');
+                const subject = typeof self === 'string' ? self : __reToStringOnce(self);
+                if (subject.length > __MAX_STR_SEARCH35) throw new RangeError('String input too large');
+                const formStr = form === undefined ? undefined : __reToStringOnce(form);
+                return __callVia(orig, subject, [formStr]);
+            };
+            try { __objDefineProperty(wrapped, 'name', { value: orig.name }); } catch {}
+            try { __objDefineProperty(wrapped, 'length', { value: orig.length }); } catch {}
+            return wrapped;
+        };
+        const __origStrNormalize36 = String.prototype.normalize;
+        if (typeof __origStrNormalize36 === 'function') __installStrMethod35('normalize', __wrapStrNormalize36(__origStrNormalize36));
+        const __wrapStrLocaleCompare36 = (orig) => {
+            const wrapped = function (other, locales, options) {
+                'use strict';
+                const self = this;
+                if (self === null || self === undefined) throw new TypeError('String method called on null or undefined');
+                const subject = typeof self === 'string' ? self : __reToStringOnce(self);
+                if (subject.length > __MAX_STR_SEARCH35) throw new RangeError('String input too large');
+                const otherStr = typeof other === 'string' ? other : __reToStringOnce(other);
+                if (otherStr.length > __MAX_STR_SEARCH35) throw new RangeError('String input too large');
+                return __callVia(orig, subject, [otherStr, locales, options]);
+            };
+            try { __objDefineProperty(wrapped, 'name', { value: orig.name }); } catch {}
+            try { __objDefineProperty(wrapped, 'length', { value: orig.length }); } catch {}
+            return wrapped;
+        };
+        const __origStrLocaleCompare36 = String.prototype.localeCompare;
+        if (typeof __origStrLocaleCompare36 === 'function') __installStrMethod35('localeCompare', __wrapStrLocaleCompare36(__origStrLocaleCompare36));
+        // Round-36 #4: String.raw looped natively over a fake
+        // `raw.length` (2^32-1 with no elements) emitting "undefined"
+        // per index. The wrapper replicates the spec reads exactly
+        // once and in the native interleaved order — ToObject(template),
+        // Get(raw), ToObject(raw), single length read capped at 1<<20,
+        // then per segment a single Get + ToString interleaved with the
+        // single ToString of the substitution that follows it — and
+        // delegates to the intrinsic with a pinned plain template whose
+        // raw array is the measured segment strings and whose
+        // substitutions are the measured primitive strings, so no
+        // getter or conversion runs twice and no fake length reaches
+        // native code.
+        const __origStringRaw36 = String.raw;
+        if (typeof __origStringRaw36 === 'function') {
+            const __ObjectCtor36 = Object;
+            const __wrapStringRaw36 = (orig) => {
+                const wrapped = function (template, ...substitutions) {
+                    if (template === null || template === undefined) throw new TypeError('Cannot convert undefined or null to object');
+                    const templateObj = (typeof template === 'object' && template !== null || typeof template === 'function') ? template : __ObjectCtor36(template);
+                    const rawObj = templateObj.raw;
+                    if (rawObj === null || rawObj === undefined) throw new TypeError('Cannot convert undefined or null to object');
+                    const literalSegments = (typeof rawObj === 'object' && rawObj !== null || typeof rawObj === 'function') ? rawObj : __ObjectCtor36(rawObj);
+                    const rawLenVal36 = literalSegments.length;
+                    if (typeof rawLenVal36 === 'bigint') throw new TypeError('Cannot convert a BigInt value to a number');
+                    const lenNum36 = __NumberFn(rawLenVal36);
+                    if (lenNum36 > (1 << 20)) throw new RangeError('String.raw: raw length too large');
+                    const segLen36 = lenNum36 > 0 ? __MathFloor(lenNum36) : 0;
+                    const pinnedSegs36 = [];
+                    const pinnedSubs36 = [];
+                    for (let i36 = 0; i36 < segLen36; i36++) {
+                        pinnedSegs36.push(__reToStringOnce(literalSegments[i36]));
+                        if (i36 + 1 < segLen36) pinnedSubs36.push(__reToStringOnce(i36 < substitutions.length ? substitutions[i36] : ''));
+                    }
+                    const pinnedTemplate36 = { raw: pinnedSegs36 };
+                    const callArgs36 = [pinnedTemplate36];
+                    for (const __ps36 of pinnedSubs36) callArgs36.push(__ps36);
+                    return __callVia(orig, String, callArgs36);
+                };
+                try { __objDefineProperty(wrapped, 'name', { value: orig.name }); } catch {}
+                try { __objDefineProperty(wrapped, 'length', { value: orig.length }); } catch {}
+                return wrapped;
+            };
+            try { __objDefineProperty(String, 'raw', { value: __wrapStringRaw36(__origStringRaw36), writable: true, configurable: true, enumerable: false }); } catch {}
+        }
     }
     // Round-34 #4: capped eval/Function. Both bindings were merely
     // LOCKED by the runtime lockdown: generated source had no size
@@ -7057,6 +7557,19 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         } catch {}
         return undefined;
     };
+    // Round-36 #1/#2: generic descriptor-chain lookup (for the concat
+    // spreadable property and, via the length property, concat args).
+    const __propDescriptorChain36 = (self, prop) => {
+        try {
+            let o = self;
+            while (o !== null && o !== undefined) {
+                const d = __objGetOwnPropertyDescriptor(o, prop);
+                if (d !== undefined) return d;
+                o = __objGetPrototypeOf(o);
+            }
+        } catch {}
+        return undefined;
+    };
     const __wrapArrayMethod = (orig, methodName) => {
         // Captured now (the install loop wraps flatMap before flat,
         // so this is still the intrinsic flat): the flatMap
@@ -7069,19 +7582,94 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
             const len = __arrayCheckedLen(self);
             if (len < 0) return __applyVia(orig, self, args);
             // Round-34 #1 (concat): the native loop also traverses every
-            // spreadable ARRAY argument, so a huge sparse array passed as
-            // an argument (not the receiver) must be capped the same way.
-            // A genuine array whose `@@isConcatSpreadable` is explicitly
-            // anything but undefined is honoured by the native read in the
-            // delegation below (an explicit `false` appends it as one
-            // element and never traverses its length); only the default
-            // (undefined -> spreadable for genuine arrays) is pre-checked
-            // here, with `__arrayCheckedLen`'s single length read.
-            // Residual: a flipping `@@isConcatSpreadable` getter on an
-            // array argument is re-read by the native delegation.
+            // spreadable argument, so a huge sparse array passed as an
+            // argument (not the receiver) must be capped the same way.
+            // Round-36 #1: the round-34 prescan only capped genuine
+            // arrays whose @@isConcatSpreadable read was undefined, so a
+            // fake array-like `{length: 2^32-1, @@isConcatSpreadable:
+            // true}` (or a sparse genuine array with an explicit `true`)
+            // reached the native fake-length loop uncapped. Every object
+            // argument is now resolved exactly once here — spreadable is
+            // the ToBoolean of the single @@isConcatSpreadable read when
+            // that read is not undefined, otherwise IsArray — and every
+            // spreadable argument's length is single-read (ToLength),
+            // capped at MAX_ARRAY_METHOD_LEN, and pinned for the call:
+            // an accessor @@isConcatSpreadable is pinned to the measured
+            // boolean and an accessor / object-valued length is pinned
+            // to the measured integer (or to the measured BigInt, so the
+            // native TypeError still fires), with a length/spreadable
+            // pinned Proxy surrogate when pinning is impossible. A
+            // non-spreadable argument's accessor spreadable is pinned to
+            // false too, so a flipping getter cannot turn it spreadable
+            // on the native re-read and resurrect its huge length.
+            // Non-spreadable arguments are never length-read here (the
+            // native append-as-one-element path does not read it either).
+            const __concatRestore36 = [];
             if (methodName === 'concat' && __symbolIsConcatSpreadableCap !== undefined) {
-                for (const a of args) {
-                    if (__arrIsArray(a) && a[__symbolIsConcatSpreadableCap] === undefined) __arrayCheckedLen(a);
+                try {
+                    for (let __ai36 = 0; __ai36 < args.length; __ai36++) {
+                        const a = args[__ai36];
+                        if (a === null || a === undefined || (typeof a !== 'object' && typeof a !== 'function')) continue;
+                        const __rawSpread36 = a[__symbolIsConcatSpreadableCap];
+                        const __spreadable36 = __rawSpread36 !== undefined ? !!__rawSpread36 : __arrIsArray(a);
+                        let __argLen36 = 0;
+                        let __argLenBigInt36 = false;
+                        let __argRawLen36;
+                        if (__spreadable36) {
+                            __argRawLen36 = a.length;
+                            if (typeof __argRawLen36 === 'bigint') {
+                                __argLenBigInt36 = true;
+                            } else {
+                                const __n36 = __NumberFn(__argRawLen36);
+                                if (__n36 > MAX_ARRAY_METHOD_LEN) throw new RangeError('Array length too large');
+                                __argLen36 = __n36 > 0 ? __MathFloorCap35(__n36) : 0;
+                            }
+                        }
+                        let __pinnedOk36 = true;
+                        const __sDesc36 = __propDescriptorChain36(a, __symbolIsConcatSpreadableCap);
+                        if (__sDesc36 !== undefined && !('value' in __sDesc36)) {
+                            let __ownS36;
+                            try { __ownS36 = __objGetOwnPropertyDescriptor(a, __symbolIsConcatSpreadableCap); } catch { __ownS36 = undefined; }
+                            try {
+                                __objDefineProperty(a, __symbolIsConcatSpreadableCap, { value: __spreadable36, writable: true, configurable: true, enumerable: __ownS36 !== undefined ? __ownS36.enumerable : false });
+                                __concatRestore36.push(() => {
+                                    try {
+                                        if (__ownS36 !== undefined) __objDefineProperty(a, __symbolIsConcatSpreadableCap, __ownS36);
+                                        else delete a[__symbolIsConcatSpreadableCap];
+                                    } catch {}
+                                });
+                            } catch { __pinnedOk36 = false; }
+                        }
+                        if (__spreadable36) {
+                            const __lDesc36 = __propDescriptorChain36(a, 'length');
+                            const __lNeedsPin36 = __lDesc36 !== undefined && (!('value' in __lDesc36) || (__lDesc36.value !== null && (typeof __lDesc36.value === 'object' || typeof __lDesc36.value === 'function')));
+                            if (__lNeedsPin36 && __pinnedOk36) {
+                                let __ownL36;
+                                try { __ownL36 = __objGetOwnPropertyDescriptor(a, 'length'); } catch { __ownL36 = undefined; }
+                                try {
+                                    __objDefineProperty(a, 'length', { value: __argLenBigInt36 ? __argRawLen36 : __argLen36, writable: true, enumerable: __ownL36 !== undefined ? __ownL36.enumerable : true, configurable: true });
+                                    __concatRestore36.push(() => {
+                                        try {
+                                            if (__ownL36 !== undefined) __objDefineProperty(a, 'length', __ownL36);
+                                            else delete a.length;
+                                        } catch {}
+                                    });
+                                } catch { __pinnedOk36 = false; }
+                            }
+                        }
+                        if (!__pinnedOk36 && typeof __ProxyCtorCap === 'function' && __ReflectGetCap) {
+                            args[__ai36] = new __ProxyCtorCap(a, {
+                                get(t, p, r) {
+                                    if (p === __symbolIsConcatSpreadableCap) return __spreadable36;
+                                    if (p === 'length' && __spreadable36) return __argLenBigInt36 ? __argRawLen36 : __argLen36;
+                                    return __ReflectGetCap(t, p, r);
+                                },
+                            });
+                        }
+                    }
+                } catch (__concatErr36) {
+                    for (let __ri36 = __concatRestore36.length - 1; __ri36 >= 0; __ri36--) { try { __concatRestore36[__ri36](); } catch {} }
+                    throw __concatErr36;
                 }
             }
             let target = self;
@@ -7225,6 +7813,7 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
                 return __applyVia(orig, target, args);
             } finally {
                 if (restoreLen !== null) restoreLen();
+                for (let __ri36 = __concatRestore36.length - 1; __ri36 >= 0; __ri36--) { try { __concatRestore36[__ri36](); } catch {} }
             }
         };
         try { __objDefineProperty(wrapped, 'name', { value: orig.name }); } catch {}
@@ -7238,9 +7827,13 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
     // precedes it is a C loop over the measured length — hence the cap);
     // `fill`/`reverse`/`splice`/`shift`/`unshift` mutate through the
     // same pinned-length delegation as `copyWithin`; `slice`/`concat`
-    // allocate from the measured length (concat additionally caps
-    // spreadable genuine-array arguments, above).
-    for (const __arrMethodName of ['indexOf', 'includes', 'join', 'forEach', 'every', 'some', 'find', 'findIndex', 'findLast', 'findLastIndex', 'filter', 'map', 'flatMap', 'reduce', 'reduceRight', 'flat', 'copyWithin', 'lastIndexOf', 'fill', 'reverse', 'sort', 'slice', 'splice', 'concat', 'shift', 'unshift', 'with', 'toReversed', 'toSorted', 'toSpliced']) {
+    // allocate from the measured length (concat additionally caps every
+    // spreadable argument, above). Round-36 #2: `toLocaleString` shares
+    // join's native traversal loop, so it joins the list with the same
+    // single-ToLength cap and pinning; its locales/options arguments pass
+    // through untouched (the native delegation reads them exactly once,
+    // after our length read, in spec order).
+    for (const __arrMethodName of ['indexOf', 'includes', 'join', 'forEach', 'every', 'some', 'find', 'findIndex', 'findLast', 'findLastIndex', 'filter', 'map', 'flatMap', 'reduce', 'reduceRight', 'flat', 'copyWithin', 'lastIndexOf', 'fill', 'reverse', 'sort', 'slice', 'splice', 'concat', 'shift', 'unshift', 'with', 'toReversed', 'toSorted', 'toSpliced', 'toLocaleString']) {
         try {
             const __arrMethodDesc = __objGetOwnPropertyDescriptor(__arrayProto, __arrMethodName);
             const __arrOrigMethod = __arrMethodDesc ? __arrMethodDesc.value : undefined;
@@ -16725,6 +17318,304 @@ export function update(v) { return v; }",
         assert_eq!(
             out,
             "XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|NaN|6|15|6|10|3|3|3|a,b,let x|x,y 2|2-4-6|3|11|7"
+        );
+    }
+    #[test]
+    fn round36_concat_and_to_locale_string_cap_spreadable_and_preserve_legit() {
+        // Round-36 #1/#2: concat prescan only capped genuine arrays with
+        // @@isConcatSpreadable===undefined, so fake array-likes and
+        // sparse arrays with explicit true reached the native loop;
+        // Array.prototype.toLocaleString shared join's loop unwrapped.
+        // Every spreadable argument is now resolved once (single
+        // @@isConcatSpreadable read, else IsArray), its length read
+        // once, capped at 1<<20, and pinned (Proxy surrogate when
+        // pinning is impossible); toLocaleString shares the wrapper.
+        let e = engine();
+        let out = run(
+            &e,
+            "r",
+            "L",
+            r#"export function update(v) {
+                 const parts = [];
+                 const att = (f) => { try { return f(); } catch (err) { return 'X' + err.name; } };
+                 const fake = { length: 4294967295, 0: 'a', [Symbol.isConcatSpreadable]: true };
+                 parts.push(att(() => String([].concat(fake).length)));
+                 const sp = []; sp.length = 4294967295; sp[Symbol.isConcatSpreadable] = true; sp[0] = 'z';
+                 parts.push(att(() => String([].concat(sp).length)));
+                 parts.push([].concat({ length: 2, 0: 'a', 1: 'b', [Symbol.isConcatSpreadable]: true }).join('-'));
+                 const arrTrue = [1, 2]; arrTrue[Symbol.isConcatSpreadable] = true;
+                 parts.push([1].concat(arrTrue).join(','));
+                 const h2 = []; h2.length = 4294967295; h2[Symbol.isConcatSpreadable] = false;
+                 const cc = [].concat(h2);
+                 parts.push(String(cc.length === 1 && cc[0] === h2));
+                 let sc = 0;
+                 const flipS = { length: 4294967295, 0: 'x' };
+                 Object.defineProperty(flipS, Symbol.isConcatSpreadable, { configurable: true, get() { sc++; return sc > 1; } });
+                 const fr = [].concat(flipS);
+                 parts.push(String(fr.length === 1 && fr[0] === flipS) + ':' + sc);
+                 let sc2 = 0;
+                 const flipT = { length: 4294967295, 0: 'x' };
+                 Object.defineProperty(flipT, Symbol.isConcatSpreadable, { configurable: true, get() { sc2++; return sc2 === 1; } });
+                 parts.push(att(() => String([].concat(flipT).length)));
+                 let lc = 0;
+                 const flipL = { 0: 'a', 1: 'b', [Symbol.isConcatSpreadable]: true };
+                 Object.defineProperty(flipL, 'length', { configurable: true, get() { lc++; return lc === 1 ? 2 : 4294967295; } });
+                 parts.push([].concat(flipL).join('-') + ':' + lc);
+                 const frozen = { 0: 'a', 1: 'b' };
+                 Object.defineProperty(frozen, Symbol.isConcatSpreadable, { configurable: true, get() { return true; } });
+                 Object.defineProperty(frozen, 'length', { configurable: true, get() { return 2; } });
+                 Object.freeze(frozen);
+                 parts.push([].concat(frozen).join('-'));
+                 const huge = []; huge.length = 4294967295;
+                 parts.push(att(() => huge.toLocaleString()));
+                 parts.push(att(() => Array.prototype.toLocaleString.call({ length: 4294967295, 0: 'a' })));
+                 parts.push([1, 2, 3].toLocaleString());
+                 parts.push(String([1, 2].toLocaleString('en-US', {}).length > 0));
+                 let lc2 = 0;
+                 const flipTL = { 0: 'a', 1: 'b' };
+                 Object.defineProperty(flipTL, 'length', { configurable: true, get() { lc2++; return lc2 === 1 ? 2 : 4294967295; } });
+                 parts.push(Array.prototype.toLocaleString.call(flipTL) + ':' + lc2);
+                 parts.push(Array.prototype.toLocaleString.call('ab', '-'));
+                 parts.push(Array.prototype.toLocaleString.name + ':' + Array.prototype.toLocaleString.length);
+                 parts.push([1].concat([2, 3], 4).join(','));
+                 return parts.join('|');
+               }"#,
+        );
+        assert_eq!(
+            out,
+            "XRangeError|XRangeError|a-b|1,1,2|true|true:1|XRangeError|a-b:1|a-b|XRangeError|XRangeError|1,2,3|true|a,b:1|a,b|toLocaleString:0|1,2,3,4"
+        );
+    }
+
+    #[test]
+    fn round36_string_normalize_localecompare_raw_and_replace_caps() {
+        // Round-36 #3/#4/#6: normalize/localeCompare native collation
+        // loops, String.raw fake-length loop, and uncapped replacement
+        // strings in replace/replaceAll (both the literal string path
+        // and the genuine RegExp @@replace path).
+        let e = engine();
+        let out = run(
+            &e,
+            "r",
+            "L",
+            r#"export function update(v) {
+                 const parts = [];
+                 const att = (f) => { try { return f(); } catch (err) { return 'X' + err.name; } };
+                 parts.push(att(() => 'a'.repeat(70000).normalize()));
+                 parts.push(String('é'.normalize('NFC').length));
+                 parts.push(String('é'.normalize('NFD').length));
+                 parts.push(att(() => 'x'.normalize('bogus')));
+                 let nc = 0;
+                 const nobj = { toString() { nc++; return 'é'; } };
+                 parts.push(String(String.prototype.normalize.call(nobj).length) + ':' + nc);
+                 let fc = 0;
+                 parts.push('abc'.normalize({ toString() { fc++; return 'NFC'; } }) + ':' + fc);
+                 parts.push(String(String.prototype.normalize.name) + ':' + String.prototype.normalize.length);
+                 parts.push(att(() => 'a'.repeat(70000).localeCompare('a')));
+                 parts.push(att(() => 'a'.localeCompare('a'.repeat(70000))));
+                 parts.push(String('a'.localeCompare('b') < 0));
+                 parts.push(String('b'.localeCompare('a') > 0));
+                 parts.push(String('same'.localeCompare('same') === 0));
+                 let oc = 0;
+                 parts.push(String('a'.localeCompare({ toString() { oc++; return 'b'; } }) < 0) + ':' + oc);
+                 parts.push(String('a'.localeCompare('b', 'en', {}) < 0));
+                 parts.push(att(() => String.raw({ raw: { length: 4294967295 } })));
+                 parts.push(String.raw`a${1}b${2}`);
+                 parts.push(String.raw({ raw: ['a', 'b'] }, 'X'));
+                 parts.push(String.raw({ raw: 'ab' }, 'X'));
+                 let subc = 0;
+                 parts.push(String.raw({ raw: ['a', 'b'] }, { toString() { subc++; return 'S'; } }) + ':' + subc);
+                 let log = '';
+                 const rawO = {};
+                 Object.defineProperty(rawO, 'length', { configurable: true, get() { log += 'len,'; return 2; } });
+                 Object.defineProperty(rawO, '0', { configurable: true, get() { log += '0,'; return 'a'; } });
+                 Object.defineProperty(rawO, '1', { configurable: true, get() { log += '1'; return 'b'; } });
+                 const tmpl = {};
+                 Object.defineProperty(tmpl, 'raw', { configurable: true, get() { log += 'raw,'; return rawO; } });
+                 const subO = { toString() { log += 'sub,'; return 'X'; } };
+                 parts.push(String.raw(tmpl, subO) + ':' + log);
+                 let lc = 0;
+                 const rawFlip = { 0: 'a', 1: 'b' };
+                 Object.defineProperty(rawFlip, 'length', { configurable: true, get() { lc++; return lc === 1 ? 2 : 4294967295; } });
+                 parts.push(String.raw({ raw: rawFlip }, 'X') + ':' + lc);
+                 parts.push(String.raw({ raw: ['a', undefined, 'c'] }, 'X', 'Y'));
+                 let ec = 0;
+                 parts.push(String.raw({ raw: ['a', 'b'] }, 'X', { toString() { ec++; return 'E'; } }) + ':' + ec);
+                 parts.push(att(() => String.raw(null)));
+                 parts.push(att(() => String.raw({})));
+                 parts.push(att(() => String.raw({ raw: { length: 10n } })));
+                 parts.push(att(() => 'aaa'.replace('a', 'b'.repeat(70000))));
+                 parts.push(att(() => 'aaa'.replaceAll('a', 'b'.repeat(70000))));
+                 parts.push(att(() => 'aaa'.replace(/a/g, 'b'.repeat(70000))));
+                 parts.push(att(() => 'aaa'.replaceAll(/a/g, 'b'.repeat(70000))));
+                 parts.push(String('a'.replace('a', 'b'.repeat(65536)).length));
+                 parts.push('a1b2c'.replace('1', 'x'));
+                 parts.push('abc'.replace('b', '$&$&'));
+                 parts.push('John Smith'.replace(/(\w+)\s(\w+)/, '$2 $1'));
+                 parts.push('a1b'.replace('1', () => 'X'));
+                 parts.push('aaa'.replace(/a/g, () => ({ toString() { return 'y'; } })));
+                 let rc = 0;
+                 parts.push('abc'.replace('b', { toString() { rc++; return 'X'; } }) + ':' + rc);
+                 let rc2 = 0;
+                 parts.push('abc'.replace(/b/, { toString() { rc2++; return 'X'; } }) + ':' + rc2);
+                 parts.push(att(() => 'abc'.replace('b', Symbol('x'))));
+                 parts.push('abc'.replace('b'));
+                 parts.push(att(() => 'abc'.replace('b', { toString() { return 'y'.repeat(70000); } })));
+                 const fakeReplace = { [Symbol.replace](s, r) { return typeof r; } };
+                 parts.push('abc'.replace(fakeReplace, { toString() { return 'x'; } }));
+                 return parts.join('|');
+               }"#,
+        );
+        assert_eq!(
+            out,
+            "XRangeError|1|2|XRangeError|1:1|abc:1|normalize:0|XRangeError|XRangeError|true|true|true|true:1|true|XRangeError|a1b2|aXb|aXb|aSb:1|aXb:raw,len,0,sub,1|aXb:1|aXundefinedYc|aXb:0|XTypeError|XTypeError|XTypeError|XRangeError|XRangeError|XRangeError|XRangeError|65536|axb2c|abbc|Smith John|aXb|yyy|aXc:1|aXc:1|XTypeError|aundefinedc|XRangeError|object"
+        );
+    }
+
+    #[test]
+    fn round36_json_stringify_caps_replacer_and_sparse_values() {
+        // Round-36 #5: a ~100k-entry replacer array made the native
+        // key filter linear per key, and sparse array values looped
+        // over their full fake length. Replacer length is single-read
+        // capped at 8192 with a pinned materialized copy; the prescan
+        // sums array lengths / key counts capped at 1<<20.
+        let e = engine();
+        e.set_frame_budget(Duration::from_secs(30));
+        let out = run(
+            &e,
+            "r",
+            "L",
+            r#"export function update(v) {
+                 const parts = [];
+                 const att = (f) => { try { return f(); } catch (err) { return 'X' + err.name; } };
+                 const repHuge = []; repHuge.length = 100000;
+                 parts.push(att(() => JSON.stringify({ a: 1 }, repHuge)));
+                 const rep8193 = Array.from({ length: 8193 }, (_, i) => 'k' + i);
+                 parts.push(att(() => JSON.stringify({ a: 1 }, rep8193)));
+                 const rep8192 = Array.from({ length: 8192 }, (_, i) => i === 0 ? 'a' : 'k' + i);
+                 parts.push(JSON.stringify({ a: 1, b: 2 }, rep8192));
+                 parts.push(JSON.stringify({ a: 1, b: 2 }, ['a']));
+                 parts.push(JSON.stringify({ '1': 'x', a: 1 }, [1]));
+                 const huge = []; huge.length = 4294967295;
+                 parts.push(att(() => JSON.stringify(huge)));
+                 const sparse2 = []; sparse2.length = 2000000;
+                 parts.push(att(() => JSON.stringify({ x: sparse2 })));
+                 parts.push(JSON.stringify([1, , 3]));
+                 const sparse10k = []; sparse10k.length = 10000;
+                 const many = {};
+                 for (let i = 0; i < 200; i++) many['k' + i] = sparse10k;
+                 parts.push(att(() => JSON.stringify(many)));
+                 let deep = {}; let cur = deep;
+                 for (let i = 0; i < 300; i++) { cur.x = {}; cur = cur.x; }
+                 parts.push(att(() => JSON.stringify(deep)));
+                 parts.push(JSON.stringify({ a: [1, 2, { b: 'x' }] }));
+                 parts.push(JSON.stringify({ a: 1, b: 2 }, (k, val) => k === 'b' ? undefined : val));
+                 let lc = 0;
+                 const repProxy = new Proxy(['a'], { get(t, p, r) { if (p === 'length') { lc++; return lc === 1 ? 1 : 99999; } return Reflect.get(t, p, r); } });
+                 parts.push(JSON.stringify({ a: 1, b: 2 }, repProxy) + ':' + lc);
+                 let ec = 0;
+                 const repEl = [];
+                 Object.defineProperty(repEl, '0', { configurable: true, get() { ec++; return ec === 1 ? 'a' : 'b'.repeat(9000); } });
+                 repEl.length = 1;
+                 parts.push(JSON.stringify({ a: 1, b: 2 }, repEl) + ':' + ec);
+                 parts.push(JSON.stringify({ a: 1 }));
+                 parts.push(JSON.stringify({ a: 1 }, [{ toString() { throw new Error('no'); } }]));
+                 return parts.join('|');
+               }"#,
+        );
+        assert_eq!(
+            out,
+            "XRangeError|XRangeError|{\"a\":1}|{\"a\":1}|{\"1\":\"x\"}|XRangeError|XRangeError|[1,null,3]|XRangeError|XRangeError|{\"a\":[1,2,{\"b\":\"x\"}]}|{\"a\":1}|{\"a\":1}:1|{\"a\":1}:1|{\"a\":1}|{}"
+        );
+    }
+
+    #[test]
+    fn round36_typed_array_from_ctor_and_set_caps_preserve_legit() {
+        // Round-36 #7: %TypedArray% from/constructor/set were unwrapped.
+        // From and the constructor count iterator consumption and cap
+        // single-read array-like lengths (pinned, with bounded
+        // materialization as the pin-failure fallback); set caps its
+        // typed/array-like source length. Legit construction, species,
+        // subclassing, and set semantics stay native under the cap.
+        let e = engine();
+        e.set_frame_budget(Duration::from_secs(60));
+        let out = run(
+            &e,
+            "r",
+            "L",
+            r#"export function update(v) {
+                 const parts = [];
+                 const att = (f) => { try { return f(); } catch (err) { return 'X' + err.name; } };
+                 const huge = []; huge.length = 4294967295;
+                 parts.push(att(() => String(Uint8Array.from({ length: 4294967295 }).length)));
+                 parts.push(att(() => String(Uint8Array.from(huge).length)));
+                 parts.push(att(() => String(Uint8Array.from('a'.repeat(3000000)).length)));
+                 let c = 0; let returned = false;
+                 const infRes = { done: false, value: 1 };
+                 const inf = { [Symbol.iterator]() { return { next() { c++; return infRes; }, 'return'() { returned = true; return { done: true }; } }; } };
+                 parts.push(att(() => String(Uint8Array.from(inf).length)));
+                 parts.push(String(c) + ':' + String(returned));
+                 parts.push(att(() => String(Float64Array.from({ length: 4294967295 }).length)));
+                 parts.push(att(() => String(new Uint8Array({ length: 4294967295 }).length)));
+                 parts.push(att(() => String(new Uint8Array(huge).length)));
+                 const hugeTyped = new Uint8Array(1048577);
+                 parts.push(att(() => String(new Uint16Array(hugeTyped).length)));
+                 const bigT = new Uint8Array(1048577);
+                 parts.push(att(() => { bigT.set({ length: 1048577 }); return 'done'; }));
+                 parts.push(att(() => { bigT.set(new Uint8Array(1048577)); return 'done'; }));
+                 { const u = new Uint8Array(4); parts.push(att(() => { u.set({ length: 4294967295 }); return 'done'; })); }
+                 parts.push(Uint8Array.from([1, 2, 300]).join(','));
+                 parts.push(Uint8Array.from({ length: 2, 0: 5, 1: 6 }).join(','));
+                 parts.push(Uint8Array.from('ab').join(','));
+                 parts.push(Uint8Array.from([1, 2], (x) => x * 10).join(','));
+                 parts.push(String(Uint8Array.from([1], function () { return this === undefined ? 7 : 9; })[0]));
+                 let order = '';
+                 function* gen() { order += 'g1'; yield 1; order += 'g2'; yield 2; }
+                 parts.push(Uint8Array.from(gen(), (x) => { order += 'm' + x; return x; }).join(',') + ':' + order);
+                 parts.push(new Uint8Array([1, 2, 300]).join(','));
+                 parts.push(new Uint8Array({ length: 2, 0: 5, 1: 6 }).join(','));
+                 parts.push(new Uint8Array(new Set([1, 2])).join(','));
+                 parts.push(new Uint8Array(3).join(','));
+                 { const buf = new ArrayBuffer(4); const vw = new Uint8Array(buf, 1, 2); vw[0] = 9; parts.push(String(vw.length) + ':' + vw[0] + ':' + String(vw.buffer === buf)); }
+                 parts.push(new Uint8Array(new Uint8Array([7, 8])).join(','));
+                 parts.push(new Float64Array([1.5, 2.5]).join(','));
+                 parts.push(new BigInt64Array([1n, 2n]).join(','));
+                 parts.push(String(new Uint8Array() instanceof Uint8Array));
+                 parts.push(String(Object.getPrototypeOf(new Uint8Array()) === Uint8Array.prototype));
+                 parts.push(String(new Uint8Array().constructor === Uint8Array));
+                 parts.push(String(Uint8Array.BYTES_PER_ELEMENT) + ':' + String(Float64Array.BYTES_PER_ELEMENT));
+                 parts.push(Uint8Array.name + ':' + Uint8Array.length + ':' + Uint8Array.from.name + ':' + Uint8Array.from.length);
+                 parts.push(String(Object.getPrototypeOf(Uint8Array) === Object.getPrototypeOf(Float64Array)));
+                 class MyU8 extends Uint8Array {}
+                 { const mi = new MyU8([300, 2]); parts.push(String(mi instanceof MyU8 && mi instanceof Uint8Array && mi[0] === 44 && Object.getPrototypeOf(mi) === MyU8.prototype)); }
+                 { const mf = MyU8.from([300]); parts.push(String(mf instanceof MyU8 && mf[0] === 44)); }
+                 parts.push(att(() => String(new MyU8({ length: 4294967295 }).length)));
+                 parts.push(att(() => String(Uint8Array([1]).length)));
+                 { const u = new Uint8Array(4); u.set([1, 2], 1); parts.push(u.join(',')); }
+                 { const u = new Uint8Array(4); u.set(new Uint8Array([9, 8]), 0); parts.push(u.join(',')); }
+                 { const u = new Uint8Array(4); u.set({ length: 2, 0: 9, 1: 8 }); parts.push(u.join(',')); }
+                 { const u = new Uint8Array(4); let oc = 0; u.set([5], { valueOf() { oc++; return 1; } }); parts.push(u.join(',') + ':' + oc); }
+                 parts.push(att(() => { const u = new Uint8Array(4); u.set([1], -1); return 'done'; }));
+                 { const u = new Uint8Array(4); let lc = 0; const flip = { 0: 7, 1: 8 }; Object.defineProperty(flip, 'length', { configurable: true, get() { lc++; return lc === 1 ? 2 : 4294967295; } }); u.set(flip); parts.push(u.join(',') + ':' + lc); }
+                 { const u = new Uint8Array(4); u.set(new Set([7, 8])); parts.push(u.join(',')); }
+                 parts.push(att(() => { Uint8Array.prototype.set.call({}, [1]); return 'done'; }));
+                 { let lc = 0; const flip = { 0: 5, 1: 6 }; Object.defineProperty(flip, 'length', { configurable: true, get() { lc++; return lc === 1 ? 2 : 4294967295; } }); parts.push(Uint8Array.from(flip).join(',') + ':' + lc); }
+                 { let ic = 0; const flipI = { length: 2, 0: 5, 1: 6 }; Object.defineProperty(flipI, Symbol.iterator, { configurable: true, get() { ic++; return ic === 1 ? undefined : Array.prototype[Symbol.iterator]; } }); parts.push(Uint8Array.from(flipI).join(',') + ':' + ic); }
+                 { let lc = 0; const flip = { 0: 5, 1: 6 }; Object.defineProperty(flip, 'length', { configurable: true, get() { lc++; return lc === 1 ? 2 : 4294967295; } }); parts.push(new Uint8Array(flip).join(',') + ':' + lc); }
+                 { const fr = { 0: 5, 1: 6 }; Object.defineProperty(fr, 'length', { configurable: true, get() { return 2; } }); Object.freeze(fr); parts.push(new Uint8Array(fr).join(',')); }
+                 parts.push(att(() => String(Uint8Array.from.call(123, [1]).length)));
+                 parts.push(att(() => String(Uint8Array.from(null).length)));
+                 parts.push(att(() => String(Uint8Array.from([1], 123).length)));
+                 parts.push(String(new Uint8Array(new DataView(new ArrayBuffer(4))).length));
+                 { const u = new Uint8Array(4); u.set('ab'); parts.push(u.join(',')); }
+                 { const mp = new Uint8Array([1, 2]).map((x) => x + 1); parts.push(String(mp instanceof Uint8Array) + ':' + mp.join(',')); }
+                 { const db = new ArrayBuffer(4); const dv = new Uint8Array(db); db.transfer(); parts.push(att(() => { dv.set([1]); return 'done'; })); parts.push(att(() => String(new Uint8Array(dv).length))); parts.push(att(() => String(Uint8Array.from(dv).length))); const u2 = new Uint8Array(2); parts.push(att(() => { u2.set(dv); return 'done'; })); }
+                 return parts.join('|');
+               }"#,
+        );
+        assert_eq!(
+            out,
+            "XRangeError|XRangeError|XRangeError|XRangeError|1048577:true|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|1,2,44|5,6|0,0|10,20|7|1,2:g1g2m1m2|1,2,44|5,6|1,2|0,0,0|2:9:true|7,8|1.5,2.5|1,2|true|true|true|1:8|Uint8Array:3:from:1|true|true|true|XRangeError|XTypeError|0,1,2,0|9,8,0,0|9,8,0,0|0,5,0,0:1|XRangeError|7,8,0,0:1|0,0,0,0|XTypeError|5,6:1|5,6:1|5,6:1|5,6|XTypeError|XTypeError|XTypeError|0|0,0,0,0|true:2,3|XTypeError|XTypeError|XTypeError|XTypeError"
         );
     }
 }

@@ -166,12 +166,17 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
       return this.attrs.has(String(name).toLowerCase());
     }
     hasAttributeNS(namespace: string | null, name: string) {
-      const key = String(name).toLowerCase().split(':').pop()!;
+      // Round-36 #20: NS getters take the LOCAL name VERBATIM — real DOM
+      // get/hasAttributeNS(ns, 'xlink:href') looks up localName
+      // 'xlink:href' and MISSES an attribute stored as local 'href' in
+      // that namespace. Stripping the prefix here made prefixed probes
+      // falsely hit (inverting presence-based discard legs).
+      const key = String(name).toLowerCase();
       const ns = namespace ? String(namespace) : null;
       return ns !== null ? this.nsAttrs.has(`${ns}|${key}`) : this.attrs.has(key);
     }
     getAttributeNS(namespace: string | null, name: string) {
-      const key = String(name).toLowerCase().split(':').pop()!;
+      const key = String(name).toLowerCase();
       const ns = namespace ? String(namespace) : null;
       if (ns !== null) return this.nsAttrs.has(`${ns}|${key}`) ? this.nsAttrs.get(`${ns}|${key}`)! : null;
       return this.attrs.has(key) ? this.attrs.get(key)! : null;
@@ -839,12 +844,17 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
       return this.attrs.has(String(name).toLowerCase());
     }
     hasAttributeNS(namespace: string | null, name: string) {
-      const key = String(name).toLowerCase().split(':').pop()!;
+      // Round-36 #20: NS getters take the LOCAL name VERBATIM — real DOM
+      // get/hasAttributeNS(ns, 'xlink:href') looks up localName
+      // 'xlink:href' and MISSES an attribute stored as local 'href' in
+      // that namespace. Stripping the prefix here made prefixed probes
+      // falsely hit (inverting presence-based discard legs).
+      const key = String(name).toLowerCase();
       const ns = namespace ? String(namespace) : null;
       return ns !== null ? this.nsAttrs.has(`${ns}|${key}`) : this.attrs.has(key);
     }
     getAttributeNS(namespace: string | null, name: string) {
-      const key = String(name).toLowerCase().split(':').pop()!;
+      const key = String(name).toLowerCase();
       const ns = namespace ? String(namespace) : null;
       if (ns !== null) return this.nsAttrs.has(`${ns}|${key}`) ? this.nsAttrs.get(`${ns}|${key}`)! : null;
       return this.attrs.has(key) ? this.attrs.get(key)! : null;
@@ -5881,6 +5891,92 @@ it('round-27 #13: an iframe nested in a div in a shadow root receives host pause
   expect(nestedFrame.state?.paused).toBe(false);
 });
 
+it('round-36 #22: iframe propagation guards — THROWING contentWindow getter between good frames (paused/volume/adjustments + load sync) and THROWING document/shadow frame queries do not skip good frames', () => {
+  // Leg A — contentWindow getter throws on the MIDDLE frame: propagation
+  // per frame is guarded, so good frames on both sides still sync and
+  // the host calls themselves do not throw.
+  {
+    const p = page();
+    const { win } = p;
+    const good1 = p.makeIframe();
+    const bad = p.makeIframe();
+    Object.defineProperty(bad, 'contentWindow', {
+      configurable: true,
+      get: () => { throw new Error('cross-origin contentWindow'); },
+    });
+    const good2 = p.makeIframe();
+    p.documentIframes.push(good1, bad, good2);
+    expect(() => win.__truongpaper_set_paused(true)).not.toThrow();
+    expect(good1.state?.paused).toBe(true);
+    expect(good2.state?.paused).toBe(true); // CONTINUED past the throwing getter
+    expect(() => win.__truongpaper_set_volume(0.6)).not.toThrow();
+    expect(good1.state?.volume).toBe(0.6);
+    expect(good2.state?.volume).toBe(0.6);
+    expect(() => win.__truongpaper_apply_web_adjustments({ playbackSpeed: 3 })).not.toThrow();
+    expect(good1.state?.adjustments).toMatchObject({ playbackSpeed: 3 });
+    expect(good2.state?.adjustments).toMatchObject({ playbackSpeed: 3 });
+    // Insertion/load sync for a throwing-getter frame: registering the
+    // load handler + immediate apply is guarded; a following good frame
+    // in the same insertion batch still syncs.
+    const bad2 = p.makeIframe();
+    Object.defineProperty(bad2, 'contentWindow', {
+      configurable: true,
+      get: () => { throw new Error('cross-origin contentWindow (insert)'); },
+    });
+    const good3 = p.makeIframe();
+    expect(() => p.mutationObservers[0].cb([{ addedNodes: [bad2, good3] }])).not.toThrow();
+    expect(good3.loadHandlerCount()).toBe(1);
+    expect(good3.state?.paused).toBe(true);
+    expect(good3.state?.volume).toBe(0.6);
+    expect(() => bad2.fireLoad()).not.toThrow();
+    win.__truongpaper_set_paused(false);
+    expect(good1.state?.paused).toBe(false);
+    expect(good2.state?.paused).toBe(false);
+  }
+  // Leg B — document.querySelectorAll('iframe') THROWS: the shadow-root
+  // frame query leg still propagates (per-root guard).
+  {
+    const p = page();
+    const { win } = p;
+    const host = new p.FakeElement();
+    const shadow = host.attachShadow({ mode: 'open' });
+    const shadowFrame = p.makeIframe();
+    shadow.elements.push(shadowFrame);
+    const realDocQuery = p.document.querySelectorAll;
+    p.document.querySelectorAll = (selector?: string) => {
+      if (typeof selector === 'string' && selector.includes('iframe')) throw new Error('document iframe query unavailable');
+      return realDocQuery(selector);
+    };
+    expect(() => win.__truongpaper_set_paused(true)).not.toThrow();
+    expect(shadowFrame.state?.paused).toBe(true); // CONTINUED into the shadow leg
+    p.document.querySelectorAll = realDocQuery;
+    win.__truongpaper_set_paused(false);
+    expect(shadowFrame.state?.paused).toBe(false);
+  }
+  // Leg C — a wired shadow root's querySelectorAll('iframe') THROWS: the
+  // document frame leg still propagates.
+  {
+    const p = page();
+    const { win } = p;
+    const docFrame = p.makeIframe();
+    p.documentIframes.push(docFrame);
+    const host = new p.FakeElement();
+    const shadow = host.attachShadow({ mode: 'open' });
+    const shadowFrame = p.makeIframe();
+    shadow.elements.push(shadowFrame);
+    const realShadowQuery = shadow.querySelectorAll.bind(shadow);
+    (shadow as unknown as Record<string, unknown>).querySelectorAll = (selector?: string) => {
+      if (typeof selector === 'string' && selector.includes('iframe')) throw new Error('shadow iframe query unavailable');
+      return realShadowQuery(selector);
+    };
+    expect(() => win.__truongpaper_set_paused(true)).not.toThrow();
+    expect(docFrame.state?.paused).toBe(true); // document leg landed despite the throwing shadow query
+    (shadow as unknown as Record<string, unknown>).querySelectorAll = realShadowQuery;
+    win.__truongpaper_set_paused(false);
+    expect(docFrame.state?.paused).toBe(false);
+  }
+});
+
 it('a pruned CLOSED shadow root rewires when its host is removed and reinserted', () => {
   const p = page();
   const { win } = p;
@@ -6723,22 +6819,47 @@ it('round-24: NS legs completion — <source> prefixed xlink:src (set+remove), m
   const source = new p.FakeSourceElement();
   source.parentNode = idle;
   // Leg A — <source> PREFIXED foreign-ns setAttributeNS('xlink:src'):
-  // local-name reset discards the PARENT's deferred play; the foreign
-  // value must not reflect into source.src (namespace fidelity).
+  // the setter takes a QUALIFIED name (real DOM parses prefix+local, so
+  // it stores local 'src' in the xlink namespace); the preload wrap
+  // resets on that local name and discards the PARENT's deferred play;
+  // the foreign value must not reflect into source.src.
   win.__truongpaper_set_paused(true);
   await idle.play();
   await playing.play();
   source.setAttributeNS('http://www.w3.org/1999/xlink', 'xlink:src', 'source-prefixed.mp4');
   expect(source.src).toBe('');
+  // Round-36 #20 getter semantics: has/getAttributeNS take the local
+  // name VERBATIM — 'href'/'src' hit, the prefixed 'xlink:src' MISSES
+  // the stored local 'src' (a prefix-stripping getter would falsely hit).
+  expect(source.hasAttributeNS('http://www.w3.org/1999/xlink', 'src')).toBe(true);
+  expect(source.getAttributeNS('http://www.w3.org/1999/xlink', 'src')).toBe('source-prefixed.mp4');
+  expect(source.hasAttributeNS('http://www.w3.org/1999/xlink', 'xlink:src')).toBe(false);
+  expect(source.getAttributeNS('http://www.w3.org/1999/xlink', 'xlink:src')).toBeNull();
   win.__truongpaper_set_paused(false);
   expect(idle.paused).toBe(true); // NOT replayed
   expect(playing.paused).toBe(false);
-  // Leg B — <source> removeAttributeNS('xlink:src') discards likewise.
+  // Leg B — <source> removeAttributeNS in REAL-DOM form: the remover
+  // takes the LOCAL name verbatim ('src', not 'xlink:src'), so the
+  // presence probe (hasAttributeNS(ns,'src')) hits the Leg-A-seeded
+  // attribute and the discard fires; the attribute itself is removed.
   win.__truongpaper_set_paused(true);
   await idle.play();
-  source.removeAttributeNS('http://www.w3.org/1999/xlink', 'xlink:src');
+  source.removeAttributeNS('http://www.w3.org/1999/xlink', 'src');
+  expect(source.hasAttributeNS('http://www.w3.org/1999/xlink', 'src')).toBe(false); // attribute discarded
   win.__truongpaper_set_paused(false);
-  expect(idle.paused).toBe(true); // NOT replayed
+  expect(idle.paused).toBe(true); // NOT replayed: discard pinned on the verbatim-local removal
+  // Leg B2 — href getter form (the canonical xlink pair): seed via the
+  // qualified setter 'xlink:href', read verbatim-'href' hits and
+  // prefixed misses, remove via verbatim 'href' discards the attribute.
+  source.setAttributeNS('http://www.w3.org/1999/xlink', 'xlink:href', 'source-href.mp4');
+  expect(source.hasAttributeNS('http://www.w3.org/1999/xlink', 'href')).toBe(true);
+  expect(source.getAttributeNS('http://www.w3.org/1999/xlink', 'href')).toBe('source-href.mp4');
+  expect(source.hasAttributeNS('http://www.w3.org/1999/xlink', 'xlink:href')).toBe(false);
+  expect(source.getAttributeNS('http://www.w3.org/1999/xlink', 'xlink:href')).toBeNull();
+  source.removeAttributeNS('http://www.w3.org/1999/xlink', 'href');
+  expect(source.hasAttributeNS('http://www.w3.org/1999/xlink', 'href')).toBe(false);
+  expect(source.getAttributeNS('http://www.w3.org/1999/xlink', 'href')).toBeNull();
+  expect(source.src).toBe(''); // foreign-ns href never reflected into src
   // Leg C — media NodeNS srcObject forms: setAttributeNodeNS(srcObject
   // node) and removeAttributeNodeNS('srcObject') both discard (the
   // srcObject deferred-clear twin of the string NS leg 10).
@@ -6765,6 +6886,58 @@ it('round-24: NS legs completion — <source> prefixed xlink:src (set+remove), m
     .toThrow(/namespace mismatch/);
   win.__truongpaper_set_paused(false);
   expect(idle.paused).toBe(true); // NOT replayed: cleared pre-native
+  expect(playing.paused).toBe(false);
+});
+
+it('round-36 #23: getAttributeNodeNS THROWS (fake mode) → catch falls back to hasAttributeNS probe — present discards, absent preserves (media + <source> twins)', async () => {
+  const p = page();
+  const { win, idle, playing } = p;
+  const source = new p.FakeSourceElement();
+  source.parentNode = idle;
+  const throwNodeProbe = (el: unknown) => {
+    (el as Record<string, unknown>).getAttributeNodeNS = () => { throw new Error('getAttributeNodeNS unavailable'); };
+  };
+  // Media PRESENT: seed (null,'src') first, then break the node probe.
+  // The wrap's attributeNodeRemovalChanges catches the throw and falls
+  // back to hasAttributeNS → present → discard before the native removal.
+  idle.setAttributeNS(null, 'src', 'node-throw-present.mp4');
+  throwNodeProbe(idle);
+  win.__truongpaper_set_paused(true);
+  await idle.play();
+  await playing.play();
+  expect(() => idle.removeAttributeNodeNS(null, 'src')).not.toThrow();
+  expect(idle.src).toBe('');
+  win.__truongpaper_set_paused(false);
+  expect(idle.paused).toBe(true); // NOT replayed: fallback probe read present → discarded
+  expect(playing.paused).toBe(false); // control replayed
+  // Media ABSENT: fallback probe reads absent → NO discard (and the
+  // native removal throws) → the deferred play survives to the thaw.
+  win.__truongpaper_set_paused(true);
+  await idle.play();
+  await playing.play();
+  expect(() => idle.removeAttributeNodeNS(null, 'src')).toThrow(/not associated/);
+  win.__truongpaper_set_paused(false);
+  expect(idle.paused).toBe(false); // replayed: absent removal changed nothing, intent intact
+  expect(playing.paused).toBe(false);
+  // <source> PRESENT twin: parent idle's deferred play discarded via the
+  // same fallback on the source element.
+  source.setAttributeNS(null, 'src', 'source-node-throw-present.mp4');
+  throwNodeProbe(source);
+  win.__truongpaper_set_paused(true);
+  await idle.play();
+  await playing.play();
+  expect(() => source.removeAttributeNodeNS(null, 'src')).not.toThrow();
+  expect(source.src).toBe('');
+  win.__truongpaper_set_paused(false);
+  expect(idle.paused).toBe(true); // NOT replayed
+  expect(playing.paused).toBe(false);
+  // <source> ABSENT twin.
+  win.__truongpaper_set_paused(true);
+  await idle.play();
+  await playing.play();
+  expect(() => source.removeAttributeNodeNS(null, 'src')).toThrow(/not associated/);
+  win.__truongpaper_set_paused(false);
+  expect(idle.paused).toBe(false); // replayed: no discard on absent removal
   expect(playing.paused).toBe(false);
 });
 
@@ -7258,6 +7431,139 @@ it('round-26: detached-parked media animations (own via getAnimations, descendan
   expect(svg.setTimeCalls).toEqual([3]); // baseline: no step yet
   p.frame(1500);
   expect(svg.setTimeCalls.at(-1)).toBeCloseTo(3.5, 10);
+});
+
+it('round-36 #24: detached descendant getAnimations THROWS first — good sibling animation still collected (rate-synced, paused, resumed)', async () => {
+  const p = page();
+  const { win, playing } = p;
+  const observer = p.mutationObservers[0];
+  const fireRecords = (records: unknown[]) => observer.cb(records as never);
+  // Park `playing` detached-resume (same staging as the round-26 leg).
+  await playing.play();
+  win.__truongpaper_set_paused(true);
+  playing.isConnected = false;
+  fireRecords([{ target: p.root, removedNodes: [playing], addedNodes: [] }]);
+  win.__truongpaper_set_paused(false);
+  expect(playing.paused).toBe(true); // park kept through thaw
+  const goodAnim = {
+    id: 'detached-good-sibling-anim',
+    playState: 'running',
+    playbackRate: 1,
+    pause() { this.playState = 'paused'; },
+    play() { this.playState = 'running'; },
+  };
+  const throwingDesc = {
+    tagName: 'SPAN',
+    children: [] as unknown[],
+    getAnimations: () => { throw new Error('descendant getAnimations unavailable'); },
+  };
+  const goodDesc = { tagName: 'SPAN', children: [] as unknown[], getAnimations: () => [goodAnim] };
+  const wrapper = {
+    tagName: 'DIV',
+    // Throwing descendant FIRST, good sibling second (walk order).
+    children: [throwingDesc, goodDesc],
+    getAnimations: () => [],
+  };
+  playing.children.push(wrapper);
+  // Rate sync + host pause must skip the throwing descendant and still
+  // reach the good sibling's animation.
+  win.__truongpaper_apply_web_adjustments({ playbackSpeed: 2 });
+  expect(goodAnim.playbackRate).toBe(2); // CONTINUED past the throwing first descendant
+  win.__truongpaper_set_paused(true);
+  expect(goodAnim.playState).toBe('paused');
+  win.__truongpaper_set_paused(false);
+  expect(goodAnim.playState).toBe('running');
+});
+
+it('round-36 #21a: detached SMIL MULTIPLE parked subtrees — both paused/resumed/rate-stepped', async () => {
+  const parkDetached = async (p: ReturnType<typeof page>, el: InstanceType<ReturnType<typeof page>['Media']>) => {
+    await el.play();
+    p.win.__truongpaper_set_paused(true);
+    el.isConnected = false;
+    p.mutationObservers[0].cb([{ target: p.root, removedNodes: [el], addedNodes: [] }] as never);
+    p.win.__truongpaper_set_paused(false);
+    expect(el.paused).toBe(true); // detached-resume park kept
+    expect(el.isConnected).toBe(false);
+  };
+  // Leg A — two parked elements, each with its own detached <svg>:
+  // BOTH timelines paused at host pause, resumed (initial time) at thaw,
+  // and rate-stepped independently.
+  {
+    const p = page();
+    await parkDetached(p, p.playing);
+    await parkDetached(p, p.idle);
+    const svgA = p.makeSvg(3);
+    const svgB = p.makeSvg(7);
+    p.playing.children.push({ tagName: 'DIV', children: [svgA], getAnimations: () => [] });
+    p.idle.children.push({ tagName: 'DIV', children: [svgB], getAnimations: () => [] });
+    p.win.__truongpaper_set_paused(true);
+    expect(svgA.pauseCalls).toBe(1);
+    expect(svgB.pauseCalls).toBe(1); // CONTINUED into the second parked subtree
+    expect(svgA.animationsPaused()).toBe(true);
+    expect(svgB.animationsPaused()).toBe(true);
+    p.win.__truongpaper_set_paused(false);
+    expect(svgA.setTimeCalls).toEqual([3]);
+    expect(svgB.setTimeCalls).toEqual([7]);
+    expect(svgA.unpauseCalls).toBe(1);
+    expect(svgB.unpauseCalls).toBe(1);
+    // Rate stepping reaches both detached timelines (rate 2, dt 500ms → +0.5).
+    p.win.__truongpaper_apply_web_adjustments({ playbackSpeed: 2 });
+    p.frame(1000);
+    p.frame(1500);
+    expect(svgA.setTimeCalls.at(-1)).toBeCloseTo(3.5, 10);
+    expect(svgB.setTimeCalls.at(-1)).toBeCloseTo(7.5, 10);
+  }
+});
+
+it('round-36 #21b: detached SMIL querySelectorAll(svg) THROW on first parked — later parked svg still paused (per-element guard)', async () => {
+  const parkDetached = async (p: ReturnType<typeof page>, el: InstanceType<ReturnType<typeof page>['Media']>) => {
+    await el.play();
+    p.win.__truongpaper_set_paused(true);
+    el.isConnected = false;
+    p.mutationObservers[0].cb([{ target: p.root, removedNodes: [el], addedNodes: [] }] as never);
+    p.win.__truongpaper_set_paused(false);
+    expect(el.paused).toBe(true); // detached-resume park kept
+    expect(el.isConnected).toBe(false);
+  };
+  // Leg B — FIRST parked element's querySelectorAll('svg') THROWS during
+  // collectSmilSvgs: the later parked element's svg must still be paused.
+  {
+    const p = page();
+    await parkDetached(p, p.playing);
+    await parkDetached(p, p.idle);
+    const svgGood = p.makeSvg(5);
+    p.idle.children.push({ tagName: 'DIV', children: [svgGood], getAnimations: () => [] });
+    const realQsa = p.playing.querySelectorAll.bind(p.playing);
+    p.playing.querySelectorAll = (selector?: string) => {
+      if (selector === 'svg') throw new Error('parked svg query unavailable');
+      return realQsa(selector);
+    };
+    expect(() => p.win.__truongpaper_set_paused(true)).not.toThrow();
+    expect(svgGood.pauseCalls).toBe(1); // CONTINUED past the throwing first parked query
+    expect(svgGood.animationsPaused()).toBe(true);
+    p.win.__truongpaper_set_paused(false);
+    expect(svgGood.setTimeCalls).toEqual([5]);
+    expect(svgGood.unpauseCalls).toBe(1);
+  }
+});
+
+it('round-36 #21c: per-SVG pauseAnimations THROW — throwing sibling skipped, good sibling paused/resumed', async () => {
+  // Leg C — per-SVG pauseAnimations THROW: the throwing svg is skipped
+  // (never recorded), the good sibling is still paused + resumed.
+  {
+    const p = page();
+    const badSvg = p.makeSvg(2);
+    (badSvg as unknown as Record<string, unknown>).pauseAnimations = () => { throw new Error('pauseAnimations unavailable'); };
+    const goodSvg = p.makeSvg(9);
+    p.documentSvgs.push(badSvg, goodSvg);
+    expect(() => p.win.__truongpaper_set_paused(true)).not.toThrow();
+    expect(goodSvg.pauseCalls).toBe(1); // CONTINUED past the throwing sibling
+    expect(goodSvg.animationsPaused()).toBe(true);
+    p.win.__truongpaper_set_paused(false);
+    expect(goodSvg.setTimeCalls).toEqual([9]);
+    expect(goodSvg.unpauseCalls).toBe(1);
+    expect(badSvg.unpauseCalls).toBe(0); // never recorded → never resumed
+  }
 });
 
 it('round-26: map-wrap install sites — pauseMedia (sweep-only, never play()-tracked) and dropRemovedMediaNodes (removed while paused/playing)', async () => {
@@ -7855,4 +8161,94 @@ it('round-33: pause-sweep THROW legs — a throwing document query / getAnimatio
   expect(firstQAnim.playState).toBe('paused'); // control: collected via its getAnimations before the throw
   expect(secondQAnim.playState).toBe('paused'); // CONTINUED into the later parked element
   expect(secondQ.paused).toBe(true);
+});
+
+it('round-36 #25a: tracked pauseMedia THROW in activeMedia loop — throwing paused getter does not abort the sweep', async () => {
+  const makeThrowingPaused = (p: ReturnType<typeof page>) => {
+    const el = new p.Media();
+    el.tagName = 'VIDEO';
+    return el;
+  };
+  const breakPausedGetter = (el: InstanceType<ReturnType<typeof page>['Media']>) => {
+    Object.defineProperty(el, 'paused', {
+      configurable: true,
+      get: () => { throw new Error('tracked paused getter exploded'); },
+    });
+  };
+  const healPausedGetter = (el: InstanceType<ReturnType<typeof page>['Media']>, value: boolean) => {
+    Object.defineProperty(el, 'paused', { configurable: true, writable: true, value });
+  };
+  // Leg A — activeMedia loop: the throwing element is TRACKED FIRST
+  // (play order = activeMedia order), reached via pauseMedia in the
+  // unguarded active loop ahead of the document query. Remaining
+  // tracked media + the animation sweep must still run.
+  {
+    const p = page();
+    const throwing = makeThrowingPaused(p);
+    await throwing.play();
+    expect(throwing.paused).toBe(false);
+    await p.playing.play();
+    await p.idle.play();
+    breakPausedGetter(throwing);
+    expect(() => p.win.__truongpaper_set_paused(true)).not.toThrow();
+    expect(p.playing.paused).toBe(true); // CONTINUED past the throwing tracked element
+    expect(p.idle.paused).toBe(true);
+    expect(p.animation.playState).toBe('paused'); // sweep still reached pauseAnimations
+    healPausedGetter(throwing, true);
+    p.win.__truongpaper_set_paused(false);
+    expect(p.playing.paused).toBe(false); // replayed normally
+    expect(p.idle.paused).toBe(false);
+    expect(p.animation.playState).toBe('running');
+  }
+});
+
+it('round-36 #25b: tracked pauseMedia THROW in detached-playing loop — throwing paused getter does not abort the sweep', async () => {
+  const makeThrowingPaused = (p: ReturnType<typeof page>) => {
+    const el = new p.Media();
+    el.tagName = 'VIDEO';
+    return el;
+  };
+  const breakPausedGetter = (el: InstanceType<ReturnType<typeof page>['Media']>) => {
+    Object.defineProperty(el, 'paused', {
+      configurable: true,
+      get: () => { throw new Error('tracked paused getter exploded'); },
+    });
+  };
+  const healPausedGetter = (el: InstanceType<ReturnType<typeof page>['Media']>, value: boolean) => {
+    Object.defineProperty(el, 'paused', { configurable: true, writable: true, value });
+  };
+  // Leg B — detached-playing loop: two was-playing parks in order; the
+  // FIRST parked element's paused getter throws in pauseMedia during
+  // the detached loop — the later parked element (and pauseAnimations)
+  // must still be reached.
+  {
+    const p = page();
+    const firstParked = makeThrowingPaused(p);
+    await firstParked.play();
+    expect(firstParked.paused).toBe(false);
+    firstParked.isConnected = false;
+    p.mutationObservers[0].cb([{ target: p.root, removedNodes: [firstParked], addedNodes: [] }] as never);
+    const secondParked = new p.Media();
+    secondParked.tagName = 'VIDEO';
+    await secondParked.play();
+    expect(secondParked.paused).toBe(false);
+    const parkedAnim = {
+      id: 'tracked-throw-detached-anim',
+      playState: 'running',
+      playbackRate: 1,
+      pause() { this.playState = 'paused'; },
+      play() { this.playState = 'running'; },
+    };
+    secondParked.animations.push(parkedAnim);
+    secondParked.isConnected = false;
+    p.mutationObservers[0].cb([{ target: p.root, removedNodes: [secondParked], addedNodes: [] }] as never);
+    breakPausedGetter(firstParked);
+    expect(() => p.win.__truongpaper_set_paused(true)).not.toThrow();
+    expect(secondParked.paused).toBe(true); // CONTINUED past the throwing detached element
+    expect(parkedAnim.playState).toBe('paused'); // pauseAnimations still reached
+    expect(p.animation.playState).toBe('paused');
+    healPausedGetter(firstParked, true);
+    p.win.__truongpaper_set_paused(false);
+    expect(parkedAnim.playState).toBe('running');
+  }
 });

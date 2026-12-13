@@ -132,11 +132,49 @@ struct PendingWallpaperCustomizations {
 fn load_pending_wallpaper_customizations(
     conn: &Connection,
 ) -> Result<PendingWallpaperCustomizations, String> {
-    Ok(
-        truongpaper_core::get_setting(conn, SETTING_PENDING_WALLPAPER_CUSTOMIZATIONS)
-            .map_err(s)?
-            .unwrap_or_default(),
-    )
+    // Read the raw blob directly (get_setting maps any decode failure to
+    // None, indistinguishable from absent): one malformed entry must not
+    // empty the whole record silently — the next save would overwrite
+    // the blob and permanently lose every salvageable entry. Absent is
+    // the only case that means empty.
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value_json FROM settings WHERE key = ?1",
+            [SETTING_PENDING_WALLPAPER_CUSTOMIZATIONS],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(s)?;
+    let Some(raw) = raw else {
+        return Ok(PendingWallpaperCustomizations::default());
+    };
+    if let Ok(pending) = serde_json::from_str::<PendingWallpaperCustomizations>(&raw) {
+        return Ok(pending);
+    }
+    // Tolerant salvage: clamp overflowing literals / drop deep subtrees
+    // (shared tolerant parse), then parse each top-level entry on its
+    // own so one malformed wallpaper/monitor entry drops alone.
+    tracing::warn!(
+        "stored pending wallpaper customizations do not parse strictly; \
+         salvaging per entry"
+    );
+    let Some(Value::Object(obj)) = crate::models::tolerant_json_value(&raw) else {
+        return Ok(PendingWallpaperCustomizations::default());
+    };
+    let (wallpapers, dropped_wallpapers) =
+        tolerant_entry_map::<PendingWallpaperCustomization>(obj.get("wallpapers"));
+    let (monitor_sources, dropped_monitors) =
+        tolerant_entry_map::<PendingMonitorSource>(obj.get("monitorSources"));
+    if dropped_wallpapers + dropped_monitors > 0 {
+        tracing::warn!(
+            "pending wallpaper customizations salvage dropped {dropped_wallpapers} \
+             wallpaper and {dropped_monitors} monitor-source entries"
+        );
+    }
+    Ok(PendingWallpaperCustomizations {
+        wallpapers,
+        monitor_sources,
+    })
 }
 
 fn save_pending_wallpaper_customizations(
@@ -780,8 +818,9 @@ pub fn build_backup(conn: &Connection, settings: Value) -> Result<Backup, String
     // (like the pending photo favorites above), or a re-export before the
     // download lands would lose them permanently. Live rows/values already
     // exported win per field; pending entries fill only the gaps — except
-    // pending monitor sources, which win over the live assignment
-    // whenever an entry exists (see below).
+    // pending monitor sources, which win over the live assignment only
+    // while the live source still equals the entry's import-time
+    // snapshot (see below).
     let pending_customizations = load_pending_wallpaper_customizations(conn)?;
     if !pending_customizations.wallpapers.is_empty()
         || !pending_customizations.monitor_sources.is_empty()
@@ -833,15 +872,26 @@ pub fn build_backup(conn: &Connection, settings: Value) -> Result<Backup, String
         }
         for (monitor_id, pending_source) in &pending_customizations.monitor_sources {
             // The deferred intended source wins over the live assignment
-            // whenever a pending entry exists: when the live source still
-            // equals the entry's import-time snapshot (`expected_current`)
-            // it is the *old* source the deferred source is meant to
-            // replace, so exporting it would lose the intended source on
-            // re-export (`or_insert` did exactly that: pending only
-            // filled monitors with no live assignment at all).
-            backup
-                .monitor_sources
-                .insert(monitor_id.clone(), pending_source.source.clone());
+            // only while the live source is still the entry's import-time
+            // snapshot (`expected_current`) — or there is no live
+            // assignment at all: then the live source is the *old* source
+            // the deferred source is meant to replace, so exporting it
+            // would lose the intended source on re-export (`or_insert`
+            // did exactly that: pending only filled monitors with no live
+            // assignment at all). If the live source has diverged from
+            // the snapshot, the user changed the monitor after the defer
+            // and that later choice wins — exporting the stale pending
+            // source would silently revert it on re-import.
+            let live = backup.monitor_sources.get(monitor_id);
+            let pending_wins = match live {
+                None => true,
+                Some(live) => pending_source.expected_current.as_ref() == Some(live),
+            };
+            if pending_wins {
+                backup
+                    .monitor_sources
+                    .insert(monitor_id.clone(), pending_source.source.clone());
+            }
         }
     }
     Ok(backup)
@@ -3268,6 +3318,61 @@ mod tests {
                 wallpaper_id: "workshop:100002".into()
             })
         );
+    }
+
+    #[test]
+    fn diverged_live_monitor_source_wins_over_pending_on_export() {
+        // The user changed the monitor after the defer (live != the
+        // import-time snapshot): the newer live choice must export, not
+        // the stale pending source.
+        let src = test_db();
+        db::set_monitor_source(
+            &src,
+            "M1",
+            &WallpaperSource::Workshop {
+                wallpaper_id: "workshop:200".into(),
+            },
+        )
+        .unwrap();
+        let mut pending = PendingWallpaperCustomizations::default();
+        pending.monitor_sources.insert(
+            "M1".into(),
+            PendingMonitorSource {
+                source: WallpaperSource::Workshop {
+                    wallpaper_id: "workshop:100002".into(),
+                },
+                expected_current: Some(WallpaperSource::PhotoApi),
+            },
+        );
+        save_pending_wallpaper_customizations(&src, &pending).unwrap();
+        let backup = build_backup(&src, json!({})).unwrap();
+        assert_eq!(
+            backup.monitor_sources.get("M1"),
+            Some(&WallpaperSource::Workshop {
+                wallpaper_id: "workshop:200".into()
+            })
+        );
+    }
+
+    #[test]
+    fn pending_load_salvages_valid_entries_from_a_malformed_blob() {
+        // One malformed monitor entry (bad source shape) must not empty
+        // the whole pending record: valid entries survive the load.
+        let src = test_db();
+        let raw = r#"{"wallpapers":{"workshop:1":{"favorite":true,"properties":{"speed":1}}} ,"monitorSources":{"M1":{"source":{"kind":"photo_api"}},"M2":{"source":{"kind":"nope_unknown"}}}}"#;
+        src.execute(
+            "INSERT INTO settings (key, value_json) VALUES (?1, ?2)",
+            rusqlite::params![SETTING_PENDING_WALLPAPER_CUSTOMIZATIONS, raw],
+        )
+        .unwrap();
+        let loaded = load_pending_wallpaper_customizations(&src).unwrap();
+        assert!(loaded.wallpapers["workshop:1"].favorite);
+        assert!(
+            loaded.monitor_sources.contains_key("M1"),
+            "valid monitor entry survives: {:?}",
+            loaded.monitor_sources.keys().collect::<Vec<_>>()
+        );
+        assert!(!loaded.monitor_sources.contains_key("M2"));
     }
 
     #[test]

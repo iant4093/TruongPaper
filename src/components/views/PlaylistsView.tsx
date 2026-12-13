@@ -146,6 +146,31 @@ const isValidPreset = (p: unknown): p is WallpaperPreset =>
 export const normalizeAlbumSlug = (slug: string): string =>
   parseCanonicalAlbumSlug(slug) ?? rustTrim(slug).toLowerCase();
 
+/** Shape-guarded trimmed playlist id for STORE entries during import: a
+ *  null / partial / throwing-getter entry (foreign seeded state) yields
+ *  null instead of a TypeError from `rustTrim(entry.playlistId)` — the
+ *  import loops skip such entries (counted) rather than losing the whole
+ *  import summary. An empty trimmed id also reads as malformed (null
+ *  OR '' both fail the caller's `!id` check). */
+const safeTrimmedPlaylistId = (entry: unknown): string | null => {
+  try {
+    if (!entry || typeof entry !== 'object') return null;
+    const id = (entry as { playlistId?: unknown }).playlistId;
+    return typeof id === 'string' ? rustTrim(id) : null;
+  } catch { return null; }
+};
+
+/** Shape-guarded normalized album slug for STORE entries during import
+ *  (see safeTrimmedPlaylistId): null/partial/throwing entries yield null
+ *  instead of a TypeError from `normalizeAlbumSlug(entry.albumSlug)`. */
+const safeStoredAlbumSlug = (entry: unknown): string | null => {
+  try {
+    if (!entry || typeof entry !== 'object') return null;
+    const slug = (entry as { albumSlug?: unknown }).albumSlug;
+    return typeof slug === 'string' ? normalizeAlbumSlug(slug) : null;
+  } catch { return null; }
+};
+
 export function parsePlaylistExport(raw: string): PlaylistExportFile {
   const data = JSON.parse(raw.replace(/^\uFEFF/, '')) as Partial<PlaylistExportFile> | null;
   // Null / non-object roots (a bare `null`, number, string, or array file)
@@ -872,7 +897,7 @@ export const PlaylistsView: React.FC<{
     const seenPresetNames = new Set<string>();
     const duplicatePresetLabels: string[] = [];
     for (const preset of exportPresets) {
-      const key = `${rustTrim(preset.wallpaperId)} ${rustTrim(preset.name)}`;
+      const key = `${rustTrim(preset.wallpaperId)}\u0000${rustTrim(preset.name)}`;
       if (seenPresetNames.has(key)) {
         const label = `“${rustTrim(preset.name)}”`;
         if (!duplicatePresetLabels.includes(label)) duplicatePresetLabels.push(label);
@@ -904,12 +929,20 @@ export const PlaylistsView: React.FC<{
       ? new TextEncoder().encode(contents).length
       : contents.length;
     if (byteLength > MAX_PLAYLIST_IMPORT_BYTES) {
-      // One-decimal MB (with the exact KB so a file just over the limit
-      // never reads as "5 MB, limit 5 MB").
-      const formatSize = (bytes: number): string =>
-        bytes < 1024 * 1024
+      // One-decimal MB (with KB so a file over the limit reads by its
+      // delta). When the rounded KB would be IDENTICAL to the limit's
+      // (within rounding distance — e.g. a few hundred bytes over, where
+      // both sides round to 5120 KB / 5.0 MB), append the EXACT byte
+      // count to both sides so the pair never renders as identical
+      // strings that hide how far over the file is.
+      const formatSize = (bytes: number): string => {
+        const base = bytes < 1024 * 1024
           ? `${Math.round(bytes / 1024)} KB`
           : `${(bytes / (1024 * 1024)).toFixed(1)} MB (${Math.round(bytes / 1024)} KB)`;
+        const withinRoundingDistance = Math.abs(bytes - MAX_PLAYLIST_IMPORT_BYTES) < 1024 * 1024
+          || Math.round(bytes / 1024) === Math.round(MAX_PLAYLIST_IMPORT_BYTES / 1024);
+        return withinRoundingDistance ? `${base} (${bytes} bytes)` : base;
+      };
       toast.error(new Error(`The playlists file would be too large to save (${formatSize(byteLength)}, limit ${formatSize(MAX_PLAYLIST_IMPORT_BYTES)}): this file could not be loaded back. Remove some playlists or presets first.`), 'Could not save the playlists');
       return;
     }
@@ -1356,17 +1389,51 @@ export const PlaylistsView: React.FC<{
       if (fileRef.current) fileRef.current.value = '';
       return;
     }
+    // Malformed STORE entries (null/partial/throwing getters) are skipped
+    // by the shape guards in the loops below and counted here, so the
+    // summary at the end discloses them instead of a TypeError escaping
+    // the handler and losing the whole import summary. `failures` is
+    // declared up here (before the loops) so a loop-level catch can push
+    // to it and still reach that summary.
+    let malformedPlaylistEntries = 0;
+    let malformedAlbumEntries = 0;
+    const failures: unknown[] = [];
     try {
       // Snapshot the live copy of every imported playlist as the overwrite
       // prompt is shown: the per-playlist recheck below compares against this
       // to tell a playlist deleted/overwritten since the prompt (skip it)
       // from one still exactly as the user approved overwriting.
       const promptPlaylists = new Map<string, string>();
-      for (const p of parsed.playlists) {
-        const existing = useAppStore.getState().playlists.find((x) => rustTrim(x.playlistId) === rustTrim(p.playlistId));
-        if (existing) promptPlaylists.set(rustTrim(p.playlistId), JSON.stringify(existing));
-      }
-      const overwrites = parsed.playlists.filter((p) => promptPlaylists.has(rustTrim(p.playlistId)));
+      try {
+        // Index the store once (first entry per trimmed id wins, like the
+        // old `.find`): malformed entries are counted HERE, once, instead
+        // of being re-counted by every per-playlist live recheck below.
+        const existingById = new Map<string, unknown>();
+        try {
+          const rawPlaylists = useAppStore.getState().playlists;
+          if (Array.isArray(rawPlaylists)) {
+            for (const entry of rawPlaylists) {
+              const entryId = safeTrimmedPlaylistId(entry);
+              if (!entryId) { malformedPlaylistEntries += 1; continue; }
+              if (!existingById.has(entryId)) existingById.set(entryId, entry);
+            }
+          } else if (rawPlaylists != null) {
+            malformedPlaylistEntries += 1;
+          }
+        } catch { malformedPlaylistEntries += 1; }
+        for (const p of parsed.playlists) {
+          try {
+            const importId = safeTrimmedPlaylistId(p);
+            if (!importId) { malformedPlaylistEntries += 1; continue; }
+            const existing = existingById.get(importId);
+            if (existing !== undefined) {
+              try { promptPlaylists.set(importId, JSON.stringify(existing)); }
+              catch { malformedPlaylistEntries += 1; }
+            }
+          } catch { malformedPlaylistEntries += 1; }
+        }
+      } catch (err) { failures.push(err); }
+      const overwrites = parsed.playlists.filter((p) => { const pid = safeTrimmedPlaylistId(p); return !!pid && promptPlaylists.has(pid); });
       if (overwrites.length > 0) {
         // Truncate the name list: up to 1000 overwrites would push the
         // dialog actions below the fold behind an unbounded message.
@@ -1392,21 +1459,45 @@ export const PlaylistsView: React.FC<{
       let skippedPlaylistsImport = 0;
       let threwExceptKeys = 0;
       const savedPlaylistIds = new Set<string>();
-      const failures: unknown[] = [];
+      try {
       for (const p of parsed.playlists) {
-        // Live-store recheck before each save: a playlist deleted, created or
-        // overwritten since the prompt snapshot must not be clobbered (or
-        // resurrected) by this import's stale file copy.
-        const importId = rustTrim(p.playlistId);
-        const liveNow = useAppStore.getState().playlists.find((x) => rustTrim(x.playlistId) === importId);
-        const promptJson = promptPlaylists.get(importId);
-        if (promptJson !== undefined ? (!liveNow || JSON.stringify(liveNow) !== promptJson) : !!liveNow) {
-          skippedPlaylistsImport += 1;
-          continue;
-        }
-        try { await savePlaylist(p); savedCount += 1; savedPlaylistIds.add(rustTrim(p.playlistId)); }
-        catch (err) { failures.push(err); }
+        try {
+          // Live-store recheck before each save: a playlist deleted, created or
+          // overwritten since the prompt snapshot must not be clobbered (or
+          // resurrected) by this import's stale file copy. The live scan is
+          // shape-guarded: a null/partial store entry is skipped (already
+          // counted once at the prompt snapshot) instead of throwing a
+          // TypeError out of the loop and losing the import summary.
+          const importId = safeTrimmedPlaylistId(p);
+          if (!importId) { malformedPlaylistEntries += 1; skippedPlaylistsImport += 1; continue; }
+          let liveNow: unknown;
+          let liveFound = false;
+          try {
+            const rawPlaylists = useAppStore.getState().playlists;
+            if (Array.isArray(rawPlaylists)) {
+              for (const entry of rawPlaylists) {
+                if (safeTrimmedPlaylistId(entry) === importId) { liveNow = entry; liveFound = true; break; }
+              }
+            }
+          } catch { /* unreadable live list: judge as no live entry (prompt snapshot already counted the malformed store) */ }
+          const promptJson = promptPlaylists.get(importId);
+          let changed: boolean;
+          try {
+            changed = promptJson !== undefined ? (!liveFound || JSON.stringify(liveNow) !== promptJson) : liveFound;
+          } catch {
+            malformedPlaylistEntries += 1;
+            skippedPlaylistsImport += 1;
+            continue;
+          }
+          if (changed) {
+            skippedPlaylistsImport += 1;
+            continue;
+          }
+          try { await savePlaylist(p); savedCount += 1; savedPlaylistIds.add(importId); }
+          catch (err) { failures.push(err); }
+        } catch (err) { failures.push(err); }
       }
+      } catch (err) { failures.push(err); }
       for (const preset of parsed.presets) {
         try {
           const result = await restorePreset(preset);
@@ -1426,13 +1517,37 @@ export const PlaylistsView: React.FC<{
       }
       let savedAlbumsCount = 0;
       let skippedExistingAlbumsCount = 0;
+      // Count malformed saved-album entries ONCE up front (the per-slug
+      // live checks below skip them shape-guardedly, without recounting
+      // them for every slug).
+      try {
+        const rawAlbums = useAppStore.getState().savedAlbums;
+        if (Array.isArray(rawAlbums)) {
+          for (const entry of rawAlbums) {
+            if (!safeStoredAlbumSlug(entry)) malformedAlbumEntries += 1;
+          }
+        } else if (rawAlbums != null) {
+          malformedAlbumEntries += 1;
+        }
+      } catch { malformedAlbumEntries += 1; }
+      try {
       for (const slug of parsed.albumSlugs) {
-        const normalized = normalizeAlbumSlug(slug);
-        // Judge against the live store (addAlbum updates it), not the list captured at click.
-        if (useAppStore.getState().savedAlbums.some((a) => normalizeAlbumSlug(a.albumSlug) === normalized)) { skippedExistingAlbumsCount += 1; continue; }
-        try { await addAlbum(normalized); savedAlbumsCount += 1; }
-        catch (err) { failures.push(err); }
+        try {
+          const normalized = normalizeAlbumSlug(slug);
+          // Judge against the live store (addAlbum updates it), not the list
+          // captured at click — shape-guarded so a null/partial/throwing
+          // store entry is skipped instead of throwing out of the loop.
+          let alreadySaved = false;
+          const rawAlbums = useAppStore.getState().savedAlbums;
+          if (Array.isArray(rawAlbums)) {
+            alreadySaved = rawAlbums.some((a) => safeStoredAlbumSlug(a) === normalized);
+          }
+          if (alreadySaved) { skippedExistingAlbumsCount += 1; continue; }
+          try { await addAlbum(normalized); savedAlbumsCount += 1; }
+          catch (err) { failures.push(err); }
+        } catch (err) { failures.push(err); }
       }
+      } catch (err) { failures.push(err); }
       // An imported playlist that overwrites the one open as a draft invalidates that
       // draft — but only when that playlist's save actually succeeded; a failed save
       // leaves the store copy untouched, so the draft must stay open. And only when
@@ -1478,6 +1593,8 @@ export const PlaylistsView: React.FC<{
       if (skippedPresets > 0) problems.push(`${plural(skippedPresets, 'preset')} skipped (wallpaper not installed, or already saved)`);
       if (rollbackFailedPresets > 0) problems.push(`${plural(rollbackFailedPresets, 'preset')} saved, but the live wallpaper still shows the imported values (it could not be put back)${rollbackFailedMissingKeys > 0 ? `; ${plural(rollbackFailedMissingKeys, 'imported key')} with no prior value or default remain live on the wallpaper` : ''}`);
       if (skippedPlaylistsImport > 0) problems.push(`${plural(skippedPlaylistsImport, 'playlist')} skipped because it changed or was deleted while the import was waiting`);
+      if (malformedPlaylistEntries > 0) problems.push(`${plural(malformedPlaylistEntries, 'malformed playlist in your library')} skipped`);
+      if (malformedAlbumEntries > 0) problems.push(`${plural(malformedAlbumEntries, 'malformed album in your library')} skipped`);
       if (threwExceptKeys > 0) problems.push(`${plural(threwExceptKeys, 'imported key')} with no prior value or default remain live on the wallpaper (its preset was not saved)`);
       if (skippedMissingKeys > 0) problems.push(`${plural(skippedMissingKeys, 'imported key')} with no prior value or default remain live on the wallpaper (its preset was skipped)`);
       if (refreshError !== null) problems.push(`the library could not be refreshed after the restore (${refreshError instanceof Error ? refreshError.message : String(refreshError)})`);

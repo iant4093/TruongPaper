@@ -304,14 +304,17 @@ fn floats(v: &Value) -> Option<Vec<f32>> {
 impl ModelMaterial {
     pub fn from_pass(pass: &MaterialPassSpec) -> Self {
         let c = &pass.constantshadervalues;
-        let get = |keys: &[&str]| {
+        let get = |keys: &[&str], min_len: usize| {
             // Deterministic resolution over the HashMap's case-duplicate
             // names: exact-case match first, then case-insensitive
             // candidates in sorted name order (never HashMap iteration
             // order). An unparseable match does not shadow a valid later
             // candidate — every candidate is scanned, first parseable wins.
+            // An empty/short parse (`""` → `Some([])`, `"1 2"` for a
+            // colour) is unusable for the consuming shape, so it does
+            // not shadow either: scanning continues past it.
             for k in keys {
-                if let Some(f) = c.get(*k).and_then(floats) {
+                if let Some(f) = c.get(*k).and_then(floats).filter(|v| v.len() >= min_len) {
                     return Some(f);
                 }
                 let mut candidates: Vec<&String> = c
@@ -320,16 +323,20 @@ impl ModelMaterial {
                     .collect();
                 candidates.sort();
                 for name in candidates {
-                    if let Some(f) = c.get(name.as_str()).and_then(floats) {
+                    if let Some(f) = c
+                        .get(name.as_str())
+                        .and_then(floats)
+                        .filter(|v| v.len() >= min_len)
+                    {
                         return Some(f);
                     }
                 }
             }
             None
         };
-        let scalar = |k: &str, d: f32| get(&[k]).and_then(|v| v.first().copied()).unwrap_or(d);
+        let scalar = |k: &str, d: f32| get(&[k], 1).and_then(|v| v.first().copied()).unwrap_or(d);
         let vec3 = |k: &str, d: Vec3| {
-            get(&[k])
+            get(&[k], 3)
                 .filter(|v| v.len() >= 3)
                 .map(|v| Vec3::new(v[0], v[1], v[2]))
                 .unwrap_or(d)

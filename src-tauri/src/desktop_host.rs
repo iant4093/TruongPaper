@@ -3387,6 +3387,13 @@ struct SceneState {
     /// successful tracked dispatch, and `set_paused` retries the videos
     /// (only) while it disagrees with `paused`.
     video_paused: Option<bool>,
+    /// A tracked video dispatch already timed out this render pass (see
+    /// [`TrackedVideoSource`]): later same-pass syncs (the post-flush and
+    /// frame passes) must not immediately re-dispatch it — each macOS
+    /// dispatch can block its caller for seconds, and the retries would
+    /// stack in one pass before any frame presents. Cleared at the start
+    /// of the next pass, whose sync retries the dispatch.
+    video_dispatch_deferred: bool,
     /// Details panel playback speed: scales scene time (animations, particles, scripts).
     speed: f32,
     rng: SoundRng,
@@ -3675,7 +3682,9 @@ impl SceneState {
             // No catch-up step after a pause.
             self.last_frame = Instant::now();
         }
-        if video_needs_sync {
+        if video_needs_sync && !self.video_dispatch_deferred {
+            // A dispatch that already timed out this pass defers its retry
+            // to the next sync pass (see `video_dispatch_deferred`).
             let mut applied = true;
             for v in &mut self.videos {
                 let ok = v.source.set_paused_tracked(paused);
@@ -3683,6 +3692,8 @@ impl SceneState {
             }
             if applied {
                 self.video_paused = Some(paused);
+            } else {
+                self.video_dispatch_deferred = true;
             }
         }
     }
@@ -3836,24 +3847,32 @@ impl SceneState {
         let mut settings = video_settings(adj);
         settings.muted |= !self.sound_owner;
         if self.video_settings != Some(settings) {
-            // Cache only when every source's dispatch actually ran: a
-            // timed-out dispatch (see `TrackedVideoSource`) leaves the
-            // previous settings in effect, so record nothing and retry on
-            // the next sync instead of stranding the video muted/audible
-            // at the old volume. The failure is also flagged unapplied so
-            // the idle gate/pass-end accounting keeps a pass coming to
-            // retry it (`video_sync_pending`): `video_settings` still
-            // holding the old confirmed value cannot express "pending".
-            let mut applied = true;
-            for v in &mut self.videos {
-                let ok = v.source.apply_settings_tracked(settings);
-                applied &= ok;
-            }
-            if applied {
-                self.video_settings = Some(settings);
-                self.video_settings_unapplied = false;
-            } else {
+            if self.video_dispatch_deferred {
+                // A dispatch already timed out this pass: defer the retry
+                // to the next sync pass instead of re-dispatching at every
+                // later same-pass sync (flush -> post-flush -> frame).
                 self.video_settings_unapplied = true;
+            } else {
+                // Cache only when every source's dispatch actually ran: a
+                // timed-out dispatch (see `TrackedVideoSource`) leaves the
+                // previous settings in effect, so record nothing and retry on
+                // the next sync instead of stranding the video muted/audible
+                // at the old volume. The failure is also flagged unapplied so
+                // the idle gate/pass-end accounting keeps a pass coming to
+                // retry it (`video_sync_pending`): `video_settings` still
+                // holding the old confirmed value cannot express "pending".
+                let mut applied = true;
+                for v in &mut self.videos {
+                    let ok = v.source.apply_settings_tracked(settings);
+                    applied &= ok;
+                }
+                if applied {
+                    self.video_settings = Some(settings);
+                    self.video_settings_unapplied = false;
+                } else {
+                    self.video_settings_unapplied = true;
+                    self.video_dispatch_deferred = true;
+                }
             }
         } else {
             // Desired settings are the confirmed ones again (e.g. a volume
@@ -5332,6 +5351,7 @@ fn finish_scene_gpu(
         video_settings: None,
         video_settings_unapplied: false,
         video_paused: None,
+        video_dispatch_deferred: false,
         speed: 1.0,
         rng: SoundRng::from_time(),
         last_cursor: None,
@@ -5838,6 +5858,11 @@ fn run_renderer(
         if host.is_shutting_down() {
             break RunEnd::Shutdown;
         }
+        // wgpu delivers device loss only during poll/submit/acquire: an
+        // idle/clean loop that never polls starves the lost callback and
+        // never recreates the device. A non-blocking Poll each pass (the
+        // idle waits already bound the frequency) lets it fire here.
+        let _ = gpu.device.poll(wgpu::Maintain::Poll);
         if device_lost.load(Ordering::Acquire) {
             break RunEnd::DeviceLost;
         }
@@ -6359,6 +6384,13 @@ fn run_renderer(
         crate::audio_bridge::set_tick_hz(crate::audio_bridge::analyzer_hz(
             (1.0 / interval.as_secs_f32().max(0.001)).round() as u32,
         ));
+        // New pass: a video dispatch that timed out last pass retries in
+        // this pass's syncs now (see `video_dispatch_deferred`).
+        for m in monitors.iter_mut() {
+            if let Content::Scene(scene) = &mut m.content {
+                scene.video_dispatch_deferred = false;
+            }
+        }
         let snapshot = host.monitors_snapshot();
         let events = host.drain_render_events();
 
@@ -6599,9 +6631,18 @@ fn run_renderer(
             }
         }
         for (index, m) in monitors.iter_mut().enumerate() {
+            // Attribute any fault in this post-flush owner/adjustments sync
+            // to *this* monitor's scene, like the flush loop above: without
+            // it the guard still points at the last monitor the flush pass
+            // synced (or a later loop's), misattributing a panic here.
+            m.mark_current();
             if let Content::Scene(scene) = &mut m.content {
                 if !shows_system_wallpaper(rt_of(&m.monitor_id)) {
                     scene.set_sound_owner(owners[index]);
+                    // A video dispatch that timed out in the flush loop
+                    // defers its retry to the next sync pass
+                    // (`video_dispatch_deferred`, enforced in
+                    // `apply_adjustments`) instead of re-dispatching here.
                     scene.apply_adjustments(
                         &rt_of(&m.monitor_id)
                             .map(MonitorRuntime::effective_adjustments)

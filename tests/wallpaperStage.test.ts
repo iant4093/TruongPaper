@@ -779,6 +779,66 @@ it('round-34: reveal RE-ENTRANCY — a listener calling reveal during the dispat
   expect(p.dispatched).toEqual(['truongpaper:revealed']);
 });
 
+it('round-36 #26: reveal RE-ENTRANCY during matchMedia / getComputedStyle / root.animate — a synchronous re-entrant reveal from any leg gets the in-progress guard (single fade/remove/dispatch)', () => {
+  // Leg A — re-enter from inside matchMedia (the FIRST fallible read,
+  // after revealInProgress is set but before any fade/remove).
+  {
+    const p = page();
+    let reentered = false;
+    const realMatchMedia = p.matchMedia.getMockImplementation()!;
+    p.matchMedia.mockImplementationOnce((query: string) => {
+      reentered = true;
+      p.reveal(); // synchronous re-entrant call mid-sequence
+      return realMatchMedia(query);
+    });
+    p.reveal();
+    expect(reentered).toBe(true); // the re-entry really happened
+    expect(p.matchMedia).toHaveBeenCalledTimes(1); // inner call turned away before re-reading
+    expect(p.root.animate).toHaveBeenCalledTimes(1);
+    expect(p.cover.remove).toHaveBeenCalledTimes(1);
+    expect(p.dispatched).toEqual(['truongpaper:revealed']);
+    p.reveal(); // latched by the outer call
+    expect(p.root.animate).toHaveBeenCalledTimes(1);
+    expect(p.dispatched).toEqual(['truongpaper:revealed']);
+  }
+  // Leg B — re-enter from inside getComputedStyle (the live-opacity read,
+  // cover neutralized at this point).
+  {
+    const p = page();
+    let reentered = false;
+    const realGetComputedStyle = p.getComputedStyle.getMockImplementation()!;
+    p.getComputedStyle.mockImplementationOnce((el: unknown) => {
+      reentered = true;
+      p.reveal();
+      return realGetComputedStyle(el);
+    });
+    p.reveal();
+    expect(reentered).toBe(true);
+    expect(p.getComputedStyle).toHaveBeenCalledTimes(1);
+    expect(p.root.animate).toHaveBeenCalledTimes(1);
+    expect(p.cover.remove).toHaveBeenCalledTimes(1);
+    expect(p.dispatched).toEqual(['truongpaper:revealed']);
+  }
+  // Leg C — re-enter from inside root.animate (the fade itself).
+  {
+    const p = page();
+    let reentered = false;
+    p.root.animate.mockImplementationOnce(() => {
+      reentered = true;
+      p.reveal();
+      return {};
+    });
+    p.reveal();
+    expect(reentered).toBe(true);
+    expect(p.root.animate).toHaveBeenCalledTimes(1); // inner call did not start a second fade
+    expect(p.cover.remove).toHaveBeenCalledTimes(1);
+    expect(p.dispatched).toEqual(['truongpaper:revealed']);
+    p.reveal(); // latched
+    expect(p.root.animate).toHaveBeenCalledTimes(1);
+    expect(p.dispatched).toEqual(['truongpaper:revealed']);
+  }
+});
+
 it('round-34: ready handshake — a THROWING location.href setter does not consume the send; the other armed leg still sends', () => {
   const p = page({ throwingHrefSetter: true });
   expect(p.signalReady).toBeTypeOf('function');

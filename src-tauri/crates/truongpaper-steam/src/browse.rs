@@ -520,6 +520,123 @@ fn html_tag_at(lower: &[u8], i: usize, prefix: &[u8]) -> bool {
         )
 }
 
+/// Order-statistic index over STABLE slot ids (Fenwick tree over the
+/// alive flags): each pushed entry takes the next slot id, which never
+/// changes for the entry's lifetime. `rank(slot)` is the entry's
+/// current stack index (number of alive slots below it);
+/// `slot_at_rank(rank)` inverts it. Middle removals (the in-body
+/// `</form>` rule) therefore cost O(log n) in every index instead of
+/// shifting/decrementing the recorded positions of EVERY entry above
+/// the removal in EVERY per-name list — with many distinct names and
+/// repeated form removals that scan was quadratic. The tree capacity
+/// is a power of two, doubled (with a linear rebuild) as slots are
+/// allocated, so growth is amortized O(1) per push.
+#[derive(Default)]
+struct SlotOrder {
+    alive: Vec<bool>,
+    tree: Vec<usize>,
+    cap: usize,
+    total: usize,
+}
+
+impl SlotOrder {
+    fn ensure(&mut self, slot: usize) {
+        if slot >= self.alive.len() {
+            self.alive.resize(slot + 1, false);
+        }
+        if slot >= self.cap {
+            let mut new_cap = if self.cap == 0 { 16 } else { self.cap };
+            while new_cap <= slot {
+                new_cap *= 2;
+            }
+            self.cap = new_cap;
+            self.tree = vec![0; new_cap + 2];
+            for (i, &a) in self.alive.iter().enumerate() {
+                if a {
+                    self.tree[i + 1] = 1;
+                }
+            }
+            for i in 1..=new_cap {
+                let j = i + (i & i.wrapping_neg());
+                if j <= new_cap {
+                    let v = self.tree[i];
+                    self.tree[j] += v;
+                }
+            }
+        }
+    }
+
+    fn set(&mut self, slot: usize, alive: bool) {
+        self.ensure(slot);
+        if self.alive[slot] == alive {
+            return;
+        }
+        self.alive[slot] = alive;
+        if alive {
+            self.total += 1;
+        } else {
+            self.total -= 1;
+        }
+        let mut i = slot + 1;
+        while i <= self.cap {
+            if alive {
+                self.tree[i] += 1;
+            } else {
+                self.tree[i] -= 1;
+            }
+            i += i & i.wrapping_neg();
+        }
+    }
+
+    /// Number of alive slots with id < `slot` (the current stack index
+    /// of the entry holding `slot`, when it is alive).
+    fn rank(&self, slot: usize) -> usize {
+        if slot == 0 {
+            return 0;
+        }
+        let mut i = slot.min(self.cap);
+        let mut sum = 0usize;
+        while i > 0 {
+            sum += self.tree[i];
+            i -= i & i.wrapping_neg();
+        }
+        // Slots beyond the tree capacity cannot exist (allocation
+        // grows `cap` past every issued slot), but keep the answer
+        // total-ordered if asked anyway.
+        if slot > self.cap {
+            sum = self.total;
+        }
+        sum
+    }
+
+    /// Slot id of the alive entry currently at `rank`, if any.
+    fn slot_at_rank(&self, rank: usize) -> Option<usize> {
+        if rank >= self.total {
+            return None;
+        }
+        // Fenwick find_kth (1-based target `rank + 1`): `cap` is a
+        // power of two, so binary lifting over the tree works.
+        let mut idx = 0usize;
+        let mut kth = rank + 1;
+        let mut bit = self.cap;
+        while bit > 0 {
+            let next = idx + bit;
+            if next <= self.cap && self.tree[next] < kth {
+                idx = next;
+                kth -= self.tree[next];
+            }
+            bit >>= 1;
+        }
+        // Fenwick position `idx + 1` holds the target; its 0-based
+        // slot id is `idx`.
+        Some(idx)
+    }
+
+    fn len(&self) -> usize {
+        self.total
+    }
+}
+
 /// HTML elements open inside foreign content, with their foreign-root
 /// depths, plus the incremental indexes the marker scanner consults per
 /// tag: per-depth tag counts (segment membership tests), per-depth entry
@@ -549,28 +666,34 @@ const FOREIGN_HTML_SCOPE_STOP_TAGS: [&str; 9] = [
 struct ForeignHtmlStack {
     open: Vec<String>,
     depths: Vec<usize>,
-    /// Per-name index positions (parallel semantics to `NameIndex`):
-    /// the nearest entry below a foreign-root depth is answered from
-    /// this list instead of rescanning `open` per failed in-body end
-    /// tag (round-24: repeated failed pop-throughs over a deep stack
-    /// were quadratic).
-    positions: HashMap<String, Vec<usize>>,
-    /// Indices of scope-stop entries (subset of `open`, ascending): a
+    /// Per-name index of STABLE SLOT ids (see `SlotOrder`; parallel
+    /// semantics to `NameIndex`): the nearest entry below a
+    /// foreign-root depth is answered from this list instead of
+    /// rescanning `open` per failed in-body end tag (round-24:
+    /// repeated failed pop-throughs over a deep stack were quadratic),
+    /// and a middle removal (`</form>`) touches only the removed
+    /// entry's own name list — every other list keeps its slot ids,
+    /// whose ranks the Fenwick re-derives in O(log n).
+    slot_lists: HashMap<String, Vec<usize>>,
+    /// Slot ids of scope-stop entries (subset of `open`, ascending): a
     /// scope-stop-above-a-target query is a binary search, not a scan.
-    scope_stop_positions: Vec<usize>,
-    /// Indices of `button` entries: the extra stop for button scope
+    scope_stop_slots: Vec<usize>,
+    /// Slot ids of `button` entries: the extra stop for button scope
     /// (default scope list + `button`, used when closing a `p`/`button`).
-    button_scope_positions: Vec<usize>,
-    /// Indices of `ol`/`ul` entries: the extra stops for list-item scope
+    button_scope_slots: Vec<usize>,
+    /// Slot ids of `ol`/`ul` entries: the extra stops for list-item scope
     /// (default scope list + `ol`/`ul`, used when closing an `li`).
-    list_scope_positions: Vec<usize>,
-    /// Indices of `html`/`table`/`template` entries: table scope (used
+    list_scope_slots: Vec<usize>,
+    /// Slot ids of `html`/`table`/`template` entries: table scope (used
     /// when closing a `table`; `td`/`th` and the other default stops do
     /// NOT bound a table-scope search).
-    table_scope_positions: Vec<usize>,
+    table_scope_slots: Vec<usize>,
+    /// Stable-slot order index: slot id <-> current stack index.
+    order: SlotOrder,
+    next_slot: usize,
     /// Per-entry push stamps (parallel to `open`): every push gets a fresh
     /// stamp, so an entry rebuilt at the same index after a truncate/pop
-    /// carries a different stamp. The special-blocked cache validates its
+    /// carries a different stamp. The segment-special cache validates its
     /// blocker by stamp in O(1) — pushes/pops ABOVE the blocker (which
     /// cannot change the verdict) leave the stamp untouched, while any
     /// removal/rebuild of the blocker slot invalidates the entry.
@@ -595,24 +718,30 @@ struct ForeignHtmlStack {
     counts: HashMap<usize, HashMap<String, usize>>,
     depth_totals: HashMap<usize, usize>,
     depths_sorted: bool,
-    /// Any-other end tags proven blocked by a SPECIAL element above their
-    /// match, keyed by (segment depth, tag), valued by the blocker's
-    /// (index, stamp, name) and the segment's count of the tag at cache
-    /// time. A hit requires the blocker slot to still hold the same entry
-    /// (stamp + name + depth) and the tag count to be unchanged, so trivial
-    /// push/pop pairs ABOVE the blocker (e.g. interleaved `<i></i>` between
-    /// repeats — which cannot unblock the verdict) do NOT invalidate it,
-    /// while popping/rebuilding the blocker or pushing/popping the tag
-    /// itself does. The repeated-blocked-end-tag attack then costs one
-    /// hash lookup instead of a full segment rescan per repeat.
-    special_blocked: HashMap<(usize, String), (usize, u64, String, usize)>,
+    /// The segment's TOPMOST SPECIAL element (the any-other end-tag
+    /// blocker), cached PER SEGMENT DEPTH — the blocker position is
+    /// independent of the end-tag name (the any-other walk stops at
+    /// the first SPECIAL above its match whatever the tag), so every
+    /// distinct tag at a depth reuses this one entry instead of
+    /// rescanning the segment per tag (M distinct tags × N segment
+    /// entries was quadratic). Valued by the blocker's
+    /// (index, stamp, name) — or `None` when the segment has no SPECIAL
+    /// element — plus the segment's total SPECIAL count at cache time.
+    /// A hit requires the blocker slot to still hold the same entry
+    /// (stamp + name + depth) and the SPECIAL total to be unchanged, so
+    /// trivial push/pop pairs ABOVE the blocker (e.g. interleaved
+    /// `<i></i>` between repeats — which cannot unblock the verdict) do
+    /// NOT invalidate it, while popping/rebuilding the blocker or
+    /// pushing/popping any SPECIAL element does.
+    segment_special_top: HashMap<usize, (Option<(usize, u64, String)>, usize)>,
 }
 
 impl ForeignHtmlStack {
     fn push_entry(&mut self, name: String, depth: usize, elem_len: usize, seq: u64) {
-        // No special_blocked clear: a push appends ABOVE every cached
-        // blocker, which cannot unblock a verdict (a push of the cached
-        // tag itself is caught by the cached segment count at lookup).
+        // No segment_special_top clear: a push appends ABOVE every cached
+        // blocker, which cannot unblock a verdict (a push of a SPECIAL
+        // element itself is caught by the cached segment SPECIAL total
+        // at lookup).
         self.next_stamp = self.next_stamp.wrapping_add(1);
         if self.next_stamp == 0 {
             self.next_stamp = 1;
@@ -633,20 +762,22 @@ impl ForeignHtmlStack {
             }
         }
         *self.elem_len_counts.entry(elem_len).or_insert(0) += 1;
-        let idx = self.open.len();
+        let slot = self.next_slot;
+        self.next_slot += 1;
+        self.order.set(slot, true);
         if FOREIGN_HTML_SCOPE_STOP_TAGS.contains(&name.as_str()) {
-            self.scope_stop_positions.push(idx);
+            self.scope_stop_slots.push(slot);
         }
         if name == "button" {
-            self.button_scope_positions.push(idx);
+            self.button_scope_slots.push(slot);
         }
         if name == "ol" || name == "ul" {
-            self.list_scope_positions.push(idx);
+            self.list_scope_slots.push(slot);
         }
         if matches!(name.as_str(), "html" | "table" | "template") {
-            self.table_scope_positions.push(idx);
+            self.table_scope_slots.push(slot);
         }
-        self.positions.entry(name.clone()).or_default().push(idx);
+        self.slot_lists.entry(name.clone()).or_default().push(slot);
         self.open.push(name);
         self.depths.push(depth);
         self.stamps.push(stamp);
@@ -689,10 +820,11 @@ impl ForeignHtmlStack {
     }
 
     fn pop_entry(&mut self) -> Option<String> {
-        // No special_blocked clear: popping ABOVE a cached blocker cannot
-        // change its verdict; popping the blocker itself (or rebuilding
-        // its slot) is caught by the stamp check at lookup.
+        // No segment_special_top clear: popping ABOVE a cached blocker
+        // cannot change its verdict; popping the blocker itself (or
+        // rebuilding its slot) is caught by the stamp check at lookup.
         let removed_idx = self.open.len().checked_sub(1)?;
+        let removed_slot = self.order.slot_at_rank(removed_idx);
         let name = self.open.pop()?;
         let depth = self.depths.pop().expect("depths parallel to open");
         self.stamps.pop();
@@ -700,25 +832,27 @@ impl ForeignHtmlStack {
         self.seqs.pop();
         Self::uncount_elem_len(&mut self.elem_len_counts, elem_len);
         if FOREIGN_HTML_SCOPE_STOP_TAGS.contains(&name.as_str()) {
-            self.scope_stop_positions.pop();
+            self.scope_stop_slots.pop();
         }
-        if name == "button" && self.button_scope_positions.last() == Some(&removed_idx) {
-            self.button_scope_positions.pop();
+        if name == "button" && self.button_scope_slots.last() == removed_slot.as_ref() {
+            self.button_scope_slots.pop();
         }
-        if (name == "ol" || name == "ul") && self.list_scope_positions.last() == Some(&removed_idx)
-        {
-            self.list_scope_positions.pop();
+        if (name == "ol" || name == "ul") && self.list_scope_slots.last() == removed_slot.as_ref() {
+            self.list_scope_slots.pop();
         }
         if matches!(name.as_str(), "html" | "table" | "template")
-            && self.table_scope_positions.last() == Some(&removed_idx)
+            && self.table_scope_slots.last() == removed_slot.as_ref()
         {
-            self.table_scope_positions.pop();
+            self.table_scope_slots.pop();
         }
-        if let Some(list) = self.positions.get_mut(&name) {
+        if let Some(list) = self.slot_lists.get_mut(&name) {
             list.pop();
             if list.is_empty() {
-                self.positions.remove(&name);
+                self.slot_lists.remove(&name);
             }
+        }
+        if let Some(slot) = removed_slot {
+            self.order.set(slot, false);
         }
         Self::uncount_in(&mut self.counts, &mut self.depth_totals, &name, depth);
         Some(name)
@@ -744,27 +878,36 @@ impl ForeignHtmlStack {
             let elem_len = self.elem_lens[idx];
             Self::uncount_elem_len(&mut self.elem_len_counts, elem_len);
         }
-        // Drop the removed indices from the per-name position lists
-        // (each name's removals are its list tail, top-down) and the
-        // scope-stop index (a prefix keep).
+        // Slot ids of the removed suffix (physical order), captured
+        // before any index mutation.
+        let removed_slots: Vec<usize> = (new_len..self.open.len())
+            .filter_map(|idx| self.order.slot_at_rank(idx))
+            .collect();
+        // Drop the removed slots from the per-name lists (each name's
+        // removals are its list tail, top-down) and the scope-slot
+        // indexes (a prefix keep below the first removed slot).
         for idx in (new_len..self.open.len()).rev() {
             let name = self.open[idx].clone();
-            if let Some(list) = self.positions.get_mut(&name) {
+            if let Some(list) = self.slot_lists.get_mut(&name) {
                 list.pop();
                 if list.is_empty() {
-                    self.positions.remove(&name);
+                    self.slot_lists.remove(&name);
                 }
             }
         }
-        let scope_keep = self.scope_stop_positions.partition_point(|&p| p < new_len);
-        self.scope_stop_positions.truncate(scope_keep);
-        for positions in [
-            &mut self.button_scope_positions,
-            &mut self.list_scope_positions,
-            &mut self.table_scope_positions,
-        ] {
-            let keep = positions.partition_point(|&p| p < new_len);
-            positions.truncate(keep);
+        if let Some(&first_removed) = removed_slots.first() {
+            for slots in [
+                &mut self.scope_stop_slots,
+                &mut self.button_scope_slots,
+                &mut self.list_scope_slots,
+                &mut self.table_scope_slots,
+            ] {
+                let keep = slots.partition_point(|&s| s < first_removed);
+                slots.truncate(keep);
+            }
+        }
+        for slot in removed_slots {
+            self.order.set(slot, false);
         }
         self.open.truncate(new_len);
         self.depths.truncate(new_len);
@@ -775,9 +918,14 @@ impl ForeignHtmlStack {
 
     /// Remove exactly the entry at `idx`, leaving every entry above it
     /// in place (the in-body `</form>` rule removes the form node from
-    /// the stack of open elements without popping its children). All
-    /// position indexes are shifted down above `idx`; entries above
-    /// keep their stamps/seqs/depths.
+    /// the stack of open elements without popping its children).
+    /// Entries above keep their stamps/seqs/depths and their STABLE
+    /// SLOT ids: only the removed entry's own per-name list and the
+    /// scope lists that held it lose the slot, and the Fenwick order
+    /// re-ranks every survivor in O(log n) — no other name's list is
+    /// scanned or shifted (the old decrement-every-list pass was
+    /// quadratic over repeated form removals under many distinct
+    /// names).
     fn remove_entry(&mut self, idx: usize) {
         if idx >= self.open.len() {
             return;
@@ -787,48 +935,40 @@ impl ForeignHtmlStack {
         let elem_len = self.elem_lens[idx];
         Self::uncount_in(&mut self.counts, &mut self.depth_totals, &name, depth);
         Self::uncount_elem_len(&mut self.elem_len_counts, elem_len);
-        // Shift every recorded position above `idx` down by one and
-        // drop `idx` itself from the lists that held it.
-        let adjust = |list: &mut Vec<usize>| {
-            let at = list.partition_point(|&p| p < idx);
-            if list.get(at) == Some(&idx) {
-                list.remove(at);
+        if let Some(slot) = self.order.slot_at_rank(idx) {
+            let mut name_list_empty = false;
+            if let Some(list) = self.slot_lists.get_mut(&name) {
+                let at = list.partition_point(|&s| s < slot);
+                if list.get(at) == Some(&slot) {
+                    list.remove(at);
+                }
+                name_list_empty = list.is_empty();
             }
-            let from = list.partition_point(|&p| p <= idx);
-            for p in &mut list[from..] {
-                *p -= 1;
+            if name_list_empty {
+                self.slot_lists.remove(&name);
             }
-        };
-        let mut name_list_empty = false;
-        if let Some(list) = self.positions.get_mut(&name) {
-            let at = list.partition_point(|&p| p < idx);
-            if list.get(at) == Some(&idx) {
-                list.remove(at);
+            for list in [
+                &mut self.scope_stop_slots,
+                &mut self.button_scope_slots,
+                &mut self.list_scope_slots,
+                &mut self.table_scope_slots,
+            ] {
+                let at = list.partition_point(|&s| s < slot);
+                if list.get(at) == Some(&slot) {
+                    list.remove(at);
+                }
             }
-            name_list_empty = list.is_empty();
+            self.order.set(slot, false);
         }
-        if name_list_empty {
-            self.positions.remove(&name);
-        }
-        for list in self.positions.values_mut() {
-            let from = list.partition_point(|&p| p <= idx);
-            for p in &mut list[from..] {
-                *p -= 1;
-            }
-        }
-        adjust(&mut self.scope_stop_positions);
-        adjust(&mut self.button_scope_positions);
-        adjust(&mut self.list_scope_positions);
-        adjust(&mut self.table_scope_positions);
         self.open.remove(idx);
         self.depths.remove(idx);
         self.stamps.remove(idx);
         self.elem_lens.remove(idx);
         self.seqs.remove(idx);
-        // Cached special-blocked verdicts quote (index, stamp) pairs
-        // whose indices just shifted — drop the cache rather than
-        // re-keying every entry.
-        self.special_blocked.clear();
+        // Cached segment-special verdicts quote (index, stamp) pairs
+        // whose physical indices just shifted — drop the cache rather
+        // than re-keying every entry.
+        self.segment_special_top.clear();
     }
 
     /// Start index of the contiguous suffix segment at `depth` (the
@@ -865,23 +1005,85 @@ impl ForeignHtmlStack {
             .unwrap_or(0)
     }
 
-    /// Whether `(depth, tag)` has a cached blocked verdict that is still
-    /// exact: the blocker slot still holds the same entry (stamp, name
-    /// and depth — a pop/rebuild of that slot changes the stamp) and the
-    /// segment's count of `tag` is unchanged (a push of the tag above the
-    /// blocker — which would now match first — changes the count).
-    /// Mutations that cannot affect the verdict (push/pop of unrelated
-    /// entries above the blocker) leave both untouched and keep hitting.
-    fn special_blocked_hit(&self, depth: usize, tag: &str) -> bool {
-        let Some(&(idx, stamp, ref name, count)) =
-            self.special_blocked.get(&(depth, tag.to_string()))
-        else {
-            return false;
-        };
-        count == self.seg_count(depth, tag)
-            && self.open.get(idx) == Some(name)
-            && self.depths.get(idx) == Some(&depth)
-            && self.stamps.get(idx) == Some(&stamp)
+    /// Index of the segment at `depth`'s topmost SPECIAL element (the
+    /// any-other end-tag blocker), or `None` when the segment holds no
+    /// SPECIAL element. Cached PER DEPTH (see `segment_special_top`):
+    /// the walk that finds it runs once per depth/SPECIAL-total, then
+    /// every distinct end-tag name at that depth reuses the position —
+    /// the blocker is the first SPECIAL met scanning down from the
+    /// segment top, independent of the tag being closed. A cached
+    /// entry is exact while the segment's SPECIAL total is unchanged
+    /// and the blocker slot still holds the same entry (stamp + name +
+    /// depth — a pop/rebuild of that slot changes the stamp);
+    /// push/pop of non-SPECIAL entries above the blocker leaves both
+    /// untouched and keeps hitting.
+    fn segment_top_special(&mut self, depth: usize, special: &[&str]) -> Option<usize> {
+        let start = self.segment_start(depth);
+        if start >= self.open.len() {
+            return None;
+        }
+        let special_total: usize = special.iter().map(|name| self.seg_count(depth, name)).sum();
+        if let Some((cached, total)) = self.segment_special_top.get(&depth) {
+            if *total == special_total {
+                match cached {
+                    None => return None,
+                    Some((idx, stamp, name)) => {
+                        if *idx >= start
+                            && self.open.get(*idx) == Some(name)
+                            && self.depths.get(*idx) == Some(&depth)
+                            && self.stamps.get(*idx) == Some(&stamp)
+                        {
+                            return Some(*idx);
+                        }
+                    }
+                }
+            }
+        }
+        // Cache miss: one top-down walk to the first SPECIAL element.
+        let mut found: Option<(usize, u64, String)> = None;
+        let mut i = self.open.len();
+        while i > start {
+            i -= 1;
+            if special.binary_search(&self.open[i].as_str()).is_ok() {
+                found = Some((i, self.stamps[i], self.open[i].clone()));
+                break;
+            }
+        }
+        let result = found.as_ref().map(|(idx, _, _)| *idx);
+        self.segment_special_top
+            .insert(depth, (found, special_total));
+        result
+    }
+
+    /// Whether any entry named `tag` sits above index `idx`.
+    fn has_name_after(&self, idx: usize, tag: &str) -> bool {
+        self.slot_lists
+            .get(tag)
+            .and_then(|list| list.last())
+            .is_some_and(|&slot| self.order.rank(slot) > idx)
+    }
+
+    /// Whether the topmost entry named `tag` was inserted after `seq`
+    /// (its ancestry seq exceeds `seq`).
+    fn has_name_seq_gt(&self, tag: &str, seq: u64) -> bool {
+        self.slot_lists
+            .get(tag)
+            .and_then(|list| list.last())
+            .is_some_and(|&slot| self.seqs[self.order.rank(slot)] > seq)
+    }
+
+    /// Whether `tag` is present in any segment of this stack.
+    fn contains_name(&self, tag: &str) -> bool {
+        self.slot_lists.contains_key(tag)
+    }
+
+    /// Whether the segment at `depth` holds a `tag` match blocked by a
+    /// scope stop above it (the segment handler's own scope verdict,
+    /// reused by the breakout `</p>` fallback: a blocked segment `p`
+    /// must not fall through to closing an ordinary `p` below).
+    fn segment_scope_blocked(&self, depth: usize, tag: &str) -> bool {
+        self.segment_rposition(depth, tag)
+            .is_some_and(|pos| self.scope_stop_above_for(tag, pos))
     }
 
     /// Whether any entry sits at `depth` (the old zip+`any` below-HTML
@@ -919,21 +1121,23 @@ impl ForeignHtmlStack {
     /// depth cannot be present when this is consulted after a missed
     /// segment match, so the first hit is at/below the segment).
     fn rposition_below(&self, tag: &str, depth: usize) -> Option<usize> {
-        let list = self.positions.get(tag)?;
+        let list = self.slot_lists.get(tag)?;
         if self.depths_sorted {
-            // Depths over this per-name list are nondecreasing (a subsequence
-            // of the sorted depth vec), so the topmost entry below `depth`
-            // is a partition-point lookup, matching `segment_rposition`:
+            // Depths over this per-name slot list are nondecreasing (a
+            // subsequence of the sorted depth vec, ranks increasing
+            // with slot), so the topmost entry below `depth` is a
+            // partition-point lookup, matching `segment_rposition`:
             // a scope-blocked pop-through performs no mutation, and the old
             // reverse linear scan rescanned the per-name list on every
             // repeat (quadratic over a deep stack).
-            let below = list.partition_point(|&idx| self.depths[idx] < depth);
-            below.checked_sub(1).map(|i| list[i])
+            let below = list.partition_point(|&slot| self.depths[self.order.rank(slot)] < depth);
+            below.checked_sub(1).map(|i| self.order.rank(list[i]))
         } else {
             list.iter()
                 .rev()
                 .copied()
-                .find(|&idx| self.depths[idx] < depth)
+                .find(|&slot| self.depths[self.order.rank(slot)] < depth)
+                .map(|slot| self.order.rank(slot))
         }
     }
 
@@ -948,15 +1152,23 @@ impl ForeignHtmlStack {
     /// repeat a binary search instead.
     fn segment_rposition(&self, depth: usize, tag: &str) -> Option<usize> {
         let start = self.segment_start(depth);
-        let list = self.positions.get(tag)?;
-        let from = list.partition_point(|&p| p < start);
-        list.get(from..).and_then(|rest| rest.last().copied())
+        if start >= self.order.len() {
+            return None;
+        }
+        let list = self.slot_lists.get(tag)?;
+        let threshold = self.order.slot_at_rank(start)?;
+        let from = list.partition_point(|&s| s < threshold);
+        list.get(from..)
+            .and_then(|rest| rest.last().copied())
+            .map(|slot| self.order.rank(slot))
     }
 
-    /// Whether any scope-stop entry sits above index `idx` (binary
-    /// search over the scope-stop index).
+    /// Whether any scope-stop entry sits above index `idx` (the last
+    /// scope slot's rank decides).
     fn has_scope_stop_above(&self, idx: usize) -> bool {
-        self.scope_stop_positions.partition_point(|&p| p <= idx) < self.scope_stop_positions.len()
+        self.scope_stop_slots
+            .last()
+            .is_some_and(|&slot| self.order.rank(slot) > idx)
     }
 
     /// Whether any scope-stop entry for `tag`'s scope list sits above
@@ -965,28 +1177,32 @@ impl ForeignHtmlStack {
     /// `ol`/`ul`), `table` uses table scope (`html`/`table`/`template`
     /// only), everything else the default scope list.
     fn scope_stop_above_for(&self, tag: &str, idx: usize) -> bool {
-        let above =
-            |positions: &[usize]| positions.partition_point(|&p| p <= idx) < positions.len();
+        let above = |slots: &[usize]| {
+            slots
+                .last()
+                .is_some_and(|&slot| self.order.rank(slot) > idx)
+        };
         match tag {
-            "p" | "button" => self.has_scope_stop_above(idx) || above(&self.button_scope_positions),
-            "li" => self.has_scope_stop_above(idx) || above(&self.list_scope_positions),
+            "p" | "button" => self.has_scope_stop_above(idx) || above(&self.button_scope_slots),
+            "li" => self.has_scope_stop_above(idx) || above(&self.list_scope_slots),
             // Table scope also bounds `td`/`th` searches (the in-cell
             // end-tag rule): `html`/`table`/`template` only.
-            "table" | "td" | "th" => above(&self.table_scope_positions),
+            "table" | "td" | "th" => above(&self.table_scope_slots),
             _ => self.has_scope_stop_above(idx),
         }
     }
 
     /// Tag-scoped variant of [`Self::has_scope_stop_seq_gt`].
     fn has_scope_stop_seq_gt_for(&self, tag: &str, seq: u64) -> bool {
-        let seq_gt =
-            |positions: &[usize]| positions.last().is_some_and(|&idx| self.seqs[idx] > seq);
+        let seq_gt = |slots: &[usize]| {
+            slots
+                .last()
+                .is_some_and(|&slot| self.seqs[self.order.rank(slot)] > seq)
+        };
         match tag {
-            "p" | "button" => {
-                self.has_scope_stop_seq_gt(seq) || seq_gt(&self.button_scope_positions)
-            }
-            "li" => self.has_scope_stop_seq_gt(seq) || seq_gt(&self.list_scope_positions),
-            "table" | "td" | "th" => seq_gt(&self.table_scope_positions),
+            "p" | "button" => self.has_scope_stop_seq_gt(seq) || seq_gt(&self.button_scope_slots),
+            "li" => self.has_scope_stop_seq_gt(seq) || seq_gt(&self.list_scope_slots),
+            "table" | "td" | "th" => seq_gt(&self.table_scope_slots),
             _ => self.has_scope_stop_seq_gt(seq),
         }
     }
@@ -1012,9 +1228,9 @@ impl ForeignHtmlStack {
     /// both stacks). Scope-stop seqs increase with stack index, so
     /// the last stop's seq is the maximum.
     fn has_scope_stop_seq_gt(&self, seq: u64) -> bool {
-        self.scope_stop_positions
+        self.scope_stop_slots
             .last()
-            .is_some_and(|&idx| self.seqs[idx] > seq)
+            .is_some_and(|&slot| self.seqs[self.order.rank(slot)] > seq)
     }
 
     /// The segment's top element: the stack top, but only when it sits
@@ -1031,18 +1247,25 @@ impl ForeignHtmlStack {
 /// Per-name occurrence index for a foreign stack (the root stack
 /// `foreign_stack` and the element stack `foreign_elem_stack`): existence
 /// of an end-tag match is an O(1) count lookup, and the NEAREST match is
-/// answered from per-name position lists (binary search) instead of a
+/// answered from per-name lists (binary search) instead of a
 /// linear `rposition` rescan. The rescan was quadratic on adversarial
 /// repeats: a failed `</template>` search over a deep foreign stack (no
 /// truncation, so every repeat rescanned all of it), and a blocked
 /// `</svg>`/`</math>` whose only match sits at the stack bottom under
-/// hundreds of thousands of nested roots of the other name. Positions
-/// are recorded on push and dropped on pop/truncate, so the index is
-/// exact under every mutation interleaving (no version/cache heuristic).
+/// hundreds of thousands of nested roots of the other name. Entries
+/// are indexed by STABLE SLOT ids (see `SlotOrder`): slots are
+/// recorded on push and dropped on pop/truncate, so the index is
+/// exact under every mutation interleaving (no version/cache
+/// heuristic), and a middle removal touches only its own name's list
+/// plus an O(log n) Fenwick update — the old pass decrementing every
+/// recorded position above the removal in EVERY distinct-name list
+/// was quadratic per `</form>` under many distinct names.
 #[derive(Default)]
 struct NameIndex {
     counts: HashMap<String, usize>,
-    positions: HashMap<String, Vec<usize>>,
+    slots: HashMap<String, Vec<usize>>,
+    order: SlotOrder,
+    next_slot: usize,
 }
 
 impl NameIndex {
@@ -1050,12 +1273,12 @@ impl NameIndex {
         self.counts.contains_key(name)
     }
 
-    fn inc(&mut self, name: &str, pos: usize) {
+    fn inc(&mut self, name: &str, _pos: usize) {
+        let slot = self.next_slot;
+        self.next_slot += 1;
+        self.order.set(slot, true);
         *self.counts.entry(name.to_string()).or_insert(0) += 1;
-        self.positions
-            .entry(name.to_string())
-            .or_default()
-            .push(pos);
+        self.slots.entry(name.to_string()).or_default().push(slot);
     }
 
     fn dec(&mut self, name: &str) {
@@ -1065,24 +1288,32 @@ impl NameIndex {
                 self.counts.remove(name);
             }
         }
-        if let Some(list) = self.positions.get_mut(name) {
-            list.pop();
+        let mut removed_slot = None;
+        if let Some(list) = self.slots.get_mut(name) {
+            removed_slot = list.pop();
             if list.is_empty() {
-                self.positions.remove(name);
+                self.slots.remove(name);
             }
+        }
+        if let Some(slot) = removed_slot {
+            self.order.set(slot, false);
         }
     }
 
     /// Index of the nearest (topmost) occurrence of `name`.
     fn rposition(&self, name: &str) -> Option<usize> {
-        self.positions
+        self.slots
             .get(name)
             .and_then(|list| list.last().copied())
+            .map(|slot| self.order.rank(slot))
     }
 
     /// Remove exactly the occurrence at `pos` (the `</form>` rule:
-    /// remove the form node only, entries above it stay), shifting
-    /// positions above `pos` down by one in every list.
+    /// remove the form node only, entries above it stay). `pos` is the
+    /// occurrence's CURRENT stack index; it is translated to its
+    /// stable slot via the order index, removed from `name`'s own list
+    /// only, and every survivor's rank re-derives from its unchanged
+    /// slot — O(log n), no scan of other names' lists.
     fn remove_at(&mut self, name: &str, pos: usize) {
         if let Some(count) = self.counts.get_mut(name) {
             *count -= 1;
@@ -1090,31 +1321,39 @@ impl NameIndex {
                 self.counts.remove(name);
             }
         }
+        let Some(slot) = self.order.slot_at_rank(pos) else {
+            return;
+        };
         let mut name_list_empty = false;
-        if let Some(list) = self.positions.get_mut(name) {
-            let at = list.partition_point(|&p| p < pos);
-            if list.get(at) == Some(&pos) {
+        let mut found = false;
+        if let Some(list) = self.slots.get_mut(name) {
+            let at = list.partition_point(|&s| s < slot);
+            if list.get(at) == Some(&slot) {
                 list.remove(at);
+                found = true;
             }
             name_list_empty = list.is_empty();
         }
         if name_list_empty {
-            self.positions.remove(name);
+            self.slots.remove(name);
         }
-        for list in self.positions.values_mut() {
-            let from = list.partition_point(|&p| p <= pos);
-            for p in &mut list[from..] {
-                *p -= 1;
-            }
+        if found {
+            self.order.set(slot, false);
         }
     }
 
     /// Index of the nearest occurrence of `name` at or after `base`
     /// (the stack-slice `rposition` the template scanners used).
     fn rposition_from(&self, name: &str, base: usize) -> Option<usize> {
-        let list = self.positions.get(name)?;
-        let from = list.partition_point(|&p| p < base);
-        list.get(from..).and_then(|rest| rest.last().copied())
+        if base >= self.order.len() {
+            return None;
+        }
+        let list = self.slots.get(name)?;
+        let threshold = self.order.slot_at_rank(base)?;
+        let from = list.partition_point(|&s| s < threshold);
+        list.get(from..)
+            .and_then(|rest| rest.last().copied())
+            .map(|slot| self.order.rank(slot))
     }
 }
 
@@ -1979,41 +2218,28 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                 stack.truncate(pos);
                 return true;
             }
-            // Any-other end tag with no match in the segment: the walk
-            // below could only exhaust the segment (or stop at a special
-            // element) and return false — the count index decides in O(1).
-            if !stack.seg_has(depth, tag) {
+            // Any-other end tag: the top-down walk matches the nearest
+            // entry unless a SPECIAL element stands above that match.
+            // Both facts are indexed, no walk needed: the nearest match
+            // is `segment_rposition`, and the blocker is the segment's
+            // TOPMOST SPECIAL element — cached PER DEPTH (its position
+            // is independent of `tag`: the walk stops at the first
+            // SPECIAL above the match whatever the name), so M distinct
+            // tags over an N-deep segment no longer rescan it M×N.
+            // A blocker strictly above the match blocks; a blocker AT
+            // the match (the tag itself is SPECIAL) or below it does
+            // not — the tag check precedes the SPECIAL check in the
+            // walk this replaces.
+            let Some(match_pos) = stack.segment_rposition(depth, tag) else {
                 return false;
-            }
-            // Repeated blocked verdicts (match below a SPECIAL element,
-            // e.g. `</b>` with a `div` under 300k spans): a hit is exact
-            // while the blocker slot and the tag count are unchanged
-            // (see `special_blocked_hit`) — trivial interleaved push/pop
-            // pairs above the blocker do not invalidate it, so the
-            // rescan is skipped entirely.
-            if stack.special_blocked_hit(depth, tag) {
-                return false;
-            }
-            let start = stack.segment_start(depth);
-            let mut idx = stack.open.len();
-            while idx > start {
-                idx -= 1;
-                if stack.open[idx] == tag {
-                    stack.truncate(idx);
-                    return true;
-                }
-                // `special` is the sorted SPECIAL_HTML_TAGS table at every
-                // call site: binary search instead of a linear scan.
-                if special.binary_search(&stack.open[idx].as_str()).is_ok() {
-                    let count = stack.seg_count(depth, tag);
-                    stack.special_blocked.insert(
-                        (depth, tag.to_string()),
-                        (idx, stack.stamps[idx], stack.open[idx].clone(), count),
-                    );
-                    return false;
+            };
+            match stack.segment_top_special(depth, special) {
+                Some(blocker) if blocker > match_pos => false,
+                _ => {
+                    stack.truncate(match_pos);
+                    true
                 }
             }
-            false
         }
         // Breakout pop: pop plain foreign ancestors (kind 0) until the
         // current node is an integration point (kind != 0), an HTML
@@ -2653,16 +2879,14 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                 // match (foreign segment(s) or the ordinary stack
                 // inserted after it) ends the search ignored.
                 let special_blocked = is_any_other
-                    && (SPECIAL_HTML_TAGS.iter().any(|name| {
-                        foreign_html_stack
-                            .positions
-                            .get(*name)
-                            .is_some_and(|list| list.partition_point(|&p| p <= idx) < list.len())
-                    }) || SPECIAL_HTML_TAGS.iter().any(|name| {
-                        html_ancestor_counts
-                            .rposition(name)
-                            .is_some_and(|stop_pos| html_ancestor_seqs[stop_pos] > target_seq)
-                    }));
+                    && (SPECIAL_HTML_TAGS
+                        .iter()
+                        .any(|name| foreign_html_stack.has_name_after(idx, name))
+                        || SPECIAL_HTML_TAGS.iter().any(|name| {
+                            html_ancestor_counts
+                                .rposition(name)
+                                .is_some_and(|stop_pos| html_ancestor_seqs[stop_pos] > target_seq)
+                        }));
                 let scope_stopped = integration_above
                     || foreign_html_stack.scope_stop_above_for(tag, idx)
                     || ordinary_stop_above;
@@ -2741,14 +2965,12 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
             // foreign HTML stack inserted after it, or in the ordinary
             // stack above it) ends the search ignored.
             let special_blocked = is_any_other
-                && (SPECIAL_HTML_TAGS.iter().any(|name| {
-                    foreign_html_stack.positions.get(*name).is_some_and(|list| {
-                        list.last()
-                            .is_some_and(|&i| foreign_html_stack.seqs[i] > target_seq)
-                    })
-                }) || SPECIAL_HTML_TAGS
+                && (SPECIAL_HTML_TAGS
                     .iter()
-                    .any(|name| html_ancestor_counts.rposition_from(name, pos + 1).is_some()));
+                    .any(|name| foreign_html_stack.has_name_seq_gt(name, target_seq))
+                    || SPECIAL_HTML_TAGS
+                        .iter()
+                        .any(|name| html_ancestor_counts.rposition_from(name, pos + 1).is_some()));
             if special_blocked
                 || (!matches!(tag, "table" | "td" | "th") && !foreign_elem_integration.is_empty())
                 || foreign_html_stack.has_scope_stop_seq_gt_for(tag, target_seq)
@@ -3950,17 +4172,40 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                                     // `p` below the popped roots
                                                     // (bounded by the template
                                                     // base) instead of leaving
-                                                    // it as a phantom ancestor.
+                                                    // it as a phantom ancestor —
+                                                    // but only when the segment
+                                                    // handler's false is not a
+                                                    // button-scope verdict: no
+                                                    // button-scope stop above a
+                                                    // segment `p`, and none above
+                                                    // the ordinary `p` in ancestry
+                                                    // order either.
                                                     let anc_base = template_html_base
                                                         .min(html_ancestor_stack.len());
-                                                    handle_ordinary_html_end_tag(
-                                                        &mut html_ancestor_stack,
-                                                        &mut html_ancestor_counts,
-                                                        &mut html_ancestor_seqs,
-                                                        anc_base,
-                                                        &tname,
-                                                        &SPECIAL_HTML_TAGS,
-                                                    );
+                                                    let segment_blocked = foreign_html_stack
+                                                        .segment_scope_blocked(
+                                                            foreign_stack.len(),
+                                                            "p",
+                                                        );
+                                                    let ordinary_blocked = html_ancestor_counts
+                                                        .rposition_from("p", anc_base)
+                                                        .is_some_and(|opos| {
+                                                            foreign_html_stack
+                                                                .has_scope_stop_seq_gt_for(
+                                                                    "p",
+                                                                    html_ancestor_seqs[opos],
+                                                                )
+                                                        });
+                                                    if !segment_blocked && !ordinary_blocked {
+                                                        handle_ordinary_html_end_tag(
+                                                            &mut html_ancestor_stack,
+                                                            &mut html_ancestor_counts,
+                                                            &mut html_ancestor_seqs,
+                                                            anc_base,
+                                                            &tname,
+                                                            &SPECIAL_HTML_TAGS,
+                                                        );
+                                                    }
                                                 }
                                             }
                                         } else {
@@ -4344,15 +4589,34 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                         // (`<p><svg><g></p>`): close it
                                         // there too, or it lingers as a
                                         // phantom ancestor for every
-                                        // later auto-close/scope search.
-                                        handle_ordinary_html_end_tag(
-                                            &mut html_ancestor_stack,
-                                            &mut html_ancestor_counts,
-                                            &mut html_ancestor_seqs,
-                                            0,
-                                            &tag_name,
-                                            &SPECIAL_HTML_TAGS,
-                                        );
+                                        // later auto-close/scope search —
+                                        // but only when the segment
+                                        // handler's false is not a
+                                        // button-scope verdict: no
+                                        // button-scope stop above a
+                                        // segment `p`, and none above the
+                                        // ordinary `p` in ancestry order
+                                        // either.
+                                        let segment_blocked = foreign_html_stack
+                                            .segment_scope_blocked(foreign_stack.len(), "p");
+                                        let ordinary_blocked = html_ancestor_counts
+                                            .rposition_from("p", 0)
+                                            .is_some_and(|opos| {
+                                                foreign_html_stack.has_scope_stop_seq_gt_for(
+                                                    "p",
+                                                    html_ancestor_seqs[opos],
+                                                )
+                                            });
+                                        if !segment_blocked && !ordinary_blocked {
+                                            handle_ordinary_html_end_tag(
+                                                &mut html_ancestor_stack,
+                                                &mut html_ancestor_counts,
+                                                &mut html_ancestor_seqs,
+                                                0,
+                                                &tag_name,
+                                                &SPECIAL_HTML_TAGS,
+                                            );
+                                        }
                                     }
                                 }
                             } else {
@@ -4601,12 +4865,8 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                     && template_depth == 0
                                     && !html_ancestor_counts.contains_key("table")
                                     && !html_ancestor_counts.contains_key("template")
-                                    && !foreign_html_stack
-                                        .positions
-                                        .contains_key("table")
-                                    && !foreign_html_stack
-                                        .positions
-                                        .contains_key("template"))
+                                    && !foreign_html_stack.contains_name("table")
+                                    && !foreign_html_stack.contains_name("template"))
                             {
                                 ancestry_seq += 1;
                                 foreign_html_stack.push_entry(
@@ -4683,8 +4943,8 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                             && template_depth == 0
                             && !html_ancestor_counts.contains_key("table")
                             && !html_ancestor_counts.contains_key("template")
-                            && !foreign_html_stack.positions.contains_key("table")
-                            && !foreign_html_stack.positions.contains_key("template");
+                            && !foreign_html_stack.contains_name("table")
+                            && !foreign_html_stack.contains_name("template");
                         if should_push && !table_part_ignored && !VOID_HTML_TAGS.contains(&eff_name)
                         {
                             html_ancestor_push(
@@ -5365,7 +5625,14 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
         items.push(WorkshopBrowseItem {
             preview: WorkshopPreview {
                 workshop_id,
-                title: string(&result["title"]),
+                title: {
+                    let title = string(&result["title"]);
+                    if title.trim().is_empty() {
+                        "Untitled Workshop Wallpaper".to_string()
+                    } else {
+                        title
+                    }
+                },
                 description: string(&result["short_description"]),
                 preview_url: thumbnail(&result["preview_url"]),
                 file_size_bytes: number(&result["file_size"]),

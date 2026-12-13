@@ -26,7 +26,7 @@ import { Badge, SectionTitle, SegmentedControl, Thumb, ToggleRow, ViewHeader, ca
 import { Dropdown } from '../Dropdown';
 import { ColorPicker, normalizeHex } from '../ColorPicker';
 import { isWindowsPlatform } from '../WindowControls';
-import { PhotoTransitionControls, persistedAlbumsFeaturedOnly, rememberAlbumsFeaturedOnly, storedAlbumsFeaturedOnly } from '../SourceDetails';
+import { PhotoTransitionControls, albumsFeaturedOnlyAtSend, isAlbumsFeaturedWritePending, persistedAlbumsFeaturedOnly, rememberAlbumsFeaturedOnly, storedAlbumsFeaturedOnly, useAlbumsFeaturedWritePending } from '../SourceDetails';
 import { bumpSavingCount, isBackupImporting } from '../settingsBusy';
 
 const MIN_CACHE = 100 * MB;
@@ -490,6 +490,11 @@ export const PhotosApiView: React.FC = () => {
   // the change must not re-sync (and snap the toggle back) from the
   // not-yet-updated derived/persisted flags.
   const albumsFeaturedOnlyFlightRef = useRef(0);
+  // Shared albums-featured write tracker (SourceDetails): a drawer pick
+  // in flight must gate this view's segmented/Featured writes too, or
+  // they re-send the stale persisted preference over the drawer's
+  // optimistic toggle value.
+  const albumsFeaturedWritePending = useAlbumsFeaturedWritePending();
   const [albumSubmitting, setAlbumSubmitting] = useState(false);
   const catalogSeq = useRef(0);
   const pendingCacheWrite = useRef<number | null>(null);
@@ -681,9 +686,16 @@ export const PhotosApiView: React.FC = () => {
       // it would make Hide blacklist an off-screen photo). When an
       // exact-source group is present, the latest shown across the whole
       // group is authoritative: this entry included, partners after it so
-      // a tie goes to the carrier.
-      if (inSpanMode && isPhotoSource(activeMonitor)) {
-        const exact = others.filter((m) => sourceKey(m.activeSource) === sourceKey(activeMonitor.activeSource));
+      // a tie goes to the carrier. The group is keyed to the DRAWN span
+      // source (the source monitor), not this display's own retained
+      // source: a secondary retaining an older source still draws the
+      // span source, so its direct entry is stale next to the span
+      // source's routed entry — keying the group (and its gate) to the
+      // secondary's own source found no exact partners and presented
+      // that stale entry as current.
+      const drawnSource = inSpanMode && !activeIsSpanSource ? spanSource : activeMonitor;
+      if (inSpanMode && isPhotoSource(drawnSource)) {
+        const exact = others.filter((m) => sourceKey(m.activeSource) === sourceKey(drawnSource.activeSource));
         if (exact.length > 0) {
           return latestPhoto([directCurrentPhoto, ...partnerPhotos(exact)]) ?? directCurrentPhoto;
         }
@@ -694,10 +706,16 @@ export const PhotosApiView: React.FC = () => {
     // same-source partner's photo is that partner's own picture, not this
     // display's, however identical the source. The drawn gates apply here
     // too, for the same stale-carrier reason as the direct branch.
-    if (inSpanMode && isPhotoSource(activeMonitor) && !drawnGateBlocks) {
-      const exact = others.filter((m) => sourceKey(m.activeSource) === sourceKey(activeMonitor.activeSource));
-      const routed = latestPhoto(partnerPhotos(exact));
-      if (routed) return routed;
+    if (inSpanMode && !drawnGateBlocks) {
+      // Keyed to the drawn span source like the direct branch above: a
+      // spanned secondary's routed entry belongs to the span source's
+      // exact-source group, not to its own retained source.
+      const drawnSource = !activeIsSpanSource ? spanSource : activeMonitor;
+      if (isPhotoSource(drawnSource)) {
+        const exact = others.filter((m) => sourceKey(m.activeSource) === sourceKey(drawnSource.activeSource));
+        const routed = latestPhoto(partnerPhotos(exact));
+        if (routed) return routed;
+      }
     }
     if (settings?.multiMonitorMode !== 'span') return null;
     // Generic span fallback: this display is drawn from the span source
@@ -714,8 +732,12 @@ export const PhotosApiView: React.FC = () => {
     ]);
     if (!spanRoutedPhoto) return null;
     if (drawnIsNonPhoto(activeMonitor)) return null;
-    const carriers = others.filter((partner) => !drawnIsNonPhoto(partner));
-    return latestPhoto(partnerPhotos(carriers));
+    // Return ONLY the span source's routed candidates (exact-source
+    // partners + the span source itself — the pool spanRoutedPhoto was
+    // built from): re-running latest-wins over ALL partners let a
+    // non-exact partner's stale-but-newest entry outrank the photo the
+    // span source is actually showing.
+    return spanRoutedPhoto;
   })();
   const queue = offlinePhotosForDisplay(photoStatus, activeMonitor, settings?.skipMismatchedOrientation ?? true);
   const favorites = photoStatus?.favoritePhotos ?? [];
@@ -930,8 +952,27 @@ export const PhotosApiView: React.FC = () => {
       // discards a superseded apply's list landing silently, and a resolved
       // promise over a discarded landing must not toast "now on" over a
       // display showing something else.
-      const landed = useAppStore.getState().monitors.find((m) => m.monitorId === monitorId);
-      if (landed?.activeSource.kind === 'photo_api') toast.success(`Photos are now on ${displayName}`);
+      const landedState = useAppStore.getState();
+      const landed = landedState.monitors.find((m) => m.monitorId === monitorId);
+      // Span mode (MonitorsView's primary-based landed check, mirrored):
+      // a spanned secondary draws the span source, and the backend
+      // leaves the secondary's own source pinned at its previous entry
+      // — verifying against its own source reads false even though the
+      // apply landed on the primary. Verify against the span source's
+      // landed source instead, unless this display is pinned to its own
+      // per-display runtime (video/web/application item), in which case
+      // its own source is what the apply lands on.
+      const spanSourceLanded = landedState.settings?.multiMonitorMode === 'span'
+        ? landedState.monitors.find((m) => m.isPrimary) ?? landedState.monitors[0]
+        : undefined;
+      const landedItem = landed
+        ? currentWallpaperForMonitor(landed, landedState.wallpapers, landedState.photoStatus).wallpaper
+        : undefined;
+      const pinnedNative = !!landedItem && (landedItem.type === 'video' || landedItem.type === 'web' || landedItem.type === 'application');
+      const landedKind = spanSourceLanded && spanSourceLanded.monitorId !== monitorId && !pinnedNative
+        ? spanSourceLanded.activeSource.kind
+        : landed?.activeSource.kind;
+      if (landedKind === 'photo_api') toast.success(`Photos are now on ${displayName}`);
     })();
   };
   // A playlist displaying a photo is rotated photos too (the backend
@@ -1195,8 +1236,8 @@ export const PhotosApiView: React.FC = () => {
           label="Photo source"
           value={mode}
           options={PHOTO_POOL_OPTIONS}
-          disabled={!photoStatus || photoStatus?.isRefilling || photoActionPending}
-          onChange={(next) => { if (!photoStatus || photoStatus.isRefilling || pendingActionsRef.current > 0) return; void runPhotoAction(() => setPhotoFilter(next, storedAlbumsFeaturedOnly() ?? albumsFeaturedOnly)); }}
+          disabled={!photoStatus || photoStatus?.isRefilling || photoActionPending || albumsFeaturedWritePending}
+          onChange={(next) => { if (!photoStatus || photoStatus.isRefilling || pendingActionsRef.current > 0 || isAlbumsFeaturedWritePending()) return; void runPhotoAction(() => setPhotoFilter(next, albumsFeaturedOnlyAtSend() ?? albumsFeaturedOnly)); }}
         />
         {mode === 'albums' && (
           <div style={{ marginTop: 12 }}>
@@ -1208,9 +1249,9 @@ export const PhotosApiView: React.FC = () => {
               // toggle back until then (and the failure rollback below had
               // no visual effect at all).
               checked={albumsFeaturedOnly}
-              disabled={photoStatus?.isRefilling || photoActionPending}
+              disabled={photoStatus?.isRefilling || photoActionPending || albumsFeaturedWritePending}
               onChange={(next) => {
-                if (photoStatus?.isRefilling || pendingActionsRef.current > 0) return;
+                if (photoStatus?.isRefilling || pendingActionsRef.current > 0 || isAlbumsFeaturedWritePending()) return;
                 // Roll the remembered preference back when the save fails, so it never
                 // diverges from what the backend actually applied. The
                 // rollback is now visible (checked binds the optimistic
@@ -1477,7 +1518,7 @@ export const PhotosApiView: React.FC = () => {
       </section>
 
       {/* Up Next Queue */}
-      <SectionTitle>{photoStatus === null ? 'Loading…' : formatOfflinePhotoCount(queue.length)}</SectionTitle>
+      <SectionTitle>{photoStatus ? formatOfflinePhotoCount(queue.length) : 'Loading…'}</SectionTitle>
       <div style={cardGrid}>
         {queue.slice(0, queueShown).map((photo, idx) => (
           <PhotoTile key={photo.id} photo={photo}>

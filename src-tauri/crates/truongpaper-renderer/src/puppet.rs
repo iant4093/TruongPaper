@@ -1021,10 +1021,20 @@ fn header_score_inner_fold(
             // is a real field, not the phantom's shifted-in zero word);
             // only the phantom signature (non-credible id *and* zero
             // `unk`) loses the exemption.
+            //
+            // Round-36 refinement: the phantom signature also requires
+            // the predecessor relationship `id == peer_id << 8` (the
+            // candidate is exactly the peer header shifted one byte
+            // early). A genuine header with a wild (non-credible) id
+            // and zero `unk` whose successor residue id does not shift
+            // back to it (e.g. id 20000 -> residue 78, 78<<8 = 19968)
+            // is not its phantom pattern and keeps the exemption.
+            let predecessor_relationship = matches!(peer_id, Some(pid)
+                if pid != 0 && (pid as i64) * 256 == id as i64);
             let successor_shift_exempt = dist == 1
                 && !first_empty
                 && id >= 256
-                && ((1..=10_000).contains(&id) || unk != 0)
+                && ((1..=10_000).contains(&id) || unk != 0 || !predecessor_relationship)
                 && peer_id == Some(id >> 8)
                 && eff
                     .first()
@@ -1071,13 +1081,34 @@ fn header_score_inner_fold(
             // it (its successor id is non-credible shift residue by
             // construction, like dist-1).
             let absorption_phantom = !no_absorb_bonus && !(1..=10_000).contains(&id);
-            let successor_wild_exempt =
-                (dist == 1 && peer_id == Some(succ_id_1) && !succ_credible && !absorption_phantom)
-                    || (dist == 2
-                        && first_empty
-                        && !succ_credible
-                        && peer_id == Some(succ_id_2)
-                        && no_absorb_bonus);
+            // t-1 phantom of a zero-`unk` genuine header whose id is
+            // itself outside the credible range: the phantom reads a
+            // shifted non-credible id with zero `unk` (the genuine
+            // header's id-high byte and zero `unk` shifted in), and its
+            // +1 successor — the genuine header — reads wild precisely
+            // because the genuine id exceeds 10000. The wild exemption
+            // must not rescue the phantom from the predecessor penalty:
+            // a neighbour only counts as plausible shift residue when
+            // the candidate does not carry this phantom pattern (zero
+            // `unk`, non-credible id, and the predecessor relationship
+            // `id == succ_id << 8`); the zero-`unk` genuine header then
+            // wins the veto outright in `exact_header_with_score`,
+            // regardless of neighbour id. A genuine header whose id is
+            // not exactly its successor's shifted id (20000 -> 78,
+            // 3M -> 11718) does not carry the pattern.
+            let zero_unk_phantom_pattern =
+                !(1..=10_000).contains(&id) && unk == 0 && (succ_id_1 as i64) * 256 == id as i64;
+            let successor_wild_exempt = (dist == 1
+                && peer_id == Some(succ_id_1)
+                && !succ_credible
+                && !absorption_phantom
+                && !zero_unk_phantom_pattern)
+                || (dist == 2
+                    && first_empty
+                    && !succ_credible
+                    && peer_id == Some(succ_id_2)
+                    && no_absorb_bonus
+                    && !zero_unk_phantom_pattern);
             if successor_shift_exempt || successor_shift_exempt2 || successor_wild_exempt {
                 continue;
             }
@@ -1163,12 +1194,19 @@ fn exact_header_excluding(bytes: &[u8], pos: usize, exclude: usize) -> bool {
     if score < 60 {
         return false;
     }
+    // A zero-`unk` candidate wins over its t-1 phantom regardless of
+    // the phantom's (shifted, wild) neighbour id: the phantom is this
+    // header read one byte early, never an independent veto here.
+    let zero_unk = bytes.get(pos + 4..pos + 8) == Some(&[0u8, 0, 0, 0][..]);
     let mut vetoes = 0usize;
     for delta in [-2i64, -1, 1, 2] {
         let Some(nb) = pos.checked_add_signed(delta as isize) else {
             continue;
         };
         if nb == exclude {
+            continue;
+        }
+        if delta == -1 && zero_unk {
             continue;
         }
         // Distance-2 neighbours are this header's own ±2 shift parses
@@ -1245,6 +1283,14 @@ fn exact_header_with_score(bytes: &[u8], pos: usize, scored: Option<i32>) -> boo
         if (1..=10_000).contains(&succ_id_1) {
             return false;
         }
+        // Zero-`unk` phantom pattern (see `header_score_inner`): a
+        // shifted non-credible id with zero `unk` in the predecessor
+        // relationship `id == succ_id << 8` is the t-1 phantom of a
+        // zero-`unk` genuine header, not a header whose wild successor
+        // is mere residue.
+        if !(1..=10_000).contains(&id) && unk == 0 && (succ_id_1 as i64) * 256 == id as i64 {
+            return false;
+        }
         let nb_id = bytes
             .get(nb..nb + 4)
             .and_then(|b| b.try_into().ok())
@@ -1264,6 +1310,11 @@ fn exact_header_with_score(bytes: &[u8], pos: usize, scored: Option<i32>) -> boo
         let Some(nb) = pos.checked_add_signed(delta as isize) else {
             continue;
         };
+        // Exact zero-`unk` header wins over its t-1 phantom regardless
+        // of the phantom's neighbour id (see `exact_header_excluding`).
+        if delta == -1 && pos_unk == Some([0u8, 0, 0, 0]) {
+            continue;
+        }
         if wild_successor(delta, nb) {
             continue;
         }
@@ -2895,6 +2946,30 @@ mod resync_tests {
         let at = bytes.len();
         bytes.extend(header_custom(20_000, [0, 0, 0, 1], b"wave"));
         assert_eq!(find_next_header(&bytes, 0), Some(at));
+    }
+
+    #[test]
+    fn round36_genuine_wild_id_zero_unk_wins_over_t1_phantom() {
+        // Genuine id > 10000 with zero `unk`: its t-1 phantom reads a
+        // shifted wild id with `unk == [0, 0, 0, 'w']` and used to
+        // escape the predecessor penalty via the wild-successor
+        // exemption (the genuine successor id reads wild), then veto
+        // the genuine header at the exact gate. The zero-`unk` header
+        // must win regardless of the phantom's neighbour id.
+        for id in [20_000, 50_000] {
+            let mut bytes = vec![0u8; 2];
+            let at = bytes.len();
+            bytes.extend(header_custom(id, [0, 0, 0, 0], b"wave"));
+            assert!(
+                exact_header(&bytes, at),
+                "genuine zero-unk header must be exact for id {id}"
+            );
+            assert!(
+                !exact_header(&bytes, at - 1),
+                "t-1 phantom must lose exactness for id {id}"
+            );
+            assert_eq!(find_next_header(&bytes, 0), Some(at));
+        }
     }
 
     #[test]

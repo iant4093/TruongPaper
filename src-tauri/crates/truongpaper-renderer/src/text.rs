@@ -650,18 +650,88 @@ fn font_contents_hash_memoized(data: &[u8]) -> u64 {
     h
 }
 
+// Memoised `gvar` bytes hash per face identity (pointer + length +
+// directory hash): the hash participates in every contents-hash memo
+// key computation, so without this memo a key computation re-read
+// the whole `gvar` region on every call even though the ranges and
+// directory were already memoised.
+thread_local! {
+    static FACE_GVAR_BYTES_HASH_CACHE: std::cell::RefCell<HashMap<(usize, usize, u64), u64>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
 /// Hash of exactly the `gvar` table bytes the precheck walks (each
 /// directory-declared range, validated inside `data` by
 /// [`gvar_table_ranges`]): the strong identity component for the
 /// contents-hash memo — same directory records with different `gvar`
-/// contents must not collide.
+/// contents must not collide. Identical ranges (collections sharing
+/// one `gvar`, repeated directory records) are hashed once, total
+/// hashed bytes are capped (beyond the cap a head/strided/tail
+/// sample covers each range, like [`font_key_tables_hash`]), and the
+/// result is memoised per directory hash.
 fn font_gvar_bytes_hash(data: &[u8]) -> u64 {
+    const MAX_GVAR_HASH_BYTES: usize = 8 << 20;
+    const FULL_HASH_RANGE_BYTES: usize = 1 << 18;
+    const HEAD_SAMPLE_BYTES: usize = 4096;
+    const BLOCK_SAMPLE_BYTES: usize = 1024;
+    const STRIDE_BLOCKS: usize = 64;
+    let key = (
+        data.as_ptr() as usize,
+        data.len(),
+        font_dir_hash_memoized(data),
+    );
+    if let Some(hit) = FACE_GVAR_BYTES_HASH_CACHE.with(|c| c.borrow().get(&key).copied()) {
+        return hit;
+    }
+    // Dedup identical ranges before hashing (sort + dedup keeps the
+    // result order-stable regardless of directory record order).
+    let mut ranges: Vec<(usize, usize)> = gvar_table_ranges(data).iter().copied().collect();
+    ranges.sort_unstable();
+    ranges.dedup();
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &(off, len) in gvar_table_ranges(data).iter() {
+    let mut budget = MAX_GVAR_HASH_BYTES;
+    for &(off, len) in &ranges {
         fnv1a_update(&mut h, &(off as u64).to_le_bytes());
         fnv1a_update(&mut h, &(len as u64).to_le_bytes());
-        fnv1a_update(&mut h, &data[off..off + len]);
+        if budget == 0 {
+            continue;
+        }
+        let table = &data[off..off + len];
+        if len <= FULL_HASH_RANGE_BYTES {
+            let take = len.min(budget);
+            fnv1a_update(&mut h, &table[..take]);
+            budget -= take;
+            continue;
+        }
+        // Sampled coverage beyond the full-hash cap: head, evenly
+        // strided middle blocks (offsets hashed), then the tail.
+        let head_len = HEAD_SAMPLE_BYTES.min(budget).min(len);
+        fnv1a_update(&mut h, &table[..head_len]);
+        budget -= head_len;
+        let tail_len = HEAD_SAMPLE_BYTES.min(len - head_len);
+        let middle_end = len - tail_len;
+        if middle_end > head_len && budget > 0 {
+            let stride = ((middle_end - head_len) / STRIDE_BLOCKS).max(BLOCK_SAMPLE_BYTES);
+            let mut at = head_len;
+            while at < middle_end && budget >= 1 {
+                let take = BLOCK_SAMPLE_BYTES.min(middle_end - at).min(budget);
+                fnv1a_update(&mut h, &(at as u64).to_le_bytes());
+                fnv1a_update(&mut h, &table[at..at + take]);
+                budget -= take;
+                at += stride;
+            }
+        }
+        if budget > 0 && tail_len > 0 {
+            let take = tail_len.min(budget);
+            let start = len - tail_len;
+            fnv1a_update(&mut h, &(start as u64).to_le_bytes());
+            fnv1a_update(&mut h, &table[start..start + take]);
+            budget -= take;
+        }
     }
+    FACE_GVAR_BYTES_HASH_CACHE.with(|c| {
+        cache_insert_bounded(&mut c.borrow_mut(), key, h);
+    });
     h
 }
 
@@ -3498,7 +3568,12 @@ fn cff_exec_charstring(exec: &mut CffExec, cs: &[u8], depth: u8, st: &mut CffExe
                     return;
                 }
                 if st.stack.len() == 1 && !st.width_seen {
+                    // Plain endchar pops the width operand (ttf-parser):
+                    // leaving it on the shared stack made a following
+                    // seac glyph read stack 5 where the parser reads 4,
+                    // so nested seac expansions escaped counting.
                     st.width_seen = true;
+                    st.stack.pop();
                 }
                 st.ended = true;
                 return;

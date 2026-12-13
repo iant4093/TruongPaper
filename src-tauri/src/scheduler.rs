@@ -2572,31 +2572,34 @@ fn routed_group_for(
     monitor_id: &str,
     extra_ids: &[String],
 ) -> Vec<String> {
-    let mut candidates: Vec<String> = host
-        .monitors_snapshot()
-        .into_iter()
-        .map(|(id, _)| id)
-        .collect();
-    for id in extra_ids {
-        if !candidates.contains(id) {
-            candidates.push(id.clone());
-        }
-    }
-    if !candidates.iter().any(|id| id == monitor_id) {
-        candidates.push(monitor_id.to_string());
-    }
-    let routed_of = host.routed_group_entries(&candidates);
+    routed_group_with_entry_for(host, monitor_id, extra_ids).1
+}
+
+/// [`routed_group_for`] plus the installed routed entry for `monitor_id`,
+/// both from ONE atomic host snapshot
+/// ([`crate::host::WallpaperHost::routed_entry_and_group_entries`]):
+/// sampling the entry and the group as two reads let a span publish land
+/// between them, pairing the pre-move entry with the post-move group
+/// (whose late joiner then compared gen-0 and never superseded).
+fn routed_group_with_entry_for(
+    host: &crate::host::WallpaperHost,
+    monitor_id: &str,
+    extra_ids: &[String],
+) -> (String, Vec<String>) {
+    let (installed, routed_of) = host.routed_entry_and_group_entries(monitor_id, extra_ids);
     let routed_now = routed_of
         .get(monitor_id)
         .cloned()
         .unwrap_or_else(|| monitor_id.to_string());
     let mut group = vec![monitor_id.to_string(), routed_now.clone()];
+    let mut candidates: Vec<String> = routed_of.keys().cloned().collect();
+    candidates.sort();
     for id in candidates {
         if routed_of.get(&id) == Some(&routed_now) && !group.contains(&id) {
             group.push(id);
         }
     }
-    group
+    (installed, group)
 }
 
 /// Snapshot of `monitor_id`'s pending-reset state (see [`LiveResetSnapshot`]).
@@ -2955,13 +2958,16 @@ fn manual_generation_current_for_host(
     plan: &PlannedRotation,
     host: &crate::host::WallpaperHost,
 ) -> bool {
-    let current_routed = host.routed_entry_id(&plan.monitor_id);
     let stamped_ids: Vec<String> = plan
         .manual_routed_generations
         .iter()
         .map(|(id, _)| id.clone())
         .collect();
-    let current_group = routed_group_for(host, &plan.monitor_id, &stamped_ids);
+    // Entry + group from ONE atomic host snapshot: two reads let a span
+    // move land between them (pre-move entry with the post-move group,
+    // whose late joiner compared gen-0 and missed the supersede).
+    let (current_routed, current_group) =
+        routed_group_with_entry_for(host, &plan.monitor_id, &stamped_ids);
     manual_generation_current_routed_group(plan, Some(&current_routed), &current_group)
 }
 

@@ -629,7 +629,10 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
     // monitor's item changes (see the per-monitor map above).
     for (const claim of [...nextClaimsRef.current.values()]) {
       const m = state.monitors.find((x) => x.monitorId === claim.monitorId);
-      if (!m) continue;
+      // Missing monitor = disconnected (PlaybackBar parity): a conclusive
+      // disconnect releases the claim immediately instead of skipping this
+      // claim forever and leaking it until the failsafe.
+      if (!m) { releaseNextClaim(claim.token, claim.monitorId); continue; }
       const itemId = m.activeWallpaperId ?? currentWallpaperForMonitor(m, state.wallpapers, state.photoStatus).photo?.id ?? null;
       if (itemId !== claim.itemId) releaseNextClaim(claim.token, claim.monitorId);
     }

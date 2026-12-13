@@ -88,6 +88,20 @@ export function sortLibrary(items: WallpaperItem[], sort: LibrarySort): Wallpape
 /** Library tile ids for Workshop downloads in progress. */
 const DOWNLOAD_PREFIX = 'download:';
 
+/** Download flight generations in module-level shared maps (mirroring
+ *  SteamWorkshopView): this view unmounts on a tab switch, so a
+ *  cancel/retry begun before leaving must still recognize a dismiss
+ *  (or a newer flight) begun after remounting — per-instance refs
+ *  would let its late settle toast and clear the shared marks a newer
+ *  flight owns. The component refs below alias these maps. */
+const sharedDownloadFlightGen = new Map<string, number>();
+const sharedDownloadDismissHandledGen = new Map<string, number>();
+/** Retry owner generation per workshop id (shared across mounts): see
+ *  SteamWorkshopView — a retry settling after a cancel began in a fresh
+ *  instance must still clear the shared "Retrying…" mark when no newer
+ *  retry owns it, instead of stranding it for the session. */
+const sharedDownloadRetryOwnerGen = new Map<string, number>();
+
 type Entry = { id: string; kind: 'photos' } | { id: string; kind: 'wallpaper'; item: WallpaperItem } | { id: string; kind: 'playlist'; playlist: Playlist }
   | { id: string; kind: 'download'; download: SteamDownloadProgress };
 
@@ -184,6 +198,22 @@ export const AllWallpapersView: React.FC<{
   // reclaim focus for it) when its frame finally runs.
   const favoriteSeqRef = useRef(0);
   const favoriteFlightSeqByIdRef = useRef(new Map<string, number>());
+  // Focus-caused reveal-scroll tracking for the favorite tracker below
+  // (like the download tracker's landing/user-scroll seq): a scroll is
+  // a reveal (exempt) only when it immediately follows focus landing in
+  // that wallpaper's card with no intervening user scroll input FOR
+  // THAT CARD. Without it, the reveal scroll after focus returns to
+  // the card during a favorite write marked the flight away and lost
+  // the settle's search recovery.
+  const favoriteCardFocusLandingAtRef = useRef(new Map<string, number>());
+  const favoriteCardFocusLandingSeqRef = useRef(new Map<string, number>());
+  const favoriteUserScrollSeqByIdRef = useRef(new Map<string, number>());
+  const favoriteRevealSeqRef = useRef(0);
+  const noteFavoriteCardFocusLanding = (id: string) => {
+    const seq = ++favoriteRevealSeqRef.current;
+    favoriteCardFocusLandingSeqRef.current.set(id, seq);
+    favoriteCardFocusLandingAtRef.current.set(id, Date.now());
+  };
   // Latest pointerdown-inside-card per wallpaper id (root pointer capture
   // below): a WKWebView star click never focuses, so at favorite initiation
   // activeElement may be <body> (or an unrelated earlier focus) and only
@@ -217,21 +247,94 @@ export const AllWallpapersView: React.FC<{
       }
       return !!cardEl?.isConnected && cardEl.contains(target);
     };
+    // Reveal-scroll for THIS wallpaper's card — focus-caused only (like
+    // the download tracker's isRevealScrollFor): a recent focus landing
+    // in this card, no user scroll input for this card since that
+    // landing, and focus in the card / the scroll target is its
+    // scroller ancestor. A deliberate wheel/touch/keyboard scroll away
+    // produces exactly the scroller-contains-card shape; the user-scroll
+    // seq (bumped in onAway/onScrollKey) keeps its away record instead
+    // of the following scroll deleting it.
+    const isRevealScrollForFavorite = (id: string, target: EventTarget | null): boolean => {
+      const landingAt = favoriteCardFocusLandingAtRef.current.get(id);
+      const landingSeq = favoriteCardFocusLandingSeqRef.current.get(id);
+      if (landingAt === undefined || landingSeq === undefined) return false;
+      if (Date.now() - landingAt > 1000) return false;
+      if ((favoriteUserScrollSeqByIdRef.current.get(id) ?? 0) > landingSeq) return false;
+      const activeEl = document.activeElement;
+      const activeCard = activeEl instanceof Element ? activeEl.closest?.('.wallpaper-card') : null;
+      const activeCardId = activeCard?.getAttribute('data-wallpaper-id') ?? activeCard?.getAttribute('data-workshop-id') ?? null;
+      if (activeCard && (activeCardId === id || activeCardId === null)) return true;
+      if (!(target instanceof Node)) return false;
+      let cardEl = favoriteCardElRef.current.get(id) ?? null;
+      if (!cardEl || !cardEl.isConnected) {
+        const escaped = id.replace(/["\\]/g, '\\$&');
+        cardEl = document.querySelector(`.wallpaper-card[data-wallpaper-id="${escaped}"], .wallpaper-card[data-workshop-id="${escaped}"]`);
+        if (cardEl) favoriteCardElRef.current.set(id, cardEl);
+      }
+      return !!cardEl && target.contains(cardEl);
+    };
     const onAway = (event: Event) => {
       for (const id of favoriteInFlightRef.current) {
-        favoriteAwayRef.current.set(id, !insideCardFor(id, event.target));
+        const inside = insideCardFor(id, event.target);
+        // User scroll input outside this card invalidates its reveal claim.
+        if (!inside && (event.type === 'wheel' || event.type === 'touchmove' || event.type === 'pointerdown')) {
+          favoriteUserScrollSeqByIdRef.current.set(id, ++favoriteRevealSeqRef.current);
+        }
+        if (inside) {
+          favoriteAwayRef.current.set(id, false);
+          if (event.type === 'pointerdown') noteFavoriteCardFocusLanding(id);
+        } else if (event.type === 'scroll' && isRevealScrollForFavorite(id, event.target)) {
+          favoriteAwayRef.current.set(id, false);
+        } else {
+          favoriteAwayRef.current.set(id, true);
+        }
       }
     };
     const onScrollKey = (event: Event) => {
       const key = (event as KeyboardEvent).key;
       if (key !== 'ArrowLeft' && key !== 'ArrowRight' && key !== 'ArrowUp' && key !== 'ArrowDown'
         && key !== 'PageDown' && key !== 'PageUp' && key !== 'Home' && key !== 'End' && key !== ' ' && key !== 'Spacebar') return;
-      if (document.activeElement !== document.body && event.target !== document.body) return;
+      // Keyboard scroll is user scroll input, like wheel/touch above:
+      // bump the per-flight user-scroll seq so the scroll it produces
+      // next cannot pass the reveal test (download-tracker parity).
+      const activeEl = document.activeElement;
+      const bodyAway = activeEl === document.body && event.target === document.body;
+      if (!bodyAway) {
+        for (const id of favoriteInFlightRef.current) {
+          const activeCard = activeEl instanceof Element ? activeEl.closest?.('.wallpaper-card') : null;
+          const activeCardId = activeCard?.getAttribute('data-wallpaper-id') ?? activeCard?.getAttribute('data-workshop-id') ?? null;
+          const thisCardFocused = !!activeCard && (activeCardId === id || activeCardId === null);
+          const targetInThisCard = insideCardFor(id, event.target);
+          let scrollerHasCard = false;
+          if (!thisCardFocused && !targetInThisCard) {
+            let cardEl = favoriteCardElRef.current.get(id) ?? null;
+            if (!cardEl || !cardEl.isConnected) {
+              const escaped = id.replace(/["\\]/g, '\\$&');
+              cardEl = document.querySelector(`.wallpaper-card[data-wallpaper-id="${escaped}"], .wallpaper-card[data-workshop-id="${escaped}"]`);
+              if (cardEl) favoriteCardElRef.current.set(id, cardEl);
+            }
+            const hasCard = (el: EventTarget | null): boolean =>
+              !!cardEl && el instanceof Node && el !== document.body && el.contains(cardEl);
+            scrollerHasCard = hasCard(event.target) || hasCard(activeEl);
+          }
+          if (!thisCardFocused && !targetInThisCard && !scrollerHasCard) continue;
+          favoriteUserScrollSeqByIdRef.current.set(id, ++favoriteRevealSeqRef.current);
+        }
+        return;
+      }
+      for (const id of favoriteInFlightRef.current) {
+        favoriteUserScrollSeqByIdRef.current.set(id, ++favoriteRevealSeqRef.current);
+      }
       onAway(event);
     };
     const onFocusIn = (event: FocusEvent) => {
       for (const id of favoriteInFlightRef.current) {
-        favoriteAwayRef.current.set(id, !insideCardFor(id, event.target));
+        const inside = insideCardFor(id, event.target);
+        favoriteAwayRef.current.set(id, !inside);
+        // Focus landing in this card mints its reveal claim: the scroll
+        // the browser fires to reveal the newly focused card is exempt.
+        if (inside) noteFavoriteCardFocusLanding(id);
       }
     };
     document.addEventListener('pointerdown', onAway, true);
@@ -329,8 +432,8 @@ export const AllWallpapersView: React.FC<{
   // dismiss that handles a still-pending cancel/retry bumps it, so the
   // late settle can tell its flight was already handled and suppress its
   // duplicate toast/recovery and its clear of a NEWER flight's mark.
-  const downloadFlightGenRef = useRef(new Map<string, number>());
-  const downloadDismissHandledGenRef = useRef(new Map<string, number>());
+  const downloadFlightGenRef = useRef(sharedDownloadFlightGen);
+  const downloadDismissHandledGenRef = useRef(sharedDownloadDismissHandledGen);
   // Focus-caused reveal-scroll tracking for awayIfOutside below: a scroll
   // is a reveal (exempt) only when it immediately follows focus landing
   // in that flight's card with no intervening user scroll input (wheel /
@@ -811,13 +914,24 @@ export const AllWallpapersView: React.FC<{
     // settle already recovered focus — don't re-mint it, and don't clear
     // a newer flight's retrying mark from this late settle.
     const flightGen = downloadFlightGenRef.current.get(workshopId) ?? 0;
+    // Shared retry-owner record (SteamWorkshopView parity): a settle
+    // superseded by a cancel begun in a fresh instance must still clear
+    // the shared mark when no newer retry owns it.
+    sharedDownloadRetryOwnerGen.set(workshopId, flightGen);
     downloadWorkshopItem(workshopId)
       .catch((e) => { if (!isCancelMessage(e)) toast.error(e, 'Download failed'); })
       .finally(() => {
         const genNow = downloadFlightGenRef.current.get(workshopId) ?? 0;
         const ownsFlight = genNow === flightGen
           || genNow === downloadDismissHandledGenRef.current.get(workshopId);
-        if (ownsFlight) clearDownloadRetrying(workshopId);
+        const retryOwnerGen = sharedDownloadRetryOwnerGen.get(workshopId);
+        const supersededByCancel = genNow !== flightGen
+          && isDownloadCancelling(workshopId)
+          && (retryOwnerGen === flightGen || retryOwnerGen === undefined);
+        if (ownsFlight || retryOwnerGen === flightGen || supersededByCancel) {
+          clearDownloadRetrying(workshopId);
+          if (retryOwnerGen === flightGen) sharedDownloadRetryOwnerGen.delete(workshopId);
+        }
         if (genNow === flightGen) recoverDownloadFocus(hadFocusAtInitiation, workshopId);
         // The retry settle must not end a flight a still-pending cancel
         // owns: away moves after this settle would stop being recorded,
@@ -1031,7 +1145,9 @@ export const AllWallpapersView: React.FC<{
     if (event.type === 'pointerdown') {
       favoritePointerCardRef.current.set(id, card);
       noteDownloadCardFocusLanding(id);
+      noteFavoriteCardFocusLanding(id);
     }
+    if (event.type === 'focusin' || event.type === 'focus') noteFavoriteCardFocusLanding(id);
     if (favoriteCardElRef.current.has(id)) favoriteCardElRef.current.set(id, card);
     if (downloadCardElRef.current.has(id)) downloadCardElRef.current.set(id, card);
   }, []);

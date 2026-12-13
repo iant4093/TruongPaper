@@ -284,6 +284,7 @@ pub fn parse_published_file_details(
         // spelling — callers key/dedupe on this and must meet the canonical form.
         workshop_id: requested_normalized.expect("checked above"),
         title: str_field(details, "title")
+            .filter(|t| !t.trim().is_empty())
             .unwrap_or_else(|| "Untitled Workshop Wallpaper".to_string()),
         description: str_field(details, "description").unwrap_or_default(),
         preview_url: crate::browse::trusted_image_url(

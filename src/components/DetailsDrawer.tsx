@@ -131,6 +131,10 @@ export const DetailsDrawer: React.FC<{
         applyHadFocusRef.current = false;
         applyAwayRef.current = false;
         (closeRef.current ?? document.querySelector<HTMLElement>('.view-content h2[tabindex="-1"]'))?.focus();
+        // This early return consumed the external flip: also clear the
+        // modal-suppressed settle record here, or the stale record drives
+        // the settle branch (`due`) on a later commit.
+        applyModalSuppressedRef.current = false;
         return;
       } else if (applyHadFocusRef.current && document.activeElement !== document.body) {
         applyHadFocusRef.current = false;

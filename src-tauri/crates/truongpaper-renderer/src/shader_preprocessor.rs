@@ -171,7 +171,7 @@ fn shader_combos(
             // {combo}`) activates from it instead of never matching.
             let (code, _) = trimmed.split_once("//").unwrap_or((trimmed, ""));
             let last_segment = code
-                .split(';')
+                .split([';', '}'])
                 .filter(|s| !s.trim().is_empty())
                 .last()
                 .unwrap_or("");
@@ -322,6 +322,48 @@ fn hoist_sampler_declarations(source: &str) -> String {
             }
             idx = j;
             continue;
+        }
+        // Sampler after a same-line statement (`float g; uniform
+        // sampler2D g_Texture0;`, `void m(){} uniform sampler2D …`): the
+        // whole-line parse misses it, so hoist only the sampler
+        // segment(s) and leave the preceding statement(s) in place.
+        if depth == 0 && sampler2d_declarator_names(line).is_none() {
+            let mut chunks: Vec<&str> = Vec::new();
+            let mut chunk_start = 0usize;
+            for (i, c) in line.char_indices() {
+                if c == ';' || c == '}' {
+                    chunks.push(&line[chunk_start..=i]);
+                    chunk_start = i + c.len_utf8();
+                }
+            }
+            if chunk_start < line.len() {
+                chunks.push(&line[chunk_start..]);
+            }
+            let mut any_sampler = false;
+            let mut last_hoisted = false;
+            let mut rendered: Vec<(bool, &str)> = Vec::new();
+            for chunk in &chunks {
+                let chunk_code = chunk.split("//").next().unwrap_or(chunk).trim();
+                let is_sampler = sampler2d_declarator_names(chunk_code).is_some();
+                let comment_only = chunk_code.is_empty();
+                let hoist = is_sampler || (comment_only && last_hoisted);
+                if is_sampler {
+                    any_sampler = true;
+                    last_hoisted = true;
+                } else if !comment_only {
+                    last_hoisted = false;
+                }
+                rendered.push((hoist, chunk));
+            }
+            if any_sampler {
+                for (hoist, chunk) in rendered {
+                    let target = if hoist { &mut hoisted } else { &mut rest };
+                    target.push_str(chunk.trim_start());
+                    target.push('\n');
+                }
+                idx += 1;
+                continue;
+            }
         }
         // Whitespace-flexible via the shared sampler parser: a tab-aligned
         // or multi-space `uniform\tsampler2D …` must hoist exactly like the
@@ -513,13 +555,16 @@ fn parse_varying_decl(core: &str) -> Option<(&str, usize, &str)> {
                 | "sample"
         )
     };
-    let (mut tok, mut rest) = take_token(core.trim())?;
+    // A balanced `layout(…)` prefix may lead the declaration
+    // (`layout(location = 0) varying vec4 …`) or sit between the storage
+    // qualifier and the type: skip it like `uniform_decl_rest` does.
+    let (mut tok, mut rest) = take_token(skip_layout_prefix(core.trim()))?;
     // Precision/interpolation qualifiers may precede the storage qualifier
     // (`highp varying vec4 …`, `flat varying vec4 …`, `flat highp out vec4 …`)
     // and sit between it and the type (`varying highp vec4 …`,
     // `varying flat vec4 …`); skip any run in either position.
     while is_qualifier(tok) {
-        let (k, r) = take_token(rest)?;
+        let (k, r) = take_token(skip_layout_prefix(rest))?;
         tok = k;
         rest = r;
     }
@@ -527,9 +572,9 @@ fn parse_varying_decl(core: &str) -> Option<(&str, usize, &str)> {
     if !matches!(kind, "varying" | "in" | "out") {
         return None;
     }
-    let (mut tok, mut rest2) = take_token(rest)?;
+    let (mut tok, mut rest2) = take_token(skip_layout_prefix(rest))?;
     while is_qualifier(tok) {
-        let (k, r) = take_token(rest2)?;
+        let (k, r) = take_token(skip_layout_prefix(rest2))?;
         tok = k;
         rest2 = r;
     }
@@ -1516,6 +1561,7 @@ fn declared_integer_names(src: &str) -> HashSet<String> {
             rest,
             &[
                 "const",
+                "static",
                 "varying",
                 "uniform",
                 "attribute",
@@ -2272,6 +2318,67 @@ fn binary_operand_width(
 /// `v_X + vec4(uv, 0.0, 0.0)`). Scalar operands are left alone (GLSL
 /// broadcasts them), as are comparison/logical RHS shapes at the
 /// widening root (their operands are still recursed into).
+/// Top-level ternary bounds (`?` index, matching `:` index) of `expr`,
+/// skipping bracketed regions and comments. The colon matches the first
+/// `?` with nested ternaries accounted (right-associative `a ? b : c ? d
+/// : e` binds the second `?` to the else branch).
+fn top_level_ternary_bounds(expr: &str) -> Option<(usize, usize)> {
+    let bytes = expr.as_bytes();
+    let mut bracket = 0i32;
+    let mut question = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'/') => break,
+            b'(' | b'[' | b'{' => bracket += 1,
+            b')' | b']' | b'}' => bracket -= 1,
+            b'?' if bracket <= 0 => {
+                question = Some(i);
+                break;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let q = question?;
+    let mut nested = 0i32;
+    let mut bracket = 0i32;
+    let mut i = q + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'/') => break,
+            b'(' | b'[' | b'{' => bracket += 1,
+            b')' | b']' | b'}' => bracket -= 1,
+            b'?' if bracket <= 0 => nested += 1,
+            b':' if bracket <= 0 => {
+                if nested == 0 {
+                    return Some((q, i));
+                }
+                nested -= 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
 fn widen_narrow_binary_operand(
     rhs: &str,
     var_name: &str,
@@ -2310,6 +2417,64 @@ fn widen_narrow_binary_operand_depth(
                 return Some(format!("({changed})"));
             }
         }
+    }
+    // Ternary root: GLSL requires both branches to share a type, so a
+    // mismatched pair (`c ? vec4v : uv`) is widened branch-wise to the
+    // widest branch — the binary scan below must not split across the
+    // `?`/`:` (its root split would mis-read the branches).
+    if let Some((q, c)) = top_level_ternary_bounds(expr) {
+        let cond = expr[..q].trim();
+        let then_b = expr[q + 1..c].trim();
+        let else_b = expr[c + 1..].trim();
+        if cond.is_empty() || then_b.is_empty() || else_b.is_empty() {
+            return None;
+        }
+        let then_changed = widen_narrow_binary_operand_depth(
+            then_b,
+            var_name,
+            widths,
+            array_dims,
+            fn_returns,
+            depth + 1,
+        );
+        let else_changed = widen_narrow_binary_operand_depth(
+            else_b,
+            var_name,
+            widths,
+            array_dims,
+            fn_returns,
+            depth + 1,
+        );
+        if then_changed.is_some() || else_changed.is_some() {
+            return Some(format!(
+                "{cond} ? {} : {}",
+                then_changed.as_deref().unwrap_or(then_b),
+                else_changed.as_deref().unwrap_or(else_b)
+            ));
+        }
+        let tw = widening_rhs_width(then_b, var_name, widths, array_dims, fn_returns);
+        let ew = widening_rhs_width(else_b, var_name, widths, array_dims, fn_returns);
+        if let (Some(tw), Some(ew)) = (tw, ew) {
+            let target = tw.max(ew);
+            if tw != ew && target >= 2 {
+                let widen = |side: &str, w: usize| -> String {
+                    if w == target {
+                        side.to_string()
+                    } else {
+                        format!(
+                            "vec{target}({side}, {})",
+                            vec!["0.0"; target - w].join(", ")
+                        )
+                    }
+                };
+                return Some(format!(
+                    "{cond} ? {} : {}",
+                    widen(then_b, tw),
+                    widen(else_b, ew)
+                ));
+            }
+        }
+        return None;
     }
     // Root operator: the loosest-binding top-level binary operator (the
     // last one at that precedence, for left associativity). Splitting
@@ -2722,7 +2887,16 @@ fn rewrite_linked_assignments(
                 _ => format!(", {}", vec!["0.0"; fillers].join(", ")),
             };
             let lhs = &code[idx..idx + target_len];
-            let replacement = format!("{lhs} {op} vec4({rhs}{suffix})");
+            // A ternary-root RHS gets its narrower branch widened to the
+            // widest branch first (the whole-RHS vec4 wrap below cannot
+            // repair a mismatched-branch ternary inside it).
+            let rhs_repaired = if top_level_ternary_bounds(rhs).is_some() {
+                widen_narrow_binary_operand(rhs, var_name, widths, array_dims, fn_returns)
+                    .unwrap_or_else(|| rhs.to_string())
+            } else {
+                rhs.to_string()
+            };
+            let replacement = format!("{lhs} {op} vec4({rhs_repaired}{suffix})");
             code = format!("{}{}{}", &code[..idx], replacement, &code[semi..]);
             search_from = idx + replacement.len();
             changed = true;
@@ -4549,11 +4723,9 @@ fn logical_line_chunks(src: &str) -> Vec<(usize, String)> {
     // after it stays its own chunk (attaching it swallowed the next
     // statement into the header chunk and broke its conversion).
     let buf_pending = |buf: &str| -> bool {
-        let joined: String = buf
-            .lines()
-            .map(|l| l.split("//").next().unwrap_or(l))
-            .collect::<Vec<_>>()
-            .join("\n");
+        // Mask `//` AND `/* … */` comments: a paren/semicolon inside a
+        // block comment must not perturb the pending-statement test.
+        let joined = strip_comments(buf);
         let mut depth = 0i32;
         let mut last_semi: Option<usize> = None;
         for (i, c) in joined.char_indices() {
@@ -4586,6 +4758,11 @@ fn logical_line_chunks(src: &str) -> Vec<(usize, String)> {
     let mut start = 0usize;
     let mut started = false;
     let mut depth = 0i32;
+    // Comment-masked twin of the source (byte-length preserving, block
+    // comments carried across lines): paren counting below reads this
+    // view so `(`/`)`/`;` inside `/* … */` spans never desync depth.
+    let masked_src = strip_comments(src);
+    let masked_lines: Vec<&str> = masked_src.lines().collect();
     for (i, line) in src.lines().enumerate() {
         // Preprocessor directives and comment-only lines are their own
         // chunk: merging them into the next statement would swallow the
@@ -4610,7 +4787,7 @@ fn logical_line_chunks(src: &str) -> Vec<(usize, String)> {
             buf.push('\n');
         }
         buf.push_str(line);
-        let code = line.split("//").next().unwrap_or(line);
+        let code = masked_lines.get(i).copied().unwrap_or(line);
         let mut last_top_semi: Option<usize> = None;
         // Attached comment/directive lines carry no statement code:
         // their parens/semicolons must not perturb the pending
@@ -5023,6 +5200,7 @@ fn declared_scalar_types(src: &str) -> HashMap<String, String> {
             crate::shader_compat::strip_braceless_prefix(segment.trim()),
             &[
                 "const",
+                "static",
                 "varying",
                 "uniform",
                 "attribute",
@@ -5094,6 +5272,7 @@ fn declared_scalar_types(src: &str) -> HashMap<String, String> {
                         clause.trim(),
                         &[
                             "const",
+                            "static",
                             "in",
                             "out",
                             "inout",
@@ -5712,9 +5891,13 @@ fn convert_plain_scalar_statement(
 /// the statement (the old plain `split(';')` broke for-init declarations
 /// and the body statement after the header into unconvertible pieces).
 fn split_semicolons_paren_depth(s: &str) -> Vec<&str> {
+    // Depth on the comment-masked twin (byte-length preserving, so
+    // indices line up with `s`): parens/brackets/semicolons inside
+    // `/* … */` (or `//`) comments are comment text, not structure.
+    let masked = strip_comments(s);
     let mut parts = Vec::new();
     let (mut paren, mut bracket, mut start) = (0i32, 0i32, 0usize);
-    for (i, c) in s.char_indices() {
+    for (i, c) in masked.char_indices() {
         match c {
             '(' => paren += 1,
             ')' => paren -= 1,
@@ -6001,7 +6184,9 @@ fn convert_one_scalar_decl(
         let Some(first) = rest.split_whitespace().next() else {
             return None;
         };
-        if matches!(first, "const" | "highp" | "mediump" | "lowp") && rest.len() > first.len() {
+        if matches!(first, "const" | "static" | "highp" | "mediump" | "lowp")
+            && rest.len() > first.len()
+        {
             qualifiers.push(first);
             rest = rest[first.len()..].trim_start();
         } else {
@@ -8028,7 +8213,12 @@ fn matrix_columns(ty: &str) -> u32 {
 /// Text after an `attribute`/`in` attribute keyword (vertex stage:
 /// `in` declarations are attributes there).
 fn attribute_keyword_rest<'a>(s: &'a str) -> Option<&'a str> {
-    decl_keyword_rest(s, "attribute").or_else(|| decl_keyword_rest(s, "in"))
+    // `layout(…)` may lead the declaration or follow the keyword
+    // (`layout(location = 0) attribute vec4 a`, `in layout(...) vec4 a`):
+    // skip it on both sides like `uniform_decl_rest`.
+    let after_kw = decl_keyword_rest(skip_layout_prefix(s.trim_start()), "attribute")
+        .or_else(|| decl_keyword_rest(skip_layout_prefix(s.trim_start()), "in"))?;
+    Some(skip_layout_prefix(after_kw))
 }
 
 fn decl_keyword_rest<'a>(trimmed: &'a str, keyword: &str) -> Option<&'a str> {
@@ -8048,7 +8238,7 @@ fn decl_keyword_rest<'a>(trimmed: &'a str, keyword: &str) -> Option<&'a str> {
 /// (`flat\n in vec4 …`). Complete declarations (containing `;`) never
 /// start a wrap.
 fn wrapped_decl_starter(code: &str, keywords: &[&str]) -> bool {
-    let code = code.trim();
+    let code = skip_layout_prefix(code.trim());
     if code.is_empty() || code.contains(';') {
         return false;
     }
@@ -8267,6 +8457,7 @@ pub(crate) fn attribute_declarations(src: &str) -> Vec<(u32, String, String)> {
                                     break;
                                 }
                             }
+                            let rest = skip_layout_prefix(rest);
                             let first = rest.split_whitespace().next().unwrap_or("");
                             if (first == "attribute" || first == "in")
                                 && rest.split_whitespace().count() >= 2
@@ -8782,6 +8973,12 @@ pub(crate) fn joined_uniform_lines(src: &str) -> Vec<String> {
             let mut acc = first_code.to_string();
             let mut j = i + 1;
             while j < lines.len() && unterminated_uniform_start(&acc) {
+                // A `#directive` line breaks the join (it is emitted as
+                // its own line next, then joining resumes): appending
+                // it folded the directive into the declarator list.
+                if lines[j].trim().starts_with('#') {
+                    break;
+                }
                 let cont = lines[j].trim();
                 let cont_code = cont.split("//").next().unwrap_or(cont).trim();
                 acc.push(' ');
@@ -8822,6 +9019,9 @@ fn joined_uniform_lines_with_comments(src: &str) -> Vec<String> {
             }
             let mut j = i + 1;
             while j < lines.len() && unterminated_uniform_start(&acc) {
+                if lines[j].trim().starts_with('#') {
+                    break;
+                }
                 let cont = lines[j].trim();
                 let (cont_code, cont_comment) = match cont.split_once("//") {
                     Some((code, comment)) => (code.trim(), Some(comment.trim())),
@@ -10977,7 +11177,11 @@ pub fn parse_uniform_comment_metadata(source: &str) -> Vec<UniformCommentMetadat
         // statement on the line (`uniform float a; uniform float b; //
         // {…}` annotates `b` only) — parsing the whole line as one
         // declaration produced a bogus `a; uniform float b` entry.
-        let Some(last_segment) = code.split(';').filter(|s| !s.trim().is_empty()).last() else {
+        let Some(last_segment) = code
+            .split([';', '}'])
+            .filter(|s| !s.trim().is_empty())
+            .last()
+        else {
             continue;
         };
         let Some(rest) = uniform_decl_rest(last_segment.trim()) else {

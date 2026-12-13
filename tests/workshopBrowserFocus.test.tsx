@@ -36,6 +36,21 @@ const rafControl = vi.hoisted(() => {
   }) as typeof globalThis.cancelAnimationFrame;
   return {
     freeze() { frozen = true; },
+    /** Queued frozen callbacks (retry/framer continuations) — >0 after a
+     *  close under freeze proves the retry was actually SCHEDULED (not
+     *  merely hoped for) before any stepping assert runs. */
+    pendingCount() { return queue.size; },
+    /** Run ONE queued frozen callback at a fixed timestamp (framer
+     *  progress stays zero at a frozen ts while timestamp-agnostic retry
+     *  continuations genuinely check their guards). FIFO rotation means
+     *  stepping several frames runs every queued continuation. */
+    stepOne(timestamp: number = performance.now()) {
+      const first = queue.entries().next().value as [number, FrameRequestCallback] | undefined;
+      if (!first) return false;
+      queue.delete(first[0]);
+      first[1](timestamp);
+      return true;
+    },
     thaw() {
       frozen = false;
       const stranded = [...queue.values()];
@@ -197,6 +212,26 @@ it('modal-close NOT-STEAL twin: focusing a real control during the dialog exit m
     await act(async () => { searchInput.focus(); });
     expect(document.activeElement).toBe(searchInput);
     expect(document.activeElement).not.toBe(tileDuringExit);
+    // Round-36 (97 false-pass): EXERCISE the retry while frozen — stepping
+    // queued frames at a frozen timestamp runs the tryRestore
+    // continuations against the still-present dialog (framer progress
+    // stays zero), instead of thawing straight to a dialog-gone assert
+    // that a never-exercised retry would also pass. The retry must see
+    // the real control and stop; the tile stays unfocused throughout.
+    expect(rafControl.pendingCount()).toBeGreaterThan(0);
+    const frozenTs = performance.now();
+    let steppedWhilePresent = 0;
+    for (let step = 0; step < 6 && screen.queryByRole('dialog', { name: 'Workshop Preview' }) !== null; step += 1) {
+      if (!rafControl.stepOne(frozenTs)) break;
+      steppedWhilePresent += 1;
+      await act(async () => {});
+      if (screen.queryByRole('dialog', { name: 'Workshop Preview' }) !== null) {
+        expect(document.activeElement).toBe(searchInput);
+        expect(document.activeElement).not.toBe(tileDuringExit);
+      }
+    }
+    expect(steppedWhilePresent).toBeGreaterThan(0);
+    expect(screen.queryByRole('dialog', { name: 'Workshop Preview' })).not.toBeNull();
   } finally {
     // Thaw: queued frame callbacks replay through the real clock —
     // otherwise the exit/retry continuations never run and the
@@ -514,56 +549,54 @@ it('modal-close NOT-STEAL narrow window: a real control focused AFTER several ex
   }
   await act(async () => { releaseInspect(item); });
   expect(await screen.findByRole('dialog', { name: 'Workshop Preview' })).toBeTruthy();
-  // jsdom completes the framer exit on the first real frame, so freeze
-  // the frame clock with a manually-stepped rAF stub: install it, close
-  // (tryRestore + the exit both queue into the stub), then run ONE frame
-  // batch — tryRestore's first check sees the dialog still present and
-  // schedules its continuation. That is the narrow window: focus a real
-  // control now, after that continuation check, before the next frame.
-  const rafQueue = new Map<number, FrameRequestCallback>();
-  let rafSeq = 0;
-  const origRaf = window.requestAnimationFrame;
-  const origCancelRaf = window.cancelAnimationFrame;
-  window.requestAnimationFrame = ((cb: FrameRequestCallback) => {
-    const id = ++rafSeq;
-    rafQueue.set(id, cb);
-    return id;
-  }) as typeof window.requestAnimationFrame;
-  window.cancelAnimationFrame = ((id: number) => { rafQueue.delete(id); }) as typeof window.cancelAnimationFrame;
+  // Round-36 #19: migrated from the hand-rolled per-window rAF stub to
+  // the hoisted rafControl.freeze() (installed before framer-motion
+  // captured rAF at import, so BOTH the exit loop and tryRestore queue
+  // under the freeze). Drain one real frame first so the preview settle
+  // rAF queued on the real clock fires harmlessly while the modal is open.
+  await act(async () => { await new Promise<void>((resolve) => { requestAnimationFrame(() => resolve()); }); });
+  expect(await screen.findByRole('dialog', { name: 'Workshop Preview' })).toBeTruthy();
+  rafControl.freeze();
   try {
     await act(async () => { useAppStore.getState().closeWorkshopPreview(); });
     // Intermediate pin (frozen clock, deterministic): dialog still
-    // exiting (present), tile NOT focused.
+    // exiting (present), tile NOT focused, and retry+exit callbacks are
+    // genuinely QUEUED under the freeze (pending > 0 proves scheduling).
     expect(screen.queryByRole('dialog', { name: 'Workshop Preview' })).not.toBeNull();
+    expect(rafControl.pendingCount()).toBeGreaterThan(0);
     const tileDuringExit = screen.getByRole('button', { name: 'Preview Test mountain' });
     expect(document.activeElement).not.toBe(tileDuringExit);
-    // Step queued frame callbacks ONE AT A TIME (never a whole batch —
-    // a batch races the framer exit completion in the same queue): each
-    // step runs at most one frame of the exit/retry machinery. Stop as
-    // soon as the dialog disappears (any still-queued retry callback
-    // has then NOT yet made its dialog-gone check) or after a few steps
-    // (retry continuations have run during the exit by then).
-    for (let step = 0; step < 6 && rafQueue.size > 0; step += 1) {
-      const first = rafQueue.entries().next().value as [number, FrameRequestCallback] | undefined;
-      if (!first) break;
-      rafQueue.delete(first[0]);
-      await act(async () => { first[1](performance.now()); });
+    // Step queued frames ONE AT A TIME at a FROZEN timestamp (framer
+    // progress stays zero; the timestamp-agnostic retry continuations
+    // genuinely re-check against the present dialog). FIFO rotation over
+    // several steps runs the tryRestore continuations during the exit —
+    // exercising the retry while frozen, not just asserting its absence.
+    const frozenTs = performance.now();
+    let steppedWhilePresent = 0;
+    for (let step = 0; step < 8 && rafControl.pendingCount() > 0; step += 1) {
       if (screen.queryByRole('dialog', { name: 'Workshop Preview' }) === null) break;
+      const stepped = rafControl.stepOne(frozenTs);
+      if (!stepped) break;
+      await act(async () => {});
+      if (screen.queryByRole('dialog', { name: 'Workshop Preview' }) !== null) {
+        steppedWhilePresent += 1;
+        expect(document.activeElement).not.toBe(tileDuringExit);
+      }
     }
-    // Narrow window: focus a real control now — after whatever exit
-    // frames ran, before the retry's next (dialog-gone) check fires.
+    expect(steppedWhilePresent).toBeGreaterThan(0);
+    expect(screen.queryByRole('dialog', { name: 'Workshop Preview' })).not.toBeNull();
+    expect(rafControl.pendingCount()).toBeGreaterThan(0); // continuations requeued under freeze
+    // Narrow window: focus a real control now — after the retry
+    // continuations ran during the exit, before the next (dialog-gone)
+    // check fires on thaw.
     await act(async () => { searchInput.focus(); });
     expect(document.activeElement).toBe(searchInput);
     expect(document.activeElement).not.toBe(tileDuringExit);
   } finally {
-    // Restore the real clock AND flush callbacks stranded in the stub
-    // queue through it — otherwise the retry continuation never runs
-    // and the post-dialog asserts below would pass vacuously.
-    const stranded = [...rafQueue.values()];
-    rafQueue.clear();
-    window.requestAnimationFrame = origRaf;
-    window.cancelAnimationFrame = origCancelRaf;
-    for (const cb of stranded) origRaf(cb);
+    // Thaw: queued callbacks replay through the real clock — otherwise
+    // the retry continuation is stranded and the post-dialog asserts
+    // below would pass vacuously.
+    rafControl.thaw();
   }
   // Frames advance past dialog-gone: the scheduled continuation must see
   // the real control and NOT steal focus to the tile.
@@ -645,70 +678,55 @@ it('modal-close !dialog guard: focus stranded on <body> DURING the exit does not
   // below under load.
   await act(async () => { await new Promise<void>((resolve) => { requestAnimationFrame(() => resolve()); }); });
   expect(await screen.findByRole('dialog', { name: 'Workshop Preview' })).toBeTruthy();
-  // Freeze the frame clock (same staging as the narrow-window leg) so
-  // the exit cannot complete mid-assertion under load: jsdom otherwise
-  // finishes the exit on the first real frame, racing the body focus.
-  const rafQueue = new Map<number, FrameRequestCallback>();
-  let rafSeq = 0;
-  const origRaf = window.requestAnimationFrame;
-  const origCancelRaf = window.cancelAnimationFrame;
-  window.requestAnimationFrame = ((cb: FrameRequestCallback) => {
-    const id = ++rafSeq;
-    rafQueue.set(id, cb);
-    return id;
-  }) as typeof window.requestAnimationFrame;
-  window.cancelAnimationFrame = ((id: number) => { rafQueue.delete(id); }) as typeof window.cancelAnimationFrame;
+  // Round-36 #19: freeze via the hoisted rafControl (framer captured it
+  // at import, so the exit loop queues under the freeze too). The exit
+  // cannot complete mid-assertion under load, deterministically.
+  rafControl.freeze();
   document.body.tabIndex = -1;
   try {
     await act(async () => { useAppStore.getState().closeWorkshopPreview(); });
-    // During the frozen exit: dialog present, focus stranded on <body>,
-    // tile NOT focused yet (the !dialog half of the guard).
+    // During the frozen exit: dialog present, retry+exit callbacks queued
+    // (pending > 0), focus stranded on <body>, tile NOT focused yet (the
+    // !dialog half of the guard).
     expect(screen.queryByRole('dialog', { name: 'Workshop Preview' })).not.toBeNull();
+    expect(rafControl.pendingCount()).toBeGreaterThan(0);
     await act(async () => { document.body.focus(); });
     expect(document.activeElement).toBe(document.body);
     const tileDuringExit = screen.getByRole('button', { name: 'Preview Test mountain' });
     expect(document.activeElement).not.toBe(tileDuringExit);
-    // Step frames ONE AT A TIME while the dialog is still present (round-25):
-    // the retry's continuations re-check `ae === body && !dialog` each frame.
+    // Step frames ONE AT A TIME while the dialog is still present: the
+    // retry's continuations re-check `ae === body && !dialog` each frame.
     // A frozen-clock assert alone would pass even with the !dialog half
-    // deleted (the retry never ran); stepping lets those checks RUN against
-    // a present dialog — the tile must stay unfocused and focus on <body>
-    // after every stepped frame while the dialog exists. One-at-a-time
-    // (never a batch, which races the framer exit in the same queue): stop
-    // as soon as the dialog leaves, since focus-taking is legitimate then.
-    // Frozen frame TIMESTAMP: jsdom would otherwise complete the framer
-    // exit on the first stepped frame (its callback sits ahead of the
-    // retry's in the queue), so the retry would never check against a
-    // present dialog. Passing one fixed timestamp keeps framer progress
-    // at zero (dialog stays) while the timestamp-agnostic retry checks run.
+    // deleted (the retry never ran) — stepping lets those checks RUN
+    // against a present dialog: tile unfocused, focus on <body> after
+    // every stepped frame. One-at-a-time (never a batch). Frozen frame
+    // TIMESTAMP keeps framer progress at zero (dialog stays) while the
+    // timestamp-agnostic retry checks run. FIFO rotation over 12 steps
+    // runs every queued continuation (retry included) repeatedly.
     const frozenFrameTime = performance.now();
     let steppedWhileDialogPresent = 0;
-    for (let step = 0; step < 12 && rafQueue.size > 0; step += 1) {
+    for (let step = 0; step < 12 && rafControl.pendingCount() > 0; step += 1) {
       if (screen.queryByRole('dialog', { name: 'Workshop Preview' }) === null) break;
-      const first = rafQueue.entries().next().value as [number, FrameRequestCallback] | undefined;
-      if (!first) break;
-      rafQueue.delete(first[0]);
-      await act(async () => { first[1](frozenFrameTime); });
+      if (!rafControl.stepOne(frozenFrameTime)) break;
+      await act(async () => {});
       if (screen.queryByRole('dialog', { name: 'Workshop Preview' }) !== null) {
         steppedWhileDialogPresent += 1;
         expect(document.activeElement).toBe(document.body);
         expect(document.activeElement).not.toBe(tileDuringExit);
       }
     }
-    // At least one retry/exit frame genuinely ran against the PRESENT dialog
-    // (otherwise the loop above proved nothing this run), and the frozen
-    // timestamp kept the exit incomplete throughout.
-    expect(steppedWhileDialogPresent).toBeGreaterThan(0);
+    // Several retry/exit frames genuinely ran against the PRESENT dialog
+    // (otherwise the loop above proved nothing), the frozen timestamp
+    // kept the exit incomplete, and continuations remain queued (the
+    // retry requeued itself while ae===body with a dialog present).
+    expect(steppedWhileDialogPresent).toBeGreaterThanOrEqual(4);
     expect(screen.queryByRole('dialog', { name: 'Workshop Preview' })).not.toBeNull();
+    expect(rafControl.pendingCount()).toBeGreaterThan(0);
   } finally {
-    // Restore + flush stub-queued callbacks through the real clock, or
-    // the retry continuation is stranded and the tile never restores.
-    const stranded = [...rafQueue.values()];
-    rafQueue.clear();
-    window.requestAnimationFrame = origRaf;
-    window.cancelAnimationFrame = origCancelRaf;
+    // Thaw: queued callbacks replay through the real clock, or the retry
+    // continuation is stranded and the tile never restores.
+    rafControl.thaw();
     document.body.removeAttribute('tabindex');
-    for (const cb of stranded) origRaf(cb);
   }
   // Once the dialog is gone, the retry takes the tile from <body>.
   await vi.waitFor(() => expect(screen.queryByRole('dialog', { name: 'Workshop Preview' })).toBeNull(), { timeout: 5000 });

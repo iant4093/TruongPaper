@@ -13,6 +13,17 @@ import { useFeedback } from '../src/store/feedback';
 
 const tileEls = () => Array.from(document.querySelectorAll<HTMLElement>('[data-grid-select]'));
 
+/** Run finally-restore ops INDEPENDENTLY: each op in its own try (own act),
+ *  so a rejecting restore neither skips the remaining restores nor masks
+ *  (replaces) the original test failure — restore errors are swallowed
+ *  here and the finally completes normally, letting any original error
+ *  propagate unchanged. */
+const restoreEachInOwnTry = async (ops: Array<() => Promise<void>>) => {
+  for (const op of ops) {
+    try { await act(async () => { await op(); }); } catch { /* keep restoring the rest; never mask */ }
+  }
+};
+
 const HEADINGS: Record<string, RegExp> = {
   all: /^Library$/,
   photos: /^Ian Truong Photography$/,
@@ -162,7 +173,7 @@ describe('Main studio window', () => {
   it('saves scene framing from the wallpaper details without changing Photography fit', async () => {
     await act(async () => { render(<App />); });
     await act(async () => { fireEvent.click(await screen.findByRole('button', { name: 'Details for Neon Rain City' })); });
-    const { wallpapers, settings, updateSettings, updateWallpaperAdjustments } = useAppStore.getState();
+    const { wallpapers, settings, updateSettings } = useAppStore.getState();
     const scene = wallpapers.find((wallpaper) => wallpaper.title === 'Neon Rain City')!;
     const photoFit = settings!.defaultFitMode;
     const fit = screen.getByRole('combobox', { name: 'Scene fit mode' });
@@ -188,10 +199,69 @@ describe('Main studio window', () => {
       // Photography default stands at 'fill', not fit_black.
       expect(useAppStore.getState().settings!.defaultFitMode).toBe('fill');
     } finally {
-      await act(async () => {
-        await updateWallpaperAdjustments(scene.wallpaperId, scene.adjustments);
-        await updateSettings({ defaultFitMode: photoFit });
+      // Round-36 #10: EACH restore in its own try (via the helper) and read
+      // FRESH from getState() — a rejecting adjustments restore must not
+      // skip the settings restore (shared-backend leak) nor mask the
+      // original failure with its own error.
+      await restoreEachInOwnTry([
+        async () => { await useAppStore.getState().updateWallpaperAdjustments(scene.wallpaperId, scene.adjustments); },
+        async () => { await useAppStore.getState().updateSettings({ defaultFitMode: photoFit }); },
+      ]);
+    }
+  });
+
+  it('round-36 #10: finally-restore independence leg — adjustments restore REJECTS: settings restore still runs and the ORIGINAL error is not masked', async () => {
+    await act(async () => { render(<App />); });
+    await act(async () => { fireEvent.click(await screen.findByRole('button', { name: 'Details for Neon Rain City' })); });
+    const scene = useAppStore.getState().wallpapers.find((w) => w.title === 'Neon Rain City')!;
+    const photoFitOriginal = useAppStore.getState().settings!.defaultFitMode;
+    const realAdjustments = useAppStore.getState().updateWallpaperAdjustments;
+    const realSettings = useAppStore.getState().updateSettings;
+    try {
+      // Seed a DISTINCT photo default + scene fit, so both restores are
+      // observable changes (not vacuous same-value writes).
+      await act(async () => { await realSettings({ defaultFitMode: 'fill' }); });
+      await act(async () => { await realAdjustments(scene.wallpaperId, { ...scene.adjustments, fitMode: 'fit_black' }); });
+      await vi.waitFor(async () => {
+        const saved = await invoke<Array<{ wallpaperId: string; adjustments: { fitMode?: string } }>>('library_list_wallpapers');
+        expect(saved.find((w) => w.wallpaperId === scene.wallpaperId)?.adjustments.fitMode).toBe('fit_black');
       });
+      const settingsRestoreArgs: unknown[] = [];
+      // Stub ONLY the adjustments restore to reject; settings restore is a
+      // recording wrapper over the real action.
+      useAppStore.setState({
+        updateWallpaperAdjustments: async () => { throw new Error('adjustments restore exploded'); },
+        updateSettings: async (partial) => { settingsRestoreArgs.push(partial); return realSettings(partial); },
+      });
+      // Original failure inside try; finally restores via the SAME helper
+      // production test cleanup uses.
+      const attempt = (async () => {
+        try {
+          throw new Error('original scene failure');
+        } finally {
+          await restoreEachInOwnTry([
+            async () => { await useAppStore.getState().updateWallpaperAdjustments(scene.wallpaperId, scene.adjustments); },
+            async () => { await useAppStore.getState().updateSettings({ defaultFitMode: photoFitOriginal }); },
+          ]);
+        }
+      })();
+      // The ORIGINAL error surfaces — the adjustments restore rejection
+      // did not mask/replace it.
+      await expect(attempt).rejects.toThrow('original scene failure');
+      // …and the settings restore STILL ran (recorded + landed backend-side)
+      // despite the adjustments rejection ahead of it.
+      expect(settingsRestoreArgs).toEqual([{ defaultFitMode: photoFitOriginal }]);
+      const savedSettings = await invoke<{ defaultFitMode: string }>('settings_get');
+      expect(savedSettings.defaultFitMode).toBe(photoFitOriginal);
+      // The stubbed adjustments restore itself indeed never landed.
+      const savedScene = await invoke<Array<{ wallpaperId: string; adjustments: { fitMode?: string } }>>('library_list_wallpapers');
+      expect(savedScene.find((w) => w.wallpaperId === scene.wallpaperId)?.adjustments.fitMode).toBe('fit_black');
+    } finally {
+      useAppStore.setState({ updateWallpaperAdjustments: realAdjustments, updateSettings: realSettings });
+      await restoreEachInOwnTry([
+        async () => { await realAdjustments(scene.wallpaperId, scene.adjustments); },
+        async () => { await realSettings({ defaultFitMode: photoFitOriginal }); },
+      ]);
     }
   });
 
@@ -671,6 +741,23 @@ describe('Tray popover', () => {
     const favLabel = trayPhoto.isFavorite ? '★ Favorited' : '☆ Favorite';
     const otherFavLabel = trayPhoto.isFavorite ? '☆ Favorite' : '★ Favorited';
     expect(favBtn.textContent).toBe(favLabel);
+    // Round-36 #11: restore keys on the BACKEND flag (photo_get_status),
+    // never on the button's label text — a stale/unrendered label would
+    // make a label-keyed restore click (and flip the shared backend flag
+    // the WRONG way) while the backend already holds the original state.
+    const backendFavoriteFlag = async (): Promise<boolean> => {
+      const s = await invoke<{ favoritePhotos?: Array<{ id: string }>; currentPhotoByMonitor?: Record<string, { isFavorite?: boolean }> }>('photo_get_status');
+      return (s.favoritePhotos?.some((p) => p.id === trayPhoto.id) ?? false)
+        || s.currentPhotoByMonitor?.[trayActive.monitorId]?.isFavorite === true;
+    };
+    const restoreFavoriteByBackend = async () => {
+      try {
+        if ((await backendFavoriteFlag()) !== trayPhoto.isFavorite) {
+          await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Favorite/ })); });
+          await vi.waitFor(async () => expect(await backendFavoriteFlag()).toBe(trayPhoto.isFavorite));
+        }
+      } catch { /* best-effort restore only — never mask the real failure */ }
+    };
     // Round-34: the toggle-back restore runs in a finally — the favorite
     // flag lives in the SHARED mock backend, so a failed intermediate
     // assert must not leak the flipped flag into later tests.
@@ -679,14 +766,21 @@ describe('Tray popover', () => {
       await vi.waitFor(() => expect(screen.getByRole('button', { name: /Favorite/ }).textContent).toBe(otherFavLabel));
       await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Favorite/ })); });
       await vi.waitFor(() => expect(screen.getByRole('button', { name: /Favorite/ }).textContent).toBe(favLabel));
+      // Round-36 #11 leg — STALE LABEL: corrupt the DOM label to the OTHER
+      // state's text while the backend flag already holds the ORIGINAL
+      // state. The backend-keyed restore must NOT click (a label-keyed
+      // restore would see a mismatch and flip the backend flag wrongly);
+      // the backend flag is unchanged afterwards and the stale text
+      // remains (proof no click/re-render corrected it).
+      expect(await backendFavoriteFlag()).toBe(trayPhoto.isFavorite);
+      const staleBtn = screen.getByRole('button', { name: /Favorite/ });
+      staleBtn.textContent = otherFavLabel;
+      expect(staleBtn.textContent).toBe(otherFavLabel);
+      await restoreFavoriteByBackend();
+      expect(await backendFavoriteFlag()).toBe(trayPhoto.isFavorite);
+      expect(screen.getByRole('button', { name: /Favorite/ }).textContent).toBe(otherFavLabel);
     } finally {
-      try {
-        const restoreBtn = screen.getByRole('button', { name: /Favorite/ });
-        if (restoreBtn.textContent !== favLabel) {
-          await act(async () => { fireEvent.click(restoreBtn); });
-          await vi.waitFor(() => expect(screen.getByRole('button', { name: /Favorite/ }).textContent).toBe(favLabel));
-        }
-      } catch { /* best-effort restore only — never mask the real failure */ }
+      await restoreFavoriteByBackend();
     }
   });
 

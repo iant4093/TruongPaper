@@ -16,7 +16,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { installBrowserPreviewMocksIfNeeded } from '../src/dev/mockTauri';
 import { App } from '../src/App';
 import { TrayApp } from '../src/tray/TrayApp';
-import { FeedbackHost } from '../src/components/Feedback';
+import { FeedbackHost, StatusBanner } from '../src/components/Feedback';
 import { VirtualGrid } from '../src/components/VirtualGrid';
 import { WallpaperCard } from '../src/components/WallpaperCard';
 import { useAppStore } from '../src/store/useAppStore';
@@ -44,7 +44,9 @@ afterEach(() => {
   cleanup();
   vi.useRealTimers();
   localStorage.clear();
-  useFeedback.setState({ toasts: [], confirm: null });
+  // Round-36 #12: clear confirmQueue too — a queued confirm left by a
+  // previous test would otherwise leak (and orphan-promote) into the next.
+  useFeedback.setState({ toasts: [], confirm: null, confirmQueue: [] });
   useAppStore.setState(initial, true);
 });
 
@@ -80,6 +82,74 @@ describe('toasts and confirmations', () => {
     expect(screen.getByRole('alert')).toBeTruthy();
     await act(async () => { await vi.advanceTimersByTimeAsync(2); }); // 8001
     expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('round-36 #13: >MAX_VISIBLE slicing — 4th toast waits off-screen, promotion on dismiss of a visible toast', async () => {
+    render(<FeedbackHost />);
+    // Push SEPARATELY (own act each) so the host's seen-queue syncs every
+    // toast: the STORE evicts the oldest plain toast past MAX_TOASTS, but
+    // the host queue retains all four and slices the visible three.
+    for (const n of [1, 2, 3, 4]) {
+      act(() => { toast.success(`Slice toast ${n}`); });
+    }
+    const visibleTexts = () => Array.from(document.querySelectorAll('.toast .toast-text')).map((el) => el.textContent);
+    expect(visibleTexts()).toEqual(['Slice toast 1', 'Slice toast 2', 'Slice toast 3']);
+    expect(screen.queryByText('Slice toast 4')).toBeNull(); // 4th held in the host queue, not rendered
+    // Dismiss the first VISIBLE toast via its close button: the held 4th
+    // must promote into the freed slot (visible order preserved).
+    const firstToast = document.querySelector('.toast')!;
+    await act(async () => { fireEvent.click(within(firstToast as HTMLElement).getByRole('button', { name: 'Dismiss message' })); });
+    expect(visibleTexts()).toEqual(['Slice toast 2', 'Slice toast 3', 'Slice toast 4']);
+  });
+
+  it('round-36 #14: hover / focus PAUSE auto-dismiss — expiry while hovered (then focused) re-arms instead of dismissing; leave/blur lets the re-armed timer fire', async () => {
+    vi.useFakeTimers();
+    render(<FeedbackHost />);
+    // Hover leg.
+    act(() => { toast.success('Hover held36'); });
+    const hoverEl = screen.getByText('Hover held36').closest('.toast') as HTMLElement;
+    expect(hoverEl).toBeTruthy();
+    await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+    fireEvent.mouseEnter(hoverEl);
+    // t=4000 expiry lands while hovered → re-arm (visible past the boundary).
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    expect(screen.getByText('Hover held36')).toBeTruthy();
+    await act(async () => { await vi.advanceTimersByTimeAsync(3999); }); // t=7999, re-armed deadline 8000
+    expect(screen.getByText('Hover held36')).toBeTruthy();
+    fireEvent.mouseLeave(hoverEl);
+    await act(async () => { await vi.advanceTimersByTimeAsync(2); }); // t=8001: re-armed timer fires (hover now false)
+    expect(screen.queryByText('Hover held36')).toBeNull();
+    // Focus leg (fresh toast; focus inside pauses independently of hover).
+    act(() => { toast.success('Focus held36'); });
+    const closeBtn = screen.getByRole('button', { name: 'Dismiss message' });
+    await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+    await act(async () => { closeBtn.focus(); });
+    expect(document.activeElement).toBe(closeBtn);
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); }); // expiry while focused → re-arm
+    expect(screen.getByText('Focus held36')).toBeTruthy();
+    await act(async () => { await vi.advanceTimersByTimeAsync(3999); }); // re-armed deadline lands 1ms later
+    expect(screen.getByText('Focus held36')).toBeTruthy();
+    await act(async () => { closeBtn.blur(); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(2); });
+    expect(screen.queryByText('Focus held36')).toBeNull();
+  });
+
+  it('round-36 #15: Dismiss-message close button removes THIS toast from host AND store (by id)', async () => {
+    render(<FeedbackHost />);
+    act(() => { toast.success('Dismissable36'); });
+    const toastId = useFeedback.getState().toasts[0].id;
+    const realDismiss = useFeedback.getState().dismiss;
+    const dismissSpy = vi.fn((id: number) => realDismiss(id));
+    useFeedback.setState({ dismiss: dismissSpy });
+    try {
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Dismiss message' })); });
+      expect(dismissSpy).toHaveBeenCalledTimes(1);
+      expect(dismissSpy).toHaveBeenCalledWith(toastId);
+      expect(screen.queryByText('Dismissable36')).toBeNull();
+      expect(useFeedback.getState().toasts).toEqual([]); // store entry gone, not just host-hidden
+    } finally {
+      useFeedback.setState({ dismiss: realDismiss });
+    }
   });
 
   it('runs Undo once and closes the toast', async () => {
@@ -183,6 +253,28 @@ describe('toasts and confirmations', () => {
     expect(screen.queryByRole('alertdialog')).toBeNull();
   });
 
+  it('round-36 #16: backdrop-click CANCELS (resolves false) while panel click is stopPropagation-held (does not cancel/close)', async () => {
+    render(<FeedbackHost />);
+    let result!: Promise<boolean>;
+    act(() => { result = confirmAction('Backdrop question36?', 'Yes backdrop36', 'Panel body36'); });
+    let settled: boolean | null = null;
+    void result.then((v) => { settled = v; });
+    const dialog = screen.getByRole('alertdialog', { name: 'Backdrop question36?' });
+    // Panel click (bubbling through the panel body): stopPropagation must
+    // keep the backdrop's cancel from firing — still open, still unsettled.
+    await act(async () => { fireEvent.click(within(dialog).getByText('Panel body36')); });
+    await act(async () => {});
+    expect(settled).toBeNull();
+    expect(screen.getByRole('alertdialog', { name: 'Backdrop question36?' })).toBeTruthy();
+    // Backdrop click (the .modal-backdrop wrapper itself): cancels false.
+    const backdrop = dialog.closest('.modal-backdrop') as HTMLElement;
+    expect(backdrop).toBeTruthy();
+    await act(async () => { fireEvent.click(backdrop); });
+    expect(await result).toBe(false);
+    expect(settled).toBe(false);
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+  });
+
   it('round-29 #3: concurrent confirms queue — ask2 waits pending behind ask1, promotes on answer1 (not settled), answer2 resolves it', async () => {
     render(<FeedbackHost />);
     let first!: Promise<boolean>;
@@ -268,6 +360,47 @@ describe('toasts and confirmations', () => {
     expect(await fourth).toBe(false);
     expect(fourthState.settled).toBe(false);
     expect(screen.queryByRole('alertdialog')).toBeNull();
+  });
+
+  it('round-36 #17: FIFO order with TWO queued asks — A visible, B then C queued; answers promote strictly B → C (settlement order pinned)', async () => {
+    render(<FeedbackHost />);
+    const order: string[] = [];
+    let first!: Promise<boolean>;
+    let second!: Promise<boolean>;
+    let third!: Promise<boolean>;
+    act(() => { first = confirmAction('FIFO A36?', 'Yes A36'); });
+    act(() => { second = confirmAction('FIFO B36?', 'Yes B36', 'Queued second36'); });
+    act(() => { third = confirmAction('FIFO C36?', 'Yes C36', 'Queued third36'); });
+    void first.then((v) => { order.push(`A:${v}`); });
+    void second.then((v) => { order.push(`B:${v}`); });
+    void third.then((v) => { order.push(`C:${v}`); });
+    const dialogA = screen.getByRole('alertdialog', { name: 'FIFO A36?' });
+    expect(screen.queryByRole('alertdialog', { name: 'FIFO B36?' })).toBeNull();
+    expect(screen.queryByRole('alertdialog', { name: 'FIFO C36?' })).toBeNull();
+    await act(async () => {});
+    expect(order).toEqual([]);
+    // Answer A (confirm): B promotes (FIFO head), C stays queued/unsettled.
+    await act(async () => { fireEvent.click(within(dialogA).getByRole('button', { name: 'Yes A36' })); });
+    expect(await first).toBe(true);
+    const dialogB = screen.getByRole('alertdialog', { name: 'FIFO B36?' });
+    expect(within(dialogB).getByText('Queued second36')).toBeTruthy();
+    expect(screen.queryByRole('alertdialog', { name: 'FIFO C36?' })).toBeNull();
+    await act(async () => {});
+    expect(order).toEqual(['A:true']);
+    // Answer B (cancel): C promotes next — never skipped ahead of B.
+    await act(async () => { fireEvent.click(within(dialogB).getByRole('button', { name: 'Cancel' })); });
+    expect(await second).toBe(false);
+    const dialogC = screen.getByRole('alertdialog', { name: 'FIFO C36?' });
+    expect(within(dialogC).getByText('Queued third36')).toBeTruthy();
+    await act(async () => {});
+    expect(order).toEqual(['A:true', 'B:false']);
+    // Answer C (Escape): resolves false, queue drained in arrival order.
+    await act(async () => { fireEvent.keyDown(document, { key: 'Escape' }); });
+    expect(await third).toBe(false);
+    await act(async () => {});
+    expect(order).toEqual(['A:true', 'B:false', 'C:false']);
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(useFeedback.getState().confirmQueue).toEqual([]);
   });
 });
 
@@ -2825,6 +2958,39 @@ describe('status banner and photo timer', () => {
     expect(document.querySelector('.app-sidebar .status-banner')).toBeNull(); // …but First does NOT resurrect
     expect(document.querySelector('.app-sidebar .status-banner-slot')?.textContent ?? '').not.toContain('First');
     expect(savedId).toBeGreaterThan(0);
+  });
+
+  it('round-36 #18: StatusBanner durations — plain 2500ms / error 8000ms / undo 4000ms (fake-timer boundary pins)', async () => {
+    vi.useFakeTimers();
+    render(<StatusBanner />);
+    const bannerText = () => document.querySelector('.status-banner')?.textContent ?? null;
+    // Plain (no undo, non-error): STATUS_MS 2500.
+    act(() => { toast.success('Banner plain36'); });
+    expect(bannerText()).toContain('Banner plain36');
+    await act(async () => { await vi.advanceTimersByTimeAsync(2499); });
+    expect(bannerText()).toContain('Banner plain36');
+    await act(async () => { await vi.advanceTimersByTimeAsync(2); });
+    expect(bannerText()).toBeNull();
+    expect(useFeedback.getState().toasts).toEqual([]);
+    // Error: TOAST_ERROR_MS 8000.
+    act(() => { toast.error(new Error('boom36'), 'Banner error36'); });
+    expect(bannerText()).toContain('Banner error36');
+    expect(bannerText()).toContain('boom36');
+    await act(async () => { await vi.advanceTimersByTimeAsync(7999); });
+    expect(bannerText()).toContain('Banner error36');
+    await act(async () => { await vi.advanceTimersByTimeAsync(2); });
+    expect(bannerText()).toBeNull();
+    expect(useFeedback.getState().toasts).toEqual([]);
+    // Undo-bearing (info): TOAST_MS 4000 — expiry dismisses without running undo.
+    const undo = vi.fn();
+    act(() => { toast.info('Banner undo36', undo); });
+    expect(bannerText()).toContain('Banner undo36');
+    await act(async () => { await vi.advanceTimersByTimeAsync(3999); });
+    expect(bannerText()).toContain('Banner undo36');
+    await act(async () => { await vi.advanceTimersByTimeAsync(2); });
+    expect(bannerText()).toBeNull();
+    expect(useFeedback.getState().toasts).toEqual([]);
+    expect(undo).not.toHaveBeenCalled();
   });
 
   it('sets how often photos change from Photography', async () => {

@@ -114,6 +114,14 @@ export const SteamStatusLine: React.FC = () => {
  *  marks a newer flight owns. */
 const sharedDownloadFlightGen = new Map<string, number>();
 const sharedDownloadDismissHandledGen = new Map<string, number>();
+/** Retry owner generation per workshop id (shared across mounts): the
+ *  flight generation of the retry that currently owns the shared
+ *  "Retrying…" mark. A retry settling after a cancel began in a fresh
+ *  instance (whose empty in-flight set missed the shared retry flight,
+ *  so its begin bumped the shared generation) must still clear that
+ *  mark when no NEWER retry owns it — generation-foreign alone must not
+ *  strand the mark for the session. */
+const sharedDownloadRetryOwnerGen = new Map<string, number>();
 
 /** Retries in flight live in the shared registry from WallpaperCard
  *  (subscribed via useSyncExternalStore, like Settings' busy registry):
@@ -173,6 +181,23 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
   // scroll/keyboard moves clear it via clearIfOutside below.
   const downloadSettleHadFocusByIdRef = useRef(new Map<string, boolean>());
   const downloadCardElRef = useRef(new Map<string, Element | null>());
+  // Focus-caused reveal-scroll tracking (porting AllWallpapersView): a
+  // scroll is a reveal (exempt) only when it immediately follows focus
+  // landing in that flight's card with no intervening user scroll input
+  // (wheel / touchmove / outside press / scroll key) FOR THAT CARD.
+  // Without the landing recency + user-scroll sequence, a deliberate
+  // wheel/keyboard away followed by its own scroll event (target =
+  // scroller containing the card) deleted the away record and the
+  // settle stole focus back to search.
+  const downloadCardFocusLandingAtRef = useRef(new Map<string, number>());
+  const downloadCardFocusLandingSeqRef = useRef(new Map<string, number>());
+  const downloadUserScrollSeqByIdRef = useRef(new Map<string, number>());
+  const downloadRevealSeqRef = useRef(0);
+  const noteDownloadCardFocusLanding = (id: string) => {
+    const seq = ++downloadRevealSeqRef.current;
+    downloadCardFocusLandingSeqRef.current.set(id, seq);
+    downloadCardFocusLandingAtRef.current.set(id, Date.now());
+  };
   useEffect(() => {
     const insideCard = (target: EventTarget | null) =>
       target instanceof Element && !!target.closest?.('.download-card');
@@ -201,6 +226,16 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
       return !!card && target.contains(card);
     };
     const isRevealScrollFor = (id: string, target: EventTarget | null): boolean => {
+      // Focus-caused only (AllWallpapersView parity): a recent focus
+      // landing in THIS card, with no user scroll input for this card
+      // since that landing (per-id user-scroll seq incl. keyboard, bumped
+      // in awayIfOutside/onScrollKey below). A wheel/keyboard away
+      // followed by its scroll event must keep its away record.
+      const landingAt = downloadCardFocusLandingAtRef.current.get(id);
+      const landingSeq = downloadCardFocusLandingSeqRef.current.get(id);
+      if (landingAt === undefined || landingSeq === undefined) return false;
+      if (Date.now() - landingAt > 1000) return false;
+      if ((downloadUserScrollSeqByIdRef.current.get(id) ?? 0) > landingSeq) return false;
       const activeEl = document.activeElement;
       const activeCard = activeEl instanceof Element ? activeEl.closest?.('.download-card') : null;
       if (activeCard && (activeCard.getAttribute('data-workshop-id') === id || activeCard.getAttribute('data-workshop-id') === null)) return true;
@@ -237,6 +272,7 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
           focusedDownloadIdRef.current = id;
           downloadCardElRef.current.set(id, card);
           downloadAwayByIdRef.current.delete(id);
+          noteDownloadCardFocusLanding(id);
         }
       }
     };
@@ -264,11 +300,18 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
     };
     const awayIfOutside = (event: Event) => {
       for (const id of downloadInFlightRef.current) {
+        const inside = insideCardFor(id, event.target);
+        // User scroll input OUTSIDE this flight's card invalidates any
+        // focus-landing reveal claim: the scroll that input produces
+        // next is user-initiated, not focus-caused.
+        if (!inside && (event.type === 'wheel' || event.type === 'touchmove' || event.type === 'pointerdown')) {
+          downloadUserScrollSeqByIdRef.current.set(id, ++downloadRevealSeqRef.current);
+        }
         // An event inside this flight's card is a RETURN: clear its stale
         // away record instead of leaving it set from an earlier move away.
         // A reveal scroll for this flight's card (above) is likewise not
         // an away move.
-        if (insideCardFor(id, event.target)) downloadAwayByIdRef.current.delete(id);
+        if (inside) downloadAwayByIdRef.current.delete(id);
         else if (event.type === 'scroll' && isRevealScrollFor(id, event.target)) downloadAwayByIdRef.current.delete(id);
         else downloadAwayByIdRef.current.set(id, true);
       }
@@ -283,12 +326,42 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
       if (focusedDownloadIdRef.current) {
         downloadAwayByIdRef.current.delete(focusedDownloadIdRef.current);
         downloadCardElRef.current.set(focusedDownloadIdRef.current, card);
+        noteDownloadCardFocusLanding(focusedDownloadIdRef.current);
       }
     };
     const onScrollKey = (event: Event) => {
       const key = (event as KeyboardEvent).key;
       if (key !== 'ArrowLeft' && key !== 'ArrowRight' && key !== 'ArrowUp' && key !== 'ArrowDown'
         && key !== 'PageDown' && key !== 'PageUp' && key !== 'Home' && key !== 'End' && key !== ' ' && key !== 'Spacebar') return;
+      // Keyboard scroll is user scroll input, like wheel/touch above:
+      // bump the per-flight user-scroll seq so the scroll event it
+      // produces next cannot pass the focus-landing reveal test and
+      // delete the away record (AllWallpapersView parity) — for a flight
+      // card focused (or its scroller focused/receiving the key), and
+      // for the body-away path below.
+      const activeEl = document.activeElement;
+      const bodyAway = activeEl === document.body && event.target === document.body;
+      for (const id of downloadInFlightRef.current) {
+        if (!bodyAway) {
+          const activeCard = activeEl instanceof Element ? activeEl.closest?.('.download-card') : null;
+          const activeCardId = activeCard?.getAttribute('data-workshop-id') ?? activeCard?.getAttribute('data-download-id') ?? null;
+          const thisCardFocused = !!activeCard && (activeCardId === id || activeCardId === null);
+          const targetInThisCard = insideCardFor(id, event.target);
+          let scrollerHasCard = false;
+          if (!thisCardFocused && !targetInThisCard) {
+            let cardEl = downloadCardElRef.current.get(id) ?? null;
+            if (!cardEl || !cardEl.isConnected) {
+              cardEl = liveCardForId(id);
+              if (cardEl) downloadCardElRef.current.set(id, cardEl);
+            }
+            const hasCard = (el: EventTarget | null): boolean =>
+              !!cardEl && el instanceof Node && el !== document.body && el.contains(cardEl);
+            scrollerHasCard = hasCard(event.target) || hasCard(activeEl);
+          }
+          if (!thisCardFocused && !targetInThisCard && !scrollerHasCard) continue;
+        }
+        downloadUserScrollSeqByIdRef.current.set(id, ++downloadRevealSeqRef.current);
+      }
       if (document.activeElement !== document.body && event.target !== document.body) return;
       clearIfOutside(event);
       awayIfOutside(event);
@@ -621,6 +694,12 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
                   // Same generation guard as cancel: a dismiss that handled
                   // this settle already recovered focus — don't re-mint it.
                   const flightGen = downloadFlightGenRef.current.get(d.workshopId) ?? 0;
+                  // Record this retry as the shared mark's owner: a later
+                  // cancel begun in a fresh instance bumps the shared
+                  // generation past this flight, and this settle must
+                  // still be able to clear the mark (below) when no newer
+                  // retry has claimed ownership in the meantime.
+                  sharedDownloadRetryOwnerGen.set(d.workshopId, flightGen);
                   // Keep the failed card until the retry makes progress (or fails again):
                   // the store replaces it with the downloading state on the first progress event.
                   downloadWorkshopItem(d.workshopId)
@@ -632,8 +711,22 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
                       // Generation guard BEFORE clear (like the cancel
                       // legs above): a late retry settling after a dismiss
                       // + a newer flight must not remove the new flight's
-                      // retrying mark.
-                      if (ownsFlight) clearDownloadRetrying(d.workshopId);
+                      // retrying mark. But generation-foreign alone must
+                      // not strand the shared mark: when this flight was
+                      // superseded by a cancel begun in a fresh instance
+                      // (its empty in-flight set missed the shared retry
+                      // flight, so begin bumped the shared generation),
+                      // this retry still owned the mark and no newer retry
+                      // has claimed it (owner still == this flight, or the
+                      // superseding flight is a cancelling one) — clear it.
+                      const retryOwnerGen = sharedDownloadRetryOwnerGen.get(d.workshopId);
+                      const supersededByCancel = genNow !== flightGen
+                        && isDownloadCancelling(d.workshopId)
+                        && (retryOwnerGen === flightGen || retryOwnerGen === undefined);
+                      if (ownsFlight || retryOwnerGen === flightGen || supersededByCancel) {
+                        clearDownloadRetrying(d.workshopId);
+                        if (retryOwnerGen === flightGen) sharedDownloadRetryOwnerGen.delete(d.workshopId);
+                      }
                       if (genNow === flightGen) {
                         recoverFocus(hadFocusAtInitiation, d.workshopId);
                       }
@@ -700,6 +793,10 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
   // supersedes it (the store's per-monitor seq guards the landing), so only
   // the newest click may toast — an older settle must not speak over it.
   const applySeqRef = useRef(0);
+  // Per-id applying flight seq: an id-match alone is not ownership — in
+  // an A→B→A rapid sequence the first A flight settling after the
+  // second A started would clear the second A's applying state.
+  const applyingSeqByIdRef = useRef(new Map<string, number>());
   const searchRef = useRef<HTMLInputElement>(null);
   // Both tab contents stay mounted (hidden) once visited: while Installed is hidden its
   // search box must not answer "/" — pass an empty ref until this tab is the active one.
@@ -835,6 +932,7 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
     const seq = ++applySeqRef.current;
     const wallpaper = useAppStore.getState().wallpapers.find((w) => w.wallpaperId === id);
     const title = wallpaper?.title ?? 'Wallpaper';
+    applyingSeqByIdRef.current.set(id, seq);
     setApplyingId(id);
     void (async () => {
       if (wallpaper?.type === 'application' && !await ensureApplicationTrusted(wallpaper)) {
@@ -846,7 +944,14 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
       if (seq === applySeqRef.current) toast.success(`Now showing ${title}`);
     })()
       .catch((err) => { if (seq === applySeqRef.current) toast.error(err, `Could not set ${title}`); })
-      .finally(() => setApplyingId((current) => (current === id ? null : current)));
+      .finally(() => {
+        // Clear only the flight that owns this id's applying state: a
+        // superseded flight for the same id (A→B→A) must not clear the
+        // newer flight's state on its way out.
+        if (applyingSeqByIdRef.current.get(id) !== seq) return;
+        applyingSeqByIdRef.current.delete(id);
+        setApplyingId((current) => (current === id ? null : current));
+      });
   }, [activeMonitorId, applyMonitorSource]);
   const details = useCallback((id: string) => { selectWallpaper(id); onOpenDetails(); }, [selectWallpaper, onOpenDetails]);
   const favorite = useCallback((id: string, next: boolean) => {

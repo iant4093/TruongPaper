@@ -482,6 +482,76 @@ fn startup_fail_with_handle(
     }
 }
 
+/// Starts the Steam workshop watcher (`truongpaper-steam`) and drains its
+/// changed-`project.json` notifications into the manual sync
+/// (`commands::steam::sync_library`, the `steam_sync_local_folders` entry),
+/// so a Steam-side download/update — or a DepotDownloader write into the
+/// app workshop dir — reaches the library without a manual sync.
+///
+/// Roots mirror the manual sync's resolution: the app workshop dir
+/// ([`AppState::workshop_dir`], whose scan the manual sync runs first)
+/// plus every local Steam `431960` content dir. The watcher retries roots
+/// that do not exist yet, so a workshop dir created by a later download
+/// starts being watched too; a Steam library added after launch is only
+/// picked up on the next launch (the root list is a spawn-time snapshot).
+///
+/// Returns the watcher token for the caller to store in
+/// `AppState.workshop_watcher_token` (dropping it at app shutdown stops
+/// and joins the watcher thread, bounded): the slot is assigned before
+/// `app.manage(state)` in `setup_app`, since managed state is immutable
+/// afterwards. The consumer coalesces a burst of changed paths into one
+/// sync — the watcher already debounces per path, and a Steam download
+/// rewrites many files.
+fn spawn_workshop_watcher(
+    app: &tauri::AppHandle,
+    workshop_dir: std::path::PathBuf,
+) -> Option<truongpaper_steam::WorkshopWatcherToken> {
+    let (changed_tx, mut changed_rx) = tokio::sync::mpsc::unbounded_channel::<std::path::PathBuf>();
+    let mut roots = vec![workshop_dir];
+    roots.extend(truongpaper_steam::local_sync::local_workshop_content_dirs());
+    roots.sort();
+    roots.dedup();
+    let token = match truongpaper_steam::spawn_workshop_watcher(&roots, changed_tx) {
+        Ok(token) => token,
+        Err(err) => {
+            tracing::warn!("workshop watcher unavailable, continuing without it: {err}");
+            return None;
+        }
+    };
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            if changed_rx.recv().await.is_none() {
+                break;
+            }
+            // Coalesce the burst: keep draining while changes keep arriving
+            // within a short quiet window, then sync once for all of them.
+            let mut closed = false;
+            loop {
+                match tokio::time::timeout(std::time::Duration::from_millis(300), changed_rx.recv())
+                    .await
+                {
+                    Ok(Some(_)) => {}
+                    Ok(None) => {
+                        closed = true;
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
+            if let Some(state) = app.try_state::<AppState>() {
+                if let Err(err) = commands::steam::sync_library(&app, &state).await {
+                    tracing::warn!("workshop watcher sync failed: {err}");
+                }
+            }
+            if closed {
+                break;
+            }
+        }
+    });
+    Some(token)
+}
+
 fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let clock = StartupClock(std::time::Instant::now());
     // Studio is created hidden (tauri.conf.json), so a login start never flashes it.
@@ -576,7 +646,7 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     };
     clock.mark("http client ready");
 
-    let state = AppState::new(conn, app_data_dir.clone(), http.clone());
+    let mut state = AppState::new(conn, app_data_dir.clone(), http.clone());
     if cfg!(target_os = "windows") {
         let conn = state.db.lock();
         let mut settings = state.settings.lock();
@@ -652,6 +722,12 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         PhotoServiceState::new(state.db.clone(), app_data_dir, http, state.settings.clone());
     let (settings, host) = (state.settings.clone(), state.host.clone());
     let (photo_db, photo_dir) = (photo.db.clone(), photo.app_data_dir.clone());
+    let workshop_dir = state.workshop_dir();
+    // Store the watcher token before `manage` (managed state is immutable
+    // afterwards); the consumer task resolves the managed state when the
+    // first change arrives. Non-critical: a watcher that cannot spawn
+    // only loses automatic sync, never startup.
+    state.workshop_watcher_token = spawn_workshop_watcher(app.handle(), workshop_dir);
     app.manage(state);
     app.manage(photo);
     controls::listen_selected_monitor(app.handle());

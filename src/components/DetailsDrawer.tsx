@@ -7,7 +7,7 @@ import { SceneReport } from './SceneReport';
 import { Thumb } from './ui';
 import { currentWallpaperForMonitor, useAppStore } from '../store/useAppStore';
 import { confirmAction, toast } from '../store/feedback';
-import { WALLPAPER_TYPE_LABEL, formatBytes, photoPreviewSrc, plural, wallpaperPreviewSrc } from '../lib/format';
+import { WALLPAPER_TYPE_LABEL, formatBytes, photoPreviewSrc, plural, rustTrim, wallpaperPreviewSrc } from '../lib/format';
 import { PhotoSourceSettings, PlaylistDetails } from './SourceDetails';
 import { ensureApplicationTrusted } from './applicationTrust';
 import { anyModalOpenInDom, beginWallpaperFavorite, beginWallpaperRemoving, endWallpaperFavorite, endWallpaperRemoving, useAnyModalOpen, useWallpaperFavoritePending } from './WallpaperCard';
@@ -36,6 +36,16 @@ const safeErrorText = (err: unknown): string => {
     if (typeof text === 'string' && text.trim() !== '') return text;
   } catch { /* generic fallback below */ }
   return 'Unknown error';
+};
+
+/** Canonical display label for a (possibly padded/cased/unknown) stored
+ *  wallpaper type: Rust-trim + case-fold, then the known label for its
+ *  canonical key (own-property only, so 'constructor'/'toString' cannot
+ *  resolve through Object.prototype to a function), else the raw type. */
+const canonicalWallpaperTypeLabel = (type: unknown): string => {
+  const key = typeof type === 'string' ? rustTrim(type).toLowerCase() : '';
+  if (key && Object.hasOwn(WALLPAPER_TYPE_LABEL, key)) return WALLPAPER_TYPE_LABEL[key as keyof typeof WALLPAPER_TYPE_LABEL];
+  return typeof type === 'string' && type ? type : key;
 };
 
 /** Shared apply-in-flight registry for THIS drawer, keyed by wallpaper
@@ -246,7 +256,14 @@ export const DetailsDrawer: React.FC<{
       if (!map || typeof map !== 'object') return undefined;
       let wid: unknown;
       try { wid = selected.wallpaperId; } catch { return undefined; }
-      return (map as Record<string, unknown>)[wid as string] as string[] | undefined;
+      if (typeof wid !== 'string') return undefined;
+      const rec = map as Record<string, unknown>;
+      // Own-property only (an inherited 'constructor'/'toString' entry
+      // is not diagnostics) and array only (a non-array value must not
+      // pose as string[] for the render below).
+      if (!Object.hasOwn(rec, wid)) return undefined;
+      const value: unknown = rec[wid];
+      return Array.isArray(value) ? value as string[] : undefined;
     } catch { return undefined; }
   });
   const applyMonitorSource = useAppStore((s) => s.applyMonitorSource);
@@ -808,7 +825,7 @@ export const DetailsDrawer: React.FC<{
         {playlist && <div className="inspector-facts">Playlist · {plural(playlistItemCount, 'item')}</div>}
         {selected && (
           <div className="inspector-facts">
-            {WALLPAPER_TYPE_LABEL[selected.type]} · {formatBytes(selected.bytes)}{selected.windowsOnly ? ' · Windows only' : ''}
+            {canonicalWallpaperTypeLabel(selected.type)} · {formatBytes(selected.bytes)}{selected.windowsOnly ? ' · Windows only' : ''}
           </div>
         )}
         <div className="inspector-buttons">

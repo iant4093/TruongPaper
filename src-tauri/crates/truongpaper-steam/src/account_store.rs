@@ -1291,6 +1291,22 @@ mod tests {
             assert!(home.is_absolute(), "euid home {home:?} must be absolute");
             assert!(!name.is_empty());
             let _ = uid;
+        } else {
+            // On the platforms where the `getpwuid_r` FFI layout above is
+            // implemented (macOS/FreeBSD/Linux, mirroring the cfg in
+            // `euid_passwd_entry`), the effective user on a normal
+            // macOS/Linux CI host has a passwd entry, so a None here is a
+            // real failure — not a vacuous pass. Other Unix targets have
+            // no assumed layout and keep the passwd-file fallback.
+            assert!(
+                cfg!(not(any(
+                    target_os = "macos",
+                    target_os = "freebsd",
+                    target_os = "linux"
+                ))),
+                "euid_passwd_entry() must resolve the effective user's \
+                 passwd entry on macOS/FreeBSD/Linux"
+            );
         }
     }
 

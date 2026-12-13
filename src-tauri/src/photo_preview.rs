@@ -222,6 +222,20 @@ fn sweep_stale_preview_temps(dir: &Path) {
     let Ok(pinned) = std::fs::canonicalize(dir) else {
         return;
     };
+    // Confinement gate: the pinned (canonical) sweep dir must still be
+    // confined under the pinned photos root (`<pinned app-data>/
+    // wallpapers/photos`, pinned at first preview request) before ANY
+    // deletion — a swapped component above `dir` could canonicalize it
+    // outside the cache root, and sweeping there would unlink files in
+    // an unrelated directory. Unpinned (no preview served yet) also
+    // aborts: fail closed rather than sweeping an unverified dir.
+    let Some(pinned_app_data) = PINNED_APP_DATA_ROOT.get() else {
+        return;
+    };
+    let pinned_photos_root = crate::data_dir::photos_root(pinned_app_data);
+    if !pinned.starts_with(&pinned_photos_root) {
+        return;
+    }
     if preview_dir_already_swept(&pinned) {
         return;
     }
@@ -229,18 +243,16 @@ fn sweep_stale_preview_temps(dir: &Path) {
         return;
     };
     let entries: Vec<_> = entries.flatten().collect();
-    // Recorded only now, after a successful listing: a transient
-    // read_dir/canonicalize failure above leaves the directory unswept
-    // so a later request retries it.
-    record_swept_dir(
-        &mut SWEPT_PREVIEW_DIRS.lock(),
-        &pinned,
-        MAX_SWEPT_PREVIEW_DIRS,
-    );
+    // NOT recorded swept yet: the dir is latched as swept only after
+    // every deletion below was attempted and succeeded (or found
+    // already gone). A transient unlink/remove failure leaves it
+    // unswept so a later request retries instead of stranding the temp
+    // for the whole process lifetime.
     let session_start = *SESSION_START;
     let current_pid = std::process::id();
     #[cfg(unix)]
     let pinned_dir_handle = open_no_follow_sync(&pinned).ok();
+    let mut deletion_failures = 0usize;
     for entry in entries {
         let name_os = entry.file_name();
         let Some(name) = name_os.to_str() else {
@@ -271,13 +283,42 @@ fn sweep_stale_preview_temps(dir: &Path) {
         if !meta.modified().is_ok_and(|mtime| mtime < session_start) {
             continue;
         }
+        // Confinement re-verified immediately before deleting: if the
+        // pinned dir no longer sits under the pinned photos root
+        // (component swap since the sweep start), abort the whole sweep
+        // instead of deleting anything further.
+        if !pinned.starts_with(&pinned_photos_root) {
+            deletion_failures += 1;
+            break;
+        }
         #[cfg(unix)]
-        if let Some(dir_handle) = &pinned_dir_handle {
-            if unlink_temp_via_dir(dir_handle, &name_os) {
-                continue;
+        {
+            // Fail closed on Unix: unlink ONLY via the pinned dirfd.
+            // When the dir handle/`unlinkat` is unavailable or fails,
+            // record the failure and skip the file — never fall back to
+            // a by-path `remove_file`, which a path swap could redirect
+            // outside the pinned directory.
+            match &pinned_dir_handle {
+                Some(dir_handle) if unlink_temp_via_dir(dir_handle, &name_os) => {}
+                _ => deletion_failures += 1,
             }
         }
-        let _ = std::fs::remove_file(&path);
+        #[cfg(not(unix))]
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => deletion_failures += 1,
+        }
+    }
+    // Latch swept only when every attempted deletion succeeded (or the
+    // file was already gone): a transient failure above leaves the dir
+    // unswept so the next request retries the remaining temps.
+    if deletion_failures == 0 {
+        record_swept_dir(
+            &mut SWEPT_PREVIEW_DIRS.lock(),
+            &pinned,
+            MAX_SWEPT_PREVIEW_DIRS,
+        );
     }
 }
 

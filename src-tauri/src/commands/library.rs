@@ -951,6 +951,15 @@ impl LibraryCache {
         self.projects
             .lock()
             .retain(|dir, _| dir.to_str().is_some_and(|d| keep.contains(d)));
+        // Prune preview grants for folders that did not survive either:
+        // a stale `allowed_previews` entry would keep a deleted
+        // wallpaper's preview "granted" for the process lifetime (and
+        // grow the set unboundedly across imports/deletes). Preview
+        // paths live under their install dir, so keep only entries
+        // under a surviving dir.
+        self.allowed_previews
+            .lock()
+            .retain(|preview| keep.iter().any(|dir| preview.starts_with(Path::new(dir))));
     }
 
     /// `true` the first time `preview` is seen, so scope grants happen once per file.
@@ -1100,12 +1109,15 @@ pub async fn list_items(
                     .iter()
                     .any(|dir| same_install_dir(dir, &item.install_dir)))
     });
-    // Final tombstone re-snapshot immediately before returning: a delete
+    // Final tombstone re-snapshots immediately before returning: a delete
     // that recorded its tombstone in the window after the snapshot above
     // (while the retain's canonicalized comparisons ran) must still hide
     // the folder from this listing. Snapshot under the lock, filter after
-    // releasing it (same discipline as the pass above).
-    {
+    // releasing it (same discipline as the pass above). Two passes: the
+    // second pass's snapshot is taken AFTER the first pass's retain
+    // canonicalization loop, and filters again post-retain, so a tombstone
+    // recorded during either canonicalization window is caught.
+    for _snapshot_pass in 0..2 {
         let (live_final, pending_final, override_final) = {
             let conn = state.db.lock();
             let live_final: HashMap<String, String> = db::list_wallpapers(&conn)?
@@ -1148,6 +1160,13 @@ pub fn upsert_local(
             [&item.wallpaper_id],
         )
         .map_err(|e| e.to_string())?;
+        // Live-row marker INSIDE the same transaction, before commit:
+        // writing it after the commit (the import caller's post-commit
+        // step) left a crash window where the row was live in the DB but
+        // unmarked, so a still-standing pending-delete tombstone hid it
+        // from listings and the startup sweep could delete its folder.
+        // Inside the transaction the row and its marker commit together.
+        set_live_row_override(conn, &item.install_dir)?;
         Ok(())
     };
     if conn.is_autocommit() {
@@ -1645,7 +1664,7 @@ fn is_preview_image_path(path: &Path) -> bool {
         .is_some_and(|ext| {
             matches!(
                 ext.to_ascii_lowercase().as_str(),
-                "jpg" | "jpeg" | "png" | "webp" | "gif" | "bmp" | "avif" | "tga"
+                "jpg" | "jpeg" | "png" | "webp" | "gif" | "bmp" | "tga"
             )
         })
 }
@@ -4146,7 +4165,7 @@ pub async fn wallpaper_apply_preset(
     let (before, row) = {
         let conn = state.db.lock();
         let before = db::get_wallpaper(&conn, &wallpaper_id)?;
-        db::apply_preset(&conn, &wallpaper_id, &preset_id)?;
+        db::apply_preset(&conn, &wallpaper_id, &preset_id, fit)?;
         (before, db::get_wallpaper(&conn, &wallpaper_id)?)
     };
     // Re-snapshot after the DB commit, as in the monitor write commands: an

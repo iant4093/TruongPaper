@@ -940,7 +940,7 @@ impl ParticleSystemInstance {
         match self.prewarm_budget.fetch_update(
             std::sync::atomic::Ordering::AcqRel,
             std::sync::atomic::Ordering::Acquire,
-            |cur| (cur >= charge).then_some(cur - charge),
+            |cur| cur.checked_sub(charge),
         ) {
             Ok(_) => true,
             Err(_) => false,
@@ -1590,6 +1590,15 @@ impl ParticleSystemInstance {
             }
 
             if active_dt <= 0.0 {
+                // No spawn this step (the transitions consumed only
+                // off-time): the banked remainder from this step's
+                // re-arms is entirely unspent — persist it back into
+                // the stored remainder instead of dropping it.
+                if period_transitions > 0 && banked_instantaneous_due > 0 {
+                    if let Some(remaining) = self.instantaneous_remaining.get_mut(e_idx) {
+                        *remaining = remaining.saturating_add(banked_instantaneous_due);
+                    }
+                }
                 continue;
             }
             let mut spawned_this = 0usize;
@@ -1646,6 +1655,18 @@ impl ParticleSystemInstance {
                     *remaining = remaining.saturating_sub(spent_from_stored);
                 }
             }
+            // Multi-transition steps: spawns spend the banked remainder
+            // first, so any of it left unspent (capped spawns) persists
+            // back into the stored remainder — the local bank must not
+            // evaporate at step end while the stored burst was already
+            // overwritten by the last re-arm.
+            let unspent_banked =
+                banked_instantaneous_due.saturating_sub(spent.min(banked_instantaneous_due));
+            if unspent_banked > 0 {
+                if let Some(remaining) = self.instantaneous_remaining.get_mut(e_idx) {
+                    *remaining = remaining.saturating_add(unspent_banked);
+                }
+            }
             // Per-period accounting: spawns fill completed periods'
             // allowances first; whatever remains belongs to the current
             // on-period (reset when the next period starts).
@@ -1695,25 +1716,38 @@ impl ParticleSystemInstance {
         // `apply_with_center_offset`).
         let center_offset = if worldspace { anchor } else { Vec3::ZERO };
         let mut deaths = Vec::new();
-        let len_before_retain = self.particles.len();
+        // Charged particles are the first `charged_before` entries (spawns
+        // and reconciled external pushes append in charge order): only
+        // THEIR removals refund a slot. An uncharged external particle
+        // dying here must not refund somebody else's budget.
+        let charged_before = self.charged_particles.min(self.particles.len());
+        let mut retain_index = 0usize;
+        let mut charged_removed = 0usize;
         self.particles.retain_mut(|p| {
+            let idx = retain_index;
+            retain_index += 1;
+            let charged = idx < charged_before;
             p.age += dt as f64;
+            let death_pos = if worldspace {
+                p.position
+            } else {
+                // Anchor + position in f64, clamped (like the spawn
+                // anchor above): the f32 add overflowed to infinity for
+                // huge finite anchor/position pairs.
+                Vec3::new(
+                    clamp_f64_to_f32(anchor.x as f64 + p.position.x as f64),
+                    clamp_f64_to_f32(anchor.y as f64 + p.position.y as f64),
+                    clamp_f64_to_f32(anchor.z as f64 + p.position.z as f64),
+                )
+            };
             // A particle externally marked `alive = false` dies here
             // like an aged-out one (death event included): skipping
             // the flag kept dead particles simulating and drawing.
             if !p.alive || p.age >= p.lifetime as f64 {
-                deaths.push(if worldspace {
-                    p.position
-                } else {
-                    // Anchor + position in f64, clamped (like the spawn
-                    // anchor above): the f32 add overflowed to infinity for
-                    // huge finite anchor/position pairs.
-                    Vec3::new(
-                        clamp_f64_to_f32(anchor.x as f64 + p.position.x as f64),
-                        clamp_f64_to_f32(anchor.y as f64 + p.position.y as f64),
-                        clamp_f64_to_f32(anchor.z as f64 + p.position.z as f64),
-                    )
-                });
+                deaths.push(death_pos);
+                if charged {
+                    charged_removed += 1;
+                }
                 return false;
             }
             let life_frac = ((p.age / p.lifetime.max(0.0001) as f64).clamp(0.0, 1.0)) as f32;
@@ -1722,19 +1756,42 @@ impl ParticleSystemInstance {
                 op.apply_with_center_offset(p, dt, life_frac, time, &cps, center_offset);
             }
             // A NaN / inf from a bad expression would corrupt the vertex buffer.
-            p.position.is_finite()
+            let finite = p.position.is_finite()
                 && p.velocity.is_finite()
                 && p.size.is_finite()
                 && p.alpha.is_finite()
                 && p.rotation.is_finite()
                 && p.angular_velocity.is_finite()
-                && p.color.is_finite()
+                && p.color.is_finite();
+            if !finite {
+                // Non-finite removal is a death like any other: emit the
+                // death event (position sanitised per component, since
+                // the raw position is exactly what went non-finite).
+                let pos = if worldspace {
+                    p.position
+                } else {
+                    Vec3::new(
+                        clamp_f64_to_f32(anchor.x as f64 + p.position.x as f64),
+                        clamp_f64_to_f32(anchor.y as f64 + p.position.y as f64),
+                        clamp_f64_to_f32(anchor.z as f64 + p.position.z as f64),
+                    )
+                };
+                deaths.push(Vec3::new(
+                    if pos.x.is_finite() { pos.x } else { 0.0 },
+                    if pos.y.is_finite() { pos.y } else { 0.0 },
+                    if pos.z.is_finite() { pos.z } else { 0.0 },
+                ));
+                if charged {
+                    charged_removed += 1;
+                }
+                return false;
+            }
+            true
         });
-        // Refund the tree budget for every particle this retain removed
-        // (deaths and non-finite culls), clamped to this instance's charge.
-        let removed = len_before_retain.saturating_sub(self.particles.len());
-        if removed > 0 {
-            self.refund_particles(removed);
+        // Refund the tree budget only for charged removals, clamped to
+        // this instance's remaining charge.
+        if charged_removed > 0 {
+            self.refund_particles(charged_removed);
         }
         self.death_events = deaths;
     }
@@ -2454,9 +2511,15 @@ impl ParticleSystemInstance {
         let mut indices = Vec::with_capacity(seg_count * 6);
         let total = seg_count as f32;
 
+        let mut emitted = 0usize;
         for i in 0..seg_count {
             let p_start = &self.particles[i];
             let p_end = &self.particles[i + 1];
+            // Segments touching a dead particle (externally marked
+            // `alive = false`, pending the next retain) draw nothing.
+            if !p_start.alive || !p_end.alive {
+                continue;
+            }
             let p_prev = if i > 0 {
                 &self.particles[i - 1]
             } else {
@@ -2468,7 +2531,8 @@ impl ParticleSystemInstance {
                 p_end
             };
 
-            let base = (i * 4) as u16;
+            let base = (emitted * 4) as u16;
+            emitted += 1;
             let t0 = (i as f32) / total;
             let t1 = ((i + 1) as f32) / total;
             let corner_uvs = [[0.0f32, t0], [1.0, t0], [1.0, t1], [0.0, t1]];

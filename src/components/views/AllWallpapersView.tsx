@@ -71,6 +71,39 @@ export const wallpaperTypeLabel = (type: unknown): string => {
   return typeof type === 'string' && type ? type : key;
 };
 
+/** Escape a value for a double-quoted CSS attribute selector: ids can carry
+ *  CSS specials (quote, backslash, LF/CR/FF, other controls) that terminate
+ *  the string or make `querySelector` throw a SyntaxError. Prefer
+ *  `CSS.escape` when available; fall back to manual escaping (quote and
+ *  backslash backslash-escaped, LF/CR/FF and other C0 controls as hex
+ *  escapes with a space terminator). */
+export const escapeCssAttributeValue = (value: unknown): string => {
+  const raw = typeof value === 'string' ? value : String(value ?? '');
+  try {
+    const css = (globalThis as { CSS?: { escape?: unknown } }).CSS;
+    if (css && typeof css.escape === 'function') return (css.escape as (v: string) => string)(raw);
+  } catch { /* fall through to the manual escape */ }
+  let out = '';
+  for (const ch of raw) {
+    if (ch === '\n') out += '\\a ';
+    else if (ch === '\r') out += '\\d ';
+    else if (ch === '\f') out += '\\c ';
+    else if (ch === '"' || ch === '\\') out += `\\${ch}`;
+    else {
+      const code = ch.codePointAt(0) ?? 0;
+      out += code < 0x20 || code === 0x7f ? `\\${code.toString(16)} ` : ch;
+    }
+  }
+  return out;
+};
+
+/** `document.querySelector` that never throws: an invalid selector (however
+ *  exotic the id it was built from) reads as "no match" instead of breaking
+ *  the caller (flight begins, away tracking, focus recovery). */
+export const safeQuerySelector = (selector: string): Element | null => {
+  try { return document.querySelector(selector); } catch { return null; }
+};
+
 /** Match against title, type (id and label, singular and plural) and Workshop id. */
 export function matchesLibrarySearch(w: WallpaperItem, search: string): boolean {
   if (!search) return true;
@@ -159,7 +192,10 @@ export const AllWallpapersView: React.FC<{
   const activeMonitor = monitors.find((m) => m.monitorId === selectedMonitorId) ?? monitors[0];
   const activeMonitorId = activeMonitor?.monitorId;
   const activeSource = activeMonitor?.activeSource;
-  const currentPhoto = activeMonitorId ? photoStatus?.currentPhotoByMonitor?.[activeMonitorId] : null;
+  const currentPhoto = (() => {
+    const byMonitor = photoStatus?.currentPhotoByMonitor;
+    return activeMonitorId && byMonitor && Object.hasOwn(byMonitor, activeMonitorId) ? byMonitor[activeMonitorId] ?? null : null;
+  })();
   const photoPreview = useMemo(
     () => photoPreviewSrc(currentPhoto ?? offlinePhotosForDisplay(photoStatus, activeMonitor, matchOrientation)[0]),
     [currentPhoto, photoStatus, activeMonitor, matchOrientation],
@@ -171,10 +207,13 @@ export const AllWallpapersView: React.FC<{
     // playlist item: O(playlists × items × wallpapers) on every change).
     const byId = new Map(wallpapers.map((w) => [w.wallpaperId, w] as const));
     for (const playlist of playlists) {
+      // Shape-guard malformed rows: a null playlist, a non-array `items`,
+      // or null/non-object entries are skipped, never thrown on.
+      if (!playlist || typeof playlist !== 'object') continue;
       // First usable workshop item: skip missing wallpapers and ones with no preview.
       let preview: string | null | undefined;
-      for (const i of playlist.items) {
-        if (i.kind !== 'workshop') continue;
+      for (const i of (Array.isArray(playlist.items) ? playlist.items : [])) {
+        if (!i || typeof i !== 'object' || i.kind !== 'workshop') continue;
         const item = byId.get(i.wallpaperId);
         preview = wallpaperPreviewSrc(item);
         if (preview) break;
@@ -257,8 +296,8 @@ export const AllWallpapersView: React.FC<{
       // refresh it from the live card for this id before deciding.
       let cardEl = favoriteCardElRef.current.get(id);
       if (cardEl && !cardEl.isConnected) {
-        const escaped = id.replace(/["\\]/g, '\\$&');
-        const live = document.querySelector(`.wallpaper-card[data-wallpaper-id="${escaped}"], .wallpaper-card[data-workshop-id="${escaped}"]`);
+        const escaped = escapeCssAttributeValue(id);
+        const live = safeQuerySelector(`.wallpaper-card[data-wallpaper-id="${escaped}"], .wallpaper-card[data-workshop-id="${escaped}"]`);
         if (live) { favoriteCardElRef.current.set(id, live); cardEl = live; }
       }
       return !!cardEl?.isConnected && cardEl.contains(target);
@@ -284,8 +323,8 @@ export const AllWallpapersView: React.FC<{
       if (!(target instanceof Node)) return false;
       let cardEl = favoriteCardElRef.current.get(id) ?? null;
       if (!cardEl || !cardEl.isConnected) {
-        const escaped = id.replace(/["\\]/g, '\\$&');
-        cardEl = document.querySelector(`.wallpaper-card[data-wallpaper-id="${escaped}"], .wallpaper-card[data-workshop-id="${escaped}"]`);
+        const escaped = escapeCssAttributeValue(id);
+        cardEl = safeQuerySelector(`.wallpaper-card[data-wallpaper-id="${escaped}"], .wallpaper-card[data-workshop-id="${escaped}"]`);
         if (cardEl) favoriteCardElRef.current.set(id, cardEl);
       }
       return !!cardEl && target.contains(cardEl);
@@ -326,8 +365,8 @@ export const AllWallpapersView: React.FC<{
           if (!thisCardFocused && !targetInThisCard) {
             let cardEl = favoriteCardElRef.current.get(id) ?? null;
             if (!cardEl || !cardEl.isConnected) {
-              const escaped = id.replace(/["\\]/g, '\\$&');
-              cardEl = document.querySelector(`.wallpaper-card[data-wallpaper-id="${escaped}"], .wallpaper-card[data-workshop-id="${escaped}"]`);
+              const escaped = escapeCssAttributeValue(id);
+              cardEl = safeQuerySelector(`.wallpaper-card[data-wallpaper-id="${escaped}"], .wallpaper-card[data-workshop-id="${escaped}"]`);
               if (cardEl) favoriteCardElRef.current.set(id, cardEl);
             }
             const hasCard = (el: EventTarget | null): boolean =>
@@ -383,7 +422,10 @@ export const AllWallpapersView: React.FC<{
     // Playlists sit right after Photography, so they are easy to set like any wallpaper.
     if (filter === 'all' || filter === 'playlists') {
       const lists = playlists
-        .filter((p) => !search || p.name.toLowerCase().includes(search) || 'playlist'.includes(search) || 'playlists'.includes(search))
+        // Shape-guard malformed rows: a null/non-object playlist or a
+        // non-string `name` is skipped (never `.toLowerCase()`d blindly).
+        .filter((p) => !!p && typeof p === 'object' && typeof p.name === 'string'
+          && (!search || p.name.toLowerCase().includes(search) || 'playlist'.includes(search) || 'playlists'.includes(search)))
         .map((playlist): Entry => ({ id: PLAYLIST_PREFIX + playlist.playlistId, kind: 'playlist', playlist }));
       list.unshift(...lists);
     }
@@ -395,7 +437,9 @@ export const AllWallpapersView: React.FC<{
     if (filter !== 'all') return baseEntries;
     // Downloads still running (or failed) come first among the wallpapers, grayed out.
     const downloads = Object.values(downloadsById)
-      .filter((d) => d.state !== 'completed' && (!search || d.title.toLowerCase().includes(search) || d.workshopId.includes(search)))
+      .filter((d) => !!d && d.state !== 'completed' && (!search
+        || (typeof d.title === 'string' && d.title.toLowerCase().includes(search))
+        || (typeof d.workshopId === 'string' && d.workshopId.includes(search))))
       .map((download): Entry => ({ id: DOWNLOAD_PREFIX + download.workshopId, kind: 'download', download }));
     if (downloads.length === 0) return baseEntries;
     const prefixEnd = baseEntries.findIndex((e) => e.kind === 'wallpaper');
@@ -474,8 +518,8 @@ export const AllWallpapersView: React.FC<{
     // Live card for an id (a captured element goes stale on remount):
     // resolve it from the DOM before trusting the captured reference.
     const liveCardForId = (id: string): Element | null => {
-      const escaped = id.replace(/["\\]/g, '\\$&');
-      return document.querySelector(`.wallpaper-card.is-downloading[data-workshop-id="${escaped}"], .wallpaper-card[data-workshop-id="${escaped}"], .wallpaper-card[data-wallpaper-id="${escaped}"]`);
+      const escaped = escapeCssAttributeValue(id);
+      return safeQuerySelector(`.wallpaper-card.is-downloading[data-workshop-id="${escaped}"], .wallpaper-card[data-workshop-id="${escaped}"], .wallpaper-card[data-wallpaper-id="${escaped}"]`);
     };
     // Remount seeding for shared in-flight ids (SteamWorkshopView parity):
     // a flight begun on a previous mount lives in the shared in-flight
@@ -504,8 +548,8 @@ export const AllWallpapersView: React.FC<{
         if (focusedId) {
           let focusedCard = downloadCardElRef.current.get(focusedId) ?? null;
           if (!focusedCard || !focusedCard.isConnected) {
-            const escaped = focusedId.replace(/["\\]/g, '\\$&');
-            focusedCard = document.querySelector(`.wallpaper-card.is-downloading[data-workshop-id="${escaped}"]`);
+            const escaped = escapeCssAttributeValue(focusedId);
+            focusedCard = safeQuerySelector(`.wallpaper-card.is-downloading[data-workshop-id="${escaped}"]`);
           }
           if (focusedCard && event.target instanceof Node && event.target.contains(focusedCard)) return;
         }
@@ -602,8 +646,8 @@ export const AllWallpapersView: React.FC<{
       if (!(target instanceof Node)) return false;
       let cardEl = downloadCardElRef.current.get(id) ?? null;
       if (!cardEl || !cardEl.isConnected) {
-        const escaped = id.replace(/["\\]/g, '\\$&');
-        cardEl = document.querySelector(`.wallpaper-card.is-downloading[data-workshop-id="${escaped}"]`);
+        const escaped = escapeCssAttributeValue(id);
+        cardEl = safeQuerySelector(`.wallpaper-card.is-downloading[data-workshop-id="${escaped}"]`);
       }
       return !!cardEl && target.contains(cardEl);
     };
@@ -656,8 +700,8 @@ export const AllWallpapersView: React.FC<{
           if (!thisCardFocused && !targetInThisCard) {
             let cardEl = downloadCardElRef.current.get(id) ?? null;
             if (!cardEl || !cardEl.isConnected) {
-              const escaped = id.replace(/["\\]/g, '\\$&');
-              cardEl = document.querySelector(`.wallpaper-card.is-downloading[data-workshop-id="${escaped}"]`);
+              const escaped = escapeCssAttributeValue(id);
+              cardEl = safeQuerySelector(`.wallpaper-card.is-downloading[data-workshop-id="${escaped}"]`);
               if (cardEl) downloadCardElRef.current.set(id, cardEl);
             }
             const hasCard = (el: EventTarget | null): boolean =>
@@ -726,7 +770,7 @@ export const AllWallpapersView: React.FC<{
       // normally handles this, but a settle in the same commit as the
       // unmount must not let the stale id block another card's recovery).
       if (focusedId && focusedId !== id && (!downloadsById[focusedId] || downloadsById[focusedId].state === 'completed'
-        || !document.querySelector(`.wallpaper-card[data-workshop-id="${focusedId.replace(/["\\]/g, '\\$&')}"]`))) {
+        || !safeQuerySelector(`.wallpaper-card[data-workshop-id="${escapeCssAttributeValue(focusedId)}"]`))) {
         focusedDownloadIdRef.current = null;
         focusedId = null;
       }
@@ -803,9 +847,9 @@ export const AllWallpapersView: React.FC<{
         let focusedId = focusedDownloadIdRef.current;
         if (focusedId && focusedId !== workshopId) {
           const downloadsNow = useAppStore.getState().downloadsById;
-          const escaped = focusedId.replace(/["\\]/g, '\\$&');
+          const escaped = escapeCssAttributeValue(focusedId);
           if (!downloadsNow[focusedId] || downloadsNow[focusedId].state === 'completed'
-            || !document.querySelector(`.wallpaper-card[data-workshop-id="${escaped}"]`)) {
+            || !safeQuerySelector(`.wallpaper-card[data-workshop-id="${escaped}"]`)) {
             focusedDownloadIdRef.current = null;
             focusedId = null;
           }
@@ -826,26 +870,33 @@ export const AllWallpapersView: React.FC<{
   const beginDownloadFlight = useCallback((workshopId: string) => {
     downloadFlightGenRef.current.set(workshopId, (downloadFlightGenRef.current.get(workshopId) ?? 0) + 1);
     downloadDismissHandledGenRef.current.delete(workshopId);
-    const activeAtStart = document.activeElement;
-    const derived = activeAtStart instanceof Element ? activeAtStart.closest('.wallpaper-card.is-downloading') : null;
-    // Prefer the card the pointerdown tracker already captured for this id:
-    // in WKWebView the initiating click never focuses, so the
-    // activeElement-derived card is null and overwriting with it would
-    // lose the pointerdown card (the null fallback then reads EVERY card
-    // as inside this flight). A stale detached capture still enables the
-    // live-resolution refresh in insideCardFor.
-    const existing = downloadCardElRef.current.get(workshopId) ?? null;
-    // Only THIS card (or an id-less card) may be derived from the active
-    // element — a dispatched activation for this id while focus sits in
-    // ANOTHER card must not point this flight at that other card. When
-    // the capture is null (shared flight from a previous mount) or stale,
-    // live-resolve this flight's own card from the DOM (Steam parity).
-    const derivedId = derived?.getAttribute('data-workshop-id') ?? derived?.getAttribute('data-wallpaper-id') ?? null;
-    const derivedForThis = derived && (derivedId === workshopId || derivedId === null) ? derived : null;
-    const escaped = workshopId.replace(/["\\]/g, '\\$&');
-    const live = document.querySelector(`.wallpaper-card.is-downloading[data-workshop-id="${escaped}"], .wallpaper-card[data-workshop-id="${escaped}"], .wallpaper-card[data-wallpaper-id="${escaped}"]`);
-    downloadCardElRef.current.set(workshopId,
-      existing?.isConnected ? existing : (derivedForThis ?? live ?? existing));
+    // Card lookup is best-effort: even if deriving/resolving the card
+    // throws (exotic id, hostile DOM), the flight must still begin so the
+    // caller proceeds to mark Cancelling (cancel) / Retrying (retry) and
+    // run the backend action — a throwing lookup must never strand the
+    // flight unregistered with no mark.
+    try {
+      const activeAtStart = document.activeElement;
+      const derived = activeAtStart instanceof Element ? activeAtStart.closest('.wallpaper-card.is-downloading') : null;
+      // Prefer the card the pointerdown tracker already captured for this id:
+      // in WKWebView the initiating click never focuses, so the
+      // activeElement-derived card is null and overwriting with it would
+      // lose the pointerdown card (the null fallback then reads EVERY card
+      // as inside this flight). A stale detached capture still enables the
+      // live-resolution refresh in insideCardFor.
+      const existing = downloadCardElRef.current.get(workshopId) ?? null;
+      // Only THIS card (or an id-less card) may be derived from the active
+      // element — a dispatched activation for this id while focus sits in
+      // ANOTHER card must not point this flight at that other card. When
+      // the capture is null (shared flight from a previous mount) or stale,
+      // live-resolve this flight's own card from the DOM (Steam parity).
+      const derivedId = derived?.getAttribute('data-workshop-id') ?? derived?.getAttribute('data-wallpaper-id') ?? null;
+      const derivedForThis = derived && (derivedId === workshopId || derivedId === null) ? derived : null;
+      const escaped = escapeCssAttributeValue(workshopId);
+      const live = safeQuerySelector(`.wallpaper-card.is-downloading[data-workshop-id="${escaped}"], .wallpaper-card[data-workshop-id="${escaped}"], .wallpaper-card[data-wallpaper-id="${escaped}"]`);
+      downloadCardElRef.current.set(workshopId,
+        existing?.isConnected ? existing : (derivedForThis ?? live ?? existing));
+    } catch { /* lookup failed: fall through to flight registration */ }
     downloadAwayByIdRef.current.delete(workshopId);
     downloadInFlightRef.current.add(workshopId);
   }, []);
@@ -889,8 +940,8 @@ export const AllWallpapersView: React.FC<{
         downloadCardElRef.current.set(workshopId, activeCard);
         return;
       }
-      const escaped = workshopId.replace(/["\\]/g, '\\$&');
-      const live = document.querySelector(`.wallpaper-card.is-downloading[data-workshop-id="${escaped}"]`);
+      const escaped = escapeCssAttributeValue(workshopId);
+      const live = safeQuerySelector(`.wallpaper-card.is-downloading[data-workshop-id="${escaped}"]`);
       if (live) downloadCardElRef.current.set(workshopId, live);
     };
     if (insideThisCard || recordedForThisCard) {
@@ -1169,9 +1220,9 @@ export const AllWallpapersView: React.FC<{
       let focusedId = focusedDownloadIdRef.current;
       if (focusedId && focusedId !== workshopId) {
         const downloadsNow = useAppStore.getState().downloadsById;
-        const escaped = focusedId.replace(/["\\]/g, '\\$&');
+        const escaped = escapeCssAttributeValue(focusedId);
         if (!downloadsNow[focusedId] || downloadsNow[focusedId].state === 'completed'
-          || !document.querySelector(`.wallpaper-card[data-workshop-id="${escaped}"]`)) {
+          || !safeQuerySelector(`.wallpaper-card[data-workshop-id="${escaped}"]`)) {
           focusedDownloadIdRef.current = null;
           focusedId = null;
         }
@@ -1458,7 +1509,7 @@ export const AllWallpapersView: React.FC<{
       onCancel={cancelDownload} onRetry={retryDownload} onDismiss={dismissDownloadCard} onCardUnmount={handleDownloadCardUnmount} />
   ) : entry.kind === 'playlist' ? (
     <WallpaperCard id={entry.id} title={entry.playlist.name} preview={playlistPreviews.get(entry.playlist.playlistId)}
-      kind={`Playlist · ${plural(entry.playlist.items.length, 'item')}`}
+      kind={`Playlist · ${plural(Array.isArray(entry.playlist.items) ? entry.playlist.items.length : 0, 'item')}`}
       active={activeSource?.kind === 'playlist' && activeSource.playlistId === entry.playlist.playlistId}
       canApply={canApply} applying={applying === entry.id} tabIndex={cell.tabIndex} onApply={apply} onDetails={details} />
   ) : entry.kind === 'photos' ? (

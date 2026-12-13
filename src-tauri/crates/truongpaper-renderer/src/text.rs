@@ -603,17 +603,22 @@ impl<'a> FontMetrics<'a> {
         let contents_hash = match contents_hash {
             Some(h) => h,
             None => {
-                let (h, fingerprint_bytes) = font_contents_hash_memoized_with_work(data);
+                let (h, fingerprint_bytes, computed) = font_contents_hash_memoized_with_work(data);
                 // The one-time hashing for this face identity, charged
-                // to this instance's scan-work budget (whole-buffer
-                // contents hash plus the directory-record scan the
-                // memoised dir hash computes on its miss, plus the
-                // bounded gvar fingerprint bytes the key read).
-                self.charge_scan(
+                // to this instance's scan-work budget: on a global memo
+                // hit the directory/contents hash was NOT computed this
+                // call, so only the bounded fingerprint bytes the key
+                // read are charged; the whole-buffer charge (data.len()
+                // plus the directory-record scan) applies only when the
+                // directory was actually computed this call.
+                let charge = if computed {
                     (data.len() as u64)
                         .saturating_add(font_dir_records_bytes(data))
-                        .saturating_add(fingerprint_bytes),
-                );
+                        .saturating_add(fingerprint_bytes)
+                } else {
+                    fingerprint_bytes
+                };
+                self.charge_scan(charge);
                 self.gvar_contents_hashes
                     .borrow_mut()
                     .insert(id, (sample, h));
@@ -905,7 +910,7 @@ fn font_contents_hash_memoized(data: &[u8]) -> u64 {
 /// key computation read this call (the bounded `gvar` fingerprint —
 /// on a global memo hit those bytes are still read to form the key),
 /// for the per-instance `scan_work` charge.
-fn font_contents_hash_memoized_with_work(data: &[u8]) -> (u64, u64) {
+fn font_contents_hash_memoized_with_work(data: &[u8]) -> (u64, u64, bool) {
     let (gvar_hash, fingerprint_bytes) = font_gvar_bytes_hash(data);
     let key = (
         data.as_ptr() as usize,
@@ -915,13 +920,13 @@ fn font_contents_hash_memoized_with_work(data: &[u8]) -> (u64, u64) {
         font_key_tables_hash(data),
     );
     if let Some(h) = FACE_CONTENTS_HASH_CACHE.with(|c| c.borrow().get(&key).copied()) {
-        return (h, fingerprint_bytes);
+        return (h, fingerprint_bytes, false);
     }
     let h = font_contents_hash(data);
     FACE_CONTENTS_HASH_CACHE.with(|c| {
         cache_insert_bounded(&mut c.borrow_mut(), key, h);
     });
-    (h, fingerprint_bytes)
+    (h, fingerprint_bytes, true)
 }
 
 // Memoised `gvar` bytes hash per face identity (pointer + length +

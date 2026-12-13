@@ -13,6 +13,27 @@ export const FIRST_RENDER_CAP = 24;
 /** Scroll offsets are kept in steps of this many pixels; the overscan rows cover the gap. */
 const SCROLL_STEP = 64;
 
+/** Escape a value for a double-quoted CSS attribute selector (CSS.escape
+ *  when available, else manual quote/backslash/LF/CR/FF/control escaping). */
+const escapeCssAttributeValue = (value: string): string => {
+  try {
+    const css = (globalThis as { CSS?: { escape?: unknown } }).CSS;
+    if (css && typeof css.escape === 'function') return (css.escape as (v: string) => string)(value);
+  } catch { /* fall through to manual */ }
+  let out = '';
+  for (const ch of value) {
+    if (ch === '\n') out += '\\a ';
+    else if (ch === '\r') out += '\\d ';
+    else if (ch === '\f') out += '\\c ';
+    else if (ch === '"' || ch === '\\') out += `\\${ch}`;
+    else {
+      const code = ch.codePointAt(0) ?? 0;
+      out += code < 0x20 || code === 0x7f ? `\\${code.toString(16)} ` : ch;
+    }
+  }
+  return out;
+};
+
 function scrollParent(node: HTMLElement | null): HTMLElement | null {
   for (let el = node?.parentElement ?? null; el; el = el.parentElement) {
     const overflowY = getComputedStyle(el).overflowY;
@@ -175,8 +196,10 @@ export function VirtualGrid<T>({ items, getKey, renderItem, label, minColumn = 2
   const tabbableIndex = current >= start && current < end ? current : start;
 
   const tileForKey = (key: string) => {
-    const escaped = typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(key) : key.replace(/["\\]/g, '\\$&');
-    return ref.current?.querySelector<HTMLElement>(`[data-grid-key="${escaped}"] [data-grid-select]`) ?? null;
+    const escaped = escapeCssAttributeValue(key);
+    // An invalid selector (exotic key) reads as "no tile", never a throw.
+    try { return ref.current?.querySelector<HTMLElement>(`[data-grid-key="${escaped}"] [data-grid-select]`) ?? null; }
+    catch { return null; }
   };
 
   // A pending jump: the only assignments that must not also clear a no-scroller

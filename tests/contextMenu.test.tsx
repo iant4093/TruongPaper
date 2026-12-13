@@ -1671,4 +1671,91 @@ describe('context menu', () => {
       delete (document as unknown as Record<string, unknown>).execCommand;
     }
   });
+
+  it('round-42 #95: late-load Next — menu opened with monitors=[], monitor lands while open, refreshed Next enables and runs against the landed monitor', async () => {
+    const playbackNext = vi.fn(async () => {});
+    const setPlaybackPaused = vi.fn(async () => {});
+    render(<ContextMenu onOpenSettings={() => {}} />);
+    // Open BEFORE any monitor has landed: Next is built disabled off a
+    // null monitor.
+    await act(async () => {
+      useAppStore.setState({
+        monitors: [], selectedMonitorId: null, playbackNext, setPlaybackPaused,
+      } as never);
+    });
+    await act(async () => { fireEvent.contextMenu(document.body); });
+    const disabledNext = screen.getByRole('menuitem', { name: 'Next wallpaper' });
+    expect(disabledNext.className).toContain('is-disabled');
+    expect(disabledNext.getAttribute('aria-disabled')).toBe('true');
+    // The monitor lands while the menu stays open: the live-refresh
+    // effect re-derives the monitor (selected ?? primary ?? first),
+    // persists it, and enables Next with a runner bound to it.
+    await act(async () => {
+      useAppStore.setState({
+        monitors: [{ monitorId: 'M-late', userPaused: false, activeSource: { kind: 'photo_api' } } as never],
+        selectedMonitorId: 'M-late',
+      });
+    });
+    const enabledNext = await screen.findByRole('menuitem', { name: 'Next wallpaper' });
+    expect(enabledNext.className).not.toContain('is-disabled');
+    expect(enabledNext.getAttribute('aria-disabled')).toBeNull();
+    await act(async () => { fireEvent.click(enabledNext); });
+    expect(playbackNext).toHaveBeenCalledTimes(1);
+    expect(playbackNext).toHaveBeenCalledWith('M-late');
+  });
+
+  it('round-42 #95: focus-steal gate — keyboard-invoked menu does NOT refocus on a menu-state change while a newer escape layer owns the top; refocus resumes after it pops', async () => {
+    const playbackNext = vi.fn(async () => {});
+    const setPlaybackPaused = vi.fn(async () => {});
+    render(<ContextMenu onOpenSettings={() => {}} />);
+    const photo = { monitorId: 'M1', userPaused: false, activeSource: { kind: 'photo_api' } };
+    await act(async () => {
+      useAppStore.setState({
+        monitors: [photo] as never, selectedMonitorId: 'M1', playbackNext, setPlaybackPaused,
+      } as never);
+    });
+    // Non-editable opener button; keyboard-invoked open (0,0 coords):
+    // focus lands on the menu list.
+    const opener = document.createElement('button');
+    opener.textContent = 'Opener42';
+    document.body.appendChild(opener);
+    const other = document.createElement('button');
+    other.textContent = 'Other42';
+    document.body.appendChild(other);
+    let newerToken: symbol | null = null;
+    try {
+      await act(async () => {
+        opener.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 0, clientY: 0 }));
+      });
+      const menuEl = screen.getByRole('menu');
+      expect(document.activeElement).toBe(menuEl); // keyboard open focuses list
+      // A newer escape layer (a confirm/modal over the menu) owns the top.
+      const newerEl = document.createElement('div');
+      document.body.appendChild(newerEl);
+      newerToken = pushEscapeLayer(newerEl);
+      await act(async () => { other.focus(); });
+      expect(document.activeElement).toBe(other);
+      // Menu-state change while open (pause flip rebuilds the items):
+      // the layout effect re-runs, but the gate must NOT steal focus
+      // back to the list while the newer layer is on top.
+      await act(async () => {
+        useAppStore.setState({ monitors: [{ ...photo, userPaused: true }] as never });
+      });
+      expect(screen.getByRole('menuitem', { name: 'Resume all' })).toBeTruthy(); // state change landed
+      expect(document.activeElement).toBe(other); // …without stealing focus
+      // Pop the newer layer and flip back: the same menu-state change now
+      // refocuses the list (the gate opens when this menu is top again).
+      popEscapeLayer(newerToken);
+      newerToken = null;
+      await act(async () => {
+        useAppStore.setState({ monitors: [photo] as never });
+      });
+      expect(screen.getByRole('menuitem', { name: 'Pause all' })).toBeTruthy();
+      expect(document.activeElement).toBe(menuEl);
+    } finally {
+      if (newerToken) popEscapeLayer(newerToken);
+      opener.remove();
+      other.remove();
+    }
+  });
 });

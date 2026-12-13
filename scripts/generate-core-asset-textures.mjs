@@ -6,7 +6,7 @@
 // and written as uncompressed RGBA8888 TEXV0005 / TEXB0003 files.
 //
 // Usage: node scripts/generate-core-asset-textures.mjs
-import { existsSync, mkdirSync, readdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -720,13 +720,32 @@ const patternFiles = {};
 // Sweep stale `*.tex.tmp-*` siblings left by interrupted earlier runs
 // (recursively under a destination dir) so they cannot accumulate or be
 // mistaken for assets; withFileTypes keeps this off symlink targets.
+// Fresh temps (mtime within the last 60 s) and temps named for a live
+// pid are skipped: a concurrent run may be writing them right now.
 function sweepStaleTemps(dir) {
   if (!existsSync(dir)) return;
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     const full = join(dir, entry.name);
     if (entry.isDirectory()) {
       sweepStaleTemps(full);
-    } else if (entry.isFile() && /\.tex\.tmp-\d+$/.test(entry.name)) {
+    } else if (entry.isFile()) {
+      const match = /\.tex\.tmp-(\d+)$/.exec(entry.name);
+      if (!match) continue;
+      const pid = Number(match[1]);
+      let live = pid === process.pid;
+      if (!live && Number.isSafeInteger(pid) && pid > 0) {
+        try {
+          process.kill(pid, 0);
+          live = true;
+        } catch (err) {
+          // EPERM: the process exists but is not ours to signal.
+          if (err && err.code === 'EPERM') live = true;
+        }
+      }
+      if (live) continue;
+      try {
+        if (Date.now() - statSync(full).mtimeMs < 60000) continue;
+      } catch { continue; }
       try { unlinkSync(full); } catch { /* best effort: the write below overwrites its own temp */ }
     }
   }

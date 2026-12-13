@@ -430,7 +430,12 @@ describe('createMockBackend (browser preview)', () => {
       ['playlist_delete', { playlistId: 'demo-playlist-1' }],
     ];
     for (const [cmd, args] of gated) {
-      expect(() => backend.handle(cmd, args), cmd).toThrow(/shutting down to install an update/);
+      // Steam admission refuses with the sidecar text; every other gated
+      // command refuses with the updater-shutdown text (Rust parity).
+      const pattern = cmd.startsWith('steam_')
+        ? /Steam session is shutting down/
+        : /shutting down to install an update/;
+      expect(() => backend.handle(cmd, args), cmd).toThrow(pattern);
     }
     // Ungated reads on the same instance still work (the latch gates
     // actions, it does not brick the backend):
@@ -1176,21 +1181,20 @@ describe('createMockBackend (browser preview)', () => {
     update({ maxPhotoCacheBytes: 2 ** 53 });
     expect(get().maxPhotoCacheBytes).toBe(10 * 1024 * 1024 * 1024);
     // Caption cap: at most 64 entries survive (Rust
-    // MAX_PHOTO_CAPTION_MONITORS), keeping the first-64-valid in WIRE
-    // order (the deserializer caps during parse, before BTreeMap sorting). Insert in
-    // REVERSE wire order: the deserializer caps first-64-valid in WIRE order
-    // (MON-69..MON-06 stay, MON-05..MON-00 go), like the real backend.
+    // MAX_PHOTO_CAPTION_MONITORS). The backend merges the patch through a
+    // BTreeMap (sorted raw keys), so the cap keeps the SORTED-first keys
+    // (MON-00..MON-63 stay, MON-64..69 go) regardless of wire order.
     {
       const reversed: Record<string, { time: boolean }> = {};
       for (let i = 69; i >= 0; i -= 1) reversed[`MON-${String(i).padStart(2, '0')}`] = { time: true };
       update({ photoCaptionByMonitor: reversed });
       expect(Object.keys(get().photoCaptionByMonitor)).toEqual(
-        Array.from({ length: 64 }, (_, i) => `MON-${String(69 - i).padStart(2, '0')}`),
+        Array.from({ length: 64 }, (_, i) => `MON-${String(i).padStart(2, '0')}`),
       );
-      expect(get().photoCaptionByMonitor['MON-69']).toEqual({ time: true, album: false, exif: false });
-      expect(get().photoCaptionByMonitor['MON-06']).toEqual({ time: true, album: false, exif: false });
-      expect(get().photoCaptionByMonitor['MON-05']).toBeUndefined();
-      expect(get().photoCaptionByMonitor['MON-00']).toBeUndefined();
+      expect(get().photoCaptionByMonitor['MON-00']).toEqual({ time: true, album: false, exif: false });
+      expect(get().photoCaptionByMonitor['MON-63']).toEqual({ time: true, album: false, exif: false });
+      expect(get().photoCaptionByMonitor['MON-64']).toBeUndefined();
+      expect(get().photoCaptionByMonitor['MON-69']).toBeUndefined();
     }
     // Whitespace-only keys are excluded BEFORE the cap counts: they sort
     // before every real key (space/tab), so if they crowded the 64 slots
@@ -3782,5 +3786,216 @@ describe('createMockBackend (browser preview)', () => {
     } finally {
       nowSpy.mockRestore();
     }
+  });
+});
+
+describe('round-42 mockTauri legs (slice 91)', () => {
+  it('uppercase /ALBUM/ marker names the slug in photo_add_album + photo_reset_history; extra segment after it still rejects/no-ops', () => {
+    for (const urlOrSlug of [
+      'https://iantruongphotography.com/ALBUM/cape-horn-11-7',
+      'https://iantruongphotography.com/AlBuM/Cape-Horn-11-7',
+      '/ALBUM/cape-horn-11-7',
+      'HTTPS://IANTRUONGPHOTOGRAPHY.COM/ALBUM/cape-horn-11-7?featured=true',
+    ]) {
+      const backend = createMockBackend(() => {}, () => {});
+      const album = backend.handle('photo_add_album', { urlOrSlug }) as { albumSlug: string; displayName: string };
+      expect(album.albumSlug, urlOrSlug).toBe('cape-horn-11-7');
+      expect(album.displayName, urlOrSlug).toBe('Cape Horn 11/7');
+    }
+    // Marker case does not rescue an extra path segment after the slug.
+    {
+      const backend = createMockBackend(() => {}, () => {});
+      expect(() => backend.handle('photo_add_album', { urlOrSlug: 'https://iantruongphotography.com/ALBUM/cape-horn-11-7/extra' }))
+        .toThrow(/Invalid album URL or slug/);
+    }
+    // photo_reset_history with an uppercase marker scopes to that album
+    // (seattle-street-night has 3 entries: 14 -> 11), like the lowercase form.
+    const history = (backend: ReturnType<typeof createMockBackend>) =>
+      (backend.handle('photo_get_status') as { historyCount: number }).historyCount;
+    for (const albumSlug of [
+      'https://iantruongphotography.com/ALBUM/seattle-street-night',
+      '/AlBuM/seattle-street-night',
+    ]) {
+      const backend = createMockBackend(() => {}, () => {});
+      backend.handle('photo_reset_history', { albumSlug });
+      expect(history(backend), albumSlug).toBe(11);
+    }
+    {
+      const backend = createMockBackend(() => {}, () => {});
+      backend.handle('photo_reset_history', { albumSlug: '/ALBUM/seattle-street-night/extra' });
+      expect(history(backend)).toBe(14);
+    }
+  });
+
+  it('caption trimmed-duplicate legs: valid first + bogus second skipped unvalidated, padded-256 retained, dup does not consume the 64 cap', () => {
+    const backend = createMockBackend(() => {}, () => {});
+    const get = () => backend.handle('settings_get') as { photoCaptionByMonitor: Record<string, { time: boolean; album: boolean; exif: boolean }> };
+    const update = (photoCaptionByMonitor: unknown) => backend.handle('settings_update', { settings: { photoCaptionByMonitor } });
+    // Valid first (padded spelling trims to DISPLAY-1) + bogus second with
+    // the same trimmed key: the duplicate is skipped via IgnoredAny, so its
+    // wrong-typed parts must NOT reject the update and the first value wins.
+    expect(() => update({
+      '  DISPLAY-1  ': { time: true },
+      'DISPLAY-1': { time: 'bogus' } as never,
+    })).not.toThrow();
+    expect(get().photoCaptionByMonitor).toEqual({ 'DISPLAY-1': { time: true, album: false, exif: false } });
+    // Same with a non-object bogus duplicate (seq/scalar junk under the dup).
+    // NOTE (round-42 prod): entries process in SORTED raw-key order, so
+    // the valid spelling must sort first — 'DISPLAY-1' < 'DISPLAY-1\t'.
+    expect(() => update({
+      'DISPLAY-1': { album: true },
+      'DISPLAY-1\t': 'not-an-object' as never,
+    })).not.toThrow();
+    expect(get().photoCaptionByMonitor).toEqual({ 'DISPLAY-1': { time: false, album: true, exif: false } });
+    expect(() => update({
+      'DISPLAY-1': { exif: true },
+      'DISPLAY-1 ': ['yes'] as never,
+    })).not.toThrow();
+    expect(get().photoCaptionByMonitor).toEqual({ 'DISPLAY-1': { time: false, album: false, exif: true } });
+    // Padded-256: a key that trims to exactly 256 code points is RETAINED
+    // (the cap is on the trimmed key, >256 drops).
+    const key256 = 'x'.repeat(256);
+    update({ [`  ${key256}  `]: { time: true } });
+    expect(get().photoCaptionByMonitor).toEqual({ [key256]: { time: true, album: false, exif: false } });
+    // Padded-257 drops (and bogus parts under it are pre-filtered, no reject).
+    expect(() => update({ [` ${'y'.repeat(257)} `]: { time: 'bogus' } as never, 'DISPLAY-2': { album: true } })).not.toThrow();
+    expect(get().photoCaptionByMonitor).toEqual({ 'DISPLAY-2': { time: false, album: true, exif: false } });
+    // A trimmed duplicate does not consume a cap slot: 63 distinct keys, a
+    // padded duplicate of the first (bogus parts, skipped), then the 64th
+    // distinct key must still land; a 65th distinct key is the one dropped.
+    const crowded: Record<string, unknown> = {};
+    for (let i = 0; i < 63; i += 1) crowded[`MON-${String(i).padStart(2, '0')}`] = { time: true };
+    crowded['MON-00 '] = { time: 'bogus' }; // sorts after 'MON-00': valid first in sorted order
+    crowded['MON-63'] = { album: true };
+    crowded['MON-64'] = { exif: true };
+    expect(() => update(crowded)).not.toThrow();
+    const keys = Object.keys(get().photoCaptionByMonitor);
+    expect(keys).toHaveLength(64);
+    expect(keys).toContain('MON-63');
+    expect(keys).not.toContain('MON-64');
+    expect(get().photoCaptionByMonitor['MON-00']).toEqual({ time: true, album: false, exif: false });
+    expect(get().photoCaptionByMonitor['MON-63']).toEqual({ time: false, album: true, exif: false });
+  });
+
+  it('spanSourceId mock legs: stamped unconditionally in span mode (>1 display) even for none/pinned-web sources; absent in independent mode', () => {
+    type Mon = { monitorId: string; spanSourceId?: string; activeSource: unknown };
+    const monitors = (backend: ReturnType<typeof createMockBackend>) => backend.handle('monitors_list') as Mon[];
+    // Independent mode (the seed): no spanSourceId stamp on any monitor.
+    {
+      const backend = createMockBackend(() => {}, () => {});
+      for (const m of monitors(backend)) {
+        expect('spanSourceId' in m, m.monitorId).toBe(false);
+        expect(m.spanSourceId).toBeUndefined();
+      }
+    }
+    // Span mode with 2 displays: EVERY monitor is stamped with the primary's
+    // id, even though one source is `none` (ineligible for hosted spanning).
+    {
+      const backend = createMockBackend(() => {}, () => {});
+      backend.handle('monitor_apply_wallpaper', { monitorId: 'DISPLAY-1', source: { kind: 'none' } });
+      backend.handle('settings_update', { settings: { multiMonitorMode: 'span' } });
+      const list = monitors(backend);
+      expect(list).toHaveLength(2);
+      for (const m of list) expect(m.spanSourceId, m.monitorId).toBe('DISPLAY-1');
+    }
+    // Span source pinned to a web wallpaper (ineligible — pinned runtimes
+    // never route): the stamp still lands on every monitor, while the
+    // secondary keeps reporting its OWN source (no drawn-source routing).
+    {
+      const backend = createMockBackend(() => {}, () => {});
+      backend.handle('monitor_apply_wallpaper', { monitorId: 'DISPLAY-1', source: { kind: 'workshop', wallpaperId: 'workshop:2504133121' } });
+      backend.handle('settings_update', { settings: { multiMonitorMode: 'span' } });
+      const list = monitors(backend);
+      for (const m of list) expect(m.spanSourceId, m.monitorId).toBe('DISPLAY-1');
+      const secondary = list.find((m) => m.monitorId === 'DISPLAY-2')!;
+      expect(secondary.activeSource).not.toEqual({ kind: 'workshop', wallpaperId: 'workshop:2504133121' });
+    }
+    // Switching back to independent removes the stamp again.
+    {
+      const backend = createMockBackend(() => {}, () => {});
+      backend.handle('settings_update', { settings: { multiMonitorMode: 'span' } });
+      expect(monitors(backend).every((m) => m.spanSourceId === 'DISPLAY-1')).toBe(true);
+      backend.handle('settings_update', { settings: { multiMonitorMode: 'independent' } });
+      for (const m of monitors(backend)) expect('spanSourceId' in m, m.monitorId).toBe(false);
+    }
+  });
+
+  it('playlist padded-id input legs: apply + playback_next + playlist_delete resolve the trimmed id', () => {
+    const backend = createMockBackend(() => {}, () => {});
+    const monitors = () => backend.handle('monitors_list') as Array<{ monitorId: string; activeSource: unknown; activeWallpaperId: string | null }>;
+    // Apply with a padded playlist id resolves the stored playlist and the
+    // monitor reports the canonical (unpadded) stored id.
+    backend.handle('monitor_apply_wallpaper', { monitorId: 'DISPLAY-1', source: { kind: 'playlist', playlistId: '  demo-playlist-1  ' } });
+    expect(monitors().find((m) => m.monitorId === 'DISPLAY-1')!.activeSource)
+      .toEqual({ kind: 'playlist', playlistId: 'demo-playlist-1' });
+    // Playback advance on that display steps to the workshop item.
+    expect(backend.handle('playback_next', { monitorId: 'DISPLAY-1' })).toBeNull();
+    expect(monitors().find((m) => m.monitorId === 'DISPLAY-1')!.activeWallpaperId).toBe('workshop:2841928371');
+    // Delete with a padded (tab/newline) id removes the playlist row and
+    // the display sourced to it falls back to the photo API.
+    backend.handle('playlist_delete', { playlistId: '\tdemo-playlist-1\n' });
+    const listed = backend.handle('playlist_list') as Array<{ playlistId: string }>;
+    expect(listed.some((p) => p.playlistId === 'demo-playlist-1')).toBe(false);
+    expect(monitors().find((m) => m.monitorId === 'DISPLAY-1')!.activeSource).toEqual({ kind: 'photo_api' });
+  });
+
+  it('mutation-isolation: catalog entries returned by photo_fetch_public_catalog are clones (mutating them does not poison the backend)', () => {
+    const backend = createMockBackend(() => {}, () => {});
+    const first = backend.handle('photo_fetch_public_catalog') as Array<Record<string, unknown>>;
+    const snapshot = structuredClone(first);
+    expect(first.length).toBeGreaterThan(0);
+    first[0].slug = 'MUTATED-SLUG';
+    first[0].title = 'MUTATED TITLE';
+    first.push({ slug: 'injected-album', title: 'Injected' });
+    const second = backend.handle('photo_fetch_public_catalog') as Array<Record<string, unknown>>;
+    expect(second).toEqual(snapshot);
+  });
+
+  it('mutation-isolation: photoStatus queue items are clones (mutating the returned queue does not poison the backend)', () => {
+    const backend = createMockBackend(() => {}, () => {});
+    const status = () => backend.handle('photo_get_status') as { unusedQueue: Array<Record<string, unknown>> };
+    const first = status();
+    const snapshot = structuredClone(first.unusedQueue);
+    expect(first.unusedQueue.length).toBeGreaterThan(0);
+    first.unusedQueue[0].albumSlug = 'MUTATED-ALBUM';
+    first.unusedQueue[0].id = 'MUTATED-ID';
+    first.unusedQueue.push({ id: 'injected-photo' });
+    expect(status().unusedQueue).toEqual(snapshot);
+  });
+
+  it('mutation-isolation: playlist_list entries are clones (mutating name/items does not poison the backend)', () => {
+    const backend = createMockBackend(() => {}, () => {});
+    const first = backend.handle('playlist_list') as Array<{ playlistId: string; name: string; items: Array<Record<string, unknown>> }>;
+    const snapshot = structuredClone(first);
+    const demo = first.find((p) => p.playlistId === 'demo-playlist-1')!;
+    demo.name = 'MUTATED NAME';
+    demo.items[0].kind = 'MUTATED-KIND';
+    demo.items.push({ kind: 'workshop', wallpaperId: 'workshop:9999999999' });
+    expect(backend.handle('playlist_list')).toEqual(snapshot);
+  });
+
+  it('mutation-isolation: photo_list_albums entries are clones (mutating a returned album does not poison the backend)', () => {
+    const backend = createMockBackend(() => {}, () => {});
+    const first = backend.handle('photo_list_albums') as Array<Record<string, unknown>>;
+    const snapshot = structuredClone(first);
+    expect(first.length).toBeGreaterThan(0);
+    first[0].displayName = 'MUTATED NAME';
+    first[0].isEnabled = !(first[0].isEnabled as boolean);
+    first.push({ albumSlug: 'injected-album' });
+    expect(backend.handle('photo_list_albums')).toEqual(snapshot);
+  });
+
+  it('mutation-isolation: wallpaper_list_presets entries are clones (mutating name/properties does not poison the backend)', () => {
+    const backend = createMockBackend(() => {}, () => {});
+    const scene = 'workshop:2841928371';
+    backend.handle('wallpaper_save_preset', { wallpaperId: scene, presetName: 'Night' });
+    const first = (backend.handle('wallpaper_list_presets') as Record<string, Array<Record<string, unknown>>>)[scene];
+    const snapshot = structuredClone(first);
+    expect(first.length).toBe(1);
+    first[0].name = 'MUTATED NAME';
+    (first[0].properties as Record<string, unknown>).rain_speed = 999;
+    (first[0].adjustments as Record<string, unknown>).volume = 0.12345;
+    const second = (backend.handle('wallpaper_list_presets') as Record<string, Array<Record<string, unknown>>>)[scene];
+    expect(second).toEqual(snapshot);
   });
 });

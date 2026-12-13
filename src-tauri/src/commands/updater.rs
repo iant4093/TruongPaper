@@ -138,10 +138,13 @@ async fn wait_for_host_quiesce(host: &crate::host::WallpaperHost, caller: &str) 
 /// `{{current_version}}`, `{{bundle_type}}`, plus their percent-encoded
 /// `%7B%7B…%7D%7D` spellings): probing the literal template 404s (or
 /// errors in the URL parser) even when the real feed is healthy.
-fn substitute_updater_endpoint(template: &str, app: &tauri::AppHandle) -> String {
+fn substitute_updater_endpoint(template: &str, app: &tauri::AppHandle) -> Option<String> {
     use tauri::utils::config::BundleType;
     use tauri::Manager as _;
-    // Plugin `current_target`/`updater_os`: linux/darwin/windows.
+    // Plugin `current_target`/`updater_os`: linux/darwin/windows ONLY.
+    // Any other OS is unsupported by the plugin (it has no target
+    // spelling for it): return `None` so the caller reports a diagnostic
+    // verdict instead of probing the feed with a guessed env-consts OS.
     let target = if cfg!(target_os = "linux") {
         "linux"
     } else if cfg!(target_os = "macos") {
@@ -149,13 +152,16 @@ fn substitute_updater_endpoint(template: &str, app: &tauri::AppHandle) -> String
     } else if cfg!(target_os = "windows") {
         "windows"
     } else {
-        std::env::consts::OS
+        return None;
     };
-    // Plugin `updater_arch` spellings.
+    // Plugin `updater_arch` spellings, supported architectures only;
+    // anything else is likewise an unsupported-target diagnostic.
     let arch = match std::env::consts::ARCH {
+        "x86_64" => "x86_64",
+        "aarch64" => "aarch64",
         "x86" => "i686",
         "arm" => "armv7",
-        other => other,
+        _ => return None,
     };
     let encoded_version = app.package_info().version.to_string().replace('+', "%2B");
     // Plugin `installer_for_bundle_type(bundle_type())`, `"unknown"` when
@@ -169,15 +175,17 @@ fn substitute_updater_endpoint(template: &str, app: &tauri::AppHandle) -> String
         Some(BundleType::App) => "app",
         _ => "unknown",
     };
-    template
-        .replace("%7B%7Bcurrent_version%7D%7D", &encoded_version)
-        .replace("%7B%7Btarget%7D%7D", target)
-        .replace("%7B%7Barch%7D%7D", arch)
-        .replace("%7B%7Bbundle_type%7D%7D", installer)
-        .replace("{{current_version}}", &encoded_version)
-        .replace("{{target}}", target)
-        .replace("{{arch}}", arch)
-        .replace("{{bundle_type}}", installer)
+    Some(
+        template
+            .replace("%7B%7Bcurrent_version%7D%7D", &encoded_version)
+            .replace("%7B%7Btarget%7D%7D", target)
+            .replace("%7B%7Barch%7D%7D", arch)
+            .replace("%7B%7Bbundle_type%7D%7D", installer)
+            .replace("{{current_version}}", &encoded_version)
+            .replace("{{target}}", target)
+            .replace("{{arch}}", arch)
+            .replace("{{bundle_type}}", installer),
+    )
 }
 
 #[tauri::command]
@@ -215,8 +223,17 @@ pub async fn update_feed_status(app: tauri::AppHandle) -> String {
     let mut not_found_count = 0usize;
     let mut first_failure: Option<String> = None;
     for url_template in &endpoints {
-        let url = substitute_updater_endpoint(url_template, &app);
+        let Some(url) = substitute_updater_endpoint(url_template, &app) else {
+            // Unsupported OS/architecture for the updater plugin: a
+            // diagnostic verdict, not a probe with a guessed target.
+            return "update feed is not supported on this OS/architecture".into();
+        };
         match client.get(&url).send().await {
+            // 204 No Content is a healthy feed answer (no update
+            // available): `ok` without requiring a manifest body.
+            Ok(res) if res.status() == reqwest::StatusCode::NO_CONTENT => {
+                return "ok".into();
+            }
             Ok(mut res) if res.status().is_success() => {
                 // A 200 alone is not a healthy feed: a captive portal / wrong
                 // endpoint can answer 200 with an HTML or empty body that the
@@ -227,6 +244,7 @@ pub async fn update_feed_status(app: tauri::AppHandle) -> String {
                 const MAX_FEED_BODY_BYTES: usize = 1024 * 1024;
                 let mut body: Vec<u8> = Vec::new();
                 let mut body_ok = true;
+                let mut chunk_failure: Option<String> = None;
                 loop {
                     match res.chunk().await {
                         Ok(Some(chunk)) => {
@@ -237,22 +255,34 @@ pub async fn update_feed_status(app: tauri::AppHandle) -> String {
                             body.extend_from_slice(&chunk);
                         }
                         Ok(None) => break,
-                        Err(_) => {
+                        Err(err) => {
                             body_ok = false;
+                            // Classify a body-read timeout as a timeout
+                            // (not a generic unparseable manifest).
+                            chunk_failure = Some(if err.is_timeout() {
+                                "update feed endpoint didn’t answer within 15 seconds".into()
+                            } else {
+                                "update feed endpoint answered 200 with an unparseable manifest"
+                                    .into()
+                            });
                             break;
                         }
                     }
                 }
+                // The manifest body must be a JSON OBJECT: an array /
+                // scalar / string answer parses as JSON but is not a
+                // valid updater manifest — a diagnostic, not `ok`.
                 if body_ok
                     && !body.is_empty()
-                    && serde_json::from_slice::<serde_json::Value>(&body).is_ok()
+                    && serde_json::from_slice::<serde_json::Value>(&body)
+                        .is_ok_and(|value| value.is_object())
                 {
                     return "ok".into();
                 }
                 if first_failure.is_none() {
-                    first_failure = Some(
-                        "update feed endpoint answered 200 with an unparseable manifest".into(),
-                    );
+                    first_failure = Some(chunk_failure.unwrap_or_else(|| {
+                        "update feed endpoint answered 200 with an unparseable manifest".into()
+                    }));
                 }
             }
             Ok(res) if res.status() == reqwest::StatusCode::NOT_FOUND => {

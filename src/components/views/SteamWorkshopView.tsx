@@ -9,7 +9,7 @@ import { sharedDownloadDismissHandledGen, sharedDownloadFlightGen, sharedDownloa
 import { VirtualGrid } from '../VirtualGrid';
 import { isApplicationWallpaperType, isCancelMessage, useAppStore } from '../../store/useAppStore';
 import { toast } from '../../store/feedback';
-import { WALLPAPER_TYPE_LABEL, wallpaperPreviewSrc } from '../../lib/format';
+import { WALLPAPER_TYPE_LABEL, rustTrim, wallpaperPreviewSrc } from '../../lib/format';
 import { useSlashToFocus } from '../../lib/hooks';
 import type { WallpaperItem } from '../../types/ipc';
 import { SectionTitle, SegmentedControl, ViewHeader } from '../ui';
@@ -43,6 +43,23 @@ const FILTERS = [
 export const sanitizedProjectTags = (tags: unknown): string[] =>
   Array.isArray(tags) ? tags.filter((tag): tag is string => typeof tag === 'string') : [];
 
+/** Canonical wallpaper-type key mirroring AllWallpapersView's
+ *  `canonicalWallpaperType`: Rust-trimmed and case-folded. Stored types
+ *  can arrive padded/cased (' Photo ', 'VIDEO'), so exact comparisons
+ *  against segments / the photo exclusion must go through this key. */
+export const canonicalWorkshopWallpaperType = (type: unknown): string =>
+  typeof type === 'string' ? rustTrim(type).toLowerCase() : '';
+/** Alias mirroring the AllWallpapersView helper name. */
+export const canonicalWallpaperType = canonicalWorkshopWallpaperType;
+
+/** Display label for a (possibly padded/cased/unknown) stored type: the
+ *  known label for its canonical key, else the raw type string itself. */
+const workshopWallpaperTypeLabel = (type: unknown): string => {
+  const key = canonicalWorkshopWallpaperType(type);
+  if (key && Object.hasOwn(WALLPAPER_TYPE_LABEL, key)) return WALLPAPER_TYPE_LABEL[key as keyof typeof WALLPAPER_TYPE_LABEL];
+  return typeof type === 'string' && type ? type : key;
+};
+
 /** Items synced from the local Steam client live under `steamapps/workshop/content/431960`.
  *  Path boundaries on both ends: `steamapps` must start a path segment (so
  *  `notsteamapps/…` does not count) and `431960` must not continue into a
@@ -57,7 +74,7 @@ export function filterWorkshopItems(
 ): WallpaperItem[] {
   const q = query.trim().toLowerCase();
   return items.filter((w) => {
-    if (w.type === 'photo') return false;
+    if (canonicalWorkshopWallpaperType(w.type) === 'photo') return false;
     // Local imports (wallpaperId `local:<hash>`, no workshopId) are not
     // Workshop installations: they must not enter the Installed set at
     // all, or they inflate its count/filter and strand the empty state.
@@ -67,7 +84,7 @@ export function filterWorkshopItems(
       case 'video':
       case 'web':
       case 'application':
-        if (w.type !== filter) return false;
+        if (canonicalWorkshopWallpaperType(w.type) !== filter) return false;
         break;
       case 'audio':
         if (!w.audioReactive) return false;
@@ -850,7 +867,7 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
   useSlashToFocus(active ? searchRef : inactiveSlashRef);
 
   const items = useMemo(() => filterWorkshopItems(wallpapers, filter, query), [wallpapers, filter, query]);
-  const workshopCount = useMemo(() => wallpapers.filter((w) => w.type !== 'photo' && !!w.workshopId).length, [wallpapers]);
+  const workshopCount = useMemo(() => wallpapers.filter((w) => canonicalWorkshopWallpaperType(w.type) !== 'photo' && !!w.workshopId).length, [wallpapers]);
   const activeMonitor = monitors.find((m) => m.monitorId === selectedMonitorId) ?? monitors[0];
   const activeMonitorId = activeMonitor?.monitorId ?? null;
   const activeSource = activeMonitor?.activeSource;
@@ -1108,7 +1125,7 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
       <VirtualGrid items={items} getKey={(w) => w.wallpaperId} label="Installed Workshop wallpapers"
         renderItem={(w, cell) => (
           <WallpaperCard id={w.wallpaperId} title={w.title} preview={wallpaperPreviewSrc(w)}
-            kind={WALLPAPER_TYPE_LABEL[w.type]} badge={w.windowsOnly ? 'Windows only' : isLocalSteamItem(w) ? 'Steam app' : undefined}
+            kind={workshopWallpaperTypeLabel(w.type)} badge={w.windowsOnly ? 'Windows only' : isLocalSteamItem(w) ? 'Steam app' : undefined}
             audioReactive={w.audioReactive}
             active={activeSource?.kind === 'workshop' && activeSource.wallpaperId === w.wallpaperId}
             applying={applyingId === w.wallpaperId}

@@ -534,6 +534,14 @@ pub fn setup_system_tray(app: &AppHandle) -> tauri::Result<()> {
                 *LAST_TRAY_DOWN.lock() = Some((button, std::time::Instant::now()));
                 // A press is when the menu/popover is about to be used: refresh the pause
                 // label now so it cannot show a state stale by a missed event.
+                // Residual (macOS): tray-icon can present the context menu
+                // from a snapshot taken before this handler runs, so the
+                // first open after a pause change can still show the prior
+                // label there — no pre-menu refresh from this crate can
+                // beat that snapshot. Mitigation: the popover show path and
+                // every tick of the failed-show rebuild poll below also
+                // refresh, so the label is current by the next open (and on
+                // every non-macOS backend, where the menu reads live text).
                 refresh_pause_label(tray.app_handle());
                 if button == MouseButton::Left {
                     // Same zero-rect substitution as the `Up` handler, so the stored press
@@ -690,8 +698,7 @@ fn popover_placement(
         tauri::Size::Logical(s) => (s.width, s.height),
         tauri::Size::Physical(_) => (0.0, 0.0),
     };
-    #[allow(unused_mut)] // flipped on macOS only (see below)
-    let (icon_x, mut icon_y, icon_scale) = match &tray_rect.position {
+    let (icon_x, icon_y, icon_scale) = match &tray_rect.position {
         Position::Physical(p) => {
             // Pick by the physical *center* (like the logical branch below):
             // the top-left can sit on a neighbouring display when the icon
@@ -759,16 +766,24 @@ fn popover_placement(
             (l.width * scale, l.height * scale)
         }
     };
-    // macOS: flip the tray rect's Y into CG space before any center/monitor
-    // pick below. The tray rect arrives flipped to a top-left origin
+    // macOS: flip the tray rect's Y into CG space for the monitor/center
+    // picks below ONLY (`pick_y`); `icon_y` keeps the original top-left
+    // origin for `place_popover` and the Logical positioning derived from
+    // it in `apply_popover_placement`, so the popover sits below the icon
+    // instead of being placed from its CG-space mirror image. The tray
+    // rect arrives flipped to a top-left origin
     // (tray-icon's `flip_window_screen_coordinates` against the main
     // display's pixel height, then scaled), while tao's monitor positions
     // are raw `CGDisplayBounds` origins — bottom-left origin, y up — and
     // `monitor_from_point` compares against those bounds directly. Without
     // the flip the picks compare a top-left Y against bottom-left rects
     // (wrong display for any vertically-stacked icon; the collected-monitor
-    // fallback and `place_popover` inherit the same mismatch against the
-    // equally CG-space monitor/work rects). The flip constant mirrors
+    // fallback picks with the flipped center too). `place_popover` below
+    // deliberately receives the ORIGINAL top-left rect: its result feeds
+    // the Logical positioning in `apply_popover_placement`, which tao
+    // converts from top-left logical space, so placing from the flipped
+    // rect put the popover at the mirrored Y instead of below the icon.
+    // The flip constant mirrors
     // tray-icon's: the main display's height in its pre-scale units (tao's
     // `size()` there is the display's pixel height times its scale, so
     // dividing by the primary scale recovers the pixel height), scaled by
@@ -777,6 +792,9 @@ fn popover_placement(
     // center; on a vertically stacked mixed-scale setup it can be the
     // neighbouring display's scale, which only skews the flip height —
     // `monitor_from_point` below still picks with the flipped center.
+    #[cfg(target_os = "macos")]
+    #[allow(unused_mut)] // flipped below only when a main height is known
+    let mut pick_y = icon_y;
     #[cfg(target_os = "macos")]
     {
         let main_height = app
@@ -794,18 +812,22 @@ fn popover_placement(
             .unwrap_or(0.0);
         if main_height > 0.0 {
             let tray_scale = icon_scale.unwrap_or(fallback_scale);
-            icon_y = macos_flip_tray_y(icon_y, icon_h, main_height * tray_scale);
+            pick_y = macos_flip_tray_y(icon_y, icon_h, main_height * tray_scale);
         }
     }
+    #[cfg(not(target_os = "macos"))]
+    let pick_y = icon_y;
     // `monitor_from_point` coordinate space per platform (verified in vendored tao
     // 0.37.2): Windows compares physical rects (physical input); macOS compares against
     // raw `CGDisplayBounds` and Linux/GTK against `gdk::Monitor::geometry()` — both in
     // logical points. Convert the physical center per platform through the scale of the
     // display it sits on.
+    // Center picks use `pick_y` (the flipped CG Y on macOS, the original
+    // elsewhere); `place_popover` below uses the original `icon_y`.
     let (point_x, point_y) = {
         #[cfg(target_os = "windows")]
         {
-            (icon_x + icon_w / 2.0, icon_y + icon_h / 2.0)
+            (icon_x + icon_w / 2.0, pick_y + icon_h / 2.0)
         }
         #[cfg(not(target_os = "windows"))]
         {
@@ -814,7 +836,7 @@ fn popover_placement(
             let scale = icon_scale.unwrap_or(fallback_scale);
             (
                 (icon_x + icon_w / 2.0) / scale,
-                (icon_y + icon_h / 2.0) / scale,
+                (pick_y + icon_h / 2.0) / scale,
             )
         }
     };
@@ -823,7 +845,7 @@ fn popover_placement(
         .ok()
         .flatten()
         .or_else(|| {
-            physical_monitor_for_point(&monitors, icon_x + icon_w / 2.0, icon_y + icon_h / 2.0)
+            physical_monitor_for_point(&monitors, icon_x + icon_w / 2.0, pick_y + icon_h / 2.0)
                 .and_then(|target| {
                     app.available_monitors().ok().and_then(|list| {
                         list.into_iter().find(|m| {
@@ -897,6 +919,11 @@ fn toggle_tray_popover(app: &AppHandle, tray_rect: Rect, paired_down: Option<std
         *LAST_BLUR_HIDE.lock() = None;
         return;
     }
+    // Show path refresh (see the Down handler's macOS residual note): the
+    // popover opening is a tray interaction tick at which the context
+    // menu's pause label is re-read, so a label missed at press time (menu
+    // built/snapshotted late) is corrected here for the next menu open.
+    refresh_pause_label(app);
     let Some(popover) = popover_window(app) else {
         return;
     };
@@ -950,6 +977,12 @@ fn toggle_tray_popover(app: &AppHandle, tray_rect: Rect, paired_down: Option<std
             let app = app.clone();
             tauri::async_runtime::spawn(async move {
                 for _ in 0..100 {
+                    // Refresh the pause label on every poll tick (see the
+                    // Down handler's macOS residual note): this poll is a
+                    // tray interaction window during which no other refresh
+                    // path runs, and the queued refresh coalesces to the
+                    // latest generation on the main thread.
+                    queue_pause_label_refresh(&app);
                     if POPOVER_SHOWN.load(Ordering::Acquire) != rebuild_gen {
                         return;
                     }
@@ -979,6 +1012,9 @@ fn toggle_tray_popover(app: &AppHandle, tray_rect: Rect, paired_down: Option<std
                         );
                         return;
                     }
+                    // The rebuilt show is a show path like the first attempt
+                    // (see the refresh in `toggle_tray_popover`).
+                    refresh_pause_label(app);
                     if let Some(fresh) = popover_window(app) {
                         // Recompute placement from scratch instead of
                         // replaying the failed attempt's: the tray icon /
@@ -1140,6 +1176,17 @@ mod placement_tests {
         let work = IRect::new(0.0, 48.0, 2560.0, 1392.0);
         let icon = IRect::new(2300.0, 12.0, 24.0, 24.0);
         assert_eq!(place_popover(icon, SIZE, MON, work, 6.0).1, 54);
+    }
+
+    #[test]
+    fn macos_menu_bar_icon_opens_below_it_from_the_original_top_left_rect() {
+        // Placement receives the ORIGINAL top-left tray rect (the CG-flipped
+        // rect is only for monitor/center picks in `popover_placement`): a
+        // menu-bar icon at y=0 opens at the work-area top (below the menu
+        // bar) plus the margin — never at a Y derived from the flipped rect.
+        let work = IRect::new(0.0, 48.0, 2560.0, 1392.0);
+        let icon = IRect::new(2300.0, 0.0, 24.0, 24.0);
+        assert_eq!(place_popover(icon, SIZE, MON, work, 6.0).1, 48 + 6);
     }
 
     #[test]

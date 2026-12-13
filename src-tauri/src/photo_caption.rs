@@ -131,9 +131,25 @@ fn clean_title(title: String) -> Option<String> {
     (!title.is_empty()).then_some(title)
 }
 
+/// The canonical album-slug key: trimmed and lowercased. Catalog slugs
+/// are canonical (lowercase, hyphenated); a padded/uppercased spelling
+/// of the same slug must hit the same stored title everywhere
+/// (store, lookup, all-titles), and a whitespace-only slug has no key.
+fn canonical_album_slug(slug: &str) -> String {
+    slug.trim().to_lowercase()
+}
+
 /// Album title for a slug: a saved album, then the cached catalog, then `None`.
-/// Whitespace-only stored titles count as absent in both sources.
+/// Whitespace-only stored titles count as absent in both sources. The slug
+/// is canonicalized (trim + lowercase) for both lookups, so a legacy
+/// padded/uppercased stored spelling still matches.
 pub fn known_album_title(conn: &Connection, slug: &str) -> Option<String> {
+    let slug = canonical_album_slug(slug);
+    if slug.is_empty() {
+        return None;
+    }
+    // Saved albums: exact canonical row first, else the oldest
+    // canonical-equivalent legacy-spelling row (padded/uppercased slug).
     let saved: Option<String> = conn
         .query_row(
             "SELECT title FROM saved_albums WHERE album_slug = ?1 AND title <> ''",
@@ -143,28 +159,112 @@ pub fn known_album_title(conn: &Connection, slug: &str) -> Option<String> {
         .optional()
         .ok()
         .flatten()
-        .and_then(clean_title);
+        .and_then(clean_title)
+        .or_else(|| {
+            let mut stmt = conn
+                .prepare("SELECT album_slug, title FROM saved_albums WHERE title <> ''")
+                .ok()?;
+            let rows: Vec<(String, String)> = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .ok()?
+                .flatten()
+                .collect();
+            rows.into_iter()
+                .find(|(stored_slug, _)| canonical_album_slug(stored_slug) == slug)
+                .and_then(|(_, title)| clean_title(title))
+        });
     saved.or_else(|| {
         get_setting::<HashMap<String, String>>(conn, SETTING_ALBUM_TITLES)
             .ok()
             .flatten()
-            .and_then(|titles| titles.get(slug).cloned().and_then(clean_title))
+            .and_then(|titles| {
+                titles
+                    .iter()
+                    .find(|(stored_slug, _)| canonical_album_slug(stored_slug) == slug)
+                    .and_then(|(_, title)| clean_title(title.clone()))
+            })
     })
 }
 
-/// Stores catalog titles for later captions.
+/// Caps for the stored catalog-title map, consistent with the catalog
+/// fetch bounds (at most 50 pages × 100 albums): the stored map can
+/// never legitimately exceed them, so an unbounded growth path (or a
+/// crafted oversized stored map re-saved here) is truncated instead of
+/// persisted without limit.
+const MAX_ALBUM_TITLE_ENTRIES: usize = 5_000;
+const MAX_ALBUM_TITLE_BYTES: usize = 1024 * 1024;
+
+/// Stores catalog titles for later captions. Slug keys are canonicalized
+/// (trim + lowercase; whitespace-only slugs dropped) and the stored map
+/// is capped by entry count and total slug+title bytes.
 pub fn store_album_titles<'a>(
     conn: &Connection,
     albums: impl IntoIterator<Item = (&'a str, &'a str)>,
 ) {
-    let mut titles: HashMap<String, String> = get_setting(conn, SETTING_ALBUM_TITLES)
+    // Re-key any existing map canonically first (legacy padded/uppercased
+    // keys dedupe onto their canonical slug, blank slugs/titles drop).
+    let mut titles: HashMap<String, String> = HashMap::new();
+    let existing: HashMap<String, String> = get_setting(conn, SETTING_ALBUM_TITLES)
         .ok()
         .flatten()
         .unwrap_or_default();
-    for (slug, title) in albums {
-        if !slug.is_empty() && !title.trim().is_empty() {
-            titles.insert(slug.to_string(), title.trim().to_string());
+    for (slug, title) in existing {
+        let slug = canonical_album_slug(&slug);
+        if let Some(title) = clean_title(title) {
+            if !slug.is_empty() {
+                titles.insert(slug, title);
+            }
         }
+    }
+    let mut total_bytes: usize = titles
+        .iter()
+        .map(|(slug, title)| slug.len() + title.len())
+        .sum();
+    for (slug, title) in albums {
+        let slug = canonical_album_slug(slug);
+        let Some(title) = clean_title(title.to_string()) else {
+            continue;
+        };
+        if slug.is_empty() {
+            continue;
+        }
+        // Bytes accounting: replacing an existing key frees its old
+        // entry bytes; a new key that would breach either cap is skipped
+        // (older stored titles keep their slots).
+        let replaced_bytes = titles
+            .get(&slug)
+            .map(|old| slug.len() + old.len())
+            .unwrap_or(0);
+        let entry_bytes = slug.len() + title.len();
+        let new_total = total_bytes
+            .saturating_sub(replaced_bytes)
+            .saturating_add(entry_bytes);
+        let new_count = titles.len() + usize::from(!titles.contains_key(&slug));
+        if new_count > MAX_ALBUM_TITLE_ENTRIES || new_total > MAX_ALBUM_TITLE_BYTES {
+            continue;
+        }
+        total_bytes = new_total;
+        titles.insert(slug, title);
+    }
+    // A pre-existing oversized map (loaded above over both caps) is
+    // truncated deterministically (sorted keys) so the re-save is bounded.
+    if titles.len() > MAX_ALBUM_TITLE_ENTRIES || total_bytes > MAX_ALBUM_TITLE_BYTES {
+        let mut keys: Vec<String> = titles.keys().cloned().collect();
+        keys.sort();
+        let mut kept: HashMap<String, String> = HashMap::new();
+        let mut kept_bytes = 0usize;
+        for key in keys {
+            let title = titles.remove(&key).unwrap_or_default();
+            let entry_bytes = key.len() + title.len();
+            if kept.len() >= MAX_ALBUM_TITLE_ENTRIES
+                || kept_bytes.saturating_add(entry_bytes) > MAX_ALBUM_TITLE_BYTES
+            {
+                continue;
+            }
+            kept_bytes += entry_bytes;
+            kept.insert(key, title);
+        }
+        titles = kept;
     }
     if let Err(err) = set_setting(conn, SETTING_ALBUM_TITLES, &titles) {
         tracing::warn!("could not store album titles: {err}");
@@ -208,14 +308,21 @@ pub fn caption_for_in(
 /// Whitespace-only titles are skipped in both sources (a blank saved title must not
 /// shadow a real catalog title), and surviving titles are trimmed.
 pub fn all_album_titles(conn: &Connection) -> HashMap<String, String> {
-    let mut titles: HashMap<String, String> = get_setting(conn, SETTING_ALBUM_TITLES)
+    // Canonical slug keys (trim + lowercase) throughout: catalog entries
+    // are re-keyed (whitespace-only slugs and titles drop, padded/
+    // uppercased legacy keys dedupe onto the canonical slug), and saved
+    // albums key canonically too, winning over catalog titles.
+    let mut titles: HashMap<String, String> = HashMap::new();
+    let stored: HashMap<String, String> = get_setting(conn, SETTING_ALBUM_TITLES)
         .ok()
         .flatten()
         .unwrap_or_default();
-    titles.retain(|_, title| clean_title(title.clone()).is_some());
-    for title in titles.values_mut() {
-        if let Some(clean) = clean_title(title.clone()) {
-            *title = clean;
+    for (slug, title) in stored {
+        let slug = canonical_album_slug(&slug);
+        if let Some(clean) = clean_title(title) {
+            if !slug.is_empty() {
+                titles.insert(slug, clean);
+            }
         }
     }
     if let Ok(mut stmt) =
@@ -225,8 +332,11 @@ pub fn all_album_titles(conn: &Connection) -> HashMap<String, String> {
             stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
         {
             for row in rows.flatten() {
+                let slug = canonical_album_slug(&row.0);
                 if let Some(clean) = clean_title(row.1) {
-                    titles.insert(row.0, clean);
+                    if !slug.is_empty() {
+                        titles.insert(slug, clean);
+                    }
                 }
             }
         }
@@ -463,16 +573,33 @@ pub fn pin_photos_root(root: &Path) {
 /// symlink or not a directory. A root outside that layout is canonicalized
 /// whole (no components below its own anchor to walk).
 fn canonical_root_no_follow(root: &Path) -> Option<std::path::PathBuf> {
-    let (anchor, components): (&Path, &[&str]) = if root.file_name().is_some_and(|n| n == "photos")
-        && root
-            .parent()
-            .and_then(|p| p.file_name())
-            .is_some_and(|n| n == "wallpapers")
-    {
-        (root.parent()?.parent()?, &["wallpapers", "photos"])
-    } else {
-        (root, &[])
-    };
+    // Component comparison is case-folded on Windows (the filesystem is
+    // case-insensitive there: `Wallpapers\Photos`, `PHOTOS`, … denote
+    // the same layout) and exact elsewhere (a differently-cased dir on
+    // a case-sensitive filesystem is a different directory and must not
+    // be walked as the cache layout).
+    fn component_is(name: &std::ffi::OsStr, expected: &str) -> bool {
+        #[cfg(windows)]
+        {
+            name.to_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case(expected))
+        }
+        #[cfg(not(windows))]
+        {
+            name == expected
+        }
+    }
+    let (anchor, components): (&Path, &[&str]) =
+        if root.file_name().is_some_and(|n| component_is(n, "photos"))
+            && root
+                .parent()
+                .and_then(|p| p.file_name())
+                .is_some_and(|n| component_is(n, "wallpapers"))
+        {
+            (root.parent()?.parent()?, &["wallpapers", "photos"])
+        } else {
+            (root, &[])
+        };
     let mut current = std::fs::canonicalize(anchor).ok()?;
     for component in components {
         let next = current.join(component);
@@ -751,11 +878,20 @@ impl Tiff<'_> {
         }
         let at = self.value_at(typ, count, entry)?;
         let bytes = self.data.get(at..at + count as usize)?;
-        let s: String = bytes
-            .iter()
-            .take_while(|b| **b != 0)
-            .map(|b| *b as char)
-            .collect();
+        let end = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
+        let raw: &[u8] = &bytes[..end];
+        // Decode UTF-8 first (EXIF text is commonly UTF-8; byte-as-char
+        // Latin-1 mapping mangled every multi-byte sequence into
+        // mojibake), falling back to Latin-1 for legacy 8-bit text.
+        let decoded = match std::str::from_utf8(raw) {
+            Ok(utf8) => utf8.to_string(),
+            Err(_) => raw.iter().map(|b| *b as char).collect(),
+        };
+        // Strip internal control characters (embedded NUL-adjacent junk,
+        // escape sequences, stray bytes between words): they are never
+        // legitimate caption text and would otherwise flow into the
+        // rendered overlay / camera line verbatim.
+        let s: String = decoded.chars().filter(|c| !c.is_control()).collect();
         let s = s.trim().to_string();
         (!s.is_empty()).then_some(s)
     }

@@ -793,7 +793,7 @@ impl PhotoOverlay {
                     pixels,
                 },
                 "photo_overlay",
-            );
+            )?;
             let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
             let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("photo_overlay"),

@@ -900,7 +900,13 @@ pub fn parse_accelerator(raw: &str) -> Result<Option<Shortcut>, String> {
 /// remedies differ — an unknown/unsupported key (bad scancode), a permission
 /// or event-tap refusal (macOS Accessibility), or a genuine already-taken
 /// conflict — and claiming "already taken" for all of them sends the user to
-/// free a shortcut that was never the problem. Pure; unit tested.
+/// free a shortcut that was never the problem. The needles include the real
+/// `global-hotkey` 0.8 macOS error strings: media keys register through a
+/// `CGEventTap`, whose creation failure surfaces verbatim as "Failed to
+/// watch media key event" (no "permission"/"tap" wording to match), and an
+/// ordinary-key `RegisterEventHotKey` failure wraps as "Unable to register
+/// hotkey: RegisterEventHotKey failed for …" (no "already"/"registered"
+/// wording to match). Pure; unit tested.
 fn hotkey_register_failure_message(label: &str, raw: &str, err: &str) -> String {
     let raw = raw.trim();
     let lower = err.to_ascii_lowercase();
@@ -908,6 +914,7 @@ fn hotkey_register_failure_message(label: &str, raw: &str, err: &str) -> String 
         || lower.contains("accessibility")
         || lower.contains("event tap")
         || lower.contains("cgeventtap")
+        || lower.contains("failed to watch media key event")
         || lower.contains("not trusted")
         || lower.contains("trust")
     {
@@ -928,6 +935,7 @@ fn hotkey_register_failure_message(label: &str, raw: &str, err: &str) -> String 
         || lower.contains("taken")
         || lower.contains("in use")
         || lower.contains("registered")
+        || lower.contains("registereventhotkey failed")
     {
         format!(
             "Cannot use '{raw}' for {label}: it is already taken by another shortcut or application ({err})"
@@ -1537,25 +1545,48 @@ mod tests {
 
     #[test]
     fn register_failure_message_matches_the_error_class() {
-        // Genuine conflict: still the already-taken advice.
-        let taken = hotkey_register_failure_message("Next", "Ctrl+Alt+N", "AlreadyRegistered");
+        // The real `global-hotkey` 0.8 macOS strings (error.rs /
+        // platform_impl/macos): an ordinary key whose RegisterEventHotKey
+        // call fails wraps as `FailedToRegister("RegisterEventHotKey failed
+        // for …")`, displayed with the "Unable to register hotkey: " prefix.
+        // No "already"/"registered" wording — it must still classify as the
+        // already-registered/conflict remedy, not the generic fallback.
+        let taken = hotkey_register_failure_message(
+            "Next",
+            "Ctrl+Alt+N",
+            "Unable to register hotkey: RegisterEventHotKey failed for KeyN",
+        );
         assert!(taken.contains("already taken"), "{taken}");
         assert!(taken.contains("Ctrl+Alt+N"), "{taken}");
-        // Unknown/unsupported key: must not claim "already taken".
-        let unknown =
-            hotkey_register_failure_message("Pause / Resume", "AudioVolumeUp", "unknown key code");
+        // The crate's own already-registered variant, for media keys.
+        let taken_media = hotkey_register_failure_message(
+            "Next",
+            "MediaPlayPause",
+            "HotKey already registered: HotKey { code: MediaPlayPause, modifiers: \"\" }",
+        );
+        assert!(taken_media.contains("already taken"), "{taken_media}");
+        // Unknown key: the macOS unknown-scancode wrap. Must not claim taken.
+        let unknown = hotkey_register_failure_message(
+            "Pause / Resume",
+            "AudioVolumeUp",
+            "Unable to register hotkey: Unknown scancode for AudioVolumeUp",
+        );
         assert!(unknown.contains("not recognized"), "{unknown}");
         assert!(!unknown.contains("already taken"), "{unknown}");
         let unsupported =
             hotkey_register_failure_message("Next", "MediaPlayPause", "Unsupported scancode 0");
         assert!(unsupported.contains("not supported"), "{unsupported}");
-        // Permission / tap refusal: its own remedy class.
+        // Permission / tap refusal: its own remedy class. The real macOS
+        // media-key string is the bare `FailedToWatchMediaKeyEvent`
+        // display — no permission/tap wording at all — and it is the
+        // Accessibility (event-tap) refusal, so it takes this branch.
         let denied = hotkey_register_failure_message(
             "Next",
-            "F9",
-            "CGEventTapCreate failed: permission denied (Accessibility not trusted)",
+            "MediaPlayPause",
+            "Failed to watch media key event",
         );
         assert!(denied.contains("permission"), "{denied}");
+        assert!(denied.contains("Accessibility"), "{denied}");
         assert!(!denied.contains("already taken"), "{denied}");
         // Anything else: a plain could-not-register, no invented cause.
         let other = hotkey_register_failure_message("Next", "F9", "os error 5");

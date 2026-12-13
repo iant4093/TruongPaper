@@ -467,10 +467,15 @@ pub fn set_accent_color(rgb: [u8; 3]) -> Result<(), String> {
         // restored accent (best-effort; the original error is returned). The
         // re-broadcast gets a fresh budget window: the apply deadline may
         // already be exhausted (often why the attempt failed), and reusing
-        // it would silently skip the reload.
-        let rollback_deadline = std::time::Instant::now() + BROADCAST_BUDGET;
-        if let Err(rb_err) = broadcast_setting_change(rollback_deadline) {
-            tracing::warn!("accent rollback rebroadcast failed: {rb_err}");
+        // it would silently skip the reload. Only when this call actually
+        // touched a value (round-42): with `touched_count == 0` nothing was
+        // written, rollback restored nothing, and a re-broadcast would be a
+        // spurious Explorer reload for a no-op failure.
+        if touched_count > 0 {
+            let rollback_deadline = std::time::Instant::now() + BROADCAST_BUDGET;
+            if let Err(rb_err) = broadcast_setting_change(rollback_deadline) {
+                tracing::warn!("accent rollback rebroadcast failed: {rb_err}");
+            }
         }
         return Err(err);
     }

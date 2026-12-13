@@ -392,11 +392,16 @@ impl ParticleSystemInstance {
                     // Particle ids grow with spawn order and `retain` keeps the order, so the
                     // parent is found by binary search.
                     for ci in &mut g.instances {
+                        // Binary search assumes spawn-ordered ids; the
+                        // particle list is public and may be reordered
+                        // externally, so a miss falls back to a linear
+                        // scan instead of orphaning a live parent.
                         let found = self
                             .particles
                             .binary_search_by_key(&ci.parent_id, |p| p.id)
                             .ok()
-                            .map(|i| &self.particles[i]);
+                            .map(|i| &self.particles[i])
+                            .or_else(|| self.particles.iter().find(|p| p.id == ci.parent_id));
                         match found {
                             Some(p) => {
                                 let pos = if self.worldspace {
@@ -572,6 +577,9 @@ impl ParticleSystemInstance {
     fn push_sprites(&self, geo: &mut SetGeometry, sheet: Option<&SpriteSheet>) {
         const UVS: [[f32; 2]; 4] = [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]];
         for p in &self.particles {
+            if !p.alive {
+                continue;
+            }
             if geo.vertices.len() + 4 > u16::MAX as usize {
                 break;
             }
@@ -653,6 +661,9 @@ impl ParticleSystemInstance {
         let pt = |i: usize| self.abs_position(&self.particles[i]);
         let first = geo.vertices.len();
         for (i, p) in self.particles.iter().enumerate() {
+            if !p.alive {
+                continue;
+            }
             if geo.vertices.len() + 2 > u16::MAX as usize {
                 break;
             }

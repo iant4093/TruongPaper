@@ -23,6 +23,7 @@ vi.mock('@tauri-apps/api/core', () => ({
 }));
 
 import { CaptionControls, PhotosApiView } from '../src/components/views/PhotosApiView';
+import { FeedbackHost } from '../src/components/Feedback';
 import { ALL_DISPLAYS, captionFor, captionPatch, followDefaultCaptionPatch, hasOwnCaption } from '../src/lib/photoCaption';
 import { useAppStore } from '../src/store/useAppStore';
 import { useFeedback } from '../src/store/feedback';
@@ -610,6 +611,125 @@ describe('round-41 #55: catalog drawer canonical saved check', () => {
       const addCity = screen.getByRole('button', { name: 'Add album City' });
       expect((addCity as HTMLButtonElement).disabled).toBe(false);
       expect(addCity.textContent).toBe('Add album');
+    } finally {
+      if (originalImpl) invokeMock.mockImplementation(originalImpl);
+      invokeMock.mockClear();
+    }
+  });
+});
+
+describe('round-42 #95 PhotosApi canonical merge / tombstone / featured-landed', () => {
+  const natureRow = { albumSlug: 'Nature', displayName: 'Nature', albumUrl: '', isEnabled: true, addedAt: 0 } as never;
+  const snapshotNature = { albumSlug: 'nature', displayName: 'Nature Snapshot', albumUrl: '', isEnabled: true, addedAt: 1 };
+  const snapshotCity = { albumSlug: 'city', displayName: 'City', albumUrl: '', isEnabled: true, addedAt: 2 };
+  const wrapImpl = (override: (cmd: string, args?: { settings?: Record<string, unknown> }) => unknown) => {
+    const originalImpl = invokeMock.getMockImplementation();
+    invokeMock.mockImplementation((async (cmd: string, args?: { settings?: Record<string, unknown> }) => {
+      const hit = override(cmd, args);
+      if (hit !== undefined) return hit;
+      return originalImpl ? originalImpl(cmd, args) : null;
+    }) as never);
+    return originalImpl;
+  };
+
+  it('canonical merge: store legacy "Nature" + snapshot "nature" dedupe to ONE row (store wins), new snapshot slug still lands', async () => {
+    const originalImpl = wrapImpl((cmd) => (cmd === 'photo_list_albums' ? structuredClone([snapshotNature, snapshotCity]) : undefined));
+    try {
+      invokeMock.mockClear();
+      useAppStore.setState({
+        settings: settings(), monitors: two, photoStatus: null,
+        savedAlbums: [natureRow], publicCatalog: [],
+      });
+      render(<PhotosApiView />);
+      // Merge canonicalizes both sides: snapshot 'nature' collides with
+      // the store's legacy 'Nature' (have-set) and is skipped — exactly
+      // one nature row (the STORE row, verbatim), plus city accepted.
+      await waitFor(() => expect(useAppStore.getState().savedAlbums).toHaveLength(2));
+      expect(useAppStore.getState().savedAlbums.map((a) => a.albumSlug)).toEqual(['Nature', 'city']);
+      expect(useAppStore.getState().savedAlbums[0].displayName).toBe('Nature'); // store row, not snapshot
+    } finally {
+      if (originalImpl) invokeMock.mockImplementation(originalImpl);
+      invokeMock.mockClear();
+    }
+  });
+
+  it('remove-during-flight: a gated albums load started before the remove does not resurrect the removed album when it lands; the reload snapshot then lands clean', async () => {
+    let releaseLoad!: (v: unknown) => void;
+    const loadGate = new Promise<unknown>((resolve) => { releaseLoad = resolve; });
+    let loadCalls = 0;
+    const originalImpl = wrapImpl((cmd) => {
+      if (cmd === 'photo_list_albums') {
+        loadCalls += 1;
+        // First load: gated (still in flight during the remove), snapshot
+        // still contains nature. Reload: post-remove truth (city only).
+        return loadCalls === 1 ? loadGate : structuredClone([snapshotCity]);
+      }
+      return undefined;
+    });
+    try {
+      invokeMock.mockClear();
+      useAppStore.setState({
+        settings: settings(), monitors: two, photoStatus: null,
+        savedAlbums: [natureRow], publicCatalog: [],
+      });
+      render(<><FeedbackHost /><PhotosApiView /></>);
+      // Load #1 is in flight (gated). Remove Nature through the REAL view
+      // flow (confirm → removeAlbum): tombstone + seq bump discard it.
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Remove Nature' })); });
+      const dialog = await screen.findByRole('alertdialog');
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Remove album' })); });
+      await waitFor(() => expect(useAppStore.getState().savedAlbums.some((a) => a.albumSlug.toLowerCase() === 'nature')).toBe(false));
+      expect(dialog).toBeTruthy();
+      // Now release the stale first snapshot: seq-discarded, no merge.
+      await act(async () => { releaseLoad(structuredClone([snapshotNature, snapshotCity])); });
+      await act(async () => {});
+      expect(useAppStore.getState().savedAlbums.filter((a) => a.albumSlug.toLowerCase() === 'nature')).toEqual([]);
+      // The settle reload (load #2, city only) lands cleanly.
+      await waitFor(() => expect(useAppStore.getState().savedAlbums.map((a) => a.albumSlug)).toEqual(['city']));
+      expect(loadCalls).toBeGreaterThanOrEqual(2);
+    } finally {
+      if (originalImpl) invokeMock.mockImplementation(originalImpl);
+      invokeMock.mockClear();
+    }
+  });
+
+  it('featured landed-wins: a status landing DURING the featured-only flight with a differing persisted value wins over the send (checkbox adopts landed, not next)', async () => {
+    const baseStatus = {
+      filterMode: 'albums', featuredOnly: false, featuredOnlyPersisted: false, featured_only_persisted: false,
+      unusedQueue: [], favoritePhotos: [], currentPhotoByMonitor: {}, cachedBytes: 0, maxCacheBytes: 1,
+      historyCount: 0, blacklistCount: 0, isRefilling: false, rateLimitRemaining: 100, offline: false, showingCachedOnly: false,
+    };
+    let releaseFilter!: () => void;
+    const filterGate = new Promise<void>((resolve) => { releaseFilter = resolve; });
+    let landedStatus: unknown = { ...baseStatus };
+    const originalImpl = wrapImpl((cmd) => {
+      if (cmd === 'photo_set_filter') return filterGate;
+      if (cmd === 'photo_get_status') return landedStatus;
+      if (cmd === 'photo_list_albums') return [];
+      return undefined;
+    });
+    try {
+      invokeMock.mockClear();
+      useAppStore.setState({
+        settings: settings(), monitors: two,
+        photoStatus: structuredClone(baseStatus) as never,
+        savedAlbums: [], publicCatalog: [],
+      });
+      render(<PhotosApiView />);
+      const toggle = screen.getByRole('checkbox', { name: /Featured only/ }) as HTMLInputElement;
+      await waitFor(() => expect(toggle.checked).toBe(false));
+      // Flip ON (next=true); the write gates in flight.
+      await act(async () => { fireEvent.click(toggle); });
+      expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'photo_set_filter')).toBe(true);
+      // A status lands DURING the flight carrying persisted=false (the
+      // other surface's truth) — a different object from the send-time one.
+      const landed = { ...baseStatus };
+      landedStatus = landed;
+      await act(async () => { useAppStore.setState({ photoStatus: landed as never }); });
+      await act(async () => { releaseFilter(); });
+      // Landed wins: the toggle settles back to the LANDED false instead
+      // of remembering the send's true.
+      await waitFor(() => expect((screen.getByRole('checkbox', { name: /Featured only/ }) as HTMLInputElement).checked).toBe(false));
     } finally {
       if (originalImpl) invokeMock.mockImplementation(originalImpl);
       invokeMock.mockClear();

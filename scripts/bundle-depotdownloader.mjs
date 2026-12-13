@@ -5,7 +5,7 @@
 // the copy into src-tauri/bin/ — both verified before anything is executed.
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, copyFileSync, createWriteStream, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync } from 'node:fs';
+import { chmodSync, copyFileSync, createReadStream, createWriteStream, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -17,6 +17,9 @@ import {
 } from './depotdownloader-pins.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+// Hard cap for any single download (pinned zip/license are far smaller):
+// a cached file over the cap is a digest mismatch, never a whole-file read.
+const MAX_DOWNLOAD_BYTES = 512 * 1024 * 1024;
 // Consult the supplied triple ($TAURI_ENV_TARGET_TRIPLE) BEFORE probing
 // rustc: when a triple is supplied the probe is skipped entirely, so a
 // missing rustc cannot fail a build that already knows its target. When
@@ -27,7 +30,7 @@ const rustcExe = process.env.RUSTC?.trim() || 'rustc';
 let host;
 if (!suppliedTriple) {
   try {
-    host = execFileSync(rustcExe, ['-vV'], { encoding: 'utf8' }).match(/^host: (.+)$/m)?.[1];
+    host = execFileSync(rustcExe, ['-vV'], { encoding: 'utf8', timeout: 10000 }).match(/^host: (.+)$/m)?.[1];
   } catch (err) {
     throw new Error(`Cannot determine the host target triple: ${rustcExe} -vV failed (${err instanceof Error ? err.message : String(err)}) and TAURI_ENV_TARGET_TRIPLE is not set.`);
   }
@@ -66,6 +69,31 @@ if (existsSync(destBinary)) {
 }
 
 /**
+ * Streaming SHA-256 check for a cached file: hashes incrementally
+ * instead of reading the whole file into memory, and a file over the
+ * download cap (stat first, then mid-stream) is a mismatch, never a
+ * whole-file read.
+ * @param {string} path
+ * @param {string} expectedSha256
+ * @returns {Promise<boolean>}
+ */
+async function cachedFileMatchesPin(path, expectedSha256) {
+  try {
+    if (statSync(path).size > MAX_DOWNLOAD_BYTES) return false;
+    const hash = createHash('sha256');
+    let total = 0;
+    for await (const chunk of createReadStream(path)) {
+      total += chunk.length;
+      if (total > MAX_DOWNLOAD_BYTES) return false;
+      hash.update(chunk);
+    }
+    return hash.digest('hex') === expectedSha256;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * @param {string} url
  * @param {string} destPath
  * @param {string} [expectedSha256]
@@ -74,7 +102,7 @@ if (existsSync(destBinary)) {
 async function downloadFile(url, destPath, expectedSha256) {
   if (existsSync(destPath)) {
     if (!expectedSha256) return;
-    if (sha256Bytes(readFileSync(destPath)) === expectedSha256) return;
+    if (await cachedFileMatchesPin(destPath, expectedSha256)) return;
     // Cached copy does not match the pin: fall through and re-download.
   }
   const response = await fetch(url);
@@ -91,7 +119,6 @@ async function downloadFile(url, destPath, expectedSha256) {
   // unboundedly; the temp file is renamed over the destination only
   // after the digest verifies, so an interrupted run cannot leave a
   // truncated file that a later run mistakes for the complete download.
-  const MAX_DOWNLOAD_BYTES = 512 * 1024 * 1024;
   const declaredLength = Number(response.headers?.get?.('content-length'));
   if (Number.isFinite(declaredLength) && declaredLength > MAX_DOWNLOAD_BYTES) {
     throw new Error(`Download too large (${declaredLength} bytes, cap ${MAX_DOWNLOAD_BYTES}): ${url}`);
@@ -100,8 +127,24 @@ async function downloadFile(url, destPath, expectedSha256) {
   const hash = createHash('sha256');
   let total = 0;
   const out = createWriteStream(tmpPath);
+  // An async stream 'error' with no listener is an uncaught exception
+  // that bypasses the cleanup catch below: record the first failure
+  // and surface it as a contextual reject (the catch destroys the
+  // stream and removes the temp file).
+  /** @type {Error | null} */
+  /** @type {Error | null} */
+  let streamError = null;
+  out.on('error', (err) => {
+    if (!streamError) streamError = err instanceof Error ? err : new Error(String(err));
+  });
+  const throwIfStreamFailed = () => {
+    if (streamError) {
+      throw new Error(`Failed writing download of ${url} to ${tmpPath}: ${streamError.message}`);
+    }
+  };
   try {
     for await (const chunk of response.body) {
+      throwIfStreamFailed();
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       total += buf.length;
       if (total > MAX_DOWNLOAD_BYTES) {
@@ -115,9 +158,13 @@ async function downloadFile(url, destPath, expectedSha256) {
     await /** @type {Promise<void>} */ (new Promise((resolveEnd, rejectEnd) => {
       out.end((/** @type {Error | null | undefined} */ err) => (err ? rejectEnd(err) : resolveEnd()));
     }));
+    throwIfStreamFailed();
   } catch (err) {
     out.destroy();
     try { unlinkSync(tmpPath); } catch { /* temp may not exist yet */ }
+    if (streamError && !(/** @type {any} */ (err)?.message?.startsWith('Failed writing download'))) {
+      throw new Error(`Failed writing download of ${url} to ${tmpPath}: ${(/** @type {any} */ (streamError)).message}`);
+    }
     throw err;
   }
   if (expectedSha256) {
@@ -263,6 +310,16 @@ if (windows) {
     try {
       extractor.run();
     } catch (err) {
+      // Pin-credit immediately, regardless of exit code: an extractor
+      // can produce the pinned exe and still exit nonzero (7z warning
+      // exits) — credit it now, before the next attempt's
+      // removeStaleExtracted() deletes the good file or `continue`
+      // discards the success.
+      if (extractedMatchesPin()) {
+        extracted = true;
+        lockedStalePath = null;
+        break;
+      }
       failures.push(`${extractor.label}: ${err instanceof Error ? err.message : String(err)}`);
       continue;
     }
@@ -303,7 +360,20 @@ if (windows) {
     );
   }
 } else {
-  execFileSync('unzip', ['-j', '-o', zipPath, exeName, '-d', downloadsDir], { stdio: 'ignore' });
+  try {
+    execFileSync('unzip', ['-j', '-o', zipPath, exeName, '-d', downloadsDir], { stdio: 'ignore' });
+  } catch (err) {
+    // Pin-credit regardless of exit code (as in the Windows loop):
+    // unzip can extract the pinned exe and still exit nonzero.
+    const extractedPath = join(downloadsDir, exeName);
+    let matches = false;
+    try {
+      matches = existsSync(extractedPath)
+        && statSync(extractedPath).size > 0
+        && (await cachedFileMatchesPin(extractedPath, exeSha256));
+    } catch { matches = false; }
+    if (!matches) throw err;
+  }
 }
 
 const extractedExe = join(downloadsDir, exeName);

@@ -131,16 +131,43 @@ export function onUpdateChange(fn: (u: AvailableUpdate | null) => void) {
   return () => listeners.delete(fn);
 }
 
+/** Swallow an async callback's rejection: a listener/progress callback that
+ *  returns a rejecting promise (or a rejecting thenable) must never surface
+ *  as an unhandled rejection out of `notify`/the plugin progress channel. */
+const swallowAsyncResult = (result: unknown): void => {
+  try {
+    if (result && (typeof result === 'object' || typeof result === 'function')) {
+      void Promise.resolve(result as PromiseLike<unknown>).catch(() => {});
+    }
+  } catch { /* thenable normalization never escapes */ }
+};
+
 /** Notify a snapshot of the listeners with the one summary object the check returned. */
 function notify(info: AvailableUpdate | null): void {
   for (const fn of [...listeners]) {
     try {
-      fn(info);
+      swallowAsyncResult(fn(info));
     } catch {
       // One broken listener must not break the check or the other listeners.
     }
   }
 }
+
+/** Whether a check result is a usable `Update`: the install path drives
+ *  `update.download(...)` (and may drive `downloadAndInstall(...)`), so a
+ *  result with NEITHER callable method can never be installed — offering
+ *  it as `pending` would only surface a cryptic "not a function" failure
+ *  at install time. Guarded reads: a throwing getter reads as unusable.
+ *  `version` is not required: `summarize` already degrades a missing or
+ *  unreadable version to `''`, and nothing on the install path reads it. */
+const hasUsableUpdateMethods = (u: Update): boolean => {
+  try {
+    if (typeof u.download === 'function') return true;
+  } catch { /* fall through to the other method */ }
+  try {
+    return typeof u.downloadAndInstall === 'function';
+  } catch { return false; }
+};
 
 async function checkWithDiagnosis(): Promise<Update | null> {
   try {
@@ -161,14 +188,22 @@ async function checkWithDiagnosis(): Promise<Update | null> {
         throw new Error('No update feed is available yet. In-app updates start when a release is published.');
       }
       if (status && status !== 'ok') throw new Error(`${status}. Try again in a few minutes.`);
-      throw e ?? first ?? new Error('Update check failed');
+      // Truthiness, not nullishness: a falsy-but-present retry error
+      // (`''`/`0`/`false`) must not mask the first error or the fallback.
+      throw e || first || new Error('Update check failed');
     }
   }
 }
 
 async function checkForUpdateSnapshot(): Promise<AvailableUpdate | null> {
   const previous = pending;
-  const resolved = await checkWithDiagnosis();
+  const checked = await checkWithDiagnosis();
+  // Reject method-less results: a truthy check result with neither a
+  // callable `download` nor `downloadAndInstall` can never be installed,
+  // so it is treated as no update (the usual null path below — previous
+  // pending is replaced/closed and listeners are notified `null`) instead
+  // of poisoning `pending` with an unusable object.
+  const resolved = checked && hasUsableUpdateMethods(checked) ? checked : null;
   // A check that was in flight while an install's `finally` (or an
   // immediate replace) closed this very object must not resurrect it:
   // skip the offer entirely — keep the previous pending update (or
@@ -290,26 +325,30 @@ async function installSnapshot(onProgress: (downloaded: number, total: number | 
         // real total, and reporting it would poison the progress bar.
         total = typeof contentLength === 'number' && Number.isFinite(contentLength) && contentLength >= 0
           ? contentLength : null;
-        if (total !== null && downloaded > total) downloaded = total;
+        // Never reset `downloaded` down to a newly learned total: reported
+        // progress is monotonic, so a late/smaller total must not drag an
+        // already-reported byte count back down only for later chunks to
+        // climb again.
       } else if (kind === 'Progress') {
         const data = event.data;
         if (!data || typeof data !== 'object') return;
         const chunkLength: unknown = data.chunkLength;
         const chunk = typeof chunkLength === 'number' && Number.isFinite(chunkLength) && chunkLength >= 0
           ? chunkLength : 0;
-        downloaded += chunk;
-        // Saturating accumulation: never report past the known total, and
-        // never let repeated huge finite chunks overflow to Infinity.
-        if (!Number.isFinite(downloaded)) downloaded = total ?? Number.MAX_SAFE_INTEGER;
-        if (total !== null && downloaded > total) downloaded = total;
+        // Saturating monotonic accumulation: cap at MAX_SAFE_INTEGER
+        // instead of overflowing to Infinity (or resetting down/up
+        // against a known total) — `downloaded` never decreases and
+        // never exceeds the cap, however many huge chunks arrive.
+        downloaded = Math.min(downloaded + chunk, Number.MAX_SAFE_INTEGER);
       }
     } catch {
       return;
     }
-    // Guard like `notify()`: a throwing progress callback must never escape
-    // into the plugin Channel (which would abort/reject every remaining chunk).
+    // Guard like `notify()`: a throwing (or asynchronously rejecting)
+    // progress callback must never escape into the plugin Channel (which
+    // would abort/reject every remaining chunk).
     try {
-      onProgress(downloaded, total);
+      swallowAsyncResult(onProgress(downloaded, total));
     } catch {
       // Isolated: progress reporting is best-effort, the install continues.
     }

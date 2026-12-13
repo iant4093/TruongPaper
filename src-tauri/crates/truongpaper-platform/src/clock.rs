@@ -831,7 +831,25 @@ pub fn locale_defaults_to_12_hour(locale: &str) -> bool {
     // `yue` + `Latn`). Sign-language (`sgn`) extlangs are omitted: CLDR
     // carries no likely-subtag data for them, so they would only fall
     // back to US exactly like the `sgn` prefix itself.
-    let extlang_language = match (first_lower.as_str(), second_lower.as_deref()) {
+    // The FIRST subtag is canonicalized before this prefix match
+    // (round-42): the legacy/639-3 aliases of the extlang macrolanguage
+    // prefixes (`ara`->`ar`, `zho`/`chi`->`zh`, `msa`/`may`->`ms`,
+    // `lav`->`lv`, `uzb`->`uz`, `swa`->`sw` — the same mappings the
+    // canonicalization match below applies) must promote too, so
+    // `ara-ary` reads as Moroccan `ary` (MA) and `zho-yue` as Cantonese
+    // (`yue` -> HK) instead of falling through to the bare
+    // macrolanguage. Canonicalizing only afterwards (the order before
+    // this fix) applied `ara`->`ar` too late for the promotion.
+    let first_prefix = match first_lower.as_str() {
+        "ara" => "ar",
+        "zho" | "chi" => "zh",
+        "msa" | "may" => "ms",
+        "lav" => "lv",
+        "uzb" => "uz",
+        "swa" => "sw",
+        _ => first_lower.as_str(),
+    };
+    let extlang_language = match (first_prefix, second_lower.as_deref()) {
         (
             "ar",
             Some(
@@ -1684,7 +1702,18 @@ mod tests {
         assert!(!locale_defaults_to_12_hour("ms-bjn-Latn")); // bjn -> ID
         assert!(!locale_defaults_to_12_hour("lv-ltg")); // ltg -> LV
         assert!(!locale_defaults_to_12_hour("uz-uzs")); // uzs -> AF
-                                                        // Grandfathered zh-* tags promote like extlangs.
+                                                        // Legacy/639-3 aliases of the prefix canonicalize BEFORE the
+                                                        // extlang match (round-42): `ara-ary` promotes to Moroccan `ary`
+                                                        // (MA, 24-hour) rather than bare `ar` (EG, 12-hour), and
+                                                        // `zho-yue`/`chi-yue` to Cantonese `yue` (HK, 12-hour) rather
+                                                        // than bare `zh` (CN, 24-hour) — canonicalizing the first subtag
+                                                        // only afterwards missed both promotions.
+        assert!(!locale_defaults_to_12_hour("ara-ary")); // ary -> MA
+        assert!(!locale_defaults_to_12_hour("ara_ary"));
+        assert!(locale_defaults_to_12_hour("zho-yue")); // yue -> HK
+        assert!(locale_defaults_to_12_hour("chi-yue"));
+        assert!(!locale_defaults_to_12_hour("msa-min")); // min -> ID, not MY
+                                                         // Grandfathered zh-* tags promote like extlangs.
         assert!(locale_defaults_to_12_hour("zh-hakka-Hant")); // hak_Hant -> TW
         assert!(!locale_defaults_to_12_hour("zh-guoyu")); // cmn -> zh -> CN
         assert!(!locale_defaults_to_12_hour("zh-xiang")); // hsn -> CN

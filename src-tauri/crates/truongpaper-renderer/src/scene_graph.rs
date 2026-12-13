@@ -1105,6 +1105,20 @@ pub struct SceneGraph {
     /// at every resolve, so a bound playback mode or delay range
     /// re-resolves live on `apply_user_properties` like `volume`.
     raw_object_sound_bounds: HashMap<usize, (Option<Value>, Option<Value>, Option<Value>)>,
+    /// Pristine schema sound values per object index, captured at load
+    /// BEFORE any live write-back: the resolution fallbacks read these,
+    /// never the written-back `scene.objects` fields (which planning
+    /// clones read), so a re-resolve after a property change cannot
+    /// feed its own previous answer back as the default.
+    sound_schema_values: Vec<(Option<String>, Option<f32>, Option<f32>)>,
+    /// Pristine schema `ambientcolor`/`skylightcolor` strings (same
+    /// no-feedback reason as `sound_schema_values`).
+    general_schema_colors: (Option<String>, Option<String>),
+    /// Raw bound `copybackground` forms per object index, with the
+    /// pristine schema value as the resolution fallback: resolved live
+    /// in `resolve_layer_values` and written back onto the schema
+    /// object (the renderer's composition planning reads it there).
+    raw_object_copybackground: HashMap<usize, (Value, Option<bool>)>,
     /// Whether any scene object carries a script (precomputed once at
     /// load): `layer_tint_may_change` reads this instead of rescanning
     /// every object (including every effect/pass) on each call.
@@ -1319,7 +1333,7 @@ fn build_object_string_bounds(
 fn build_object_sound_bounds(
     raw: &HashMap<usize, (Option<Value>, Option<Value>, Option<Value>)>,
     i: usize,
-    obj: &SceneObject,
+    fallback: &(Option<String>, Option<f32>, Option<f32>),
     props: &UserPropertyMap,
 ) -> (
     Option<UserBoundValue<String>>,
@@ -1332,19 +1346,19 @@ fn build_object_sound_bounds(
                 mode.as_ref(),
                 value_to_string,
                 props,
-                obj.playbackmode.clone().unwrap_or_else(|| "loop".into()),
+                fallback.0.clone().unwrap_or_else(|| "loop".into()),
             ),
             raw_bound::<f32>(
                 min.as_ref(),
                 value_to_f32,
                 props,
-                obj.mintime.filter(|v| v.is_finite()).unwrap_or(0.0),
+                fallback.1.filter(|v| v.is_finite()).unwrap_or(0.0),
             ),
             raw_bound::<f32>(
                 max.as_ref(),
                 value_to_f32,
                 props,
-                obj.maxtime.filter(|v| v.is_finite()).unwrap_or(0.0),
+                fallback.2.filter(|v| v.is_finite()).unwrap_or(0.0),
             ),
         ),
         None => (None, None, None),
@@ -1354,13 +1368,13 @@ fn build_object_sound_bounds(
 /// Live sound `playbackmode`: a raw bound form resolves against user
 /// properties; otherwise the schema value (`"loop"` default).
 fn resolve_sound_playback(
-    obj: &SceneObject,
+    fallback: &Option<String>,
     bound: Option<&UserBoundValue<String>>,
     props: &UserPropertyMap,
 ) -> String {
     match bound {
         Some(bound) => resolve_bound_value(bound, props),
-        None => obj.playbackmode.clone().unwrap_or_else(|| "loop".into()),
+        None => fallback.clone().unwrap_or_else(|| "loop".into()),
     }
 }
 
@@ -1458,6 +1472,51 @@ fn sole_value_unwrapped<'a>(mut v: &'a Value) -> &'a Value {
                 }
             }
             _ => return v,
+        }
+    }
+}
+
+/// [`sole_value_unwrapped`] plus sole-element ARRAY unwrapping, mirroring
+/// `collect_camera_objects`' entry-level unwrap in `scene_camera`
+/// (`[{…}]` held as a one-element array unwraps to the entry): raw
+/// object-entry scans must land on the same entries the camera
+/// collection (and its indices) sees.
+fn sole_entry_unwrapped<'a>(mut v: &'a Value) -> &'a Value {
+    loop {
+        v = sole_value_unwrapped(v);
+        if let Value::Array(a) = v {
+            if a.len() == 1 {
+                let inner = sole_value_unwrapped(&a[0]);
+                if matches!(inner, Value::Object(_) | Value::Array(_)) {
+                    v = inner;
+                    continue;
+                }
+            }
+        }
+        return v;
+    }
+}
+
+/// The raw `objects` array behind sole-`value` wrappers and sole-element
+/// array wrappers (`[{"value": […objects…]}]`, `[[…objects…]]`), mirroring
+/// `collect_camera_objects`' `unwrap_objects`: a one-element array only
+/// unwraps when its sole element unwraps to an ARRAY (a genuine
+/// one-object scene keeps its array).
+fn sole_objects_array<'a>(v: &'a Value) -> Option<&'a Vec<Value>> {
+    let mut v = sole_value_unwrapped(v);
+    loop {
+        match v {
+            Value::Array(a) => {
+                if a.len() == 1 {
+                    let inner = sole_value_unwrapped(&a[0]);
+                    if inner.as_array().is_some() {
+                        v = inner;
+                        continue;
+                    }
+                }
+                return Some(a);
+            }
+            _ => return None,
         }
     }
 }
@@ -2061,19 +2120,19 @@ impl SceneGraph {
         };
         let general_raw = raw
             .as_ref()
-            .and_then(|r| sole_value_unwrapped(r).get("general"))
-            .map(|g| sole_value_unwrapped(g).clone())
+            .and_then(|r| sole_entry_unwrapped(r).get("general"))
+            .map(|g| sole_entry_unwrapped(g).clone())
             .unwrap_or_default();
         let animated_objects: HashSet<usize> = raw
             .as_ref()
-            .and_then(|r| sole_value_unwrapped(r).get("objects"))
-            .and_then(|o| sole_value_unwrapped(o).as_array())
+            .and_then(|r| sole_entry_unwrapped(r).get("objects"))
+            .and_then(sole_objects_array)
             .map(|objects| {
                 objects
                     .iter()
                     .enumerate()
                     .filter(|(_, o)| {
-                        let o = sole_value_unwrapped(o);
+                        let o = sole_entry_unwrapped(o);
                         ScriptProperty::ALL.iter().any(|p| {
                             // `visible` keyframes apply through
                             // `apply_property_value` like scripts do;
@@ -2082,7 +2141,7 @@ impl SceneGraph {
                             // a group layer (its track then never ran).
                             !matches!(p, ScriptProperty::Text)
                                 && o.get(p.as_str())
-                                    .and_then(|v| sole_value_unwrapped(v).get("animation"))
+                                    .and_then(|v| sole_entry_unwrapped(v).get("animation"))
                                     .is_some()
                         })
                     })
@@ -2096,14 +2155,14 @@ impl SceneGraph {
         // inner bindings) against current user properties.
         let raw_object_bounds: HashMap<usize, (Option<Value>, Option<Value>)> = raw
             .as_ref()
-            .and_then(|r| sole_value_unwrapped(r).get("objects"))
-            .and_then(|o| sole_value_unwrapped(o).as_array())
+            .and_then(|r| sole_entry_unwrapped(r).get("objects"))
+            .and_then(sole_objects_array)
             .map(|objects| {
                 objects
                     .iter()
                     .enumerate()
                     .filter_map(|(i, o)| {
-                        let o = sole_value_unwrapped(o);
+                        let o = sole_entry_unwrapped(o);
                         let parallax = o.get("parallaxDepth").cloned();
                         let blend = o.get("colorBlendMode").cloned();
                         (parallax.is_some() || blend.is_some()).then_some((i, (parallax, blend)))
@@ -2127,14 +2186,14 @@ impl SceneGraph {
             ),
         > = raw
             .as_ref()
-            .and_then(|r| sole_value_unwrapped(r).get("objects"))
-            .and_then(|o| sole_value_unwrapped(o).as_array())
+            .and_then(|r| sole_entry_unwrapped(r).get("objects"))
+            .and_then(sole_objects_array)
             .map(|objects| {
                 objects
                     .iter()
                     .enumerate()
                     .filter_map(|(i, o)| {
-                        let o = sole_value_unwrapped(o);
+                        let o = sole_entry_unwrapped(o);
                         let alignment = o.get("alignment").cloned();
                         let font = o.get("font").cloned();
                         let horizontalalign = o.get("horizontalalign").cloned();
@@ -2155,14 +2214,14 @@ impl SceneGraph {
         // re-resolve live like `volume` (see `build_object_sound_bounds`).
         let raw_object_sound_bounds: HashMap<usize, (Option<Value>, Option<Value>, Option<Value>)> =
             raw.as_ref()
-                .and_then(|r| sole_value_unwrapped(r).get("objects"))
-                .and_then(|o| sole_value_unwrapped(o).as_array())
+                .and_then(|r| sole_entry_unwrapped(r).get("objects"))
+                .and_then(sole_objects_array)
                 .map(|objects| {
                     objects
                         .iter()
                         .enumerate()
                         .filter_map(|(i, o)| {
-                            let o = sole_value_unwrapped(o);
+                            let o = sole_entry_unwrapped(o);
                             let playbackmode = o.get("playbackmode").cloned();
                             let mintime = o.get("mintime").cloned();
                             let maxtime = o.get("maxtime").cloned();
@@ -2173,6 +2232,41 @@ impl SceneGraph {
                 })
                 .unwrap_or_default();
 
+        // Raw bound `copybackground` forms per object (schema strips the
+        // binding to its default bool): stored unresolved with the
+        // pristine schema value, re-resolved live in
+        // `resolve_layer_values` like the sound bounds above.
+        let raw_object_copybackground: HashMap<usize, (Value, Option<bool>)> = raw
+            .as_ref()
+            .and_then(|r| sole_entry_unwrapped(r).get("objects"))
+            .and_then(sole_objects_array)
+            .map(|objects| {
+                objects
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, o)| {
+                        let o = sole_entry_unwrapped(o);
+                        o.get("copybackground").cloned().map(|v| {
+                            (
+                                i,
+                                (v, scene.objects.get(i).and_then(|so| so.copybackground)),
+                            )
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        // Pristine schema fallbacks (captured before any live write-back
+        // can mutate `scene.objects` / `scene.general`).
+        let sound_schema_values: Vec<(Option<String>, Option<f32>, Option<f32>)> = scene
+            .objects
+            .iter()
+            .map(|o| (o.playbackmode.clone(), o.mintime, o.maxtime))
+            .collect();
+        let general_schema_colors = (
+            scene.general.ambientcolor.clone(),
+            scene.general.skylightcolor.clone(),
+        );
         let any_object_has_script = scene.objects.iter().any(object_has_script);
         let mut graph = SceneGraph {
             scene_path: scene_path.to_string(),
@@ -2199,6 +2293,9 @@ impl SceneGraph {
             raw_object_bounds,
             raw_object_string_bounds,
             raw_object_sound_bounds,
+            sound_schema_values,
+            general_schema_colors,
+            raw_object_copybackground,
             any_object_has_script,
             attachment_rigs: Vec::new(),
             last_animation_seconds: 0.0,
@@ -2232,6 +2329,7 @@ impl SceneGraph {
             &graph.raw_object_bounds,
             &graph.raw_object_string_bounds,
             &graph.raw_object_sound_bounds,
+            &graph.raw_object_copybackground,
         );
         graph.resolve_particle_overrides();
         if let Some(raw) = &raw {
@@ -2255,6 +2353,11 @@ impl SceneGraph {
         self.recompute_world();
         let (mut extent_x, mut extent_y) = (0.0f64, 0.0f64);
         for l in &self.layers {
+            // Invisible layers are not part of the visible image extent:
+            // a hidden oversized layer skewed the fitted projection.
+            if !l.visible {
+                continue;
+            }
             let m = l.world_matrix.to_cols_array();
             let (hw, hh) = (
                 l.transform.size.x as f64 * 0.5,
@@ -2436,6 +2539,31 @@ impl SceneGraph {
             Some(bound) => resolve_bound_bool(&bound, props),
             None => general.clearenabled.unwrap_or(true),
         };
+        // Raw-resolve bound ambient/skylight colors and write the live
+        // values back onto the schema general object (the renderer's
+        // light uniforms read them from there; the schema strips
+        // bindings to their defaults). Fallbacks are the pristine
+        // schema strings captured at load, never a written-back value.
+        let ambient = raw_bound::<String>(
+            raw.get("ambientcolor"),
+            value_to_string,
+            props,
+            self.general_schema_colors.0.clone().unwrap_or_default(),
+        )
+        .map(|b| resolve_bound_value(&b, props));
+        let skylight = raw_bound::<String>(
+            raw.get("skylightcolor"),
+            value_to_string,
+            props,
+            self.general_schema_colors.1.clone().unwrap_or_default(),
+        )
+        .map(|b| resolve_bound_value(&b, props));
+        if let Some(v) = ambient {
+            self.scene.general.ambientcolor = Some(v);
+        }
+        if let Some(v) = skylight {
+            self.scene.general.skylightcolor = Some(v);
+        }
     }
 
     /// Re-resolves the camera (and the rest of `general`) from the
@@ -2697,9 +2825,9 @@ impl SceneGraph {
     /// node so `refresh_attachment_points` can re-evaluate the point at the
     /// puppet's animated pose every frame instead of only at load.
     fn apply_attachments(&mut self, vfs: &WeVirtualFileSystem, raw: &Value) {
-        let Some(objects) = sole_value_unwrapped(raw)
+        let Some(objects) = sole_entry_unwrapped(raw)
             .get("objects")
-            .and_then(|o| sole_value_unwrapped(o).as_array())
+            .and_then(sole_objects_array)
         else {
             return;
         };
@@ -2707,7 +2835,7 @@ impl SceneGraph {
         // loading can mutate `self.attachment_rigs` freely.
         let mut wanted: Vec<(usize, String, String)> = Vec::new();
         for (i, obj) in objects.iter().enumerate().take(self.nodes.len()) {
-            let obj = sole_value_unwrapped(obj);
+            let obj = sole_entry_unwrapped(obj);
             let Some(name) = obj.get("attachment").and_then(Value::as_str) else {
                 continue;
             };
@@ -2944,23 +3072,24 @@ impl SceneGraph {
                 !s.is_empty() && s != "None"
             })
         }) {
+            let fb = self.sound_fallback(object_index);
             let (mode_bound, min_bound, max_bound) = build_object_sound_bounds(
                 &self.raw_object_sound_bounds,
                 object_index,
-                obj,
+                &fb,
                 &self.user_props,
             );
             return Some((
                 SceneLayerKind::Sound {
                     paths: paths.clone(),
                     playbackmode: resolve_sound_playback(
-                        obj,
+                        &fb.0,
                         mode_bound.as_ref(),
                         &self.user_props,
                     ),
                     volume: opt_f32(&obj.volume, &self.user_props, 1.0),
-                    mintime: resolve_sound_time(min_bound.as_ref(), obj.mintime, &self.user_props),
-                    maxtime: resolve_sound_time(max_bound.as_ref(), obj.maxtime, &self.user_props),
+                    mintime: resolve_sound_time(min_bound.as_ref(), fb.1, &self.user_props),
+                    maxtime: resolve_sound_time(max_bound.as_ref(), fb.2, &self.user_props),
                 },
                 Vec2::ZERO,
             ));
@@ -3127,17 +3256,37 @@ impl SceneGraph {
         ))
     }
 
+    /// Pristine schema sound values for `i` (the unmodified fallback the
+    /// live resolutions read; see `sound_schema_values`).
+    fn sound_fallback(&self, i: usize) -> (Option<String>, Option<f32>, Option<f32>) {
+        self.sound_schema_values.get(i).cloned().unwrap_or_default()
+    }
+
     /// Re-resolves visible/alpha/brightness/color (and kind-specific bound values) for a layer.
     fn resolve_layer_values(&mut self, li: usize) {
         let props = &self.user_props;
         // Bound parallax/blend modes resolve before the mutable layer
         // borrow (they read the object + raw bounds, both immutable).
         let object_index = self.layers[li].object_index;
-        let (parallax_depth, color_blend_mode, object_strings, sound_values) = {
+        let (parallax_depth, color_blend_mode, object_strings, sound_values, copy_bg) = {
             let obj = &self.scene.objects[object_index];
+            let fb = self.sound_fallback(object_index);
             let (pb, cb) = build_object_bounds(&self.raw_object_bounds, object_index, props);
             let (mode_b, min_b, max_b) =
-                build_object_sound_bounds(&self.raw_object_sound_bounds, object_index, obj, props);
+                build_object_sound_bounds(&self.raw_object_sound_bounds, object_index, &fb, props);
+            // Live `copybackground`: raw-bound forms resolve against the
+            // pristine schema fallback (never a written-back value).
+            let copy_bg = self.raw_object_copybackground.get(&object_index).and_then(
+                |(raw_val, pristine)| {
+                    raw_bound::<bool>(
+                        Some(raw_val),
+                        value_to_bool,
+                        props,
+                        pristine.unwrap_or(true),
+                    )
+                    .map(|b| resolve_bound_bool(&b, props))
+                },
+            );
             (
                 resolve_parallax_depth(obj, pb.as_ref(), props),
                 resolve_color_blend_mode(obj, cb.as_ref(), props),
@@ -3148,10 +3297,11 @@ impl SceneGraph {
                     props,
                 ),
                 (
-                    resolve_sound_playback(obj, mode_b.as_ref(), props),
-                    resolve_sound_time(min_b.as_ref(), obj.mintime, props),
-                    resolve_sound_time(max_b.as_ref(), obj.maxtime, props),
+                    resolve_sound_playback(&fb.0, mode_b.as_ref(), props),
+                    resolve_sound_time(min_b.as_ref(), fb.1, props),
+                    resolve_sound_time(max_b.as_ref(), fb.2, props),
                 ),
+                copy_bg,
             )
         };
         let layer = &mut self.layers[li];
@@ -3187,19 +3337,36 @@ impl SceneGraph {
             }
             _ => {}
         }
+        // Write the live-resolved sound fields back onto the schema
+        // object: audio planning clones `scene.objects` and reads
+        // `playbackmode`/`mintime`/`maxtime` from the clone, so the
+        // resolved (possibly user-bound) values must live there, not
+        // only on the layer. Resolution fallbacks read the pristine
+        // `sound_fallback` copies, so this never feeds back.
+        if matches!(self.layers[li].kind, SceneLayerKind::Sound { .. }) {
+            let obj = &mut self.scene.objects[object_index];
+            obj.playbackmode = Some(sound_values.0.clone());
+            obj.mintime = Some(sound_values.1);
+            obj.maxtime = Some(sound_values.2);
+        }
+        // Same write-back for `copybackground` (composition planning
+        // reads the schema object's value).
+        if let Some(v) = copy_bg {
+            self.scene.objects[object_index].copybackground = Some(v);
+        }
     }
 
     /// Collects every keyframe animation on a layer property and on `general.zoom`.
     fn collect_animations(&mut self, raw: &Value) {
-        self.zoom_timeline = sole_value_unwrapped(raw)
+        self.zoom_timeline = sole_entry_unwrapped(raw)
             .get("general")
-            .map(sole_value_unwrapped)
+            .map(sole_entry_unwrapped)
             .and_then(|g| g.get("zoom"))
-            .and_then(|z| sole_value_unwrapped(z).get("animation"))
+            .and_then(|z| sole_entry_unwrapped(z).get("animation"))
             .and_then(Timeline::parse);
-        let Some(objects) = sole_value_unwrapped(raw)
+        let Some(objects) = sole_entry_unwrapped(raw)
             .get("objects")
-            .and_then(|o| sole_value_unwrapped(o).as_array())
+            .and_then(sole_objects_array)
         else {
             return;
         };
@@ -3207,7 +3374,7 @@ impl SceneGraph {
             let Some(obj) = objects.get(layer.object_index) else {
                 continue;
             };
-            let obj = sole_value_unwrapped(obj);
+            let obj = sole_entry_unwrapped(obj);
             for prop in ScriptProperty::ALL {
                 // `visible` keyframes are collected too (applied as
                 // 0/1 by `apply_property_value`); only `text` has no
@@ -3217,7 +3384,7 @@ impl SceneGraph {
                 }
                 if let Some(tl) = obj
                     .get(prop.as_str())
-                    .and_then(|v| sole_value_unwrapped(v).get("animation"))
+                    .and_then(|v| sole_entry_unwrapped(v).get("animation"))
                     .and_then(Timeline::parse)
                 {
                     self.animations.push((li, prop, tl));
@@ -4455,6 +4622,7 @@ fn collect_render_bound_keys(
         ),
     >,
     raw_object_sound_bounds: &HashMap<usize, (Option<Value>, Option<Value>, Option<Value>)>,
+    raw_object_copybackground: &HashMap<usize, (Value, Option<bool>)>,
 ) -> HashSet<String> {
     let mut keys = HashSet::new();
     // User-bound `colorBlendMode` (live-resolved per object, but baked
@@ -4487,6 +4655,12 @@ fn collect_render_bound_keys(
                 collect_raw_bound_user_names(raw_value, &mut keys, 0);
             }
         }
+    }
+    // User-bound `copybackground` (live-resolved per object, but baked
+    // into composition planning): collect its names the same way so a
+    // toggle bumps `render_epoch` and replans.
+    for (_, (raw_value, _)) in raw_object_copybackground {
+        collect_raw_bound_user_names(raw_value, &mut keys, 0);
     }
     let mut add = |name: Option<&str>| {
         if let Some(n) = name {
@@ -5003,6 +5177,9 @@ mod round2_tests {
             raw_object_bounds: HashMap::new(),
             raw_object_string_bounds: HashMap::new(),
             raw_object_sound_bounds: HashMap::new(),
+            sound_schema_values: Vec::new(),
+            general_schema_colors: (None, None),
+            raw_object_copybackground: HashMap::new(),
             any_object_has_script: false,
             attachment_rigs: vec![PuppetAttachmentRig {
                 skeleton,

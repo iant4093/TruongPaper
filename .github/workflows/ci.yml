@@ -173,8 +173,25 @@ jobs:
           signed=0
           if [ "$GITHUB_EVENT_NAME" != "pull_request" ]; then signed=1; fi
           if [ "$RUNNER_OS" = "macOS" ]; then
-            cp "$b"/dmg/*.dmg release-assets/TruongPaper-macOS.dmg
+            # Round-42 #100: the DMG PAYLOAD itself must be non-empty
+            # (`-s`, not just present): a zero-byte .dmg (truncated
+            # bundle output) collected here would surface only as a
+            # broken download after publish. Exactly-one match, like
+            # the Windows installer below.
+            dmgs=("$b"/dmg/*.dmg)
+            if [ "${#dmgs[@]}" -ne 1 ] || [ ! -s "${dmgs[0]}" ]; then
+              echo "::error::Expected exactly one non-empty macOS installer matching $b/dmg/*.dmg, found ${#dmgs[@]} (${dmgs[*]}); refusing to collect a missing, empty, or arbitrary DMG."
+              exit 1
+            fi
+            cp "${dmgs[0]}" release-assets/TruongPaper-macOS.dmg
             if [ -s "$b/macos/TruongPaper.app.tar.gz.sig" ]; then
+              # Round-42 #100: the updater ARCHIVE payload gets the same
+              # `-s` check as its signature — a signed-but-empty tar.gz
+              # must fail here, not at manifest composition.
+              if [ ! -s "$b/macos/TruongPaper.app.tar.gz" ]; then
+                echo "::error::Signed macOS build produced no (or an empty) updater archive ($b/macos/TruongPaper.app.tar.gz missing/empty); refusing to collect an empty payload."
+                exit 1
+              fi
               cp "$b/macos/TruongPaper.app.tar.gz" release-assets/TruongPaper-macOS.app.tar.gz
               cp "$b/macos/TruongPaper.app.tar.gz.sig" release-assets/TruongPaper-macOS.app.tar.gz.sig
             elif [ "$signed" = "1" ]; then
@@ -191,6 +208,14 @@ jobs:
               exit 1
             fi
             setup="${installers[0]}"
+            # Round-42 #100: the .exe PAYLOAD itself must be non-empty
+            # (`-s`): the exactly-one check above accepts a zero-byte
+            # setup.exe (truncated bundling) that would publish as a
+            # broken download.
+            if [ ! -s "$setup" ]; then
+              echo "::error::Windows installer $setup is empty (zero-byte payload); refusing to collect it."
+              exit 1
+            fi
             cp "$setup" release-assets/TruongPaper-Windows-Setup.exe
             if [ -s "$setup.sig" ]; then
               cp "$setup.sig" release-assets/TruongPaper-Windows-Setup.exe.sig
@@ -245,10 +270,29 @@ jobs:
           # "Maintenance release" instead of the real changelog.
           base=$(node -p "require('./src-tauri/tauri.conf.json').version.split('.').slice(0,2).join('.')")
           version="${base}.${GITHUB_RUN_NUMBER}"
-          prev=$(git describe --tags --abbrev=0 --match 'v*' --exclude "v${version}" HEAD 2>/dev/null || true)
+          # Round-42 #100: distinguish a GENUINE git failure from the
+          # first-release case (no previous v* tag exists yet, where an
+          # empty prev is correct). When other v* tags DO exist, a
+          # failing describe hard-fails instead of silently publishing
+          # notes over the wrong range (full history / "Built from").
+          if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+            echo "::error::git rev-parse failed in the release checkout; cannot determine the previous release tag."
+            exit 1
+          fi
+          if ! prev=$(git describe --tags --abbrev=0 --match 'v*' --exclude "v${version}" HEAD 2>/dev/null); then
+            if git tag -l 'v*' | grep -qxv "v${version}"; then
+              echo "::error::git describe failed although other v* tags exist; refusing to publish release notes without a previous-release range."
+              exit 1
+            fi
+            prev=""
+          fi
           range="${prev:+$prev..}HEAD"
           # Capture git output first so a genuine git failure fails the job;
           # grep exit 1 (no kept lines) is the only tolerated non-zero there.
+          # Round-42 #100: the `-n 60` cap below bounds the notes to the
+          # most recent 60 non-merge commits — README's "since the
+          # previous release" is qualified by this cap (noted in the
+          # release body when the cap actually truncates).
           if ! git log "$range" --no-merges --pretty='- %s' -n 60 > release-notes.raw.txt; then
             echo "::error::git log failed for range $range"
             exit 1
@@ -265,6 +309,10 @@ jobs:
             echo
             cat release-notes.txt
             echo
+            if [ "$(wc -l < release-notes.raw.txt)" -ge 60 ]; then
+              echo "_Release notes are capped at the most recent 60 commits; see the full changelog below._"
+              echo
+            fi
             if [ -n "$prev" ]; then
               echo "**Full changelog:** https://github.com/${GITHUB_REPOSITORY}/compare/${prev}...${GITHUB_SHA::7}"
             else

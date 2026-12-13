@@ -62,6 +62,55 @@ describe('parseImportLink classification', () => {
       expect(parseImportLink(input)).toBeNull();
     }
   );
+
+  it('round-42 #96: steam:// nesting/depth parity — single openurl wrapper resolves, nested steam:// wrappers are refused by the guard', () => {
+    const id = '2841928371';
+    // One openurl layer wrapping an https filedetails URL resolves.
+    expect(parseImportLink(`steam://openurl/https://steamcommunity.com/sharedfiles/filedetails/?id=${id}`))
+      .toEqual({ kind: 'steam_workshop', workshopId: id });
+    // One openurl layer wrapping a CommunityFilePage steam:// URL is
+    // refused BY THE WORKSHOP PARSER (nested-steam guard: rest starts
+    // with steam://) — then the album parser sees the terminal digits
+    // segment as a bare slug (the workshop guard only blocks terminal
+    // filedetails/communityfilepage segments). Pin the fallthrough so a
+    // guard change here is a deliberate decision, not an accident.
+    expect(parseImportLink(`steam://openurl/steam://url/CommunityFilePage/${id}`))
+      .toEqual({ kind: 'photo_album', albumSlug: id });
+    // Double-wrapped openurl (openurl inside openurl) around an https
+    // filedetails URL: refused by the same guard, and the terminal
+    // filedetails segment trips the workshop-path guard → null outright.
+    expect(parseImportLink(`steam://openurl/steam://openurl/https://steamcommunity.com/sharedfiles/filedetails/?id=${id}`)).toBeNull();
+    // Plain steam://url/CommunityFilePage (no wrapper) still resolves; an
+    // extra trailing segment after the id falls through to the album
+    // parser (backend-accepted album form — the segment IS the slug).
+    expect(parseImportLink(`steam://url/CommunityFilePage/${id}`)).toEqual({ kind: 'steam_workshop', workshopId: id });
+    expect(parseImportLink(`steam://url/CommunityFilePage/${id}/extra`)).toEqual({ kind: 'photo_album', albumSlug: 'extra' });
+  });
+
+  it('round-42 #96: slug shape parity — 256-char cap boundary, hyphen rules, and the literal "album" rejection (incl. /ALBUM/)', () => {
+    // Cap: exactly 256 chars accepted, 257 rejected.
+    const slug256 = 'a'.repeat(256);
+    expect(parseImportLink(slug256)).toEqual({ kind: 'photo_album', albumSlug: slug256 });
+    expect(parseImportLink('a'.repeat(257))).toBeNull();
+    expect(parseImportLink(`https://iantruongphotography.com/album/${'b'.repeat(256)}`))
+      .toEqual({ kind: 'photo_album', albumSlug: 'b'.repeat(256) });
+    expect(parseImportLink(`https://iantruongphotography.com/album/${'b'.repeat(257)}`)).toBeNull();
+    // Hyphen shape: leading / trailing / consecutive hyphens reject.
+    expect(parseImportLink('-abc')).toBeNull();
+    expect(parseImportLink('abc-')).toBeNull();
+    expect(parseImportLink('a--b')).toBeNull();
+    expect(parseImportLink('a-b-c')).toEqual({ kind: 'photo_album', albumSlug: 'a-b-c' });
+    // The literal slug "album" rejects (bare, URL-terminal, and the
+    // uppercase-marker form whose tail IS the literal).
+    expect(parseImportLink('album')).toBeNull();
+    expect(parseImportLink('ALBUM')).toBeNull();
+    expect(parseImportLink('https://iantruongphotography.com/album/')).toBeNull();
+    expect(parseImportLink('/album')).toBeNull();
+    // …while an uppercase MARKER with a real slug resolves (ASCII-folded
+    // marker search, slug lowercased).
+    expect(parseImportLink('https://iantruongphotography.com/ALBUM/Cape-Horn-11-7'))
+      .toEqual({ kind: 'photo_album', albumSlug: 'cape-horn-11-7' });
+  });
 });
 
 /** A realistic DataTransfer shape, as a browser delivers one: getData
@@ -503,5 +552,22 @@ describe('<WorkshopImport />', () => {
       query: { search: albumUrl, sort: 'trending', page: 1, days: 7, tags: [] },
     });
     expect(useAppStore.getState().inspectedWorkshop).toBeNull();
+  });
+
+  it('round-42 #96: addAlbum REJECTION in Photography — backend error surfaces as the album message, savedAlbums unchanged, typed slug retained', async () => {
+    invokeMock.mockImplementation(async (cmd: string) =>
+      cmd === 'photo_list_albums' ? [] : cmd === 'photo_add_album'
+        ? (() => { throw new Error('album not found42'); })()
+        : null);
+    render(<PhotosApiView />);
+    const input = screen.getByRole('textbox', { name: 'Ian Truong Photography album link or slug' });
+    await pasteInto(input as HTMLInputElement, 'missing-album-42');
+    await act(async () => { fireEvent.submit(input.closest('form')!); });
+    // The invoke carried the parsed slug; its rejection lands inline.
+    expect(invokeMock).toHaveBeenCalledWith('photo_add_album', { urlOrSlug: 'missing-album-42', displayName: undefined });
+    await screen.findByText('album not found42');
+    expect(useAppStore.getState().savedAlbums).toEqual([]);
+    // Input retained for a corrected retry (clear runs only on success).
+    expect((input as HTMLInputElement).value).toBe('missing-album-42');
   });
 });

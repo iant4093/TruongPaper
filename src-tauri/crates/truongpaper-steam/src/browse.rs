@@ -2277,13 +2277,17 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                 }
                 "hr" => {
                     // In-select `hr` (spec: the token pops through the
-                    // open select and is then handled): close the
-                    // SELECT only. The generic P_CLOSER arm below would
-                    // close a `p` BELOW the select, truncating through
-                    // the select (and everything between) — the select
-                    // stays open here and the `p` underneath survives.
+                    // open select and is then reprocessed in-body):
+                    // pop the SELECT first, then run the in-body `hr`
+                    // rule — closing a `p` below the select when one
+                    // is in button scope there. Popping the select
+                    // first keeps the `p` close from truncating
+                    // through it; the scope check inside the `p` close
+                    // still permits a stop above that `p`.
                     if stack.seg_has(depth, "select") {
-                        foreign_html_close_in_segment(stack, depth, "select");
+                        if foreign_html_close_in_segment(stack, depth, "select") {
+                            foreign_html_close_in_segment(stack, depth, "p");
+                        }
                     } else {
                         foreign_html_close_in_segment(stack, depth, "p");
                     }
@@ -2863,12 +2867,14 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                     }
                 }
                 "hr" => {
-                    // In-select `hr`: close the SELECT only (see the
-                    // foreign twin above) — never run the generic
-                    // P_CLOSER arm, whose `p` close truncates through
-                    // the select to a `p` below it.
+                    // In-select `hr` (see the foreign twin above): pop
+                    // the SELECT first, then reprocess as an in-body
+                    // `hr`, closing a `p` below the select when one
+                    // is in button scope there.
                     if counts.rposition_from("select", base).is_some() {
-                        html_ancestor_close_in(stack, counts, seqs, base, "select");
+                        if html_ancestor_close_in(stack, counts, seqs, base, "select") {
+                            html_ancestor_close_in(stack, counts, seqs, base, "p");
+                        }
                     } else {
                         html_ancestor_close_in(stack, counts, seqs, base, "p");
                     }
@@ -4187,6 +4193,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                                 let eff_name: &str =
                                                     if tname == "image" { "img" } else { &tname };
                                                 if !VOID_HTML_TAGS.contains(&eff_name)
+                                                    && !matches!(eff_name, "html" | "body" | "head")
                                                     && (!self_closing || solidus_ignored)
                                                 {
                                                     ancestry_seq += 1;
@@ -4314,9 +4321,33 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                         // (`input`/`keygen`/`textarea` pop
                                         // the select in the auto-close below
                                         // and are then processed).
-                                        let in_select_ignored = html_ancestor_counts
+                                        // Template boundary in ancestry
+                                        // seqs (mirrors the end-tag twin):
+                                        // depth-0 foreign entries at/below
+                                        // it were opened outside this
+                                        // template and are not auto-close
+                                        // targets from inside.
+                                        let mut boundary_seq = template_open_seq;
+                                        if anc_base > 0 {
+                                            boundary_seq =
+                                                boundary_seq.max(html_ancestor_seqs[anc_base - 1]);
+                                        }
+                                        if let Some(TemplateMarker::Foreign(mpos)) =
+                                            template_marker_stack.last()
+                                        {
+                                            if let Some(&s) = foreign_html_stack.seqs.get(*mpos) {
+                                                boundary_seq = boundary_seq.max(s);
+                                            }
+                                        }
+                                        let depth0_in_select = foreign_html_stack
+                                            .segment_rposition(0, "select")
+                                            .is_some_and(|pos| {
+                                                foreign_html_stack.seq_at(pos) > boundary_seq
+                                            });
+                                        let in_select_ignored = (html_ancestor_counts
                                             .rposition_from("select", anc_base)
                                             .is_some()
+                                            || depth0_in_select)
                                             && !matches!(
                                                 eff_name,
                                                 "html"
@@ -4330,7 +4361,47 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                                     | "keygen"
                                                     | "select"
                                             );
+                                        // Depth-0 foreign auto-close
+                                        // targets for this token, bounded
+                                        // by the template boundary (a
+                                        // block/heading/list/button start
+                                        // closes `p` in the depth-0
+                                        // segment; the select-popping
+                                        // starters close its `select`).
+                                        let depth0_targets: &[&str] = match eff_name {
+                                            "li" => &["p", "li"],
+                                            "dd" | "dt" => &["p", "dd", "dt"],
+                                            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                                                &["p", "h1", "h2", "h3", "h4", "h5", "h6"]
+                                            }
+                                            "button" => &["button", "p"],
+                                            "a" => &["a"],
+                                            "option" => &["option"],
+                                            "optgroup" => &["option", "optgroup"],
+                                            "form" => &["form"],
+                                            "select" | "input" | "keygen" | "textarea" => {
+                                                &["select"]
+                                            }
+                                            "hr" => &["select", "p"],
+                                            _ => &["p"],
+                                        };
+                                        let depth0_has_target = depth0_targets
+                                            .iter()
+                                            .filter_map(|t| {
+                                                foreign_html_stack.segment_rposition(0, t)
+                                            })
+                                            .any(|pos| {
+                                                foreign_html_stack.seq_at(pos) > boundary_seq
+                                            });
+                                        let depth0_ok = in_select_ignored
+                                            || !depth0_has_target
+                                            || foreign_html_auto_close(
+                                                &mut foreign_html_stack,
+                                                0,
+                                                eff_name,
+                                            );
                                         let should_push = !in_select_ignored
+                                            && depth0_ok
                                             && html_ancestor_auto_close(
                                                 &mut html_ancestor_stack,
                                                 &mut html_ancestor_counts,
@@ -4338,7 +4409,10 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                                 anc_base,
                                                 eff_name,
                                             );
-                                        if should_push && !VOID_HTML_TAGS.contains(&eff_name) {
+                                        if should_push
+                                            && !VOID_HTML_TAGS.contains(&eff_name)
+                                            && !matches!(eff_name, "html" | "body" | "head")
+                                        {
                                             html_ancestor_push(
                                                 &mut html_ancestor_stack,
                                                 &mut html_ancestor_counts,
@@ -4587,14 +4661,39 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                         // erase a later blocker.
                                         let anc_base =
                                             template_html_base.min(html_ancestor_stack.len());
+                                        // Ancestry-seq boundary of the
+                                        // innermost template contents:
+                                        // depth-0 foreign entries at/below
+                                        // it were opened outside this
+                                        // template and are not closable
+                                        // from inside (mirrors `anc_base`
+                                        // for the ordinary stack).
+                                        let mut boundary_seq = template_open_seq;
+                                        if anc_base > 0 {
+                                            boundary_seq =
+                                                boundary_seq.max(html_ancestor_seqs[anc_base - 1]);
+                                        }
+                                        if let Some(TemplateMarker::Foreign(mpos)) =
+                                            template_marker_stack.last()
+                                        {
+                                            if let Some(&s) = foreign_html_stack.seqs.get(*mpos) {
+                                                boundary_seq = boundary_seq.max(s);
+                                            }
+                                        }
+                                        let depth0_select_open = foreign_html_stack
+                                            .segment_rposition(0, "select")
+                                            .is_some_and(|pos| {
+                                                foreign_html_stack.seq_at(pos) > boundary_seq
+                                            });
                                         // In-select mode inside the
                                         // template (mirror of the main
                                         // scanner): select-content end
                                         // tags only while a `select`
                                         // opened inside this template is open.
-                                        if html_ancestor_counts
+                                        if (html_ancestor_counts
                                             .rposition_from("select", anc_base)
                                             .is_some()
+                                            || depth0_select_open)
                                             && !matches!(
                                                 tname.as_str(),
                                                 "option" | "optgroup" | "select" | "script"
@@ -4606,14 +4705,109 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                             // in-select, like the main
                                             // scanner's ordinary gate).
                                         } else {
-                                            handle_ordinary_html_end_tag(
-                                                &mut html_ancestor_stack,
-                                                &mut html_ancestor_counts,
-                                                &mut html_ancestor_seqs,
-                                                anc_base,
-                                                &tname,
-                                                &SPECIAL_HTML_TAGS,
+                                            // Depth-0 foreign consult
+                                            // (mirror of the main
+                                            // scanner): entries opened
+                                            // inside this template in
+                                            // the foreign stack at depth
+                                            // 0 handle the pop in their
+                                            // segment; nearest-by-seq
+                                            // wins, bounded by the
+                                            // template boundary, with
+                                            // ordinary descendants of
+                                            // the target truncated.
+                                            let is_heading = matches!(
+                                                tname.as_str(),
+                                                "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
                                             );
+                                            let d0_pos = (if is_heading {
+                                                ["h1", "h2", "h3", "h4", "h5", "h6"]
+                                                    .iter()
+                                                    .filter_map(|h| {
+                                                        foreign_html_stack.segment_rposition(0, h)
+                                                    })
+                                                    .max()
+                                            } else {
+                                                foreign_html_stack.segment_rposition(0, &tname)
+                                            })
+                                            .filter(|&pos| {
+                                                foreign_html_stack.seq_at(pos) > boundary_seq
+                                            });
+                                            let ord_pos = if is_heading {
+                                                ["h1", "h2", "h3", "h4", "h5", "h6"]
+                                                    .iter()
+                                                    .filter_map(|h| {
+                                                        html_ancestor_counts
+                                                            .rposition_from(h, anc_base)
+                                                    })
+                                                    .max()
+                                            } else {
+                                                html_ancestor_counts
+                                                    .rposition_from(&tname, anc_base)
+                                            };
+                                            let ord_nearer = matches!(
+                                                (d0_pos, ord_pos),
+                                                (Some(d), Some(o))
+                                                    if html_ancestor_seqs[o]
+                                                        > foreign_html_stack.seq_at(d)
+                                            );
+                                            let mut handled_depth0 = false;
+                                            if !ord_nearer {
+                                                if let Some(dpos) = d0_pos {
+                                                    handled_depth0 = true;
+                                                    let target_seq =
+                                                        foreign_html_stack.seq_at(dpos);
+                                                    let cross_blocked = scope_stop_tags_for(&tname)
+                                                        .iter()
+                                                        .any(|stop| {
+                                                            html_ancestor_counts
+                                                                .rposition_from(stop, anc_base)
+                                                                .is_some_and(|spos| {
+                                                                    html_ancestor_seqs[spos]
+                                                                        > target_seq
+                                                                })
+                                                        });
+                                                    if !cross_blocked {
+                                                        let matched = handle_foreign_html_end_tag(
+                                                            &mut foreign_html_stack,
+                                                            0,
+                                                            &tname,
+                                                            &SPECIAL_HTML_TAGS,
+                                                        );
+                                                        if matched && tname != "form" {
+                                                            let keep = anc_base.max(
+                                                                html_ancestor_seqs.partition_point(
+                                                                    |&s| s < target_seq,
+                                                                ),
+                                                            );
+                                                            html_ancestor_truncate(
+                                                                &mut html_ancestor_stack,
+                                                                &mut html_ancestor_counts,
+                                                                &mut html_ancestor_seqs,
+                                                                keep,
+                                                            );
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            if !handled_depth0 {
+                                                let ord_blocked = ord_pos.is_some_and(|opos| {
+                                                    foreign_html_stack.has_scope_stop_seq_gt_for(
+                                                        &tname,
+                                                        html_ancestor_seqs[opos],
+                                                    )
+                                                });
+                                                if !ord_blocked {
+                                                    handle_ordinary_html_end_tag(
+                                                        &mut html_ancestor_stack,
+                                                        &mut html_ancestor_counts,
+                                                        &mut html_ancestor_seqs,
+                                                        anc_base,
+                                                        &tname,
+                                                        &SPECIAL_HTML_TAGS,
+                                                    );
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -5056,14 +5250,94 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                 // script ancestor would SPECIAL-block the
                                 // later `</select>`.
                             } else {
-                                handle_ordinary_html_end_tag(
-                                    &mut html_ancestor_stack,
-                                    &mut html_ancestor_counts,
-                                    &mut html_ancestor_seqs,
-                                    0,
-                                    &tag_name,
-                                    &SPECIAL_HTML_TAGS,
+                                // Depth-0 foreign entries (HTML elements
+                                // pushed after a breakout popped every
+                                // foreign root) are tracked in the
+                                // FOREIGN stack, not the ordinary one:
+                                // consult them here. The NEAREST match
+                                // by ancestry seq wins; a depth-0 match
+                                // handles the pop in its own segment
+                                // (its handler's scope/SPECIAL/select
+                                // verdicts consume the token), with
+                                // ordinary descendants of the target
+                                // truncated by seq. An ordinary match
+                                // likewise stays blocked by a depth-0
+                                // scope stop inserted after it.
+                                let is_heading = matches!(
+                                    tag_name.as_str(),
+                                    "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
                                 );
+                                let d0_pos = if is_heading {
+                                    ["h1", "h2", "h3", "h4", "h5", "h6"]
+                                        .iter()
+                                        .filter_map(|h| foreign_html_stack.segment_rposition(0, h))
+                                        .max()
+                                } else {
+                                    foreign_html_stack.segment_rposition(0, &tag_name)
+                                };
+                                let ord_pos = if is_heading {
+                                    ["h1", "h2", "h3", "h4", "h5", "h6"]
+                                        .iter()
+                                        .filter_map(|h| html_ancestor_counts.rposition(h))
+                                        .max()
+                                } else {
+                                    html_ancestor_counts.rposition(&tag_name)
+                                };
+                                let ord_nearer = matches!(
+                                    (d0_pos, ord_pos),
+                                    (Some(d), Some(o))
+                                        if html_ancestor_seqs[o]
+                                            > foreign_html_stack.seq_at(d)
+                                );
+                                let mut handled_depth0 = false;
+                                if !ord_nearer {
+                                    if let Some(dpos) = d0_pos {
+                                        handled_depth0 = true;
+                                        let target_seq = foreign_html_stack.seq_at(dpos);
+                                        let cross_blocked =
+                                            scope_stop_tags_for(&tag_name).iter().any(|stop| {
+                                                html_ancestor_counts.rposition(stop).is_some_and(
+                                                    |spos| html_ancestor_seqs[spos] > target_seq,
+                                                )
+                                            });
+                                        if !cross_blocked {
+                                            let matched = handle_foreign_html_end_tag(
+                                                &mut foreign_html_stack,
+                                                0,
+                                                &tag_name,
+                                                &SPECIAL_HTML_TAGS,
+                                            );
+                                            if matched && tag_name != "form" {
+                                                let keep = html_ancestor_seqs
+                                                    .partition_point(|&s| s < target_seq);
+                                                html_ancestor_truncate(
+                                                    &mut html_ancestor_stack,
+                                                    &mut html_ancestor_counts,
+                                                    &mut html_ancestor_seqs,
+                                                    keep,
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                                if !handled_depth0 {
+                                    let ord_blocked = ord_pos.is_some_and(|opos| {
+                                        foreign_html_stack.has_scope_stop_seq_gt_for(
+                                            &tag_name,
+                                            html_ancestor_seqs[opos],
+                                        )
+                                    });
+                                    if !ord_blocked {
+                                        handle_ordinary_html_end_tag(
+                                            &mut html_ancestor_stack,
+                                            &mut html_ancestor_counts,
+                                            &mut html_ancestor_seqs,
+                                            0,
+                                            &tag_name,
+                                            &SPECIAL_HTML_TAGS,
+                                        );
+                                    }
+                                }
                             }
                         }
                     } else if (tag_name == "svg" || tag_name == "math")
@@ -5208,6 +5482,12 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                             );
                             if auto_ok
                                 && !VOID_HTML_TAGS.contains(&eff_name)
+                                // `html`/`body`/`head` starts never push
+                                // an entry (in-body they merge attrs /
+                                // are ignored): a phantom entry would
+                                // linger as a scope stop and pop-through
+                                // target for the rest of the scan.
+                                && !matches!(eff_name, "html" | "body" | "head")
                                 && (!self_closing || solidus_ignored)
                                 // Table-part starts are ignored outside a
                                 // table/template context (see the ordinary
@@ -5310,14 +5590,26 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                         if !ordinary_in_select_ignored {
                             // Start-tag auto-close (p/li/dd/dt/headings/…)
                             // runs even for voids (`hr` closes an open `p`);
-                            // only the push is void-gated.
-                            let should_push = html_ancestor_auto_close(
-                                &mut html_ancestor_stack,
-                                &mut html_ancestor_counts,
-                                &mut html_ancestor_seqs,
-                                0,
-                                eff_name,
-                            );
+                            // only the push is void-gated. Depth-0
+                            // foreign entries (above) sit at the top
+                            // of the combined open-element stack, so
+                            // their segment auto-close (p-closers,
+                            // li/dd/dt, headings, button, …) runs
+                            // FIRST; the ordinary stack's auto-close
+                            // then searches below them. A depth-0
+                            // verdict of `false` (second form, fresh
+                            // select popping an open one) ignores the
+                            // token outright.
+                            let depth0_ok =
+                                foreign_html_auto_close(&mut foreign_html_stack, 0, eff_name);
+                            let should_push = depth0_ok
+                                && html_ancestor_auto_close(
+                                    &mut html_ancestor_stack,
+                                    &mut html_ancestor_counts,
+                                    &mut html_ancestor_seqs,
+                                    0,
+                                    eff_name,
+                                );
                             // Table-part starts are ignored outside a
                             // table/template context: with no table/template
                             // open in either HTML stack (and no template
@@ -5331,6 +5623,10 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                             if should_push
                                 && !table_part_ignored
                                 && !VOID_HTML_TAGS.contains(&eff_name)
+                                // `html`/`body`/`head` starts never push
+                                // (see the foreign twin above): no
+                                // phantom scope-stop/target entries.
+                                && !matches!(eff_name, "html" | "body" | "head")
                             {
                                 html_ancestor_push(
                                     &mut html_ancestor_stack,

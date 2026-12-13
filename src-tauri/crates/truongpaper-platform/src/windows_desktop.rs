@@ -168,10 +168,18 @@ fn assign_monitor_ids(
 /// from a fresh query. Used for poll payloads: they must not carry ids
 /// resolved from the pre-change cache (the snapshot was enumerated before
 /// the invalidation that used to follow it).
-fn refresh_monitor_ids(monitors: &mut [Win32MonitorDesc]) {
+///
+/// Returns whether the fresh identity query succeeded (round-42): on
+/// failure `display_identities` falls back to the previous cache (here:
+/// empty, since the cache was just invalidated — ids fall back to the
+/// volatile GDI names), and the caller must not treat the refreshed list
+/// as a complete fresh topology (its `enumeration_complete` flag predates
+/// the refresh and says nothing about the identity leg).
+fn refresh_monitor_ids(monitors: &mut [Win32MonitorDesc]) -> bool {
     crate::display_identity::invalidate_display_identities();
-    let identities = crate::display_identity::display_identities();
+    let (identities, fresh) = crate::display_identity::display_identities_with_status();
     assign_monitor_ids(monitors, &identities);
+    fresh
 }
 
 /// Finds `Progman` / `SHELLDLL_DefView` / `WorkerW` and detects the 24H2 raised layered desktop.
@@ -230,6 +238,36 @@ pub(crate) fn cached_desktop_handle_matches(
     expected_class: &str,
 ) -> bool {
     !cached.0.is_null() && hwnd == cached && window_class_is(hwnd, expected_class)
+}
+
+/// Whether every handle in `desktop` is still the live desktop window
+/// it was captured as (round-42): each cached handle must still carry
+/// its expected class via [`cached_desktop_handle_matches`], so a
+/// handle recycled by a restarted Explorer (same HWND value, different
+/// window) fails instead of being trusted as the desktop. Used to
+/// re-verify a handle set before an attach reports success and before
+/// [`keep_over_monitor`] forwards it.
+fn desktop_handles_still_live(desktop: &DesktopHandles) -> bool {
+    cached_desktop_handle_matches(desktop.progman, desktop.progman, "Progman")
+        && cached_desktop_handle_matches(desktop.worker_w, desktop.worker_w, "WorkerW")
+        && (!desktop.is_raised_layered_desktop
+            || cached_desktop_handle_matches(
+                desktop.shell_dll_defview,
+                desktop.shell_dll_defview,
+                "SHELLDLL_DefView",
+            ))
+}
+
+/// One span (`right - left` / `bottom - top`) of a foreign `RECT`
+/// without `i32` subtraction (round-42, mirroring `application.rs`'s
+/// `i64` widening): an extreme rect (`left == i32::MIN`,
+/// `right == i32::MAX`) overflows `i32`, panicking in debug builds and
+/// wrapping to a bogus negative size in release. The span is computed
+/// in `i64` and clamped to the `i32` range for the `SetWindowPos`
+/// callers; in-range values (every real monitor/window rect) are
+/// unchanged, and any genuinely positive span stays positive.
+fn saturating_rect_span(start: i32, end: i32) -> i32 {
+    (i64::from(end) - i64::from(start)).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
 }
 
 fn desktop_handles_valid(handles: &DesktopHandles) -> bool {
@@ -638,8 +676,8 @@ pub unsafe fn attach_hwnd_to_desktop(
     if !IsWindow(Some(hwnd)).as_bool() {
         return false;
     }
-    let width = monitor_bounds.right - monitor_bounds.left;
-    let height = monitor_bounds.bottom - monitor_bounds.top;
+    let width = saturating_rect_span(monitor_bounds.left, monitor_bounds.right);
+    let height = saturating_rect_span(monitor_bounds.top, monitor_bounds.bottom);
     if width <= 0 || height <= 0 {
         return false;
     }
@@ -714,8 +752,8 @@ pub unsafe fn attach_hwnd_to_desktop(
         };
         SetWindowLongPtrW(hwnd, GWL_STYLE, orig_style);
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, orig_ex_style);
-        let w = orig_rect.right - orig_rect.left;
-        let h = orig_rect.bottom - orig_rect.top;
+        let w = saturating_rect_span(orig_rect.left, orig_rect.right);
+        let h = saturating_rect_span(orig_rect.top, orig_rect.bottom);
         if w > 0 && h > 0 {
             let insert_after = orig_prev_sibling.unwrap_or(HWND_TOP);
             let _ = SetWindowPos(
@@ -819,7 +857,13 @@ pub unsafe fn attach_hwnd_to_desktop(
         order_ok = raised_order_ok(desktop.shell_dll_defview, hwnd, desktop.worker_w);
         let parent_ok = true_window_parent(hwnd) == Some(desktop.progman);
         let ex_ok = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_LAYERED.0 != 0;
-        if !parent_ok || !ex_ok || !order_ok {
+        // Success verify (round-42): the forwarded handle set must still
+        // be the live desktop (Explorer may have restarted/recycled it
+        // during the moves above) — reporting success against a dead or
+        // recycled Progman/WorkerW/DefView would strand the window under
+        // a stale generation believed attached.
+        let handles_live = desktop_handles_still_live(desktop);
+        if !parent_ok || !ex_ok || !order_ok || !handles_live {
             return fail(hwnd);
         }
     } else {
@@ -846,6 +890,12 @@ pub unsafe fn attach_hwnd_to_desktop(
         if true_window_parent(hwnd) != Some(desktop.worker_w) {
             return fail(hwnd);
         }
+        // Success verify (round-42, classic leg): as on the raised
+        // branch, the forwarded handles must still be the live desktop
+        // at the moment success is reported.
+        if !desktop_handles_still_live(desktop) {
+            return fail(hwnd);
+        }
     }
 
     true
@@ -859,7 +909,15 @@ pub unsafe fn attach_hwnd_to_desktop(
 /// the strip it left. Returns whether the window was moved.
 ///
 /// # Safety
-/// `hwnd` must be a window owned by this process.
+/// `hwnd` must be a window owned by this process. When `desktop` is
+/// `Some`, it must come from a *current* [`setup_desktop_layer`] call
+/// (the current Explorer generation): the handles are forwarded to
+/// [`attach_hwnd_to_desktop`] on drift, and a stale set whose HWND
+/// values Explorer has since recycled would re-attach the window under
+/// an unrelated window. The forwarded handles are revalidated below
+/// (round-42) before that forward; a set that no longer validates is
+/// not forwarded (returns `false`, no move) so the caller re-runs
+/// `setup_desktop_layer` and retries with the current generation.
 pub unsafe fn keep_over_monitor(
     hwnd: HWND,
     desktop: Option<&DesktopHandles>,
@@ -887,6 +945,19 @@ pub unsafe fn keep_over_monitor(
             true
         };
         if parent_ok && rect_ok && layered_ok && order_ok {
+            return false;
+        }
+        // Revalidate the forwarded handles (round-42): Explorer may have
+        // restarted since they were captured, recycling the HWND values
+        // into unrelated windows. Forwarding a stale set would attach
+        // under (or roll back against) the wrong generation; refuse the
+        // move instead so the caller fetches a current set and retries.
+        if !desktop_handles_valid(desktop) {
+            tracing::warn!(
+                "keep_over_monitor: forwarded desktop handles failed \
+                 revalidation; not re-attaching (caller should refresh \
+                 via setup_desktop_layer)"
+            );
             return false;
         }
         return attach_hwnd_to_desktop(hwnd, desktop, monitor_bounds);
@@ -919,8 +990,8 @@ pub unsafe fn keep_over_monitor(
         None,
         pts[0].x,
         pts[0].y,
-        monitor_bounds.right - monitor_bounds.left,
-        monitor_bounds.bottom - monitor_bounds.top,
+        saturating_rect_span(monitor_bounds.left, monitor_bounds.right),
+        saturating_rect_span(monitor_bounds.top, monitor_bounds.bottom),
         SWP_NOZORDER | SWP_NOACTIVATE,
     )
     .is_ok()
@@ -1424,8 +1495,21 @@ fn spawn_desktop_lifecycle_watcher_impl(
                                 // the refreshed list so the baseline and
                                 // the payload are the same generation.
                                 let mut monitors = monitors;
-                                refresh_monitor_ids(&mut monitors);
-                                let fingerprint = topology_fingerprint(&monitors);
+                                let identities_fresh = refresh_monitor_ids(&mut monitors);
+                                // Fresh enumeration result for the
+                                // post-refresh completeness recheck
+                                // (round-42): the pre-refresh
+                                // `enumeration_complete` predates the
+                                // identity refresh above, so gating on it
+                                // alone treated a failed identity query
+                                // (stale/empty fallback ids) as complete.
+                                // Re-enumerate now (its ids resolve from
+                                // the cache the refresh just populated)
+                                // and require BOTH fresh legs: the new
+                                // enumeration complete AND the identity
+                                // query itself successful.
+                                let (monitors, fingerprint, fresh_complete) =
+                                    monitor_topology_snapshot();
                                 // Recheck completeness/inequality on the
                                 // recomputed fingerprint before storing or
                                 // sending: the refresh/recompute above is a
@@ -1435,8 +1519,10 @@ fn spawn_desktop_lifecycle_watcher_impl(
                                 // incomplete or no longer differs from the
                                 // baseline. A failed recheck simply leaves
                                 // the baseline untouched for the next poll.
-                                if fingerprint_complete(&fingerprint, enumeration_complete)
-                                    && fingerprint != last_fingerprint
+                                if fingerprint_complete(
+                                    &fingerprint,
+                                    fresh_complete && identities_fresh,
+                                ) && fingerprint != last_fingerprint
                                 {
                                     last_fingerprint = fingerprint.clone();
                                     *TOPOLOGY_BASELINE.lock() = Some(fingerprint);

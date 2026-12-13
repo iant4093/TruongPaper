@@ -41,6 +41,9 @@ pub struct AppState {
     pub steam: Arc<SteamSession>,
     /// Parsed `project.json` cache behind `library_list_wallpapers`.
     pub library: Arc<crate::commands::library::LibraryCache>,
+    /// Workshop filesystem watcher handle (host agent spawns into this
+    /// slot); dropping the token stops and joins the watcher thread.
+    pub workshop_watcher_token: Option<truongpaper_steam::WorkshopWatcherToken>,
 }
 
 impl AppState {
@@ -62,6 +65,7 @@ impl AppState {
             host,
             steam,
             library: Arc::default(),
+            workshop_watcher_token: None,
         }
     }
 

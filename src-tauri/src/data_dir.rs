@@ -296,13 +296,22 @@ fn lexical_normalize_dir(value: &str) -> String {
             (r"\\".to_string(), after, 2)
         } else if trimmed.len() >= 2 && trimmed.as_bytes()[1] == b':' {
             let (drive, after) = trimmed.split_at(2);
-            (format!("{drive}\\"), after, 0)
+            // Drive-relative `C:foo` must not be absolutized to `C:\foo`:
+            // preserve the drive-relative segment form (`C:` with no
+            // separator) so `..` handling below keeps it relative (it
+            // resolves against the process current directory's drive, not
+            // the root). Only `C:\...` is absolute.
+            if after.starts_with('\\') {
+                (format!("{drive}\\"), after, 0)
+            } else {
+                (drive.to_string(), after, 0)
+            }
         } else if trimmed.starts_with('\\') {
             ("\\".to_string(), trimmed, 0)
         } else {
             (String::new(), trimmed, 0)
         };
-    let absolute = !prefix.is_empty();
+    let absolute = prefix.ends_with('\\');
     let mut components: Vec<&str> = Vec::new();
     for part in rest.split('\\') {
         match part {
@@ -337,8 +346,15 @@ fn uncollapsed_dir_key(value: &str) -> String {
     let (prefix, rest): (String, &str) = if trimmed.starts_with(r"\\") {
         (r"\\".to_string(), &trimmed[2..])
     } else if trimmed.len() >= 2 && trimmed.as_bytes()[1] == b':' {
+        // Drive-relative `C:foo` keeps its segment form (see
+        // `lexical_normalize_dir`): no separator is synthesized after
+        // the drive, so the key never absolutizes it to `C:\foo`.
         let (drive, after) = trimmed.split_at(2);
-        (format!("{drive}\\"), after)
+        if after.starts_with('\\') {
+            (format!("{drive}\\"), after)
+        } else {
+            (drive.to_string(), after)
+        }
     } else if trimmed.starts_with('\\') {
         ("\\".to_string(), trimmed)
     } else {
@@ -954,10 +970,28 @@ fn marker_suffix_after_rewrite(
     // tail: verbatim is this suffix's canonical form — lexically
     // normalizing it would collapse `link\..` to the new root and
     // strand the marker away from the folder it names.
-    if moved_link_old_prefix_len(suffix, new_variants, link_rels).is_some()
-        && moved_link_old_prefix_len(suffix, old_variants, link_rels).is_none()
+    let new_link_prefix_len = moved_link_old_prefix_len(suffix, new_variants, link_rels);
+    if let Some(prefix_len) = new_link_prefix_len
+        .filter(|_| moved_link_old_prefix_len(suffix, old_variants, link_rels).is_none())
     {
-        return suffix.to_string();
+        // Emit the normalized new-root prefix + the preserved tail
+        // (segment-joined from the detection-normalized segments),
+        // dropping junk separators/dots/verbatim prefixes from the
+        // prefix spelling: readers build their key from a plain
+        // `<new_root>\link\..\tail` join and would miss a verbatim
+        // suffix kept as-is. The tail segments themselves (including
+        // `..`) are preserved, never lexically collapsed.
+        let segments = detection_segments(suffix);
+        let tail = segments[prefix_len..].join("\\");
+        let new_normalized = lexical_normalize_dir(new_root);
+        let new_trimmed = new_normalized.trim_end_matches(['\\', '/']);
+        return if tail.is_empty() {
+            new_normalized
+        } else if new_trimmed.is_empty() {
+            format!("\\{tail}")
+        } else {
+            format!("{new_trimmed}\\{tail}")
+        };
     }
     let rewritten = rewrite_dir_prefix_expanded(suffix, old_variants, new_root, link_rels);
     if rewritten != suffix {
@@ -1947,10 +1981,45 @@ static PREMOVE_LINK_RELS: std::sync::LazyLock<
 /// restarted rewrite must still preserve `link\..\` tails from rels that
 /// no longer exist under the old root. Returns the snapshot it persisted.
 fn persist_premove_link_manifest(root: &Path, new_dir: &Path) -> std::io::Result<Vec<Vec<String>>> {
-    let rels: Vec<Vec<String>> = capture_interior_links(root)
-        .iter()
-        .filter_map(|(link, _)| link_rel_segments(root, link))
-        .collect();
+    // Crash-resume guard: a manifest left by the crashed attempt is the
+    // COMPLETE pre-move snapshot. Re-capturing now (some links already
+    // moved out of the old root) and overwriting it — or overwriting the
+    // in-process snapshot — would lose the moved links' rels. Keep the
+    // existing persisted snapshot (and any in-process snapshot) intact;
+    // the manifest is cleared only after a successful rewrite
+    // (`clear_marker`). Fresh moves (no manifest yet) capture below.
+    let manifest_path = new_dir.join(LINK_RELS_MANIFEST);
+    if std::fs::symlink_metadata(&manifest_path).is_ok_and(|meta| meta.is_file()) {
+        let existing = read_persisted_link_manifest(new_dir);
+        if let Ok(mut guard) = PREMOVE_LINK_RELS.lock() {
+            guard
+                .entry(root.display().to_string())
+                .or_insert_with(|| existing.clone());
+        }
+        return Ok(existing);
+    }
+    // Cap the collected snapshot at ~15 MiB of estimated serialized
+    // bytes (the reader refuses manifests over 16 MiB): a pathological
+    // tree of interior links must not force an unbounded allocation /
+    // manifest write before the move even starts.
+    const MAX_MANIFEST_ESTIMATE_BYTES: usize = 15 * 1024 * 1024;
+    let mut rels: Vec<Vec<String>> = Vec::new();
+    let mut estimated_bytes = 2usize;
+    for (link, _) in capture_interior_links(root) {
+        let Some(rel) = link_rel_segments(root, &link) else {
+            continue;
+        };
+        let rel_bytes: usize = rel
+            .iter()
+            .map(|seg| seg.len() + 3)
+            .sum::<usize>()
+            .saturating_add(4);
+        if estimated_bytes.saturating_add(rel_bytes) > MAX_MANIFEST_ESTIMATE_BYTES {
+            break;
+        }
+        estimated_bytes = estimated_bytes.saturating_add(rel_bytes);
+        rels.push(rel);
+    }
     if let Ok(mut guard) = PREMOVE_LINK_RELS.lock() {
         guard.insert(root.display().to_string(), rels.clone());
     }
@@ -2198,14 +2267,16 @@ fn move_contents(old_dir: &Path, new_dir: &Path, db_name: &str) -> std::io::Resu
             }
             continue;
         }
-        if let Err(err) = rename_entry_maybe_remap_link(&from, &to, old_dir, new_dir) {
+        if let Err(err) = rename_entry_maybe_remap_link(&from, &to, old_dir, new_dir, &mut done) {
             rollback(&done);
             return Err(std::io::Error::new(
                 err.kind(),
                 format!("{}: {err}", from.display()),
             ));
         }
-        done.push((from, to));
+        // `done` was already recorded inside the rename helper (before
+        // its link-remap failure paths), so rollback covers this entry
+        // on both success and error returns.
     }
     Ok(())
 }
@@ -2225,19 +2296,47 @@ fn rename_entry_maybe_remap_link(
     to: &Path,
     old_root: &Path,
     new_root: &Path,
+    done: &mut Vec<(PathBuf, PathBuf)>,
 ) -> std::io::Result<()> {
     // Capture the link target (and its dir-ness for Windows recreation)
     // BEFORE the rename replaces the path.
     let link_target: Option<(PathBuf, bool)> = match std::fs::symlink_metadata(from) {
         Ok(meta) if meta.file_type().is_symlink() => std::fs::read_link(from).ok().map(|target| {
-            let is_dir = std::fs::metadata(&target)
-                .map(|m| m.is_dir())
-                .unwrap_or(false);
+            #[allow(unused_mut, unused_assignments)]
+            let mut is_dir = false;
+            #[cfg(windows)]
+            {
+                // `symlink_metadata` file-type/attributes first: a junction
+                // carries the directory attribute bit in its own metadata,
+                // which stays valid for a dangling junction target where
+                // following `metadata(&target)` fails outright (and would
+                // recreate a directory junction as a file symlink).
+                use std::os::windows::fs::MetadataExt as _;
+                const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+                is_dir = std::fs::symlink_metadata(&target)
+                    .map(|m| m.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0)
+                    .unwrap_or(false)
+                    || std::fs::metadata(&target)
+                        .map(|m| m.is_dir())
+                        .unwrap_or(false);
+            }
+            #[cfg(not(windows))]
+            {
+                is_dir = std::fs::metadata(&target)
+                    .map(|m| m.is_dir())
+                    .unwrap_or(false);
+            }
             (target, is_dir)
         }),
         _ => None,
     };
     std::fs::rename(from, to)?;
+    // Record the just-renamed entry in `done` BEFORE any link-remap
+    // failure path below: the caller rolls back `done` on error, and an
+    // unrecorded entry whose remap failed (link removed, recreate/restore
+    // failed) would be stranded at `to` while the rollback believed the
+    // move had not happened for it.
+    done.push((from.to_path_buf(), to.to_path_buf()));
     let Some((target, target_is_dir)) = link_target else {
         return Ok(());
     };
@@ -2260,12 +2359,31 @@ fn rename_entry_maybe_remap_link(
     let Some(mapped) = mapped else {
         return Ok(());
     };
-    // Recreate the link at `to` with the mapped target. On failure,
-    // restore the original target text so the entry is never lost.
+    // Windows dir-ness for recreation: when the (possibly dangling)
+    // original target gave no directory bit, the mapped new-root
+    // counterpart's own metadata may still prove it — a junction to a
+    // directory must be recreated with `symlink_dir`, not `symlink_file`.
+    #[allow(unused_mut)]
+    let mut effective_target_is_dir = target_is_dir;
+    #[cfg(windows)]
+    if !effective_target_is_dir {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+        effective_target_is_dir = std::fs::symlink_metadata(&mapped)
+            .map(|m| m.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0)
+            .unwrap_or(false)
+            || std::fs::metadata(&mapped)
+                .map(|m| m.is_dir())
+                .unwrap_or(false);
+    }
+    #[cfg(unix)]
+    let _ = effective_target_is_dir; // only the Windows recreation below needs it
+                                     // Recreate the link at `to` with the mapped target. On failure,
+                                     // restore the original target text so the entry is never lost.
     let remove_link = |path: &Path| -> std::io::Result<()> {
         #[cfg(windows)]
         {
-            if target_is_dir {
+            if effective_target_is_dir {
                 return std::fs::remove_dir(path);
             }
         }
@@ -2278,7 +2396,7 @@ fn rename_entry_maybe_remap_link(
         }
         #[cfg(windows)]
         {
-            if target_is_dir {
+            if effective_target_is_dir {
                 std::os::windows::fs::symlink_dir(target, link)
             } else {
                 std::os::windows::fs::symlink_file(target, link)
@@ -2295,9 +2413,15 @@ fn rename_entry_maybe_remap_link(
     };
     remove_link(to)?;
     if let Err(err) = create_link(&mapped, to) {
-        // Best-effort restore of the original link text.
-        let _ = create_link(&target, to);
-        return Err(err);
+        // Restore the original link text so the entry is never lost —
+        // and do NOT ignore a restore failure: if the original link
+        // cannot be recreated either, surface that error (the caller
+        // rolls back `done`, which already records this entry, so the
+        // move is undone rather than stranding a missing link at `to`).
+        return Err(match create_link(&target, to) {
+            Ok(()) => err,
+            Err(restore_err) => restore_err,
+        });
     }
     Ok(())
 }
@@ -2352,8 +2476,7 @@ fn merge_dir_recursive(
             }
             continue;
         }
-        rename_entry_maybe_remap_link(&src, &dst, old_root, new_root)?;
-        done.push((src, dst));
+        rename_entry_maybe_remap_link(&src, &dst, old_root, new_root, done)?;
     }
     Ok(())
 }
@@ -4127,10 +4250,13 @@ mod tests {
             let rels = persist_premove_link_manifest(&old, &new).unwrap();
             assert_eq!(rels, vec![vec!["link".to_string()]]);
             // Simulate the crash-restart: drop the process-local snapshot,
-            // the persisted manifest alone must rebuild the rels.
-            if let Ok(mut guard) = PREMOVE_LINK_RELS.lock() {
-                guard.remove(&old.display().to_string());
-            }
+            // the persisted manifest alone must rebuild the rels. A lock
+            // failure here must fail the test loudly, not silently keep
+            // the in-process snapshot and mask a lost persisted manifest.
+            PREMOVE_LINK_RELS
+                .lock()
+                .expect("premove link rels lock")
+                .remove(&old.display().to_string());
             let rebuilt = rewrite_link_rels(&old, &new);
             assert!(
                 rebuilt.contains(&vec!["link".to_string()]),

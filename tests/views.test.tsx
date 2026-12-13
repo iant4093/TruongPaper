@@ -10,6 +10,8 @@ import { App, STUDIO_TABS } from '../src/App';
 import { TrayApp } from '../src/tray/TrayApp';
 import { useAppStore } from '../src/store/useAppStore';
 import { useFeedback } from '../src/store/feedback';
+import { setSettingsBusy } from '../src/components/settingsBusy';
+import { setPlaylistsBusy } from '../src/components/playlistsBusy';
 
 const tileEls = () => Array.from(document.querySelectorAll<HTMLElement>('[data-grid-select]'));
 
@@ -60,6 +62,11 @@ afterEach(() => {
   // Round-38 #14: clear confirmQueue too — a queued confirm must not leak.
   useFeedback.setState({ toasts: [], confirm: null, confirmQueue: [] });
   useAppStore.setState(initial, true);
+  // Round-42 #92: reset BOTH busy registries — a gated batch left by a
+  // failed leg (settings backup/import/download, playlist save/import/
+  // delete) must not hold its flags across tests and disable later legs.
+  setSettingsBusy({ backupAction: null, downloadingMissing: false, installing: false, savingCount: 0 });
+  setPlaylistsBusy({ savingDraft: false, importingPlaylists: false, deletingPlaylist: false });
 });
 
 describe('Main studio window', () => {
@@ -318,9 +325,16 @@ describe('Main studio window', () => {
       });
     } finally {
       // Round-38 #8: per-op own-try restore via the helper.
+      // Round-42 #92: the restore is VERIFIED backend-side — a swallowed
+      // restore failure here would leak the picked interval into later
+      // tests. Hard-assert settings_get after the restore (no .catch).
       await restoreEachInOwnTry([
         async () => { await useAppStore.getState().updateSettings({ rotationIntervalSeconds: rotationBefore }); },
       ]);
+      await vi.waitFor(async () => {
+        const saved = await invoke<{ rotationIntervalSeconds: number }>('settings_get');
+        expect(saved.rotationIntervalSeconds).toBe(rotationBefore);
+      });
     }
     const fit = details.getByRole('combobox', { name: 'Photo fit' });
     const [value, label] = fitBefore === 'fit_black' ? ['fill', 'Fill screen (crop)'] : ['fit_black', 'Fit, black bars'];
@@ -388,6 +402,11 @@ describe('Main studio window', () => {
       await restoreEachInOwnTry([
         async () => { await useAppStore.getState().updateSettings({ defaultFitMode: fitBefore }); },
       ]);
+      // Round-42 #92: verify the fit restore landed backend-side.
+      await vi.waitFor(async () => {
+        const saved = await invoke<{ defaultFitMode: string }>('settings_get');
+        expect(saved.defaultFitMode).toBe(fitBefore);
+      });
     }
     // Drive the Match-display-orientation checkbox itself (counting it
     // alone let a dead onChange pass): toggling must flip
@@ -407,6 +426,13 @@ describe('Main studio window', () => {
       await restoreEachInOwnTry([
         async () => { await useAppStore.getState().updateSettings({ skipMismatchedOrientation: skipBefore }); },
       ]);
+      // Round-42 #92: verify the orientation restore landed backend-side
+      // (and locally) — no swallowing .catch on the verification.
+      await vi.waitFor(async () => {
+        const saved = await invoke<{ skipMismatchedOrientation: boolean }>('settings_get');
+        expect(saved.skipMismatchedOrientation).toBe(skipBefore);
+        expect(useAppStore.getState().settings!.skipMismatchedOrientation).toBe(skipBefore);
+      });
     }
   });
 
@@ -620,10 +646,14 @@ describe('Main studio window', () => {
       await restoreEachInOwnTry([
         async () => { await useAppStore.getState().updateSettings({ skipMismatchedOrientation: true }); },
       ]);
+      // Round-42 #92: VERIFIED restore — the swallowing `.catch(() => {})`
+      // is gone; a failed orientation restore now fails this test loudly
+      // instead of leaking `false` into later tests' seeded-true baseline.
       await vi.waitFor(async () => {
         const saved = await invoke<{ skipMismatchedOrientation: boolean }>('settings_get');
         expect(saved.skipMismatchedOrientation).toBe(true);
-      }).catch(() => {});
+        expect(useAppStore.getState().settings!.skipMismatchedOrientation).toBe(true);
+      });
     }
   });
 
@@ -993,6 +1023,24 @@ describe('Main studio window', () => {
           await invoke('photo_set_favorite', { photoId: id, favorite: true }).catch(() => {});
         }
       });
+      // Round-42 #92: VERIFY the photo restores against the backend (the
+      // per-step .catch restores above may swallow, but a failed restore
+      // must not silently leak into later tests): the pre-test photo is
+      // back on DISPLAY-1 with its original favorite flag, DISPLAY-2 is
+      // back on its original source/photo, and the other favorites stand.
+      const restoredStatus = await invoke<{ currentPhotoByMonitor: Record<string, { id: string } | null>; favoritePhotos: Array<{ id: string }> }>('photo_get_status');
+      expect(restoredStatus.currentPhotoByMonitor['DISPLAY-1']?.id).toBe(before.id);
+      expect(restoredStatus.favoritePhotos.some((f) => f.id === before.id)).toBe(beforeWasFavorite);
+      for (const id of otherFavoriteIds) {
+        expect(restoredStatus.favoritePhotos.some((f) => f.id === id)).toBe(true);
+      }
+      if (display2SourceBeforeCopy?.kind === 'photo_api' && beforeDisplay2) {
+        expect(restoredStatus.currentPhotoByMonitor['DISPLAY-2']?.id).toBe(beforeDisplay2.id);
+      }
+      const restoredMonitors = await invoke<Array<{ monitorId: string; activeSource: { kind: string; playlistId?: string } }>>('monitors_list');
+      if (display2SourceBeforeCopy && display2SourceBeforeCopy.kind !== 'photo_api') {
+        expect(restoredMonitors.find((m) => m.monitorId === 'DISPLAY-2')?.activeSource).toEqual(display2SourceBeforeCopy);
+      }
     }
   });
 });

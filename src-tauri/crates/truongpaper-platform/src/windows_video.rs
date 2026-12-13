@@ -1415,12 +1415,30 @@ mod tests {
 
     /// A file Media Foundation cannot parse must fail asynchronously, never crash, and never
     /// produce frames. Hosts without Media Foundation fail in `open` instead, which is also fine.
+    ///
+    /// Non-vacuous either way (round-42, mirroring the macOS decoder test):
+    /// the old `if let Ok(..)` passed silently when `open` failed, so the
+    /// `Err` branch now asserts an explicit, non-empty error instead of
+    /// skipping every assertion below.
     #[test]
     fn undecodable_file_fails_without_frames() {
         let path =
             std::env::temp_dir().join(format!("truongpaper-win-video-{}.mp4", std::process::id()));
         std::fs::write(&path, b"\0\0\0\x18ftypisom-not-a-real-movie").unwrap();
-        if let Ok(mut decoder) = WinVideoDecoder::open(&path) {
+        let mut decoder = match WinVideoDecoder::open(&path) {
+            Ok(decoder) => decoder,
+            Err(err) => {
+                let message = format!("{err:#}");
+                assert!(
+                    !message.trim().is_empty(),
+                    "open failure must carry an explicit error, got: {err:?}"
+                );
+                eprintln!("Media Foundation unavailable here: {message}");
+                let _ = std::fs::remove_file(&path);
+                return;
+            }
+        };
+        {
             assert!(decoder.is_paused());
             decoder.set_rate(5.0);
             // `rate()` reports the default rate applied on the decode

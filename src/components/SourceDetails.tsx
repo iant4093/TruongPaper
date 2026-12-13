@@ -454,7 +454,13 @@ const capturedDrawnItemId = (state: ReturnType<typeof useAppStore.getState>, sna
       if (routed) return routed.id;
     }
     return null;
-  } catch { return null; }
+  } catch {
+    // An unreadable state must not read as "item changed" (null !== the
+    // captured id would falsely release the claim): fall back to the
+    // captured identity so the claim stays held until a readable
+    // snapshot shows a real change (or the failsafe releases it).
+    try { return snap.itemId; } catch { return null; }
+  }
 };
 
 /** One refreshLive attempt that reports whether its snapshot actually
@@ -629,9 +635,9 @@ export const PhotoSourceSettings: React.FC<{ onMore: () => void }> = ({ onMore }
       if (!photosFromDisabledRenderRef.current) return;
       if (outside(event)) photosFromHadFocusRef.current = false;
     };
-    const onWheelAway = () => {
+    const onWheelAway = (event: Event) => {
       if (!photosFromDisabledRenderRef.current) return;
-      photosFromHadFocusRef.current = false;
+      if (outside(event)) photosFromHadFocusRef.current = false;
     };
     const onKeyDown = (event: Event) => {
       if (!photosFromDisabledRenderRef.current) return;
@@ -668,7 +674,8 @@ export const PhotoSourceSettings: React.FC<{ onMore: () => void }> = ({ onMore }
     if (document.activeElement !== document.body) return;
     photosFromWrapRef.current?.querySelector<HTMLElement>('.dropdown-trigger:not(:disabled)')?.focus();
   }, [photosFromDisabled]);
-  const fit = settings?.defaultFitMode && FIT_MODE_LABEL[settings.defaultFitMode] ? settings.defaultFitMode : 'fill';
+  const rawFit = settings?.defaultFitMode;
+  const fit = rawFit && Object.hasOwn(FIT_MODE_LABEL, rawFit) ? rawFit : 'fill';
   const rotationSeconds = settings?.rotationIntervalSeconds ?? 1800;
   const rotationOptions = PHOTO_ROTATION_INTERVALS.some((r) => r.seconds === rotationSeconds)
     ? PHOTO_ROTATION_INTERVALS
@@ -900,6 +907,22 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
       try { return m?.monitorId; } catch { return undefined; }
     } catch { return undefined; }
   });
+  // The DRAWN (span-routed) monitor for Next: in span mode the selected
+  // carrier draws the span source's entry, and the shared Next claim is
+  // keyed by that drawn source (PlaybackBar parity) — keying the carrier
+  // let a Next from another surface for the drawn source (and vice
+  // versa) both fire. Resolved inside the selector from live state so a
+  // routing flip alone re-keys the pending subscription below.
+  const drawnNextMonitorId = useAppStore((s) => {
+    try {
+      const list = Array.isArray(s.monitors) ? s.monitors : [];
+      const carrier = list.find((x) => { try { return !!x && x.monitorId === s.selectedMonitorId; } catch { return false; } }) ?? list[0];
+      let carrierId: string | undefined;
+      try { carrierId = carrier?.monitorId; } catch { carrierId = undefined; }
+      if (!carrierId) return null;
+      return drawnRoutingSnapshotForMonitor(s, carrierId).drawnMonitorId ?? carrierId;
+    } catch { return monitorId ?? null; }
+  });
   // Reactive load gate for disabling Save/Delete (the live
   // playlistsLoadGateOk check): while the gate fails the buttons are
   // disabled instead of enabled-but-silent, and a refused activation
@@ -969,7 +992,7 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
   // from the per-monitor claim, not instance-local state, so a Next fired
   // from the PlaybackBar (or another surface) disables this button too
   // and this surface cannot fire a second concurrent advance.
-  const nextPending = usePlaybackNextPending(monitorId ?? null);
+  const nextPending = usePlaybackNextPending(drawnNextMonitorId ?? monitorId ?? null);
   const nextPendingRef = useRef(nextPending);
   nextPendingRef.current = nextPending;
   // This surface's shared Next claims, HELD until each monitor's item
@@ -986,16 +1009,22 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
   // subscription only ever checked the current claim — the first
   // monitor's registry entry leaked forever (its Next disabled for the
   // session). Release always goes by the CAPTURED monitor + token.
+  // monitorId is the CLICKED carrier (existence/refresh checks, PlaybackBar
+  // snap parity); drawnMonitorId is the drawn span source the shared claim
+  // is keyed by (map key + registry release) — see the claim site below.
   type NextClaim = { monitorId: string; token: number; itemId: string | null; timer: ReturnType<typeof setTimeout> | null; attempt: number; drawnMonitorId: string | null; drawsSpan: boolean; routingEpoch: string };
   const nextClaimsRef = useRef(new Map<string, NextClaim>());
   const nextClaimRef = useRef<NextClaim | null>(null);
   const nextAttemptRef = useRef(0);
   const releaseNextClaim = (expectedToken?: number, capturedMonitorId?: string): void => {
     const releaseClaim = (claim: NextClaim): void => {
+      // The map/registry key is the DRAWN monitor the claim was taken
+      // on (claim.monitorId is the clicked carrier — see NextClaim).
+      const claimKey = claim.drawnMonitorId ?? claim.monitorId;
       // Delete only while this exact claim is still the held one for
       // its monitor (a newer claim for the same monitor owns it now).
-      if (nextClaimsRef.current.get(claim.monitorId)?.token !== claim.token) return;
-      nextClaimsRef.current.delete(claim.monitorId);
+      if (nextClaimsRef.current.get(claimKey)?.token !== claim.token) return;
+      nextClaimsRef.current.delete(claimKey);
       // Invalidate any still-in-flight invoke's catch for THIS claim:
       // after a release (failsafe / item change / unmount) its
       // rejection is stale. Other monitors' claims keep their attempts.
@@ -1004,8 +1033,8 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
         nextClaimRef.current = [...nextClaimsRef.current.values()].at(-1) ?? null;
       }
       if (claim.timer) clearTimeout(claim.timer);
-      endPlaybackNext(claim.monitorId, claim.token);
-      if (!isPlaybackNextPending(claim.monitorId)) nextPendingRef.current = false;
+      endPlaybackNext(claimKey, claim.token);
+      if (!isPlaybackNextPending(claimKey)) nextPendingRef.current = false;
     };
     if (capturedMonitorId !== undefined) {
       const held = nextClaimsRef.current.get(capturedMonitorId);
@@ -1027,15 +1056,23 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
     // for a monitor switched away from must still release when that
     // monitor's item changes (see the per-monitor map above).
     for (const claim of [...nextClaimsRef.current.values()]) {
-      const m = state.monitors.find((x) => x.monitorId === claim.monitorId);
+      // Guarded lookup: a non-array/throwing monitors read (or a
+      // throwing entry) cannot prove a disconnect — skip this claim
+      // (held until a readable state or the failsafe) instead of
+      // throwing out of the subscription and losing the release check.
+      let m: ReturnType<typeof useAppStore.getState>['monitors'][number] | undefined;
+      try {
+        if (!Array.isArray(state.monitors)) continue;
+        m = state.monitors.find((x) => { try { return !!x && x.monitorId === claim.monitorId; } catch { return false; } });
+      } catch { continue; }
       // Missing monitor = disconnected (PlaybackBar parity): a conclusive
       // disconnect releases the claim immediately instead of skipping this
       // claim forever and leaking it until the failsafe.
-      if (!m) { releaseNextClaim(claim.token, claim.monitorId); continue; }
+      if (!m) { releaseNextClaim(claim.token, claim.drawnMonitorId ?? claim.monitorId); continue; }
       // Captured-routing identity only: recomputing drawn routing here
       // could switch entries mid-flight and falsely clear the claim.
       const itemId = capturedDrawnItemId(state, claim);
-      if (itemId !== claim.itemId) releaseNextClaim(claim.token, claim.monitorId);
+      if (itemId !== claim.itemId) releaseNextClaim(claim.token, claim.drawnMonitorId ?? claim.monitorId);
     }
   }), []);
   // Release this surface's Next claims on unmount: a selection switch unmounts
@@ -1712,22 +1749,23 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
             // Shared per-monitor claim (see tryBeginPlaybackNext): a Next
             // already in flight from another surface (PlaybackBar, context
             // menu) refuses this click instead of double-advancing.
-            const claim = tryBeginPlaybackNext(monitorId);
+            // Routing snapshot BEFORE the claim (PlaybackBar parity): the
+            // claim is keyed by the DRAWN span-source monitor at claim
+            // time, not the clicked carrier — keying the carrier let a
+            // Next for the drawn source from another surface (and vice
+            // versa) both fire. Clearance below compares only against
+            // this captured drawn entry, never recomputes routing
+            // mid-flight; the advance itself still targets the carrier.
+            const clickedMonitorId = monitorId;
+            const stateAtClaim = useAppStore.getState();
+            const routingSnap: DrawnRoutingSnapshot = drawnRoutingSnapshotForMonitor(stateAtClaim, clickedMonitorId);
+            const claimMonitorId = routingSnap.drawnMonitorId ?? clickedMonitorId;
+            const claim = tryBeginPlaybackNext(claimMonitorId);
             if (claim === null) return;
             nextPendingRef.current = true;
-            const stateAtClaim = useAppStore.getState();
-            const claimMonitor = Array.isArray(stateAtClaim.monitors)
-              ? stateAtClaim.monitors.find((x) => { try { return !!x && x.monitorId === monitorId; } catch { return false; } })
-              : undefined;
             const attempt = ++nextAttemptRef.current;
-            // Routing snapshot at CLAIM time (drawn id + span flag +
-            // routing epoch): clearance below compares only against the
-            // captured drawn entry, never recomputes routing mid-flight.
-            const routingSnap: DrawnRoutingSnapshot = claimMonitor
-              ? drawnRoutingSnapshotForMonitor(stateAtClaim, monitorId)
-              : { drawnMonitorId: null, drawsSpan: false, routingEpoch: `${monitorId}:null`, itemId: null };
             const claimInfo: NextClaim = {
-              monitorId,
+              monitorId: clickedMonitorId,
               token: claim,
               itemId: routingSnap.itemId,
               timer: null,
@@ -1738,14 +1776,18 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
             };
             // Keyed by monitor: a claim for another monitor started
             // after a switch must not overwrite/orphan this one.
-            nextClaimsRef.current.set(monitorId, claimInfo);
+            nextClaimsRef.current.set(claimMonitorId, claimInfo);
             nextClaimRef.current = claimInfo;
             // Failsafe release by CAPTURED monitor + token, whatever
             // claim is current when it fires (a same-monitor newer claim
             // — impossible while held — would token-mismatch safely).
-            const capturedMonitorId = monitorId;
+            const capturedMonitorId = claimMonitorId;
+            const capturedCarrierId = clickedMonitorId;
             claimInfo.timer = setTimeout(() => releaseNextClaim(claim, capturedMonitorId), 8000);
-            playbackNext(monitorId)
+            // Deferred invocation: a synchronous throw from playbackNext
+            // must route into the catch below (toast + refresh loop +
+            // release) instead of escaping the click with the claim held.
+            void Promise.resolve().then(() => playbackNext(clickedMonitorId))
               .catch(async (e) => {
                 // Stale-reject guard (PlaybackBar parity): this claim was
                 // released/superseded (failsafe, item change, unmount) —
@@ -1767,7 +1809,7 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
                 // to the toast + release). Attempts exhausted without
                 // landing also fall through to the error.
                 for (let refreshAttempt = 0; refreshAttempt < 3; refreshAttempt += 1) {
-                  const landed = await refreshLiveLandedForNext(capturedMonitorId);
+                  const landed = await refreshLiveLandedForNext(capturedCarrierId);
                   const held = nextClaimsRef.current.get(capturedMonitorId);
                   if (!held || held.token !== claim || held.attempt !== attempt) return;
                   let freshItem: string | null = claimInfo.itemId;
@@ -1775,7 +1817,7 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
                   try {
                     const fresh = useAppStore.getState();
                     const freshMonitor = Array.isArray(fresh.monitors)
-                      ? fresh.monitors.find((x) => { try { return !!x && x.monitorId === capturedMonitorId; } catch { return false; } })
+                      ? fresh.monitors.find((x) => { try { return !!x && x.monitorId === capturedCarrierId; } catch { return false; } })
                       : undefined;
                     if (!freshMonitor) {
                       freshMonitorMissing = true;

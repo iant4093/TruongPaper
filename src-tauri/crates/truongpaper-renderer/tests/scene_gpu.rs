@@ -20,7 +20,13 @@ fn f16_to_f32(bits: u16) -> f32 {
     let frac = (bits & 0x3ff) as f32;
     match exp {
         0 => sign * frac * 2f32.powi(-24),
-        31 => sign * f32::INFINITY,
+        31 => {
+            if frac == 0.0 {
+                sign * f32::INFINITY
+            } else {
+                f32::NAN
+            }
+        }
         _ => sign * (1.0 + frac / 1024.0) * 2f32.powi(exp - 15),
     }
 }

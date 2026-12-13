@@ -507,12 +507,58 @@ fn render_size_is_usable(size: VideoSize) -> bool {
     size.width.is_finite() && size.height.is_finite() && size.width > 0.0 && size.height > 0.0
 }
 
+/// Whether `render` is a *plausible* composition render size for coded
+/// size `coded` (round-42): besides [`render_size_is_usable`], each
+/// render dimension must lie between `coded_min / 8` and `coded_max * 4`
+/// and the render area within `coded_area / 64 ..= coded_area * 16`,
+/// where `coded_min`/`coded_max` are the smaller/larger coded
+/// dimensions (symmetric, so a quarter-turn rotation that swaps the
+/// coded width/height is judged the same as the unrotated orientation).
+/// A file-provided transform can otherwise scale the coded rect to an
+/// absurd (allocation-blowing) or subpixel (collapses to nothing)
+/// render size that is still finite and positive — a legal
+/// rotation/flip preferred transform is a dihedral isometry (render
+/// area == coded area, dims a permutation of the coded dims), and even
+/// a non-uniform rescale stays far inside these generous bounds.
+/// Ratios are taken per-axis instead of forming the areas directly, so
+/// extreme coded/render magnitudes cannot overflow to `inf * 0`-style
+/// nonsense. Callers fall back to the uncomposed coded item when this
+/// rejects, exactly like the singular-transform path.
+fn render_size_is_plausible(render: VideoSize, coded: VideoSize) -> bool {
+    if !render_size_is_usable(render) {
+        return false;
+    }
+    if !(coded.width.is_finite()
+        && coded.height.is_finite()
+        && coded.width > 0.0
+        && coded.height > 0.0)
+    {
+        return false;
+    }
+    let coded_min = coded.width.min(coded.height);
+    let coded_max = coded.width.max(coded.height);
+    // Each dim: >= coded_min/8 and <= coded_max*4 (as ratios, so a huge
+    // coded_max * 4 cannot overflow to infinity and wave anything through).
+    if render.width / coded_min < 0.125 || render.width / coded_max > 4.0 {
+        return false;
+    }
+    if render.height / coded_min < 0.125 || render.height / coded_max > 4.0 {
+        return false;
+    }
+    // Area ratio per-axis (rotation-swap invariant): coded/64 ..= coded*16.
+    let area_ratio = (render.width / coded.width) * (render.height / coded.height);
+    area_ratio >= 1.0 / 64.0 && area_ratio <= 16.0
+}
+
 /// The standardized transform/render size for `transform` at `natural`, or
 /// `None` when the file-provided transform is singular or degenerate: a
 /// non-finite linear part, a zero determinant (the coded rect collapses to
 /// a segment or a point — including diagonal collapses whose width/height
-/// ranges are both positive), or a resulting render size that is not
-/// finite and positive on both axes. A singular linear part can also
+/// ranges are both positive), a resulting render size that is not
+/// finite and positive on both axes, or one that is implausible against
+/// the coded (`natural`) size (round-42, see
+/// [`render_size_is_plausible`]: absurd/subpixel scales from a crafted
+/// transform). A singular linear part can also
 /// standardize to a zero render size (all-zero linear part), which is
 /// exactly the `setVideoComposition:` throw above. Callers fall back to
 /// the uncomposed (coded-orientation) item instead of installing it.
@@ -532,7 +578,7 @@ fn usable_composition_transform(
         return None;
     }
     let (standardized, render_size) = standardized_preferred_transform(transform, natural);
-    render_size_is_usable(render_size).then_some((standardized, render_size))
+    render_size_is_plausible(render_size, natural).then_some((standardized, render_size))
 }
 
 /// Applies the first video track's `preferredTransform` (rotation/flip metadata) through an
@@ -654,8 +700,11 @@ fn apply_preferred_transform(item: &AnyObject) -> bool {
         let _: () = msg_send![&*composition, setInstructions: &*instructions];
         // Re-validate at the setter: `setVideoComposition:` below throws for
         // a non-positive render size, and nothing between the validation
-        // above and here may smuggle a degenerate size back in.
-        if !render_size_is_usable(render_size) {
+        // above and here may smuggle a degenerate size back in. The
+        // plausibility leg runs too (round-42), so an absurd/subpixel
+        // render size is refused here even if it somehow bypassed
+        // `usable_composition_transform` — resolved fallback, coded item.
+        if !render_size_is_plausible(render_size, natural) {
             return true;
         }
         let _: () = msg_send![&*composition, setRenderSize: render_size];
@@ -1805,6 +1854,51 @@ mod tests {
                 "({a},{b},{c},{d}) must not reach setVideoComposition:"
             );
         }
+        // Absurd/subpixel scales are finite and positive (so the basic
+        // guard passes) but implausible against the coded size
+        // (round-42): each render dim must stay within
+        // coded_min/8 ..= coded_max*4 and the area within
+        // coded/64 ..= coded*16.
+        for (a, b, c, d) in [
+            (100.0, 0.0, 0.0, 100.0), // 100x upscale: area ratio 10_000
+            (0.001, 0.0, 0.0, 0.001), // subpixel: 1.92x1.08 render
+            (1.0, 0.0, 0.0, 0.001),   // height collapses below coded_min/8
+            (100.0, 0.0, 0.0, 1.0),   // width alone past coded_max*4
+        ] {
+            let transform = AffineTransform {
+                a,
+                b,
+                c,
+                d,
+                tx: 0.0,
+                ty: 0.0,
+            };
+            assert!(
+                usable_composition_transform(transform, natural).is_none(),
+                "({a},{b},{c},{d}) scale is implausible vs the coded size"
+            );
+        }
+        // A quarter-turn on a tall coded frame swaps the dims and stays
+        // usable (the bounds are coded_min/coded_max-symmetric).
+        let tall = VideoSize {
+            width: 1080.0,
+            height: 1920.0,
+        };
+        let rotated = AffineTransform {
+            a: 0.0,
+            b: 1.0,
+            c: -1.0,
+            d: 0.0,
+            tx: 0.0,
+            ty: 0.0,
+        };
+        let (_, render) = usable_composition_transform(rotated, tall)
+            .unwrap_or_else(|| panic!("rotated tall frame should be usable"));
+        assert_eq!(
+            (render.width, render.height),
+            (1920.0, 1080.0),
+            "rotation swaps the coded dims"
+        );
         // Ordinary orientations (and a non-uniform scale) stay usable.
         for (a, b, c, d) in [
             (1.0, 0.0, 0.0, 1.0),
@@ -1876,8 +1970,14 @@ mod tests {
     /// file is not a decodable MP4, so AVFoundation fails asynchronously and yields no frames.
     /// `open` dispatches to the main queue, which the libtest harness thread never services,
     /// so under `cargo test` it now (correctly) times out instead of running AVPlayer calls
-    /// inline on the test thread; skip the body in that case (the probe example, run on the
-    /// main thread with a pumped runloop, exercises the real path).
+    /// inline on the test thread.
+    ///
+    /// Non-vacuous either way (round-42): the old `Err` early-return passed
+    /// without asserting anything. Now the `Err` branch asserts the failure
+    /// is an explicit, non-empty error (the unserviced-main-queue timeout),
+    /// and the `Ok` branch (a harness that does service the main queue)
+    /// asserts the undecodable file reaches the asynchronous `Failed`
+    /// item state instead of merely exercising message signatures.
     #[test]
     fn decoder_messages_have_valid_signatures() {
         let path =
@@ -1887,8 +1987,16 @@ mod tests {
             let mut decoder = match MacVideoDecoder::open(&path) {
                 Ok(decoder) => decoder,
                 Err(err) => {
+                    // Explicit error, not a silent pass: this platform's
+                    // harness never services the main queue, so `open`
+                    // must surface that as a real (non-empty) error.
+                    let message = format!("{err:#}");
+                    assert!(
+                        !message.trim().is_empty(),
+                        "open failure must carry an explicit error, got: {err:?}"
+                    );
                     eprintln!(
-                        "skipping signature exercise (main queue not serviced here): {err:#}"
+                        "signature exercise unavailable (main queue not serviced here): {message}"
                     );
                     let _ = std::fs::remove_file(&path);
                     return;
@@ -1905,6 +2013,23 @@ mod tests {
             assert!(decoder.copy_latest_bgra_frame().is_none());
             decoder.pause();
             assert!(decoder.is_paused());
+            // Non-vacuous Ok outcome (round-42): the undecodable file
+            // must fail ASYNCHRONOUSLY — poll the item status briefly
+            // (loading is async) and require the `Failed` state with an
+            // item error, never frames and never a stuck `Unknown`.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while decoder.item_status() != MacVideoItemStatus::Failed
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            assert_eq!(
+                decoder.item_status(),
+                MacVideoItemStatus::Failed,
+                "undecodable file must fail asynchronously (error: {:?})",
+                decoder.item_error()
+            );
+            assert!(decoder.copy_latest_bgra_frame().is_none());
             // Pause zeroes the shared loop rate so a seek completion cannot resume.
             assert_eq!(
                 f32::from_bits(

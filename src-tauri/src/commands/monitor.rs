@@ -1995,6 +1995,7 @@ fn is_executable_companion_name(name: &str) -> bool {
         || lower.ends_with(".img")
         || lower.ends_with(".qcow2")
         || lower.ends_with(".vmdk")
+        || lower.ends_with(".vdi")
         // 7z / CAB installer archives (their magics are probed in
         // `bytes_have_loadable_magic`) and MSI packages. MSI binds by
         // extension only: its OLE compound magic (`D0CF11E0`) is
@@ -2120,6 +2121,21 @@ fn is_executable_companion_name(name: &str) -> bool {
         || lower == ".htaccess"
         || lower == "php.ini"
         || lower == ".user.ini"
+        // Disk/source formats a host can mount, open or compile by path
+        // (hashing only — binding never executes anything): Apple disk
+        // images (`.dmg`), gadget/search connector descriptions
+        // (`.osdx` gadget, `.search-ms` search connector — XML that a
+        // shell handler can be made to load by path), and source files
+        // a toolchain compiles/loads by path (`.cs` C#, `.go`, `.rs`,
+        // `.swift`, `.cg` Cg shader).
+        || lower.ends_with(".dmg")
+        || lower.ends_with(".osdx")
+        || lower.ends_with(".search-ms")
+        || lower.ends_with(".cs")
+        || lower.ends_with(".go")
+        || lower.ends_with(".rs")
+        || lower.ends_with(".swift")
+        || lower.ends_with(".cg")
 }
 
 /// The file name a symlink at `path` resolves to (its canonical target's
@@ -2236,15 +2252,21 @@ fn bytes_have_loadable_magic(bytes: &[u8]) -> bool {
         return true;
     }
     // Disk images regardless of name, by their start-of-file magics:
-    // VHDX (`vhdxfile` file-type identifier), VHD (`QFB` signature),
-    // qcow2 (`QFI\xfb`) and VMDK (`KDMV`). ISO's `CD001` signature sits at
-    // offset 32769 — outside the 512-byte probe window — so renamed
-    // ISOs are not magic-bound here; the `.iso` extension binding in
-    // `is_executable_companion_name` is its enforcement.
+    // VHDX (`vhdxfile` file-type identifier), VHD (`conectix` hard-disk
+    // footer cookie — the VHD signature, NOT `QFB`, which is not a VHD
+    // start-of-file magic), qcow2 (`QFI\xfb`), VMDK (`KDMV`) and VDI
+    // (signature `0x7F10DABE` at offset 64 in the VDI header). ISO's
+    // `CD001` signature sits at offset 32769 — outside the 512-byte
+    // probe window — so renamed ISOs are not magic-bound here; the
+    // `.iso` extension binding in `is_executable_companion_name` is
+    // its enforcement.
     if bytes.starts_with(b"vhdxfile")
-        || bytes.starts_with(b"QFB")
+        || bytes.starts_with(b"conectix")
         || bytes.starts_with(&[b'Q', b'F', b'I', 0xfb])
         || bytes.starts_with(b"KDMV")
+        || bytes
+            .get(64..68)
+            .is_some_and(|magic| *magic == [0x7f, 0x10, 0xda, 0xbe])
     {
         return true;
     }
@@ -5989,17 +6011,58 @@ mod tests {
         assert!(bytes_have_loadable_magic(b"PACKrest")); // Quake Pak
                                                          // Disk-image start magics bind renamed copies.
         assert!(bytes_have_loadable_magic(b"vhdxfile"));
-        assert!(bytes_have_loadable_magic(b"QFBarest"));
+        assert!(bytes_have_loadable_magic(b"conectixrest"));
+        assert!(!bytes_have_loadable_magic(b"QFBarest"));
         assert!(bytes_have_loadable_magic(&[b'Q', b'F', b'I', 0xfb, 0x00]));
         assert!(bytes_have_loadable_magic(b"KDMVrest"));
+        // VDI signature `0x7F10DABE` at offset 64 (not at file start).
+        let mut vdi = vec![0u8; 68];
+        vdi[64..68].copy_from_slice(&[0x7f, 0x10, 0xda, 0xbe]);
+        assert!(bytes_have_loadable_magic(&vdi));
     }
 
     #[test]
     fn round41_companion_bindings_cover_new_extensions_and_configs() {
         for ext in [
-            "shtm", "mhtm", "phtml", "php3", "php4", "php5", "asmx", "svc", "master", "asa", "cfm",
-            "cfc", "jspf", "tag", "xsl", "xslt", "iso", "vhd", "vhdx", "img", "qcow2", "vmdk",
-            "ba2", "esp", "esm", "esl", "pex", "psc", "java", "scala",
+            "shtm",
+            "mhtm",
+            "phtml",
+            "php3",
+            "php4",
+            "php5",
+            "asmx",
+            "svc",
+            "master",
+            "asa",
+            "cfm",
+            "cfc",
+            "jspf",
+            "tag",
+            "xsl",
+            "xslt",
+            "iso",
+            "vhd",
+            "vhdx",
+            "img",
+            "qcow2",
+            "vmdk",
+            "vdi",
+            "dmg",
+            "osdx",
+            "search-ms",
+            "cs",
+            "go",
+            "rs",
+            "swift",
+            "cg",
+            "ba2",
+            "esp",
+            "esm",
+            "esl",
+            "pex",
+            "psc",
+            "java",
+            "scala",
         ] {
             assert!(
                 is_executable_companion_name(&format!("payload.{ext}")),

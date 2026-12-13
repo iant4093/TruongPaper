@@ -9,7 +9,7 @@
 // against the normal (Gram-Schmidt) so a skewed authored tangent cannot
 // shear the basis, and the bitangent follows the right-handed convention.
 mat3 BuildTangentSpace(vec3 normal, vec3 tangent) {
-    vec3 n = normalize(normal);
+    vec3 n = dot(normal, normal) > 1e-12 ? normalize(normal) : vec3(0.0, 0.0, 1.0);
     vec3 t = tangent - n * dot(n, tangent);
     if (dot(t, t) < 1e-8) {
         // Degenerate tangent (parallel to the normal): any perpendicular.
@@ -44,7 +44,7 @@ mat3 BuildTangentSpace(mat3 model, vec3 normal, vec4 tangent) {
 // the normal and each other, keeping the authored bitangent's side
 // (a mirrored tangent frame flips the bitangent to match).
 mat3 BuildTangentSpace(vec3 normal, vec3 tangent, vec3 bitangent) {
-    vec3 n = normalize(normal);
+    vec3 n = dot(normal, normal) > 1e-12 ? normalize(normal) : vec3(0.0, 0.0, 1.0);
     vec3 t = tangent - n * dot(n, tangent);
     if (dot(t, t) < 1e-8) {
         vec3 helper = abs(n.y) < 0.999 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
@@ -65,7 +65,7 @@ mat3 BuildTangentSpace(vec3 normal, vec3 tangent, vec3 bitangent) {
 // Normal-only overload: an arbitrary orthonormal pair around the normal
 // (for tangent-space effects that derive tangents from UV derivatives).
 mat3 BuildTangentSpace(vec3 normal) {
-    vec3 n = normalize(normal);
+    vec3 n = dot(normal, normal) > 1e-12 ? normalize(normal) : vec3(0.0, 0.0, 1.0);
     vec3 helper = abs(n.y) < 0.999 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
     vec3 t = normalize(helper - n * dot(n, helper));
     return mat3(t, cross(n, t), n);

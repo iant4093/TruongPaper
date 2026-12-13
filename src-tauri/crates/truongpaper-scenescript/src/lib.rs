@@ -908,10 +908,16 @@ globalThis.__WEColor = {
         const __origFinalizationRegistry = globalThis.FinalizationRegistry;
         const __reflectConstruct = Reflect.construct;
         const __FinalizationRegistryWrapper = function (...args) {
+            // Round-42 #4: a plain call must throw the native TypeError
+            // (missing-new), exactly like the Map/Set/TypedArray wrapper
+            // plain-call delegation — no new.target fallback substitution
+            // (which constructed an instance instead) and no stamping of
+            // the cleanup callback before the throw.
+            if (new.target === undefined) return __applyVia(__origFinalizationRegistry, undefined, args);
             if (args.length > 0 && typeof args[0] === 'function') {
                 args[0] = stampContinuation(args[0]);
             }
-            return __reflectApply(__reflectConstruct, undefined, [__origFinalizationRegistry, args, new.target || __FinalizationRegistryWrapper]);
+            return __reflectApply(__reflectConstruct, undefined, [__origFinalizationRegistry, args, new.target]);
         };
         // Fresh prototype whose parent is Object.prototype (NOT the
         // original's prototype, so the original constructor stays
@@ -3059,6 +3065,164 @@ globalThis.__WEColor = {
             if (num === Infinity || num === -Infinity) return num;
             return num < 0 ? __MathCeil(num) : __MathFloor(num);
         };
+        // Round-42 #3: the numeric (non-BigInt) TypedArray conversions
+        // still ran in C on the delegated source: an array-like element
+        // (or an iterable item, or a `set`/`of` operand) that is a
+        // multi-MB digit string — directly, or produced by an object's
+        // valueOf — was parsed by native ToNumber with no byte budget
+        // and no poll between elements. The paths below now materialize
+        // the source ONCE in a JS loop (one read of each index/value
+        // getter, conversions in spec order) into a plain array of
+        // measured numbers, summing string operand lengths (direct and
+        // object-derived, counted before parsing) against the same
+        // 4Mi budget as round-41 Math.min/max -> RangeError, then
+        // delegate with the temp numeric array (a plain array of
+        // numbers re-converts identically in the intrinsic, so
+        // rounding/clamping/NaN->0 store semantics stay native).
+        // Length-like/ToIndex semantics are exactly the round-36
+        // single-read capped lengths computed by the callers before
+        // materialization. `from` with a mapFn keeps spec order by
+        // materializing the RAW list first (its intrinsic list-build
+        // step) and measuring each MAPPED result inside a wrapped
+        // mapFn, so the callback still receives raw values. Residual,
+        // accepted: BigInt64/BigUint64Array conversions are unchanged
+        // (their ToBigInt string parsing still runs natively), as are
+        // genuine typed-array sources (elements already numbers).
+        const __MAX_TA_STR42 = 1 << 22;
+        const __symToStringTag42 = Symbol.toStringTag;
+        const __taTagGet42 = (() => { try { const d42 = __taDesc36(__taProto36, __symToStringTag42); return d42 ? d42.get : undefined; } catch { return undefined; } })();
+        const __taCtorKinds42 = [];
+        for (const pair42 of __typedCtorList36) __taCtorKinds42.push([pair42[1], pair42[0] === 'BigInt64Array' || pair42[0] === 'BigUint64Array']);
+        const __taKindByName42 = (name42) => {
+            for (const pair42 of __typedCtorList36) if (pair42[0] === name42) return pair42[0] === 'BigInt64Array' || pair42[0] === 'BigUint64Array';
+            return null;
+        };
+        const __taKindByProtoChain42 = (start42) => {
+            try {
+                let p42 = start42;
+                while (p42 !== null && (typeof p42 === 'object' || typeof p42 === 'function')) {
+                    for (const pair42 of __typedCtorList36) {
+                        try { if (pair42[1].prototype === p42) return pair42[0] === 'BigInt64Array' || pair42[0] === 'BigUint64Array'; } catch {}
+                    }
+                    p42 = __objGetPrototypeOf(p42);
+                }
+            } catch {}
+            return null;
+        };
+        const __taKindOf42 = (self42) => {
+            if (typeof self42 !== 'function') return null;
+            for (const kc42 of __taCtorKinds42) if (kc42[0] === self42) return kc42[1];
+            const byProto42 = __taKindByProtoChain42(self42.prototype);
+            if (byProto42 !== null) return byProto42;
+            try {
+                const d42 = __taDesc36(self42.prototype, __symToStringTag42);
+                if (d42 && 'value' in d42 && typeof d42.value === 'string') return __taKindByName42(d42.value);
+            } catch {}
+            return null;
+        };
+        const __taRecvKind42 = (recv42) => {
+            const byProto42 = __taKindByProtoChain42(__objGetPrototypeOf(recv42));
+            if (byProto42 !== null) return byProto42;
+            try {
+                const d42 = __taDesc36(recv42, __symToStringTag42);
+                if (d42 && 'value' in d42 && typeof d42.value === 'string') return __taKindByName42(d42.value);
+                if (__taTagGet42) return __taKindByName42(__callVia(__taTagGet42, recv42, []));
+            } catch {}
+            return null;
+        };
+        const __taElemToNumber42 = (v42, state42) => {
+            const tv42 = typeof v42;
+            if (tv42 === 'number') return v42;
+            if (tv42 === 'string') {
+                state42.strTotal42 += v42.length;
+                if (state42.strTotal42 > __MAX_TA_STR42) throw new RangeError('TypedArray element too large');
+                return __NumberFn(v42);
+            }
+            if (tv42 === 'bigint' || tv42 === 'symbol') throw new TypeError(tv42 === 'bigint' ? 'Cannot convert a BigInt value to a number' : 'Cannot convert a Symbol value to a number');
+            if (v42 === null) return 0;
+            if (tv42 === 'undefined') return NaN;
+            if (tv42 === 'boolean') return v42 ? 1 : 0;
+            let prim42;
+            let found42 = false;
+            const exotic42 = v42[__symToPrimitive];
+            if (exotic42 !== undefined && exotic42 !== null) {
+                if (typeof exotic42 !== 'function') throw new TypeError('Cannot convert object to primitive value');
+                prim42 = __callVia(exotic42, v42, ['number']);
+                if (prim42 !== null && (typeof prim42 === 'object' || typeof prim42 === 'function')) throw new TypeError('Cannot convert object to primitive value');
+                found42 = true;
+            } else {
+                for (const m42 of ['valueOf', 'toString']) {
+                    const fn42 = v42[m42];
+                    if (typeof fn42 !== 'function') continue;
+                    const r42 = __callVia(fn42, v42, []);
+                    if (r42 === null || (typeof r42 !== 'object' && typeof r42 !== 'function')) { prim42 = r42; found42 = true; break; }
+                }
+            }
+            if (!found42) throw new TypeError('Cannot convert object to primitive value');
+            if (typeof prim42 === 'string') {
+                state42.strTotal42 += prim42.length;
+                if (state42.strTotal42 > __MAX_TA_STR42) throw new RangeError('TypedArray element too large');
+                return __NumberFn(prim42);
+            }
+            if (typeof prim42 === 'bigint' || typeof prim42 === 'symbol') throw new TypeError(typeof prim42 === 'bigint' ? 'Cannot convert a BigInt value to a number' : 'Cannot convert a Symbol value to a number');
+            return __NumberFn(prim42);
+        };
+        const __taWrapMapFn42 = (mapFn42) => {
+            const state42 = { strTotal42: 0 };
+            return function (value42, k42) {
+                const mapped42 = __callVia(mapFn42, undefined, [value42, k42]);
+                return __taElemToNumber42(mapped42, state42);
+            };
+        };
+        const __taMaterializeMeasured42 = (src42, len42) => {
+            const state42 = { strTotal42: 0 };
+            const out42 = [];
+            for (let i42 = 0; i42 < len42; i42++) out42.push(__taElemToNumber42(src42[i42], state42));
+            return out42;
+        };
+        const __taMaterializeRaw42 = (src42, len42) => {
+            const out42 = [];
+            for (let i42 = 0; i42 < len42; i42++) out42.push(src42[i42]);
+            return out42;
+        };
+        const __taCountedNumericIterable42 = (iterable42, method42) => {
+            const state42 = { strTotal42: 0 };
+            return {
+                [__symIteratorCap34]() {
+                    const iterator42 = __callVia(method42, iterable42, []);
+                    if (iterator42 === null || (typeof iterator42 !== 'object' && typeof iterator42 !== 'function')) throw new TypeError('Iterator is not an object');
+                    let count42 = 0;
+                    let closed42 = false;
+                    const closeOnce42 = () => {
+                        if (closed42) return;
+                        closed42 = true;
+                        try { const ret42 = iterator42.return; if (typeof ret42 === 'function') __callVia(ret42, iterator42, []); } catch {}
+                    };
+                    return {
+                        next() {
+                            const nextFn42 = iterator42.next;
+                            if (typeof nextFn42 !== 'function') throw new TypeError('Iterator next is not a function');
+                            const res42 = __callVia(nextFn42, iterator42, []);
+                            if (res42 === null || (typeof res42 !== 'object' && typeof res42 !== 'function')) throw new TypeError('Iterator result is not an object');
+                            if (res42.done) return res42;
+                            count42++;
+                            if (count42 > MAX_CTOR_ITERABLE_ITEMS34) { closeOnce42(); throw new RangeError('Iterable too large'); }
+                            let converted42;
+                            try { converted42 = __taElemToNumber42(res42.value, state42); } catch (err42) { closeOnce42(); throw err42; }
+                            return { done: false, value: converted42 };
+                        },
+                        'return'(...a42) {
+                            if (closed42) return { done: true, value: undefined };
+                            closed42 = true;
+                            const ret42 = iterator42.return;
+                            if (typeof ret42 === 'function') return __callVia(ret42, iterator42, a42);
+                            return { done: true, value: undefined };
+                        },
+                        'throw'(...a42) { const th42 = iterator42.throw; if (typeof th42 === 'function') return __callVia(th42, iterator42, a42); throw new TypeError('Iterator throw is not a function'); },
+                    };
+                },
+            };
+        };
         const __taRestArgs36 = (args, first) => {
             const out = [first];
             for (let i36 = 1; i36 < args.length; i36++) out.push(args[i36]);
@@ -3094,7 +3258,15 @@ globalThis.__WEColor = {
                 if (method !== undefined && method !== null) {
                     if (typeof method !== 'function') throw new TypeError(ctorName + ' value is not iterable');
                     if (__hugeArrayIterable34(arg0, method)) throw new RangeError('Iterable too large');
-                    return __reflectConstruct(origCtor, __taRestArgs36(args, __countedIterable34(arg0, method)), nt);
+                    // Round-42 #3: numeric ctors convert each pulled item
+                    // once in the counting wrapper's JS next() (measured
+                    // string budget, pollable, pull/convert interleaving
+                    // and native allocation timing preserved); BigInt
+                    // ctors keep the plain counted delegate unchanged.
+                    if (ctorName === 'BigInt64Array' || ctorName === 'BigUint64Array') {
+                        return __reflectConstruct(origCtor, __taRestArgs36(args, __countedIterable34(arg0, method)), nt);
+                    }
+                    return __reflectConstruct(origCtor, __taRestArgs36(args, __taCountedNumericIterable42(arg0, method)), nt);
                 }
                 const rawLen = arg0.length;
                 const restores = [];
@@ -3109,6 +3281,16 @@ globalThis.__WEColor = {
                     } finally { __taRestore36(restores); }
                 }
                 const len = __ctorCheckedLength34(rawLen);
+                // Round-42 #3: numeric array-like sources are materialized
+                // once here (single length read above via the checked
+                // length, one read per index) into measured numbers and
+                // delegated as a plain array, so no pinning/second read
+                // reaches the intrinsic. BigInt ctors keep the pinned
+                // delegate / raw materialization below unchanged.
+                if (ctorName !== 'BigInt64Array' && ctorName !== 'BigUint64Array') {
+                    const mat42 = __taMaterializeMeasured42(arg0, len);
+                    return __reflectConstruct(origCtor, __taRestArgs36(args, mat42), nt);
+                }
                 const failed = __taPinIterLen36(arg0, method, len, restores);
                 try {
                     if (failed) {
@@ -3165,6 +3347,25 @@ globalThis.__WEColor = {
                 if (method !== undefined && method !== null) {
                     if (typeof method !== 'function') throw new TypeError('TypedArray.from: value is not iterable');
                     if (__hugeArrayIterable34(items, method)) throw new RangeError('Iterable too large');
+                    // Round-42 #3: for a known NUMERIC constructor the
+                    // raw list is materialized first (the intrinsic
+                    // list-build step, one read per value), then either
+                    // converted to measured numbers here (no mapFn) or
+                    // delegated raw with a measured-conversion wrapped
+                    // mapFn (mapFn still receives raw values, in order).
+                    // BigInt / unknown `this` keep the counted delegate
+                    // exactly (native errors for fake constructors are
+                    // preserved without pre-converting).
+                    if (__taKindOf42(self) === false) {
+                        const rawList42 = __materializeCappedIterable37(items, method);
+                        if (mapFn === undefined) {
+                            const state42 = { strTotal42: 0 };
+                            const nums42 = [];
+                            for (const v42 of rawList42) nums42.push(__taElemToNumber42(v42, state42));
+                            return __applyVia(origFrom, self, [nums42, mapFn]);
+                        }
+                        return __applyVia(origFrom, self, [rawList42, __taWrapMapFn42(mapFn)]);
+                    }
                     return __applyVia(origFrom, self, [__countedIterable34(items, method), mapFn]);
                 }
                 const rawLen = items.length;
@@ -3180,6 +3381,17 @@ globalThis.__WEColor = {
                     } finally { __taRestore36(restores); }
                 }
                 const len = __ctorCheckedLength34(rawLen);
+                // Round-42 #3: known-numeric array-like sources are
+                // materialized once (single length read; one read per
+                // index) into measured numbers, or raw + wrapped mapFn
+                // when a mapFn is present. BigInt / unknown `this`
+                // keep the pinned delegate below unchanged.
+                if (__taKindOf42(self) === false) {
+                    if (mapFn === undefined) {
+                        return __applyVia(origFrom, self, [__taMaterializeMeasured42(items, len), mapFn]);
+                    }
+                    return __applyVia(origFrom, self, [__taMaterializeRaw42(items, len), __taWrapMapFn42(mapFn)]);
+                }
                 const failed = __taPinIterLen36(items, method, len, restores);
                 try {
                     if (failed) {
@@ -3199,7 +3411,8 @@ globalThis.__WEColor = {
                 'use strict';
                 const self = this;
                 let recvOk = false;
-                try { if (__taLengthGet36) { __callVia(__taLengthGet36, self, []); recvOk = true; } } catch {}
+                let recvLen42;
+                try { if (__taLengthGet36) { recvLen42 = __callVia(__taLengthGet36, self, []); recvOk = true; } } catch {}
                 if (!recvOk) return __callVia(origSet, self, [array, offset]);
                 const off = __taToInteger36(offset);
                 if (off < 0) return __callVia(origSet, self, [array, off]);
@@ -3228,6 +3441,23 @@ globalThis.__WEColor = {
                     } finally { __taRestore36(restores); }
                 }
                 const len = __ctorCheckedLength34(rawLen);
+                // Round-42 #3: known-numeric receivers materialize the
+                // array-like source once (already-computed offset and
+                // single-read capped length, checked against the
+                // captured receiver length here) into measured numbers.
+                // The out-of-bounds case delegates a sparse dummy of
+                // the measured length so the intrinsic still raises
+                // its own error (RangeError bounds, or TypeError for a
+                // detached receiver) without any source element/length
+                // re-read. BigInt receivers keep the pinned path below.
+                if (__taRecvKind42(self) === false) {
+                    if (off + len > recvLen42) {
+                        const dummy42 = [];
+                        dummy42.length = len;
+                        return __callVia(origSet, self, [dummy42, off]);
+                    }
+                    return __callVia(origSet, self, [__taMaterializeMeasured42(array, len), off]);
+                }
                 if ((typeof array === 'object' || typeof array === 'function') && __taNeedsLenPin36(array)) {
                     const r = __taPin36(array, 'length', len);
                     if (r !== null) {
@@ -3246,6 +3476,38 @@ globalThis.__WEColor = {
         const __origTaFrom36 = __taCtor36 ? (() => { try { const d = __objGetOwnPropertyDescriptor(__taCtor36, 'from'); return d ? d.value : undefined; } catch { return undefined; } })() : undefined;
         if (typeof __origTaFrom36 === 'function') {
             try { __objDefineProperty(__taCtor36, 'from', { value: __wrapTypedFrom36(__origTaFrom36), writable: true, configurable: true, enumerable: false }); } catch {}
+        }
+        // Round-42 #3 (cont.): %TypedArray%.of (inherited by every typed
+        // ctor, wrapper [[Prototype]] included) converted each argument
+        // in C. For a known numeric `this` the arguments are converted
+        // once in this JS loop (direct-string pre-scan like round-41,
+        // then the measured conversion pass) and delegated as primitive
+        // numbers; BigInt / unknown `this` delegate unconverted exactly
+        // (native missing-constructor TypeError preserved). name/length
+        // are preserved from the intrinsic.
+        const __origTaOf42 = __taCtor36 ? (() => { try { const d = __objGetOwnPropertyDescriptor(__taCtor36, 'of'); return d ? d.value : undefined; } catch { return undefined; } })() : undefined;
+        if (typeof __origTaOf42 === 'function') {
+            const __wrappedOf42 = function () {
+                'use strict';
+                const self42 = this;
+                const args42 = [];
+                for (let ai42 = 0; ai42 < arguments.length; ai42++) args42.push(arguments[ai42]);
+                if (__taKindOf42(self42) !== false) return __applyVia(__origTaOf42, self42, args42);
+                let direct42 = 0;
+                for (const a42 of args42) {
+                    if (typeof a42 === 'string') {
+                        direct42 += a42.length;
+                        if (direct42 > __MAX_TA_STR42) throw new RangeError('TypedArray element too large');
+                    }
+                }
+                const state42 = { strTotal42: 0 };
+                const nums42 = [];
+                for (const a42 of args42) nums42.push(__taElemToNumber42(a42, state42));
+                return __applyVia(__origTaOf42, self42, nums42);
+            };
+            try { __objDefineProperty(__wrappedOf42, 'name', { value: __origTaOf42.name }); } catch {}
+            try { __objDefineProperty(__wrappedOf42, 'length', { value: __origTaOf42.length }); } catch {}
+            try { __objDefineProperty(__taCtor36, 'of', { value: __wrappedOf42, writable: true, configurable: true, enumerable: false }); } catch {}
         }
         const __taProtos36 = [];
         if (__taProto36) __taProtos36.push(__taProto36);
@@ -3266,6 +3528,7 @@ globalThis.__WEColor = {
             const __ctorName36 = __pair36[0];
             const __origCtor36 = __pair36[1];
             const __wrapperCtor36 = __wrapTypedCtor36(__origCtor36, __ctorName36);
+            __taCtorKinds42.push([__wrapperCtor36, __ctorName36 === 'BigInt64Array' || __ctorName36 === 'BigUint64Array']);
             try { __objDefineProperty(globalThis, __ctorName36, { value: __wrapperCtor36, writable: true, configurable: true, enumerable: false }); } catch {}
             let __ownFrom36;
             try { const d = __objGetOwnPropertyDescriptor(__origCtor36, 'from'); __ownFrom36 = d ? d.value : undefined; } catch {}
@@ -4603,6 +4866,17 @@ globalThis.__WEColor = {
                     }
                 }
                 if (!found40) throw new TypeError('Cannot convert object to primitive value');
+                // Round-42 #5: an OBJECT whose string-hint conversion
+                // yields a Symbol primitive throws the native ToString
+                // TypeError (only a Symbol PRIMITIVE argument, which
+                // skips this branch entirely, returns "Symbol(...)").
+                // Delegating the symbol prim to the original String
+                // constructor below would wrongly return the descriptive
+                // string. Paths that stringify through the captured
+                // wrapper (runtime `__StringFn` is this wrapper, so the
+                // round-41 sort key and slot stringification included)
+                // pick the throw up automatically.
+                if (typeof prim40 === 'symbol') throw new TypeError('Cannot convert a Symbol value to a string');
             }
             let str40;
             if (typeof prim40 === 'string') str40 = prim40;
@@ -4611,17 +4885,112 @@ globalThis.__WEColor = {
             if (new.target !== undefined) return __reflectConstruct40(__origString40, [str40], new.target);
             return str40;
         };
+        // Round-42 #2: String.fromCharCode/fromCodePoint ran unwrapped
+        // in C (ToUint32 / ToIntegerOrInfinity per argument), so many
+        // multi-MB digit-string arguments paid unbounded native parsing
+        // with no poll. Wrapped like the round-41 Math.min/max
+        // conversions: a direct-string pre-scan sums string lengths
+        // (O(1), no user code) past 4Mi -> RangeError before any
+        // conversion; the conversion pass then converts each argument
+        // exactly once in this JS loop (number-hint ToPrimitive for
+        // objects, counted string prims — direct or object-derived —
+        // against the same budget before Number parsing, BigInt/Symbol
+        // rejected) and applies ToIntegerOrInfinity (for fromCodePoint
+        // range-checked here in spec order before later arguments
+        // convert) / ToUint32 semantics. The measured primitive
+        // numbers are delegated to the captured intrinsic via apply;
+        // name/length are preserved.
+        const __MAX_STR_STATICS42 = 1 << 22;
+        const __strStaticToNumber42 = (v42, state42) => {
+            const tv42 = typeof v42;
+            if (tv42 === 'number') return v42;
+            if (tv42 === 'string') {
+                state42.strTotal42 += v42.length;
+                if (state42.strTotal42 > __MAX_STR_STATICS42) throw new RangeError('String argument too large');
+                return __NumberFn(v42);
+            }
+            if (tv42 === 'bigint' || tv42 === 'symbol') throw new TypeError(tv42 === 'bigint' ? 'Cannot convert a BigInt value to a number' : 'Cannot convert a Symbol value to a number');
+            if (v42 === null) return 0;
+            if (tv42 === 'undefined') return NaN;
+            if (tv42 === 'boolean') return v42 ? 1 : 0;
+            let prim42;
+            let found42 = false;
+            const exotic42 = __symToPrimitive40 !== undefined ? v42[__symToPrimitive40] : undefined;
+            if (exotic42 !== undefined && exotic42 !== null) {
+                if (typeof exotic42 !== 'function') throw new TypeError('Cannot convert object to primitive value');
+                prim42 = __callVia(exotic42, v42, ['number']);
+                if (__isObject40(prim42)) throw new TypeError('Cannot convert object to primitive value');
+                found42 = true;
+            } else {
+                for (const m42 of ['valueOf', 'toString']) {
+                    const fn42 = v42[m42];
+                    if (typeof fn42 !== 'function') continue;
+                    const r42 = __callVia(fn42, v42, []);
+                    if (!__isObject40(r42)) { prim42 = r42; found42 = true; break; }
+                }
+            }
+            if (!found42) throw new TypeError('Cannot convert object to primitive value');
+            if (typeof prim42 === 'string') {
+                state42.strTotal42 += prim42.length;
+                if (state42.strTotal42 > __MAX_STR_STATICS42) throw new RangeError('String argument too large');
+                return __NumberFn(prim42);
+            }
+            if (typeof prim42 === 'bigint' || typeof prim42 === 'symbol') throw new TypeError(typeof prim42 === 'bigint' ? 'Cannot convert a BigInt value to a number' : 'Cannot convert a Symbol value to a number');
+            return __NumberFn(prim42);
+        };
+        const __wrapStrStatic42 = (orig42, isCodePoint42) => {
+            const wrapped42 = function (...args42) {
+                let direct42 = 0;
+                for (const a42 of args42) {
+                    if (typeof a42 === 'string') {
+                        direct42 += a42.length;
+                        if (direct42 > __MAX_STR_STATICS42) throw new RangeError('String argument too large');
+                    }
+                }
+                const state42 = { strTotal42: 0 };
+                const nums42 = [];
+                for (const a42 of args42) {
+                    const n42 = __strStaticToNumber42(a42, state42);
+                    let int42;
+                    if (n42 !== n42) int42 = 0;
+                    else if (n42 === Infinity || n42 === -Infinity) int42 = n42;
+                    else int42 = n42 < 0 ? __MathCeil(n42) : __MathFloor(n42);
+                    if (isCodePoint42) {
+                        if (int42 < 0 || int42 > 0x10FFFF) throw new RangeError('Invalid code point');
+                        nums42.push(int42);
+                    } else if (int42 === Infinity || int42 === -Infinity) {
+                        nums42.push(0);
+                    } else {
+                        const mod42 = int42 % 4294967296;
+                        nums42.push(mod42 < 0 ? mod42 + 4294967296 : mod42);
+                    }
+                }
+                return __applyVia(orig42, undefined, nums42);
+            };
+            try { __objDefineProperty(wrapped42, 'name', { value: orig42.name }); } catch {}
+            try { __objDefineProperty(wrapped42, 'length', { value: orig42.length }); } catch {}
+            return wrapped42;
+        };
         try { __objDefineProperty(__StringWrapper40, 'name', { value: 'String' }); } catch {}
         try { __objDefineProperty(__StringWrapper40, 'length', { value: 1 }); } catch {}
         try {
             for (const k40 of __objGetOwnPropertyNames(__origString40)) {
-                if (k40 === 'length' || k40 === 'name' || k40 === 'prototype') continue;
+                if (k40 === 'length' || k40 === 'name' || k40 === 'prototype' || k40 === 'fromCharCode' || k40 === 'fromCodePoint') continue;
                 const d40 = __objGetOwnPropertyDescriptor(__origString40, k40);
                 if (d40) { try { __objDefineProperty(__StringWrapper40, k40, d40); } catch {} }
             }
             for (const ks40 of __objGetOwnPropertySymbols(__origString40)) {
                 const ds40 = __objGetOwnPropertyDescriptor(__origString40, ks40);
                 if (ds40) { try { __objDefineProperty(__StringWrapper40, ks40, ds40); } catch {} }
+            }
+        } catch {}
+        try {
+            for (const pair42 of [['fromCharCode', false], ['fromCodePoint', true]]) {
+                const desc42 = __objGetOwnPropertyDescriptor(__origString40, pair42[0]);
+                const orig42 = desc42 ? desc42.value : undefined;
+                if (typeof orig42 === 'function') {
+                    try { __objDefineProperty(__StringWrapper40, pair42[0], { value: __wrapStrStatic42(orig42, pair42[1]), writable: true, configurable: true, enumerable: false }); } catch {}
+                }
             }
         } catch {}
         try { __objDefineProperty(__StringWrapper40, 'prototype', { value: __origString40.prototype, writable: false, configurable: false, enumerable: false }); } catch {}
@@ -9316,6 +9685,15 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
     // arguments never convert). The measured numeric primitives are
     // delegated to the captured intrinsic via apply. The VM polls
     // between arguments in both passes.
+    //
+    // Round-42 #1: Math.hypot gets the same wrap (direct pre-scan +
+    // one spec conversion pass through the same helper/budget, then
+    // delegation of the measured primitives to the captured
+    // intrinsic). Unlike min/max it must NOT short-circuit at the
+    // first NaN: hypot converts every argument (a later BigInt/Symbol
+    // still throws, a later Infinity still wins over an earlier NaN
+    // in the delegated intrinsic), so all measured numbers are
+    // collected and delegated together.
     {
         const __origOf41 = (target41, name41) => { try { const d = target41 ? __objGetOwnPropertyDescriptor(target41, name41) : undefined; return d ? d.value : undefined; } catch { return undefined; } };
         const __install41 = (target41, name41, orig41, wrapped41) => {
@@ -9409,6 +9787,27 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
             if (typeof __origMathMin41 === 'function') __install41(g.Math, 'min', __origMathMin41, __wrapMathMinMax41(__origMathMin41));
             const __origMathMax41 = __origOf41(g.Math, 'max');
             if (typeof __origMathMax41 === 'function') __install41(g.Math, 'max', __origMathMax41, __wrapMathMinMax41(__origMathMax41));
+            const __origMathHypot42 = __origOf41(g.Math, 'hypot');
+            if (typeof __origMathHypot42 === 'function') {
+                const __wrappedHypot42 = function (...args42) {
+                    let direct42 = 0;
+                    for (const a42 of args42) {
+                        if (typeof a42 === 'string') {
+                            direct42 += a42.length;
+                            if (direct42 > __MAX_MATH_STR41) throw new RangeError('Math argument too large');
+                        }
+                    }
+                    const state42 = { strTotal41: 0 };
+                    const nums42 = [];
+                    for (const a42 of args42) {
+                        // No NaN short-circuit (see the block comment):
+                        // every argument converts exactly once here.
+                        nums42.push(__mathArgToNumber41(a42, state42));
+                    }
+                    return __applyVia(__origMathHypot42, undefined, nums42);
+                };
+                __install41(g.Math, 'hypot', __origMathHypot42, __wrappedHypot42);
+            }
         }
     }
     // Freeze the intrinsic prototypes (captured at runtime start, before
@@ -17759,7 +18158,13 @@ export function update(v) { return v; }",
         let out2 = e
             .step_frame_diff(&frame)
             .expect("second frame with lone surrogates still succeeds");
-        assert!(out2.slots.iter().all(|(k, _)| k != "bad") || true);
+        // The bad slot's (sanitized) value is unchanged on the second
+        // frame, so it must NOT reappear in the second-frame diff.
+        assert!(
+            out2.slots.iter().all(|(k, _)| k != "bad"),
+            "unchanged bad slot must not reappear in second-frame diff slots: {:?}",
+            out2.slots
+        );
         let states = e.layer_states().expect("layer states read");
         let lb = states
             .iter()
@@ -19875,6 +20280,149 @@ export function update(v) { return v; }",
         assert_eq!(
             out,
             "abc|a1nullundefinedtrue|aX:1|Rb|XTypeError|XTypeError|XTypeError|XRangeError|XRangeError|200000|1|concat:1|1,2,3,4|XRangeError|1048576|true|1|3|3|1|true:-1|-1:true|0:true|1:1|3|1|1:-1:true|XTypeError|1:0|2:1|1:true|1:1:false:-1|true|1:true|0:true|indexOf:1:includes:1:lastIndexOf:1|1,10,20,9|true:1,2,3|1,3,:3:false|1,3,:true:true|3,2,1|1,2,3:3,1,2:false|1,3,:3:true|true|true|true|XTypeError|XTypeError|1:1:2,3|true:ab|sort:1:toSorted:1|1:2|2000|4096|XRangeError|XRangeError|65536|XRangeError|1,3,4|1|XTypeError|true|ab|true|9:1|true|XRangeError|7|assign:2|1:3|Infinity:-Infinity|2:10|3:1|7:number|NaN:0|XTypeError|XTypeError|XTypeError|XRangeError|XRangeError|5|true:false|12|min:2:max:2"
+        );
+    }
+
+    #[test]
+    fn round42_hypot_string_statics_typedarray_finalization_string_symbol() {
+        // Round-42: #1 Math.hypot converts every argument once in a JS
+        // loop (direct + object-derived string lengths capped at 4Mi,
+        // NaN/Infinity delegated intact — no min/max short-circuit).
+        // #2 String.fromCharCode/fromCodePoint convert each argument
+        // once (ToIntegerOrInfinity/ToUint32, fromCodePoint range in
+        // spec order), direct strings pre-summed past 4Mi -> RangeError,
+        // delegating measured numbers. #3 numeric TypedArray ctor/from/
+        // set/of materialize sources once into measured numbers
+        // (single index/value reads, string budget capped), BigInt
+        // arrays unchanged. #4 plain FinalizationRegistry() throws
+        // TypeError. #5 String(object->Symbol) throws TypeError while
+        // String(Symbol primitive) still returns "Symbol(...)".
+        let e = engine();
+        e.set_frame_budget(Duration::from_secs(60));
+        let out = run(
+            &e,
+            "r",
+            "L",
+            r#"export function update(v) {
+                 const parts = [];
+                 const att = (f) => { try { return f(); } catch (err) { return 'X' + err.name; } };
+                 // #1 hypot
+                 parts.push(String(Math.hypot(3, 4)));
+                 parts.push(String(Math.hypot()));
+                 parts.push(String(Math.hypot('3', '4')));
+                 parts.push(String(Math.hypot(Infinity, NaN)));
+                 parts.push(String(Math.hypot(NaN, Infinity)));
+                 parts.push(String(Math.hypot(NaN, 3)));
+                 { let vc = 0; parts.push(String(Math.hypot(NaN, { valueOf() { vc++; return 1; } })) + ':' + vc); }
+                 parts.push(att(() => Math.hypot(NaN, 1n)));
+                 parts.push(att(() => Math.hypot(Infinity, Symbol('s'))));
+                 { let hint = ''; const mo = { [Symbol.toPrimitive](h) { hint = h; return '3'; } }; parts.push(String(Math.hypot(mo, 4)) + ':' + hint); }
+                 parts.push(att(() => Math.hypot({ valueOf() { return '9'.repeat(3000000); } }, { valueOf() { return '9'.repeat(3000000); } })));
+                 parts.push(att(() => Math.hypot('9'.repeat(5000000))));
+                 parts.push(String(Math.hypot('9'.repeat(4000000), 0)));
+                 parts.push(Math.hypot.name + ':' + Math.hypot.length);
+                 // #2 String statics
+                 parts.push(String.fromCharCode(72, 105));
+                 parts.push(String(String.fromCharCode().length));
+                 parts.push(String.fromCharCode(65.9));
+                 parts.push(String.fromCharCode('66'));
+                 parts.push(String(String.fromCharCode(NaN).charCodeAt(0)));
+                 parts.push(String(String.fromCharCode(Infinity).charCodeAt(0)));
+                 parts.push(String(String.fromCharCode(-1).charCodeAt(0)));
+                 parts.push(String(String.fromCharCode(0x1F600).charCodeAt(0)));
+                 parts.push(String(String.fromCharCode(0xD800).charCodeAt(0)));
+                 { let vc = 0; parts.push(String.fromCharCode({ valueOf() { vc++; return 65; } }) + ':' + vc); }
+                 { let hint = ''; const mo = { [Symbol.toPrimitive](h) { hint = h; return '67'; } }; parts.push(String.fromCharCode(mo) + ':' + hint); }
+                 parts.push(att(() => String.fromCharCode(1n)));
+                 parts.push(att(() => String.fromCharCode(Symbol('s'))));
+                 parts.push(att(() => String.fromCharCode('9'.repeat(5000000))));
+                 parts.push(att(() => String.fromCharCode({ valueOf() { return '1'.repeat(3000000); } }, { valueOf() { return '1'.repeat(3000000); } })));
+                 parts.push(String(String.fromCharCode('9'.repeat(4000000)).length));
+                 parts.push(String.fromCodePoint(65.9));
+                 parts.push(String(String.fromCodePoint(0x1F600).codePointAt(0)));
+                 parts.push(String(String.fromCodePoint(NaN).charCodeAt(0)));
+                 parts.push(att(() => String.fromCodePoint(-1)));
+                 parts.push(att(() => String.fromCodePoint(0x110000)));
+                 parts.push(att(() => String.fromCodePoint(Infinity)));
+                 { let vc = 0; parts.push(att(() => String.fromCodePoint(-1, { valueOf() { vc++; return 65; } })) + ':' + vc); }
+                 parts.push(att(() => String.fromCodePoint(1n)));
+                 parts.push(att(() => String.fromCharCode({ valueOf() { return Symbol('s'); } })));
+                 parts.push(String.fromCharCode.name + ':' + String.fromCharCode.length + ':' + String.fromCodePoint.name + ':' + String.fromCodePoint.length);
+                 { const fcc = String.fromCharCode; parts.push(fcc(65)); }
+                 // #4 FinalizationRegistry plain call
+                 parts.push(att(() => FinalizationRegistry(() => {})));
+                 parts.push(att(() => FinalizationRegistry(123)));
+                 parts.push(String(new FinalizationRegistry(() => {}) instanceof FinalizationRegistry));
+                 { class MyFR extends FinalizationRegistry {} const inst = new MyFR(() => {}); parts.push(String(inst instanceof MyFR && inst instanceof FinalizationRegistry)); }
+                 // #5 String wrapper Symbol prim from an object
+                 parts.push(String(Symbol('x')));
+                 parts.push(att(() => String({ [Symbol.toPrimitive]() { return Symbol('x'); } })));
+                 parts.push(att(() => String({ toString() { return Symbol('x'); } })));
+                 parts.push(att(() => String({ toString() { return {}; }, valueOf() { return Symbol('x'); } })));
+                 parts.push(att(() => new String({ toString() { return Symbol('x'); } })));
+                 parts.push(String({ toString() { return 'zz'; } }));
+                 parts.push(att(() => { const a = [{ toString() { return Symbol('s'); } }, 'a']; a.sort(); return 'sorted'; }));
+                 // #3 numeric TypedArray conversions
+                 class MyU8 extends Uint8Array {}
+                 function* genC42() { yield '3'; yield 4; }
+                 function* genFrom42() { yield '4'; yield 5; }
+                 parts.push(new Uint8Array(['10', 2]).join(','));
+                 parts.push(new Float64Array([1.5, '2.5']).join(','));
+                 parts.push(new Uint8Array([1.9, -1.9]).join(','));
+                 parts.push(att(() => new Uint8Array([1n])));
+                 parts.push(att(() => new Uint8Array(['9'.repeat(5000000)])));
+                 parts.push(att(() => new Uint8Array([{ valueOf() { return '9'.repeat(3000000); } }, { valueOf() { return '9'.repeat(3000000); } }])));
+                 { let vc = 0; const u = new Uint8Array([{ valueOf() { vc++; return 7; } }]); parts.push(String(u[0]) + ':' + vc); }
+                 { let gc = 0; const arr = [0]; Object.defineProperty(arr, '0', { configurable: true, get() { gc++; return 5; } }); const u = new Uint8Array(arr); parts.push(String(u[0]) + ':' + gc); }
+                 parts.push(new Uint8Array(genC42()).join(','));
+                 parts.push(new Uint8Array({ length: 2, 0: '5', 1: 6 }).join(','));
+                 { let gc = 0; const al = { length: 2, 1: 8 }; Object.defineProperty(al, '0', { configurable: true, get() { gc++; return '9'; } }); const u = new Uint8Array(al); parts.push(u.join(',') + ':' + gc); }
+                 parts.push(att(() => new Uint8Array({ length: 1, 0: '9'.repeat(5000000) })));
+                 parts.push(att(() => new Uint8Array({ length: 2, 0: { valueOf() { return '9'.repeat(3000000); } }, 1: { valueOf() { return '9'.repeat(3000000); } } })));
+                 parts.push(new Float64Array({ length: 2 }).join(','));
+                 { let lc = 0; const al = { length: { valueOf() { lc++; return 2; } }, 0: 7, 1: 8 }; const u = new Uint8Array(al); parts.push(u.join(',') + ':' + lc); }
+                 parts.push(new BigInt64Array([1n, 2n]).join(','));
+                 parts.push(new BigInt64Array(['5']).join(','));
+                 parts.push(new BigInt64Array({ length: 1, 0: 5n }).join(','));
+                 { const m = new MyU8({ length: 1, 0: '300' }); parts.push(String(m instanceof MyU8 && m[0] === 44)); }
+                 parts.push(Uint8Array.from(['10', 2]).join(','));
+                 parts.push(Uint8Array.from({ length: 2, 0: '5', 1: 6 }).join(','));
+                 { let gc = 0; const al = { length: 2, 1: 8 }; Object.defineProperty(al, '0', { configurable: true, get() { gc++; return '9'; } }); const u = Uint8Array.from(al); parts.push(u.join(',') + ':' + gc); }
+                 parts.push(Uint8Array.from(['10'], (x) => x + 1).join(','));
+                 parts.push(att(() => Uint8Array.from([1], () => '9'.repeat(5000000))));
+                 parts.push(Uint8Array.from(genFrom42()).join(','));
+                 parts.push(att(() => Uint8Array.from(['9'.repeat(5000000)])));
+                 parts.push(Uint8Array.from('12').join(','));
+                 parts.push(BigInt64Array.from([1n, 2n]).join(','));
+                 parts.push(BigInt64Array.from(['5']).join(','));
+                 { const mf = MyU8.from({ length: 1, 0: '300' }); parts.push(String(mf instanceof MyU8 && mf[0] === 44)); }
+                 parts.push(Object.getPrototypeOf(Uint8Array).from.call(Uint8Array, ['300']).join(','));
+                 { const u = new Uint8Array(4); u.set(['10', 2], 1); parts.push(u.join(',')); }
+                 { let gc = 0; const u = new Uint8Array(4); const src = { length: 2, 1: 8 }; Object.defineProperty(src, '0', { configurable: true, get() { gc++; return '9'; } }); u.set(src); parts.push(u.join(',') + ':' + gc); }
+                 parts.push(att(() => { const u = new Uint8Array(2); u.set(['9'.repeat(5000000)]); return 'done'; }));
+                 parts.push(att(() => { const u = new Uint8Array(2); u.set([{ valueOf() { return '9'.repeat(3000000); } }, { valueOf() { return '9'.repeat(3000000); } }]); return 'done'; }));
+                 { let gc = 0; const u = new Uint8Array(2); const src = { length: 2, 1: 8 }; Object.defineProperty(src, '0', { configurable: true, get() { gc++; return 9; } }); parts.push(att(() => { u.set(src, 1); return 'done'; }) + ':' + gc); }
+                 { const f = new Float64Array(2); f.set(['1.5', 2]); parts.push(f.join(',')); }
+                 { const b = new BigInt64Array(2); b.set([1n, 2n]); parts.push(b.join(',')); }
+                 { const b = new BigInt64Array(2); b.set(['5']); parts.push(b.join(',')); }
+                 { const db = new ArrayBuffer(4); const dv = new Uint8Array(db); db.transfer(); parts.push(att(() => { dv.set([1]); return 'done'; })); }
+                 parts.push(Uint8Array.of(300, 2).join(','));
+                 parts.push(Uint8Array.of('10', 2).join(','));
+                 parts.push(Float64Array.of('1.5', 2).join(','));
+                 parts.push(att(() => Uint8Array.of('9'.repeat(5000000))));
+                 parts.push(att(() => Uint8Array.of({ valueOf() { return '9'.repeat(3000000); } }, { valueOf() { return '9'.repeat(3000000); } })));
+                 { let vc = 0; parts.push(String(Uint8Array.of({ valueOf() { vc++; return 7; } })[0]) + ':' + vc); }
+                 parts.push(att(() => Uint8Array.of(1n)));
+                 parts.push(BigInt64Array.of(1n, 2n).join(','));
+                 parts.push(BigInt64Array.of('5').join(','));
+                 { const mo = MyU8.of('300'); parts.push(String(mo instanceof MyU8 && mo[0] === 44)); }
+                 parts.push(Uint8Array.of.name + ':' + Uint8Array.of.length);
+                 return parts.join('|');
+               }"#,
+        );
+        assert_eq!(
+            out,
+            "5|0|5|Infinity|Infinity|NaN|NaN:1|XTypeError|XTypeError|5:number|XRangeError|XRangeError|Infinity|hypot:2|Hi|0|A|B|0|0|65535|62976|55296|A:1|C:number|XTypeError|XTypeError|XRangeError|XRangeError|1|A|128512|0|XRangeError|XRangeError|XRangeError|XRangeError:0|XTypeError|XTypeError|fromCharCode:1:fromCodePoint:1|A|XTypeError|XTypeError|true|true|Symbol(x)|XTypeError|XTypeError|XTypeError|XTypeError|zz|XTypeError|10,2|1.5,2.5|1,255|XTypeError|XRangeError|XRangeError|7:1|5:1|3,4|5,6|9,8:1|XRangeError|XRangeError|NaN,NaN|7,8:1|1,2|5|5|true|10,2|5,6|9,8:1|101|XRangeError|4,5|XRangeError|1,2|1,2|5|true|44|0,10,2,0|9,8,0,0:1|XRangeError|XRangeError|XRangeError:0|1.5,2|1,2|5,0|XTypeError|44,2|10,2|1.5,2|XRangeError|XRangeError|7:1|XTypeError|1,2|5|true|of:0"
         );
     }
 }

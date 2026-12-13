@@ -420,7 +420,8 @@ fn expand_includes(vfs: &WallpaperVfs, source: &str) -> IoResult<String> {
     // still consulted before a hit (a path currently being expanded is
     // skipped, as before), and the output cap still applies to the
     // expanded text a hit inserts.
-    let mut memo: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut memo: std::collections::HashMap<(String, String), String> =
+        std::collections::HashMap::new();
     expand_includes_recursive(vfs, source, 0, &mut stack, &mut result, &mut memo)?;
     Ok(result)
 }
@@ -446,7 +447,7 @@ fn expand_includes_recursive(
     depth: usize,
     stack: &mut Vec<String>,
     result: &mut String,
-    memo: &mut std::collections::HashMap<String, String>,
+    memo: &mut std::collections::HashMap<(String, String), String>,
 ) -> IoResult<()> {
     // A BOM at the head of an included file is the same non-token
     // downstream as at a stage entry: strip it before scanning its
@@ -489,7 +490,12 @@ fn expand_includes_recursive(
                 // Already being expanded: a cycle.
                 continue;
             }
-            if let Some(cached) = memo.get(&full_inc) {
+            // Memo keyed by ancestor stack too: an expansion computed
+            // under one ancestor chain skips cycle targets another
+            // chain would expand (and vice versa), so a path-only hit
+            // spliced the wrong subtree in under a different stack.
+            let memo_key = (full_inc.clone(), stack.join("\u{1f}"));
+            if let Some(cached) = memo.get(&memo_key) {
                 // Diamond reuse: insert the memoised expansion without
                 // re-reading/re-expanding the subtree. The depth and
                 // output caps apply exactly as on the cold path.
@@ -526,7 +532,7 @@ fn expand_includes_recursive(
                 // by the same total budget as the output cap.
                 let memo_total: usize = memo.values().map(|v| v.len()).sum();
                 if memo_total.saturating_add(expanded.len()) <= MAX_EXPANDED_SHADER_BYTES {
-                    memo.insert(full_inc, expanded.clone());
+                    memo.insert(memo_key, expanded.clone());
                 }
                 result.push_str(&expanded);
                 // Same post-append cap as the memoised path: an include
@@ -656,8 +662,10 @@ fn joined_varying_decl_lines(src: &str) -> Vec<String> {
             return true;
         }
         // Split after the keyword/qualifiers only (`varying\n vec2 …`).
+        // Masked: a comment-led keyword run (`/*c*/ varying`) reads the
+        // comment as its first token on the raw text.
         !seg.is_empty()
-            && seg.split_whitespace().all(|tok| {
+            && strip_comments(seg).split_whitespace().all(|tok| {
                 matches!(
                     tok,
                     "varying"
@@ -843,7 +851,11 @@ pub fn apply_linked_varying_compatibility(vert_src: &str, frag_src: &str) -> Str
                 .filter(|decl| decl.1 == 4 && matches!(decl.0, "varying" | "in"))
             {
                 for segment in split_top_level_commas(rest.trim()) {
-                    if let Some(token) = segment.split_whitespace().next() {
+                    // Comment-led declarator (`varying vec4 a, /*c*/ v_B;`):
+                    // mask comments before taking the name token, or the
+                    // comment itself reads as the declarator name.
+                    let masked_seg = strip_comments(segment);
+                    if let Some(token) = masked_seg.split_whitespace().next() {
                         let base = token
                             .split(['[', ';', '{', '}', ','])
                             .next()
@@ -885,7 +897,11 @@ pub fn apply_linked_varying_compatibility(vert_src: &str, frag_src: &str) -> Str
         let indent = &line[..line.len() - line.trim_start().len()];
         let core = trimmed.split("//").next().unwrap_or(trimmed).trim();
         let base_of = |seg: &str| {
-            seg.split_whitespace()
+            // Masked scan (see the fragment scan above): a comment-led
+            // declarator segment's first token is the comment, not the name.
+            let masked_seg = strip_comments(seg);
+            masked_seg
+                .split_whitespace()
                 .next()
                 .unwrap_or("")
                 .split(['[', ';', '{', '}', ','])
@@ -3423,7 +3439,12 @@ pub fn apply_fragment_texcoord_compatibility(frag_src: &str) -> String {
                     split_top_level_commas(rest.trim().trim_end_matches(';'))
                         .iter()
                         .any(|seg| {
-                            seg.trim()
+                            // Masked scan: a comment-led declarator
+                            // (`/*c*/ v_TexCoord`) never equals the name
+                            // on the raw text.
+                            let masked_seg = strip_comments(seg);
+                            masked_seg
+                                .trim()
                                 .split(['[', '=', ';'])
                                 .next()
                                 .unwrap_or("")
@@ -3452,6 +3473,13 @@ pub fn apply_fragment_texcoord_compatibility(frag_src: &str) -> String {
     let replaced = {
         let mut out = String::with_capacity(frag_src.len() + 16);
         let mut pos = 0usize;
+        // Incremental prefix tracker: `inside_sample_call` rescanned
+        // (and re-tokenised) the whole prefix per occurrence — O(n^2)
+        // on a large fragment shader. The tracker is fed each source
+        // byte exactly once up to the current match and its
+        // `sample_call` mirrors `inside_sample_call` on that prefix.
+        let mut tracker = PrefixTracker::new();
+        let mut fed = 0usize;
         loop {
             // Identifier-boundary-aware: `my_v_TexCoord + CAST2(` must
             // not splice `.xy` into the longer identifier.
@@ -3481,8 +3509,10 @@ pub fn apply_fragment_texcoord_compatibility(frag_src: &str) -> String {
                 break;
             };
             out.push_str(&frag_src[pos..at]);
+            tracker.feed_str(&frag_src[fed..at]);
+            fed = at;
             let proj = matches!(
-                inside_sample_call(&frag_src[..at]).as_deref(),
+                tracker.sample_call().as_deref(),
                 Some(
                     "textureProj"
                         | "textureLodProj"
@@ -5469,11 +5499,16 @@ pub fn apply_truncating_assignment_compatibility(src: &str) -> String {
             // `)` *before* the assignment `=`. Searching the whole segment
             // would take a call RHS's own closing paren (`d = getPos()`)
             // as the boundary and lose the statement entirely.
+            // Boundary/`=` search on the comment-masked twin (byte-length
+            // preserving, so offsets index `segment`): parens/equals in a
+            // block comment (`/* ) = */ v = …`) previously moved the
+            // boundary or hid the real assignment entirely.
+            let masked_segment = strip_comments(segment);
             let eq_search_end = {
                 // Paren-aware: the first `=` may be a comparison inside a
                 // control header (`if (a == b) v = …`, a `for` init), which
                 // must not hide the real assignment after the header.
-                let b = segment.as_bytes();
+                let b = masked_segment.as_bytes();
                 let mut depth = 0i32;
                 let mut found = segment.len();
                 for (i, &ch) in b.iter().enumerate() {
@@ -5481,7 +5516,7 @@ pub fn apply_truncating_assignment_compatibility(src: &str) -> String {
                         b'(' | b'[' => depth += 1,
                         b')' | b']' => depth -= 1,
                         b'=' if depth <= 0 => {
-                            let prev = segment[..i].chars().next_back();
+                            let prev = masked_segment[..i].chars().next_back();
                             if b.get(i + 1) != Some(&b'=')
                                 && !prev.is_some_and(|c| "=<>!".contains(c))
                             {
@@ -5494,7 +5529,7 @@ pub fn apply_truncating_assignment_compatibility(src: &str) -> String {
                 }
                 found
             };
-            let boundary = segment[..eq_search_end]
+            let boundary = masked_segment[..eq_search_end]
                 .rfind(['{', '}', ')'])
                 .map(|at| {
                     at + segment[at..]
@@ -5536,13 +5571,16 @@ pub fn apply_truncating_assignment_compatibility(src: &str) -> String {
                 }
                 break;
             }
-            let Some(eq) = stmt_core.find('=') else {
+            // `=` search on the comment-masked core: an `=` inside a block
+            // comment before the statement hid the real assignment.
+            let masked_core = strip_comments(stmt_core);
+            let Some(eq) = masked_core.find('=') else {
                 continue;
             };
             // Plain `=` or a compound `+=`/`-=`/`*=`/`/=` (operator directly
             // before the `=`): not `==`, `>=`, `<=`, `!=`, … .
-            let before_eq = stmt_core[..eq].chars().next_back();
-            let after_eq = stmt_core[eq + 1..].chars().next();
+            let before_eq = masked_core[..eq].chars().next_back();
+            let after_eq = masked_core[eq + 1..].chars().next();
             if after_eq == Some('=') {
                 continue;
             }
@@ -5553,7 +5591,7 @@ pub fn apply_truncating_assignment_compatibility(src: &str) -> String {
             } else {
                 (eq, None)
             };
-            let (lhs, rhs) = (stmt_core[..lhs_end].trim(), stmt_core[eq + 1..].trim());
+            let (lhs, rhs) = (masked_core[..lhs_end].trim(), masked_core[eq + 1..].trim());
             // Swizzled/indexed LHS count at their resulting width (`v.xy`,
             // `arr[0]`, `v[0]`), not just bare identifiers.
             let Some(lw) = truncating_lhs_width(lhs, &widths, &array_dims) else {
@@ -6261,7 +6299,11 @@ fn convert_plain_scalar_statement(
             out_segments.push(segment.to_string());
             continue;
         }
-        let boundary = segment
+        // Boundary on the comment-masked twin (byte-length preserving):
+        // a brace inside a block comment (`/* { */ x = …`) previously
+        // became the statement boundary and hid the assignment.
+        let masked_segment = strip_comments(segment);
+        let boundary = masked_segment
             .rfind(['{', '}'])
             .map(|at| {
                 at + segment[at..]
@@ -6330,20 +6372,25 @@ fn convert_plain_scalar_statement(
         // Per-segment conversion: an unconvertible segment (unknown target
         // type, no return type, ambiguous RHS) keeps its original text and
         // must never abandon conversions already made on earlier segments.
+        // Comment-masked core for the return/`=` searches below
+        // (byte-length preserving, so offsets index `core`): an `=` or
+        // bracket inside a block comment previously hid the real
+        // assignment or read as the LHS.
+        let masked_core = strip_comments(core);
         let replacement: Option<String> = (|| -> Option<String> {
-            if core.starts_with("return")
-                && core[6..]
+            if masked_core.starts_with("return")
+                && masked_core[6..]
                     .chars()
                     .next()
                     .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'))
             {
                 let ty = return_ty?;
-                let wrapped = wrap_rhs(&core[6..], ty)?;
+                let wrapped = wrap_rhs(&masked_core[6..], ty)?;
                 return Some(format!("return {wrapped}"));
             }
             // Plain `=` or compound `+=`/`-=`/`*=`/`/=`/`%=` at bracket
             // depth 0 only (not `==`/`>=`/…).
-            let bytes = core.as_bytes();
+            let bytes = masked_core.as_bytes();
             let (mut depth, mut eq_at, mut compound_op) = (0i32, None, None);
             for (i, &b) in bytes.iter().enumerate() {
                 match b {
@@ -6355,13 +6402,13 @@ fn convert_plain_scalar_statement(
                             continue;
                         }
                         // Compound operator directly before the `=`.
-                        let prev_adj = core[..i].chars().next_back();
+                        let prev_adj = masked_core[..i].chars().next_back();
                         if matches!(prev_adj, Some('+' | '-' | '*' | '/' | '%')) {
                             eq_at = Some(i);
                             compound_op = prev_adj;
                             break;
                         }
-                        let prev = core[..i].trim_end().chars().next_back();
+                        let prev = masked_core[..i].trim_end().chars().next_back();
                         if !prev.is_some_and(|c| "=<>!+-*/%&|".contains(c)) {
                             eq_at = Some(i);
                             break;
@@ -6372,18 +6419,18 @@ fn convert_plain_scalar_statement(
             }
             let eq = eq_at?;
             let lhs_end = if compound_op.is_some() { eq - 1 } else { eq };
-            let lhs = core[..lhs_end].trim();
+            let lhs = masked_core[..lhs_end].trim();
             let lhs_ty = resolve_lhs_type(lhs, types, array_dims)?;
             let ty = lhs_ty.as_str();
             // `%=` has no GLSL float form: rewrite it through the modulo
             // path as `lhs = mod(lhs, rhs)` (integer `%=` keeps its `%`
             // via the typed modulo rewrite inside `wrap_rhs`).
             if compound_op == Some('%') {
-                let synthetic = format!("{lhs} % {}", core[eq + 1..].trim());
+                let synthetic = format!("{lhs} % {}", masked_core[eq + 1..].trim());
                 let wrapped = wrap_rhs(&synthetic, ty)?;
                 return Some(format!("{lhs} = {wrapped}"));
             }
-            let wrapped = wrap_rhs(&core[eq + 1..], ty)?;
+            let wrapped = wrap_rhs(&masked_core[eq + 1..], ty)?;
             Some(match compound_op {
                 Some(op) => format!("{lhs} {op}= {wrapped}"),
                 None => format!("{lhs} = {wrapped}"),
@@ -6655,7 +6702,11 @@ fn convert_scalar_decl(
             out_segments.push(segment.to_string());
             continue;
         }
-        let boundary = segment
+        // Boundary on the comment-masked twin (byte-length preserving):
+        // a brace inside a block comment (`/* { */ x = …`) previously
+        // became the statement boundary and hid the assignment.
+        let masked_segment = strip_comments(segment);
+        let boundary = masked_segment
             .rfind(['{', '}'])
             .map(|at| {
                 at + segment[at..]
@@ -9055,8 +9106,10 @@ pub(crate) fn attribute_declarations(src: &str) -> Vec<(u32, String, String)> {
     // post-directive declarators keep their reflected locations.
     let mut resume_prefix: Option<String> = None;
     let mut resume_armed = false;
-    let mut resume_suspended = false;
     let mut resume_cond_depth = 0i32;
+    // Open resumed segment (see the 450 rewrite): branch directives
+    // arm the saved prefix for every branch segment.
+    let mut resume_segment_open = false;
     // Scan the comment-stripped source: the per-line `//` split below
     // missed declarations led by a `/* … */` block comment (the
     // comment text read as the line head and the starter test failed).
@@ -9071,38 +9124,43 @@ pub(crate) fn attribute_declarations(src: &str) -> Vec<(u32, String, String)> {
             // fresh line once armed (after a non-conditional directive
             // or the `#endif` closing an intervening conditional)
             // resumes the broken declaration with its type prefix.
+            // Branch-arming resume (mirrors the 450 rewrite): the saved
+            // prefix is cloned into every branch segment, never taken.
+            let mut resume_applied = false;
             if resume_prefix.is_some() && text.trim_start().starts_with('#') {
                 match directive_keyword(text.trim()) {
                     Some("if" | "ifdef" | "ifndef") => {
                         resume_cond_depth += 1;
-                        resume_armed = false;
-                        resume_suspended = true;
+                        if resume_segment_open {
+                            resume_armed = true;
+                        }
+                        resume_segment_open = false;
                     }
                     Some("elif" | "else") => {
-                        resume_armed = false;
-                        resume_suspended = true;
+                        resume_armed = true;
+                        resume_segment_open = false;
                     }
                     Some("endif") => {
                         if resume_cond_depth > 0 {
                             resume_cond_depth -= 1;
                         }
-                        if resume_cond_depth == 0 {
+                        if resume_segment_open || resume_cond_depth == 0 {
                             resume_armed = true;
-                            resume_suspended = false;
                         }
+                        resume_segment_open = false;
                     }
                     _ => {
-                        if resume_cond_depth == 0 {
+                        if resume_segment_open || resume_cond_depth == 0 {
                             resume_armed = true;
-                            resume_suspended = false;
                         }
                     }
                 }
-            } else if resume_prefix.is_some() && resume_armed && !resume_suspended {
-                if let Some(prefix) = resume_prefix.take() {
+            } else if resume_prefix.is_some() && resume_armed {
+                if let Some(prefix) = resume_prefix.clone() {
                     text = format!("{prefix}{text}");
+                    resume_applied = true;
+                    resume_segment_open = true;
                     resume_armed = false;
-                    resume_cond_depth = 0;
                 }
             }
             // Wrapped attribute declarations (`attribute vec4 a_P,\n
@@ -9138,16 +9196,18 @@ pub(crate) fn attribute_declarations(src: &str) -> Vec<(u32, String, String)> {
                     // same-line chunks of THIS text must not pull fresh
                     // physical lines either (the directive sits ahead
                     // of them in the queue).
-                    while resume_prefix.is_none() && !joined_text[tail_start..].contains(';') {
+                    while !(resume_prefix.is_some() && !resume_applied)
+                        && !joined_text[tail_start..].contains(';')
+                    {
                         match lines.next() {
                             Some(cont) => {
                                 if cont.trim_start().starts_with('#') {
-                                    resume_prefix = Some(
-                                        resumed_decl_prefix(&joined_text)
-                                            .unwrap_or_else(|| joined_text.clone()),
-                                    );
+                                    let full = resumed_decl_prefix(&joined_text)
+                                        .unwrap_or_else(|| joined_text.clone());
+                                    let seg_start = full.rfind([';', '}']).map_or(0, |at| at + 1);
+                                    resume_prefix = Some(full[seg_start..].to_string());
                                     resume_armed = false;
-                                    resume_suspended = false;
+                                    resume_segment_open = true;
                                     resume_cond_depth = 0;
                                     pending.push_back(cont.to_string());
                                     break;
@@ -9159,6 +9219,16 @@ pub(crate) fn attribute_declarations(src: &str) -> Vec<(u32, String, String)> {
                             None => break,
                         }
                     }
+                }
+            }
+            // A resumed segment that terminated closes (mirrors the 450
+            // rewrite): at depth 0 the saved prefix is dropped, inside
+            // a branch it is kept for the alternative branches.
+            if resume_applied && joined_text.contains(';') {
+                resume_segment_open = false;
+                resume_armed = false;
+                if resume_cond_depth == 0 {
+                    resume_prefix = None;
                 }
             }
             let t = joined_text.trim();
@@ -9677,10 +9747,16 @@ fn eval_int_expr(expr: &str, defines: &HashMap<String, usize>) -> Option<i64> {
                     {
                         self.pos += 1;
                     }
-                    std::str::from_utf8(&self.bytes[start..digits_end])
-                        .ok()?
-                        .parse::<i64>()
-                        .ok()
+                    // Leading-zero literals are octal in GLSL/HLSL
+                    // (`010` is 8, not 10): parse base 8 whenever the
+                    // digit run has more than one digit and leads with 0
+                    // (a stray 8/9 digit then fails closed as invalid).
+                    let digits = std::str::from_utf8(&self.bytes[start..digits_end]).ok()?;
+                    if digits.len() > 1 && digits.starts_with('0') {
+                        i64::from_str_radix(digits, 8).ok()
+                    } else {
+                        digits.parse::<i64>().ok()
+                    }
                 }
                 b'A'..=b'Z' | b'a'..=b'z' | b'_' => {
                     let start = self.pos;
@@ -10134,35 +10210,39 @@ fn collect_global_const_ints(
         // the type-only prefix prepended.
         let mut resume_prefix: Option<String> = None;
         let mut resume_armed = false;
-        let mut resume_suspended = false;
         let mut resume_cond_depth = 0i32;
+        // Open resumed segment (see the 450 rewrite): branch directives
+        // arm the saved prefix for every branch segment.
+        let mut resume_segment_open = false;
         while li < physical.len() {
             let masked_line_i = masked_physical.get(li).copied().unwrap_or(physical[li]);
             if masked_line_i.trim().starts_with('#') {
                 if resume_prefix.is_some() {
+                    // Branch-arming resume (mirrors the 450 rewrite).
                     match directive_keyword(masked_line_i.trim()) {
                         Some("if" | "ifdef" | "ifndef") => {
                             resume_cond_depth += 1;
-                            resume_armed = false;
-                            resume_suspended = true;
+                            if resume_segment_open {
+                                resume_armed = true;
+                            }
+                            resume_segment_open = false;
                         }
                         Some("elif" | "else") => {
-                            resume_armed = false;
-                            resume_suspended = true;
+                            resume_armed = true;
+                            resume_segment_open = false;
                         }
                         Some("endif") => {
                             if resume_cond_depth > 0 {
                                 resume_cond_depth -= 1;
                             }
-                            if resume_cond_depth == 0 {
+                            if resume_segment_open || resume_cond_depth == 0 {
                                 resume_armed = true;
-                                resume_suspended = false;
                             }
+                            resume_segment_open = false;
                         }
                         _ => {
-                            if resume_cond_depth == 0 {
+                            if resume_segment_open || resume_cond_depth == 0 {
                                 resume_armed = true;
-                                resume_suspended = false;
                             }
                         }
                     }
@@ -10171,22 +10251,23 @@ fn collect_global_const_ints(
                 li += 1;
                 continue;
             }
-            let code_i_owned: String =
-                if resume_prefix.is_some() && resume_armed && !resume_suspended {
-                    let prefix = resume_prefix.take().unwrap();
-                    resume_armed = false;
-                    resume_cond_depth = 0;
-                    format!(
-                        "{prefix}{}",
-                        physical[li].split("//").next().unwrap_or(physical[li])
-                    )
-                } else {
-                    physical[li]
-                        .split("//")
-                        .next()
-                        .unwrap_or(physical[li])
-                        .to_string()
-                };
+            let mut resume_applied = false;
+            let code_i_owned: String = if resume_prefix.is_some() && resume_armed {
+                let prefix = resume_prefix.clone().unwrap();
+                resume_applied = true;
+                resume_segment_open = true;
+                resume_armed = false;
+                format!(
+                    "{prefix}{}",
+                    physical[li].split("//").next().unwrap_or(physical[li])
+                )
+            } else {
+                physical[li]
+                    .split("//")
+                    .next()
+                    .unwrap_or(physical[li])
+                    .to_string()
+            };
             let code_i = code_i_owned.as_str();
             // Masked starter segment: a block-comment-led wrapped `const`
             // (`/*c*/ const int A = 1,`) read `/*c*/` as the first token
@@ -10232,7 +10313,7 @@ fn collect_global_const_ints(
                             }
                         });
                         resume_armed = false;
-                        resume_suspended = false;
+                        resume_segment_open = true;
                         resume_cond_depth = 0;
                         break;
                     }
@@ -10245,9 +10326,25 @@ fn collect_global_const_ints(
                         break;
                     }
                 }
+                // Terminated resumed segment closes (mirrors the 450
+                // rewrite); inside a branch the prefix is kept.
+                if resume_applied && strip_comments(&acc).contains(';') {
+                    resume_segment_open = false;
+                    resume_armed = false;
+                    if resume_cond_depth == 0 {
+                        resume_prefix = None;
+                    }
+                }
                 logical.push(acc);
                 li = j;
             } else {
+                if resume_applied && strip_comments(code_i).contains(';') {
+                    resume_segment_open = false;
+                    resume_armed = false;
+                    if resume_cond_depth == 0 {
+                        resume_prefix = None;
+                    }
+                }
                 // `code_i` (not the raw physical line): a resumed line
                 // carries its type prefix there, and the segment scan
                 // below strips `//` comments from logical lines anyway.
@@ -11108,8 +11205,13 @@ fn upgrade_to_naga_glsl450(
         // declarators are not emitted twice.
         let mut join_resume: Option<String> = None;
         let mut resume_armed = false;
-        let mut resume_suspended = false;
         let mut resume_cond_depth = 0i32;
+        // A resumed segment is currently open (applied but
+        // unterminated, or left unterminated by the pre-directive
+        // break): branch directives arm the next segment while it is
+        // open, and a segment terminated inside a branch keeps the
+        // saved prefix for the other branches.
+        let mut resume_segment_open = false;
         // `main` remainder split off by the injection prefix handling
         // below: processed only when the pending queue is empty, so
         // every declaration chunk requeued from the prefix (uniform
@@ -11155,12 +11257,27 @@ fn upgrade_to_naga_glsl450(
             // type-only prefix of the pre-directive text, so its
             // declarators convert with locations continuing from the
             // pre-directive declarators instead of leaking bare.
-            if !from_requeue_chunk && resume_armed && !resume_suspended {
-                if let Some(acc) = join_resume.take() {
-                    let prefix = resumed_decl_prefix(&strip_comments(&acc)).unwrap_or(acc);
-                    first_text = format!("{prefix}{first_text}");
+            let mut resume_applied = false;
+            if !from_requeue_chunk && resume_armed {
+                // Never prefix a directive line itself: it keeps its
+                // directive recognition below (and the handler there
+                // re-arms per its keyword).
+                if !first_text.trim_start().starts_with('#') {
+                    if let Some(acc) = &join_resume {
+                        // Slice the prefix at the last statement
+                        // boundary: a same-line preceding statement
+                        // (`float g; uniform …`) carried in the
+                        // pre-directive text must not be re-emitted
+                        // with the resumed declarators.
+                        let full = resumed_decl_prefix(&strip_comments(acc))
+                            .unwrap_or_else(|| acc.clone());
+                        let seg_start = full.rfind([';', '}']).map_or(0, |at| at + 1);
+                        let prefix = &full[seg_start..];
+                        first_text = format!("{prefix}{first_text}");
+                        resume_applied = true;
+                        resume_segment_open = true;
+                    }
                     resume_armed = false;
-                    resume_cond_depth = 0;
                 }
             }
             // Grouped varying declarations split after a comma across
@@ -11236,7 +11353,7 @@ fn upgrade_to_naga_glsl450(
                     if broke_at_directive {
                         join_resume = Some(acc.clone());
                         resume_armed = false;
-                        resume_suspended = false;
+                        resume_segment_open = true;
                         resume_cond_depth = 0;
                     }
                     line_idx = j;
@@ -11267,6 +11384,17 @@ fn upgrade_to_naga_glsl450(
             let masked_line = mask_comments_strings(line, chunk_starts_in_block);
             let masked_t_owned = masked_line.trim().to_string();
             let masked_t: &str = &masked_t_owned;
+            // A resumed segment that terminated on this line closes:
+            // at conditional depth 0 the declaration is complete and
+            // the saved prefix is dropped; inside a branch it is kept
+            // (cloned) for the alternative branches.
+            if resume_applied && masked_line.contains(';') {
+                resume_segment_open = false;
+                resume_armed = false;
+                if resume_cond_depth == 0 {
+                    join_resume = None;
+                }
+            }
             // Track simple `#if` activity so varying locations allocate
             // only in active branches: a `#if 0` fragment varying used
             // to consume a location and shift every shared input after
@@ -11293,29 +11421,41 @@ fn upgrade_to_naga_glsl450(
                 // before the declaration starter); it stays suspended
                 // inside the conditional in between.
                 if join_resume.is_some() {
+                    // Segment-prefix stack active in branches: the
+                    // saved prefix resumes declarators in EVERY branch
+                    // segment (cloned at each application, never
+                    // taken), so `#if`/`#else` declarators keep their
+                    // declarations — and dense locations in active
+                    // branches — instead of leaking bare. A conditional
+                    // directive closes the current segment; `#else` /
+                    // `#elif` always arm the alternative, `#endif`
+                    // arms when a segment was open or the outermost
+                    // conditional closed, and a nested opening arms
+                    // only while a segment is open.
                     match kw {
                         "if" | "ifdef" | "ifndef" => {
                             resume_cond_depth += 1;
-                            resume_armed = false;
-                            resume_suspended = true;
+                            if resume_segment_open {
+                                resume_armed = true;
+                            }
+                            resume_segment_open = false;
                         }
                         "elif" | "else" => {
-                            resume_armed = false;
-                            resume_suspended = true;
+                            resume_armed = true;
+                            resume_segment_open = false;
                         }
                         "endif" => {
                             if resume_cond_depth > 0 {
                                 resume_cond_depth -= 1;
                             }
-                            if resume_cond_depth == 0 {
+                            if resume_segment_open || resume_cond_depth == 0 {
                                 resume_armed = true;
-                                resume_suspended = false;
                             }
+                            resume_segment_open = false;
                         }
                         _ => {
-                            if resume_cond_depth == 0 {
+                            if resume_segment_open || resume_cond_depth == 0 {
                                 resume_armed = true;
-                                resume_suspended = false;
                             }
                         }
                     }
@@ -12235,9 +12375,14 @@ fn bracket_inners(s: &str) -> Vec<&str> {
 /// One bracket dimension folded through the collected `#define`s
 /// (unresolvable dimensions count as 1, as before).
 fn bracket_dim_count(inner: &str, int_defines: &HashMap<String, usize>) -> usize {
-    inner
-        .parse::<usize>()
-        .ok()
+    // Leading-zero dimensions are octal (`[010]` is 8 elements, not 10):
+    // the decimal parse must not win over the base-8 reading.
+    let inner = inner.trim();
+    let octal = (inner.len() > 1 && inner.starts_with('0'))
+        .then(|| usize::from_str_radix(inner, 8).ok())
+        .flatten();
+    octal
+        .or_else(|| inner.parse::<usize>().ok())
         .or_else(|| eval_int_expr(inner, int_defines).and_then(|v| usize::try_from(v).ok()))
         .unwrap_or(1)
 }

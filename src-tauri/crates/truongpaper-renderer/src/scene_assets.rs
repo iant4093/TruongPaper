@@ -684,6 +684,14 @@ fn parse_conditions(v: &Value) -> Vec<EffectCondition> {
         if !candidates.iter().any(|c| std::ptr::eq(*c, unwrapped)) {
             candidates.push(unwrapped);
         }
+        // A sole-`value` wrapper whose raw map parses to ONLY a spurious
+        // `value`-named condition (`{"value": {"x": 1}}` — the wrapper
+        // around a conditions map, not a combo literally named `value`)
+        // must not win over the unwrapped candidate: hold it as a
+        // fallback and try the unwrapped form first.
+        let sole_value_wrapper = matches!(selected, Value::Object(entries)
+            if entries.len() == 1 && entries[0].0 == "value");
+        let mut only_value_fallback: Option<Vec<EffectCondition>> = None;
         for raw in candidates {
             let mut tmp: Vec<EffectCondition> = Vec::new();
             match raw {
@@ -692,8 +700,14 @@ fn parse_conditions(v: &Value) -> Vec<EffectCondition> {
                         let item = unwrap_value(item);
                         if let Value::Object(_) = item {
                             if let Some(name) = get_str(item, "name") {
+                                let before = tmp.len();
                                 push_plain(condition_from_value(&name, item), &mut tmp);
-                                continue;
+                                if tmp.len() > before {
+                                    continue;
+                                }
+                                // Named form with no usable condition of
+                                // its own: fall through to the map-entries
+                                // parse below instead of dropping the item.
                             }
                             if let Value::Object(entries) = item {
                                 let scope_start = tmp.len();
@@ -713,25 +727,41 @@ fn parse_conditions(v: &Value) -> Vec<EffectCondition> {
                     }
                 }
                 Value::Object(_) => {
-                    if let Some(name) = get_str(raw, "name") {
+                    let named_parsed = if let Some(name) = get_str(raw, "name") {
+                        let before = tmp.len();
                         push_plain(condition_from_value(&name, raw), &mut tmp);
-                    } else if let Value::Object(entries) = raw {
-                        let scope_start = tmp.len();
-                        for (k, val) in entries {
-                            push_object_entry(
-                                k,
-                                condition_from_value(k, val),
-                                &mut tmp,
-                                scope_start,
-                            );
+                        tmp.len() > before
+                    } else {
+                        false
+                    };
+                    if !named_parsed {
+                        if let Value::Object(entries) = raw {
+                            let scope_start = tmp.len();
+                            for (k, val) in entries {
+                                push_object_entry(
+                                    k,
+                                    condition_from_value(k, val),
+                                    &mut tmp,
+                                    scope_start,
+                                );
+                            }
                         }
                     }
                 }
                 _ => {}
             }
             if !tmp.is_empty() {
-                return tmp;
+                let only_value = sole_value_wrapper && tmp.iter().all(|c| c.name == "value");
+                if !only_value {
+                    return tmp;
+                }
+                if only_value_fallback.is_none() {
+                    only_value_fallback = Some(tmp);
+                }
             }
+        }
+        if let Some(f) = only_value_fallback {
+            return f;
         }
     }
     out
@@ -843,9 +873,9 @@ impl EffectFboSpec {
             // Trimmed at declaration: resolver lookups trim the *referenced*
             // name, so an untrimmed declared name never matched.
             name: get_str(v, "name")
-                .ok_or(SceneAssetError::MissingField("effect fbo", "name"))?
-                .trim()
-                .to_string(),
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .ok_or(SceneAssetError::MissingField("effect fbo", "name"))?,
             // A fractional scale is rejected outright (default 1) rather
             // than truncated: silently casting 2.9 to 2 sized the FBO for a
             // divisor the effect never asked for.
@@ -901,7 +931,10 @@ impl EffectBindSlot {
     pub fn from_json(v: &Value) -> Result<Self, SceneAssetError> {
         expect_object(v, "effect bind")?;
         Ok(Self {
-            name: get_str(v, "name").ok_or(SceneAssetError::MissingField("effect bind", "name"))?,
+            name: get_str(v, "name")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .ok_or(SceneAssetError::MissingField("effect bind", "name"))?,
             // Only `g_Texture0`..`g_Texture7` exist; a larger index would wrap when cast
             // to a `u32` slot downstream and silently bind the wrong texture.
             index: get_number(v, "index")
@@ -957,6 +990,8 @@ impl MaterialPassSpec {
         expect_object(v, "material pass")?;
         Ok(Self {
             shader: get_str(v, "shader")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
                 .ok_or(SceneAssetError::MissingField("material pass", "shader"))?,
             blending: get_string_or(v, "blending", "normal"),
             depthtest: get_string_or(v, "depthtest", "disabled"),

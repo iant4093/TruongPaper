@@ -18,6 +18,12 @@ uniform vec2 g_Bounds; // {"material":"bounds","label":"ui_editor_properties_bou
 
 // Pixels oscillate along the painted direction map. Friction eases the two halves of the swing
 // (x: moving out, y: coming back); bounds clip the swing range.
+#if NOISE
+float TpShakeWave(float tt) { return (sin(tt) + 0.5 * sin(tt * 2.17 + 1.3) + 0.25 * sin(tt * 4.31 + 2.1)) / 1.75; }
+#else
+float TpShakeWave(float tt) { return sin(tt); }
+#endif
+
 void main() {
 	float phase = 0.0;
 #if TIMEOFFSET
@@ -25,13 +31,13 @@ void main() {
 #endif
 	vec2 flow = (texSample2D(g_Texture1, v_TexCoord).rg - 0.5) * 2.0;
 	float t = g_Speed * g_Time + phase;
-#if NOISE
-	float wave = (sin(t) + 0.5 * sin(t * 2.17 + 1.3) + 0.25 * sin(t * 4.31 + 2.1)) / 1.75;
-#else
-	float wave = sin(t);
-#endif
+	float wave = TpShakeWave(t);
 	float s = wave * 0.5 + 0.5;
-	s = mix(1.0 - pow(1.0 - s, g_Friction.x), pow(s, g_Friction.y), step(0.0, cos(t)));
+	// Friction branch by the wave's own direction of travel: the numeric
+	// derivative sign of the (possibly multi-sine NOISE) wave, not cos(t)
+	// (whose sign only matches d/dt sin(t)).
+	float wave_deriv = TpShakeWave(t + 0.001) - wave;
+	s = mix(1.0 - pow(1.0 - s, g_Friction.x), pow(s, g_Friction.y), step(0.0, wave_deriv));
 	s = saturate((s - g_Bounds.x) / max(g_Bounds.y - g_Bounds.x, 0.0001));
 #if DIRECTION == 1
 	float offset = s;

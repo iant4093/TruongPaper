@@ -623,6 +623,11 @@ fn install(staging: &Path, local_root: &Path, folder: &str) -> Result<Discovered
     // validates (or a rollback consumes them).
     let mut preserved_asides: Vec<PathBuf> = Vec::new();
     let previous = if dest.exists() {
+        // Whether a marker already stood here BEFORE this install
+        // wrote its own: a pre-existing marker is crash evidence
+        // backing any valid preserved temp copies (see the
+        // rename-failure marker handling below).
+        let marker_pre_existed = fs::symlink_metadata(&marker).is_ok();
         write_marker_no_follow(&marker).context(
             "Could not mark the import in progress; the previous copy was left untouched",
         )?;
@@ -645,11 +650,22 @@ fn install(staging: &Path, local_root: &Path, folder: &str) -> Result<Discovered
             }
         }
         let dest_aside = if stranded_present {
-            let chosen = temp_slots
+            // Every temp slot holds a VALID preserved copy: fail
+            // WITHOUT deleting any of them (the old fallback deleted
+            // `.previous.tmp2` unseen to free its slot). The dest and
+            // the marker stay untouched for the next attempt/scan.
+            let Some(chosen) = temp_slots
                 .iter()
                 .find(|slot| !preserved_asides.contains(slot))
                 .cloned()
-                .unwrap_or_else(|| aside_tmp2.clone());
+            else {
+                return Err(anyhow::anyhow!(
+                    "all preserved recovery copies are valid and none could be freed without deleting a good copy; delete .{folder}.previous.tmp2 and import again"
+                ))
+                .context(
+                    "Could not replace the earlier import. If it is on screen, switch to another wallpaper and import again",
+                );
+            };
             let _ = remove_entry_tree(&chosen);
             chosen
         } else {
@@ -662,7 +678,13 @@ fn install(staging: &Path, local_root: &Path, folder: &str) -> Result<Discovered
             // recovery semantics) instead of stranding it unmarked.
             // Without one, a surviving marker would resurrect a stale
             // `.previous` if the user later deletes dest on purpose.
-            if stranded_aside.is_none() {
+            // One exception: valid preserved temp copies backed by a
+            // PRE-EXISTING marker (crash evidence from before this
+            // attempt) keep the marker — clearing it would strand the
+            // preserved copies unmarked and unrecoverable.
+            let preserved_backed_by_preexisting_marker =
+                marker_pre_existed && !preserved_asides.is_empty();
+            if stranded_aside.is_none() && !preserved_backed_by_preexisting_marker {
                 let _ = remove_marker_path(&marker);
             }
             return Err(err).context(
@@ -1142,6 +1164,16 @@ fn newest_mtime_within(
             }
             let path = entry.path();
             if kind.is_dir() {
+                if !walk(&path, seen, newest, fresh_after, depth + 1) {
+                    return false;
+                }
+            } else if !kind.is_file() {
+                // DT_UNKNOWN (the directory entry carries no type):
+                // the entry may be a directory whose fresh contents a
+                // file-style stat would miss. Recurse as a potential
+                // directory — the walk's own read_dir failure (a plain
+                // file) aborts the measurement as not-provably-stale
+                // instead of deleting on an incomplete walk.
                 if !walk(&path, seen, newest, fresh_after, depth + 1) {
                     return false;
                 }

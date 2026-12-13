@@ -65,6 +65,22 @@ mod tests {
     }
 
     #[test]
+    fn ragged_lines_pad_to_widest() {
+        // Unequal-width lines: the shorter rows are padded with light
+        // modules to the widest line, so every row has the same length.
+        let lines = vec!["█▀".to_string(), "▄".to_string(), " ".to_string()];
+        let m = parse_ascii_qr_to_matrix(&lines);
+        assert_eq!(m.len(), 6);
+        assert!(m.iter().all(|row| row.len() == 2));
+        assert_eq!(m[0], vec![true, true]);
+        assert_eq!(m[1], vec![true, false]);
+        assert_eq!(m[2], vec![false, false]);
+        assert_eq!(m[3], vec![true, false]);
+        assert_eq!(m[4], vec![false, false]);
+        assert_eq!(m[5], vec![false, false]);
+    }
+
+    #[test]
     fn empty_input_yields_empty_matrix() {
         assert!(parse_ascii_qr_to_matrix(&[]).is_empty());
     }

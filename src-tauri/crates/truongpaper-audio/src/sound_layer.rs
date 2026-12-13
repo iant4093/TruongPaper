@@ -17,7 +17,7 @@ use rand::Rng;
 use std::collections::HashMap;
 use std::io::Cursor;
 use truongpaper_we_formats::scene_schema::{
-    resolve_bound_bool, resolve_bound_value, SceneObject, UserPropertyMap,
+    resolve_bound_bool, resolve_bound_value, resolve_json_binding, SceneObject, UserPropertyMap,
 };
 use truongpaper_we_formats::vfs::WallpaperVfs;
 
@@ -668,7 +668,18 @@ fn decoded_size_bound(bytes: &[u8]) -> u64 {
                 } else {
                     wav_decoded_bound(sub)
                         .map(|b| b.saturating_add(charge))
-                        .unwrap_or(fallback)
+                        .unwrap_or_else(|| {
+                            // Planted RIFF marker + junk over a real MP3
+                            // stream: the WAV bound fails, and the
+                            // encoded*8 fallback would UNDERCHARGE the
+                            // MP3 expansion (up to ~70x). Bound by the
+                            // MP3 frame walk (1 MiB sync scan) instead,
+                            // taking the larger of the two charges.
+                            match mp3_decoded_bound(slice) {
+                                Some(b) => fallback.max(b.saturating_add(prefix)),
+                                None => fallback,
+                            }
+                        })
                 }
             }
         };
@@ -2584,6 +2595,9 @@ fn vorbis_setup_packet_codebooks_dangerous(
         return false;
     };
     let mut estimated: u64 = 0;
+    // Entries per codebook, retained for the floor1 multiplier gate
+    // in the tail walk (a subbook's max scalar is its entries - 1).
+    let mut codebook_entries: Vec<u32> = Vec::new();
     for _ in 0..count {
         let Some(sync) = br.read_bits(24) else {
             return false;
@@ -2605,6 +2619,7 @@ fn vorbis_setup_packet_codebooks_dangerous(
         if entries == 0 {
             return true;
         }
+        codebook_entries.push(entries);
         // Skip the codeword-length list exactly as the spec packs it.
         if ordered == 0 {
             let Some(sparse) = br.read_bits(1) else {
@@ -2744,7 +2759,7 @@ fn vorbis_setup_packet_codebooks_dangerous(
     // Codebooks parsed within budget: continue into the time-domain
     // transforms, floors and residues to bounds-check the residue
     // codebook indices symphonia indexes unchecked at decode time.
-    vorbis_setup_tail_dangerous(&mut br, count, ident)
+    vorbis_setup_tail_dangerous(&mut br, count, ident, &codebook_entries)
 }
 
 /// Parses the setup sections after the codebooks (time-domain
@@ -2762,6 +2777,7 @@ fn vorbis_setup_tail_dangerous(
     br: &mut LsbBitReader<'_>,
     codebook_count: u32,
     ident: Option<(u32, u32, u32)>,
+    codebook_entries: &[u32],
 ) -> bool {
     // Time-domain transforms: 6-bit count + 1, 16 bits each.
     let Some(count) = br.read_bits(6).map(|v| v + 1) else {
@@ -2821,6 +2837,11 @@ fn vorbis_setup_tail_dangerous(
                 };
                 let mut class_dims = [0u32; 16];
                 let mut partition_classes = [0u32; 32];
+                // Largest scalar any USED floor1 subbook can produce
+                // (its entry count - 1: `read_scalar` returns the
+                // decoded entry index). Checked against the floor1
+                // multiplier below.
+                let mut max_subbook_scalar: u32 = 0;
                 if partitions > 0 {
                     let mut max_class = 0u32;
                     for slot in partition_classes.iter_mut().take(partitions as usize) {
@@ -2841,14 +2862,39 @@ fn vorbis_setup_tail_dangerous(
                         if subclass_bits != 0 && br.read_bits(8).is_none() {
                             return false; // masterbook
                         }
-                        if br.skip_bits(u64::from(1u32 << subclass_bits) * 8).is_none() {
-                            return false;
+                        for _ in 0..(1u32 << subclass_bits) {
+                            let Some(book) = br.read_bits(8) else {
+                                return false;
+                            };
+                            // Stored 0 = unused slot; stored k > 0
+                            // uses codebook k-1 (symphonia). An
+                            // out-of-range index is rejected by
+                            // symphonia's setup parse gracefully, so
+                            // it never reaches decode: exclude it.
+                            if book > 0 {
+                                if let Some(&entries) = codebook_entries.get((book - 1) as usize) {
+                                    max_subbook_scalar =
+                                        max_subbook_scalar.max(entries.saturating_sub(1));
+                                }
+                            }
                         }
                     }
                 }
                 // multiplier(2), then rangebits(4) x-values follow.
-                if br.read_bits(2).is_none() {
+                let Some(multiplier) = br.read_bits(2).map(|v| v + 1) else {
                     return false;
+                };
+                // Floor1 synthesis indexes its 256-entry inverse-dB
+                // table with `floor_final_y * multiplier` (vendored
+                // symphonia `render_line`): a subbook scalar at or
+                // above the fold room escapes the nominal
+                // [0, range) band by up to the scalar itself, so
+                // `max_scalar * multiplier >= 256` can index past
+                // the table (or below 0) and panic. Reject such
+                // setups here (the masterbook only selects the
+                // subclass via a mask, so its range does not count).
+                if max_subbook_scalar.saturating_mul(multiplier) >= 256 {
+                    return true;
                 }
                 let Some(rangebits) = br.read_bits(4) else {
                     return false;
@@ -3474,7 +3520,9 @@ fn mp3_decoded_bound(bytes: &[u8]) -> Option<u64> {
             + (bytes[9] as usize & 0x7F);
         start = 10 + size;
     }
-    let scan_end = (start + 256 * 1024).min(bytes.len());
+    // Mirror the probe: the first sync may sit anywhere within the
+    // 1 MiB probe search window after the tag (junk prefix included).
+    let scan_end = start.saturating_add(PROBE_SEARCH_LIMIT).min(bytes.len());
     let mut pos = start;
     while pos + 4 <= scan_end {
         if mp3_frame_header(bytes, pos).is_some() {
@@ -3608,7 +3656,18 @@ pub fn plan_scene_sounds<R: Rng + ?Sized>(
         if !resolve_bound_bool(&obj.visible, user_props) {
             continue;
         }
-        let mode = SoundPlaybackMode::parse(obj.playbackmode.as_deref());
+        // The schema's typed `playbackmode` is the authored default
+        // (bound forms stripped by `unbound`); resolve the preserved
+        // RAW authored form against user properties when present so
+        // a bound mode (`{"user":"mode","value":"loop"}`) plays the
+        // LIVE mode, falling back to the authored default.
+        let mode = match &obj.playbackmode_raw {
+            Some(raw) => {
+                let resolved = resolve_json_binding(raw, user_props);
+                SoundPlaybackMode::parse(resolved.as_str().or(obj.playbackmode.as_deref()))
+            }
+            None => SoundPlaybackMode::parse(obj.playbackmode.as_deref()),
+        };
         // Read every readable candidate (skipping missing/undecodable-by-read files with a
         // warning): one bad file must not silence the whole layer when alternatives exist.
         // Bounded by the `MAX_SOUND_*` caps above: the encoded size is
@@ -3728,9 +3787,20 @@ pub fn plan_scene_sounds<R: Rng + ?Sized>(
 /// same-name layer leaves the plan, later layers shift slots, and a
 /// slot-keyed record would suppress (and stop) a different, still-live
 /// layer forever.
-struct FinishedSingle {
-    key: String,
-    candidates: Vec<(String, std::sync::Arc<[u8]>)>,
+/// Finished-Single records keyed by stable layer identity: each key
+/// holds the candidate lists of records for that identity (usually
+/// one). A HashMap keeps `play_plans` supersede/suppress checks O(1)
+/// per plan instead of rescanning every record per plan.
+type FinishedSingles = HashMap<String, Vec<Vec<(String, std::sync::Arc<[u8]>)>>>;
+
+/// One node of the decoded-cache LRU list (head = least recently
+/// used). The list is intrusive (arena indices + a key->node index
+/// map) so touching an entry is O(1) instead of a Vec retain/remove
+/// rescan per hit.
+struct DecodedLruNode {
+    key: DecodedKey,
+    prev: Option<usize>,
+    next: Option<usize>,
 }
 
 /// Stable identity of a sound layer across replans: the scene object's
@@ -3754,7 +3824,7 @@ struct ActiveLayer {
     /// Same-name occurrence index this layer occupies (its slot among the
     /// same-name plans of the last `play_plans` call), used only to match
     /// LIVE layers to replans. Finished-Single suppression is keyed by
-    /// the stable layer identity instead (see [`FinishedSingle`]).
+    /// the stable layer identity instead (see `FinishedSingles`).
     occurrence: usize,
     /// When the next file should start (set once the current handle stops).
     next_at: Option<std::time::Instant>,
@@ -3765,20 +3835,26 @@ struct ActiveLayer {
 pub struct SceneSoundPlayer<B: Backend = DefaultBackend> {
     manager: AudioManager<B>,
     layers: Vec<ActiveLayer>,
-    /// Naturally finished `Single` layers (see [`FinishedSingle`]).
-    finished_singles: Vec<FinishedSingle>,
+    /// Naturally finished `Single` layers (see `FinishedSingles`).
+    finished_singles: FinishedSingles,
     /// Shared decoded sounds: distinct encoded files decode ONCE and the
     /// resulting `StaticSoundData` (whose frames are an `Arc`) is reused by
     /// every layer/advance referencing the same encoded bytes — the decoded
     /// counterpart of the encoded cache in `plan_scene_sounds`. Bounded in
     /// aggregate by [`MAX_DECODED_PLAN_BYTES`].
     decoded_cache: HashMap<DecodedKey, (StaticSoundData, u64)>,
-    /// Cache keys in least-recently-used order (front = LRU): touched
+    /// Cache keys in least-recently-used order (head = LRU): touched
     /// on every hit/insert so eviction can drop the least-recent
     /// UNREFERENCED entries when a new decode would exceed the
     /// aggregate plan budget, instead of refusing every later sound
     /// forever (the cache previously only emptied at `stop_all`).
-    decoded_cache_lru: Vec<DecodedKey>,
+    /// Intrusive list + index map: touch/unlink are O(1); evicted
+    /// node slots recycle through `decoded_lru_free`.
+    decoded_lru_nodes: Vec<DecodedLruNode>,
+    decoded_lru_index: HashMap<DecodedKey, usize>,
+    decoded_lru_head: Option<usize>,
+    decoded_lru_tail: Option<usize>,
+    decoded_lru_free: Vec<usize>,
     /// Encoded-arc pointer -> (weak encoded arc, cache key), so repeat
     /// plays from the same plan arcs skip the content hash. The weak arc
     /// is the ABA guard: a freed `Arc` whose address is recycled by a
@@ -3880,13 +3956,13 @@ fn decode_sound_capped(
         .map_err(|e| e.to_string())?
         .format;
     let (
-        track_id,
-        sample_rate,
+        mut track_id,
+        mut sample_rate,
         mut decoder,
-        is_flac,
-        flac_streaminfo_bps,
-        flac_streaminfo_channels,
-        flac_streaminfo_block_len_max,
+        mut is_flac,
+        mut flac_streaminfo_bps,
+        mut flac_streaminfo_channels,
+        mut flac_streaminfo_block_len_max,
     ) = {
         let track = format_reader
             .default_track()
@@ -3939,9 +4015,11 @@ fn decode_sound_capped(
     };
     let mut frames: Vec<Frame> = Vec::new();
     let mut decoded_bytes: u64 = 0;
+    let mut consecutive_resets = 0usize;
     loop {
         match format_reader.next_packet() {
             Ok(packet) => {
+                consecutive_resets = 0;
                 if packet.track_id() != track_id {
                     continue;
                 }
@@ -3985,6 +4063,52 @@ fn decode_sound_capped(
             {
                 break;
             }
+            Err(SymphoniaError::ResetRequired) => {
+                // Chained stream: the demuxer hit a new logical
+                // stream (e.g. concatenated Vorbis). Re-examine the
+                // track list, rebuild the decoder for the new default
+                // track, and CONTINUE — audio decoded from the
+                // previous stream stays in `frames` instead of being
+                // discarded. The output rate stays the first stream's
+                // (one StaticSoundData has one rate) unless nothing
+                // was decoded yet, in which case the new rate adopts.
+                consecutive_resets += 1;
+                if consecutive_resets > 32 {
+                    break;
+                }
+                let Some(track) = format_reader.default_track() else {
+                    break;
+                };
+                if frames.is_empty() {
+                    if let Some(rate) = track.codec_params.sample_rate {
+                        if rate == 0 {
+                            return Err("zero sample rate".to_string());
+                        }
+                        sample_rate = rate;
+                    }
+                }
+                decoder = codecs
+                    .make(&track.codec_params, &Default::default())
+                    .map_err(|e| e.to_string())?;
+                track_id = track.id;
+                is_flac = track.codec_params.codec == symphonia::core::codecs::CODEC_TYPE_FLAC;
+                flac_streaminfo_bps = track.codec_params.bits_per_sample;
+                let (sinfo_channels, sinfo_block_max) = track
+                    .codec_params
+                    .extra_data
+                    .as_deref()
+                    .map(flac_streaminfo_bounds)
+                    .unwrap_or((None, None));
+                flac_streaminfo_channels = sinfo_channels
+                    .or_else(|| track.codec_params.channels.map(|c| c.count() as u32));
+                flac_streaminfo_block_len_max = sinfo_block_max.or_else(|| {
+                    track
+                        .codec_params
+                        .max_frames_per_packet
+                        .map(|v| u32::try_from(v).unwrap_or(u32::MAX))
+                });
+                continue;
+            }
             Err(error) => return Err(error.to_string()),
         }
     }
@@ -4009,9 +4133,13 @@ impl<B: Backend> SceneSoundPlayer<B> {
         Self {
             manager,
             layers: Vec::new(),
-            finished_singles: Vec::new(),
+            finished_singles: HashMap::new(),
             decoded_cache: HashMap::new(),
-            decoded_cache_lru: Vec::new(),
+            decoded_lru_nodes: Vec::new(),
+            decoded_lru_index: HashMap::new(),
+            decoded_lru_head: None,
+            decoded_lru_tail: None,
+            decoded_lru_free: Vec::new(),
             decoded_by_ptr: HashMap::new(),
             decoded_cache_bytes: 0,
             master_volume: 1.0,
@@ -4077,7 +4205,8 @@ impl<B: Backend> SceneSoundPlayer<B> {
             .into_iter()
             .map(Some)
             .collect();
-        let plan_keys: Vec<String> = plans.iter().map(|p| finished_identity_key(p)).collect();
+        let plan_keys: std::collections::HashSet<String> =
+            plans.iter().map(|p| finished_identity_key(p)).collect();
         // Same-name occurrence lists on both sides: old index lists (in
         // `old_layers` order) let a plan claim the old layer at its own
         // same-name occurrence index instead of the first unconsumed name.
@@ -4114,12 +4243,13 @@ impl<B: Backend> SceneSoundPlayer<B> {
             // stale record and silence the live Loop layer forever.
             if plan.mode != SoundPlaybackMode::Single {
                 let key = finished_identity_key(&plan);
-                self.finished_singles.retain(|f| f.key != key);
+                self.finished_singles.remove(&key);
             }
             if plan.mode == SoundPlaybackMode::Single
-                && self.finished_singles.iter().any(|f| {
-                    f.key == finished_identity_key(&plan) && f.candidates == plan.candidates
-                })
+                && self
+                    .finished_singles
+                    .get(&finished_identity_key(&plan))
+                    .is_some_and(|lists| lists.iter().any(|c| *c == plan.candidates))
             {
                 continue;
             }
@@ -4254,7 +4384,7 @@ impl<B: Backend> SceneSoundPlayer<B> {
                                     // the stale record (and a Single→Loop→
                                     // Single switch must not lose the Loop).
                                     let key = finished_identity_key(&plan);
-                                    self.finished_singles.retain(|f| f.key != key);
+                                    self.finished_singles.remove(&key);
                                     old.handle = handle;
                                     old.index = index;
                                     old.occurrence = occurrence;
@@ -4284,7 +4414,7 @@ impl<B: Backend> SceneSoundPlayer<B> {
                             // layer's finished-Single record (see the
                             // retune branch above).
                             let key = finished_identity_key(&plan);
-                            self.finished_singles.retain(|f| f.key != key);
+                            self.finished_singles.remove(&key);
                             result.push(ActiveLayer {
                                 handle,
                                 plan,
@@ -4306,7 +4436,8 @@ impl<B: Backend> SceneSoundPlayer<B> {
         // fresh request. (Keyed by identity, not slot: record for layer
         // B survives a replan containing only B even though B shifted
         // into slot 0, and record for a departed layer A lapses there.)
-        self.finished_singles.retain(|f| plan_keys.contains(&f.key));
+        self.finished_singles
+            .retain(|key, _| plan_keys.contains(key));
         for mut slot in old_layers.into_iter().flatten() {
             slot.handle.stop(Tween::default());
         }
@@ -4319,10 +4450,10 @@ impl<B: Backend> SceneSoundPlayer<B> {
     /// the same stable identity do not replay it (see [`Self::play_plans`]).
     fn record_finished_single(&mut self, plan: &SoundLayerPlan) {
         debug_assert_eq!(plan.mode, SoundPlaybackMode::Single);
-        self.finished_singles.push(FinishedSingle {
-            key: finished_identity_key(plan),
-            candidates: plan.candidates.clone(),
-        });
+        self.finished_singles
+            .entry(finished_identity_key(plan))
+            .or_default()
+            .push(plan.candidates.clone());
     }
 
     fn play_candidate(&mut self, plan: &SoundLayerPlan, index: usize) -> Option<StaticSoundHandle> {
@@ -4356,10 +4487,78 @@ impl<B: Backend> SceneSoundPlayer<B> {
             .insert(ptr_key, (std::sync::Arc::downgrade(bytes), key));
     }
 
-    /// Marks a cache entry most-recently-used (LRU order maintenance).
+    fn lru_unlink(&mut self, idx: usize) {
+        let prev = self.decoded_lru_nodes[idx].prev;
+        let next = self.decoded_lru_nodes[idx].next;
+        match prev {
+            Some(p) => self.decoded_lru_nodes[p].next = next,
+            None => self.decoded_lru_head = next,
+        }
+        match next {
+            Some(n) => self.decoded_lru_nodes[n].prev = prev,
+            None => self.decoded_lru_tail = prev,
+        }
+        self.decoded_lru_nodes[idx].prev = None;
+        self.decoded_lru_nodes[idx].next = None;
+    }
+
+    fn lru_link_tail(&mut self, idx: usize) {
+        let tail = self.decoded_lru_tail;
+        self.decoded_lru_nodes[idx].prev = tail;
+        self.decoded_lru_nodes[idx].next = None;
+        match tail {
+            Some(t) => self.decoded_lru_nodes[t].next = Some(idx),
+            None => self.decoded_lru_head = Some(idx),
+        }
+        self.decoded_lru_tail = Some(idx);
+    }
+
+    /// Marks a cache entry most-recently-used (LRU order maintenance):
+    /// O(1) via the key->node index map (unlink + relink at the tail).
     fn touch_decoded_cache(&mut self, key: &DecodedKey) {
-        self.decoded_cache_lru.retain(|k| k != key);
-        self.decoded_cache_lru.push(key.clone());
+        if let Some(idx) = self.decoded_lru_index.get(key).copied() {
+            self.lru_unlink(idx);
+            self.lru_link_tail(idx);
+            return;
+        }
+        let idx = match self.decoded_lru_free.pop() {
+            Some(free) => free,
+            None => {
+                self.decoded_lru_nodes.push(DecodedLruNode {
+                    key: key.clone(),
+                    prev: None,
+                    next: None,
+                });
+                self.decoded_lru_nodes.len() - 1
+            }
+        };
+        if self.decoded_lru_nodes[idx].key != *key {
+            self.decoded_lru_nodes[idx].key = key.clone();
+        }
+        self.decoded_lru_index.insert(key.clone(), idx);
+        self.lru_link_tail(idx);
+    }
+
+    /// Unlinks and returns the least-recently-used UNREFERENCED cache
+    /// key (walking from the LRU head), if any remains.
+    fn lru_take_victim(&mut self) -> Option<DecodedKey> {
+        let mut cur = self.decoded_lru_head;
+        while let Some(idx) = cur {
+            let key = self.decoded_lru_nodes[idx].key.clone();
+            let next = self.decoded_lru_nodes[idx].next;
+            let unreferenced = self
+                .decoded_cache
+                .get(&key)
+                .is_some_and(|(data, _)| std::sync::Arc::strong_count(&data.frames) == 1);
+            if unreferenced {
+                self.lru_unlink(idx);
+                self.decoded_lru_index.remove(&key);
+                self.decoded_lru_free.push(idx);
+                return Some(key);
+            }
+            cur = next;
+        }
+        None
     }
 
     /// Evicts least-recently-used UNREFERENCED cache entries until an
@@ -4372,14 +4571,9 @@ impl<B: Backend> SceneSoundPlayer<B> {
     /// sounds nothing is playing any more.
     fn evict_decoded_cache_for(&mut self, incoming: u64) {
         while self.decoded_cache_bytes.saturating_add(incoming) > MAX_DECODED_PLAN_BYTES {
-            let Some(victim_pos) = self.decoded_cache_lru.iter().position(|key| {
-                self.decoded_cache
-                    .get(key)
-                    .is_some_and(|(data, _)| std::sync::Arc::strong_count(&data.frames) == 1)
-            }) else {
+            let Some(victim) = self.lru_take_victim() else {
                 break;
             };
-            let victim = self.decoded_cache_lru.remove(victim_pos);
             if let Some((_, bytes)) = self.decoded_cache.remove(&victim) {
                 self.decoded_cache_bytes = self.decoded_cache_bytes.saturating_sub(bytes);
             }
@@ -4735,7 +4929,11 @@ impl<B: Backend> SceneSoundPlayer<B> {
         // shared decoded cache (with its aggregate budget) resets with it.
         self.finished_singles.clear();
         self.decoded_cache.clear();
-        self.decoded_cache_lru.clear();
+        self.decoded_lru_nodes.clear();
+        self.decoded_lru_index.clear();
+        self.decoded_lru_head = None;
+        self.decoded_lru_tail = None;
+        self.decoded_lru_free.clear();
         self.decoded_by_ptr.clear();
         self.decoded_cache_bytes = 0;
     }
@@ -6268,6 +6466,38 @@ mod tests {
             mode_mapping: u32,
             blockflag: u32,
         ) -> Vec<u8> {
+            stream_with_tail_params(
+                floor1,
+                rangebits,
+                x_values,
+                num_submaps,
+                mux,
+                submap_floor,
+                submap_residue,
+                couplings,
+                mode_mapping,
+                blockflag,
+                4,
+                0,
+                0,
+            )
+        }
+        #[allow(clippy::too_many_arguments)]
+        fn stream_with_tail_params(
+            floor1: bool,
+            rangebits: u32,
+            x_values: &[u32],
+            num_submaps: u32,
+            mux: &[u32],
+            submap_floor: u32,
+            submap_residue: u32,
+            couplings: &[(u32, u32)],
+            mode_mapping: u32,
+            blockflag: u32,
+            codebook_entries: u32,
+            subbook_stored: u32,
+            multiplier_bits: u32,
+        ) -> Vec<u8> {
             let mut bw = BitWriter {
                 bytes: Vec::new(),
                 pos: 0,
@@ -6275,10 +6505,10 @@ mod tests {
             bw.write(0, 8); // one codebook
             bw.write(0x564342, 24);
             bw.write(2, 16); // dimensions
-            bw.write(4, 24); // entries
+            bw.write(codebook_entries, 24); // entries
             bw.write(0, 1); // unordered lengths
             bw.write(0, 1); // dense
-            for _ in 0..4 {
+            for _ in 0..codebook_entries {
                 bw.write(0, 5); // codeword lengths
             }
             bw.write(0, 4); // lookup type 0
@@ -6291,8 +6521,8 @@ mod tests {
                 bw.write(0, 4); // partition class 0
                 bw.write(0, 3); // class dimensions - 1 (1)
                 bw.write(0, 2); // subclass bits
-                bw.write(0, 8); // the single subbook slot
-                bw.write(0, 2); // multiplier
+                bw.write(subbook_stored, 8); // the single subbook slot
+                bw.write(multiplier_bits, 2); // multiplier - 1
                 bw.write(rangebits, 4);
                 for &x in x_values {
                     bw.write(x, rangebits);
@@ -6372,6 +6602,46 @@ mod tests {
                 vorbis_setup_codebooks_dangerous(&stream, MAX_DECODED_SOUND_BYTES),
                 dangerous,
                 "floor1 {label}"
+            );
+        }
+        // Floor1 multiplier vs subbook scalar range: a used subbook
+        // (stored 1 = codebook 0) with `entries - 1` max scalar must
+        // satisfy max_scalar * multiplier < 256 or render_line can
+        // index past the 256-entry inverse-dB table. Multiplier bits
+        // 3 = multiplier 4: entries 65 (max 64; 64*4 = 256) is
+        // dangerous, entries 64 (63*4 = 252) is clean, and an UNUSED
+        // subbook slot (stored 0) never produces a scalar at all.
+        for (entries, subbook, multiplier_bits, dangerous, label) in [
+            (
+                65u32,
+                1u32,
+                3u32,
+                true,
+                "max scalar 64 x multiplier 4 = 256",
+            ),
+            (64, 1, 3, false, "max scalar 63 x multiplier 4 = 252"),
+            (65, 0, 3, false, "unused subbook slot produces no scalar"),
+            (300, 1, 0, true, "max scalar 299 x multiplier 1 >= 256"),
+        ] {
+            let stream = stream_with_tail_params(
+                true,
+                4,
+                &[5],
+                1,
+                &[],
+                0,
+                0,
+                &[],
+                0,
+                0,
+                entries,
+                subbook,
+                multiplier_bits,
+            );
+            assert_eq!(
+                vorbis_setup_codebooks_dangerous(&stream, MAX_DECODED_SOUND_BYTES),
+                dangerous,
+                "floor1 multiplier gate: {label}"
             );
         }
         // Chained stream on the SAME serial: the second stream's setup
@@ -7280,7 +7550,7 @@ mod tests {
         player
             .decoded_cache
             .insert(old_key.clone(), (old_data, old_size));
-        player.decoded_cache_lru.push(old_key.clone());
+        player.touch_decoded_cache(&old_key);
         let fresh: std::sync::Arc<[u8]> = std::sync::Arc::from(wav_bytes(32));
         let handle = player.play_candidate_bytes("Fresh", "fresh.wav", &fresh, 1.0, 1.0);
         assert!(handle.is_some(), "fresh sound admitted after LRU eviction");

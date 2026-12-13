@@ -232,4 +232,153 @@ describe('SettingsView updates (round-37 #14)', () => {
       expect(installBtn().disabled).toBe(false);
     }
   });
+
+  it('round-42 #96: found branch — a check resolving an update publishes "TruongPaper <version> is available" and clears checking', async () => {
+    checkMock.mockResolvedValue({ version: '9.9.9', currentVersion: '1.0.0', date: null, notes: null });
+    await renderSettings();
+    await act(async () => { fireEvent.click(checkBtn()); });
+    await vi.waitFor(() => expect(statusText()).toBe('TruongPaper 9.9.9 is available'));
+    expect(getSettingsBusyState().checking).toBe(false);
+    expect((checkBtn() as HTMLButtonElement).disabled).toBe(false);
+    expect(checkBtn().textContent).toContain('Check for Updates');
+  });
+
+  it('round-42 #96: check rejection — an Error publishes its message and clears checking (button live for retry)', async () => {
+    checkMock.mockRejectedValue(new Error('feed down42'));
+    await renderSettings();
+    await act(async () => { fireEvent.click(checkBtn()); });
+    await vi.waitFor(() => expect(statusText()).toBe('feed down42'));
+    expect(getSettingsBusyState().checking).toBe(false);
+    expect((checkBtn() as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it('round-42 #96: non-Error rejection — a string rejection is String()-ified into the status (not swallowed, not "[object Object]")', async () => {
+    checkMock.mockRejectedValue('plain string failure42');
+    await renderSettings();
+    await act(async () => { fireEvent.click(checkBtn()); });
+    await vi.waitFor(() => expect(statusText()).toBe('plain string failure42'));
+    expect(getSettingsBusyState().checking).toBe(false);
+    expect((checkBtn() as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it('round-42 #96: install rejection — error message publishes AND progress clears (progress text gone, Install re-enabled)', async () => {
+    availableMock.mockReturnValue(FAKE_UPDATE);
+    let rejectInstall!: (e: unknown) => void;
+    const installGate = new Promise<void>((_resolve, reject) => { rejectInstall = reject; });
+    let progressCb: ((downloaded: number, total: number | null) => void) | null = null;
+    installMock.mockImplementation(((cb: (downloaded: number, total: number | null) => void) => {
+      progressCb = cb;
+      return installGate;
+    }) as never);
+    await renderSettings();
+    const installBtn = () => screen.getByRole('button', { name: /Install 9\.9\.9/ }) as HTMLButtonElement;
+    await act(async () => { fireEvent.click(installBtn()); });
+    expect(installMock).toHaveBeenCalledTimes(1);
+    expect(typeof progressCb).toBe('function');
+    // Progress lands mid-install: percentage text + Install disabled.
+    await act(async () => { progressCb!(524288, 1048576); });
+    expect(screen.getByText('50% downloaded')).toBeTruthy();
+    expect(installBtn().disabled).toBe(true);
+    expect(getSettingsBusyState().progress).toEqual({ downloaded: 524288, total: 1048576 });
+    // Reject the install: message publishes, progress CLEARS (text gone,
+    // registry null), and Install re-enables for a retry.
+    await act(async () => { rejectInstall(new Error('install exploded42')); });
+    await vi.waitFor(() => expect(statusText()).toBe('install exploded42'));
+    expect(getSettingsBusyState().progress).toBeNull();
+    expect(screen.queryByText(/downloaded/)).toBeNull();
+    expect(installBtn().disabled).toBe(false);
+  });
+
+  it('round-42 #96: subscription callback capture — found flow asserts Install button, notes <pre>, progress percentage + KB subtitle, and null clears both', async () => {
+    let captured: ((u: unknown) => void) | null = null;
+    onUpdateChangeMock.mockImplementation(((fn: (u: unknown) => void) => {
+      captured = fn;
+      return () => {};
+    }) as never);
+    availableMock.mockReturnValue(null);
+    let progressCb: ((downloaded: number, total: number | null) => void) | null = null;
+    let releaseInstall!: () => void;
+    const installGate = new Promise<void>((resolve) => { releaseInstall = resolve; });
+    installMock.mockImplementation(((cb: (downloaded: number, total: number | null) => void) => {
+      progressCb = cb;
+      return installGate;
+    }) as never);
+    await renderSettings();
+    expect(captured).toBeTypeOf('function');
+    expect(screen.queryByRole('button', { name: /Install 9\.9\.9/ })).toBeNull();
+    // Found flow via the CAPTURED subscription callback (the service's
+    // notify path): Install button + release notes appear.
+    const found = { version: '5.5.5', currentVersion: '1.0.0', date: '2025-01-02T00:00:00Z', notes: 'Shiny notes42' };
+    await act(async () => { captured!(found); });
+    const installBtn = screen.getByRole('button', { name: /Install 5\.5\.5/ }) as HTMLButtonElement;
+    expect(installBtn.textContent).toContain('Install 5.5.5');
+    expect(screen.getByText('Shiny notes42')).toBeTruthy();
+    // Install through the view: progress callback drives % then KB lines.
+    await act(async () => { fireEvent.click(installBtn); });
+    expect(installMock).toHaveBeenCalledTimes(1);
+    await act(async () => { progressCb!(512, 1024); });
+    expect(screen.getByText('50% downloaded')).toBeTruthy();
+    await act(async () => { progressCb!(2048, null); });
+    expect(screen.getByText('2 KB downloaded')).toBeTruthy();
+    await act(async () => { releaseInstall(); });
+    await vi.waitFor(() => expect(getSettingsBusyState().progress).toBeNull());
+    // Null notification clears the offer (button + notes gone).
+    await act(async () => { captured!(null); });
+    expect(screen.queryByRole('button', { name: /Install 5\.5\.5/ })).toBeNull();
+    expect(screen.queryByText('Shiny notes42')).toBeNull();
+  });
+
+  it('round-42 #96: settle-focus recovery — focused Check regains focus after the check settles; an away move during the flight is not stolen back', async () => {
+    let releaseCheck!: (found: unknown) => void;
+    const checkGate = new Promise<unknown>((resolve) => { releaseCheck = resolve; });
+    checkMock.mockImplementation(() => checkGate);
+    await renderSettings();
+    const btn = checkBtn() as HTMLButtonElement;
+    await act(async () => { btn.focus(); });
+    expect(document.activeElement).toBe(btn);
+    await act(async () => { fireEvent.click(btn); });
+    expect(btn.disabled).toBe(true); // checking disables the focused button
+    await act(async () => { releaseCheck(null); });
+    await vi.waitFor(() => expect(statusText()).toBe('You are on the latest version'));
+    // Focus dropped to <body> while disabled; settle hands it back.
+    await vi.waitFor(() => expect(document.activeElement).toBe(checkBtn()));
+    expect(document.activeElement).not.toBe(document.body);
+    // Away leg: focus explicitly moved outside the update buttons during
+    // the flight — settle must NOT steal it back to Check.
+    let release2!: (found: unknown) => void;
+    const gate2 = new Promise<unknown>((resolve) => { release2 = resolve; });
+    checkMock.mockImplementation(() => gate2);
+    const btn2 = checkBtn() as HTMLButtonElement;
+    await act(async () => { btn2.focus(); });
+    await act(async () => { fireEvent.click(btn2); });
+    const away = document.createElement('button');
+    away.textContent = 'Away42';
+    document.body.appendChild(away);
+    try {
+      await act(async () => { away.focus(); });
+      expect(document.activeElement).toBe(away);
+      await act(async () => { release2(null); });
+      await vi.waitFor(() => expect(statusText()).toBe('You are on the latest version'));
+      await act(async () => {});
+      expect(document.activeElement).toBe(away); // not stolen back
+    } finally {
+      away.remove();
+    }
+  });
+
+  it('round-42 #96: settle-focus recovery (install) — focused Install regains focus when the install settles and progress clears', async () => {
+    availableMock.mockReturnValue(FAKE_UPDATE);
+    let releaseInstall!: () => void;
+    const installGate = new Promise<void>((resolve) => { releaseInstall = resolve; });
+    installMock.mockImplementation(() => installGate);
+    await renderSettings();
+    const installBtn = () => screen.getByRole('button', { name: /Install 9\.9\.9/ }) as HTMLButtonElement;
+    await act(async () => { installBtn().focus(); });
+    expect(document.activeElement).toBe(installBtn());
+    await act(async () => { fireEvent.click(installBtn()); });
+    expect(installBtn().disabled).toBe(true); // installing/progress gate
+    await act(async () => { releaseInstall(); });
+    await vi.waitFor(() => expect(installBtn().disabled).toBe(false));
+    await vi.waitFor(() => expect(document.activeElement).toBe(installBtn()));
+  });
 });

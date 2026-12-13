@@ -372,6 +372,21 @@ function compareUtf8Bytes(a: string, b: string): number {
   return aa.length - bb.length;
 }
 
+/** Compare by Unicode code points (not UTF-16 code units): spreading yields
+ *  one string per code point, so an astral character compares by its full
+ *  code point against BMP characters instead of by its lead surrogate. This
+ *  matches Rust `String`/`BTreeMap` ordering of raw keys. */
+function compareCodePoints(a: string, b: string): number {
+  const aa = [...a];
+  const bb = [...b];
+  const n = Math.min(aa.length, bb.length);
+  for (let i = 0; i < n; i += 1) {
+    const diff = (aa[i].codePointAt(0) ?? 0) - (bb[i].codePointAt(0) ?? 0);
+    if (diff !== 0) return diff;
+  }
+  return aa.length - bb.length;
+}
+
 /** SQLite `COLLATE NOCASE` comparison: ASCII-only case folding (A–Z), then
  *  UTF-8 byte order — mirrors the mock's `compareNoCase`. (NOT `localeCompare`
  *  with base sensitivity: that folds accents/case Unicode-wide, so e.g. `Éclair`
@@ -540,11 +555,18 @@ function canonicalizeSettingsPatchValue(key: string, value: unknown): unknown {
         ? Math.min(10 * 1024 * 1024 * 1024, Math.max(100 * 1024 * 1024, value)) : value;
     case 'photoDownloadsPerDay':
       return typeof value === 'number' && value > 0 ? Math.min(50, value) : value;
-    case 'transitionDurationSeconds':
+    case 'transitionDurationSeconds': {
       // Stored as Rust f32 clamped to 0.3..=3.0 (default 1.2 when non-finite).
-      return typeof value === 'number' && Number.isFinite(value)
-        && Math.abs(value) < 3.4028234663852886e38 + 2 ** 103
-        ? Math.min(3, Math.max(Math.fround(0.3), Math.fround(value))) : Math.fround(1.2);
+      // Backend conversion is a Rust f64->f32 cast: magnitudes past f32::MAX
+      // saturate to a non-finite f32 (NOT `Math.fround`'s finite-max), so
+      // they take the same 1.2 default as a non-finite input — never the
+      // 3.0 clamp a finite-max rounding would predict.
+      if (typeof value !== 'number') return Math.fround(1.2);
+      const rounded = Math.fround(value);
+      return Number.isFinite(value) && Number.isFinite(rounded)
+        && Math.abs(value) <= 3.4028234663852886e38
+        ? Math.min(3, Math.max(Math.fround(0.3), rounded)) : Math.fround(1.2);
+    }
     case 'nextHotkey':
     case 'pauseHotkey':
       // `settings_update` rejects a raw accelerator over 64 code points
@@ -596,13 +618,19 @@ function canonicalizeSettingsPatchValue(key: string, value: unknown): unknown {
       // wire form, whose caption arms likewise read as `{}`.
       if (!wireValue || typeof wireValue !== 'object' || Array.isArray(wireValue)) return {};
       const wireEntries = Object.entries(wireValue as Record<string, unknown>);
-      // Core sanitize/deserialize order: iterate the WIRE entries in order,
-      // Rust-trim each key, and drop keys that are blank after trimming,
+      // Backend `settings_update` merges the patch through a
+      // `serde_json::Value` map (a `BTreeMap` without `preserve_order`), so
+      // the deserializer sees the caption entries in SORTED RAW-key order,
+      // not JS wire order. Sort the raw keys by code point first, making
+      // this canonical form match the backend's capped/deduped result.
+      const sortedWireEntries = [...wireEntries].sort(([a], [b]) => compareCodePoints(a, b));
+      // Core sanitize/deserialize order: iterate in that sorted-raw-key
+      // order, Rust-trim each key, and drop keys that are blank after trimming,
       // overlong (>256 code points after trimming), or carry a control
       // character after trimming. Trimmed duplicates dedupe to one entry:
       // the FIRST valid occurrence wins (core deserializer `contains_key`
       // guard) — and the 64 cap counts DISTINCT
-      // valid trimmed keys in wire order. Entries whose value JSON-drops
+      // valid trimmed keys in that order. Entries whose value JSON-drops
       // on the wire (`undefined`/function/symbol) never reach the backend
       // map at all, so they must not count toward the 64 cap — counting
       // them falsely rejects a landed write (a surviving 65th entry the
@@ -610,7 +638,7 @@ function canonicalizeSettingsPatchValue(key: string, value: unknown): unknown {
       // `confirmedSettings` with the truncated map. Missing caption parts
       // default to false.
       const byTrimmedKey = new Map<string, unknown>();
-      for (const [k, parts] of wireEntries) {
+      for (const [k, parts] of sortedWireEntries) {
         if (parts === undefined || typeof parts === 'function' || typeof parts === 'symbol') continue;
         const trimmedKey = rustTrim(k);
         if (!trimmedKey || [...trimmedKey].length > 256 || /[\u0000-\u001f\u007f-\u009f]/.test(trimmedKey)) continue;
@@ -1849,13 +1877,67 @@ export const useAppStore = create<AppState>((set, get) => {
         const canonical = parseCanonicalAlbumSlug(slug);
         return canonical && canonical !== slug ? [slug, canonical] : [slug];
       };
+      // Snapshot-enabled started toggle-ON at/under the load baseline: a
+      // `toggleAlbum(true)` STARTED before this load's baseline was captured
+      // stamps the started registry at a seq the baseline already holds
+      // (`<= baseline`, so the `> baseline` check below misses it), the
+      // backend commits the enable before the invoke resolves (so the
+      // snapshot row reads enabled while the legacy record reads disabled),
+      // but the frontend COMMITTED stamp is only set post-invoke — while
+      // that invoke is still gated the committed stamp is absent (or is an
+      // older op's, allocated before this started stamp), so
+      // `albumAnyCommittedToggleOn` misses it too and the migration's
+      // post-add disable toggle would switch the album back off over the
+      // user's in-flight toggle-ON. Treat exactly that shape — snapshot row
+      // enabled, legacy record disabled, a started registry entry at a
+      // stamp `<= baseline` that no committed stamp has overtaken yet, and
+      // whose latest op is not a toggle-OFF — as STARTED: the loop defers
+      // it and the end-of-run recheck retries next launch (or permanently
+      // skips once the toggle commits), instead of toggling it back off.
+      // A toggle-ON that already committed frontend-side allocates its
+      // committed stamp AFTER its latest started stamp, so it reads as
+      // committed (handled by `albumAnyCommittedToggleOn`), not in flight.
+      const legacyAlbumBySlugKey = new Map<string, SavedAlbum>();
+      for (const legacyAlbum of legacy) {
+        if (!legacyAlbum || typeof legacyAlbum.albumSlug !== 'string') continue;
+        for (const k of stampKeysForSlug(legacyAlbum.albumSlug)) legacyAlbumBySlugKey.set(k, legacyAlbum);
+      }
+      const backendAlbumBySlugKey = new Map<string, SavedAlbum>();
+      for (const backendAlbum of backendAlbums) {
+        if (!backendAlbum || typeof backendAlbum.albumSlug !== 'string') continue;
+        for (const k of stampKeysForSlug(backendAlbum.albumSlug)) backendAlbumBySlugKey.set(k, backendAlbum);
+      }
+      const albumSnapshotEnabledStartedToggleOn = (slug: string): boolean => {
+        const keys = stampKeysForSlug(slug);
+        const legacyRow = keys.map((k) => legacyAlbumBySlugKey.get(k)).find((row) => row !== undefined);
+        if (!legacyRow || legacyRow.isEnabled !== false) return false;
+        const backendRow = keys.map((k) => backendAlbumBySlugKey.get(k)).find((row) => row !== undefined);
+        if (!backendRow || backendRow.isEnabled === false) return false;
+        const startedAtOrBeforeBaseline = keys.some((k) => {
+          const started = albumMutationSeqBySlug.get(k) ?? 0;
+          const baseline = mutationSeqBySlugAtMigrationStart.get(k) ?? 0;
+          return started > 0 && started <= baseline;
+        });
+        if (!startedAtOrBeforeBaseline) return false;
+        const latestStarted = keys.reduce(
+          (latest, k) => Math.max(latest, albumMutationSeqBySlug.get(k) ?? 0), 0,
+        );
+        const latestCommitted = keys.reduce(
+          (latest, k) => Math.max(latest, albumCommittedSeqBySlug.get(k) ?? 0), 0,
+        );
+        if (latestCommitted >= latestStarted) return false;
+        const latestToggleOff = keys.reduce(
+          (latest, k) => Math.max(latest, albumToggleOffSeqBySlug.get(k) ?? 0), 0,
+        );
+        return !(latestToggleOff > 0 && latestToggleOff === latestStarted);
+      };
       // STARTED > baseline: a user op is (or was) in flight for this slug —
       // skip while in flight, recheck at the end (committed → user owns;
       // failed-and-cleared → migrate now; still in flight → retry next launch).
       const albumStartedDuringMigration = (slug: string): boolean =>
         stampKeysForSlug(slug).some(
           (k) => (albumMutationSeqBySlug.get(k) ?? 0) > (mutationSeqBySlugAtMigrationStart.get(k) ?? 0),
-        );
+        ) || albumSnapshotEnabledStartedToggleOn(slug);
       // COMMITTED > baseline: a user op actually landed backend-side — the
       // only stamp that permanently skips a legacy album (its backend state
       // already reflects the user's intent, so the legacy key may go).
@@ -1984,9 +2066,14 @@ export const useAppStore = create<AppState>((set, get) => {
           // the migration's legacy `isEnabled: false`. The any-committed
           // toggle-ON arm covers a toggle-ON committed before this load's
           // baseline (equal to it, so the `> baseline` mutated check above
-          // misses it on a retry run with the migrated flag unwritten).
+          // misses it on a retry run with the migrated flag unwritten). The
+          // snapshot-enabled started arm covers the remaining gap: a
+          // toggle-ON started at/under that baseline whose frontend
+          // committed stamp is not set yet (post-invoke only) — the backend
+          // snapshot already reads enabled over the legacy-disabled record.
           if (album.isEnabled === false && !albumMutatedDuringMigration(album.albumSlug)
-            && !albumAnyCommittedToggleOn(album.albumSlug)) {
+            && !albumAnyCommittedToggleOn(album.albumSlug)
+            && !albumSnapshotEnabledStartedToggleOn(album.albumSlug)) {
             await invoke('photo_toggle_album', { albumSlug: album.albumSlug, enabled: false });
           }
         } catch (error) {

@@ -91,6 +91,16 @@ const RESTART_DELAY: Duration = Duration::from_secs(5);
 /// reappear; older presses are dropped instead of advancing a monitor that reconnects
 /// much later.
 const MAX_FORCED_NEXT_AGE: Duration = Duration::from_secs(120);
+
+/// Whether a forced-Next press stamped `pressed_at` is still inside its
+/// [`MAX_FORCED_NEXT_AGE`] bound at `now`. The one aging rule for queued
+/// presses, applied on every path that can hold them — including the
+/// pre-launch early return in `plan_inner`, where no tick ever examines
+/// them: without it, presses queued before the first tick aged unchecked
+/// and burst-applied (multiple advances) once monitors appeared.
+fn forced_press_is_fresh(pressed_at: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(pressed_at) <= MAX_FORCED_NEXT_AGE
+}
 /// How long an Application wallpaper's playability verdict (which hashes its
 /// executable) is reused, keyed by the executable's `(path, size, mtime)` identity.
 /// Bounds trust-change staleness when the executable itself is unchanged.
@@ -620,8 +630,16 @@ impl RotationScheduler {
                         }
                     }
                     self.positions.insert(plan.monitor_id.clone(), prev.clone());
-                    self.position_changes
-                        .push((plan.monitor_id.clone(), prev.0, prev.1));
+                    // Fresh-change queue (see `queue_position_change_tagged`):
+                    // clears any failed-persist backoff for this entry and
+                    // dedupes against an already-queued identical change,
+                    // instead of pushing a duplicate that inherits a stale
+                    // backoff. Untagged: the rollback change stays freely
+                    // persistable (see the deferred-tagging above).
+                    self.queue_position_change_tagged(
+                        (plan.monitor_id.clone(), prev.0, prev.1),
+                        None,
+                    );
                     request_replan();
                 } else {
                     // No rollback applies, but the scheduler's rollback base
@@ -1381,7 +1399,13 @@ impl RotationScheduler {
     ) -> Vec<PlannedRotation> {
         if !self.launched && monitors.is_empty() {
             // The monitor list is not known yet: keep "Rotate on App Launch" for the first
-            // tick that sees a display.
+            // tick that sees a display. Forced presses queued meanwhile still
+            // age out here: no tick examines them on this path, so without
+            // the bound a press from long before launch burst-applied
+            // (with every other queued press) on the first tick that sees
+            // a display.
+            self.forced
+                .retain(|(_, pressed_at)| forced_press_is_fresh(*pressed_at, now));
             return Vec::new();
         }
         let launch = !std::mem::replace(&mut self.launched, true);
@@ -2067,9 +2091,7 @@ impl RotationScheduler {
             .iter()
             .any(|(id, _)| monitors.iter().any(|m| &m.monitor_id == id));
         for (id, at) in &forced {
-            if !monitors.iter().any(|m| &m.monitor_id == id)
-                && now.saturating_duration_since(*at) <= MAX_FORCED_NEXT_AGE
-            {
+            if !monitors.iter().any(|m| &m.monitor_id == id) && forced_press_is_fresh(*at, now) {
                 requeue_forced.push((id.clone(), *at));
             }
         }
@@ -2228,6 +2250,12 @@ impl RotationScheduler {
             }
         }
         let playable_ids = self.playable_workshop_ids.as_ref();
+        // Fresh position changes collected during the loop and queued
+        // through `queue_position_change_tagged` once it ends: `playable_ids`
+        // borrows `self` across the loop, so an `&mut self` queue call inside
+        // it would not compile (the old in-loop `position_changes.push`
+        // only borrowed the one field).
+        let mut fresh_position_changes: Vec<(String, String, usize)> = Vec::new();
         for m in monitors {
             let Some(s) = self.monitors.get(&m.monitor_id) else {
                 continue;
@@ -2349,7 +2377,15 @@ impl RotationScheduler {
                             self.position_prev.insert(m.monitor_id.clone(), prev);
                         }
                     }
-                    self.position_changes.push((
+                    // Fresh-change queue (applied after the loop via
+                    // `queue_position_change_tagged`): this pass only
+                    // reaches here on a genuinely changed position
+                    // (`positions != current` above), so the queued entry
+                    // clears any failed-persist backoff and dedupes against
+                    // an already-queued identical change instead of pushing
+                    // a duplicate. Untagged: the persistable drain tags
+                    // revision-stamped advances by owning plan.
+                    fresh_position_changes.push((
                         m.monitor_id.clone(),
                         current.0.clone(),
                         current.1,
@@ -2383,6 +2419,13 @@ impl RotationScheduler {
                     .unwrap_or(now + NOT_RENDERABLE_RECHECK)
             };
             next = Some(next.map_or(due, |n| n.min(due)));
+        }
+        // Queue this tick's fresh position changes through the tagged
+        // fresh-change path (see the collection site above): backoff state
+        // for a genuinely fresh entry is cleared and identical already-queued
+        // entries are deduped, in tick order.
+        for entry in fresh_position_changes {
+            self.queue_position_change_tagged(entry, None);
         }
         self.next_wake = next;
         // Stamp every emitted plan with the next generation for its monitor
@@ -5556,18 +5599,30 @@ mod tests {
         assert!(s
             .plan(secs(t0, 30), &ticks(&["LAPTOP"]), 0, false)
             .is_empty());
-        let plans = s.plan(secs(t0, 61), &ticks(&["LAPTOP"]), 0, false);
+        // Non-empty leg (an `.all()` over empty plans passes vacuously):
+        // the photo timer (settings 60 s floored to the 300 s photo
+        // minimum, armed by the t+1 launch rotation) fires exactly once
+        // across the t+301/t+302 boundary probes.
+        let plans301 = s.plan(secs(t0, 301), &ticks(&["LAPTOP"]), 0, false);
+        let plans302 = s.plan(secs(t0, 302), &ticks(&["LAPTOP"]), 0, false);
+        assert_eq!(
+            plans301.len() + plans302.len(),
+            1,
+            "LAPTOP timer must plan exactly one rotation"
+        );
+        let plans: Vec<_> = plans301.iter().chain(plans302.iter()).collect();
+        assert!(plans.iter().any(|p| p.monitor_id == "LAPTOP"));
         assert!(plans.iter().all(|p| p.monitor_id == "LAPTOP"));
 
         // Quick replug between two monitor refreshes: the bridge closed the window and asked
         // the scheduler to forget the monitor, so it is restored even though it never left
         // the scheduler's live list.
-        s.plan(secs(t0, 62), &ticks(&["EXT", "LAPTOP"]), 0, false);
+        s.plan(secs(t0, 303), &ticks(&["EXT", "LAPTOP"]), 0, false);
         assert!(s
-            .plan(secs(t0, 63), &ticks(&["EXT", "LAPTOP"]), 0, false)
+            .plan(secs(t0, 304), &ticks(&["EXT", "LAPTOP"]), 0, false)
             .is_empty());
         s.mark_disconnected("EXT");
-        let plans = s.plan(secs(t0, 64), &ticks(&["EXT", "LAPTOP"]), 0, false);
+        let plans = s.plan(secs(t0, 305), &ticks(&["EXT", "LAPTOP"]), 0, false);
         assert_eq!(
             summary(&plans),
             vec![(
@@ -7358,6 +7413,82 @@ mod tests {
             s.forced.iter().all(|(id, _)| id != "GONE"),
             "press older than the bound is dropped: {:?}",
             s.forced
+        );
+    }
+
+    #[test]
+    fn pre_launch_forced_presses_age_out_on_the_empty_monitors_early_return() {
+        let _guard = MANUAL_NOTES_TEST_LOCK.lock();
+        let t0 = Instant::now();
+        let p = playlist(PlaylistMode::Mixed, vec![ws("a"), ws("b"), ws("c")]);
+        let mut s = RotationScheduler::new(0);
+        s.note_force_next_at("A", t0);
+        let fresh_at = t0 + MAX_FORCED_NEXT_AGE - Duration::from_secs(10);
+        s.note_force_next_at("A", fresh_at);
+        // Pre-launch ticks with no monitors known yet: the stale press ages
+        // out on the early return instead of waiting for a tick that
+        // examines it (which would burst-apply both presses at launch).
+        let now = t0 + MAX_FORCED_NEXT_AGE + Duration::from_secs(1);
+        assert!(s.plan(now, &[], 0, false).is_empty());
+        assert_eq!(
+            s.forced,
+            vec![("A".to_string(), fresh_at)],
+            "only the fresh press survives the pre-launch aging: {:?}",
+            s.forced
+        );
+        // The launch rotation owns the first tick that sees the display
+        // (advancing the seed to index 1) and requeues the press; the next
+        // tick advances exactly once more.
+        let ticks = [playlist_tick("A", &p)];
+        let launch = s.plan(now + Duration::from_secs(1), &ticks, 0, false);
+        assert_eq!(launch.len(), 1);
+        let manual = s.plan(now + Duration::from_secs(2), &ticks, 0, false);
+        assert_eq!(manual.len(), 1);
+        assert_eq!(manual[0].trigger, RotationTrigger::Manual);
+        assert!(matches!(
+            manual[0].action,
+            RotationAction::ShowPlaylistItem { index: 2, .. }
+        ));
+        assert!(
+            s.plan(now + Duration::from_secs(3), &ticks, 0, false)
+                .is_empty(),
+            "the aged-out press must not burst-apply a second advance"
+        );
+    }
+
+    #[test]
+    fn fresh_position_push_dedupes_and_clears_persist_backoff() {
+        let _guard = MANUAL_NOTES_TEST_LOCK.lock();
+        let t0 = Instant::now();
+        let p = playlist(PlaylistMode::Mixed, vec![ws("a"), ws("b"), ws("c")]);
+        let ticks = [playlist_tick("A", &p)];
+        let mut s = RotationScheduler::new(0);
+        s.restore_positions(HashMap::from([("A".to_string(), ("p1".to_string(), 0))]));
+        s.plan(t0, &ticks, 0, false);
+        let entry = ("A".to_string(), "p1".to_string(), 1);
+        assert_eq!(s.position_changes, vec![entry.clone()]);
+        // A failed-persist backoff stands for the queued entry, and the
+        // recorded position diverges again (a later advance to the same
+        // slot re-queues through the fresh-change path).
+        s.position_persist_attempts.insert(entry.clone(), 2);
+        s.position_persist_retry_at
+            .insert(entry.clone(), t0 + Duration::from_secs(600));
+        s.deferred_tags.insert(entry.clone(), 4242);
+        s.positions.insert("A".to_string(), ("p1".to_string(), 0));
+        s.plan(secs(t0, 1), &ticks, 0, false);
+        assert_eq!(
+            s.position_changes,
+            vec![entry.clone()],
+            "the fresh push dedupes instead of queueing a duplicate"
+        );
+        assert!(
+            !s.position_persist_attempts.contains_key(&entry)
+                && !s.position_persist_retry_at.contains_key(&entry),
+            "a truly fresh change clears the failed-persist backoff"
+        );
+        assert!(
+            !s.deferred_tags.contains_key(&entry),
+            "the fresh queue is untagged (the drain re-tags by owning plan)"
         );
     }
 

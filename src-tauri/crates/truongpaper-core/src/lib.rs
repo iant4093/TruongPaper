@@ -483,6 +483,22 @@ fn backup_is_valid(path: &Path, expected_old_version: i64) -> bool {
 /// call, so any other pid's temp is an orphan by construction (the app is
 /// single-instance, and a racing publisher that loses its temp fails its
 /// backup and retries on the next open). Best-effort: failures are ignored.
+/// Removes one stale backup-temp path, healing a DIRECTORY planted at
+/// the temp name (`remove_file` on a directory always fails, wedging
+/// every later startup at the copy): real directories are removed
+/// recursively; anything else (symlinks included — never followed,
+/// removed as the link itself) goes through `remove_file`.
+fn remove_stale_backup_temp(path: &Path) {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.is_dir() && !meta.file_type().is_symlink() {
+        let _ = std::fs::remove_dir_all(path);
+    } else {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 fn sweep_stale_backup_temps(db_path: &Path) {
     let Some(name) = db_path
         .file_name()
@@ -510,7 +526,7 @@ fn sweep_stale_backup_temps(db_path: &Path) {
         if pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) || pid == own_pid {
             continue;
         }
-        let _ = std::fs::remove_file(entry.path());
+        remove_stale_backup_temp(&entry.path());
     }
 }
 
@@ -565,7 +581,9 @@ fn backup_before_migration(
     let mut tmp_name = backup.file_name().unwrap_or_default().to_os_string();
     tmp_name.push(format!(".tmp-{}", std::process::id()));
     let tmp = db_path.with_file_name(tmp_name);
-    let _ = std::fs::remove_file(&tmp);
+    // Heal a directory planted at the temp name before copying into it
+    // (a plain `remove_file` fails on directories and wedged the backup).
+    remove_stale_backup_temp(&tmp);
     if let Err(err) = std::fs::copy(db_path, &tmp) {
         tracing::warn!("could not back up database before migration: {err}");
         let _ = std::fs::remove_file(&tmp);
@@ -634,8 +652,65 @@ fn backup_before_migration(
 /// created before versioning: missing tables are created, missing columns are added with
 /// `ALTER TABLE ADD COLUMN` (guarded by `pragma_table_info`), then indexes are created and the
 /// version is stamped, all in one transaction.
+/// Every table the stamped schema (version [`SCHEMA_VERSION`]) must contain.
+const EXPECTED_TABLES: &[&str] = &[
+    "photos_cache",
+    "photo_deck",
+    "photo_deck_meta",
+    "photos_history",
+    "photos_blacklist",
+    "saved_albums",
+    "wallpaper_configs",
+    "wallpaper_presets",
+    "playlists",
+    "monitor_assignments",
+    "settings",
+    "wallpaper_favorites",
+    "playlist_positions",
+];
+
+/// Whether every stamped-schema table exists in `conn` (a database
+/// stamped at [`SCHEMA_VERSION`] whose tables were dropped/corrupted is
+/// not the schema it claims to be).
+fn stamped_schema_tables_exist(conn: &Connection) -> rusqlite::Result<bool> {
+    for table in EXPECTED_TABLES {
+        let present: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            [*table],
+            |r| r.get(0),
+        )?;
+        if present == 0 {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn schema_version_error(message: String) -> rusqlite::Error {
+    rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
+        Some(message),
+    )
+}
+
 pub fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
-    if user_version(conn)? >= SCHEMA_VERSION {
+    let version = user_version(conn)?;
+    if version > SCHEMA_VERSION {
+        // A database from a NEWER build: refusing beats silently
+        // "migrating" it backwards / stamping it with this build's
+        // older schema assumptions.
+        return Err(schema_version_error(format!(
+            "database schema version {version} is newer than this build supports ({SCHEMA_VERSION})"
+        )));
+    }
+    if version == SCHEMA_VERSION {
+        // Stamped current — but verify the stamped schema's tables
+        // actually exist before trusting the stamp.
+        if !stamped_schema_tables_exist(conn)? {
+            return Err(schema_version_error(format!(
+                "database is stamped schema version {SCHEMA_VERSION} but its tables are missing"
+            )));
+        }
         return Ok(());
     }
     let tx = conn.transaction()?;
@@ -712,6 +787,45 @@ where
     D: serde::Deserializer<'de>,
 {
     Ok(clamp_max_cache_bytes(u64::deserialize(deserializer)?))
+}
+
+/// Transition-duration clamp mirroring [`AppSettings::sanitize`]:
+/// finite values clamp to [0.3, 3.0], non-finite (overflow literals)
+/// fall back to the 1.2 default.
+fn clamp_transition_duration_seconds(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(0.3, 3.0)
+    } else {
+        1.2
+    }
+}
+
+fn de_transition_duration_seconds<'de, D>(deserializer: D) -> Result<f32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(clamp_transition_duration_seconds(f32::deserialize(
+        deserializer,
+    )?))
+}
+
+/// Downloads-per-day clamp mirroring [`AppSettings::sanitize`]: `0`
+/// (unlimited) preserved, positive values capped at the daily max.
+fn clamp_photo_downloads_per_day(value: u32) -> u32 {
+    if value == 0 {
+        0
+    } else {
+        value.min(MAX_PHOTO_DOWNLOADS_PER_DAY)
+    }
+}
+
+fn de_photo_downloads_per_day<'de, D>(deserializer: D) -> Result<u32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(clamp_photo_downloads_per_day(u32::deserialize(
+        deserializer,
+    )?))
 }
 
 /// Most per-monitor caption entries retained (realistic display counts are single digits).
@@ -846,6 +960,7 @@ pub struct AppSettings {
     #[serde(deserialize_with = "de_rotation_interval")]
     pub rotation_interval_seconds: u64,
     pub transition_type: String,
+    #[serde(deserialize_with = "de_transition_duration_seconds")]
     pub transition_duration_seconds: f32,
     pub skip_mismatched_orientation: bool,
     pub default_fit_mode: String,
@@ -881,7 +996,10 @@ pub struct AppSettings {
     pub adjust_windows_color: bool,
     /// Photos API: new photos downloaded per day at most (`0` = unlimited). Rotation reuses
     /// photos already on disk once the day's budget is spent.
-    #[serde(default = "default_photo_downloads_per_day")]
+    #[serde(
+        default = "default_photo_downloads_per_day",
+        deserialize_with = "de_photo_downloads_per_day"
+    )]
     pub photo_downloads_per_day: u32,
     /// Photo caption: clock and date in the bottom-left corner.
     #[serde(default)]

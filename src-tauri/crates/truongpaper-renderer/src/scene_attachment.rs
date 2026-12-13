@@ -100,6 +100,14 @@ fn parse_mdat_at(bytes: &[u8], start: usize) -> Option<Vec<PuppetAttachment>> {
         let later_mdat = bytes[pos..].windows(8).any(|w| w == b"MDAT0001".as_slice());
         return (!later_mdat).then(Vec::new);
     }
+    // Sane count: a nonzero count needs at least one minimal entry
+    // (67 section bytes: u16 bone + NUL-terminated name + 64-byte
+    // matrix) inside the section. A count claiming MORE entries than
+    // the section holds keeps the partial-read behaviour below
+    // (entries read so far stand, bounded by the section end).
+    if section_end.saturating_sub(pos) < 67 {
+        return None;
+    }
     // Candidate validation: the first entry must parse fully (bone,
     // a bounded name, a finite matrix); a false tag's random payload
     // does not. Later truncated/non-finite entries keep the old
@@ -122,8 +130,22 @@ fn parse_mdat_at(bytes: &[u8], start: usize) -> Option<Vec<PuppetAttachment>> {
         else {
             return truncate(out);
         };
-        if idx == 0 && end > 256 {
-            return None;
+        // The 256B name cap applies to EVERY entry: beyond it the read
+        // stops (later entries keep the partial list; the first entry
+        // failing the cap rejects the candidate via `truncate`).
+        if end > 256 {
+            return truncate(out);
+        }
+        if idx == 0 {
+            // First-entry validation: a genuine first attachment has a
+            // nonempty printable name (valid UTF-8, no controls) — a
+            // false tag's random payload does not.
+            let raw_name = &bytes[pos..pos + end];
+            let valid = end > 0
+                && std::str::from_utf8(raw_name).is_ok_and(|s| s.chars().all(|c| !c.is_control()));
+            if !valid {
+                return None;
+            }
         }
         let name = String::from_utf8_lossy(&bytes[pos..pos + end]).into_owned();
         pos += end + 1;
@@ -212,8 +234,41 @@ fn bind_is_degenerate(m: &Mat4) -> bool {
         return true;
     }
     // Entries whose true inverse overflows f32 also took the identity
-    // fallback in the animators.
-    !m.inverse().is_finite()
+    // fallback in the animators. Compute the inverse in f64 (adjugate,
+    // mirroring the puppet animators' `safe_inverse`) instead of glam's
+    // f32 `inverse()`, whose cofactor products overflow/underflow for
+    // huge/tiny scales this gate legitimately passes.
+    let cross = |a: (f64, f64, f64), b: (f64, f64, f64)| {
+        (
+            a.1 * b.2 - a.2 * b.1,
+            a.2 * b.0 - a.0 * b.2,
+            a.0 * b.1 - a.1 * b.0,
+        )
+    };
+    let r0 = cross(ay, az);
+    let r1 = cross(az, ax);
+    let r2 = cross(ax, ay);
+    let inv_det = 1.0 / det;
+    let rows = [
+        (r0.0 * inv_det, r0.1 * inv_det, r0.2 * inv_det),
+        (r1.0 * inv_det, r1.1 * inv_det, r1.2 * inv_det),
+        (r2.0 * inv_det, r2.1 * inv_det, r2.2 * inv_det),
+    ];
+    let t = (m.w_axis.x as f64, m.w_axis.y as f64, m.w_axis.z as f64);
+    let ti = [
+        -(rows[0].0 * t.0 + rows[0].1 * t.1 + rows[0].2 * t.2),
+        -(rows[1].0 * t.0 + rows[1].1 * t.1 + rows[1].2 * t.2),
+        -(rows[2].0 * t.0 + rows[2].1 * t.1 + rows[2].2 * t.2),
+    ];
+    let cols: [[f64; 4]; 4] = [
+        [rows[0].0, rows[1].0, rows[2].0, 0.0],
+        [rows[0].1, rows[1].1, rows[2].1, 0.0],
+        [rows[0].2, rows[1].2, rows[2].2, 0.0],
+        [ti[0], ti[1], ti[2], 1.0],
+    ];
+    // Degenerate exactly when the animators' f64 inverse would reject to
+    // identity: any entry non-finite after the f32 cast.
+    cols.iter().flatten().any(|&v| !(v as f32).is_finite())
 }
 
 /// Current-pose position of attachment `name`: `skinning[i]` matrices

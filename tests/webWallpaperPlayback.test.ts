@@ -1230,12 +1230,15 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
   // non-function callback — the preload's delegate branch
   // (`return requestFrame(callback)`) depends on exactly that throw
   // propagating to the page. A permissive fake accepted null silently.
-  const nativeRequest = (callback: (time: number) => void) => {
+  // Round-42 #93: a vi.fn (same faithful impl) so a leg can throw it ONCE
+  // for a REAL function callback (scheduleIdleViaFrame fallback) — the
+  // plain fake could only throw for its faithful non-function TypeError.
+  const nativeRequest = vi.fn((callback: (time: number) => void) => {
     if (typeof callback !== 'function') {
       throw new TypeError("Failed to execute 'requestAnimationFrame' on 'Window': parameter 1 is not of type 'Function'.");
     }
     pending.set(++next, callback); return next;
-  };
+  });
   const nativeCancel = vi.fn((handle: number) => { pending.delete(handle); });
   // Native idle-callback pair (round-21 #98): only exposed on win when
   // opts.withIdleCallback, so default pages exercise the preload's
@@ -1355,7 +1358,10 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
     },
     children: rootChildren,
   };
-  const clock = { t: 0, now() { return this.t; } };
+  // Round-42 #93: mutable fault switch for clock-poison legs — the
+  // preload binds this now() at load, so the fault is read dynamically
+  // ('' healthy, 'throw' explodes). NaN legs just set t = NaN.
+  const clock = { t: 0, fault: '', now() { if (this.fault === 'throw') throw new Error('performance clock exploded'); return this.t; } };
   // Fake DocumentTimeline (round-25): a PROTOTYPE currentTime getter riding
   // the real performance clock, like the platform object. Without it the
   // preload's document.timeline.currentTime remap (which looks the getter
@@ -1426,8 +1432,8 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
     // defer (MutationObserver on document + DOMContentLoaded backstop).
     (document as { documentElement: unknown }).documentElement = null;
   }
-  const wall = { t: 1_700_000_000_000 };
-  const date = { now: () => wall.t };
+  const wall = { t: 1_700_000_000_000, fault: '' };
+  const date = { now: () => { if (wall.fault === 'throw') throw new Error('date clock exploded'); return wall.t; } };
   // Optional real-constructor sandbox members, fresh per page() call so the
   // preload wrapping Event.prototype.timeStamp / replacing window.Date for
   // this page cannot leak into another page's sandbox:
@@ -9253,4 +9259,212 @@ it('round-40 #32: timing trap with a throwing playState accessor — the seek as
   expect(anim.playState).toBe('paused');
   win.__truongpaper_set_paused(false);
   expect(anim.playState).toBe('running'); // thaw replays it
+});
+
+// ---------------------------------------------------------------------------
+// Round-42 slice 93: nativeRequest throw-for-real-callback fallback,
+// clock-poison (throw/NaN) pause + adjustments legs, media listener
+// mid-loop throw, and shadow-root listener throws via the attachShadow
+// wrap + scan.
+
+it('round-42 #93: native rIC throws AND nativeRequest throws for the REAL callback → scheduleIdleViaFrame arms the 50ms timeout fallback and still delivers', () => {
+  const p = page(true, { withIdleCallback: true });
+  const { win } = p;
+  const ric = (win as unknown as Record<string, unknown>).requestIdleCallback as (cb: (d: { didTimeout: boolean }) => void, o?: unknown) => number;
+  const cic = (win as unknown as Record<string, unknown>).cancelIdleCallback as (id: number) => void;
+  // Native idle requests, then throws (exotic engine); the frame fallback
+  // also throws for this REAL function callback (harness vi.fn leg).
+  p.nativeIdleRequest.mockImplementationOnce(() => { throw new Error('native rIC unavailable (round-42)'); });
+  p.nativeRequest.mockImplementationOnce(() => { throw new Error('native rAF unavailable (round-42)'); });
+  const deadlines: Array<{ didTimeout: boolean }> = [];
+  const cb = vi.fn((d: unknown) => { deadlines.push(d as { didTimeout: boolean }); });
+  let id!: number;
+  expect(() => { id = ric(cb); }).not.toThrow();
+  expect(typeof id).toBe('number');
+  expect(p.pendingFrames.size).toBe(0); // frame leg refused
+  // The frame-failed fallback arms the 50ms synthetic-budget timer.
+  const [, timerEntry] = p.latestTimer()!;
+  expect(timerEntry.delay).toBe(50);
+  p.fireTimerHandle(p.latestTimer()![0]);
+  expect(cb).toHaveBeenCalledTimes(1);
+  expect(deadlines[0].didTimeout).toBe(true);
+  // Cancel leg: both legs throw again; cancelling the queued entry
+  // reaches the armed timer (generation-stale) and nothing delivers.
+  p.nativeIdleRequest.mockImplementationOnce(() => { throw new Error('native rIC unavailable (round-42)'); });
+  p.nativeRequest.mockImplementationOnce(() => { throw new Error('native rAF unavailable (round-42)'); });
+  const cb2 = vi.fn();
+  const id2 = ric(cb2);
+  const [handle2] = p.latestTimer()!;
+  cic(id2);
+  p.fireTimerHandle(handle2);
+  expect(cb2).not.toHaveBeenCalled();
+  // No-native-pair twin: scheduleIdleViaFrame directly; a throwing
+  // nativeRequest for the real callback arms the same 50ms fallback.
+  const p2 = page();
+  const ric2 = (p2.win as unknown as Record<string, unknown>).requestIdleCallback as (cb: (d: { didTimeout: boolean }) => void, o?: unknown) => number;
+  p2.nativeRequest.mockImplementationOnce(() => { throw new Error('native rAF unavailable (round-42 no-native)'); });
+  const cb3 = vi.fn();
+  expect(() => { ric2(cb3); }).not.toThrow();
+  expect(p2.pendingFrames.size).toBe(0);
+  expect(p2.latestTimer()![1].delay).toBe(50);
+  p2.fireTimerHandle(p2.latestTimer()![0]);
+  expect(cb3).toHaveBeenCalledTimes(1);
+});
+
+it('round-42 #93: clock poison at set_paused — perf throw / date throw / NaN reads never latch a half-toggle (sweep + replay still run)', () => {
+  const poison = (p: ReturnType<typeof page>, kind: string) => {
+    if (kind === 'perf-throw') p.clock.fault = 'throw';
+    else if (kind === 'date-throw') p.wall.fault = 'throw';
+    else if (kind === 'perf-nan') p.clock.t = Number.NaN;
+    else if (kind === 'date-nan') p.wall.t = Number.NaN;
+  };
+  const heal = (p: ReturnType<typeof page>, start: number) => {
+    p.clock.fault = ''; p.wall.fault = '';
+    p.clock.t = 1600; p.wall.t = start + 1600;
+  };
+  for (const kind of ['perf-throw', 'date-throw', 'perf-nan', 'date-nan']) {
+    const p = page();
+    const { win, clock, wall } = p;
+    const start = wall.t;
+    clock.t = 100; wall.t = start + 100;
+    win.__truongpaper_apply_web_adjustments({ playbackSpeed: 2 }); // healthy bases
+    clock.t = 600; wall.t = start + 600;
+    expect(p.animation.playState).toBe('running'); // precondition: running
+    poison(p, kind);
+    // The toggle must COMPLETE (not throw after the flip): the pause
+    // sweep reaches the animations exactly like a healthy pause.
+    expect(() => win.__truongpaper_set_paused(true), kind).not.toThrow();
+    expect(p.animation.playState, kind).toBe('paused');
+    heal(p, start);
+    // And the thaw is not latched behind a half-toggle: it replays.
+    expect(() => win.__truongpaper_set_paused(false), kind).not.toThrow();
+    expect(p.animation.playState, kind).toBe('running');
+  }
+  // Thaw-leg poison: pause healthy, poison perf, thaw must still replay.
+  {
+    const p = page();
+    const { win, clock, wall } = p;
+    const start = wall.t;
+    clock.t = 600; wall.t = start + 600;
+    win.__truongpaper_set_paused(true);
+    expect(p.animation.playState).toBe('paused');
+    p.clock.fault = 'throw';
+    expect(() => win.__truongpaper_set_paused(false)).not.toThrow();
+    expect(p.animation.playState).toBe('running'); // replay ran despite the throw
+    p.clock.fault = '';
+    // Not latched: a fresh healthy pause toggles again.
+    win.__truongpaper_set_paused(true);
+    expect(p.animation.playState).toBe('paused');
+  }
+});
+
+it('round-42 #93: clock poison at apply_web_adjustments — throw/NaN reads fall back to last bases, rate + media sync still commit', () => {
+  for (const kind of ['both-throw', 'both-nan'] as const) {
+    const p = page();
+    const { win, clock, wall, date } = p;
+    const start = wall.t;
+    clock.t = 100; wall.t = start + 100;
+    if (kind === 'both-throw') { clock.fault = 'throw'; wall.fault = 'throw'; }
+    else { clock.t = Number.NaN; wall.t = Number.NaN; }
+    // No throw escapes; the adjustment commits AND the rate sync below
+    // the clock legs still runs (the old order threw after committing
+    // lastAdjustments but before every sync).
+    expect(() => win.__truongpaper_apply_web_adjustments({ playbackSpeed: 2 }), kind).not.toThrow();
+    expect(p.playing.playbackRate, kind).toBe(2);
+    expect(p.idle.playbackRate, kind).toBe(2);
+    // Heal and advance: bases fell back to their initial values, so the
+    // page clocks read (600-0)*2 — finite, scaled, no NaN poisoning.
+    clock.fault = ''; wall.fault = '';
+    clock.t = 600; wall.t = start + 600;
+    expect(clock.now(), kind).toBe(1200);
+    expect(date.now(), kind).toBe(start + 1200);
+  }
+});
+
+it('round-42 #93: media addEventListener mid-loop throw — registrations roll back, element stays unmarked, retry installs all three exactly once', () => {
+  const p = page();
+  const el = new p.Media();
+  const origAdd = el.addEventListener.bind(el) as (t: string, h: unknown, o?: unknown) => void;
+  const origRemove = el.removeEventListener.bind(el) as (t: string, h: unknown, o?: unknown) => void;
+  const addCalls: string[] = [];
+  const removeCalls: string[] = [];
+  let armed = true;
+  el.addEventListener = ((type: string, handler: unknown, opts?: unknown) => {
+    addCalls.push(type);
+    if (armed && type === 'ended') { armed = false; throw new Error('ended listener exploded (round-42)'); }
+    origAdd(type, handler, opts);
+  }) as typeof el.addEventListener;
+  el.removeEventListener = ((type: string, handler: unknown, opts?: unknown) => {
+    removeCalls.push(type);
+    origRemove(type, handler, opts);
+  }) as typeof el.removeEventListener;
+  el.paused = false;
+  // First track attempt: 'pause' registers, 'ended' throws mid-loop.
+  expect(() => p.fire('play', el, [el])).not.toThrow();
+  expect(addCalls).toEqual(['pause', 'ended']); // 'emptied' never attempted
+  // Rollback unregisters every name with the one handler (no partial
+  // registration survives to double-deliver on the retry).
+  expect(removeCalls).toEqual(['pause', 'ended', 'emptied']);
+  // Retry (element was never marked tracked): all three install cleanly.
+  addCalls.length = 0; removeCalls.length = 0;
+  el.paused = false;
+  expect(() => p.fire('play', el, [el])).not.toThrow();
+  expect(addCalls).toEqual(['pause', 'ended', 'emptied']);
+  expect(removeCalls).toEqual([]);
+});
+
+it('round-42 #93: shadow-root addEventListener throws — attachShadow wrap returns the root, remaining listeners still wire; scan twin likewise', () => {
+  const p = page();
+  const proto = p.FakeShadowRoot.prototype as unknown as { addEventListener: (t: string, h: unknown, o?: unknown) => void };
+  const origAdd = proto.addEventListener;
+  let armed = true;
+  proto.addEventListener = function (this: unknown, type: string, handler: unknown, opts?: unknown) {
+    if (armed && type === 'play') { armed = false; throw new Error('shadow play listener exploded (round-42)'); }
+    return origAdd.call(this, type, handler, opts);
+  };
+  try {
+    // Wrap path: the page's own attachShadow call must NOT lose the root
+    // to a wiring throw, and the other two installs still land.
+    const host = new p.FakeElement();
+    let shadow!: InstanceType<typeof p.FakeShadowRoot>;
+    expect(() => { shadow = host.attachShadow({ mode: 'open' }); }).not.toThrow();
+    expect(host.shadowRoot).toBe(shadow);
+    expect(shadow.handlers.get('play') ?? []).toHaveLength(0);
+    expect(shadow.handlers.get('animationstart') ?? []).toHaveLength(1);
+    expect(shadow.handlers.get('transitionrun') ?? []).toHaveLength(1);
+    // Scan path twin: a pre-existing root wired by the observer scan
+    // survives the same per-listener throw without escaping the scan.
+    armed = true;
+    const host2 = new p.FakeElement();
+    const shadow2 = new p.FakeShadowRoot();
+    host2.shadowRoot = shadow2;
+    expect(() => p.mutationObservers[0].cb([{ addedNodes: [host2] }])).not.toThrow();
+    expect(shadow2.handlers.get('play') ?? []).toHaveLength(0);
+    expect(shadow2.handlers.get('animationstart') ?? []).toHaveLength(1);
+    expect(shadow2.handlers.get('transitionrun') ?? []).toHaveLength(1);
+  } finally {
+    proto.addEventListener = origAdd;
+  }
+});
+
+it('round-42 #93: shadow root where EVERY addEventListener throws — attachShadow still returns the root, root marked wired (no scan re-attempt storm)', () => {
+  const p = page();
+  const proto = p.FakeShadowRoot.prototype as unknown as { addEventListener: (t: string, h: unknown, o?: unknown) => void };
+  const origAdd = proto.addEventListener;
+  let attempts = 0;
+  proto.addEventListener = function () { attempts += 1; throw new Error('shadow addEventListener exploded (round-42)'); };
+  try {
+    const host = new p.FakeElement();
+    let shadow!: InstanceType<typeof p.FakeShadowRoot>;
+    expect(() => { shadow = host.attachShadow({ mode: 'open' }); }).not.toThrow();
+    expect(host.shadowRoot).toBe(shadow);
+    expect(shadow.handlers.get('play') ?? []).toHaveLength(0);
+    expect(attempts).toBe(3); // play + animationstart + transitionrun attempted
+    // Marked wired after the attempts: a later scan insertion of the
+    // same host does not re-attempt installs on the refusing root.
+    expect(() => p.mutationObservers[0].cb([{ addedNodes: [host] }])).not.toThrow();
+    expect(attempts).toBe(3);
+  } finally {
+    proto.addEventListener = origAdd;
+  }
 });

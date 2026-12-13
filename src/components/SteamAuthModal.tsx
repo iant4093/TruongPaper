@@ -68,7 +68,15 @@ export const SteamAuthModal: React.FC = () => {
   const runSignInAttempt = (start: () => Promise<void>, focusTarget?: () => HTMLElement | null) => {
     const attempt = ++startAttemptRef.current;
     setStartingAttempt(true);
-    void start().finally(() => {
+    // Normalize a synchronous throw from start() into a rejected promise
+    // so it still reaches the finally below (clearing startingAttempt)
+    // instead of escaping before any finally attaches and stranding the
+    // latch. start() itself must stay synchronous here: the heading-park
+    // effects key off the store's signing-in publish that its synchronous
+    // prefix drives (deferring a tick broke the mid-flight heading park).
+    let startPromise: Promise<void>;
+    try { startPromise = Promise.resolve(start()); } catch (err) { startPromise = Promise.reject(err); }
+    void startPromise.finally(() => {
       if (attempt !== startAttemptRef.current) return;
       setStartingAttempt(false);
       // Mirror the 2FA settle: disabling the controls drops focus to
@@ -417,10 +425,11 @@ export const SteamAuthModal: React.FC = () => {
                 }}
                 onSubmit={(e) => {
                   e.preventDefault();
+                  try { useAppStore.setState({ steamAuthError: null }); } catch { /* guarded */ }
                   if (verifying) return;
                   const attempt = ++twoFaAttemptRef.current;
                   setVerifying(true);
-                  void Promise.resolve(submitSteam2FaCode(twoFaCode)).finally(() => {
+                  void Promise.resolve().then(() => submitSteam2FaCode(twoFaCode)).finally(() => {
                     // A newer attempt owns verifying/focus now: don't touch either.
                     if (attempt !== twoFaAttemptRef.current) return;
                     setVerifying(false);

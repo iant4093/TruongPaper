@@ -6654,3 +6654,157 @@ it('round-39 #27 (slice96): settings.rs caption-refresh STRUCTURAL pin — gate 
   expect(lockPublish).toBeGreaterThan(-1);
   expect(refreshOffset).toBeGreaterThan(lockPublish);
 });
+
+describe('round-42 store legs (slice 91)', () => {
+  it('toggleAlbum flips the CANONICAL row for an UPPERCASE /ALBUM/ marker URL spelling', async () => {
+    const cape = { albumSlug: 'cape-horn-11-7', displayName: 'Cape Horn', albumUrl: '', isEnabled: true, addedAt: 1 };
+    const bald = { albumSlug: 'bald-mountain-11-1', displayName: 'Bald Mountain', albumUrl: '', isEnabled: true, addedAt: 2 };
+    useAppStore.setState({ savedAlbums: [cape, bald] as never, photoStatus: status as never });
+    const urlSpelling = 'https://iantruongphotography.com/ALBUM/Cape-Horn-11-7/';
+    await useAppStore.getState().toggleAlbum(urlSpelling, false);
+    // The invoke carries the caller's spelling verbatim (the backend
+    // canonicalizes), but the LOCAL flip must match by canonical slug —
+    // the uppercase marker must name the same slug as /album/.
+    expect(calls()[0]).toEqual(['photo_toggle_album', { albumSlug: urlSpelling, enabled: false }]);
+    const albums = useAppStore.getState().savedAlbums;
+    expect(albums.find((a) => a.albumSlug === 'cape-horn-11-7')?.isEnabled).toBe(false);
+    expect(albums.find((a) => a.albumSlug === 'bald-mountain-11-1')?.isEnabled).toBe(true);
+  });
+
+  it('caption trimmed-duplicate legs: valid first + bogus second skipped-unvalidated, padded-256 retained, dup does not consume the 64 cap', async () => {
+    const runLeg = async (patchCaptions: unknown, backendCaptions: unknown) => {
+      invokeMock.mockClear();
+      useAppStore.setState({
+        settings: { fpsCap: 30, photoCaptionByMonitor: { M9: { time: true, album: false, exif: false } } } as never,
+      });
+      let reads = 0;
+      invokeMock.mockImplementation(async (cmd: string) => {
+        if (cmd === 'settings_update') return null;
+        if (cmd === 'settings_get') {
+          reads += 1;
+          if (reads === 1) throw new Error('verify read transiently down');
+          return { fpsCap: 30, photoCaptionByMonitor: backendCaptions };
+        }
+        return null;
+      });
+      await expect(useAppStore.getState().updateSettings({ photoCaptionByMonitor: patchCaptions } as never)).resolves.toBeUndefined();
+      expect(useAppStore.getState().settings?.photoCaptionByMonitor).toEqual(backendCaptions);
+    };
+    // Valid first (padded spelling) + bogus non-object second with the same
+    // trimmed key: the dup is skipped unvalidated (first wins) — trusting
+    // the bogus second would falsely reject the landed write.
+    await runLeg(
+      { '  M1  ': { time: true, album: false, exif: false }, M1: 'bogus-non-object' },
+      { M1: { time: true, album: false, exif: false } },
+    );
+    // Valid first + wrong-typed-parts duplicate. Entries process in
+    // SORTED raw-key order (backend BTreeMap), so the valid spelling
+    // 'M1' must sort before the duplicate 'M1\t'.
+    await runLeg(
+      { M1: { time: false, album: true, exif: false }, 'M1\t': { time: 'yes' } },
+      { M1: { time: false, album: true, exif: false } },
+    );
+    // Padded-256: trims to exactly 256 code points -> retained.
+    const key256 = 'x'.repeat(256);
+    await runLeg(
+      { [`  ${key256}  `]: { time: true, album: false, exif: false } },
+      { [key256]: { time: true, album: false, exif: false } },
+    );
+    // A trimmed duplicate does not consume a cap slot: 63 distinct keys, a
+    // duplicate of the first, then the 64th distinct key lands.
+    const backend64: Record<string, { time: boolean; album: boolean; exif: boolean }> = {};
+    const patch64: Record<string, unknown> = {};
+    for (let i = 0; i < 63; i += 1) {
+      const k = `M${String(i).padStart(3, '0')}`;
+      patch64[k] = { time: true, album: false, exif: false };
+      backend64[k] = { time: true, album: false, exif: false };
+    }
+    patch64['M000 '] = 'bogus-duplicate'; // sorts after 'M000' (valid first in sorted order)
+    patch64.M063 = { time: false, album: true, exif: false };
+    backend64.M063 = { time: false, album: true, exif: false };
+    await runLeg(patch64, backend64);
+    expect(Object.keys(useAppStore.getState().settings!.photoCaptionByMonitor!)).toHaveLength(64);
+    expect(useAppStore.getState().settings!.photoCaptionByMonitor!).toHaveProperty('M063');
+  });
+
+  it('cache-limit settings://changed landing: mirror lands after payload generation, payload carries a stale limit, final = latest confirmed', async () => {
+    const MB = 1024 * 1024;
+    const STALE_LIMIT = 222 * MB;
+    const NEW_LIMIT = 500 * MB;
+    useAppStore.setState({ settings: { fpsCap: 30, maxPhotoCacheBytes: 111 * MB } as never });
+    let releaseRead!: () => void;
+    const readGate = new Promise<void>((resolve) => { releaseRead = resolve; });
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'settings_get') {
+        await readGate;
+        return { fpsCap: 30, maxPhotoCacheBytes: 111 * MB, transitionType: 'crossfade' };
+      }
+      if (cmd === 'photo_set_cache_limit') return null;
+      return responses[cmd] ?? null;
+    });
+    // The initial load is gated at settings_get, so settings://changed
+    // landings are deferred (updateDisplay queue) while it flies.
+    const init = useAppStore.getState().initAppListeners();
+    await vi.waitFor(() => expect(listeners.has('settings://changed')).toBe(true));
+    // Payload generated BEFORE the cache mirror lands, carrying a stale
+    // limit — but a different fresh field (fpsCap 111) that must survive.
+    listeners.get('settings://changed')!({ payload: { fpsCap: 111, maxPhotoCacheBytes: STALE_LIMIT } });
+    // The cache mirror now lands (setCacheLimit success, no write in flight).
+    await useAppStore.getState().setCacheLimit(NEW_LIMIT);
+    expect(useAppStore.getState().settings?.maxPhotoCacheBytes).toBe(NEW_LIMIT);
+    releaseRead();
+    await init;
+    // Deferred landing published the payload's fresh field, but merged the
+    // LATEST CONFIRMED cache limit over the payload's stale one.
+    expect(useAppStore.getState().settings).toMatchObject({ fpsCap: 111, maxPhotoCacheBytes: NEW_LIMIT });
+    expect(useAppStore.getState().settings?.maxPhotoCacheBytes).not.toBe(STALE_LIMIT);
+  });
+
+  it('fingerprintMatches rustTrim (shortcut path): FEFF-padded current fingerprint MISMATCHES (FEFF is not Rust whitespace)', async () => {
+    const appId = 'workshop:trust-r42-feff';
+    useAppStore.setState({
+      monitors: [{ monitorId: 'M1', userPaused: false, activeSource: { kind: 'photo_api' } } as never],
+      pendingUntrustedApplication: {
+        wallpaperId: appId, monitorId: 'M1', source: { kind: 'workshop', wallpaperId: appId },
+        fingerprint: 'fp-r42-plain', expectedFingerprint: 'fp-r42-plain',
+      } as never,
+    });
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'application_is_trusted') return true;
+      if (cmd === 'application_fingerprint') return '\ufefffp-r42-plain';
+      if (cmd === 'application_set_trusted') throw new Error('set_trusted must not be reached on the changed-since shortcut path');
+      return responses[cmd] ?? null;
+    });
+    await expect(useAppStore.getState().confirmApplicationTrust(appId)).rejects.toThrow(/changed since it was reviewed/);
+    // JS trim() would strip FEFF and falsely match; rustTrim does not, so
+    // the shortcut refuses and the prompt re-surfaces with the refreshed
+    // (FEFF-padded) current fingerprint verbatim.
+    expect(useAppStore.getState().pendingUntrustedApplication).toMatchObject({
+      wallpaperId: appId, monitorId: 'M1', fingerprint: '\ufefffp-r42-plain', expectedFingerprint: '\ufefffp-r42-plain',
+    });
+    expect(calls().some(([cmd]) => cmd === 'application_set_trusted')).toBe(false);
+    expect(calls().some(([cmd]) => cmd === 'monitor_apply_wallpaper')).toBe(false);
+    expect(calls().filter(([cmd]) => cmd === 'application_fingerprint')).toHaveLength(2);
+  });
+
+  it('fingerprintMatches rustTrim (shortcut path): NEL-padded current fingerprint MATCHES (NEL is Rust whitespace) and replays without set_trusted', async () => {
+    const appId = 'workshop:trust-r42-nel';
+    useAppStore.setState({
+      monitors: [{ monitorId: 'M1', userPaused: false, activeSource: { kind: 'photo_api' } } as never],
+      pendingUntrustedApplication: {
+        wallpaperId: appId, monitorId: 'M1', source: { kind: 'workshop', wallpaperId: appId },
+        fingerprint: 'fp-r42-nel', expectedFingerprint: 'fp-r42-nel',
+      } as never,
+    });
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'application_is_trusted') return true;
+      if (cmd === 'application_fingerprint') return '\u0085fp-r42-nel\u0085';
+      if (cmd === 'application_set_trusted') throw new Error('set_trusted must not be reached on the trusted shortcut path');
+      return responses[cmd] ?? null;
+    });
+    await useAppStore.getState().confirmApplicationTrust(appId);
+    expect(useAppStore.getState().pendingUntrustedApplication).toBeNull();
+    expect(calls()).toContainEqual(['monitor_apply_wallpaper', { monitorId: 'M1', source: { kind: 'workshop', wallpaperId: appId } }]);
+    expect(calls().some(([cmd]) => cmd === 'application_set_trusted')).toBe(false);
+  });
+});

@@ -2,9 +2,9 @@ import React, { useEffect, useRef, useState } from 'react';
 import { MonitorOff, Pause, Play, SkipForward } from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
 import { listen } from '@tauri-apps/api/event';
-import { currentWallpaperForMonitor, useAppStore } from '../store/useAppStore';
+import { currentWallpaperForMonitor, isApplicationWallpaperType, useAppStore } from '../store/useAppStore';
 import { toast } from '../store/feedback';
-import { photoAlbumTitle, photoPreviewSrc, sourceKey, wallpaperPreviewSrc } from '../lib/format';
+import { photoAlbumTitle, photoPreviewSrc, rustTrim, sourceKey, wallpaperPreviewSrc } from '../lib/format';
 import type { WallpaperChangedPayload } from '../types/ipc';
 import { LoadErrorCard } from './LoadErrorCard';
 import { Thumb } from './ui';
@@ -17,6 +17,14 @@ type PlaybackState = ReturnType<typeof useAppStore.getState>;
  *  entry yields null, and callers fall back to identity comparison. */
 const safeJsonStringify = (value: unknown): string | null => {
   try { return JSON.stringify(value) ?? null; } catch { return null; }
+};
+
+/** Canonical pinned-native test (video/web/application, Rust-trimmed and
+ *  case-folded; application via the store's trust classifier): a padded/
+ *  cased stored type still pins its display to its own runtime. */
+const isPinnedNativePlaybackType = (type: unknown): boolean => {
+  const canonical = typeof type === 'string' ? rustTrim(type).toLowerCase() : '';
+  return canonical === 'video' || canonical === 'web' || isApplicationWallpaperType(type);
 };
 
 /** The entry a display actually DRAWS, for the now-playing line: itself,
@@ -45,19 +53,34 @@ function drawnPlaybackFor(state: PlaybackState, monitorId: string | undefined) {
     // runtime — switch only on strong evidence: a backend spanSourceId,
     // the geometry origin, or a routed group (≥2 displays on the span
     // source's exact source, none excluded).
-    const hasStrongSpanEvidence = !!spanSource && (
-      state.monitors.some((m) => !!m.spanSourceId)
-      || geometryOriginMonitor(state.monitors)?.monitorId === spanSource.monitorId
-      || (spanSource.activeSource.kind !== 'none'
-        && state.monitors.filter((m) => sourceKey(m.activeSource) === sourceKey(spanSource.activeSource)).length >= 2)
-    );
+    // Backend stamp counts only when it EQUALS the resolved span source:
+    // an any-stamp gate let a stamp pointing at some other (or a gone)
+    // monitor strong-evidence a span source resolved from a weaker tier.
+    // The routed-group clause likewise counts only NON-PINNED members
+    // sharing the source, and never a default `photo_api`-only group
+    // (independent photo_api displays share that source by default, so it
+    // proves no routing — photo_api spans need backend/geometry evidence).
+    let hasStrongSpanEvidence = false;
+    if (spanSource) {
+      const backendStampMatches = state.monitors.some((m) => !!m.spanSourceId && m.spanSourceId === spanSource.monitorId);
+      const routedGroupSize = spanSource.activeSource.kind !== 'none' && spanSource.activeSource.kind !== 'photo_api'
+        ? state.monitors.filter((m) => {
+            if (sourceKey(m.activeSource) !== sourceKey(spanSource.activeSource)) return false;
+            const memberItem = currentWallpaperForMonitor(m, state.wallpapers, state.photoStatus).wallpaper;
+            return !(memberItem && isPinnedNativePlaybackType(memberItem.type));
+          }).length
+        : 0;
+      hasStrongSpanEvidence = backendStampMatches
+        || geometryOriginMonitor(state.monitors)?.monitorId === spanSource.monitorId
+        || routedGroupSize >= 2;
+    }
     if (spanSource && hasStrongSpanEvidence) {
       if (spanSource.monitorId === monitor.monitorId) {
         drawn = spanSource;
         drawsSpan = true;
       } else {
         const ownItem = currentWallpaperForMonitor(monitor, state.wallpapers, state.photoStatus).wallpaper;
-        const pinnedNative = !!ownItem && (ownItem.type === 'video' || ownItem.type === 'web' || ownItem.type === 'application');
+        const pinnedNative = !!ownItem && isPinnedNativePlaybackType(ownItem.type);
         if (!pinnedNative && isSpanEligibleMonitor(spanSource, state.monitors, state.wallpapers, state.photoStatus)) {
           drawn = spanSource;
           drawsSpan = true;
@@ -129,6 +152,7 @@ function usePlaybackInfo() {
     const autoPaused = s.systemPowerReasons.length > 0 || (!!monitor && !!policy && policy !== 'playing');
     return {
       monitorId: monitor?.monitorId,
+      drawnMonitorId: drawnMonitor?.monitorId,
       monitorName: monitor?.name,
       paused: monitor?.userPaused ?? false,
       autoPaused,
@@ -188,9 +212,14 @@ const LoadErrorEntry: React.FC<{
   onRetry: (monitorId: string) => void;
 }> = ({ monitorId, failure, title, monitorName, retrying, actionsDisabled, onRetry }) => {
   const dismiss = useAppStore((s) => s.dismissWallpaperError);
-  // Per-card gating by TARGET monitor: a Next in flight for this card's own
-  // monitor disables it; another display's Next must not block this retry.
-  const targetNextPending = usePlaybackNextPending(monitorId);
+  // Per-card gating by DRAWN monitor: a Next in flight for the entry this
+  // card's display actually draws (itself, or the backend-evidence span
+  // source) disables it; a carrier-keyed claim misses the drawn claim (and
+  // vice versa an unrelated carrier claim must not block this retry).
+  const drawnMonitorId = useAppStore((s) => {
+    try { return drawnPlaybackFor(s, monitorId).monitor?.monitorId; } catch { return monitorId; }
+  });
+  const targetNextPending = usePlaybackNextPending(drawnMonitorId ?? monitorId);
   return <LoadErrorCard
     title={title}
     message={failure.message}
@@ -259,11 +288,31 @@ export const PlaybackBar: React.FC = () => {
   const dismissWallpaperError = useAppStore((s) => s.dismissWallpaperError);
   // Shared per-monitor Next claim (SourceDetails registry): a Next fired
   // from the drawer/context menu disables this bar too, and vice versa.
-  // Declared before the guards below so every one of them can gate on it.
-  const sharedNextPending = usePlaybackNextPending(info.monitorId ?? null);
+  // Keyed by the DRAWN monitor (backend-evidence span source when
+  // spanning), not the selected carrier: claims are taken on the drawn
+  // source, so keying the carrier let a spanned secondary's pause/remove
+  // fire past the drawn source's in-flight Next (and blocked on an
+  // unrelated carrier claim). Declared before the guards below so every
+  // one of them can gate on it.
+  const sharedNextPending = usePlaybackNextPending(info.drawnMonitorId ?? info.monitorId ?? null);
+  // Click-time drawn resolution for the same gate: a routing/claim change
+  // between the last render and the click must still gate pause/remove on
+  // the DRAWN source's pending Next, resolved live via drawnPlaybackFor.
+  const drawnNextPendingAtClick = (): boolean => {
+    if (sharedNextPending) return true;
+    if (!info.monitorId) return false;
+    try {
+      const drawnId = drawnPlaybackFor(useAppStore.getState(), info.monitorId).monitor?.monitorId;
+      return isPlaybackNextPending(drawnId ?? info.monitorId);
+    } catch { return sharedNextPending; }
+  };
   const retryLoadError = (monitorId: string) => {
-    if (retryingIds.has(monitorId) || pending || isPlaybackNextPending(monitorId)) return;
+    if (retryingIds.has(monitorId) || pending) return;
     const stateNow = useAppStore.getState();
+    // Retry pending is keyed by the DRAWN monitor for this error's
+    // display, resolved at click time — not the carrier monitor id.
+    const drawnMonitorIdForRetry = drawnPlaybackFor(stateNow, monitorId).monitor?.monitorId ?? monitorId;
+    if (isPlaybackNextPending(drawnMonitorIdForRetry)) return;
     const failure = stateNow.wallpaperErrors[monitorId];
     const monitor = stateNow.monitors.find((m) => m.monitorId === monitorId);
     if (!failure || !monitor) return; // missing monitor: no-op (its card is hidden)
@@ -302,7 +351,7 @@ export const PlaybackBar: React.FC = () => {
       .finally(() => setRetryingIds((set) => { const next = new Set(set); next.delete(monitorId); return next; }));
   };
   const runOnce = (action: () => Promise<unknown>) => {
-    if (pending || nextPendingRef.current || sharedNextPending || retryingIds.size > 0) return;
+    if (pending || nextPendingRef.current || drawnNextPendingAtClick() || retryingIds.size > 0) return;
     setPending(true);
     // Deferred invocation: a synchronous throw from action() must still
     // reach the finally (Promise.resolve(action()) evaluated action()
@@ -366,7 +415,7 @@ export const PlaybackBar: React.FC = () => {
     }
   }), []);
   const runNext = () => {
-    if (!info.monitorId || pending || nextPending || sharedNextPending || retryingIds.size > 0) return;
+    if (!info.monitorId || pending || nextPending || drawnNextPendingAtClick() || retryingIds.size > 0) return;
     const clickedMonitorId = info.monitorId;
     let snap: NextSnapshot | null = null;
     let claimed = false;
@@ -462,7 +511,7 @@ export const PlaybackBar: React.FC = () => {
   const none = info.kind === 'none';
   const state = !info.monitorId ? 'No display' : none ? 'System wallpaper' : info.paused ? 'Paused' : info.autoPaused ? 'Auto-paused' : 'Playing';
   const removeWallpaper = () => {
-    if (!info.monitorId || pending || nextPending || sharedNextPending || retryingIds.size > 0) return;
+    if (!info.monitorId || pending || nextPending || drawnNextPendingAtClick() || retryingIds.size > 0) return;
     removalSeqRef.current += 1;
     const monitorId = info.monitorId;
     // Removal verification baseline, captured at click time: the TARGET

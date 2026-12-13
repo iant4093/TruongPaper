@@ -1884,4 +1884,39 @@ describe('GpuPicker', () => {
       useAppStore.setState(initial, true);
     }
   });
+
+  it('round-42 #96: non-array success — a non-array gpu_list_adapters resolution is retried (not landed, not loadFailed), then a valid list lands and is judged', async () => {
+    vi.useFakeTimers();
+    try {
+      // First resolution is a SUCCESS with a non-array payload (plugin
+      // drift): it must behave like the empty-success retry path — the
+      // saved adapter keeps its "(loading…)" suffix (never "(not found)"
+      // or "(couldn't load list)"), and the backoff retry later lands
+      // the real list.
+      let calls = 0;
+      invokeMock.mockImplementation(async () => {
+        calls += 1;
+        return calls === 1 ? { unexpected: 'shape42' } : twoGpus;
+      });
+      await act(async () => { render(<GpuPicker value="adapter:NVIDIA GeForce RTX 4080" onChange={vi.fn()} />); });
+      await act(async () => {});
+      expect(calls).toBe(1);
+      const combo1 = screen.getByRole('combobox', { name: 'Graphics card' });
+      expect(combo1.textContent).toContain('(loading…)');
+      expect(combo1.textContent).not.toContain('(not found)');
+      expect(combo1.textContent).not.toContain("couldn't load");
+      expect(screen.queryByRole('status')?.textContent ?? '').not.toContain("couldn't load");
+      // Backoff retry (500ms first step) re-loads and lands the real list.
+      // (advanceTimersByTimeAsync, not waitFor — waitFor polls on the
+      // faked clock and would never fire.)
+      await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+      await act(async () => {});
+      expect(calls).toBeGreaterThanOrEqual(2);
+      expect(screen.getByRole('combobox', { name: 'Graphics card' }).textContent)
+        .toContain('NVIDIA GeForce RTX 4080 (dedicated, recommended)');
+      expect(screen.getByRole('status').textContent).toBe('In use: NVIDIA GeForce RTX 4080');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

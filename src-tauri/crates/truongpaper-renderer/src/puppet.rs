@@ -872,6 +872,24 @@ fn header_score_inner_fold(
     apply_peer_penalty: bool,
     fold_empty: bool,
 ) -> Option<i32> {
+    header_score_inner_fold_memo(
+        bytes,
+        pos,
+        require_anchor,
+        apply_peer_penalty,
+        fold_empty,
+        None,
+    )
+}
+
+fn header_score_inner_fold_memo(
+    bytes: &[u8],
+    pos: usize,
+    require_anchor: bool,
+    apply_peer_penalty: bool,
+    fold_empty: bool,
+    mut memo: Option<&mut ResyncMemo>,
+) -> Option<i32> {
     if !plausible_header(bytes, pos) {
         return None;
     }
@@ -1000,11 +1018,21 @@ fn header_score_inner_fold(
                 .get(peer..peer + 4)
                 .and_then(|b| b.try_into().ok())
                 .map(i32::from_le_bytes);
-            let peer_raw = header_score_inner(bytes, peer, true, false);
+            // Peer sub-scores go through the resync memo when one is
+            // threaded in: cached per distinct neighbour position and
+            // charged to the work budget once, instead of recomputing
+            // (uncounted) for every candidate scored.
+            let peer_raw = match memo.as_deref_mut() {
+                Some(m) => m.raw_score(bytes, peer, true),
+                None => header_score_inner(bytes, peer, true, false),
+            };
             // Dist-2 raw comparison on raw bytes, not the folded
             // empty-first name (see `header_score_inner_fold`).
             let peer_raw2 = if dist == 2 {
-                header_score_inner_fold(bytes, peer, true, false, false)
+                match memo.as_deref_mut() {
+                    Some(m) => m.raw_score(bytes, peer, false),
+                    None => header_score_inner_fold(bytes, peer, true, false, false),
+                }
             } else {
                 None
             };
@@ -1162,7 +1190,8 @@ fn header_score_inner_fold(
             // headers for their own shifts.
             let dist2_credible =
                 dist != 2 || peer_id.is_some_and(|pid| (1..=10_000).contains(&pid));
-            if dist2_credible && exact_header_excluding(bytes, peer, pos) {
+            if dist2_credible && exact_header_excluding_memo(bytes, peer, pos, memo.as_deref_mut())
+            {
                 penalize = true;
                 break;
             }
@@ -1230,7 +1259,19 @@ fn header_score_inner_fold(
 /// more independent vetoes cannot both be phantoms of `pos` excluded
 /// under a single try, so they still veto.
 fn exact_header_excluding(bytes: &[u8], pos: usize, exclude: usize) -> bool {
-    let Some(score) = header_score_inner(bytes, pos, true, false) else {
+    exact_header_excluding_memo(bytes, pos, exclude, None)
+}
+
+fn exact_header_excluding_memo(
+    bytes: &[u8],
+    pos: usize,
+    exclude: usize,
+    mut memo: Option<&mut ResyncMemo>,
+) -> bool {
+    let Some(score) = (match memo.as_deref_mut() {
+        Some(m) => m.raw_score(bytes, pos, true),
+        None => header_score_inner(bytes, pos, true, false),
+    }) else {
         return false;
     };
     if score < 60 {
@@ -1264,7 +1305,11 @@ fn exact_header_excluding(bytes: &[u8], pos: usize, exclude: usize) -> bool {
                 continue;
             }
         }
-        if let Some(ns) = header_score_inner(bytes, nb, true, false) {
+        let ns = match memo.as_deref_mut() {
+            Some(m) => m.raw_score(bytes, nb, true),
+            None => header_score_inner(bytes, nb, true, false),
+        };
+        if let Some(ns) = ns {
             if ns > score {
                 vetoes += 1;
             }
@@ -1575,6 +1620,11 @@ const MAX_RESYNC_MEMO_ENTRIES: usize = 262_144;
 #[derive(Default)]
 struct ResyncMemo {
     scores: std::collections::HashMap<(usize, bool), Option<i32>>,
+    /// Raw (peer-penalty-free) neighbour verdicts for the peer-penalty
+    /// sub-scores, keyed by (position, fold-empty variant): charged to
+    /// `work` once per distinct sub-score instead of bypassing the
+    /// budget (and recomputing) on every scored candidate.
+    raw_scores: std::collections::HashMap<(usize, bool), Option<i32>>,
     work: u64,
     /// Set when the periodic in-`score` budget check trips: new
     /// candidates then fail fast (no verdict) instead of scoring on
@@ -1604,9 +1654,16 @@ impl ResyncMemo {
         if self.over_budget {
             return None;
         }
-        let s = header_score(bytes, pos, require_anchor);
+        // Scored THROUGH the memo: the peer-penalty sub-scores inside
+        // are cached in `raw_scores` and charged per distinct neighbour
+        // instead of bypassing the budget entirely.
+        let s = header_score_inner_fold_memo(bytes, pos, require_anchor, true, true, Some(self));
         if self.scores.len() >= MAX_RESYNC_MEMO_ENTRIES {
-            self.scores.clear();
+            // Retain genuine-`None` sentinel entries ("scored, not a
+            // header"): clearing them conflated cached verdicts with
+            // never-scored positions (the exact-header veto reads the
+            // distinction) and forced rescans of proven non-headers.
+            self.scores.retain(|_, v| v.is_none());
         }
         self.scores.insert((pos, require_anchor), s);
         self.work = self.work.saturating_add(1);
@@ -1622,6 +1679,28 @@ impl ResyncMemo {
 
     fn score(&mut self, bytes: &[u8], pos: usize, require_anchor: bool) -> Option<i32> {
         self.score_verdict(bytes, pos, require_anchor).flatten()
+    }
+
+    /// Raw (peer-penalty-free, anchored) verdict for a peer sub-score,
+    /// cached per (position, fold variant) and charged to `work` once
+    /// per distinct sub-score. Computed even past the budget (the
+    /// verdict stays faithful); the charge is what trips `over_budget`
+    /// for later top-level scores. Cap behaviour mirrors `scores`:
+    /// genuine-`None` sentinels are retained on clear.
+    fn raw_score(&mut self, bytes: &[u8], pos: usize, fold_empty: bool) -> Option<i32> {
+        if let Some(s) = self.raw_scores.get(&(pos, fold_empty)) {
+            return *s;
+        }
+        let s = header_score_inner_fold(bytes, pos, true, false, fold_empty);
+        if self.raw_scores.len() >= MAX_RESYNC_MEMO_ENTRIES {
+            self.raw_scores.retain(|_, v| v.is_none());
+        }
+        self.raw_scores.insert((pos, fold_empty), s);
+        self.work = self.work.saturating_add(1);
+        if self.work % 4096 == 0 && self.work > MAX_RESCAN_SCORE_WORK {
+            self.over_budget = true;
+        }
+        s
     }
 
     /// Charges one generated candidate to the resync work budget:
@@ -1650,10 +1729,12 @@ impl ResyncMemo {
 /// ±2 cluster are excluded (key `prev + 3`), where a fresh scan's
 /// cluster tie-break could still pick a cluster member instead.
 fn certified_successor_entries(
+    bytes: &[u8],
     winners: &[usize],
     winner: usize,
     searched_until: usize,
     last_name_start: usize,
+    memo: &mut ResyncMemo,
 ) -> Vec<(usize, usize)> {
     let Some(pos) = winners.iter().position(|&w| w == winner) else {
         return Vec::new();
@@ -1667,6 +1748,13 @@ fn certified_successor_entries(
         if searched_until > next.saturating_add(HEADER_GENERATION_HORIZON)
             && last_name_start > next.saturating_add(27)
         {
+            // A non-anchored header between the cluster and `next`
+            // would win a fresh scan from inside the certified range,
+            // so that pair certifies nothing (later pairs start past
+            // it and are judged on their own ranges).
+            if nonanchored_header_before(bytes, prev.saturating_add(3), next, memo).is_some() {
+                continue;
+            }
             out.push((prev.saturating_add(3), next));
         } else {
             break;
@@ -2068,10 +2156,12 @@ fn find_next_header_inner_skip_memo(
             }
             if !generation_capped {
                 memo.certified_successors = certified_successor_entries(
+                    bytes,
                     &cluster_winners(&exact_positions),
                     p,
                     i,
                     last_name_start,
+                    memo,
                 );
             }
             return (Some(p), true, certified_no_anchor, true);
@@ -2126,10 +2216,12 @@ fn find_next_header_inner_skip_memo(
         }
         if !generation_capped {
             memo.certified_successors = certified_successor_entries(
+                bytes,
                 &cluster_winners(&exact_positions),
                 p,
                 i,
                 last_name_start,
+                memo,
             );
         }
         return (Some(p), true, certified_no_anchor, true);

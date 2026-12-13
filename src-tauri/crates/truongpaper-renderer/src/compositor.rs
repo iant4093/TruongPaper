@@ -860,8 +860,17 @@ pub fn upload_rgba_texture(
     queue: &wgpu::Queue,
     image: &RgbaImageData,
     label: &str,
-) -> wgpu::Texture {
-    device.create_texture_with_data(
+) -> Option<wgpu::Texture> {
+    // Validate the pixel buffer against the declared extent: a mismatch
+    // (or a zero dimension) made `create_texture_with_data` panic on the
+    // size check, taking the caller down with a malformed image.
+    let expected = (image.width as usize)
+        .checked_mul(image.height as usize)?
+        .checked_mul(4)?;
+    if image.width == 0 || image.height == 0 || image.pixels.len() != expected {
+        return None;
+    }
+    Some(device.create_texture_with_data(
         queue,
         &wgpu::TextureDescriptor {
             label: Some(label),
@@ -879,7 +888,7 @@ pub fn upload_rgba_texture(
         },
         wgpu::util::TextureDataOrder::LayerMajor,
         &image.pixels,
-    )
+    ))
 }
 
 // ---------------------------------------------------------------------------------------------

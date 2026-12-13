@@ -613,7 +613,7 @@ try {
           'Refusing to use or execute this binary. Delete the file and re-run the bundler.',
       );
     }
-    const codesign = spawnSync('codesign', ['--verify', '--strict', execBinary], { encoding: 'utf8' });
+    const codesign = spawnSync('codesign', ['--verify', '--strict', execBinary], { encoding: 'utf8', timeout: 20000 });
     if (codesign.status !== 0) {
       throw new Error(
         `[depotdownloader] Packaged downloader digest mismatch (expected ${pin.exeSha256}, got ${packagedDigest}) ` +

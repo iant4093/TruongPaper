@@ -618,14 +618,32 @@ fn is_evictable_confined_cached_photo_path(path: &Path, app_data_dir: &Path) -> 
 /// `plan_cache_eviction_excluding` — rather than by counting rows already
 /// marked evicted here, whose long-orphaned sidecars eviction can no longer
 /// free.)
-fn preview_files_bytes(conn: &Connection, app_data_dir: &Path) -> CoreResult<u64> {
-    let mut stmt = conn
-        .prepare("SELECT file_path FROM photos_cache WHERE file_present = 1 AND is_favorite = 0")?;
-    let paths = stmt
+/// The blacklisted photo ids, loaded once per eviction plan: blacklisted
+/// rows are excluded from every eviction total — their final/preview/
+/// kept bytes can never be freed by eviction (the deletion gate refuses
+/// them), so counting them inflated `bytes_to_free` and evicted extra
+/// healthy photos to cover bytes no eviction could reclaim.
+fn blacklist_id_set(conn: &Connection) -> CoreResult<HashSet<String>> {
+    let mut stmt = conn.prepare("SELECT photo_id FROM photos_blacklist")?;
+    let ids = stmt
         .query_map([], |r| r.get::<_, String>(0))?
         .collect::<Result<Vec<_>, _>>()?;
+    Ok(ids.into_iter().collect())
+}
+
+fn preview_files_bytes(conn: &Connection, app_data_dir: &Path) -> CoreResult<u64> {
+    let blacklisted = blacklist_id_set(conn)?;
+    let mut stmt = conn.prepare(
+        "SELECT id, file_path FROM photos_cache WHERE file_present = 1 AND is_favorite = 0",
+    )?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
     let mut total = 0u64;
-    for rel_path in paths {
+    for (id, rel_path) in rows {
+        if blacklisted.contains(&id) {
+            continue;
+        }
         let full = app_data_dir.join(rel_path);
         // Unconfined rows can never be freed by eviction (see
         // `is_evictable_confined_cached_photo_path`): exclude their
@@ -719,18 +737,26 @@ fn kept_bytes_for_paths(rel_paths: &[String], app_data_dir: &Path) -> HashMap<Pa
 /// free or credit, inflating `bytes_to_free`. The row set matches
 /// [`evictable_cache_bytes`]' basis (and [`preview_files_bytes`]).
 fn kept_bytes_by_path(conn: &Connection, app_data_dir: &Path) -> CoreResult<HashMap<PathBuf, u64>> {
-    let mut stmt = conn
-        .prepare("SELECT file_path FROM photos_cache WHERE file_present = 1 AND is_favorite = 0")?;
-    let paths = stmt
-        .query_map([], |r| r.get::<_, String>(0))?
+    let blacklisted = blacklist_id_set(conn)?;
+    let mut stmt = conn.prepare(
+        "SELECT id, file_path FROM photos_cache WHERE file_present = 1 AND is_favorite = 0",
+    )?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
         .collect::<Result<Vec<_>, _>>()?;
     // Unconfined rows can never be freed by eviction: exclude their kept
     // bytes from the budget total (same predicate as the deletion gate).
-    let paths: Vec<String> = paths
+    // Blacklisted rows are excluded too (see `blacklist_id_set`).
+    let paths: Vec<String> = rows
         .into_iter()
-        .filter(|rel_path| {
-            is_evictable_confined_cached_photo_path(&app_data_dir.join(rel_path), app_data_dir)
+        .filter(|(id, rel_path)| {
+            !blacklisted.contains(id)
+                && is_evictable_confined_cached_photo_path(
+                    &app_data_dir.join(rel_path),
+                    app_data_dir,
+                )
         })
+        .map(|(_, rel_path)| rel_path)
         .collect();
     Ok(kept_bytes_for_paths(&paths, app_data_dir))
 }
@@ -926,11 +952,16 @@ pub fn restore_favorites(conn: &Connection, photo_ids: &[String]) -> CoreResult<
     let (mut pending, pending_overwrite_ok) = pending_favorites_salvaged(&tx)?;
     let mut pending_dirty = false;
     for photo_id in photo_ids {
+        // Use the trimmed id for EVERYTHING (blacklist probe, pending
+        // purge, cache update): pending ids are stored sanitized
+        // (trimmed), so an untrimmed `photo_id` missed the blacklist row
+        // and the pending twin while only the new-pending path trimmed.
+        let trimmed_id = photo_id.trim();
         // A blacklisted photo stays unfavorited (and never pending): a
         // backup restore naming it must not resurrect it as a favorite.
         let blacklisted: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM photos_blacklist WHERE photo_id = ?1)",
-            params![photo_id],
+            params![trimmed_id],
             |r| r.get(0),
         )?;
         if blacklisted {
@@ -938,7 +969,7 @@ pub fn restore_favorites(conn: &Connection, photo_ids: &[String]) -> CoreResult<
             // leaving it would let a later download consume it into a
             // favorite (the upsert recheck is the backstop, not the
             // primary cleanup).
-            while let Some(at) = pending.iter().position(|id| id == photo_id) {
+            while let Some(at) = pending.iter().position(|id| id == trimmed_id) {
                 pending.swap_remove(at);
                 pending_dirty = true;
             }
@@ -946,12 +977,12 @@ pub fn restore_favorites(conn: &Connection, photo_ids: &[String]) -> CoreResult<
         }
         let updated = tx.execute(
             "UPDATE photos_cache SET is_favorite = 1 WHERE id = ?1",
-            params![photo_id],
+            params![trimmed_id],
         )?;
         // Store the sanitized spelling (trimmed; junk ids skipped) so
         // the writeback round-trips through the same rules the reader
         // applies in `sanitize_pending_favorite_ids`.
-        let pending_id = photo_id.trim();
+        let pending_id = trimmed_id;
         if updated == 0
             && !pending_id.is_empty()
             && pending_id.chars().count() <= 256
@@ -1747,17 +1778,27 @@ pub fn needs_deck_refill(
 /// excluded — counting them inflated the planner's `bytes_to_free` with
 /// bytes no eviction could reclaim.
 pub fn evictable_cache_bytes(conn: &Connection, app_data_dir: &Path) -> CoreResult<u64> {
+    let blacklisted = blacklist_id_set(conn)?;
     let mut stmt = conn.prepare(
-        "SELECT file_path, bytes FROM photos_cache WHERE file_present = 1 AND is_favorite = 0",
+        "SELECT id, file_path, bytes FROM photos_cache WHERE file_present = 1 AND is_favorite = 0",
     )?;
     let rows = stmt
         .query_map([], |r| {
-            Ok((r.get::<_, String>(0)?, to_u64(r.get::<_, i64>(1)?)))
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                to_u64(r.get::<_, i64>(2)?),
+            ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows
         .into_iter()
-        .filter(|(rel_path, _)| {
+        .filter(|(id, rel_path, _)| {
+            // Blacklisted rows can never be freed by eviction (their bytes
+            // must not inflate the planner's `bytes_to_free`).
+            if blacklisted.contains(id) {
+                return false;
+            }
             let full = app_data_dir.join(rel_path);
             // A row whose final file was deleted externally still claims
             // `file_present = 1` and its recorded bytes, but those bytes are
@@ -1769,7 +1810,7 @@ pub fn evictable_cache_bytes(conn: &Connection, app_data_dir: &Path) -> CoreResu
             // planner, so real photos were evicted to cover it).
             full.exists() && is_evictable_confined_cached_photo_path(&full, app_data_dir)
         })
-        .fold(0u64, |total, (_, bytes)| total.saturating_add(bytes)))
+        .fold(0u64, |total, (_, _, bytes)| total.saturating_add(bytes)))
 }
 
 /// Total bytes of all photos currently on disk (favorites included).
@@ -1868,12 +1909,16 @@ fn plan_cache_eviction_excluding(
         })?
         .collect::<Result<Vec<_>, _>>()?;
 
+    let blacklisted = blacklist_id_set(conn)?;
     let mut selected = Vec::new();
     for (id, rel_path, file_bytes) in candidates {
         if bytes_to_free == 0 {
             break;
         }
-        if currently_displayed_ids.contains(&id) || excluded_ids.contains(&id) {
+        if currently_displayed_ids.contains(&id)
+            || excluded_ids.contains(&id)
+            || blacklisted.contains(&id)
+        {
             continue;
         }
         let full_path = app_data_dir.join(&rel_path);
@@ -3355,19 +3400,17 @@ mod tests {
         let dir = TempDir::new();
         add(&conn, &dir, &photo("locked", "s", 1, 1, 100, 1));
         mark_photo_shown(&mut conn, "locked").unwrap();
-        // The removal will fail: the final path is now a directory.
         let final_path = dir.0.join("wallpapers/photos/locked.jpg");
-        std::fs::remove_file(&final_path).unwrap();
-        std::fs::create_dir(&final_path).unwrap();
-        // A blacklist row landing between the claim flip and the restore
-        // (simulated here by inserting it before the eviction; the claim
-        // ignores it, only the restore rechecks it).
+        // Blacklisted rows are now excluded from the eviction plan and
+        // its totals outright, so the claim-flip/restore race this test
+        // pins is exercised directly on `restore_eviction_claim`: the
+        // row is claim-flipped to absent, a blacklist row lands before
+        // the restore, and the restore must not flip it back to present.
+        mark_file_evicted(&conn, "locked").unwrap();
         conn.execute("INSERT INTO photos_blacklist VALUES ('locked', 's', 1)", [])
             .unwrap();
         let shared = Arc::new(Mutex::new(conn));
-        let evicted =
-            evict_old_cached_files_preserving_history_unlocked(&shared, &dir.0, 0, 0, &[]).unwrap();
-        assert!(evicted.is_empty(), "the locked file was not removed");
+        restore_eviction_claim(&shared, "locked", &final_path);
         let conn = shared.lock();
         assert!(
             !get_cached_photo(&conn, "locked")
@@ -3519,9 +3562,10 @@ mod tests {
         let conn = db();
         let dir = TempDir::new();
         let pending = |conn: &Connection| -> Vec<String> {
+            // Exact read: a failed get_setting must fail the test, not
+            // masquerade as an empty pending list (masking a purge bug).
             get_setting(conn, SETTING_PENDING_FAVORITES)
-                .ok()
-                .flatten()
+                .expect("pending favorites read")
                 .unwrap_or_default()
         };
         // A pending favorite for a not-yet-downloaded photo.
@@ -3641,8 +3685,7 @@ mod tests {
             "blacklisted row stays unfavorited"
         );
         let pending: Vec<String> = get_setting(&conn, SETTING_PENDING_FAVORITES)
-            .ok()
-            .flatten()
+            .expect("pending favorites read")
             .unwrap_or_default();
         assert!(
             !pending.contains(&"fav-bad".to_string())

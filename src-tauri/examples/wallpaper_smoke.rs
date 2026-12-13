@@ -502,21 +502,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
             // Production also builds the Normal composite at the
             // (8-bit) FBO format (`ensure_composite_pipeline(device,
-            // FBO_FORMAT, BlendMode::Normal)` at load): validate that
-            // format pairing too, not only the HDR one.
+            // FBO_FORMAT, BlendMode::Normal)` at load) and at every
+            // named effect-FBO format (`ensure_composite_pipeline`
+            // per plan FBO at load): validate those format pairings
+            // too, not only the HDR one.
             if matches!(blend, truongpaper_renderer::BlendMode::Normal) {
-                build(
-                    "scene_composite bounded Normal fs_main @FBO".into(),
-                    &modules[composite_bounded].1,
-                    "vs_main",
-                    "fs_main",
-                    &[composite_layout.clone()],
-                    Some(&simple_pipeline_layout),
-                    blend.to_wgpu_blend(),
-                    None,
-                    truongpaper_renderer::scene_renderer::FBO_FORMAT,
-                    wgpu::PrimitiveState::default(),
-                );
+                for (tag, format) in [
+                    ("FBO", truongpaper_renderer::scene_renderer::FBO_FORMAT),
+                    ("r8", wgpu::TextureFormat::R8Unorm),
+                    ("rg88", wgpu::TextureFormat::Rg8Unorm),
+                    ("r16f", wgpu::TextureFormat::R16Float),
+                    ("rg1616f", wgpu::TextureFormat::Rg16Float),
+                ] {
+                    build(
+                        format!("scene_composite bounded Normal fs_main @{tag}"),
+                        &modules[composite_bounded].1,
+                        "vs_main",
+                        "fs_main",
+                        &[composite_layout.clone()],
+                        Some(&simple_pipeline_layout),
+                        blend.to_wgpu_blend(),
+                        None,
+                        format,
+                        wgpu::PrimitiveState::default(),
+                    );
+                }
             }
             build(
                 format!("scene_particle bounded {blend:?}"),

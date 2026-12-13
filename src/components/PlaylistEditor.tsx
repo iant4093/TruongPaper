@@ -21,6 +21,16 @@ export const TRANSITION_LENGTHS: ReadonlyArray<readonly [number, string]> = [
   [0.5, '0.5 s'], [1, '1 s'], [1.5, '1.5 s'], [2, '2 s'], [3, '3 s'],
 ];
 
+/** Canonical display label for a (possibly padded/cased/unknown) stored
+ *  wallpaper type: Rust-trim + case-fold, then the known label for its
+ *  canonical key (own-property only, so 'constructor' cannot resolve
+ *  through Object.prototype), else the raw type string itself. */
+const canonicalWallpaperTypeLabel = (type: unknown): string => {
+  const key = typeof type === 'string' ? rustTrim(type).toLowerCase() : '';
+  if (key && Object.hasOwn(WALLPAPER_TYPE_LABEL, key)) return WALLPAPER_TYPE_LABEL[key as keyof typeof WALLPAPER_TYPE_LABEL];
+  return typeof type === 'string' && type ? type : key;
+};
+
 /** Picks of each kind, kept across mode switches so toggling mode is not destructive. */
 export interface PlaylistModeStash {
   playlistId: string;
@@ -334,8 +344,12 @@ export const PlaylistEditor: React.FC<{
     // room for any positive photo count: rebuilding to
     // n=0 would silently destroy the existing photo picks
     // on any commit. Refuse the commit while past-cap instead
-    // (revert + hint), preserving the picks.
-    if (workshop.length >= MAX_PLAYLIST_ITEMS) { setLimitHit(true); setPhotoDrawsText(null); return false; }
+    // (revert + hint), preserving the picks — EXCEPT an explicit 0
+    // while the on-screen draw is the synthetic mixed-mode fallback
+    // (isMixedFallbackDraw): synthetic-only means the stash holds no
+    // real photo pick to destroy, so committing 0 (explicit-zero) is
+    // safe and must not be blocked by a >=1000 workshop stash.
+    if (workshop.length >= MAX_PLAYLIST_ITEMS && !(wanted === 0 && isMixedFallbackDraw)) { setLimitHit(true); setPhotoDrawsText(null); return false; }
     // Cap the combined total at the backend limit, with the hint.
     const n = Math.min(wanted, Math.max(0, MAX_PLAYLIST_ITEMS - workshop.length));
     const photos = Array.from({ length: n }, () => ({ kind: 'photo_api_draw' as const }));
@@ -349,6 +363,19 @@ export const PlaylistEditor: React.FC<{
     onChange({ ...draft, items });
     return true;
   };
+
+  // Legacy transition spellings the draft may still carry
+  // (smooth_crossfade / liquid_glass_morph): include the draft's own
+  // value as an option (labelled by its canonical transition) so the
+  // dropdown shows the current choice instead of losing the selection
+  // to a placeholder — choosing it again round-trips the same value.
+  const legacyTransitionLabel = transition === 'smooth_crossfade' ? TRANSITION_LABEL.crossfade
+    : transition === 'liquid_glass_morph' ? TRANSITION_LABEL.liquid_glass : null;
+  const transitionOptions: ReadonlyArray<readonly [TransitionChoice, string]> = [
+    ['photos', 'Same as Photography'],
+    ...(Object.keys(TRANSITION_LABEL) as Array<keyof typeof TRANSITION_LABEL>).map((k) => [k, TRANSITION_LABEL[k]] as const),
+    ...(legacyTransitionLabel !== null ? [[transition, legacyTransitionLabel] as const] : []),
+  ];
 
   return (
     <div className={`playlist-editor${compact ? ' is-compact' : ''}`}>
@@ -411,7 +438,7 @@ export const PlaylistEditor: React.FC<{
         <div className="settings-field">
           <span>Transition</span>
           <Dropdown<TransitionChoice> label="Playlist transition" value={transition} disabled={disabled}
-            options={[['photos', 'Same as Photography'], ...(Object.keys(TRANSITION_LABEL) as Array<keyof typeof TRANSITION_LABEL>).map((k) => [k, TRANSITION_LABEL[k]] as const)]}
+            options={transitionOptions}
             onChange={(choice) => onChange({
               ...draft,
               transition: choice === 'photos' ? undefined : { type: choice, durationSeconds: draft.transition?.durationSeconds ?? photoSeconds },
@@ -459,7 +486,7 @@ export const PlaylistEditor: React.FC<{
                       <span className="playlist-pick-check" aria-hidden="true">{on && <Check size={12} strokeWidth={3} />}</span>
                     </span>
                     <span className="playlist-pick-title">{w.title}</span>
-                    <span className="playlist-pick-kind">{WALLPAPER_TYPE_LABEL[w.type]}</span>
+                    <span className="playlist-pick-kind">{canonicalWallpaperTypeLabel(w.type)}</span>
                   </button>
                 );
               })}

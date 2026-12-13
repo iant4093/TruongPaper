@@ -263,6 +263,23 @@ where
     }
 }
 
+/// Whether an object has a binding shape: a sole-key `{"value": …}`
+/// wrapper, or a binding-keys-only object carrying `user`/`script`
+/// (with its `value`/`scriptproperties` members). A multi-key object
+/// that merely carries a `value` member alongside other keys is
+/// legitimate DATA, not a binding: it must be preserved verbatim
+/// (mirroring `value_wrapper_inner` / `unwrap_authored_value`)
+/// instead of collapsing to its `value` member.
+fn is_binding_object(obj: &serde_json::Map<String, serde_json::Value>) -> bool {
+    if obj.len() == 1 && obj.contains_key("value") {
+        return true;
+    }
+    (obj.contains_key("user") || obj.contains_key("script"))
+        && obj
+            .keys()
+            .all(|k| matches!(k.as_str(), "user" | "script" | "value" | "scriptproperties"))
+}
+
 /// Parses a bound or plain value, using `fallback()` (the field's own default, or
 /// `T::default()` for context-free parses) for null/wrong-typed/non-finite inputs.
 fn parse_bound<T, F>(value: serde_json::Value, fallback: F) -> UserBoundValue<T>
@@ -272,17 +289,15 @@ where
 {
     match value {
         serde_json::Value::Null => UserBoundValue::Plain(fallback()),
-        serde_json::Value::Object(obj)
-            if obj.contains_key("user")
-                || obj.contains_key("script")
-                || obj.contains_key("value") =>
-        {
+        serde_json::Value::Object(obj) if is_binding_object(&obj) => {
             UserBoundValue::Bound {
                 // `{"value": …}`-wrapped binding fields unwrap first: a
                 // wrapped user (`{"user":{"value":"opacity"}}`) is
-                // honored, a wrapped script source
-                // (`{"script":{"value":"…()"}}`) is collected, and
-                // wrapped scriptproperties contribute their inner map.
+                // honored and a wrapped script source
+                // (`{"script":{"value":"…()"}}`) is collected.
+                // `scriptproperties` is NOT unwrapped: a sole `"value"`
+                // key there is a script property literally named
+                // "value", not a wrapper around the map.
                 user: obj
                     .get("user")
                     .and_then(|u| serde_json::from_value(unwrap_value_wrapper(u.clone())).ok()),
@@ -292,7 +307,7 @@ where
                 }),
                 scriptproperties: obj
                     .get("scriptproperties")
-                    .and_then(|p| serde_json::from_value(unwrap_value_wrapper(p.clone())).ok()),
+                    .and_then(|p| serde_json::from_value(p.clone()).ok()),
                 value: match obj.get("value") {
                     Some(v) => bound_value_or(v, fallback),
                     None => fallback(),
@@ -353,11 +368,7 @@ where
         return Ok(None);
     }
     Ok(match value {
-        serde_json::Value::Object(ref obj)
-            if obj.contains_key("user")
-                || obj.contains_key("script")
-                || obj.contains_key("value") =>
-        {
+        serde_json::Value::Object(ref obj) if is_binding_object(obj) => {
             // A binding whose `value` is missing, explicit null, or wrong-typed is
             // the field default (`None` for an Option field), not `Some(default)`:
             // callers apply their own defaults for absent fields (alpha 1.0, visible
@@ -476,9 +487,40 @@ pub fn condition_matches(actual: &serde_json::Value, condition: &str) -> bool {
         // combo value stored as text does not silently miss its condition.
         serde_json::Value::String(s) => {
             let a = s.trim();
+            // Bool-word actuals cross-match bool/numeric condition forms
+            // exactly like the Bool branch below (`"true"` matches
+            // condition `"1"`/`"1.0"`, `"false"` matches `"0"`).
+            let lowered_a = a.to_ascii_lowercase();
+            if lowered_a == "true" || lowered_a == "false" {
+                let b = lowered_a == "true";
+                let lowered = cond.to_ascii_lowercase();
+                let truthy = lowered == "true"
+                    || lowered
+                        .parse::<f64>()
+                        .is_ok_and(|v| v.is_finite() && v == 1.0);
+                let falsy = lowered == "false"
+                    || lowered
+                        .parse::<f64>()
+                        .is_ok_and(|v| v.is_finite() && v == 0.0);
+                return (b && truthy) || (!b && falsy);
+            }
             match (a.parse::<f64>(), cond.parse::<f64>()) {
                 (Ok(av), Ok(cv)) if av.is_finite() && cv.is_finite() => (av - cv).abs() < 1e-9,
-                _ => a == cond,
+                _ => {
+                    // Numeric actual vs bool-word condition (`"1"`/`"1.0"`
+                    // vs `"true"`, `"0"` vs `"false"`): mirror the Bool
+                    // branch's 1.0/0.0 truthiness forms.
+                    let lowered = cond.to_ascii_lowercase();
+                    if lowered == "true" || lowered == "false" {
+                        if let Ok(av) = a.parse::<f64>() {
+                            if av.is_finite() {
+                                return (lowered == "true" && av == 1.0)
+                                    || (lowered == "false" && av == 0.0);
+                            }
+                        }
+                    }
+                    a == cond
+                }
             }
         }
         serde_json::Value::Bool(b) => {
@@ -1600,7 +1642,21 @@ where
     Ok(match v {
         serde_json::Value::Array(arr) => arr
             .iter()
-            .map(|e| serde_json::from_value(unwrap_authored_value(e.clone())).unwrap_or_default())
+            .map(|e| {
+                // Sole-element array entries unwrap like the renderer's raw
+                // parser (binding-shaped cameras/objects), instead of
+                // deserializing to a default placeholder.
+                let mut e = unwrap_authored_value(e.clone());
+                loop {
+                    match &e {
+                        serde_json::Value::Array(inner) if inner.len() == 1 => {
+                            e = unwrap_authored_value(inner[0].clone());
+                        }
+                        _ => break,
+                    }
+                }
+                serde_json::from_value(e).unwrap_or_default()
+            })
             .collect(),
         _ => Vec::new(),
     })
@@ -1855,6 +1911,19 @@ where
     })
 }
 
+/// Raw authored `playbackmode` exactly as written in the scene
+/// (bound forms included): the typed `playbackmode` field resolves
+/// through [`unbound`], which strips a user/script binding (and any
+/// condition) down to its authored default string — planning that
+/// resolves live bound modes needs the raw form preserved here.
+fn de_playbackmode_raw<'de, D>(deserializer: D) -> Result<Option<serde_json::Value>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let v = serde_json::Value::deserialize(deserializer)?;
+    Ok(if v.is_null() { None } else { Some(v) })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SceneFile {
     #[serde(default, deserialize_with = "null_as_default")]
@@ -2023,6 +2092,12 @@ pub struct SceneObject {
     pub sound: Option<Vec<String>>,
     #[serde(default, deserialize_with = "unbound")]
     pub playbackmode: Option<String>,
+    /// Raw authored `playbackmode` (see [`de_playbackmode_raw`]):
+    /// bound forms are preserved verbatim for live resolution by
+    /// planning; not re-serialized (the typed field above carries the
+    /// authored default).
+    #[serde(default, deserialize_with = "de_playbackmode_raw", skip_serializing)]
+    pub playbackmode_raw: Option<serde_json::Value>,
     #[serde(default, deserialize_with = "bound_option")]
     pub volume: Option<UserBoundValue<f32>>,
     #[serde(default, deserialize_with = "unbound")]
@@ -2087,6 +2162,7 @@ impl Default for SceneObject {
             particle: None,
             sound: None,
             playbackmode: None,
+            playbackmode_raw: None,
             volume: None,
             mintime: None,
             maxtime: None,

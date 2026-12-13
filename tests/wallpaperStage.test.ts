@@ -4,7 +4,7 @@ import { expect, it, vi } from 'vitest';
 
 const stage = readFileSync(new URL('../src-tauri/src/wallpaper-stage.js', import.meta.url), 'utf8');
 
-function page(opts: { nullRootAtLoad?: boolean; reducedMotion?: boolean; computedOpacity?: string; computedOpacityThrows?: boolean; throwingStyleGetter?: boolean; throwingDisplaySetter?: boolean; throwingDisplayGetter?: boolean; throwingDisabledSetter?: boolean; throwingDisabledGetter?: boolean; rafThrowsOnce?: boolean; timerThrows?: boolean; throwingEventConstructor?: boolean; throwingHrefSetter?: boolean; parentMode?: 'absent' | 'self' | 'other' | 'throwing'; coverParentRig?: boolean } = {}) {
+function page(opts: { nullRootAtLoad?: boolean; reducedMotion?: boolean; computedOpacity?: string; computedOpacityThrows?: boolean; throwingStyleGetter?: boolean; throwingDisplaySetter?: boolean; throwingDisplayGetter?: boolean; throwingDisabledSetter?: boolean; throwingDisabledGetter?: boolean; rafThrowsOnce?: boolean; timerThrows?: boolean; throwingEventConstructor?: boolean; throwingHrefSetter?: boolean; parentMode?: 'absent' | 'self' | 'other' | 'throwing'; coverParentRig?: boolean; throwingCreateElement?: boolean; nullCreateElement?: boolean; throwingTextContent?: boolean; throwingRootAppend?: boolean; throwingObserverCtor?: boolean; throwingObserverObserve?: boolean; throwingCoverParentNode?: boolean; throwingCoverNextSibling?: boolean; appendOnlyCoverParent?: boolean; rootInsertBefore?: boolean } = {}) {
   // Stateful cover presence (round-28 #3): the conceal CSS zeroes the
   // root's opacity while the cover is appended AND ACTIVE, so a
   // faithful getComputedStyle fake must return 0 in exactly that
@@ -101,9 +101,21 @@ function page(opts: { nullRootAtLoad?: boolean; reducedMotion?: boolean; compute
   // test to heal the platform for the retry).
   const eventFaults = { throwOnConstruct: opts.throwingEventConstructor ?? false };
   const hrefFaults = { throwOnSet: opts.throwingHrefSetter ?? false };
+  // Round-42 #93: optional root.append refusal (conceal-init throw leg)
+  // and an optional root.insertBefore rig (re-append fallback leg) —
+  // insertBefore is present ONLY when rigged, or the re-append branch
+  // order (parent → root.insertBefore → root.append) would change shape
+  // for every other leg.
+  const rootInsertBefore = vi.fn((el: unknown, _ref: unknown) => {
+    if (el === cover) coverAppended = true;
+    return el;
+  });
   const root = {
-    append: vi.fn((el: unknown) => { if (el === cover) coverAppended = true; }),
+    append: opts.throwingRootAppend
+      ? vi.fn((_el: unknown) => { throw new Error('root append exploded'); })
+      : vi.fn((el: unknown) => { if (el === cover) coverAppended = true; }),
     animate: vi.fn(() => ({})),
+    ...(opts.rootInsertBefore ? { insertBefore: rootInsertBefore } : {}),
   };
   const dispatched: string[] = [];
   // location.href assignments are COUNTED (the ready handshake must send
@@ -155,25 +167,68 @@ function page(opts: { nullRootAtLoad?: boolean; reducedMotion?: boolean; compute
     insertBefore: coverParentInsertBefore,
     append: vi.fn((el: unknown) => { if (el === cover) coverAppended = true; }),
   };
+  // Round-42 #93: append-only parent rig (no insertBefore — the
+  // re-append fallback's second branch).
+  const coverParentAppendOnly = vi.fn((el: unknown) => { if (el === cover) coverAppended = true; });
   if (opts.coverParentRig) {
-    (cover as unknown as Record<string, unknown>).parentNode = coverParent;
-    (cover as unknown as Record<string, unknown>).nextSibling = coverNextSibling;
+    // Round-42 #93: throwing parentNode/nextSibling getters (reveal
+    // capture guards) — each rigged independently.
+    if (opts.throwingCoverParentNode) {
+      Object.defineProperty(cover, 'parentNode', {
+        configurable: true, enumerable: true,
+        get: () => { throw new Error('cover parentNode getter exploded'); },
+      });
+    } else {
+      (cover as unknown as Record<string, unknown>).parentNode = opts.appendOnlyCoverParent
+        ? { append: coverParentAppendOnly }
+        : coverParent;
+    }
+    if (opts.throwingCoverNextSibling) {
+      Object.defineProperty(cover, 'nextSibling', {
+        configurable: true, enumerable: true,
+        get: () => { throw new Error('cover nextSibling getter exploded'); },
+      });
+    } else {
+      (cover as unknown as Record<string, unknown>).nextSibling = coverNextSibling;
+    }
+  }
+  // Round-42 #93: a cover whose textContent SETTER throws (conceal-init
+  // leg — the stage guards the CSS assignment).
+  if (opts.throwingTextContent) {
+    Object.defineProperty(cover, 'textContent', {
+      configurable: true, enumerable: true,
+      get: () => '',
+      set: () => { throw new Error('cover textContent setter exploded'); },
+    });
   }
   // Recorded createElement tags: a tag-ignoring fake let a wrong-tag cover
   // (anything but the <style> the conceal CSS needs) pass silently.
   const createdTags: string[] = [];
   const document: Record<string, unknown> = {
     documentElement: opts.nullRootAtLoad ? null : root,
-    createElement: (tag: string) => { createdTags.push(tag); return cover; },
+    // Round-42 #93: throwing / null-returning createElement rigs
+    // (conceal-init legs — entry points must survive either way).
+    createElement: (tag: string) => {
+      createdTags.push(tag);
+      if (opts.throwingCreateElement) throw new Error('createElement exploded');
+      if (opts.nullCreateElement) return null;
+      return cover;
+    },
   };
   // Captured observer instances + callbacks: the conceal-on-<html>-appears
   // retry is unreachable unless a test can fire the registration the stage
   // made while documentElement was null.
   const observers: Array<{ cb: () => void; observe: ReturnType<typeof vi.fn>; disconnect: ReturnType<typeof vi.fn> }> = [];
   class FakeMutationObserver {
-    observe = vi.fn();
+    // Round-42 #93: refusing observe() rig (conceal-retry install leg).
+    observe = vi.fn(() => {
+      if (opts.throwingObserverObserve) throw new Error('observer observe exploded');
+    });
     disconnect = vi.fn();
     constructor(cb: () => void) {
+      // Round-42 #93: throwing constructor rig — throws BEFORE recording,
+      // like a platform refusal.
+      if (opts.throwingObserverCtor) throw new Error('MutationObserver constructor exploded');
       observers.push({ cb, observe: this.observe, disconnect: this.disconnect });
     }
   }
@@ -239,7 +294,7 @@ function page(opts: { nullRootAtLoad?: boolean; reducedMotion?: boolean; compute
   const signalReady = win.__truongpaper_signal_ready as (() => void) | undefined;
   const stepRaf = () => { const cb = rafQueue.shift(); if (cb) cb(0); };
   const fireTimers = () => { for (const timer of timers.splice(0)) timer.cb(); };
-  return { cover, root, win, document, matchMedia, getComputedStyle, dispatched, reveal, observers, rafQueue, timers, signalReady, stepRaf, fireTimers, createdTags, disabledDuringReads, displayDuringReads, disabledSets, clockFaults, eventFaults, hrefFaults, readyHrefSets: () => hrefSets, coverParent, coverParentInsertBefore, coverNextSibling };
+  return { cover, root, win, document, matchMedia, getComputedStyle, dispatched, reveal, observers, rafQueue, timers, signalReady, stepRaf, fireTimers, createdTags, disabledDuringReads, displayDuringReads, disabledSets, clockFaults, eventFaults, hrefFaults, readyHrefSets: () => hrefSets, coverParent, coverParentInsertBefore, coverNextSibling, coverParentAppendOnly, rootInsertBefore };
 }
 
 it('round-26: normal load conceals IMMEDIATELY (cover appended before any reveal) as a <style> carrying the opacity CSS', () => {
@@ -1183,3 +1238,170 @@ it('round-41 #52 (stage:982): subframe + dispatch-throw CROSSED leg — the subf
   expect(p.coverParentInsertBefore).not.toHaveBeenCalled();
   expect(p.root.append).not.toHaveBeenCalled();
 });
+
+// ---------------------------------------------------------------------------
+// Round-42 slice 93: conceal-init fault legs — the entry points are defined
+// BEFORE any conceal work and the whole init is guarded, so a refusing
+// createElement / textContent / append / observer must skip only the
+// conceal, never the handshake: __truongpaper_signal_ready and
+// __truongpaper_reveal stay defined and reveal still works.
+
+function armDispatchThrowOnce(p: ReturnType<typeof page>) {
+  const origDispatch = p.win.dispatchEvent as (event: { type: string }) => boolean;
+  let armed = true;
+  p.win.dispatchEvent = ((event: { type: string }) => {
+    if (armed) { armed = false; throw new Error('dispatch exploded (round-42)'); }
+    return origDispatch(event);
+  }) as never;
+}
+
+it('round-42 #93: createElement THROWS at load — entry points defined, signal-ready sends, reveal works (no conceal)', () => {
+  const p = page({ throwingCreateElement: true });
+  expect(p.createdTags).toEqual(['style']);
+  expect(typeof p.signalReady).toBe('function');
+  expect(typeof p.reveal).toBe('function');
+  expect(p.root.append).not.toHaveBeenCalled();
+  // Handshake leg: signal-ready arms timer + double-rAF; frames send once.
+  p.signalReady!();
+  p.stepRaf(); p.stepRaf();
+  expect(p.readyHrefSets()).toBe(1);
+  // Reveal leg: never concealed, still fades + dispatches + latches.
+  p.reveal();
+  expect(p.root.animate).toHaveBeenCalledTimes(1);
+  expect(p.dispatched).toEqual(['truongpaper:revealed']);
+  p.reveal();
+  expect(p.dispatched).toEqual(['truongpaper:revealed']);
+});
+
+it('round-42 #93: createElement returns NULL — entry points defined, reveal works (no conceal)', () => {
+  const p = page({ nullCreateElement: true });
+  expect(p.createdTags).toEqual(['style']);
+  expect(typeof p.signalReady).toBe('function');
+  expect(typeof p.reveal).toBe('function');
+  expect(p.root.append).not.toHaveBeenCalled();
+  p.reveal();
+  expect(p.root.animate).toHaveBeenCalledTimes(1);
+  expect(p.dispatched).toEqual(['truongpaper:revealed']);
+});
+
+it('round-42 #93: cover textContent setter THROWS — conceal skipped, entry points defined, reveal works', () => {
+  const p = page({ throwingTextContent: true });
+  expect(p.createdTags).toEqual(['style']);
+  expect(typeof p.signalReady).toBe('function');
+  expect(typeof p.reveal).toBe('function');
+  // The CSS assignment was refused (fake getter reads ''), but the cover
+  // element still appended — the init guard swallows per-leg.
+  expect(p.cover.textContent).toBe('');
+  p.reveal();
+  expect(p.dispatched).toEqual(['truongpaper:revealed']);
+});
+
+it('round-42 #93: root.append THROWS at conceal — entry points defined, reveal works', () => {
+  const p = page({ throwingRootAppend: true });
+  expect(p.root.append).toHaveBeenCalledTimes(1); // the refused conceal attempt
+  expect(typeof p.signalReady).toBe('function');
+  expect(typeof p.reveal).toBe('function');
+  p.signalReady!();
+  p.stepRaf(); p.stepRaf();
+  expect(p.readyHrefSets()).toBe(1);
+  p.reveal();
+  expect(p.dispatched).toEqual(['truongpaper:revealed']);
+  // Success path appends nothing further.
+  expect(p.root.append).toHaveBeenCalledTimes(1);
+});
+
+it('round-42 #93: MutationObserver CONSTRUCTOR throws (null-root retry install) — entry points defined, reveal works once root lands', () => {
+  const p = page({ nullRootAtLoad: true, throwingObserverCtor: true });
+  expect(p.observers).toHaveLength(0); // ctor refused before recording
+  expect(typeof p.signalReady).toBe('function');
+  expect(typeof p.reveal).toBe('function');
+  // Root arrives later (parser): reveal still works whole.
+  (p.document as { documentElement: unknown }).documentElement = p.root;
+  p.reveal();
+  expect(p.dispatched).toEqual(['truongpaper:revealed']);
+});
+
+it('round-42 #93: observer.observe THROWS (null-root retry install) — entry points defined, reveal works once root lands', () => {
+  const p = page({ nullRootAtLoad: true, throwingObserverObserve: true });
+  expect(p.observers).toHaveLength(1); // constructed, then observe refused
+  expect(p.observers[0].observe).toHaveBeenCalledTimes(1);
+  expect(typeof p.signalReady).toBe('function');
+  expect(typeof p.reveal).toBe('function');
+  (p.document as { documentElement: unknown }).documentElement = p.root;
+  p.reveal();
+  expect(p.dispatched).toEqual(['truongpaper:revealed']);
+});
+
+it('round-42 #93: cover.parentNode getter THROWS at reveal — success branch: reveal proceeds (capture falls back to null)', () => {
+  const p = page({ coverParentRig: true, throwingCoverParentNode: true });
+  p.reveal();
+  expect(p.cover.remove).toHaveBeenCalledTimes(1);
+  expect(p.dispatched).toEqual(['truongpaper:revealed']);
+  expect(p.coverParentInsertBefore).not.toHaveBeenCalled();
+});
+
+it('round-42 #93: cover.parentNode getter THROWS at reveal — throw branch: re-append falls back past the uncapturable parent to root.append', () => {
+  const p = page({ coverParentRig: true, throwingCoverParentNode: true });
+  expect(p.root.append).toHaveBeenCalledTimes(1); // conceal
+  armDispatchThrowOnce(p);
+  expect(() => p.reveal()).toThrow(/dispatch exploded \(round-42\)/);
+  // parentNode capture threw → null: no parent insertBefore/append; the
+  // root.append fallback re-conceals for the retry.
+  expect(p.coverParentInsertBefore).not.toHaveBeenCalled();
+  expect(p.coverParent.append).not.toHaveBeenCalled();
+  expect(p.root.append).toHaveBeenCalledTimes(2);
+  expect(p.root.append).toHaveBeenLastCalledWith(p.cover);
+  expect(p.getComputedStyle(p.root)).toEqual({ opacity: '0' });
+  p.reveal();
+  expect(p.dispatched).toEqual(['truongpaper:revealed']);
+});
+
+it('round-42 #93: cover.nextSibling getter THROWS at reveal — success branch proceeds; throw branch re-appends via parent insertBefore(cover, null)', () => {
+  // Success branch: capture falls back to null, removal + dispatch land,
+  // and no re-append runs at all.
+  const ok = page({ coverParentRig: true, throwingCoverNextSibling: true });
+  ok.reveal();
+  expect(ok.dispatched).toEqual(['truongpaper:revealed']);
+  expect(ok.coverParentInsertBefore).not.toHaveBeenCalled();
+  // Throw branch: the removal landed, nextSibling captured as null, so
+  // the re-append inserts before null (append position) on the parent.
+  const p = page({ coverParentRig: true, throwingCoverNextSibling: true });
+  armDispatchThrowOnce(p);
+  expect(() => p.reveal()).toThrow(/dispatch exploded \(round-42\)/);
+  expect(p.coverParentInsertBefore).toHaveBeenCalledTimes(1);
+  expect(p.coverParentInsertBefore).toHaveBeenCalledWith(p.cover, null);
+  expect(p.getComputedStyle(p.root)).toEqual({ opacity: '0' });
+  p.reveal();
+  expect(p.dispatched).toEqual(['truongpaper:revealed']);
+});
+
+it('round-42 #93: insertBefore fallback — append-only parent (no insertBefore): re-append uses parent.append on dispatch throw', () => {
+  const p = page({ coverParentRig: true, appendOnlyCoverParent: true });
+  expect(p.root.append).toHaveBeenCalledTimes(1); // conceal
+  armDispatchThrowOnce(p);
+  expect(() => p.reveal()).toThrow(/dispatch exploded \(round-42\)/);
+  // Parent has no insertBefore: the append branch restores concealment.
+  expect(p.coverParentAppendOnly).toHaveBeenCalledTimes(1);
+  expect(p.coverParentAppendOnly).toHaveBeenCalledWith(p.cover);
+  expect(p.root.append).toHaveBeenCalledTimes(1); // root fallback NOT used
+  expect(p.getComputedStyle(p.root)).toEqual({ opacity: '0' });
+  p.reveal();
+  expect(p.dispatched).toEqual(['truongpaper:revealed']);
+  expect(p.coverParentAppendOnly).toHaveBeenCalledTimes(1);
+});
+
+it('round-42 #93: insertBefore fallback — no captured parent: root.insertBefore(cover, nextSibling) restores concealment on dispatch throw', () => {
+  const p = page({ rootInsertBefore: true });
+  expect(p.root.append).toHaveBeenCalledTimes(1); // conceal
+  armDispatchThrowOnce(p);
+  expect(() => p.reveal()).toThrow(/dispatch exploded \(round-42\)/);
+  // No parent captured: root.insertBefore is preferred over root.append.
+  expect(p.rootInsertBefore).toHaveBeenCalledTimes(1);
+  expect(p.rootInsertBefore).toHaveBeenCalledWith(p.cover, null);
+  expect(p.root.append).toHaveBeenCalledTimes(1);
+  expect(p.getComputedStyle(p.root)).toEqual({ opacity: '0' });
+  p.reveal();
+  expect(p.dispatched).toEqual(['truongpaper:revealed']);
+  expect(p.root.append).toHaveBeenCalledTimes(1); // success appends nothing
+});
+

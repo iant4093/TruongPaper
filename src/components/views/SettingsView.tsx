@@ -652,7 +652,7 @@ const BackupSection: React.FC<{ disabled?: boolean }> = ({ disabled = false }) =
     // first click that has already claimed the batch, and a second
     // activation in that window must not start a duplicate batch.
     const liveBusy = getSettingsBusyState();
-    if (!summary || downloadingMissing || busy || disabled || liveBusy.downloadingMissing || liveBusy.backupAction !== null) return;
+    if (!summary || downloadingMissing || busy || disabled || liveBusy.downloadingMissing || liveBusy.backupAction !== null || liveBusy.installing || liveBusy.savingCount > 0) return;
     // Each download resolves only when it is finished, so say so up front.
     setDownloadingMissing(true);
     const ids = missingWorkshopIds;

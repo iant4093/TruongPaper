@@ -144,27 +144,18 @@ fn windows_by_handle(file: &std::fs::File) -> Option<(u32, u64)> {
     Some((info.dwVolumeSerialNumber, index))
 }
 
-/// Windows `(volume serial, file index)` for the object at `path`, read
-/// from a freshly opened handle (directories need
-/// `FILE_FLAG_BACKUP_SEMANTICS` — a plain `File::open` cannot open one).
-/// Callers pass a path already checked non-symlink; this is only the
-/// identity probe, never a read.
-#[cfg(windows)]
-fn windows_vol_idx_for_path(path: &Path, is_dir: bool) -> Option<(u32, u64)> {
-    use std::os::windows::fs::OpenOptionsExt;
-    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    if is_dir {
-        options.custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
-    }
-    let file = options.open(path).ok()?;
-    windows_by_handle(&file)
-}
-
 /// Identity of one side of the open-side checks: from `meta`, refined on
-/// Windows by the handle's `(volume serial, file index)` when a handle
-/// is at hand, else by opening `path` for the same pair.
+/// Windows by the handle's `(volume serial, file index)` — derived ONLY
+/// from an open handle (`GetFileInformationByHandle`, see
+/// [`windows_by_handle`]), never by reopening `path` for a probe: a
+/// by-path probe reopens whatever the path names at probe time, so a
+/// swap between the real open and the probe could bless a different
+/// file's identity. Handle-less (pre/post path-stat) sides carry no
+/// volume/index (`None`) and compare on length+mtime only (see
+/// [`same_project_file_identity`]); the opened handle's side carries
+/// the pair from that very handle, and `meta` for a handle side is the
+/// handle's own metadata, so its length/mtime also come from the open
+/// handle. `path`/`is_dir` are retained only for call-site symmetry.
 fn project_file_identity(
     meta: &std::fs::Metadata,
     handle: Option<&std::fs::File>,
@@ -172,10 +163,7 @@ fn project_file_identity(
     is_dir: bool,
 ) -> ProjectFileIdentity {
     #[cfg(windows)]
-    let vol_idx = match handle {
-        Some(file) => windows_by_handle(file),
-        None => path.and_then(|p| windows_vol_idx_for_path(p, is_dir)),
-    };
+    let vol_idx = handle.and_then(windows_by_handle);
     #[cfg(unix)]
     let dev_ino = {
         use std::os::unix::fs::MetadataExt;
@@ -193,9 +181,25 @@ fn project_file_identity(
 }
 
 /// Whether two identities prove the same filesystem object (see
-/// [`ProjectFileIdentity`]).
+/// [`ProjectFileIdentity`]). On Windows a missing volume/index on either
+/// side is not a mismatch (handle-less path stats have none — the pair
+/// is never probed by reopening the path); when both sides carry a pair
+/// they must agree exactly.
 fn same_project_file_identity(a: &ProjectFileIdentity, b: &ProjectFileIdentity) -> bool {
-    a == b
+    if a.len != b.len || a.modified != b.modified {
+        return false;
+    }
+    #[cfg(unix)]
+    if a.dev_ino != b.dev_ino {
+        return false;
+    }
+    #[cfg(windows)]
+    if let (Some(vol_a), Some(vol_b)) = (a.vol_idx, b.vol_idx) {
+        if vol_a != vol_b {
+            return false;
+        }
+    }
+    true
 }
 
 /// Opens `<install_dir>/project.json` only as a regular, non-symlink file
@@ -519,30 +523,58 @@ pub fn set_adjustments(
 /// All four deletes run in one transaction: a failure part-way must not leave a dangling
 /// monitor assignment (or a half-deleted row the caller cannot retry).
 pub fn delete_wallpaper(conn: &Connection, wallpaper_id: &str) -> DbResult<Option<WallpaperRow>> {
-    let row = get_wallpaper(conn, wallpaper_id)?;
+    // Trim the argument once, symmetrically, for EVERY delete path below
+    // (presets/favorites/configs and the monitor scrub): a padded arg
+    // (`" workshop:1 "`) previously matched nothing in the exact-id
+    // deletes while the monitor scrub compared trimmed — deleting the
+    // assignment but stranding the row. Stored rows under a padded
+    // spelling of the same id are scrubbed too (per-table id scan with a
+    // Rust-side trim compare, mirroring the monitor scrub).
+    let target_id = wallpaper_id.trim();
+    let row = match get_wallpaper(conn, target_id)? {
+        Some(row) => Some(row),
+        None => conn
+            .query_row(
+                &format!(
+                    "SELECT {WALLPAPER_COLUMNS} FROM wallpaper_configs WHERE trim(wallpaper_id) = ?1"
+                ),
+                params![target_id],
+                wallpaper_row,
+            )
+            .optional()
+            .map_err(e)?,
+    };
     let tx = conn.unchecked_transaction().map_err(e)?;
-    tx.execute(
-        "DELETE FROM wallpaper_presets WHERE wallpaper_id = ?1",
-        params![wallpaper_id],
-    )
-    .map_err(e)?;
-    tx.execute(
-        "DELETE FROM wallpaper_favorites WHERE wallpaper_id = ?1",
-        params![wallpaper_id],
-    )
-    .map_err(e)?;
-    tx.execute(
-        "DELETE FROM wallpaper_configs WHERE wallpaper_id = ?1",
-        params![wallpaper_id],
-    )
-    .map_err(e)?;
+    for table in [
+        "wallpaper_presets",
+        "wallpaper_favorites",
+        "wallpaper_configs",
+    ] {
+        let ids: Vec<String> = {
+            let mut stmt = tx
+                .prepare(&format!("SELECT wallpaper_id FROM {table}"))
+                .map_err(e)?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(e)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(e)?;
+            rows
+        };
+        for stored_id in ids.into_iter().filter(|id| id.trim() == target_id) {
+            tx.execute(
+                &format!("DELETE FROM {table} WHERE wallpaper_id = ?1"),
+                params![stored_id],
+            )
+            .map_err(e)?;
+        }
+    }
     // Match the parsed source rather than the exact stored JSON text: an assignment stored
     // with different key order/spacing (older build, manual edit) must still be cleaned up,
     // just like `monitor_sources` readers see it. The comparison trims both
     // sides (Rust `str::trim`, Unicode): a source persisted with a padded
     // workshop id (`" workshop:1 "`) must not survive the delete just
     // because the exact id spelling differs.
-    let target_id = wallpaper_id.trim();
     let stale: Vec<String> = {
         let mut stmt = tx
             .prepare("SELECT monitor_id, source_json FROM monitor_assignments")
@@ -654,7 +686,12 @@ pub fn save_preset(
 }
 
 /// Copies a preset back onto its wallpaper.
-pub fn apply_preset(conn: &Connection, wallpaper_id: &str, preset_id: &str) -> DbResult<()> {
+pub fn apply_preset(
+    conn: &Connection,
+    wallpaper_id: &str,
+    preset_id: &str,
+    default_fit: IpcFitMode,
+) -> DbResult<()> {
     // The wallpaper row must exist (a preset orphaned by a manual/corrupt
     // delete must not read as a successful apply); the UPDATE rowcount
     // below is the second line of that check.
@@ -698,7 +735,11 @@ pub fn apply_preset(conn: &Connection, wallpaper_id: &str, preset_id: &str) -> D
         }
     };
     let props = serde_json::to_string(&clean_props).map_err(e)?;
-    let current_fit = row.adjustments(IpcFitMode::Fill).fit_mode;
+    // Fallback fit for a preset adjustment blob with no/invalid fitMode:
+    // the caller's effective settings default (threaded from the command
+    // layer reading `default_fit_mode`), not a hardcoded `Fill` that
+    // would silently override the user's configured default.
+    let current_fit = row.adjustments(default_fit).fit_mode;
     let clean_adjustments =
         UniversalAdjustments::from_stored_json(&adjustments, current_fit).sanitized();
     let adjustments = serde_json::to_string(&clean_adjustments).map_err(e)?;
@@ -1003,9 +1044,36 @@ pub fn list_playlists(conn: &Connection) -> DbResult<Vec<Playlist>> {
         .map_err(e)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(e)?;
-    Ok(rows
+    // Dedupe trim-equivalent rows (`" foo "` legacy row + `"foo"` row are
+    // ONE playlist once `playlist_from_row` trims): keep one canonical
+    // winner per trimmed id — the exact spelling (raw == trimmed) wins,
+    // then the shortest raw id, then the first row in query order —
+    // instead of listing the same playlist twice under its trimmed id.
+    let mut winner_by_trimmed: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for (idx, (raw_id, _, _, _, _, _)) in rows.iter().enumerate() {
+        let trimmed = raw_id.trim();
+        let challenger_wins = match winner_by_trimmed.get(trimmed) {
+            None => true,
+            Some(&incumbent_idx) => {
+                let incumbent_raw = &rows[incumbent_idx].0;
+                let challenger_exact = raw_id.trim() == raw_id.as_str();
+                let incumbent_exact = incumbent_raw.trim() == incumbent_raw.as_str();
+                (challenger_exact && !incumbent_exact)
+                    || (challenger_exact == incumbent_exact
+                        && raw_id.chars().count() < incumbent_raw.chars().count())
+            }
+        };
+        if challenger_wins {
+            winner_by_trimmed.insert(trimmed.to_string(), idx);
+        }
+    }
+    let mut winner_indices: Vec<usize> = winner_by_trimmed.into_values().collect();
+    winner_indices.sort_unstable();
+    Ok(winner_indices
         .into_iter()
-        .map(|(playlist_id, name, mode, interval, items, transition)| {
+        .map(|idx| {
+            let (playlist_id, name, mode, interval, items, transition) = rows[idx].clone();
             playlist_from_row(playlist_id, name, mode, interval, items, transition)
         })
         .collect())
@@ -1170,7 +1238,25 @@ pub fn save_playlist(conn: &Connection, mut playlist: Playlist) -> DbResult<Play
         write(&tx)?;
         tx.commit().map_err(e)?;
     } else {
-        write(conn)?;
+        // Joined transaction: wrap this call's writes in a SAVEPOINT so a
+        // failure part-way (padded-row delete landed, upsert then failed)
+        // rolls back to the savepoint instead of leaving partial writes
+        // for the caller's transaction to commit. The caller's outer
+        // commit/rollback still decides the savepoint's own fate.
+        conn.execute_batch("SAVEPOINT truongpaper_save_playlist")
+            .map_err(e)?;
+        match write(conn) {
+            Ok(()) => {
+                conn.execute_batch("RELEASE truongpaper_save_playlist")
+                    .map_err(e)?;
+            }
+            Err(err) => {
+                let _ = conn.execute_batch(
+                    "ROLLBACK TO truongpaper_save_playlist; RELEASE truongpaper_save_playlist",
+                );
+                return Err(err);
+            }
+        }
     }
     Ok(playlist)
 }
@@ -1612,7 +1698,7 @@ mod tests {
             ],
         )
         .unwrap();
-        apply_preset(&conn, "workshop:8", "p-bad").unwrap();
+        apply_preset(&conn, "workshop:8", "p-bad", IpcFitMode::Fill).unwrap();
         let row = get_wallpaper(&conn, "workshop:8").unwrap().unwrap();
         // Stored live row is the canonical salvaged form, not the corrupt
         // verbatim blobs.
@@ -1683,10 +1769,10 @@ mod tests {
         assert_eq!(preset.adjustments.fit_mode, IpcFitMode::Fill);
 
         set_user_property(&conn, "workshop:7", "color", &json!("0 0 1")).unwrap();
-        apply_preset(&conn, "workshop:7", &preset.preset_id).unwrap();
+        apply_preset(&conn, "workshop:7", &preset.preset_id, IpcFitMode::Fill).unwrap();
         let row = get_wallpaper(&conn, "workshop:7").unwrap().unwrap();
         assert_eq!(row.user_properties()["color"], json!("1 0 0"));
-        assert!(apply_preset(&conn, "workshop:7", "nope").is_err());
+        assert!(apply_preset(&conn, "workshop:7", "nope", IpcFitMode::Fill).is_err());
         assert!(save_preset(&conn, "workshop:7", "  ", IpcFitMode::Fill).is_err());
 
         // Deleting the wallpaper removes presets and its monitor assignments.
@@ -2023,7 +2109,7 @@ mod tests {
         // check before the UPDATE (the FK on wallpaper_presets prevents
         // orphan presets in practice; the UPDATE rowcount check is the
         // backstop if one ever exists).
-        assert!(apply_preset(&conn, "workshop:gone", "preset-x").is_err());
+        assert!(apply_preset(&conn, "workshop:gone", "preset-x", IpcFitMode::Fill).is_err());
     }
 
     #[test]

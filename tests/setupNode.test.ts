@@ -125,4 +125,51 @@ describe('node-env storage globals (no jsdom window)', () => {
     s.clear();
     expect(s.length).toBe(0);
   });
+
+  it('round-42 #98: sessionStorage key() ToUint32 wrap — 2^32 wraps to the first key, negatives wrap modulo 2^32, ±Infinity/NaN read as 0', () => {
+    // Holds for BOTH providers (stub on Node 22, native on Node 25+):
+    // WebIDL unsigned-long conversion, not trunc-and-clamp — key(2^32)
+    // wraps to index 0 (a clamp/array-index read would miss), and
+    // key(-2^32+1) wraps to index 1.
+    const s = nodeGlobal.sessionStorage as StorageLike;
+    s.clear();
+    s.setItem('wrap-a', '1');
+    s.setItem('wrap-b', '2');
+    expect(s.key(4294967296)).toBe('wrap-a'); // 2^32 → 0
+    expect(s.key(4294967297)).toBe('wrap-b'); // 2^32+1 → 1
+    expect(s.key(-4294967295)).toBe('wrap-b'); // wraps modulo 2^32 → 1
+    expect(s.key(-1)).toBeNull(); // wraps to 4294967295 → out of range
+    expect((s.key as (i: unknown) => string | null)(Number.POSITIVE_INFINITY)).toBe('wrap-a'); // Infinity → 0
+    expect((s.key as (i: unknown) => string | null)(Number.NEGATIVE_INFINITY)).toBe('wrap-a');
+    expect((s.key as (i: unknown) => string | null)(Number.NaN)).toBe('wrap-a');
+    s.clear();
+  });
+
+  it('round-42 #98: sessionStorage stub WebIDL TypeErrors — BigInt/Symbol key() conversions and missing/Symbol arguments on every method', () => {
+    // Both providers (native Node Storage and the setup.ts stub) throw
+    // TypeError on these; a permissive stub (String(key) everywhere,
+    // Number(index) in key) silently accepts them instead.
+    const s = nodeGlobal.sessionStorage as StorageLike;
+    s.clear();
+    s.setItem('probe', 'v');
+    const key = s.key as (i?: unknown) => string | null;
+    expect(() => key(1n)).toThrow(TypeError);
+    expect(() => key(Symbol('x'))).toThrow(TypeError);
+    expect(() => key()).toThrow(TypeError);
+    const getItem = s.getItem as (k?: unknown) => string | null;
+    expect(() => getItem()).toThrow(TypeError);
+    expect(() => getItem(Symbol('x'))).toThrow(TypeError);
+    const setItem = s.setItem as (k?: unknown, v?: unknown) => void;
+    expect(() => setItem()).toThrow(TypeError);
+    expect(() => setItem('only-key')).toThrow(TypeError);
+    expect(() => setItem(Symbol('x'), 'v')).toThrow(TypeError);
+    expect(() => setItem('k', Symbol('x'))).toThrow(TypeError);
+    const removeItem = s.removeItem as (k?: unknown) => void;
+    expect(() => removeItem()).toThrow(TypeError);
+    expect(() => removeItem(Symbol('x'))).toThrow(TypeError);
+    // The throwing calls changed nothing.
+    expect(s.getItem('probe')).toBe('v');
+    expect(s.length).toBe(1);
+    s.clear();
+  });
 });

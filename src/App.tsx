@@ -212,22 +212,66 @@ export class ShellFeedbackErrorBoundary extends React.Component<
     return { hasError: true };
   }
 
+  // Catch-time record: the error identity plus the `resetKey`/`toasts`
+  // prop identities AS OF the throwing commit (`componentDidCatch` runs
+  // with that commit's props). The reset in `componentDidUpdate` compares
+  // against THIS record, not `prevProps`: a `resetKey`/`toasts` change
+  // that lands IN the same commit as the throw currently also appears as
+  // a `prevProps` difference in the boundary's post-catch update, and
+  // resetting on it would immediately re-render the throwing children
+  // (retry-looping a persistently throwing surface). Comparing against
+  // the catch-time identities means that same-commit change is skipped —
+  // and a LATER change (current identity differs from the catch record)
+  // still resets exactly once.
+  lastCatchError: unknown = undefined;
+  private lastCatchResetKey: unknown = undefined;
+  private lastCatchToasts: unknown = undefined;
+  private hasCatchRecord = false;
+
   componentDidCatch(error: unknown): void {
+    this.lastCatchError = error;
+    try { this.lastCatchResetKey = this.props.resetKey; } catch { this.lastCatchResetKey = undefined; }
+    try { this.lastCatchToasts = this.props.toasts; } catch { this.lastCatchToasts = undefined; }
+    this.hasCatchRecord = true;
     safeConsoleError('A TruongPaper feedback surface failed', error);
   }
 
   // Reset (mirroring the tray's `StatusBannerErrorBoundary`): a transient
   // throw must not latch the surface off forever. The latch clears when
-  // the reset signal changes identity — a NEW toasts array (a toast
-  // arrived or left), a caller `resetKey` rotation (the shell show epoch:
-  // page became visible / window focused), or a `toasts` prop change —
-  // and ONLY on such a change, never merely because the parent
+  // the reset signal changes identity AFTER the catch — a NEW toasts
+  // array (a toast arrived or left), a caller `resetKey` rotation (the
+  // shell show epoch: page became visible / window focused) — and ONLY
+  // on such a post-catch change, never merely because the parent
   // re-rendered, so a persistently throwing surface cannot retry-loop.
+  // A change that arrived in the very commit that threw is recorded at
+  // catch time and does not count (see above); the NEXT change does.
   componentDidUpdate(prevProps: { resetKey?: unknown; toasts?: unknown }): void {
-    if (!this.state.hasError) return;
-    if (prevProps.resetKey !== this.props.resetKey || prevProps.toasts !== this.props.toasts) {
+    if (!this.state.hasError) {
+      this.hasCatchRecord = false;
+      this.lastCatchError = undefined;
+      this.lastCatchResetKey = undefined;
+      this.lastCatchToasts = undefined;
+      return;
+    }
+    if (!this.hasCatchRecord) {
+      // Latched without a catch record (defensive fallback): the plain
+      // prev-props comparison.
+      if (prevProps.resetKey !== this.props.resetKey || prevProps.toasts !== this.props.toasts) {
+        this.setState({ hasError: false });
+      }
+      return;
+    }
+    if (this.props.resetKey !== this.lastCatchResetKey || this.props.toasts !== this.lastCatchToasts) {
+      this.hasCatchRecord = false;
+      this.lastCatchError = undefined;
+      this.lastCatchResetKey = undefined;
+      this.lastCatchToasts = undefined;
       this.setState({ hasError: false });
     }
+    // Otherwise skip: `resetKey` still equals the catch-time value and
+    // any `toasts` reference change is the same-commit change recorded
+    // at catch — not a post-catch signal. Once a genuinely new identity
+    // arrives it differs from the record and resets above.
   }
 
   // Direct-usage reset path (the shell wiring passes `toasts`/`resetKey`
@@ -269,8 +313,20 @@ export const STUDIO_TABS = [
   ['monitors', 'Displays', Monitor],
   ['settings', 'Settings', SettingsIcon],
 ] as const;
-const nativeMacTitlebar = /Mac/.test(navigator.platform);
-const windowsCaption = !nativeMacTitlebar && isWindowsPlatform();
+/** Guarded module-eval platform read: `navigator` may be absent (SSR/test
+ *  contexts) or its `platform` getter may throw — module evaluation must
+ *  degrade to '' (neither Mac nor Windows) instead of aborting the import. */
+const moduleEvalPlatform = (): string => {
+  try {
+    return typeof navigator !== 'undefined' && typeof navigator.platform === 'string'
+      ? navigator.platform : '';
+  } catch { return ''; }
+};
+const nativeMacTitlebar = /Mac/.test(moduleEvalPlatform());
+let windowsCaption = false;
+try {
+  windowsCaption = !nativeMacTitlebar && isWindowsPlatform();
+} catch { windowsCaption = false; }
 
 /** True from the first time `flag` is true: keeps a lazily loaded modal mounted after it closes. */
 function useEverTrue(flag: boolean) {
@@ -316,23 +372,62 @@ export const App: React.FC = () => {
   // Displays can change while Studio sits hidden: reload them when it is shown or focused.
   useEffect(() => {
     if (!pageVisible) return;
-    const refresh = () => { void refreshLive().catch(() => {}); };
+    // Normalized: a synchronous throw (or a non-promise return) from
+    // `refreshLive` becomes a caught rejection instead of escaping the
+    // effect / the focus listener into the root boundary.
+    const refresh = (): void => {
+      void Promise.resolve().then(() => refreshLive()).catch(() => {});
+    };
     refresh();
-    window.addEventListener('focus', refresh);
-    return () => window.removeEventListener('focus', refresh);
+    try { window.addEventListener('focus', refresh); } catch { /* no window events */ }
+    return () => {
+      try { window.removeEventListener('focus', refresh); } catch { /* already gone */ }
+    };
   }, [pageVisible, refreshLive]);
   useEffect(() => {
     if (pageVisible) { setDormant(false); return; }
-    const timer = window.setTimeout(() => setDormant(true), 20_000);
-    return () => window.clearTimeout(timer);
+    let timer: number | undefined;
+    try {
+      timer = window.setTimeout(() => setDormant(true), 20_000);
+    } catch { return; }
+    return () => {
+      try { if (timer !== undefined) window.clearTimeout(timer); } catch { /* already gone */ }
+    };
   }, [pageVisible]);
   // A primitive key keeps this from re-rendering on unrelated display changes (pause, volume, ...).
+  // Length-prefixed encoding (`<idLen>:<id>|<nameLen>:<name>` per display):
+  // control characters (or `|`/`:`) inside an id/name can never be mistaken
+  // for structure, unlike a separator-join/split encoding.
   const monitorKey = useAppStore((s) => (Array.isArray(s.monitors) ? s.monitors : [])
-    .map((m) => `${m?.monitorId ?? ''}\u0000${m?.name ?? ''}`).join('\u0001'));
-  const monitors = useMemo(
-    () => (monitorKey ? monitorKey.split('\u0001').map((entry) => entry.split('\u0000') as [string, string]) : []),
-    [monitorKey],
-  );
+    .map((m) => {
+      const id = String(m?.monitorId ?? '');
+      const name = String(m?.name ?? '');
+      return `${id.length}:${id}|${name.length}:${name}`;
+    }).join(''));
+  const monitors = useMemo((): Array<[string, string]> => {
+    const out: Array<[string, string]> = [];
+    let pos = 0;
+    while (pos < monitorKey.length) {
+      const idColon = monitorKey.indexOf(':', pos);
+      if (idColon < 0) break;
+      const idLength = Number(monitorKey.slice(pos, idColon));
+      if (!Number.isFinite(idLength) || idLength < 0) break;
+      const idStart = idColon + 1;
+      const id = monitorKey.slice(idStart, idStart + idLength);
+      let cursor = idStart + idLength;
+      if (monitorKey[cursor] !== '|') break;
+      cursor += 1;
+      const nameColon = monitorKey.indexOf(':', cursor);
+      if (nameColon < 0) break;
+      const nameLength = Number(monitorKey.slice(cursor, nameColon));
+      if (!Number.isFinite(nameLength) || nameLength < 0) break;
+      const nameStart = nameColon + 1;
+      const name = monitorKey.slice(nameStart, nameStart + nameLength);
+      out.push([id, name]);
+      pos = nameStart + nameLength;
+    }
+    return out;
+  }, [monitorKey]);
   const selectedMonitorId = useAppStore((s) => s.selectedMonitorId);
   const selectMonitor = useAppStore((s) => s.selectMonitor);
   const writeError = useAppStore((s) => s.writeError);
@@ -451,8 +546,19 @@ export const App: React.FC = () => {
 
   // Warm the other views once the first screen is up, so switching tabs is instant.
   useEffect(() => {
-    const timer = window.setTimeout(() => { Object.values(loaders).forEach((load) => void load().catch(() => {})); }, 1500);
-    return () => window.clearTimeout(timer);
+    let timer: number | undefined;
+    try {
+      timer = window.setTimeout(() => {
+        try {
+          Object.values(loaders).forEach((load) => {
+            try { void Promise.resolve().then((): unknown => load()).catch(() => {}); } catch { /* one loader must not block the rest */ }
+          });
+        } catch { /* preload is best-effort */ }
+      }, 1500);
+    } catch { return; }
+    return () => {
+      try { if (timer !== undefined) window.clearTimeout(timer); } catch { /* already gone */ }
+    };
   }, []);
 
   // A failed debounced write is reported once, as a message.
@@ -473,13 +579,29 @@ export const App: React.FC = () => {
   // in which case only a definitive false blocks the try. Returns whether
   // focus actually landed on the opener; callers fall back to the heading.
   const restoreOpenerFocus = useCallback((): boolean => {
-    const opener = openerRef.current;
-    const openerDisabled = !!opener && 'disabled' in opener && !!(opener as HTMLButtonElement).disabled;
-    const openerVisible = !!opener && (typeof opener.checkVisibility !== 'function'
-      || opener.checkVisibility({ checkOpacity: false, checkVisibilityCSS: true }));
-    if (!opener?.isConnected || openerDisabled || !openerVisible) return false;
-    opener.focus();
-    return document.activeElement === opener;
+    // Every read (`disabled`/`checkVisibility`/`isConnected`/`focus`/
+    // `activeElement`) is individually guarded: a throwing getter or a
+    // revoked proxy on the opener (or an unreadable `activeElement`)
+    // degrades to `false` (caller falls back to the heading) instead of
+    // escaping closeDetails / the drawer-hide effect.
+    try {
+      const opener = openerRef.current;
+      if (!opener) return false;
+      let openerDisabled = false;
+      try {
+        openerDisabled = 'disabled' in opener && !!(opener as HTMLButtonElement).disabled;
+      } catch { return false; }
+      let openerVisible = false;
+      try {
+        openerVisible = typeof opener.checkVisibility !== 'function'
+          || opener.checkVisibility({ checkOpacity: false, checkVisibilityCSS: true });
+      } catch { return false; }
+      let connected = false;
+      try { connected = !!opener.isConnected; } catch { return false; }
+      if (!connected || openerDisabled || !openerVisible) return false;
+      try { opener.focus(); } catch { return false; }
+      try { return document.activeElement === opener; } catch { return false; }
+    } catch { return false; }
   }, []);
   const focusViewHeading = useCallback(() => {
     viewContentRef.current?.querySelector<HTMLElement>('h2[tabindex="-1"], [tabindex="-1"]')?.focus();
@@ -748,8 +870,10 @@ export const App: React.FC = () => {
       if (layer && !isTopEscapeLayer(layer)) return;
       closeDetails();
     };
-    document.addEventListener('keydown', onKeyDown);
-    return () => document.removeEventListener('keydown', onKeyDown);
+    try { document.addEventListener('keydown', onKeyDown); } catch { /* no document events */ }
+    return () => {
+      try { document.removeEventListener('keydown', onKeyDown); } catch { /* already gone */ }
+    };
   }, [showInspector, closeDetails]);
 
   // The selected/first display's source can be inspected only when it is not

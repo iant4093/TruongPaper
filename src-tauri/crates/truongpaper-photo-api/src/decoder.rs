@@ -90,16 +90,18 @@ struct WebpPrescan {
     /// Whether the input starts with the JPEG SOI magic.
     is_jpeg: bool,
     /// Retained PNG ancillary bytes the vendored png decoder holds from
-    /// ALL chunks in the file (the streaming decoder parses and retains
-    /// text/`eXIf` whenever they appear, including inter-/post-IDAT;
-    /// a post-IDAT `iCCP` is rejected pre-retention and charges only
-    /// its raw buffer), charged per type at CAPACITY/growth-peak, not
-    /// length (mirroring we-formats' `embedded_retained_bound`):
+    /// chunks up to the final IDAT (the streaming decoder parses and
+    /// retains text/`eXIf` whenever they appear, including inter-IDAT;
+    /// a post-IDAT-begin `iCCP` is rejected pre-retention and charges
+    /// only its raw buffer, and the first post-final-IDAT chunk is
+    /// header-peeked only, charging 0), charged per type at
+    /// CAPACITY/growth-peak, not length (mirroring we-formats'
+    /// `embedded_retained_bound`):
     /// `iCCP` at raw-buffer growth + decompressed-profile growth peak
     /// (measured by a bounded inflate in the prescan; an inflate error
     /// charges the counted-so-far inflated bytes, which the real
     /// decoder allocated before failing), `zTXt`/`iTXt` at raw growth +
-    /// retained compressed copy + string capacity, `tEXt` at raw
+    /// retained compressed copy at its exact length, `tEXt` at raw
     /// growth + retained Latin-1 `String` growth peak (up to 2 B/byte
     /// in UTF-8), `eXIf` at raw growth + cloned retained buffer —
     /// every counted entry also charged [`PNG_ENTRY_OVERHEAD_BYTES`].
@@ -577,14 +579,17 @@ fn png_text_chunk_validity<R: BufRead + Seek>(
 }
 
 /// Retained-size bound for the PNG decoder's ancillary handling,
-/// counting EVERY ancillary chunk in the file (the walk runs to `IEND`,
-/// through and past IDATs): the streaming decoder parses ancillary
+/// counting every ancillary chunk up to the FINAL IDAT (the walk runs
+/// to `IEND` otherwise): the streaming decoder parses ancillary
 /// chunks whenever they appear during decode and retains text/`eXIf`
-/// entries in `Info` for the whole decode, so inter-IDAT and post-IDAT
-/// text/`eXIf` chunks are retained exactly like pre-IDAT ones. The one
-/// exception is `iCCP` after IDAT, which png rejects as a format error
-/// — only its raw chunk buffer is read, so it charges the raw-buffer
-/// growth delta alone (below). Per vendored png 0.18:
+/// entries in `Info` for the whole decode, so inter-IDAT text/`eXIf`
+/// chunks are retained exactly like pre-IDAT ones. The exceptions are
+/// `iCCP` after IDAT began, which png rejects as a format error — only
+/// its raw chunk buffer is read, so it charges the raw-buffer growth
+/// delta alone (below) — and chunks after the final IDAT, which a
+/// single-frame decode never reads beyond peeking the first such
+/// chunk's header: that first post-final chunk charges 0 and ends the
+/// walk (mirroring we-formats' embedded-PNG rule). Per vendored png 0.18:
 /// - `iCCP` (first, pre-IDAT, good CRC): compressed chunk buffer plus
 ///   the decompressed profile bytes (inflated under `max_alloc` and
 ///   retained for the whole decode; the raw chunk buffer coexists with
@@ -597,8 +602,10 @@ fn png_text_chunk_validity<R: BufRead + Seek>(
 ///   `reserve_exact` growth peaks at old+new ≈ 384 MiB while its length
 ///   charges only 170.
 /// - `zTXt`/`iTXt`: raw chunk buffer growth plus the retained
-///   COMPRESSED copy (`to_vec`, never decompressed on the decode path)
-///   plus string capacities (next-pow2) plus per-entry overhead.
+///   COMPRESSED copy at its exact length (`to_vec` of the text slice,
+///   never decompressed on the decode path; the keyword slice is part
+///   of that exact copy — no phantom growth-peak/capacity charge on
+///   the whole chunk) plus per-entry overhead.
 /// - `tEXt`: raw chunk buffer growth plus the retained Latin-1
 ///   `String` growth peak on its up-to-2B/byte UTF-8 expansion plus
 ///   per-entry overhead.
@@ -643,6 +650,48 @@ fn png_ancillary_retained_bound<R: BufRead + Seek>(
     // whose growth peak has been charged so far, and whether any IDAT
     // has been passed (a post-IDAT `iCCP` is raw-buffered only).
     let mut max_raw_chunk_len: u64 = 0;
+    // End offset (just past data + CRC) of the LAST IDAT chunk, from a
+    // header-only pre-scan. Ancillary chunks before that point —
+    // pre-IDAT and inter-IDAT alike — are read and retained by the
+    // decoder and charged below. The first chunk at/after that point
+    // is the single post-final chunk a one-frame decode peeks at
+    // (header only) before stopping: it charges 0 and ends the walk.
+    let final_idat_end: Option<u64> = {
+        let mut scan_rel = 8u64;
+        let mut end: Option<u64> = None;
+        for _ in 0..(1 << 20) {
+            if stream_len_rel.is_some_and(|len| scan_rel.saturating_add(8) > len) {
+                break;
+            }
+            if reader
+                .seek(SeekFrom::Start(start.saturating_add(scan_rel)))
+                .is_err()
+            {
+                break;
+            }
+            let mut header = [0u8; 8];
+            if reader.read_exact(&mut header).is_err() {
+                break;
+            }
+            let scan_len = u64::from(u32::from_be_bytes([
+                header[0], header[1], header[2], header[3],
+            ]));
+            let ty = &header[4..8];
+            if ty == b"IEND" {
+                break;
+            }
+            let data_end = scan_rel.saturating_add(8).saturating_add(scan_len);
+            if ty == b"IDAT" {
+                end = Some(data_end.saturating_add(4));
+            }
+            let next = data_end.saturating_add(4);
+            if next <= scan_rel {
+                break;
+            }
+            scan_rel = next;
+        }
+        end
+    };
     let mut seen_idat = false;
     macro_rules! finish_bound {
         () => {
@@ -691,9 +740,15 @@ fn png_ancillary_retained_bound<R: BufRead + Seek>(
             header[0], header[1], header[2], header[3],
         ]));
         let ty = &header[4..8];
-        // Walk EVERY chunk to IEND (see the fn doc): stopping at the
-        // first IDAT left inter-/post-IDAT retained ancillary uncharged.
+        // Walk every chunk to IEND (see the fn doc): stopping at the
+        // first IDAT left inter-IDAT retained ancillary uncharged. The
+        // one exception is the first chunk after the FINAL IDAT: a
+        // one-frame decode peeks only its header, so it charges 0 and
+        // the walk stops (later chunks are never reached).
         if ty == b"IEND" {
+            return finish_bound!();
+        }
+        if seen_idat && final_idat_end.is_some_and(|end| rel >= end) {
             return finish_bound!();
         }
         let charge = |bound: &mut u64, extra: u64| -> bool {
@@ -762,15 +817,15 @@ fn png_ancillary_retained_bound<R: BufRead + Seek>(
                 // method, iTXt flag/method/separators) is benignly
                 // rejected by png before retention: reused raw chunk
                 // buffer growth delta only. Otherwise: raw growth delta
-                // + the retained compressed copy (`to_vec`, exact
-                // length) + keyword/string buffers. The entry
-                // overhead is NOT charged flat here: it is charged for
-                // the whole Vec at its pow2 capacity in `finish_bound!`.
-                // zTXt's string buffers grow by doubling, so their
-                // realloc transient (old+new buffers at the final growth)
-                // is the growth peak, not merely the retained capacity;
-                // iTXt's keyword/string capacities are charged at their
-                // next-pow2 bound.
+                // + the retained compressed copy at its exact length
+                // (`to_vec` of the text slice; the keyword is part of
+                // that exact chunk copy). The entry overhead is NOT
+                // charged flat here: it is charged for the whole Vec at
+                // its pow2 capacity in `finish_bound!`. No growth-peak
+                // or next-pow2 capacity charge on the whole chunk: the
+                // keyword slice (<=79 B) and the text copy are exact-
+                // length allocations in png — a whole-chunk growth or
+                // capacity term was a phantom double-charge.
                 // CRC gate first (mirroring the iCCP/eXIf arms): png
                 // validates the chunk CRC while reading and skips the
                 // ancillary parse entirely on a mismatch, so a bad-CRC
@@ -802,13 +857,7 @@ fn png_ancillary_retained_bound<R: BufRead + Seek>(
                     } else {
                         itxt_entries = itxt_entries.saturating_add(1);
                     }
-                    raw_delta
-                        .saturating_add(chunk_len)
-                        .saturating_add(if ty == b"zTXt" {
-                            png_growth_peak(chunk_len)
-                        } else {
-                            png_capacity_bound(chunk_len)
-                        })
+                    raw_delta.saturating_add(chunk_len)
                 };
                 if charge(&mut bound, extra) {
                     return MAX_DECODE_BYTES;
@@ -3791,11 +3840,10 @@ mod tests {
         png.extend(png_chunk(b"tEXt", &text_data));
         png.extend(png_chunk(b"eXIf", &vec![b'b'; 2000]));
         png.extend(png_chunk(b"IDAT", &[]));
-        // Post-IDAT text chunks ARE parsed and retained by the streaming
-        // decoder, so they charge exactly like pre-IDAT ones (valid
-        // keyword here): retained string growth peak, no new raw-buffer
-        // growth (the iCCP chunk below is larger). It is also the second
-        // tEXt entry, so the finish-time Vec overhead is at capacity 2.
+        // The tEXt below sits after the FINAL (only) IDAT: a one-frame
+        // decode peeks only its header, so it charges 0 (no retained
+        // string, no second tEXt Vec entry) regardless of its size —
+        // the finish-time tEXt overhead stays at capacity 1.
         let mut post_text = b"k\0".to_vec();
         post_text.extend_from_slice(&vec![b'c'; 500_000]);
         let post_text_len = post_text.len() as u64;
@@ -3810,21 +3858,20 @@ mod tests {
         // Raw chunk-buffer growth is charged ONCE at the largest chunk
         // (iCCP); every later chunk here is smaller and reuses it.
         // Retained copies/capacities stay per entry; entry overhead is
-        // iCCP flat + eXIf flat + finish Vec capacities (zTXt 1, tEXt 2).
+        // iCCP flat + eXIf flat + finish Vec capacities (zTXt 1, tEXt 1
+        // — the post-final-IDAT tEXt is peek-only and charges 0).
         let expected = png_growth_peak(iccp_len)
             .saturating_add(png_growth_peak(700_000))
             .saturating_add(PNG_ENTRY_OVERHEAD_BYTES)
             .saturating_add(ztxt_len as u64)
-            .saturating_add(png_growth_peak(ztxt_len as u64))
             .saturating_add(png_growth_peak(2000))
             .saturating_add(2000)
             .saturating_add(PNG_ENTRY_OVERHEAD_BYTES)
-            .saturating_add(png_growth_peak(post_text_len.saturating_mul(2)))
             .saturating_add(png_capacity_bound(1).saturating_mul(PNG_ENTRY_OVERHEAD_BYTES))
-            .saturating_add(png_capacity_bound(2).saturating_mul(PNG_ENTRY_OVERHEAD_BYTES));
+            .saturating_add(png_capacity_bound(1).saturating_mul(PNG_ENTRY_OVERHEAD_BYTES));
         assert_eq!(
             bound, expected,
-            "raw growth once at the largest chunk; retained charges per entry across IDAT (iCCP profile peak, zTXt copy+strings, tEXt expanded peaks incl. post-IDAT, eXIf copy; 112B/entry overhead)"
+            "raw growth once at the largest chunk; retained charges per entry (iCCP profile peak, zTXt exact copy only, tEXt expanded peak pre-IDAT only, eXIf copy; post-final-IDAT tEXt peek-only 0; 112B/entry overhead)"
         );
     }
 

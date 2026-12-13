@@ -451,9 +451,25 @@ fn normalize_firmlink_spelling(path: &Path) -> PathBuf {
 /// differ by symlink/firmlink/`\\?\` spelling for the very same file).
 /// Falls back to exact equality when either side cannot be canonicalized.
 fn same_canonical_path(a: &Path, b: &Path) -> bool {
+    // Strip a Windows verbatim (`\\?\`) prefix before equality: the
+    // canonical spelling of one side may carry `\\?\C:\…` while the
+    // other is the plain `C:\…` form (and likewise in the fallback when
+    // either side cannot be canonicalized) — they denote the same file.
+    fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+        let text = path.to_string_lossy();
+        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+            PathBuf::from(format!(r"\\{rest}"))
+        } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+            PathBuf::from(rest)
+        } else {
+            path.to_path_buf()
+        }
+    }
     match (a.canonicalize(), b.canonicalize()) {
-        (Ok(canon_a), Ok(canon_b)) => canon_a == canon_b,
-        _ => a == b,
+        (Ok(canon_a), Ok(canon_b)) => {
+            canon_a == canon_b || strip_verbatim_prefix(&canon_a) == strip_verbatim_prefix(&canon_b)
+        }
+        _ => a == b || strip_verbatim_prefix(a) == strip_verbatim_prefix(b),
     }
 }
 

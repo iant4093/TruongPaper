@@ -346,6 +346,9 @@ impl SteamSession {
         let cancel = Arc::new(CancelSignal::new());
         {
             let mut downloads = self.downloads.lock();
+            if self.is_shutting_down() {
+                return Err("Downloads are unavailable while TruongPaper is shutting down".into());
+            }
             if self.registrations_quiesced() {
                 return Err(
                     "Downloads are paused while the Steam account changes; please try again in a moment"
@@ -828,6 +831,13 @@ impl SteamSession {
             }
             self.logins.lock().clear();
             *self.two_fa_tx.lock() = None;
+            // Drain the downloads registry too and cancel every tracked
+            // download: leaving the entries behind would keep their
+            // guards (and any re-registration check) believing downloads
+            // are still active after the drain returned.
+            for (_, cancel) in self.downloads.lock().drain() {
+                cancel.request();
+            }
             // Await all drained tasks concurrently: sequential per-handle 5s timeouts could
             // stall Exit/shutdown by 5s per stuck sidecar.
             let mut set = tokio::task::JoinSet::new();
@@ -1210,11 +1220,22 @@ impl SteamSession {
                         return self.account_file_name();
                     }
                     if self.account_generation.load(Ordering::SeqCst) != generation {
-                        return None;
+                        // Generation moved (a sign-in/sign-out landed during
+                        // the vault read): re-read the account file under
+                        // `account_write_lock` before reporting signed-out,
+                        // mirroring the `None`/`Err` branches above — the
+                        // fresher attempt may have just saved its name.
+                        return self.account_file_name();
                     }
                     let _write_guard = self.account_write_lock.lock();
                     if self.account_generation.load(Ordering::SeqCst) != generation {
-                        return None;
+                        // Same re-read, here under the already-held write
+                        // lock (inline read: `account_file_name` would
+                        // re-lock the non-reentrant mutex).
+                        let current = std::fs::read_to_string(self.account_path())
+                            .map(|name| name.trim().to_string())
+                            .unwrap_or_default();
+                        return (!current.is_empty()).then_some(current);
                     }
                     // Recheck `legacy_checked` under the write lock too: the
                     // unlocked check at entry can be stale by now (a sign-out
@@ -1256,7 +1277,14 @@ impl SteamSession {
                         if still_migrated {
                             let _ = self.set_account_inner(None);
                         }
-                        return None;
+                        // Re-read the account file (still under the held
+                        // write lock) before reporting signed-out: the
+                        // fresher attempt's name may already be there if
+                        // its write was not the one blocked behind ours.
+                        let current = std::fs::read_to_string(self.account_path())
+                            .map(|name| name.trim().to_string())
+                            .unwrap_or_default();
+                        return (!current.is_empty()).then_some(current);
                     }
                     match write_result {
                         Ok(()) => {

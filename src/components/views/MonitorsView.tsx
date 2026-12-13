@@ -3,8 +3,8 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { Copy, Lock } from 'lucide-react';
-import { currentWallpaperForMonitor, type PendingUntrustedApplication, useAppStore } from '../../store/useAppStore';
-import { sourceFromKey, sourceKey } from '../../lib/format';
+import { currentWallpaperForMonitor, isApplicationWallpaperType, type PendingUntrustedApplication, useAppStore } from '../../store/useAppStore';
+import { rustTrim, sourceFromKey, sourceKey } from '../../lib/format';
 import { CancelledError, toast } from '../../store/feedback';
 import { Dropdown } from '../Dropdown';
 import type { AppSettings, MonitorInfo, PhotoItem, PhotoStatus, WallpaperItem, WallpaperSource } from '../../types/ipc';
@@ -12,6 +12,21 @@ import { wallpaperWrites } from '../../lib/writeQueue';
 import { Badge, SectionTitle, ToggleRow, ViewHeader } from '../ui';
 import { ensureApplicationTrusted, isApplicationTrusted } from '../applicationTrust';
 import { bumpSavingCount, isBackupImporting } from '../settingsBusy';
+
+/** Canonical wallpaper-type key: Rust-trimmed and case-folded (mirrors
+ *  AllWallpapersView's `canonicalWallpaperType`). Stored types can arrive
+ *  padded/cased (' Scene ', 'VIDEO', ' Application '), so every exact type
+ *  check in this view goes through this key (and
+ *  `isApplicationWallpaperType` for the trust-gated application checks). */
+export const canonicalMonitorWallpaperType = (type: unknown): string =>
+  typeof type === 'string' ? rustTrim(type).toLowerCase() : '';
+
+/** Pinned-native types (video/web/application, canonical spellings): these
+ *  draw their own per-display runtime and never the span picture. */
+const isPinnedNativeWallpaperType = (type: unknown): boolean => {
+  const canonical = canonicalMonitorWallpaperType(type);
+  return canonical === 'video' || canonical === 'web' || isApplicationWallpaperType(type);
+};
 
 /** Display name with a stable fallback when the backend sends an empty one. */
 export const monitorLabel = (m: MonitorInfo) => m.name?.trim() || m.monitorId || 'Display';
@@ -59,8 +74,16 @@ export function routedSpanPhoto(
 ): PhotoItem | null {
   if (!source || (source.activeSource.kind !== 'playlist' && source.activeSource.kind !== 'photo_api')) return null;
   const candidates = monitors.filter((m) => m.monitorId !== source.monitorId);
-  const resolvedPhoto = (m: MonitorInfo): PhotoItem | null =>
-    currentWallpaperForMonitor(m, wallpapers, photoStatus).photo ?? null;
+  // hasOwn-guarded own entry: a monitor id colliding with an
+  // Object.prototype member must not resolve to an inherited photo.
+  const ownPhotoFor = (m: MonitorInfo): PhotoItem | null => {
+    const byMonitor = photoStatus?.currentPhotoByMonitor;
+    return byMonitor && Object.hasOwn(byMonitor, m.monitorId) ? byMonitor[m.monitorId] ?? null : null;
+  };
+  const resolvedPhoto = (m: MonitorInfo): PhotoItem | null => {
+    const resolved = currentWallpaperForMonitor(m, wallpapers, photoStatus).photo ?? null;
+    return resolved && ownPhotoFor(m) ? resolved : null;
+  };
   // Check EVERY exact-source candidate: the first match's resolved/direct
   // photo being null (suppressed resolved photo, no direct entry keyed by
   // it) must not stop the search — a later display carrying the same
@@ -88,7 +111,7 @@ export function routedSpanPhoto(
   // stale resolved picture over the latest routed one.
   return latestPhoto(exacts.flatMap((exact) => [
     resolvedPhoto(exact),
-    photoStatus?.currentPhotoByMonitor?.[exact.monitorId] ?? null,
+    ownPhotoFor(exact),
   ]));
 }
 
@@ -104,7 +127,7 @@ export function isSpanEligibleMonitor(
   if (!source) return false;
   if (source.activeSource.kind === 'photo_api') return true;
   const { wallpaper: item, photo: itemPhoto } = currentWallpaperForMonitor(source, wallpapers, photoStatus);
-  if (item) return item.type === 'scene' || item.type === 'photo';
+  if (item) return canonicalMonitorWallpaperType(item.type) === 'scene' || canonicalMonitorWallpaperType(item.type) === 'photo';
   if (itemPhoto) return true;
   // A scene stretches and a photo stretches (backend Photo|Scene); a playlist photo-draw (no workshop item) is a photo —
   // including one whose photoStatus entry is keyed by the routed target.
@@ -210,14 +233,27 @@ export function spanSourceMonitor(
     if (group) group.push(m);
     else bySource.set(key, [m]);
   }
+  // The ≥2 group threshold counts ONLY non-pinned eligible members: a
+  // pinned member (video/web/application canonical type) draws its own
+  // runtime and proves nothing about the span, and a member that is not
+  // span-eligible cannot be drawn spanned either — counting either lets a
+  // single eligible display plus pinned/coincidental partners masquerade
+  // as a routed group. Without wallpapers neither pinning nor eligibility
+  // can be judged, so every grouped member counts (prior behavior).
+  const countsTowardGroupThreshold = (m: MonitorInfo): boolean => {
+    if (!wallpapers) return true;
+    const item = currentWallpaperForMonitor(m, wallpapers, photoStatus ?? null).wallpaper;
+    if (item && isPinnedNativeWallpaperType(item.type)) return false;
+    return isSpanEligibleMonitor(m, monitors, wallpapers, photoStatus ?? null);
+  };
   const candidates = monitors.filter((m) => {
     if (m.activeSource.kind === 'none') return false;
     if (m.activeSource.kind === 'photo_api' && !spanMode) return false;
     const group = bySource.get(sourceKey(m.activeSource));
-    if (!group || group.length < 2) return false;
+    if (!group || group.filter(countsTowardGroupThreshold).length < 2) return false;
     if (wallpapers) {
       const item = currentWallpaperForMonitor(m, wallpapers, photoStatus ?? null).wallpaper;
-      if (item && (item.type === 'video' || item.type === 'web' || item.type === 'application')) return false;
+      if (item && isPinnedNativeWallpaperType(item.type)) return false;
     }
     return true;
   });
@@ -230,7 +266,7 @@ export function spanSourceMonitor(
   if (spanMode && primary) {
     if (!wallpapers) return primary;
     const item = currentWallpaperForMonitor(primary, wallpapers, photoStatus ?? null).wallpaper;
-    if (!(item && (item.type === 'video' || item.type === 'web' || item.type === 'application'))) return primary;
+    if (!(item && isPinnedNativeWallpaperType(item.type))) return primary;
   }
   if (candidates.length > 0) {
     const eligible = wallpapers
@@ -287,7 +323,7 @@ const VolumeSlider: React.FC<{ monitor: MonitorInfo; onError: (message: string) 
       const isSpanned = (m: MonitorInfo): boolean => {
         if (spanSource && m.monitorId === spanSource.monitorId) return true;
         const item = currentWallpaperForMonitor(m, stateAtChange.wallpapers, stateAtChange.photoStatus).wallpaper;
-        return !(!!item && (item.type === 'video' || item.type === 'web' || item.type === 'application'));
+        return !(!!item && isPinnedNativeWallpaperType(item.type));
       };
       if (spanSource && isSpanEligibleMonitor(spanSource, stateAtChange.monitors, stateAtChange.wallpapers, stateAtChange.photoStatus)
         && isSpanned(target)) {
@@ -447,7 +483,7 @@ export const MonitorsView: React.FC = () => {
     const clearedPendingId = prevPending && pendingAtStart?.wallpaperId !== prevPending.wallpaperId
       ? prevPending.wallpaperId : null;
     if (pendingAtStart) { sharedObservedPending = pendingAtStart; sharedObservedPendingSeq = seq; }
-    const apps = wallpapers.filter((w) => w.type === 'application');
+    const apps = wallpapers.filter((w) => isApplicationWallpaperType(w.type));
     if (apps.length === 0) {
       sharedPrevPending = pendingAtStart;
       sharedObservedPending = pendingAtStart;
@@ -571,8 +607,8 @@ export const MonitorsView: React.FC = () => {
   }, [monitors]);
   const showsOptions = useMemo(() => [
     ['photo_api', 'Photos'] as const,
-    ...wallpapers.filter((w) => w.type !== 'photo').map((w) =>
-      [`w:${w.wallpaperId}`, w.type === 'application' && untrustedApps.has(w.wallpaperId) ? `${w.title} (Application — not trusted)` : w.title] as const),
+    ...wallpapers.filter((w) => canonicalMonitorWallpaperType(w.type) !== 'photo').map((w) =>
+      [`w:${w.wallpaperId}`, isApplicationWallpaperType(w.type) && untrustedApps.has(w.wallpaperId) ? `${w.title} (Application — not trusted)` : w.title] as const),
     ...playlists.map((p) => [`p:${p.playlistId}`, `Playlist: ${p.name}`] as const),
     ['none', 'No wallpaper (system wallpaper)'] as const,
   ], [wallpapers, playlists, untrustedApps]);
@@ -608,7 +644,7 @@ export const MonitorsView: React.FC = () => {
     const name = monitorLabel(monitor);
     if (source.kind === 'workshop') {
       const wallpaper = wallpapers.find((w) => w.wallpaperId === source.wallpaperId);
-      if (wallpaper?.type === 'application') {
+      if (wallpaper && isApplicationWallpaperType(wallpaper.type)) {
         try {
           if (!await ensureApplicationTrusted(wallpaper)) {
             if (isCurrent()) toast.info(`“${wallpaper.title}” was not run — it needs your trust first.`);
@@ -669,7 +705,7 @@ export const MonitorsView: React.FC = () => {
   const routedSpanSource = spanSourceMonitor(monitors, wallpapers, photoStatus, settings?.multiMonitorMode === 'span');
   const isPinnedNative = (m: MonitorInfo | null) => {
     const item = currentWallpaperForMonitor(m ?? undefined, wallpapers, photoStatus).wallpaper;
-    return !!item && (item.type === 'video' || item.type === 'web' || item.type === 'application');
+    return !!item && isPinnedNativeWallpaperType(item.type);
   };
   const isSpanEligibleSource = (m: MonitorInfo | null) =>
     isSpanEligibleMonitor(m, monitors, wallpapers, photoStatus);
@@ -686,7 +722,7 @@ export const MonitorsView: React.FC = () => {
   // routed photo is not the picture on the span source. It applies only
   // when the source's own item is a photo type (or it has no workshop
   // item at all — the playlist/photo_api draw case).
-  const lockSourceItemIsPhoto = !displayWallpaper || displayWallpaper.type === 'photo';
+  const lockSourceItemIsPhoto = !displayWallpaper || canonicalMonitorWallpaperType(displayWallpaper.type) === 'photo';
   const displayPhoto = primaryDisplayPhoto
     ?? (settings?.multiMonitorMode === 'span' && lockSourceMonitor && lockSourceMonitor.monitorId === routedSpanSource?.monitorId && lockSourceItemIsPhoto
       ? routedSpanPhoto(lockSourceMonitor, monitors, wallpapers, photoStatus) ?? undefined
@@ -698,7 +734,7 @@ export const MonitorsView: React.FC = () => {
   // the selected one's) and name the first display that cannot span.
   const spanOffender = settings?.multiMonitorMode === 'span' && monitors.length > 1
     ? monitors.map((m) => ({ monitor: m, item: currentWallpaperForMonitor(m, wallpapers, photoStatus).wallpaper }))
-      .find(({ item }) => !!item && (item.type === 'video' || item.type === 'web' || item.type === 'application'))
+      .find(({ item }) => !!item && isPinnedNativeWallpaperType(item.type))
     : undefined;
   const spanUnsupported = !!spanOffender;
   const mac = /Mac/.test(navigator.platform);
@@ -762,7 +798,7 @@ export const MonitorsView: React.FC = () => {
           const spanSource = spanSourceMonitor(state.monitors, state.wallpapers, state.photoStatus, state.settings?.multiMonitorMode === 'span');
           if (spanSource && spanSource.monitorId !== activeId) {
             const originItem = currentWallpaperForMonitor(origin, state.wallpapers, state.photoStatus).wallpaper;
-            const pinnedNative = !!originItem && (originItem.type === 'video' || originItem.type === 'web' || originItem.type === 'application');
+            const pinnedNative = !!originItem && isPinnedNativeWallpaperType(originItem.type);
             if (!pinnedNative && isSpanEligibleMonitor(spanSource, state.monitors, state.wallpapers, state.photoStatus)) return spanSource.activeSource;
           }
         }
@@ -774,7 +810,7 @@ export const MonitorsView: React.FC = () => {
         const sourceNow = activeSource;
         if (sourceNow.kind === 'workshop') {
           const wallpaper = useAppStore.getState().wallpapers.find((w) => w.wallpaperId === sourceNow.wallpaperId);
-          if (wallpaper?.type === 'application') {
+          if (wallpaper && isApplicationWallpaperType(wallpaper.type)) {
             let trusted = false;
             try { trusted = await ensureApplicationTrusted(wallpaper); }
             catch (err) {
@@ -828,7 +864,7 @@ export const MonitorsView: React.FC = () => {
           const spanSource = spanSourceMonitor(state.monitors, state.wallpapers, state.photoStatus, state.settings?.multiMonitorMode === 'span');
           if (spanSource && spanSource.monitorId !== monitorId) {
             const landedItem = currentWallpaperForMonitor(landed, state.wallpapers, state.photoStatus).wallpaper;
-            const pinnedNative = !!landedItem && (landedItem.type === 'video' || landedItem.type === 'web' || landedItem.type === 'application');
+            const pinnedNative = !!landedItem && isPinnedNativeWallpaperType(landedItem.type);
             // Eligibility from routed state: a playlist photo that reached
             // the span source via routing is keyed by the secondary target
             // in photoStatus, not by the span source.
@@ -1060,8 +1096,27 @@ export const MonitorsView: React.FC = () => {
         // timeout close it.
         openConfirmReplayWindow(clearedId);
       });
+      // A replay target that is GONE — its monitor disconnected, the
+      // cloned wallpaper left the library, or the pending slot's wallpaper
+      // was scrubbed with it — can never land: it counts FAILED at verify,
+      // not still-parked/waiting on a trust confirmation that will never
+      // replay onto a display/wallpaper that no longer exists.
+      const replayTargetGone = (monitorId: string): boolean => {
+        const stateNow = useAppStore.getState();
+        const monitorsNow = Array.isArray(stateNow.monitors) ? stateNow.monitors : [];
+        if (!monitorsNow.some((m) => m.monitorId === monitorId)) return true;
+        const wallpapersNow = Array.isArray(stateNow.wallpapers) ? stateNow.wallpapers : [];
+        const sourceWallpaperId = activeSource.kind === 'workshop' ? activeSource.wallpaperId : null;
+        if (sourceWallpaperId && !wallpapersNow.some((w) => w.wallpaperId === sourceWallpaperId)) return true;
+        const slotNow = stateNow.pendingUntrustedApplication;
+        if (slotNow && typeof slotNow === 'object' && slotNow.monitorId === monitorId && sourceMatchesSlot(slotNow)
+          && typeof slotNow.wallpaperId === 'string' && slotNow.wallpaperId !== ''
+          && !wallpapersNow.some((w) => w.wallpaperId === slotNow.wallpaperId)) return true;
+        return false;
+      };
       const exactReplayStillPending = (monitorId: string): boolean => {
         if (dismissedExactIds.has(monitorId)) return false;
+        if (replayTargetGone(monitorId)) return false;
         if (confirmReplayWindows.has(monitorId)) return true;
         if (!exactParkedIds.has(monitorId)) return false;
         const slot = useAppStore.getState().pendingUntrustedApplication;
@@ -1069,6 +1124,7 @@ export const MonitorsView: React.FC = () => {
         return hasQueuedEntry(monitorId);
       };
       const stillPendingFor = (monitorId: string): boolean => {
+        if (replayTargetGone(monitorId)) return false;
         if (isParkedFor(monitorId) || queuedStillPending(monitorId) || exactReplayStillPending(monitorId)) return true;
         // Park-time fallbacks when the occupant assumption fails: a display
         // parked AFTER a still-unresolved exact park is queued behind that
@@ -1177,7 +1233,7 @@ export const MonitorsView: React.FC = () => {
             exactParkedIds.delete(monitorId);
             confirmReplayWindows.delete(monitorId);
             dismissedExactIds.delete(monitorId);
-          } else if (parkedIds.has(monitorId) && stillPendingFor(monitorId)) {
+          } else if (!replayTargetGone(monitorId) && parkedIds.has(monitorId) && stillPendingFor(monitorId)) {
             // Still pending by actual queue order / park-time position:
             // the occupant itself, an actually-queued entry (behind a live
             // or jump-ahead occupant, or behind a replaying occupant-less
@@ -1355,7 +1411,7 @@ export const MonitorsView: React.FC = () => {
                 <div className="shows-name">
                   <strong>{monitorLabel(m)}</strong>
                   <span className="view-subtitle">{m.width} × {m.height}{refreshRateLabel(m) ? ` · ${refreshRateLabel(m)}` : ''}</span>
-                  {displayedWallpaper?.type === 'application' && untrustedApps.has(displayedWallpaper.wallpaperId) && (
+                  {displayedWallpaper && isApplicationWallpaperType(displayedWallpaper.type) && untrustedApps.has(displayedWallpaper.wallpaperId) && (
                     <span><Badge tone="warn">Untrusted application</Badge></span>
                   )}
                 </div>

@@ -1893,3 +1893,27 @@ describe('color conversion edge cases', () => {
     expect(hexToWeColor('#38BDF8')).toBe('0.21961 0.74118 0.97255');
   });
 });
+
+describe('round-42 #95 digit-led $/Unicode property names', () => {
+  it('3$mode.value tokenizes as a digit-led identifier (not number 3 + junk): evaluates with a false twin', () => {
+    const vals = { '3$mode': 2, '3éx': 'abcd', '3d_mode': 7 };
+    // $ is an identifier CONTINUE char: the number branch must defer to
+    // the word branch — a number-prefix read would lex-error the rest
+    // and fail OPEN (true) on both twins below.
+    expect(evaluatePropertyCondition('3$mode.value == 2', vals)).toBe(true);
+    expect(evaluatePropertyCondition('3$mode.value == 1', vals)).toBe(false);
+    expect(evaluatePropertyCondition('3$mode.value', vals)).toBe(true);
+    expect(evaluatePropertyCondition('!3$mode.value', vals)).toBe(false);
+  });
+
+  it('3éx.value (Unicode ID_Continue after the digit) tokenizes as an identifier; member access + false twins evaluate', () => {
+    const vals = { '3éx': 'abcd', '3$mode': 2 };
+    expect(evaluatePropertyCondition('3éx.value == "abcd"', vals)).toBe(true);
+    expect(evaluatePropertyCondition('3éx.value == "abce"', vals)).toBe(false); // false twin (not fail-open)
+    expect(evaluatePropertyCondition('3éx.value.length == 4', vals)).toBe(true);
+    expect(evaluatePropertyCondition('3éx.value.length == 3', vals)).toBe(false);
+    // Mixed expression: both digit-led names in one condition.
+    expect(evaluatePropertyCondition('3$mode.value == 2 && 3éx.value.length == 4', vals)).toBe(true);
+    expect(evaluatePropertyCondition('3$mode.value == 2 && 3éx.value.length == 9', vals)).toBe(false);
+  });
+});

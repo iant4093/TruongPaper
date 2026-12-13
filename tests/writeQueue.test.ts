@@ -1,0 +1,128 @@
+// tests/writeQueue.test.ts — WriteQueue drain/coalesce/failure legs
+// (round-42 #96). Node env: flush() drives writes synchronously past the
+// debounce timer, gated promises control settle order deterministically.
+import { describe, expect, it, vi } from 'vitest';
+import { WriteQueue } from '../src/lib/writeQueue';
+
+describe('round-42 #96 WriteQueue', () => {
+  it('drain-failure: a latest-write failure settling during drain rejects drain with that error (and the schedule promise rejects too)', async () => {
+    const q = new WriteQueue(60_000);
+    let rejectWrite!: (e: unknown) => void;
+    const gate = new Promise<unknown>((_resolve, reject) => { rejectWrite = reject; });
+    const write = vi.fn(() => gate);
+    const scheduled = q.schedule('prop:w:rain', write);
+    const scheduledOutcome = scheduled.then(() => 'resolved', (e: unknown) => e);
+    q.flush('prop:');
+    expect(write).toHaveBeenCalledTimes(1);
+    // Drain waits on the running write; its failure must reject drain.
+    const draining = q.drain('prop:');
+    const drainOutcome = draining.then(() => 'resolved', (e: unknown) => e);
+    const failure = new Error('write exploded42');
+    rejectWrite(failure);
+    await expect(scheduledOutcome).resolves.toBe(failure);
+    await expect(drainOutcome).resolves.toBe(failure);
+    expect(q.hasPending('prop:')).toBe(false);
+    // The queue is not wedged: a later write for the same key runs and a
+    // fresh drain resolves (the recorded failure was superseded).
+    const ok = vi.fn(async () => 'fine');
+    const second = q.schedule('prop:w:rain', ok);
+    q.flush('prop:');
+    await expect(second).resolves.toBeUndefined();
+    await expect(q.drain('prop:')).resolves.toBeUndefined();
+  });
+
+  it('settle-during-drain: a write scheduled while drain waits is also awaited (drain does not resolve early)', async () => {
+    const q = new WriteQueue(60_000);
+    let releaseA!: () => void;
+    const gateA = new Promise<void>((resolve) => { releaseA = resolve; });
+    let releaseB!: () => void;
+    const gateB = new Promise<void>((resolve) => { releaseB = resolve; });
+    const writeA = vi.fn(async () => { await gateA; });
+    const writeB = vi.fn(async () => { await gateB; });
+    const first = q.schedule('prop:w:a', writeA);
+    q.flush('prop:');
+    expect(writeA).toHaveBeenCalledTimes(1);
+    let drainSettled: string | null = null;
+    const draining = q.drain('prop:').then(() => { drainSettled = 'resolved'; }, () => { drainSettled = 'rejected'; });
+    // Schedule B DURING the drain wait (different key, same prefix).
+    // Writes serialize: B is due (flushed) but queued behind running A.
+    const second = q.schedule('prop:w:b', writeB);
+    q.flush('prop:w:b');
+    expect(writeB).toHaveBeenCalledTimes(0);
+    await actTick();
+    expect(drainSettled).toBeNull(); // still waiting on A (and B queued behind it)
+    releaseA();
+    await first;
+    await actTick();
+    // A settled; B has now STARTED (still gated): drain must NOT have
+    // resolved early — it re-collects and waits for B too.
+    expect(writeB).toHaveBeenCalledTimes(1);
+    expect(drainSettled).toBeNull();
+    releaseB();
+    await second;
+    await draining;
+    expect(drainSettled).toBe('resolved');
+  });
+
+  it('queued-coalesce: a second schedule for a key whose write is queued behind a running write coalesces into one run (first fn never called, both promises settle with it)', async () => {
+    const q = new WriteQueue(60_000);
+    let releaseFirst!: () => void;
+    const gateFirst = new Promise<void>((resolve) => { releaseFirst = resolve; });
+    const firstWrite = vi.fn(async () => { await gateFirst; });
+    q.schedule('prop:w:first', firstWrite);
+    q.flush('prop:'); // first is now RUNNING
+    expect(firstWrite).toHaveBeenCalledTimes(1);
+    const supersededWrite = vi.fn(async () => 'superseded');
+    const freshWrite = vi.fn(async () => 'fresh');
+    const pSuperseded = q.schedule('prop:w:second', supersededWrite);
+    q.flush('prop:w:second'); // due now, but queued behind the running write
+    expect(supersededWrite).not.toHaveBeenCalled();
+    expect(q.pendingKeys('prop:')).toEqual(expect.arrayContaining(['prop:w:first', 'prop:w:second']));
+    // Coalesce over the QUEUED entry, then flush the fresh write due
+    // (it queues behind the still-running first write).
+    const pFresh = q.schedule('prop:w:second', freshWrite);
+    q.flush('prop:w:second');
+    let supersededSettled = false;
+    void pSuperseded.then(() => { supersededSettled = true; });
+    releaseFirst();
+    await pFresh;
+    await pSuperseded;
+    expect(supersededSettled).toBe(true); // settled quietly with the coalesced write
+    expect(supersededWrite).not.toHaveBeenCalled();
+    expect(freshWrite).toHaveBeenCalledTimes(1);
+    await expect(q.drain('prop:')).resolves.toBeUndefined();
+  });
+
+  it('sync-throw: a write that throws synchronously rejects its schedule promise, does not wedge the queue, and fails drain', async () => {
+    const q = new WriteQueue(60_000);
+    const boom = new Error('sync write boom42');
+    const throwing = vi.fn((): Promise<unknown> => { throw boom; });
+    const scheduled = q.schedule('prop:w:boom', throwing);
+    const outcome = scheduled.then(() => 'resolved', (e: unknown) => e);
+    expect(() => q.flush('prop:')).not.toThrow(); // flush itself never throws
+    await expect(outcome).resolves.toBe(boom);
+    expect(throwing).toHaveBeenCalledTimes(1);
+    // Queue continues: the next key's write still runs to completion.
+    const ok = vi.fn(async () => 'fine');
+    const second = q.schedule('prop:w:ok', ok);
+    q.flush('prop:w:ok');
+    await expect(second).resolves.toBeUndefined();
+    expect(ok).toHaveBeenCalledTimes(1);
+    // And a drain started before a sync-throwing write settles rejects.
+    const q2 = new WriteQueue(60_000);
+    const s2 = q2.schedule('prop:x:boom', throwing);
+    const s2Outcome = s2.then(() => 'resolved', (e: unknown) => e);
+    const draining2 = q2.drain('prop:');
+    const drainOutcome2 = draining2.then(() => 'resolved', (e: unknown) => e);
+    q2.flush('prop:');
+    await expect(s2Outcome).resolves.toBe(boom);
+    await expect(drainOutcome2).resolves.toBe(boom);
+  });
+});
+
+// Flush pending microtasks without advancing any timer.
+const actTick = async (): Promise<void> => {
+  await Promise.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+};

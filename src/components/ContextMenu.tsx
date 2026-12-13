@@ -816,6 +816,11 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
           // object being activated is the pre-refresh one and value/
           // selection drift alone does not count a type flip).
           || ((item.label === 'Cut' || item.label === 'Copy') && field.type === 'password')
+          // Selection-support loss (a flip to a number/date-type control
+          // behind the menu) blocks Cut/Copy at verify time too, staying
+          // OPEN like the password flip above: value/selection drift
+          // alone does not count a type flip whose selection API vanished.
+          || ((item.label === 'Cut' || item.label === 'Copy') && !fieldSupportsSelection(field))
           || (item.label === 'Select all' && !fieldSupportsSelection(field));
       } catch { stateBlocked = true; }
       if (stateBlocked) return;
@@ -903,7 +908,13 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
         try {
           const monitorsRaw: unknown = s.monitors;
           if (!Array.isArray(monitorsRaw)) return undefined;
-          return monitorsRaw.find((m) => { try { return !!m && m.monitorId === s.selectedMonitorId; } catch { return false; } }) ?? monitorsRaw[0];
+          // Selected ?? primary ?? first (live-refresh parity): a stale
+          // selected id must not build Next against the first monitor
+          // when a primary exists.
+          const bySelected = monitorsRaw.find((m) => { try { return !!m && s.selectedMonitorId != null && m.monitorId === s.selectedMonitorId; } catch { return false; } });
+          if (bySelected) return bySelected;
+          const byPrimary = monitorsRaw.find((m) => { try { return !!m?.isPrimary; } catch { return false; } });
+          return byPrimary ?? monitorsRaw[0];
         } catch { return undefined; }
       })();
       const kind = ((): unknown => { try { return monitor?.activeSource?.kind; } catch { return undefined; } })();
@@ -1102,9 +1113,17 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
           } catch { /* target checks above stand */ }
         }
       } catch { /* fall through to dismissal */ }
+      // Layer-gated like Escape/Tab: while a newer layer (a confirm over
+      // the menu) owns the top, a scroll/resize must not close+restore
+      // this menu underneath it.
+      if (!isTopEscapeLayer(layer)) return;
       closeAndRestore();
     };
-    window.addEventListener('resize', closeAndRestore);
+    const onResizeDismiss = () => {
+      if (!isTopEscapeLayer(layer)) return;
+      closeAndRestore();
+    };
+    window.addEventListener('resize', onResizeDismiss);
     document.addEventListener('scroll', onScrollDismiss, true);
     return () => {
       popEscapeLayer(layer);
@@ -1117,7 +1136,7 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
       window.removeEventListener('keydown', onKey, true);
       document.removeEventListener('keydown', onNavKey, true);
       window.removeEventListener('blur', close);
-      window.removeEventListener('resize', closeAndRestore);
+      window.removeEventListener('resize', onResizeDismiss);
       document.removeEventListener('scroll', onScrollDismiss, true);
     };
   }, [menuInstance, close, closeAndRestore, armRepeatSwallower, refreshMenuForFieldDrift, activateMenuItem]);
@@ -1188,6 +1207,7 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
           <li id={`context-menu-item-${i}`} data-menu-index={i} role="menuitem" aria-disabled={item.disabled || undefined}
             className={`${i === highlight ? 'is-highlighted' : ''}${item.disabled ? ' is-disabled' : ''}`}
             onMouseEnter={() => { if (!keyboardActive) setHighlight(item.disabled ? -1 : i); }}
+            onMouseDown={(event) => event.preventDefault()}
             onClick={() => run(item)}>
             <span className="context-menu-label">{item.icon}{item.label}</span>
           </li>

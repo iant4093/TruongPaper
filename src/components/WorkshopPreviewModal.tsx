@@ -790,6 +790,7 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
         setStartingEntry(startedFor, null);
         setCancellingEntry(startedFor, false);
         clearDownloadRetrying(startedFor);
+        clearDownloadCancelling(startedFor);
       }
       if (stillCurrent()) {
         refocusAfterModalSettle(hadFocus, () => isCurrentAttempt(startedFor, 'start', startToken) && stillCurrent(), sourceEl, source);

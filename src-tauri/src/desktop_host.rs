@@ -109,6 +109,19 @@ fn photo_retry_reset_for_sync(previous_generation: Option<u64>, generation: u64)
     matches!(previous_generation, Some(previous) if previous != generation)
 }
 
+/// Whether a decoded photo that the worker delivered may still be installed
+/// (and, on failure, may arm its paced retry and error emission): it must
+/// still be the host's current generation for its monitor. The renderer's
+/// own synced generation lags the host between a `set_runtime` landing and
+/// the next `sync_content` pass, so a decode superseded in that window
+/// would otherwise pass `finish_photo`'s renderer-side check, install (or
+/// fail-arm) against a generation the host has already replaced. `None`
+/// (the host has no entry for the monitor) keeps the renderer-side checks
+/// as the authority. Pure; unit tested.
+fn photo_done_is_current(host_generation: Option<u64>, done_generation: u64) -> bool {
+    host_generation.is_none_or(|host_generation| host_generation == done_generation)
+}
+
 /// Whether a webview-preview label with no registered window may still be an
 /// in-flight build's not-yet-inserted window: the renderer has not recorded
 /// this generation yet (`set_runtime` landed, the sync pass ran before the
@@ -4670,6 +4683,14 @@ impl MonitorRenderer {
                     self.preview_retry_pending = true;
                     return;
                 }
+                // Past-grace fallthrough and the vanished path converge here
+                // (no registered window, so neither deferral above applies):
+                // record this generation as synced *before* clearing the
+                // wait, so a later pass that re-arms `preview_insert_wait_since`
+                // for the same generation reads `preview_unregistered_deferrable`
+                // as false (recorded == generation) instead of deferring for
+                // another grace window — forever, one 20 s grace at a time.
+                self.generation = Some(generation);
                 self.preview_insert_wait_since = None;
                 self.preview_retry_pending = false;
                 {
@@ -5025,7 +5046,22 @@ impl MonitorRenderer {
 
     /// Uploads a decoded photo delivered by the worker. A result for a generation that has been
     /// replaced since is dropped.
-    fn finish_photo(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, done: PhotoDone) {
+    fn finish_photo(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        done: PhotoDone,
+        host_generation: Option<u64>,
+    ) {
+        // Host-side currency first (see `photo_done_is_current`): a decode
+        // superseded by a newer host generation — which the renderer has
+        // not synced yet, so its own generation check below still passes —
+        // must neither install nor, on failure, arm the paced retry /
+        // emit the error card for a generation that no longer exists. The
+        // await stays standing for the superseding sync pass to clear.
+        if !photo_done_is_current(host_generation, done.generation) {
+            return;
+        }
         if self.generation != Some(done.generation) || self.awaiting_photo != Some(done.generation)
         {
             return;
@@ -5096,7 +5132,19 @@ impl MonitorRenderer {
         } else {
             "photo"
         };
-        let texture = upload_rgba_texture(device, queue, &image, label);
+        let texture = match upload_rgba_texture(device, queue, &image, label) {
+            Some(texture) => texture,
+            None => {
+                // Extent/pixel mismatch rejected by the uploader: treat like
+                // a decode failure (paced retry) instead of panicking.
+                tracing::warn!("photo texture upload rejected: extent/pixel mismatch");
+                self.load_failed = true;
+                let delay = photo_retry_delay(self.photo_retry_attempt);
+                self.photo_retry_attempt = self.photo_retry_attempt.saturating_add(1);
+                self.photo_retry_at = Some(Instant::now() + delay);
+                return;
+            }
+        };
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let layer = LayerTexture {
             _texture: texture,
@@ -6582,11 +6630,16 @@ fn run_renderer(
         let finished = worker.drain();
         let photo_ready = !finished.is_empty();
         for done in finished {
+            // The host generation at drain time, not this renderer's synced
+            // one: a newer apply landing while the decode ran superseded it
+            // (see `photo_done_is_current`), and `finish_photo` must skip
+            // arming its retry/emission in that case.
+            let host_generation = host.monitor_generation(&done.monitor_id);
             if let Some(m) = monitors
                 .iter_mut()
                 .find(|m| m.monitor_id == done.monitor_id)
             {
-                m.finish_photo(&gpu.device, &gpu.queue, done);
+                m.finish_photo(&gpu.device, &gpu.queue, done, host_generation);
             }
         }
 
@@ -6808,6 +6861,14 @@ fn run_renderer(
             // (Photo and webview-preview decodes share `finish_photo`.)
             if m.load_failed
                 && m.photo_retry_at.is_some_and(|at| Instant::now() >= at)
+                // Only forget the synced generation when it is still the
+                // host's current one: if the host has moved on, the pending
+                // sync is a genuinely new generation and `sync_content`
+                // must see the predecessor recorded (so
+                // `photo_retry_reset_for_sync` resets the failure chain);
+                // nulling it here would read as a backoff retry (`None`)
+                // and keep escalating the old chain into the new generation.
+                && rt.is_some_and(|runtime| m.generation == Some(runtime.generation))
                 && matches!(
                     rt.map(|runtime| &runtime.active),
                     Some(ActiveRuntime::Photo { .. })
@@ -7861,6 +7922,28 @@ mod tests {
             Some(just_set),
             within
         ));
+        // The fallthrough records the generation before clearing the wait:
+        // a later pass re-arming the wait for the same generation (fresh
+        // `since`, still within grace) must not defer again — that re-arm
+        // loop is what stranded the pass retrying every grace window.
+        let rearmed = (7, later);
+        assert!(!preview_unregistered_deferrable(
+            Some(7),
+            7,
+            Some(rearmed),
+            later
+        ));
+    }
+
+    #[test]
+    fn photo_done_must_match_the_hosts_current_generation() {
+        // Still the host's generation: install / fail-arm as before.
+        assert!(photo_done_is_current(Some(5), 5));
+        // Superseded by a newer host generation the renderer has not synced
+        // yet: neither install nor arm a retry/emission for the stale decode.
+        assert!(!photo_done_is_current(Some(6), 5));
+        // No host entry: the renderer-side checks stay authoritative.
+        assert!(photo_done_is_current(None, 5));
     }
 
     #[test]

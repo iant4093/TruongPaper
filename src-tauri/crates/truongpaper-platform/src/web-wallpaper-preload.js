@@ -1241,29 +1241,33 @@
   // receive the full snapshot), while the same fn returning after an
   // interlude reconciles differentially against its retained set.
   const directoryAddedFnByListener = new WeakMap();
+  // A throwing read anywhere in this conversion is an UNKNOWN snapshot
+  // and propagates (round-42): the old per-leg catches turned a hostile
+  // source (throwing `ownKeys`/descriptor/getter/`getPrototypeOf`) into
+  // an empty or partial map, which callers then reconciled as genuine —
+  // spurious Removed deliveries for every known file and wiped delivered
+  // sets. Callers already skip the reconcile on a throw (see
+  // `snapshotFromLiveDirectorySource` and its callers, the assignment
+  // handler, the random-file whole-handler guard), preserving the
+  // delivered sets for the next readable snapshot. Only a genuinely
+  // absent/non-object source is the empty snapshot here.
   const directoryMapFromSource = (source) => {
     const map = new Map();
     if (!source || typeof source !== 'object') return map;
-    let keys;
-    try { keys = Object.getOwnPropertyNames(source); } catch (err) { return map; }
+    const keys = Object.getOwnPropertyNames(source);
     for (const key of keys) {
-      try {
-        const desc = Object.getOwnPropertyDescriptor(source, key);
-        let value;
-        if (desc && 'value' in desc) value = desc.value;
-        else if (desc && desc.get) {
-          try { value = source[key]; } catch (err) { continue; }
-        } else continue;
-        if (Array.isArray(value)) map.set(key, value.slice());
-      } catch (err) { /* per-property best-effort: skip this entry */ }
+      const desc = Object.getOwnPropertyDescriptor(source, key);
+      let value;
+      if (desc && 'value' in desc) value = desc.value;
+      else if (desc && desc.get) value = source[key];
+      else continue;
+      if (Array.isArray(value)) map.set(key, value.slice());
     }
     // A literal-arrived `__proto__` entry sets the prototype instead of
     // creating an own key (see the random-file snapshot read below).
     if (!map.has('__proto__')) {
-      try {
-        const proto = Object.getPrototypeOf(source);
-        if (Array.isArray(proto)) map.set('__proto__', proto.slice());
-      } catch (err) { /* best-effort */ }
+      const proto = Object.getPrototypeOf(source);
+      if (Array.isArray(proto)) map.set('__proto__', proto.slice());
     }
     return map;
   };
@@ -1288,10 +1292,15 @@
     directorySnapshotMap = map;
     return map;
   };
+  // Returns whether the reconcile ran to completion (round-42): the
+  // directory watcher advances its `last*` baselines only on `true`, so a
+  // re-read throw (or a stale abort superseded by a newer reconcile) leaves
+  // them unchanged for a retry instead of losing the pending change. Other
+  // callers ignore the return.
   const deliverDirectorySnapshotToListener = (listener) => {
-    if (!listener || (typeof listener !== 'object' && typeof listener !== 'function')) return;
+    if (!listener || (typeof listener !== 'object' && typeof listener !== 'function')) return false;
     let snapshot;
-    try { snapshot = snapshotFromLiveDirectorySource(); } catch (err) { return; }
+    try { snapshot = snapshotFromLiveDirectorySource(); } catch (err) { return false; }
     // Stale-reconcile guard (round-38, mirroring the identity rechecks
     // in the apply* watcher/replay): after any directory callback, a
     // listener switch (`propertyListener` moved on) or a newer snapshot
@@ -1307,7 +1316,7 @@
         delivered = new Map();
         directoryDelivered.set(listener, delivered);
       }
-    } catch (err) { return; }
+    } catch (err) { return false; }
     // Added-handler identity check (see `directoryAddedFnByListener`):
     // a stable fn that appeared or replaced the previously reconciled
     // one forgets the delivered set below; a fresh-per-access getter
@@ -1343,10 +1352,19 @@
         directoryAddedFnByListener.set(listener, { fn: undefined });
       }
     } catch (err) { /* best-effort */ }
+    // Tri-state return (round-42): `true` = handler found and invoked
+    // (files recorded below, even if the callback itself throws);
+    // `false` = handler genuinely missing/non-function (the Added
+    // caller marks the files known so a later removal reconciles);
+    // `null` = the handler getter THREW, which is unknown, not missing —
+    // the caller must not mark the files known on `null`, or a handler
+    // that appears later would never receive them as Added (the identity
+    // reset only fires on a recorded-fn change, and a throw records
+    // none — see the identity check above).
     const deliverFiles = (name, propertyName, files) => {
       if (!files.length) return false;
       let fn;
-      try { fn = listener[name]; } catch (err) { return false; }
+      try { fn = listener[name]; } catch (err) { return null; }
       if (typeof fn !== 'function') return false;
       let set = delivered.get(propertyName);
       if (!set) {
@@ -1369,7 +1387,7 @@
       return true;
     };
     for (const [propertyName, files] of snapshot) {
-      if (reconciliationStale()) return;
+      if (reconciliationStale()) return false;
       let set = delivered.get(propertyName);
       if (!set) {
         set = new Set();
@@ -1382,7 +1400,7 @@
       }
       if (removed.length) {
         deliverFiles('userDirectoryFilesRemoved', propertyName, removed);
-        if (reconciliationStale()) return;
+        if (reconciliationStale()) return false;
       }
       const added = [];
       const seenLocal = new Set();
@@ -1399,9 +1417,11 @@
       // switched the listener or assigned a newer snapshot already had
       // its own reconcile deliver the current diff — abort this stale
       // pass instead of falling through to more properties.
-      if (reconciliationStale()) return;
-      if (added.length && !deliveredAdded) {
-        // No Added handler (or it could not be read): still track the
+      if (reconciliationStale()) return false;
+      if (added.length && deliveredAdded === false) {
+        // No Added handler (genuinely missing — `deliverFiles` returns
+        // `false` only for that; a throwing getter returns `null` and
+        // must NOT mark the files known, round-42): still track the
         // files as known for this listener, so a later snapshot
         // removal reconciles to its Removed handler (WE reports
         // removals for the directory's files, not only for files this
@@ -1415,15 +1435,16 @@
     // Properties gone from the snapshot entirely: everything the
     // listener was told about for them has been removed.
     for (const propertyName of [...delivered.keys()]) {
-      if (reconciliationStale()) return;
+      if (reconciliationStale()) return false;
       if (snapshot.has(propertyName)) continue;
       const set = delivered.get(propertyName);
       if (set && set.size) {
         deliverFiles('userDirectoryFilesRemoved', propertyName, [...set]);
-        if (reconciliationStale()) return;
+        if (reconciliationStale()) return false;
       }
       if (!set || !set.size) delivered.delete(propertyName);
     }
+    return true;
   };
   const handleDirectorySnapshotAssignment = (value) => {
     try {
@@ -1453,16 +1474,31 @@
   const startDirectoryWatcher = (listener) => {
     if (!listener || (typeof listener !== 'object' && typeof listener !== 'function')) return;
     try { if (directoryWatcherStops.has(listener)) return; } catch (err) { /* fall through */ }
+    // A throwing handler getter resolves to a sentinel UNKNOWN
+    // (round-42), never `undefined`: conflating a transient throw with a
+    // genuinely absent handler advanced the `last*` baselines to
+    // `undefined` and lost the pending change (or reconciled against a
+    // handler that was never readable). Ticks seeing the sentinel skip
+    // entirely and advance nothing, so the next readable tick retries.
+    const directoryFnUnknown = {};
     const resolveDirectoryFn = (name) => {
       try {
         const fn = listener[name];
         return typeof fn === 'function' ? fn : undefined;
-      } catch (err) { return undefined; }
+      } catch (err) { return directoryFnUnknown; }
     };
     let lastAdded;
     let lastRemoved;
-    try { lastAdded = resolveDirectoryFn('userDirectoryFilesAddedOrChanged'); } catch (err) { lastAdded = undefined; }
-    try { lastRemoved = resolveDirectoryFn('userDirectoryFilesRemoved'); } catch (err) { lastRemoved = undefined; }
+    let hasLastAdded = false;
+    let hasLastRemoved = false;
+    try {
+      const resolved = resolveDirectoryFn('userDirectoryFilesAddedOrChanged');
+      if (resolved !== directoryFnUnknown) { lastAdded = resolved; hasLastAdded = true; }
+    } catch (err) { hasLastAdded = false; }
+    try {
+      const resolved = resolveDirectoryFn('userDirectoryFilesRemoved');
+      if (resolved !== directoryFnUnknown) { lastRemoved = resolved; hasLastRemoved = true; }
+    } catch (err) { hasLastRemoved = false; }
     let lastSource;
     let hasLastSource = false;
     try { lastSource = readFilesByPropSource(); hasLastSource = true; } catch (err) { hasLastSource = false; }
@@ -1495,6 +1531,11 @@
           }
           const currentAdded = resolveDirectoryFn('userDirectoryFilesAddedOrChanged');
           const currentRemoved = resolveDirectoryFn('userDirectoryFilesRemoved');
+          // Unreadable handler = UNKNOWN (round-42): skip this tick and
+          // advance NOTHING (every `last*` keeps its last readable value,
+          // delivered sets untouched and the reconcile not attempted), so
+          // the next readable tick re-detects the pending change.
+          if (currentAdded === directoryFnUnknown || currentRemoved === directoryFnUnknown) return;
           let source;
           let sourceReadable = true;
           try { source = readFilesByPropSource(); } catch (err) { sourceReadable = false; }
@@ -1508,20 +1549,28 @@
           // empty snapshot (spurious Removed + wiped delivered sets).
           if (!sourceReadable) return;
           const sourceChanged = !hasLastSource || source !== lastSource;
-          const addedChanged = currentAdded !== lastAdded;
-          const removedChanged = currentRemoved !== lastRemoved;
-          if (sourceChanged) {
-            lastSource = source;
-            hasLastSource = true;
-          }
+          const addedChanged = !hasLastAdded || currentAdded !== lastAdded;
+          const removedChanged = !hasLastRemoved || currentRemoved !== lastRemoved;
           if (!addedChanged && !removedChanged && !sourceChanged) return;
-          lastAdded = currentAdded;
-          lastRemoved = currentRemoved;
           // The reconcile itself forgets the delivered set when the
           // Added handler appeared/was replaced since its last run
           // (see `directoryAddedFnByListener`), so a changed fn here
           // replays the full snapshot to the new handler.
-          deliverDirectorySnapshotToListener(listener);
+          // Advance the `last*` baselines ONLY after the reconcile
+          // succeeds (round-42): it re-reads the live source internally,
+          // and a throw there (or a stale abort) used to find the
+          // baselines already advanced by this tick, losing the change
+          // until the next source/handler change. A failed reconcile
+          // leaves every `last*` unchanged and the next tick retries.
+          let reconciled = false;
+          try { reconciled = deliverDirectorySnapshotToListener(listener) === true; } catch (err) { reconciled = false; }
+          if (!reconciled) return;
+          lastSource = source;
+          hasLastSource = true;
+          lastAdded = currentAdded;
+          hasLastAdded = true;
+          lastRemoved = currentRemoved;
+          hasLastRemoved = true;
         } catch (err) { /* the watcher must never break the page */ }
       }, 50);
     } catch (err) {
@@ -2246,6 +2295,14 @@
 
   // Called by Rust backend on startup and whenever user changes a property in PropertyInspector
   window.__truongpaper_dispatch_properties = function (propsPayload, generalSettings) {
+    // Whole-body guard (round-42): a hostile payload (throwing getters,
+    // a Proxy whose traps/`Array.isArray` throw, exotic prototypes)
+    // must never unwind out of this Rust-dispatched entry point into the
+    // page/evaluate caller. Any throw — normalize, cache merge,
+    // zero-key probe, or delivery — is logged and swallowed here; the
+    // cache mutations above a throw point are the ones that already
+    // landed (a merge whose right-hand side throws never assigns).
+    try {
     // Normalize literal-arrived payloads up front: a `__proto__` property in
     // the Rust JS-literal dispatch arrives as the object's prototype, not an
     // own key (see `recoveredProtoValue`). Rebuilding each payload through
@@ -2287,6 +2344,9 @@
       }
     }
     deliverProperties(propsPayload, generalSettings);
+    } catch (err) {
+      safeConsoleError('[TruongPaper WebBridge] dispatch properties error:', err);
+    }
   };
 
   // 3. Random file helper for directory properties. Always answers the callback (with

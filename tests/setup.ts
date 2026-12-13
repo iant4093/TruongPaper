@@ -43,20 +43,48 @@ if (typeof (g as { window?: unknown }).window === 'undefined' && !('sessionStora
   // must remove it. `key(index)` truncates/coerces its index the
   // WebIDL way (Number → truncate toward zero, NaN → 0; negative/
   // out-of-range → null), never indexing the array with the raw value.
+  // Round-42 #98: WebIDL parity for the stub provider — a missing
+  // required argument and a Symbol DOMString conversion throw TypeError
+  // (like the native Storage), and key()'s index goes through the real
+  // ToUint32 conversion below instead of a trunc-and-clamp.
+  const requiredArgs = (method: string, needed: number, actual: number): void => {
+    if (actual < needed) {
+      throw new TypeError(`Failed to execute '${method}' on 'Storage': ${needed} argument${needed === 1 ? '' : 's'} required`);
+    }
+  };
+  const toDomString = (value: unknown): string => {
+    if (typeof value === 'symbol') throw new TypeError('Cannot convert a Symbol value to a string');
+    return String(value);
+  };
   const sessionStorageStub = {
-    getItem: (key: string) => {
-      const k = String(key);
+    getItem: (...args: [key?: unknown]) => {
+      requiredArgs('getItem', 1, args.length);
+      const k = toDomString(args[0]);
       return data.has(k) ? (data.get(k) as string) : null;
     },
-    setItem: (key: string, value: string) => { data.set(String(key), String(value)); },
-    removeItem: (key: string) => { data.delete(String(key)); },
+    setItem: (...args: [key?: unknown, value?: unknown]) => {
+      requiredArgs('setItem', 2, args.length);
+      data.set(toDomString(args[0]), toDomString(args[1]));
+    },
+    removeItem: (...args: [key?: unknown]) => {
+      requiredArgs('removeItem', 1, args.length);
+      data.delete(toDomString(args[0]));
+    },
     clear: () => { data.clear(); },
-    key: (index: number) => {
-      // WebIDL unsigned-long conversion: Number → truncate toward
-      // zero (NaN becomes 0); a negative result wraps huge → out of
-      // range → null, exactly like the native Storage.
-      const i = Math.trunc(Number(index)) || 0;
-      if (i < 0) return null;
+    key: (...args: [index?: unknown]) => {
+      // WebIDL unsigned-long (ToUint32) conversion: Number → truncate
+      // toward zero → modulo 2^32 (so -1 wraps to 4294967295 → out of
+      // range → null, 2^32 wraps to 0 → first key); NaN/±Infinity → 0.
+      // BigInt/Symbol throw TypeError in the number conversion, exactly
+      // like the native Storage.
+      requiredArgs('key', 1, args.length);
+      const index = args[0];
+      if (typeof index === 'bigint') throw new TypeError('Cannot convert a BigInt value to a number');
+      if (typeof index === 'symbol') throw new TypeError('Cannot convert a Symbol value to a number');
+      const num = Number(index);
+      const i = Number.isFinite(num)
+        ? ((Math.trunc(num) % 4294967296) + 4294967296) % 4294967296
+        : 0;
       return [...data.keys()][i] ?? null;
     },
     get length() { return data.size; },

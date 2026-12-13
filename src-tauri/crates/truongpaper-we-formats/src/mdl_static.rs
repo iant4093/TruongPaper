@@ -137,6 +137,13 @@ pub fn parse_static_mdl(bytes: &[u8]) -> IoResult<StaticMdl> {
         if !ok {
             continue;
         }
+        // The word at `pos` must be the `u32 0` separator before the
+        // vertex header (or the 24-byte bounding box): a candidate
+        // count whose strings land anywhere else is not the real skin
+        // list, however plausible the following header looks.
+        if u32_at(bytes, pos) != Some(0) {
+            continue;
+        }
         // After `u32 0`: either the vertex header directly, or a 24-byte bounding box first.
         let after = pos + 4;
         if plausible_vertex_header(bytes, after) {

@@ -437,13 +437,25 @@ pub fn display_names(friendly: &[Option<String>]) -> Vec<String> {
 
 /// Identity of every active display (empty off Windows, where OS names are already stable).
 pub fn display_identities() -> Vec<DisplayIdentity> {
+    display_identities_with_status().0
+}
+
+/// Like [`display_identities`], plus whether the identity enumeration
+/// actually SUCCEEDED (round-42): `false` when the fresh
+/// `QueryDisplayConfig` failed and the returned list is the previous
+/// cache (or empty when there is none) — a stale/fallback answer that
+/// must not be treated as a complete fresh topology. Internal callers
+/// gating a topology payload on completeness (the Windows poll refresh)
+/// need the distinction the plain list conflates. Off Windows there is
+/// no query to fail, so the status is always `true`.
+pub(crate) fn display_identities_with_status() -> (Vec<DisplayIdentity>, bool) {
     #[cfg(target_os = "windows")]
     {
-        windows_impl::cached()
+        windows_impl::cached_with_status()
     }
     #[cfg(not(target_os = "windows"))]
     {
-        Vec::new()
+        (Vec::new(), true)
     }
 }
 
@@ -498,11 +510,16 @@ mod windows_impl {
     const TTL: Duration = Duration::from_secs(2);
     static CACHE: Mutex<Option<(Instant, Vec<DisplayIdentity>)>> = Mutex::new(None);
 
-    pub(super) fn cached() -> Vec<DisplayIdentity> {
+    /// The cached/fresh identity list plus whether this call's
+    /// enumeration succeeded (round-42): a TTL hit and a completed query
+    /// are successes; a failed query returns the previous cache (or
+    /// empty) with `false`, so completeness checks on a post-refresh
+    /// payload never mistake the stale fallback for a fresh result.
+    pub(super) fn cached_with_status() -> (Vec<DisplayIdentity>, bool) {
         let mut cache = CACHE.lock();
         if let Some((at, list)) = cache.as_ref() {
             if at.elapsed() < TTL {
-                return list.clone();
+                return (list.clone(), true);
             }
         }
         // Only a complete query refreshes the cache/timestamp: a failed or partial
@@ -511,12 +528,15 @@ mod windows_impl {
         match query() {
             Some(list) => {
                 *cache = Some((Instant::now(), list.clone()));
-                list
+                (list, true)
             }
-            None => cache
-                .as_ref()
-                .map(|(_, list)| list.clone())
-                .unwrap_or_default(),
+            None => (
+                cache
+                    .as_ref()
+                    .map(|(_, list)| list.clone())
+                    .unwrap_or_default(),
+                false,
+            ),
         }
     }
 

@@ -9,7 +9,7 @@ import { Download, Pencil, Plus, Save, Trash2, Upload } from 'lucide-react';
 import { parseCanonicalAlbumSlug, useAppStore } from '../../store/useAppStore';
 import { PLAYLIST_MODE_LABEL, ROTATION_INTERVALS, plural, rustTrim } from '../../lib/format';
 import { CancelledError, confirmAction, toast } from '../../store/feedback';
-import type { Playlist, PlaylistTransition, WallpaperPreset } from '../../types/ipc';
+import type { Playlist, PlaylistTransition, WallpaperItem, WallpaperPreset } from '../../types/ipc';
 import { SectionTitle, ViewHeader } from '../ui';
 import { PlaylistEditor, playlistIsValid, type PlaylistModeStash } from '../PlaylistEditor';
 
@@ -719,9 +719,16 @@ export const PlaylistsView: React.FC<{
     if (!was || exportingPlaylists) return;
     const hadFocus = exportHadFocusRef.current;
     exportHadFocusRef.current = false;
-    if (!hadFocus || document.activeElement !== document.body) return;
-    const btn = exportBtnRef.current;
-    if (btn && !btn.disabled) { btn.focus(); return; }
+    // Heading fallback for ALL export-settle restores (editor-effect
+    // parity below): invokers outside the Export button (mouse click in
+    // WKWebView, which never foci the button) have no had-focus record,
+    // and the disable still drops focus to <body> — landing on the view
+    // heading beats stranding focus there.
+    if (document.activeElement !== document.body) return;
+    if (hadFocus) {
+      const btn = exportBtnRef.current;
+      if (btn && !btn.disabled) { btn.focus(); return; }
+    }
     document.querySelector<HTMLElement>('.view-content h2[tabindex="-1"]')?.focus();
   }, [exportingPlaylists]);
   // Cancel / deleted-elsewhere close refocus: closing the draft unmounts
@@ -1123,6 +1130,16 @@ export const PlaylistsView: React.FC<{
         await savePlaylist(p);
       } finally { setDeletingPlaylist(false); }
     };
+    // Post-confirm existence recheck: the playlist may have been deleted
+    // elsewhere while the confirm was up (or deleted and recreated under
+    // the same id). A provably-absent row aborts with a toast BEFORE the
+    // backend delete instead of erroring on a missing id or deleting the
+    // wrong incarnation. playlistStillExists fails closed (unreadable
+    // list reads as exists), so this only aborts on a readable absence.
+    if (!playlistStillExists()) {
+      toast.error(new Error('This playlist was already deleted elsewhere, so it was not deleted again.'), 'Playlist deleted elsewhere');
+      return;
+    }
     setDeletingPlaylist(true);
     try {
       await deletePlaylist(p.playlistId);
@@ -1207,6 +1224,10 @@ export const PlaylistsView: React.FC<{
     if (!Array.isArray(savedAlbums)) {
       throw new Error('The albums list is invalid, so no playlists file could be saved. Reload and try again.');
     }
+    // Canonical-key set for the duplicate-slug refusal below: distinct
+    // raw spellings ('Foo', 'foo', a URL ending '/album/Foo') canonicalize
+    // to one slug and would dedupe on re-import, losing an entry.
+    const seenCanonicalAlbumSlugs = new Set<string>();
     const exportAlbumSlugs = savedAlbums.map((a, i) => {
       let slug: unknown;
       try { slug = (a as { albumSlug?: unknown } | null)?.albumSlug; } catch { slug = undefined; }
@@ -1222,10 +1243,15 @@ export const PlaylistsView: React.FC<{
       // unparseable slug is dropped (or fails) on re-import, so writing
       // it and toasting success would back up a lossy file. Refuse up
       // front, naming the entry, like the playlist/preset checks below.
-      if (typeof slug !== 'string' || parseCanonicalAlbumSlug(slug) === null) {
+      const canonicalAlbumSlug = typeof slug === 'string' ? parseCanonicalAlbumSlug(slug) : null;
+      if (canonicalAlbumSlug === null) {
         throw new Error(`Album entry #${i + 1}${label ? ` “${label}”` : ''} is invalid, so it could not be saved to a file that can be loaded back. Fix or remove it first.`);
       }
-      return slug;
+      if (seenCanonicalAlbumSlugs.has(canonicalAlbumSlug)) {
+        throw new Error(`Duplicate album slug “${canonicalAlbumSlug}”${label && label !== canonicalAlbumSlug ? ` (album entry #${i + 1} “${label}”)` : ''} could not be saved to a file that can be loaded back: albums with the same canonical slug would be deduped on load, losing one. Fix or remove it first.`);
+      }
+      seenCanonicalAlbumSlugs.add(canonicalAlbumSlug);
+      return slug as string;
     });
     // Fail closed at the import caps (reused verbatim from parsePlaylistExport):
     // writing a full library past them would produce a file the import itself
@@ -1261,6 +1287,40 @@ export const PlaylistsView: React.FC<{
     const totalPresetProperties = exportPresets.reduce((sum, preset) => sum + safePresetPropertyCount(preset), 0);
     if (totalPresetProperties > MAX_IMPORT_PRESET_PROPERTIES_TOTAL) {
       toast.error(new Error(`The presets have too many properties in total to export (${totalPresetProperties}, limit ${MAX_IMPORT_PRESET_PROPERTIES_TOTAL}): this file could not be loaded back. Remove some presets first.`), 'Could not save the playlists');
+      return;
+    }
+    // Property keys colliding after trimming (congruent with the raw-key
+    // counts above): the restore trims every key and collapses padded
+    // duplicates last-wins, so a file carrying both 'rain' and ' rain '
+    // loses all but one value on load behind a success toast. Refuse up
+    // front, naming the preset and the colliding trimmed key. Reads are
+    // guarded per preset: a malformed preset is left for the validity
+    // check below to name instead of throwing here.
+    let collidingPropertyKey: string | null = null;
+    let collidingPresetLabel: string | null = null;
+    for (let presetIndex = 0; presetIndex < exportPresets.length && collidingPropertyKey === null; presetIndex += 1) {
+      const preset = exportPresets[presetIndex];
+      try {
+        const props = (preset as { properties?: unknown } | null)?.properties;
+        if (!props || typeof props !== 'object' || Array.isArray(props)) continue;
+        const seenTrimmedKeys = new Set<string>();
+        for (const rawKey of Object.keys(props)) {
+          let trimmedKey: string;
+          try { trimmedKey = rustTrim(rawKey); } catch { continue; }
+          if (seenTrimmedKeys.has(trimmedKey)) {
+            collidingPropertyKey = trimmedKey;
+            try {
+              const presetName = (preset as { name?: unknown } | null)?.name;
+              collidingPresetLabel = typeof presetName === 'string' && rustTrim(presetName) ? rustTrim(presetName) : `#${presetIndex + 1}`;
+            } catch { collidingPresetLabel = `#${presetIndex + 1}`; }
+            break;
+          }
+          seenTrimmedKeys.add(trimmedKey);
+        }
+      } catch { /* malformed preset: validity below names it */ }
+    }
+    if (collidingPropertyKey !== null) {
+      toast.error(new Error(`Preset “${collidingPresetLabel ?? 'a preset'}” has property keys that collide after trimming (“${collidingPropertyKey}”): this file could not be loaded back without losing a value. Remove the duplicate property keys first.`), 'Could not save the playlists');
       return;
     }
     // Entry validity, not just counts: a legacy/corrupt row that fails the
@@ -1370,7 +1430,15 @@ export const PlaylistsView: React.FC<{
     }
     // Reserve the in-flight flag BEFORE the dialog await: the Export
     // button disables from it and a concurrent click re-enters nothing.
+    // Register in the SHARED playlists-busy registry for the whole
+    // dialog+write too (the importingPlaylists claim restorePreset uses
+    // when it is not already busy): the local exporting flag is invisible
+    // to the drawer's save/delete and to this view's import/save/delete
+    // guards, which all consult anyPlaylistsBusy() — an import started
+    // while the export write is in flight would otherwise race it.
     setExportingPlaylists(true);
+    const exportBusyClaimed = !isAnyPlaylistsBusy();
+    if (exportBusyClaimed) setPlaylistsBusy({ importingPlaylists: true });
     try {
       const path = await saveDialog({
         defaultPath: 'truongpaper-playlists.json',
@@ -1381,7 +1449,12 @@ export const PlaylistsView: React.FC<{
       await exportPlaylistsFile(path, contents);
       toast.success('Playlists saved to a file');
     } catch (err) { toast.error(err, 'Could not save the playlists'); }
-    finally { setExportingPlaylists(false); }
+    finally {
+      // Release the local flag first: its settle effect refocuses Export
+      // before the shared-flag settle effect below can heading-fallback.
+      setExportingPlaylists(false);
+      if (exportBusyClaimed) setPlaylistsBusy({ importingPlaylists: false });
+    }
   };
 
   /** Guarded duplicate-name check for preset restores: a non-array
@@ -1428,8 +1501,27 @@ export const PlaylistsView: React.FC<{
    *  'rollback-failed' (the preset WAS saved, but the live wallpaper could not be
    *  put back). `missingKeys` counts the excepted keys. */
   const restorePresetInner = async (preset: WallpaperPreset): Promise<{ outcome: 'restored' | 'restored-except' | 'skipped' | 'rollback-failed'; missingKeys: number; duplicateKeys: number }> => {
+    // Guarded wallpaper lookup: a non-array list (foreign seeded state)
+    // reads as "not installed" (skipped), and a null/partial/
+    // throwing-getter entry is skipped per-entry instead of throwing a
+    // TypeError out of `.find` mid-restore. Accepts either the wallpapers
+    // list itself or a state object carrying it (read inside the try).
+    const findWallpaperById = (source: unknown, wallpaperId: unknown): WallpaperItem | undefined => {
+      try {
+        const list: unknown = Array.isArray(source)
+          ? source
+          : source && typeof source === 'object'
+            ? (source as { wallpapers?: unknown }).wallpapers
+            : undefined;
+        if (!Array.isArray(list)) return undefined;
+        return list.find((w) => {
+          try { return !!w && typeof w === 'object' && (w as { wallpaperId?: unknown }).wallpaperId === wallpaperId; }
+          catch { return false; }
+        }) as WallpaperItem | undefined;
+      } catch { return undefined; }
+    };
     const state = useAppStore.getState();
-    let wallpaper = state.wallpapers.find((w) => w.wallpaperId === preset.wallpaperId);
+    let wallpaper = findWallpaperById(state, preset.wallpaperId);
     if (!wallpaper) return { outcome: 'skipped', missingKeys: 0, duplicateKeys: 0 };
     if (presetNameAlreadySaved(preset.wallpaperId, preset.name)) return { outcome: 'skipped', missingKeys: 0, duplicateKeys: 0 };
     // Flush pending debounced writes BEFORE applying the imported values:
@@ -1462,7 +1554,7 @@ export const PlaylistsView: React.FC<{
       throw new Error(`Writes for “${preset.name}” kept changing, so its restore stopped instead of hanging — try again when nothing is adjusting this wallpaper`);
     };
     await drainWritesQuiescent();
-    const refreshedWallpaper = useAppStore.getState().wallpapers.find((w) => w.wallpaperId === preset.wallpaperId);
+    const refreshedWallpaper = findWallpaperById(useAppStore.getState(), preset.wallpaperId);
     // Gone during the drain: skip as not installed rather than writing
     // from the stale snapshot taken before it.
     if (!refreshedWallpaper) return { outcome: 'skipped', missingKeys: 0, duplicateKeys: 0 };
@@ -1509,16 +1601,26 @@ export const PlaylistsView: React.FC<{
     const wallpaperUserProperties = safeUserProperties(wallpaper);
     const wallpaperProjectProperties = safeProjectProperties(wallpaper);
     for (const key of Object.keys(importedProps)) {
-      // Own-property only: an inherited member (toString, constructor, …)
-      // is not a prior value and must not pose as the rollback target.
-      const prior = Object.hasOwn(wallpaperUserProperties, key) ? wallpaperUserProperties[key] : undefined;
+      // Per-key guarded reads: a prior/default record with a throwing
+      // getter (or a throwing hasOwn trap) for THIS key reads as
+      // no-prior/no-default and counts missing, instead of throwing out
+      // of the loop and aborting the whole restore — the remaining keys
+      // still snapshot and roll back normally.
+      let prior: unknown;
+      try {
+        // Own-property only: an inherited member (toString, constructor, …)
+        // is not a prior value and must not pose as the rollback target.
+        prior = Object.hasOwn(wallpaperUserProperties, key) ? wallpaperUserProperties[key] : undefined;
+      } catch { prior = undefined; }
       // Scalar-only rollback target: a null/object/array prior (foreign
       // seeded userProperties) is not a writable property value — fall
       // through to the project-default/missing branch below instead of
       // posing as the rollback target.
       if (prior !== undefined && (typeof prior === 'string' || typeof prior === 'number' || typeof prior === 'boolean')) rollbackProps[key] = prior as string | number | boolean;
       else {
-        const fallback = (wallpaperProjectProperties[key] as { value?: unknown } | null | undefined)?.value;
+        let fallback: unknown;
+        try { fallback = (wallpaperProjectProperties[key] as { value?: unknown } | null | undefined)?.value; }
+        catch { fallback = undefined; }
         if (fallback !== undefined && ['string', 'number', 'boolean'].includes(typeof fallback)) rollbackProps[key] = fallback as string | number | boolean;
         else missingKeys += 1;
       }
@@ -1566,7 +1668,7 @@ export const PlaylistsView: React.FC<{
       typeof a === 'number' && typeof b === 'number' ? Math.fround(a) === Math.fround(b) : a === b;
     const rollback = async (): Promise<boolean> => {
       try {
-        const fresh = useAppStore.getState().wallpapers.find((w) => w.wallpaperId === preset.wallpaperId);
+        const fresh = findWallpaperById(useAppStore.getState(), preset.wallpaperId);
         const effectiveRollback: Record<string, string | number | boolean> = Object.create(null);
         for (const [k, v] of Object.entries(rollbackProps)) effectiveRollback[k] = v;
         let effectiveMissing = 0;
@@ -1612,8 +1714,11 @@ export const PlaylistsView: React.FC<{
           }
           return merged;
         };
-        const readFreshAdjustments = (): Record<string, unknown> | undefined =>
-          useAppStore.getState().wallpapers.find((w) => w.wallpaperId === preset.wallpaperId)?.adjustments as unknown as Record<string, unknown> | undefined;
+        const readFreshAdjustments = (): Record<string, unknown> | undefined => {
+          try {
+            return findWallpaperById(useAppStore.getState(), preset.wallpaperId)?.adjustments as unknown as Record<string, unknown> | undefined;
+          } catch { return undefined; }
+        };
         // Property rollback, PER KEY with drain + generation recheck each
         // round: a debounced prop write scheduled during the rollback must
         // be drained and its fresh value re-read (a during-rollback edit is
@@ -1635,7 +1740,7 @@ export const PlaylistsView: React.FC<{
             for (let attempt = 0; attempt < 25 && !quiescent; attempt += 1) {
               try { await wallpaperWrites.drain(`prop:${preset.wallpaperId}:`); }
               catch (err) { noteError(err); keyFailed = true; }
-              const freshNow = useAppStore.getState().wallpapers.find((w) => w.wallpaperId === preset.wallpaperId);
+              const freshNow = findWallpaperById(useAppStore.getState(), preset.wallpaperId);
               const freshNowUserProperties = freshNow ? safeUserProperties(freshNow) : {};
               if (freshNow && Object.hasOwn(freshNowUserProperties, propKey)) {
                 const freshValue = freshNowUserProperties[propKey];

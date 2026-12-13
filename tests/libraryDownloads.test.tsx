@@ -1187,6 +1187,52 @@ describe('DownloadCard', () => {
     expect(onDismiss).toHaveBeenCalledWith('9');
     expect(screen.queryByRole('button', { name: 'Cancel download: T' })).toBeNull();
   });
+
+  it('round-42 #96: percent clamp — over-100 and negative percents clamp the bar value and label', () => {
+    const { rerender } = render(<DownloadCard workshopId="9" title="ClampTitle" preview={null} percent={150}
+      onCancel={vi.fn()} onRetry={vi.fn()} onDismiss={vi.fn()} />);
+    let bar = screen.getByRole('progressbar', { name: 'Downloading ClampTitle' });
+    expect(bar.getAttribute('aria-valuenow')).toBe('100');
+    expect(screen.getByText('Downloading 100%')).toBeTruthy();
+    rerender(<DownloadCard workshopId="9" title="ClampTitle" preview={null} percent={-20}
+      onCancel={vi.fn()} onRetry={vi.fn()} onDismiss={vi.fn()} />);
+    bar = screen.getByRole('progressbar', { name: 'Downloading ClampTitle' });
+    expect(bar.getAttribute('aria-valuenow')).toBe('0');
+    expect(screen.getByText('Downloading 0%')).toBeTruthy();
+    // Rounding rides the clamp: 42.6 → 43 (the existing App-level pin).
+    rerender(<DownloadCard workshopId="9" title="ClampTitle" preview={null} percent={42.6}
+      onCancel={vi.fn()} onRetry={vi.fn()} onDismiss={vi.fn()} />);
+    expect(screen.getByRole('progressbar', { name: 'Downloading ClampTitle' }).getAttribute('aria-valuenow')).toBe('43');
+  });
+
+  it('round-42 #96: aria-busy — downloading card is busy, failed card is not (retry button carries its own retrying busy)', () => {
+    const { rerender } = render(<DownloadCard workshopId="9" title="BusyTitle" preview={null} percent={10}
+      onCancel={vi.fn()} onRetry={vi.fn()} onDismiss={vi.fn()} />);
+    const article = screen.getByRole('progressbar', { name: 'Downloading BusyTitle' }).closest('article')!;
+    expect(article.getAttribute('aria-busy')).toBe('true');
+    rerender(<DownloadCard workshopId="9" title="BusyTitle" preview={null} percent={10} failed error="Boom"
+      onCancel={vi.fn()} onRetry={vi.fn()} onDismiss={vi.fn()} />);
+    const failedArticle = screen.getByRole('button', { name: /^Retry download:/ }).closest('article')!;
+    expect(failedArticle.getAttribute('aria-busy')).toBe('false');
+  });
+
+  it('round-42 #96: empty-error failed card — null/empty error falls back to the generic "Download failed" meta + label', () => {
+    const { rerender } = render(<DownloadCard workshopId="9" title="EmptyErr" preview={null} percent={0} failed error={null}
+      onCancel={vi.fn()} onRetry={vi.fn()} onDismiss={vi.fn()} />);
+    // Both the progress label and the meta line fall back to the generic
+    // text when the error is empty (error || 'Download failed').
+    expect(screen.getAllByText('Download failed')).toHaveLength(2);
+    expect(screen.getByRole('img', { name: 'EmptyErr, download failed' })).toBeTruthy();
+    rerender(<DownloadCard workshopId="9" title="EmptyErr" preview={null} percent={0} failed error=""
+      onCancel={vi.fn()} onRetry={vi.fn()} onDismiss={vi.fn()} />);
+    expect(screen.getAllByText('Download failed')).toHaveLength(2);
+    // A real error still wins over the fallback (control): meta shows it,
+    // the label keeps the generic failed text.
+    rerender(<DownloadCard workshopId="9" title="EmptyErr" preview={null} percent={0} failed error="Disk full42"
+      onCancel={vi.fn()} onRetry={vi.fn()} onDismiss={vi.fn()} />);
+    expect(screen.getByText('Disk full42')).toBeTruthy();
+    expect(screen.getAllByText('Download failed')).toHaveLength(1);
+  });
 });
 
 describe('download previews', () => {

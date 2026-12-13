@@ -731,6 +731,97 @@ function hasAuthorRuleForPropertyUncached(el: Element, property: string): boolea
  *  invalidates the entry, while the per-check cost stays
  *  O(sheets × sample). */
 const authorRulePropertyCache = new WeakMap<Element, Map<string, { signature: string; value: boolean }>>();
+/** @media/@supports condition text of a rule, mirroring the uncached
+ *  scan's conditionTextOf/mediaTextOf extraction (conditionText, then
+ *  condition, then mediaText / media.mediaText / media[0]). */
+const authorRuleConditionTextOf = (rec: Record<string, unknown>): string | null => {
+  try {
+    const ct = rec.conditionText;
+    if (typeof ct === 'string' && ct.trim()) return ct;
+  } catch { /* keep looking */ }
+  try {
+    const c = rec.condition;
+    if (typeof c === 'string' && c.trim()) return c;
+  } catch { /* keep looking */ }
+  try {
+    const direct = rec.mediaText;
+    if (typeof direct === 'string' && direct.trim()) return direct;
+  } catch { /* keep looking */ }
+  try {
+    const media = rec.media;
+    if (typeof media === 'string' && media.trim()) return media;
+    if (media && typeof media === 'object') {
+      const mt = (media as { mediaText?: unknown }).mediaText;
+      if (typeof mt === 'string' && mt.trim()) return mt;
+      try {
+        const first = (media as Record<number, unknown>)[0];
+        if (typeof first === 'string' && first.trim()) return first;
+      } catch { /* no indexed media */ }
+    }
+  } catch { /* no media condition */ }
+  return null;
+};
+/** Minimal media evaluator for the signature snapshot in environments
+ *  without matchMedia (jsdom) — mirrors the uncached scan's simple
+ *  evaluator: comma = OR, media type, min/max width/height and
+ *  orientation; unknown features stay permissive. */
+const authorRuleSimpleMediaMatches = (text: string): boolean => {
+  const px = (raw: string): number | null => {
+    const m = raw.trim().toLowerCase().match(/^([+-]?[\d.]+)(px|em|rem)?$/);
+    if (!m) return null;
+    const n = Number.parseFloat(m[1]);
+    return m[2] && m[2] !== 'px' ? n * 16 : n;
+  };
+  return text.split(',').some((part) => {
+    let t = part.trim().toLowerCase();
+    if (!t) return true;
+    let negate = false;
+    if (t.startsWith('not ')) { negate = true; t = t.slice(4).trim(); }
+    if (t.startsWith('only ')) t = t.slice(5).trim();
+    let result = true;
+    const typeMatch = t.match(/^(screen|print|all|speech)\b/);
+    if (typeMatch && (typeMatch[1] === 'print' || typeMatch[1] === 'speech')) result = false;
+    if (result) {
+      for (const m of t.matchAll(/\(([^)]*)\)/g)) {
+        const inner = (m[1] ?? '').trim();
+        const colon = inner.indexOf(':');
+        if (colon < 0) continue;
+        const feature = inner.slice(0, colon).trim();
+        const val = inner.slice(colon + 1).trim();
+        const w = typeof window !== 'undefined' ? window.innerWidth : 0;
+        const h = typeof window !== 'undefined' ? window.innerHeight : 0;
+        if (feature === 'min-width') { const n = px(val); if (n !== null && !(w >= n)) result = false; }
+        else if (feature === 'max-width') { const n = px(val); if (n !== null && !(w <= n)) result = false; }
+        else if (feature === 'width') { const n = px(val); if (n !== null && !(w === n)) result = false; }
+        else if (feature === 'min-height') { const n = px(val); if (n !== null && !(h >= n)) result = false; }
+        else if (feature === 'max-height') { const n = px(val); if (n !== null && !(h <= n)) result = false; }
+        else if (feature === 'height') { const n = px(val); if (n !== null && !(h === n)) result = false; }
+        else if (feature === 'orientation') {
+          if (val === 'portrait' && !(h >= w)) result = false;
+          if (val === 'landscape' && !(w > h)) result = false;
+        }
+      }
+    }
+    return negate ? !result : result;
+  });
+};
+/** Media-match snapshot for the signature cache key: matchMedia when
+ *  available (mirroring the uncached scan), else the simple evaluator
+ *  over the current viewport — a breakpoint flip changes this bit and
+ *  invalidates the cached verdict even though no rule text changed. */
+const authorRuleMediaMatches = (cond: string | null): boolean => {
+  if (cond === null) return true;
+  const text = cond.trim();
+  if (!text) return true;
+  try {
+    const mm = (typeof window !== 'undefined' ? (window as { matchMedia?: unknown }).matchMedia : undefined);
+    if (typeof mm === 'function') {
+      const r = (mm as (q: string) => { matches?: unknown }).call(window, text);
+      if (r && typeof r.matches === 'boolean') return r.matches;
+    }
+  } catch { /* fall through to the simple evaluator */ }
+  return authorRuleSimpleMediaMatches(text);
+};
 function authorRuleSignature(el: Element): string {
   const parts: string[] = [];
   // Small string hash (sampled rule content below): catches a rule whose
@@ -758,13 +849,35 @@ function authorRuleSignature(el: Element): string {
       if (budget.left <= 0) return '~';
       budget.left -= 1;
       if (!rule || typeof rule !== 'object') return '~';
-      const rec = rule as { selectorText?: unknown; style?: { cssText?: unknown } | null };
+      const rec = rule as {
+        selectorText?: unknown; style?: { cssText?: unknown } | null;
+        type?: unknown; cssText?: unknown;
+        conditionText?: unknown; condition?: unknown; mediaText?: unknown; media?: unknown;
+      };
       const selector = typeof rec.selectorText === 'string' ? hashSample(rec.selectorText) : '-';
       let cssText = '-';
       try {
         const rawCss: unknown = rec.style?.cssText;
         cssText = typeof rawCss === 'string' ? hashSample(rawCss) : '-';
       } catch { cssText = '?'; }
+      // @media/@supports condition text: a same-length edit to the
+      // condition (a breakpoint moved, a supports declaration swapped)
+      // changes the verdict without touching selector/style/rules, so
+      // hash it into the signature. For @media rules also fold in the
+      // CURRENT mediaMatches bit: crossing a breakpoint flips it and
+      // must invalidate the cached verdict even though the text is
+      // unchanged. @supports conditions are viewport-independent, so
+      // only their text is hashed.
+      let conditionPart = '';
+      try {
+        const cond = authorRuleConditionTextOf(rec as Record<string, unknown>);
+        if (cond !== null) {
+          const ruleCssText = typeof rec.cssText === 'string' ? rec.cssText : '';
+          const isSupports = rec.type === 12 || ruleCssText.startsWith('@supports');
+          conditionPart = `@${hashSample(cond)}`;
+          if (!isSupports) conditionPart += `:${authorRuleMediaMatches(cond) ? 1 : 0}`;
+        }
+      } catch { conditionPart = '@?'; }
       let children = '';
       if (depth < 2) {
         try {
@@ -779,7 +892,7 @@ function authorRuleSignature(el: Element): string {
           }
         } catch { children += '>?'; }
       }
-      return `${selector}/${cssText}${children}`;
+      return `${selector}/${cssText}${conditionPart}${children}`;
     } catch { return '?'; }
   };
   const sampleRuleList = (rules: { length: number; item?: unknown } | unknown, depth: number, budget: { left: number }): string => {
@@ -843,6 +956,16 @@ function authorRuleSignature(el: Element): string {
 function hasAuthorRuleForProperty(el: Element, property: string): boolean {
   let signature = '';
   try { signature = authorRuleSignature(el); } catch { signature = ''; }
+  // The cached verdict key also carries a mediaMatches/viewport
+  // snapshot: the signature above folds in each sampled @media rule's
+  // current match bit, and the viewport dimensions cover any
+  // unsampled @media rule — a breakpoint flip in either changes the
+  // key and forces a rescan instead of serving the stale verdict.
+  try {
+    const vw = typeof window !== 'undefined' ? window.innerWidth : undefined;
+    const vh = typeof window !== 'undefined' ? window.innerHeight : undefined;
+    signature += `|viewport:${vw}x${vh}`;
+  } catch { signature += '|viewport:?'; }
   try {
     const hit = authorRulePropertyCache.get(el)?.get(property);
     if (hit && hit.signature === signature) return hit.value;
@@ -1454,7 +1577,7 @@ function topmostModalDialogElementFromStack(): Element | null {
       const at = scope.token ? order.indexOf(scope.token) : -1;
       if (at > bestAt) { bestAt = at; best = scope; }
     }
-    return best?.dialogRef.current ?? null;
+    return best ? safeDialogRefElement(best.dialogRef) : null;
   } catch { return null; }
 }
 
@@ -2701,9 +2824,19 @@ let lastFocusOutsideDialog: HTMLElement | null = null;
 let focusOutsideTrackerInstalled = false;
 function ensureFocusOutsideTracker(): void {
   if (focusOutsideTrackerInstalled || typeof document === 'undefined' || typeof document.addEventListener !== 'function') return;
-  focusOutsideTrackerInstalled = true;
   document.addEventListener('focusin', (event) => {
     try {
+      // Clear a disconnected stored opener at tracker events: it can
+      // never be a restore target again, and keeping it would let a
+      // later reconnect of the same node resurrect it as a stale
+      // fallback. (An inside-dialog focusin returns below without
+      // storing — the clear must happen before that early return.)
+      const stored = lastFocusOutsideDialog;
+      if (stored) {
+        let storedConnected = false;
+        try { storedConnected = stored.isConnected; } catch { storedConnected = false; }
+        if (!storedConnected) lastFocusOutsideDialog = null;
+      }
       const target = event.target;
       if (!(target instanceof Element)) return;
       // Store the DEEP element, not the retargeted host: for focus inside a
@@ -2738,6 +2871,10 @@ function ensureFocusOutsideTracker(): void {
       lastFocusOutsideDialog = el;
     } catch { /* tracking is best-effort */ }
   }, true);
+  // Mark installed only AFTER addEventListener succeeds: a throwing
+  // registration must stay retryable on the next modal mount instead
+  // of latching installed=true with no listener behind it.
+  focusOutsideTrackerInstalled = true;
 }
 try { ensureFocusOutsideTracker(); } catch { /* tracker installs lazily on first modal mount */ }
 /** The tracked pre-mount opener when it is usable as a restore fallback for
@@ -2746,9 +2883,16 @@ function focusOutsideDialogFallback(dialog: Element | null): HTMLElement | null 
   const candidate = lastFocusOutsideDialog;
   if (!candidate) return null;
   try {
-    if (!candidate.isConnected || candidate === document.body || candidate === document.documentElement) return null;
+    // Clear a disconnected candidate on read: it can never restore,
+    // and clearing stops a later reconnect of the same node from
+    // resurrecting it as a stale fallback for a future modal.
+    if (!candidate.isConnected) { lastFocusOutsideDialog = null; return null; }
+    if (candidate === document.body || candidate === document.documentElement) return null;
     if (dialog && composedContains(dialog, candidate)) return null;
-  } catch { return null; }
+  } catch {
+    try { if (!candidate.isConnected) lastFocusOutsideDialog = null; } catch { /* keep */ }
+    return null;
+  }
   return candidate;
 }
 
@@ -2820,7 +2964,7 @@ export function useModalFocus(
     try {
       ensureFocusOutsideTracker();
       const el = deepActiveElement(document) as HTMLElement | null;
-      const dialog = dialogRef.current;
+      const dialog = safeDialogRefElement(dialogRef);
       const insideOwn = !!el && !!dialog && composedContains(dialog, el);
       if (insideOwn) {
         // Never record an inside-dialog element as `previous` — not even
@@ -2873,7 +3017,7 @@ export function useModalFocus(
     // autoFocus already inside this dialog is not a restore target —
     // substitute the tracked pre-mount opener chain instead.
     try {
-      const dialogNow = dialogRef.current;
+      const dialogNow = safeDialogRefElement(dialogRef);
       if (previous && dialogNow && composedContains(dialogNow, previous)) {
         previous = focusOutsideDialogFallback(dialogNow);
       }
@@ -2912,7 +3056,7 @@ export function useModalFocus(
     openModalScopes.push(scopeRecord);
     const onScopeFocusIn = (event: FocusEvent) => {
       const target = event.target;
-      const dialog = dialogRef.current;
+      const dialog = safeDialogRefElement(dialogRef);
       // Store the DEEP target: for focus inside a shadow tree the event
       // target is retargeted to the shadow HOST, and recording the host as
       // lastFocused made a later restore focus the host instead of the
@@ -2933,7 +3077,7 @@ export function useModalFocus(
         // unmount then dropped focus to <body>.
         for (const other of openModalScopes) {
           if (other === scopeRecord) continue;
-          const otherDialog = other.dialogRef.current;
+          const otherDialog = safeDialogRefElement(other.dialogRef);
           if (otherDialog && otherDialog !== dialog
             && composedContains(dialog, otherDialog) && composedContains(otherDialog, deepTarget)) return;
         }
@@ -2947,7 +3091,10 @@ export function useModalFocus(
     // leaked the scope record + escape token pushed above (cleanup never
     // returned) and left an untrapped modal. Degrade to [] instead.
     const focusable = (): HTMLElement[] => {
-      try { return dialogRef.current ? tabbableIn(dialogRef.current) : []; } catch { return []; }
+      try {
+        const dialogEl = safeDialogRefElement(dialogRef);
+        return dialogEl ? tabbableIn(dialogEl) : [];
+      } catch { return []; }
     };
     // Guarded read: a throwing initialFocusRef getter must not abort
     // this passive effect between the scope push above and the keydown
@@ -3047,7 +3194,8 @@ export function useModalFocus(
       // Ctrl/Meta/Alt+Tab are browser/OS tab switching, not dialog
       // navigation: never trap (or preventDefault) them. Shift+Tab is
       // reverse navigation and stays trapped below.
-      if (event.key !== 'Tab' || !dialogRef.current || event.ctrlKey || event.metaKey || event.altKey) return;
+      const dialogForTab = safeDialogRefElement(dialogRef);
+      if (event.key !== 'Tab' || !dialogForTab || event.ctrlKey || event.metaKey || event.altKey) return;
       // Late-attach rescan at the trap entry point: an iframe inside a
       // shadow tree attached AFTER the last scan (async custom-element
       // upgrade — no childList mutation crosses the shadow boundary for
@@ -3070,7 +3218,7 @@ export function useModalFocus(
           if (openModalScopes.some((scope) => scope.token === order[i])) { nearestModalToken = order[i]; break; }
         }
         if (nearestModalToken !== liveLayer()) return;
-        const dialogNow = dialogRef.current;
+        const dialogNow = dialogForTab;
         const directItems = focusable();
         const directActive = deepActiveElement(document) as HTMLElement | null;
         const activeOutside = !directActive
@@ -3085,7 +3233,7 @@ export function useModalFocus(
         return;
       }
       const items = focusable();
-      const dialog = dialogRef.current;
+      const dialog = dialogForTab;
       if (iframeElement) {
         // Tab pressed INSIDE an embedded document: internal focusables keep
         // their own tab order until the first/last one, where the trap takes
@@ -3588,7 +3736,7 @@ export function useModalFocus(
       });
     };
     const scanIframes = () => {
-      const root = dialogRef.current;
+      const root = safeDialogRefElement(dialogRef);
       if (!root) return;
       // Flat-tree discovery: iframes inside shadow trees (or slotted) are found too,
       // not just light-DOM descendants.
@@ -3678,11 +3826,12 @@ export function useModalFocus(
     // record and document listeners. A throwing dialogRef read or a
     // foreign MutationObserver degrades to no dialog-root observer.
     try {
-      if (typeof MutationObserver !== 'undefined' && dialogRef.current) {
+      const dialogRootForObserver = safeDialogRefElement(dialogRef);
+      if (typeof MutationObserver !== 'undefined' && dialogRootForObserver) {
         iframeObserver = new MutationObserver((mutations) => {
           if (mutationAddsIframeOrPopover(mutations) || mutationRemovesIframeOrPopover(mutations)) scanIframes();
         });
-        iframeObserver.observe(dialogRef.current, { childList: true, subtree: true, attributes: true, attributeFilter: ['popover', 'popovertarget'] });
+        iframeObserver.observe(dialogRootForObserver, { childList: true, subtree: true, attributes: true, attributeFilter: ['popover', 'popovertarget'] });
       }
     } catch { iframeObserver = null; }
     // Document-level trigger: a body-portaled popover (moved to <body>)
@@ -3697,8 +3846,9 @@ export function useModalFocus(
     let documentPopoverObserver: MutationObserver | null = null;
     if (typeof MutationObserver !== 'undefined') {
       try {
-        const docRoot: Node | null = dialogRef.current?.ownerDocument?.body
-          ?? dialogRef.current?.ownerDocument?.documentElement
+        const dialogForDocRoot = safeDialogRefElement(dialogRef);
+        const docRoot: Node | null = dialogForDocRoot?.ownerDocument?.body
+          ?? dialogForDocRoot?.ownerDocument?.documentElement
           ?? (typeof document !== 'undefined' ? document.body ?? document.documentElement : null);
         if (docRoot) {
           documentPopoverObserver = new MutationObserver((mutations) => {
@@ -3729,7 +3879,8 @@ export function useModalFocus(
       // upgrade) must be discovered before this focusin is judged
       // against the frame set.
       try { if (isTopEscapeLayer(liveLayer())) scanIframes(); } catch { /* rescan is best-effort */ }
-      if (!isTopEscapeLayer(liveLayer()) || !dialogRef.current) return;
+      const boundaryDialog = safeDialogRefElement(dialogRef);
+      if (!isTopEscapeLayer(liveLayer()) || !boundaryDialog) return;
       const target = event.target as HTMLElement | null;
       if (!target) return;
       // The retargeted focusin target is the shadow HOST for a
@@ -3807,7 +3958,7 @@ export function useModalFocus(
       // target (host inside, deep element in the shadow tree) is INSIDE
       // the dialog in flat-tree terms — light-DOM contains false-positived
       // those as frame exits and rescued focus away from legitimate stops.
-      if (dialogRef.current && composedContains(dialogRef.current, target)) {
+      if (composedContains(boundaryDialog, target)) {
         enteredInaccessibleFrame = null;
         return;
       }
@@ -3865,7 +4016,7 @@ export function useModalFocus(
         // position (virtual inclusion, like the iframe-exit path above) —
         // document position misorders positive-tabindex items.
         try {
-          const virtualItems = tabbableIn(dialogRef.current, frame);
+          const virtualItems = tabbableIn(boundaryDialog, frame);
           const virtAt = virtualItems.indexOf(frame);
           if (virtAt >= 0) {
             rescue = backward
@@ -3906,7 +4057,7 @@ export function useModalFocus(
         // trap, so land on the dialog container itself when it is
         // programmatically focusable, else its first programmatically
         // focusable (-1) descendant — the initial-focus path's fallback.
-        const dialogEl = dialogRef.current;
+        const dialogEl = safeDialogRefElement(dialogRef);
         const fallbackCandidates: HTMLElement[] = [];
         try {
           if (dialogEl && isProgrammaticallyFocusable(dialogEl)) fallbackCandidates.push(dialogEl);
@@ -3981,7 +4132,7 @@ export function useModalFocus(
           if (at > topIndex) { topIndex = at; topRemaining = scope; }
         }
         const prev = previous;
-        const topDialog = topRemaining?.dialogRef.current ?? null;
+        const topDialog = topRemaining ? safeDialogRefElement(topRemaining.dialogRef) : null;
         // Focusable revalidation (R25, widened): connected+contained alone
         // passed for a target disabled/inert/hidden since mount — its
         // focus() silently no-ops and the fallback below never ran. But

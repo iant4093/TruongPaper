@@ -559,10 +559,17 @@ export const PhotosApiView: React.FC = () => {
           // Merge result in BACKEND order (addedAt, slug code-unit): newly
           // appended albums must slot into place and existing entries
           // reorder accordingly, not sit after them until the next reload.
-          const merged = [...state.savedAlbums, ...list.filter((a) => {
+          // Add each accepted canonical key to `have` as it is accepted, so
+          // canonically-equal snapshot rows (same slug, different spelling)
+          // dedupe against each other, not only against the store rows.
+          const accepted: SavedAlbum[] = [];
+          for (const a of list) {
             const key = canonicalAlbumSlugKey(a.albumSlug);
-            return !have.has(key) && !tombstoned.has(key);
-          })];
+            if (have.has(key) || tombstoned.has(key)) continue;
+            have.add(key);
+            accepted.push(a);
+          }
+          const merged = [...state.savedAlbums, ...accepted];
           merged.sort(compareSavedAlbums);
           return { savedAlbums: merged };
         });
@@ -717,8 +724,18 @@ export const PhotosApiView: React.FC = () => {
     // stale leftover of a source it has since switched away from, and
     // surfacing it would present another display's old photo as this
     // display's current one (Hide would blacklist it).
+    // hasOwn-guarded resolved photo: `currentWallpaperForMonitor` indexes
+    // `currentPhotoByMonitor` directly, so a monitor id that collides with
+    // an Object.prototype member ('__proto__', 'toString', …) would resolve
+    // to an inherited non-photo. Accept its photo only when the OWN entry
+    // for that monitor exists (via ownCurrentPhotoFor, the hasOwn helper).
+    const guardedResolvedPhotoFor = (m: MonitorInfo): PhotoItem | null => {
+      const resolved = currentWallpaperForMonitor(m, wallpapers, photoStatus).photo ?? null;
+      if (!resolved) return null;
+      return ownCurrentPhotoFor(m.monitorId) ? resolved : null;
+    };
     const partnerPhotos = (partners: MonitorInfo[]): Array<PhotoItem | null> => partners.flatMap((partner) => [
-      currentWallpaperForMonitor(partner, wallpapers, photoStatus).photo ?? null,
+      guardedResolvedPhotoFor(partner),
       isPhotoSource(partner) && !drawnIsNonPhoto(partner) ? ownCurrentPhotoFor(partner.monitorId) : null,
     ]);
     const others = monitors.filter((m) => m.monitorId !== activeMonitor.monitorId);
@@ -784,7 +801,7 @@ export const PhotosApiView: React.FC = () => {
     // presented as current after the source switched away from photos.
     if (drawnIsNonPhoto(spanSource)) return null;
     const spanRoutedPhoto = latestPhoto([
-      currentWallpaperForMonitor(spanSource, wallpapers, photoStatus).photo ?? null,
+      guardedResolvedPhotoFor(spanSource),
       isPhotoSource(spanSource) ? ownCurrentPhotoFor(spanSource.monitorId) : null,
       ...partnerPhotos(others.filter((m) => m.monitorId !== spanSource.monitorId && sourceKey(m.activeSource) === sourceKey(spanSource.activeSource))),
     ]);

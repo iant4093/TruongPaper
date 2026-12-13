@@ -2035,10 +2035,16 @@ async fn refill_queue_limited<T: PhotoTransport>(
         max_downloads,
         cached_photos_for_floor(db, filter),
     );
+    // Canonical-dedupe the slugs (mirror of the deck path): distinct
+    // spellings of one album canonicalize to the same slug, and fetching
+    // it twice per refill burns limiter budget for duplicate pages.
+    // First occurrence wins, order preserved.
+    let mut seen_slugs: HashSet<String> = HashSet::new();
     let slugs: Vec<String> = filter
         .album_slugs
         .iter()
         .filter_map(|s| parse_album_slug(s))
+        .filter(|s| seen_slugs.insert(s.clone()))
         .collect();
 
     let photos_dir = app_data_dir.join("wallpapers").join("photos");

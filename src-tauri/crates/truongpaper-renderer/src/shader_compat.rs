@@ -585,7 +585,7 @@ fn join_wrapped_const_decls(body: &str) -> String {
 /// Applies every source-level fix to an include-expanded shader body.
 pub fn fixup_hlsl_source(body: &str) -> String {
     let uniforms: HashSet<String> = uniform_names(body);
-    let mut widths = vector_widths(body);
+    let (mut widths, elem_widths) = vector_and_indexed_widths(body);
     // Comment-stripped body for the initial declaration scans (both
     // `//` and `/* */`, string-aware): declarations inside block
     // comments previously counted as code.
@@ -601,6 +601,12 @@ pub fn fixup_hlsl_source(body: &str) -> String {
     // `vec2 d = getS();` splats through `vec2(getS())`.
     for name in scalar_returning_fn_names(&comment_stripped_body) {
         widths.entry(name).or_insert(1);
+    }
+    // Vector-returning declared functions record their return width the
+    // same way, so a wider call result truncates at its call site
+    // (`vec2 d = getWide();` -> `getWide().xy`).
+    for (name, w) in vector_returning_fn_widths(&comment_stripped_body) {
+        widths.entry(name).or_insert(w);
     }
     let mut bools: HashSet<String> = re!(r"\bbool\s+(\w+)")
         .captures_iter(&comment_stripped_body)
@@ -775,6 +781,14 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                                 // inheritance: following bare continuators
                                 // take THIS type, not bool (and the type
                                 // token itself is never a bool name).
+                                inherited_bool = false;
+                            } else if rest.split_whitespace().count() >= 2 {
+                                // Custom-typed parameter (`S b`): the type
+                                // token is not a bool continuator name, and
+                                // later continuators inherit the custom
+                                // type — never bool. Reset the inheritance
+                                // instead of recording `S` (and everything
+                                // after it) as bool.
                                 inherited_bool = false;
                             } else if inherited_bool {
                                 let name = clean_bool_name(first);
@@ -1099,6 +1113,13 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                                         inherited = Some(first_tok);
                                     }
                                 }
+                            } else if rest.split_whitespace().count() >= 2 {
+                                // Custom-typed parameter (`float f(vec3 a,
+                                // S b, c)`): `S` is a type token, not a
+                                // `vec3` continuator, and `c` inherits the
+                                // custom type (unrecorded here) — reset
+                                // instead of recording `S`/`c` at `vec3`.
+                                inherited = None;
                             } else if let Some(ty) = inherited {
                                 // Typeless continuation (`float f(vec3 a, b)`):
                                 // `b` inherits `vec3`. A call argument list
@@ -1407,7 +1428,17 @@ pub fn fixup_hlsl_source(body: &str) -> String {
         }
         // Struct-typed variables from statement segments (`S s;`,
         // `struct S a, b;` — continuators inherit the struct type).
+        // Segments starting inside a struct body are FIELD declarations
+        // (`struct S { T field; }` recorded `field` as a `T` variable),
+        // not variables — excluded like every other scan here.
+        let mut sv_seg_offset = 0usize;
         for segment in struct_joined.split([';', '{', '}']) {
+            let seg_start = sv_seg_offset;
+            sv_seg_offset += segment.len() + 1;
+            let first_pos = seg_start + (segment.len() - segment.trim_start().len());
+            if in_struct_body(first_pos, &struct_body_ranges) {
+                continue;
+            }
             let rest = strip_q(strip_braceless_prefix(segment));
             let rest = rest.trim();
             let Some((first, after_first)) = rest.split_once(char::is_whitespace) else {
@@ -1518,6 +1549,10 @@ pub fn fixup_hlsl_source(body: &str) -> String {
             .cloned()
             .chain(bools.iter().cloned())
             .collect();
+        // Names with at least one non-const declaration (filled by the
+        // scans below): the final subtraction removes a name only when
+        // ALL its declarations are const.
+        let mut nonconst_declared: HashSet<String> = HashSet::new();
         // Comment-stripped body (like every other scan feeding
         // `const_pairs` below): a commented `mat3`/`const` declaration
         // must not register its names as declared (non-constant)
@@ -1644,6 +1679,7 @@ pub fn fixup_hlsl_source(body: &str) -> String {
             let joined_nc: String = comment_stripped_body.clone();
             for segment in joined_nc.split([';', '{', '}']) {
                 let mut rest = strip_braceless_prefix(segment).trim();
+                let mut seg_const = false;
                 loop {
                     // `layout(…)` prefixes between qualifiers are skipped
                     // (`layout(location = 0) in S s;`) so the type token
@@ -1669,6 +1705,9 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                             | "inout"
                     ) && rest.len() > first.len()
                     {
+                        if first == "const" {
+                            seg_const = true;
+                        }
                         rest = rest[first.len()..].trim_start();
                     } else {
                         break;
@@ -1688,12 +1727,43 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                                 .chars()
                                 .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
                         {
+                            if !seg_const {
+                                nonconst_declared.insert(name.clone());
+                            }
+                            if !seg_const {
+                                nonconst_declared.insert(name.clone());
+                            }
                             declared_names.insert(name);
                         }
                     }
                     continue;
                 }
                 if !is_nc_type(ty) && !is_custom_type(ty) {
+                    // Builtin-typed declarations (`float k = ...`) are not
+                    // recorded in `declared_names` by this scan, but a
+                    // non-const one must still defeat the all-const
+                    // subtraction below when the same name is `const`
+                    // with a constant initializer in another scope.
+                    if !seg_const && is_known_type_token(ty) {
+                        let nc_parts = split_top_level(declarators.trim());
+                        let fn_like = nc_parts.first().is_some_and(|d| {
+                            let p = d.find('(');
+                            let e = d.find('=');
+                            p.is_some_and(|pp| e.is_none_or(|ee| pp < ee))
+                        });
+                        if !fn_like {
+                            for declarator in nc_parts {
+                                let name = clean_nc_name(declarator);
+                                if !name.is_empty()
+                                    && name
+                                        .chars()
+                                        .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+                                {
+                                    nonconst_declared.insert(name);
+                                }
+                            }
+                        }
+                    }
                     continue;
                 }
                 let parts = split_top_level(declarators.trim());
@@ -1725,6 +1795,7 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                     if let Some(close) = body_paren_matches.get(i).copied().flatten() {
                         let inner = &comment_stripped_body[i + 1..close];
                         let mut inherited: Option<&str> = None;
+                        let mut inherited_const = false;
                         // Declarator-aware position tracking: a bare
                         // identifier segment AFTER a complete declarator
                         // in this list is a grouped continuator name, not
@@ -1736,8 +1807,10 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                             for (clause_idx, clause) in segment.split(';').enumerate() {
                                 if clause_idx > 0 {
                                     inherited = None;
+                                    inherited_const = false;
                                     declarator_seen = false;
                                 }
+                                let mut clause_const = false;
                                 let mut rest = clause.trim();
                                 loop {
                                     if let Some(after) = skip_layout_prefix(rest) {
@@ -1758,6 +1831,9 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                                             | "lowp"
                                     ) && rest.len() > first.len()
                                     {
+                                        if first == "const" {
+                                            clause_const = true;
+                                        }
                                         rest = rest[first.len()..].trim_start();
                                     } else {
                                         break;
@@ -1773,6 +1849,7 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                                     // declared name (second token after
                                     // the keyword is the type name).
                                     inherited = Some(first);
+                                    inherited_const = clause_const;
                                     let _type_name = toks.next();
                                     if let Some(name_tok) = toks.next() {
                                         let name = clean_nc_name(name_tok);
@@ -1781,6 +1858,9 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                                                 .chars()
                                                 .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
                                         {
+                                            if !clause_const {
+                                                nonconst_declared.insert(name.clone());
+                                            }
                                             declared_names.insert(name);
                                         }
                                     }
@@ -1803,10 +1883,17 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                                             .chars()
                                             .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
                                     {
+                                        if !inherited_const {
+                                            nonconst_declared.insert(name.clone());
+                                        }
                                         declared_names.insert(name);
                                     }
-                                } else if is_nc_type(first) || is_custom_type(first) {
+                                } else if is_nc_type(first)
+                                    || is_custom_type(first)
+                                    || is_known_type_token(first)
+                                {
                                     inherited = Some(first);
+                                    inherited_const = clause_const;
                                     if let Some(name_tok) = toks.next() {
                                         let name = clean_nc_name(name_tok);
                                         if !name.is_empty()
@@ -1814,6 +1901,9 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                                                 .chars()
                                                 .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
                                         {
+                                            if !clause_const {
+                                                nonconst_declared.insert(name.clone());
+                                            }
                                             declared_names.insert(name);
                                         }
                                     }
@@ -1826,6 +1916,9 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                                             .chars()
                                             .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
                                     {
+                                        if !inherited_const {
+                                            nonconst_declared.insert(name.clone());
+                                        }
                                         declared_names.insert(name);
                                     }
                                     declarator_seen = true;
@@ -1893,9 +1986,13 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                 break;
             }
         }
+        // Subtract a name only when ALL its declarations are const:
+        // a name also declared non-const anywhere (a shadowing local
+        // in another scope) stays non-constant even when one scope's
+        // `const` initializer is constant.
         declared_names
-            .difference(&constant_names)
-            .cloned()
+            .into_iter()
+            .filter(|n| nonconst_declared.contains(n) || !constant_names.contains(n))
             .collect()
     };
     // A `main` local in any declarator position of a declaration
@@ -2223,7 +2320,10 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                 // (`;`, a stray `{`, a longer segment) proves the lone
                 // type token was not a header after all.
                 let (ret_bool, ret_conv) = pending_header_ret.unwrap();
-                let tail_start = masked_line.rfind([';', '{', '}']).map_or(0, |at| at + 1);
+                // Tail boundaries are `;`/`}` only: a `{` completing the
+                // header on this line (`f(int a) {`) must stay in the
+                // tail or the name/`(` completion never matches.
+                let tail_start = masked_line.rfind([';', '}']).map_or(0, |at| at + 1);
                 let tail_raw = &masked_line[tail_start..];
                 let tail = tail_raw.trim_start();
                 let tail_off = tail_start + (tail_raw.len() - tail.len());
@@ -2971,6 +3071,7 @@ pub fn fixup_hlsl_source(body: &str) -> String {
             l = convert_vector_statement_typed(
                 &l,
                 &widths,
+                &elem_widths,
                 &decl_types,
                 &struct_fields,
                 &struct_var_types,
@@ -3073,9 +3174,98 @@ fn decl_indexed_width(ty: &str) -> usize {
         .unwrap_or_else(|| type_width(ty))
 }
 
+/// Whether `ty` is a matrix type spelling (`matCxR`/`imatCxR`/… squares
+/// included, and the HLSL `floatCxR`/`intCxR`/`uintCxR`/`boolCxR` forms).
+/// `parse_matrix_dims` alone also reads plain vectors (`float3` -> (3, 3)),
+/// so matrix-ness needs the explicit matrix prefix / `x` separator.
+fn is_matrix_spelling(ty: &str) -> bool {
+    for prefix in ["mat", "imat", "umat", "bmat"] {
+        if ty.starts_with(prefix) {
+            return true;
+        }
+    }
+    for prefix in ["float", "int", "uint", "bool"] {
+        if let Some(rest) = ty.strip_prefix(prefix) {
+            if rest.contains('x') {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Width one index into a `ty` declarator carries: a plain vector's
+/// component is a scalar (1), an array element keeps the element type
+/// width, and a matrix column is `vec{rows}` — while an array OF
+/// matrices indexes to a whole matrix (0 = no vector width, never
+/// truncate). `is_array` is the declarator's own bracket, not the type's.
+fn indexed_elem_width(ty: &str, is_array: bool) -> usize {
+    if is_matrix_spelling(ty) {
+        if is_array {
+            0
+        } else {
+            crate::shader_preprocessor::parse_matrix_dims(ty)
+                .map(|(_, rows)| rows)
+                .unwrap_or(1)
+        }
+    } else if is_array {
+        decl_indexed_width(ty)
+    } else {
+        1
+    }
+}
+
+/// Whether `ty` is a known builtin scalar/vector/matrix type token,
+/// including the non-square matrix spellings (`mat2x4`, `float3x2`,
+/// `int2x2`, …) the explicit lists in the width scans missed.
+fn is_known_type_token(ty: &str) -> bool {
+    crate::shader_preprocessor::parse_matrix_dims(ty).is_some()
+        || matches!(
+            ty,
+            "float"
+                | "int"
+                | "uint"
+                | "bool"
+                | "void"
+                | "vec2"
+                | "vec3"
+                | "vec4"
+                | "ivec2"
+                | "ivec3"
+                | "ivec4"
+                | "uvec2"
+                | "uvec3"
+                | "uvec4"
+                | "bvec2"
+                | "bvec3"
+                | "bvec4"
+                | "bool2"
+                | "bool3"
+                | "bool4"
+                | "float2"
+                | "float3"
+                | "float4"
+                | "int2"
+                | "int3"
+                | "int4"
+                | "uint2"
+                | "uint3"
+                | "uint4"
+        )
+}
+
 /// Width of every vector variable declared in the shader; names declared with two different
 /// widths (shadowing) are left out.
 fn vector_widths(body: &str) -> HashMap<String, usize> {
+    vector_and_indexed_widths(body).0
+}
+
+/// [`vector_widths`] plus the per-name width ONE index into the declared
+/// variable carries (see [`indexed_elem_width`]): plain vectors index to a
+/// scalar, arrays to their element width, matrices to a column. The
+/// truncation passes need both maps — `widths` alone cannot tell a plain
+/// `vec4 v` (`v[i]` is a float) from a `vec4 arr[4]` (`arr[i]` is a vec4).
+fn vector_and_indexed_widths(body: &str) -> (HashMap<String, usize>, HashMap<String, usize>) {
     // Every scan in this fn runs on the comment-stripped body: a
     // commented declaration (`// vec2 v;` cancelling a real `vec4 v;`
     // as an ambiguous width, a `/* … */` parameter list) is not code.
@@ -3112,9 +3302,10 @@ fn vector_widths(body: &str) -> HashMap<String, usize> {
     };
     let in_struct_body = |pos: usize| struct_body_ranges.iter().any(|&(a, b)| pos >= a && pos < b);
     let decl = re!(
-        r"(?m)^\s*(?:(?:layout\s*\([^)]*\)\s*)?(?:varying|uniform|in|out|attribute|const|static|flat|smooth|centroid|noperspective|sample)\s+|layout\s*\([^)]*\)\s+)*(?:(?:highp|mediump|lowp|flat|smooth|centroid|noperspective|sample)\s+)?(vec[234]|[ibu]vec[234]|float[234]?|int|uint|bool|mat[234])\s+(\w+)\s*[;=,]"
+        r"(?m)^\s*(?:(?:layout\s*\([^)]*\)\s*)?(?:varying|uniform|in|out|attribute|const|static|flat|smooth|centroid|noperspective|sample)\s+|layout\s*\([^)]*\)\s+)*(?:(?:highp|mediump|lowp|flat|smooth|centroid|noperspective|sample)\s+)?(vec[234]|[ibu]vec[234]|float[234]?(?:x[234])?|int[234]?(?:x[234])?|uint[234]?(?:x[234])?|bool[234]?(?:x[234])?|[ibu]?mat[234](?:x[234])?)\s+(\w+)\s*[;=,]"
     );
     let mut widths: HashMap<String, Option<usize>> = HashMap::new();
+    let mut elem_widths: HashMap<String, Option<usize>> = HashMap::new();
     let record = |name: &str, width: usize, widths: &mut HashMap<String, Option<usize>>| {
         widths
             .entry(name.to_string())
@@ -3134,10 +3325,12 @@ fn vector_widths(body: &str) -> HashMap<String, usize> {
         // match only recognised float vectors, leaving ivec/bvec/uvec at width 0.
         let width = decl_indexed_width(&c[1]);
         record(&c[2], width, &mut widths);
+        let is_array = c[0].ends_with('[');
+        record(&c[2], indexed_elem_width(&c[1], is_array), &mut elem_widths);
     }
     // Grouped declarators (`vec2 a = x, b = y;`): record every name, not just the first.
     let grouped = re!(
-        r"(?m)^\s*(?:(?:layout\s*\([^)]*\)\s*)?(?:varying|uniform|in|out|attribute|const|static|flat|smooth|centroid|noperspective|sample)\s+|layout\s*\([^)]*\)\s+)*(?:(?:highp|mediump|lowp|flat|smooth|centroid|noperspective|sample)\s+)?(vec[234]|[ibu]vec[234]|float[234]?|int|uint|bool)\s+(.+?);\s*(?://.*)?$"
+        r"(?m)^\s*(?:(?:layout\s*\([^)]*\)\s*)?(?:varying|uniform|in|out|attribute|const|static|flat|smooth|centroid|noperspective|sample)\s+|layout\s*\([^)]*\)\s+)*(?:(?:highp|mediump|lowp|flat|smooth|centroid|noperspective|sample)\s+)?(vec[234]|[ibu]vec[234]|float[234]?(?:x[234])?|int[234]?(?:x[234])?|uint[234]?(?:x[234])?|bool[234]?(?:x[234])?|[ibu]?mat[234](?:x[234])?)\s+(.+?);\s*(?://.*)?$"
     );
     for c in grouped.captures_iter(&stripped_body) {
         if c.get(2).is_some_and(|m| in_struct_body(m.start()))
@@ -3160,6 +3353,12 @@ fn vector_widths(body: &str) -> HashMap<String, usize> {
                     && !name.is_empty()
                 {
                     record(name, width, &mut widths);
+                    let is_array = declarator
+                        .split('=')
+                        .next()
+                        .unwrap_or(declarator)
+                        .contains('[');
+                    record(name, indexed_elem_width(&c[1], is_array), &mut elem_widths);
                 }
             }
         }
@@ -3267,40 +3466,7 @@ fn vector_widths(body: &str) -> HashMap<String, usize> {
             let (Some(ty), Some(declarators)) = (parts.next(), parts.next()) else {
                 continue;
             };
-            if !matches!(
-                ty,
-                "vec2"
-                    | "vec3"
-                    | "vec4"
-                    | "ivec2"
-                    | "ivec3"
-                    | "ivec4"
-                    | "uvec2"
-                    | "uvec3"
-                    | "uvec4"
-                    | "bvec2"
-                    | "bvec3"
-                    | "bvec4"
-                    | "float"
-                    | "float2"
-                    | "float3"
-                    | "float4"
-                    | "int"
-                    | "int2"
-                    | "int3"
-                    | "int4"
-                    | "uint"
-                    | "uint2"
-                    | "uint3"
-                    | "uint4"
-                    | "bool"
-                    | "bool2"
-                    | "bool3"
-                    | "bool4"
-                    | "mat2"
-                    | "mat3"
-                    | "mat4"
-            ) {
+            if !is_known_type_token(ty) {
                 continue;
             }
             // Struct fields (`struct S { vec4 v; }`) are not variables:
@@ -3323,6 +3489,12 @@ fn vector_widths(body: &str) -> HashMap<String, usize> {
                             .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
                     {
                         record(name, width, &mut widths);
+                        let is_array = declarator
+                            .split('=')
+                            .next()
+                            .unwrap_or(declarator)
+                            .contains('[');
+                        record(name, indexed_elem_width(ty, is_array), &mut elem_widths);
                     }
                 }
             }
@@ -3349,6 +3521,7 @@ fn vector_widths(body: &str) -> HashMap<String, usize> {
                 continue;
             };
             let mut inherited: Option<usize> = None;
+            let mut inherited_elem: Option<usize> = None;
             for segment in split_top_level(&stripped_body[i + 1..close]) {
                 // Only the first `;` clause of a segment can declare (a
                 // for-header's init); later clauses are cond/increment.
@@ -3388,40 +3561,7 @@ fn vector_widths(body: &str) -> HashMap<String, usize> {
                 // `type_width` also returns > 0 for any digit-ending token
                 // (`v_TexCoord2`, `g_Texture1`), which in a call-argument
                 // list is a variable, not a type.
-                let first_is_type = matches!(
-                    first,
-                    "mat2"
-                        | "mat3"
-                        | "mat4"
-                        | "float"
-                        | "int"
-                        | "uint"
-                        | "bool"
-                        | "vec2"
-                        | "vec3"
-                        | "vec4"
-                        | "ivec2"
-                        | "ivec3"
-                        | "ivec4"
-                        | "uvec2"
-                        | "uvec3"
-                        | "uvec4"
-                        | "bvec2"
-                        | "bvec3"
-                        | "bvec4"
-                        | "bool2"
-                        | "bool3"
-                        | "bool4"
-                        | "float2"
-                        | "float3"
-                        | "float4"
-                        | "int2"
-                        | "int3"
-                        | "int4"
-                        | "uint2"
-                        | "uint3"
-                        | "uint4"
-                );
+                let first_is_type = is_known_type_token(first);
                 let width = if first_is_type {
                     decl_indexed_width(first)
                 } else {
@@ -3443,40 +3583,7 @@ fn vector_widths(body: &str) -> HashMap<String, usize> {
                             && name
                                 .chars()
                                 .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
-                            && !matches!(
-                                name.as_str(),
-                                "mat2"
-                                    | "mat3"
-                                    | "mat4"
-                                    | "float"
-                                    | "int"
-                                    | "uint"
-                                    | "bool"
-                                    | "vec2"
-                                    | "vec3"
-                                    | "vec4"
-                                    | "ivec2"
-                                    | "ivec3"
-                                    | "ivec4"
-                                    | "uvec2"
-                                    | "uvec3"
-                                    | "uvec4"
-                                    | "bvec2"
-                                    | "bvec3"
-                                    | "bvec4"
-                                    | "bool2"
-                                    | "bool3"
-                                    | "bool4"
-                                    | "float2"
-                                    | "float3"
-                                    | "float4"
-                                    | "int2"
-                                    | "int3"
-                                    | "int4"
-                                    | "uint2"
-                                    | "uint3"
-                                    | "uint4"
-                            )
+                            && !is_known_type_token(&name)
                     });
                     if valid_decl {
                         inherited = Some(width);
@@ -3484,16 +3591,17 @@ fn vector_widths(body: &str) -> HashMap<String, usize> {
                         // fresh iterator in the closure; re-derive the
                         // name from the segment instead of recording
                         // here (recorded below by name re-parse).
-                        let name = rest
-                            .split_whitespace()
-                            .nth(1)
-                            .map(clean_name)
-                            .unwrap_or_default();
+                        let name_tok = rest.split_whitespace().nth(1).unwrap_or("");
+                        let name = clean_name(name_tok);
                         if !name.is_empty() {
                             record(&name, width, &mut widths);
+                            let elem = indexed_elem_width(first, name_tok.contains('['));
+                            inherited_elem = Some(elem);
+                            record(&name, elem, &mut elem_widths);
                         }
                     } else {
                         inherited = None;
+                        inherited_elem = None;
                     }
                 } else if let Some(width) = inherited {
                     // Grouped continuation declarator (`vec3 a, b`): bare name
@@ -3508,16 +3616,28 @@ fn vector_widths(body: &str) -> HashMap<String, usize> {
                             .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
                     {
                         record(&name, width, &mut widths);
+                        let elem = if clause.contains('[') && inherited_elem != Some(0) {
+                            width
+                        } else {
+                            inherited_elem.unwrap_or(1)
+                        };
+                        record(&name, elem, &mut elem_widths);
                     }
                 }
             }
             i += 1;
         }
     }
-    widths
-        .into_iter()
-        .filter_map(|(name, w)| w.map(|w| (name, w)))
-        .collect()
+    (
+        widths
+            .into_iter()
+            .filter_map(|(name, w)| w.map(|w| (name, w)))
+            .collect(),
+        elem_widths
+            .into_iter()
+            .filter_map(|(name, w)| w.map(|w| (name, w)))
+            .collect(),
+    )
 }
 
 /// Every name declared by `uniform` lines (grouped declarators included).
@@ -8250,8 +8370,19 @@ fn is_scalar_typed_expr_depth(expr: &str, widths: &HashMap<String, usize>, depth
                             || a.starts_with("float2(")
                             || a.starts_with("float3(")
                             || a.starts_with("float4(")
-                            || a.starts_with("texture")
-                            || a.starts_with("texSample")
+                            // Texture-prefix classification needs a call
+                            // boundary: a variable merely starting with
+                            // `texture`/`texSample` (`textureColor`) is
+                            // not a sampling call.
+                            || {
+                                let name_end = a
+                                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                                    .unwrap_or(a.len());
+                                let name = &a[..name_end];
+                                (name.starts_with("texture")
+                                    || name.starts_with("texSample"))
+                                    && a[name_end..].trim_start().starts_with('(')
+                            }
                             || (bare_chain_base(a)
                                 .is_some_and(|b| widths.get(b).is_some_and(|w| *w > 1))
                                 && !re!(r"\.[xyzwrgba]$").is_match(a))
@@ -8318,6 +8449,52 @@ fn scalar_returning_fn_names(body: &str) -> HashSet<String> {
             )
     });
     scalar
+}
+
+/// Names of functions declared with a VECTOR return type, at their return
+/// width — the vector analogue of [`scalar_returning_fn_names`]: recorded
+/// in the widths map so `known_call_width` in the truncation pass reads a
+/// declared `vec4 getWide()` result at width 4. A name also declared with
+/// a scalar return, or with two different vector widths, is excluded as
+/// ambiguous.
+fn vector_returning_fn_widths(body: &str) -> HashMap<String, usize> {
+    let quals =
+        r"(?m)(?:^|[;{}])\s*(?:(?:static|const|highp|mediump|lowp|flat|smooth|inline|extern)\s+)*";
+    let mut scalar_all: HashSet<String> = HashSet::new();
+    if let Ok(re) = Regex::new(&format!(r"{quals}(?:float|int|uint|bool)\s+(\w+)\s*\(")) {
+        for c in re.captures_iter(body) {
+            scalar_all.insert(c[1].to_string());
+        }
+    }
+    let mut widths: HashMap<String, Option<usize>> = HashMap::new();
+    if let Ok(re) = Regex::new(&format!(
+        r"{quals}(vec[234]|ivec[234]|uvec[234]|bvec[234]|float[234]|int[234]|uint[234]|bool[234])\s+(\w+)\s*\("
+    )) {
+        for c in re.captures_iter(body) {
+            let name = &c[2];
+            if scalar_all.contains(name)
+                || matches!(name, "if" | "while" | "for" | "switch" | "return" | "void")
+            {
+                continue;
+            }
+            let w = type_width(&c[1]);
+            if w <= 1 {
+                continue;
+            }
+            widths
+                .entry(name.to_string())
+                .and_modify(|cur| {
+                    if *cur != Some(w) {
+                        *cur = None;
+                    }
+                })
+                .or_insert(Some(w));
+        }
+    }
+    widths
+        .into_iter()
+        .filter_map(|(name, w)| w.map(|w| (name, w)))
+        .collect()
 }
 
 /// Whether `core` (whole-parens-stripped) is a scalar conversion wrap
@@ -8733,22 +8910,70 @@ fn is_swizzle_ident(s: &str) -> bool {
 fn member_target_width(
     target: &str,
     widths: &HashMap<String, usize>,
+    elem_widths: &HashMap<String, usize>,
     struct_fields: &StructFieldTypes,
     var_structs: &StructVarTypes,
 ) -> Option<usize> {
     let idents = target_chain_idents(target);
     let base = idents.first().copied()?;
     if idents.len() == 1 {
-        return widths.get(base).copied();
+        // Indexed bare target (`v[i]`, `arr[i]`, `m[i]`): the store width
+        // is the element width — a scalar for a plain vector's component,
+        // the element width for an array, a column for a matrix (two
+        // indexes always land on a scalar). Bracket groups are counted
+        // at the top level so a nested index expression (`v[arr[i]]`)
+        // still counts as the single outer index.
+        let mut groups = 0usize;
+        let mut bracket_depth = 0i32;
+        for &b in target.as_bytes() {
+            match b {
+                b'[' => {
+                    if bracket_depth == 0 {
+                        groups += 1;
+                    }
+                    bracket_depth += 1;
+                }
+                b']' => bracket_depth = (bracket_depth - 1).max(0),
+                _ => {}
+            }
+        }
+        return match groups {
+            0 => widths.get(base).copied(),
+            1 => elem_widths
+                .get(base)
+                .copied()
+                .or_else(|| widths.get(base).copied()),
+            _ => Some(1),
+        };
     }
     if let Some(start_struct) = var_structs.get(base) {
+        // A bracket on the FINAL field segment (`s.field[i]`) indexes the
+        // field value itself: a plain-vector field's component is a
+        // scalar store (width 1), not the field width.
+        let mut final_bracket_depth = 0i32;
+        let mut last_dot: Option<usize> = None;
+        for (bi, &b) in target.as_bytes().iter().enumerate() {
+            match b {
+                b'[' => final_bracket_depth += 1,
+                b']' => final_bracket_depth = (final_bracket_depth - 1).max(0),
+                b'.' if final_bracket_depth == 0 => last_dot = Some(bi),
+                _ => {}
+            }
+        }
+        let final_indexed = target[last_dot.map_or(0, |d| d + 1)..].contains('[');
         let mut cur: String = start_struct.clone();
         for (idx, member) in idents[1..].iter().enumerate() {
             let last = idx + 2 == idents.len();
             match struct_fields.get(cur.as_str()).and_then(|f| f.get(*member)) {
                 Some(raw) => {
                     if last {
-                        return (type_width(raw) > 0).then(|| type_width(raw));
+                        return (type_width(raw) > 0).then(|| {
+                            if final_indexed {
+                                1
+                            } else {
+                                type_width(raw)
+                            }
+                        });
                     }
                     cur = raw.clone();
                 }
@@ -8837,7 +9062,14 @@ fn convert_vector_statement(
     widths: &HashMap<String, usize>,
     decl_types: &HashMap<String, &'static str>,
 ) -> String {
-    convert_vector_statement_typed(line, widths, decl_types, &HashMap::new(), &HashMap::new())
+    convert_vector_statement_typed(
+        line,
+        widths,
+        &HashMap::new(),
+        decl_types,
+        &HashMap::new(),
+        &HashMap::new(),
+    )
 }
 
 /// Depth-capped entry for [`convert_vector_statement_typed_depth`]:
@@ -8848,17 +9080,27 @@ fn convert_vector_statement(
 fn convert_vector_statement_typed(
     line: &str,
     widths: &HashMap<String, usize>,
+    elem_widths: &HashMap<String, usize>,
     decl_types: &HashMap<String, &'static str>,
     struct_fields: &StructFieldTypes,
     var_structs: &StructVarTypes,
 ) -> String {
-    convert_vector_statement_typed_depth(line, widths, decl_types, struct_fields, var_structs, 0)
+    convert_vector_statement_typed_depth(
+        line,
+        widths,
+        elem_widths,
+        decl_types,
+        struct_fields,
+        var_structs,
+        0,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
 fn convert_vector_statement_typed_depth(
     line: &str,
     widths: &HashMap<String, usize>,
+    elem_widths: &HashMap<String, usize>,
     decl_types: &HashMap<String, &'static str>,
     struct_fields: &StructFieldTypes,
     var_structs: &StructVarTypes,
@@ -8900,6 +9142,7 @@ fn convert_vector_statement_typed_depth(
                 &convert_vector_statement_typed_depth(
                     &c[1],
                     widths,
+                    elem_widths,
                     decl_types,
                     struct_fields,
                     var_structs,
@@ -8911,6 +9154,7 @@ fn convert_vector_statement_typed_depth(
                 convert_vector_statement_typed_depth(
                     &c[5],
                     widths,
+                    elem_widths,
                     decl_types,
                     struct_fields,
                     var_structs,
@@ -8936,7 +9180,8 @@ fn convert_vector_statement_typed_depth(
         // An unknown field yields no width and the sample is left alone.
         // Any width below 4 truncates the sample (`.x` / `.xy` / `.xyz`),
         // not just scalars.
-        let target_width = member_target_width(&c[2], widths, struct_fields, var_structs);
+        let target_width =
+            member_target_width(&c[2], widths, elem_widths, struct_fields, var_structs);
         if let Some(w) = target_width.filter(|&w| (1..4).contains(&w)) {
             if call_spans_whole_expression(&c[3]) {
                 return format!(
@@ -8944,6 +9189,7 @@ fn convert_vector_statement_typed_depth(
                     &convert_vector_statement_typed_depth(
                         &c[1],
                         widths,
+                        elem_widths,
                         decl_types,
                         struct_fields,
                         var_structs,
@@ -8954,6 +9200,7 @@ fn convert_vector_statement_typed_depth(
                     convert_vector_statement_typed_depth(
                         &c[4],
                         widths,
+                        elem_widths,
                         decl_types,
                         struct_fields,
                         var_structs,
@@ -9077,6 +9324,7 @@ fn convert_vector_statement_typed_depth(
                     convert_vector_statement_typed_depth(
                         &c[1],
                         widths,
+                        elem_widths,
                         decl_types,
                         struct_fields,
                         var_structs,
@@ -9086,6 +9334,7 @@ fn convert_vector_statement_typed_depth(
                     convert_vector_statement_typed_depth(
                         &line[brace + 1..],
                         widths,
+                        elem_widths,
                         decl_types,
                         struct_fields,
                         var_structs,
@@ -9137,6 +9386,7 @@ fn convert_vector_statement_typed_depth(
                     &convert_vector_statement_typed_depth(
                         &c[1],
                         widths,
+                        elem_widths,
                         decl_types,
                         struct_fields,
                         var_structs,
@@ -9158,6 +9408,7 @@ fn convert_vector_statement_typed_depth(
                     convert_vector_statement_typed_depth(
                         &rest[s + 1..],
                         widths,
+                        elem_widths,
                         decl_types,
                         struct_fields,
                         var_structs,
@@ -9203,6 +9454,7 @@ fn convert_vector_statement_typed_depth(
                 convert_vector_statement_typed_depth(
                     &c[1],
                     widths,
+                    elem_widths,
                     decl_types,
                     struct_fields,
                     var_structs,
@@ -9212,6 +9464,7 @@ fn convert_vector_statement_typed_depth(
                 convert_vector_statement_typed_depth(
                     &c[5],
                     widths,
+                    elem_widths,
                     decl_types,
                     struct_fields,
                     var_structs,
@@ -9247,6 +9500,7 @@ fn convert_vector_statement_typed_depth(
                     convert_vector_statement_typed_depth(
                         &c[1],
                         widths,
+                        elem_widths,
                         decl_types,
                         struct_fields,
                         var_structs,
@@ -9256,6 +9510,7 @@ fn convert_vector_statement_typed_depth(
                     convert_vector_statement_typed_depth(
                         &line[brace + 1..],
                         widths,
+                        elem_widths,
                         decl_types,
                         struct_fields,
                         var_structs,
@@ -9268,6 +9523,7 @@ fn convert_vector_statement_typed_depth(
                 convert_vector_statement_typed_depth(
                     &c[1],
                     widths,
+                    elem_widths,
                     decl_types,
                     struct_fields,
                     var_structs,
@@ -9277,6 +9533,7 @@ fn convert_vector_statement_typed_depth(
                 convert_vector_statement_typed_depth(
                     &c[5],
                     widths,
+                    elem_widths,
                     decl_types,
                     struct_fields,
                     var_structs,
@@ -9343,7 +9600,7 @@ fn convert_vector_statement_typed_depth(
                         format!(
                             "{} = {}",
                             name.trim(),
-                            truncate_operands_typed(&init, n, widths, struct_fields, var_structs)
+                            truncate_operands_typed(&init, n, widths, elem_widths, struct_fields, var_structs)
                         )
                     }
                 }
@@ -9355,6 +9612,7 @@ fn convert_vector_statement_typed_depth(
             &convert_vector_statement_typed_depth(
                 &c[1],
                 widths,
+                elem_widths,
                 decl_types,
                 struct_fields,
                 var_structs,
@@ -9366,6 +9624,7 @@ fn convert_vector_statement_typed_depth(
         ) + &convert_vector_statement_typed_depth(
             &c[5],
             widths,
+            elem_widths,
             decl_types,
             struct_fields,
             var_structs,
@@ -9386,6 +9645,7 @@ fn convert_vector_statement_typed_depth(
                 convert_vector_statement_typed_depth(
                     &c[1],
                     widths,
+                    elem_widths,
                     decl_types,
                     struct_fields,
                     var_structs,
@@ -9395,6 +9655,7 @@ fn convert_vector_statement_typed_depth(
                 convert_vector_statement_typed_depth(
                     tail,
                     widths,
+                    elem_widths,
                     decl_types,
                     struct_fields,
                     var_structs,
@@ -9404,11 +9665,11 @@ fn convert_vector_statement_typed_depth(
         };
         let target_idents = target_chain_idents(&c[2]);
         let target_base = target_idents.first().copied().unwrap_or("");
-        let n_opt = member_target_width(&c[2], widths, struct_fields, var_structs);
+        let n_opt = member_target_width(&c[2], widths, elem_widths, struct_fields, var_structs);
         let n = n_opt.unwrap_or(1);
         let rhs = if n_opt.is_some() {
             let rhs = truncate_texture_calls(&c[4], n);
-            truncate_operands_typed(&rhs, n, widths, struct_fields, var_structs)
+            truncate_operands_typed(&rhs, n, widths, elem_widths, struct_fields, var_structs)
         } else {
             c[4].to_string()
         };
@@ -9535,6 +9796,7 @@ fn convert_vector_statement_typed_depth(
             &convert_vector_statement_typed_depth(
                 &c[1],
                 widths,
+                elem_widths,
                 decl_types,
                 struct_fields,
                 var_structs,
@@ -9545,6 +9807,7 @@ fn convert_vector_statement_typed_depth(
             convert_vector_statement_typed_depth(
                 &c[5],
                 widths,
+                elem_widths,
                 decl_types,
                 struct_fields,
                 var_structs,
@@ -9605,13 +9868,21 @@ fn split_top_level(s: &str) -> Vec<&str> {
 /// the texture-call truncation): call interiors stay verbatim.
 #[allow(dead_code)] // test/entry compat wrapper
 fn truncate_operands(expr: &str, width: usize, widths: &HashMap<String, usize>) -> String {
-    truncate_operands_typed(expr, width, widths, &HashMap::new(), &HashMap::new())
+    truncate_operands_typed(
+        expr,
+        width,
+        widths,
+        &HashMap::new(),
+        &HashMap::new(),
+        &HashMap::new(),
+    )
 }
 
 fn truncate_operands_typed(
     expr: &str,
     width: usize,
     widths: &HashMap<String, usize>,
+    elem_widths: &HashMap<String, usize>,
     struct_fields: &StructFieldTypes,
     var_structs: &StructVarTypes,
 ) -> String {
@@ -9652,7 +9923,12 @@ fn truncate_operands_typed(
                 return digits.parse::<usize>().ok().filter(|w| (1..=4).contains(w));
             }
         }
-        None
+        // User functions declared returning a vector/scalar record their
+        // return width in `widths` (like the scalar-returning names):
+        // `vec2 d = getWide();` truncates on the declared return width.
+        // This closure only runs at a call site, where `word` is the
+        // callee, never a variable use.
+        widths.get(word).copied().filter(|w| (1..=4).contains(w))
     };
     let bytes = expr.as_bytes();
     let mut out = String::with_capacity(expr.len() + 8);
@@ -9845,10 +10121,17 @@ fn truncate_operands_typed(
                         }
                         let mut st = St::Struct(start_struct.clone());
                         let mut trail_swizzle: Option<Seg> = None;
+                        let mut indexed_builtin = false;
                         for seg in &segs {
                             match (&st, seg.kind) {
                                 (St::Unknown, _) => break,
                                 (_, SegKind::Index) => {
+                                    // Indexing the builtin-typed field
+                                    // value itself (`s.color[i]`): a plain
+                                    // vector field's component is a scalar.
+                                    if matches!(st, St::Builtin(_)) {
+                                        indexed_builtin = true;
+                                    }
                                     trail_swizzle = None;
                                 }
                                 (St::Struct(sname), SegKind::Member) => {
@@ -9886,6 +10169,11 @@ fn truncate_operands_typed(
                                     reg_shorten!(seg, run);
                                 }
                                 handled = true;
+                            } else if indexed_builtin {
+                                // `s.field[i]` on a plain-vector field is a
+                                // scalar component: never insert a swizzle
+                                // (nor fall through to the widths insert).
+                                handled = true;
                             } else if type_width(raw) > width {
                                 pending_insert.insert(chain_end, format!(".{swz}"));
                                 handled = true;
@@ -9904,17 +10192,27 @@ fn truncate_operands_typed(
                                     SegKind::Index => {
                                         // Exactly one index: the operand
                                         // is an element/column at the
-                                        // recorded width (a matrix column
-                                        // is `vec{rows}`). A second index
-                                        // already selects a scalar
-                                        // (`m[i][j]`, `arr[i][j]`), which
-                                        // fits any target width — appending
-                                        // a swizzle there broke it.
+                                        // element width (a matrix column
+                                        // is `vec{rows}`; an ARRAY element
+                                        // keeps its type width) — but a
+                                        // PLAIN vector's single index is a
+                                        // scalar component (`v[i]` fits any
+                                        // target, and appending `.xy` there
+                                        // broke it). Element widths record
+                                        // 1 for plain vectors vs the
+                                        // element/column width for arrays
+                                        // and matrices; a missing entry
+                                        // (hand-built maps) falls back to
+                                        // the base width, as before. A
+                                        // second index already selects a
+                                        // scalar (`m[i][j]`, `arr[i][j]`).
                                         let index_count = segs
                                             .iter()
                                             .filter(|s| s.kind == SegKind::Index)
                                             .count();
-                                        if index_count == 1 {
+                                        let elem_w =
+                                            elem_widths.get(word).copied().unwrap_or(base_w);
+                                        if index_count == 1 && elem_w > width {
                                             pending_insert.insert(chain_end, format!(".{swz}"));
                                         }
                                     }
@@ -13890,11 +14188,13 @@ mod tests {
         sf.insert("S".to_string(), fields);
         let mut vs: StructVarTypes = HashMap::new();
         vs.insert("s".to_string(), "S".to_string());
-        let t1 = truncate_operands_typed("s.color", 2, &widths, &sf, &vs);
+        let mut elems: HashMap<String, usize> = HashMap::new();
+        elems.insert("palette".to_string(), 4);
+        let t1 = truncate_operands_typed("s.color", 2, &widths, &elems, &sf, &vs);
         assert_eq!(t1, "s.color.xy", "{t1}");
-        let t2 = truncate_operands_typed("palette[i]", 1, &widths, &sf, &vs);
+        let t2 = truncate_operands_typed("palette[i]", 1, &widths, &elems, &sf, &vs);
         assert_eq!(t2, "palette[i].x", "{t2}");
-        let t3 = truncate_operands_typed("palette[i].xyzw", 2, &widths, &sf, &vs);
+        let t3 = truncate_operands_typed("palette[i].xyzw", 2, &widths, &elems, &sf, &vs);
         assert_eq!(t3, "palette[i].xy", "{t3}");
         // Prefix-riding statements convert too: a later bare
         // declarator match must not strand the earlier indexed

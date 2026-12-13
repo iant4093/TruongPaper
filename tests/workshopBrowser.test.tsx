@@ -1,12 +1,13 @@
 // @vitest-environment jsdom
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 const invokeMock = vi.fn();
 vi.mock('@tauri-apps/api/core', () => ({ invoke: (cmd: string, args?: unknown) => invokeMock(cmd, args), convertFileSrc: (p: string) => p }));
 vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn(async () => () => {}) }));
 import { WorkshopBrowser } from '../src/components/WorkshopBrowser';
 import { WorkshopPreviewModal } from '../src/components/WorkshopPreviewModal';
 import { ResourceUsage } from '../src/components/ResourceUsage';
+import { DownloadCard, clearDownloadCancelling, markDownloadCancelling, useCancellingDownloads } from '../src/components/WallpaperCard';
 import { useAppStore } from '../src/store/useAppStore';
 import { useFeedback } from '../src/store/feedback';
 import type { WorkshopBrowsePage } from '../src/types/ipc';
@@ -1651,4 +1652,82 @@ it('round-41 #57: singular plurals — totalItems=1 reads "1 wallpaper", subscri
   const desc = document.getElementById(descId!)?.textContent ?? '';
   expect(desc).toContain('1 subscriber');
   expect(desc).not.toContain('1 subscribers');
+});
+
+// Round-42 #95: shared cancelling registry cross-surface legs — the
+// Library card surface and the Workshop preview modal read ONE registry
+// (WallpaperCard's cancellingDownloads), so a cancel begun on either
+// surface marks the other.
+describe('round-42 #95 shared cancelling registry', () => {
+  const CardSurface = ({ workshopId }: { workshopId: string }) => {
+    const cancelling = useCancellingDownloads();
+    return (
+      <DownloadCard
+        workshopId={workshopId}
+        title="Test mountain"
+        preview={null}
+        percent={42}
+        cancelling={cancelling.has(workshopId)}
+        onCancel={(id) => { markDownloadCancelling(id); }}
+        onRetry={() => {}}
+        onDismiss={() => {}}
+      />
+    );
+  };
+  const seedDownloadingPreview = () => {
+    useAppStore.setState({
+      inspectedWorkshop: item as never,
+      downloadsById: {
+        [item.workshopId]: { workshopId: item.workshopId, title: item.title, progressPercent: 42, state: 'downloading' },
+      } as never,
+    });
+  };
+  afterEach(() => { clearDownloadCancelling(item.workshopId); });
+
+  it('card cancel is visible in the preview: marking from the card surface disables the modal Cancel with Cancelling…', async () => {
+    seedDownloadingPreview();
+    render(<><CardSurface workshopId={item.workshopId} /><WorkshopPreviewModal /></>);
+    const cardCancel = screen.getByRole('button', { name: 'Cancel download: Test mountain' }) as HTMLButtonElement;
+    const modalCancel = screen.getByRole('button', { name: 'Cancel download' }) as HTMLButtonElement;
+    expect(cardCancel.disabled).toBe(false);
+    expect(modalCancel.disabled).toBe(false);
+    // Cancel from the CARD surface (the registry-mark step the Library
+    // view's cancelDownload performs synchronously).
+    await act(async () => { fireEvent.click(cardCancel); });
+    await waitFor(() => expect((screen.getByRole('button', { name: 'Cancel download: Test mountain' }) as HTMLButtonElement).disabled).toBe(true));
+    expect(screen.getByRole('button', { name: 'Cancel download: Test mountain' }).textContent).toBe('Cancelling…');
+    // …and the PREVIEW modal honors the same mark (its Cancel disables
+    // with the Cancelling… label) — a per-surface registry copy would
+    // leave the modal's cancel live for a duplicate RPC.
+    const modalCancelAfter = screen.getByRole('button', { name: 'Cancelling…' }) as HTMLButtonElement;
+    expect(modalCancelAfter.disabled).toBe(true);
+    expect(modalCancelAfter.textContent).toBe('Cancelling…');
+    expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'steam_cancel_download')).toBe(false);
+  });
+
+  it('modal cancel marks the cards: cancelling from the preview shows Cancelling… + disabled on the Library card', async () => {
+    seedDownloadingPreview();
+    // Gate the cancel RPC so the mark holds for the asserts.
+    let releaseCancel!: (v: boolean) => void;
+    const cancelGate = new Promise<boolean>((resolve) => { releaseCancel = resolve; });
+    invokeMock.mockImplementation(async (cmd: string, args?: { urlOrId?: string }) => {
+      if (cmd === 'steam_cancel_download') return cancelGate;
+      if (cmd === 'steam_inspect_url') return { ...item, workshopId: args?.urlOrId ?? item.workshopId };
+      if (cmd === 'steam_browse_workshop') return page;
+      return {};
+    });
+    render(<><CardSurface workshopId={item.workshopId} /><WorkshopPreviewModal /></>);
+    const cardCancel = screen.getByRole('button', { name: 'Cancel download: Test mountain' }) as HTMLButtonElement;
+    expect(cardCancel.disabled).toBe(false);
+    const modalCancel = screen.getByRole('button', { name: 'Cancel download' }) as HTMLButtonElement;
+    await act(async () => { fireEvent.click(modalCancel); });
+    expect(invokeMock.mock.calls).toContainEqual(['steam_cancel_download', { urlOrId: item.workshopId }]);
+    // Modal shows its own Cancelling……
+    await waitFor(() => expect((screen.getByRole('button', { name: 'Cancelling…' }) as HTMLButtonElement).disabled).toBe(true));
+    expect(screen.getByRole('button', { name: 'Cancelling…' }).textContent).toBe('Cancelling…');
+    // …and the CARD surface marks from the same registry write.
+    await waitFor(() => expect((screen.getByRole('button', { name: 'Cancel download: Test mountain' }) as HTMLButtonElement).disabled).toBe(true));
+    expect(screen.getByRole('button', { name: 'Cancel download: Test mountain' }).textContent).toBe('Cancelling…');
+    await act(async () => { releaseCancel(true); });
+  });
 });

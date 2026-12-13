@@ -188,6 +188,10 @@ pub fn parse_pkg_index<R: Read + Seek>(reader: &mut R) -> IoResult<PkgArchive> {
 
 /// `FIF_MP4` in Wallpaper Engine's extended FreeImage format enumeration.
 pub const FIF_MP4: i32 = 35;
+/// Embedded TARGA image (FreeImage `FIF_TARGA`): TGA has no magic
+/// bytes for the image crate's format guessing, so the declared
+/// format must select the decoder explicitly.
+pub const FIF_TGA: i32 = 17;
 /// Embedded WEBP image, as resolved by the TEXB0004 parser.
 ///
 /// Raw FreeImage `FIF_WEBP` is also 35, which Wallpaper Engine overloads with MP4; the
@@ -3330,7 +3334,7 @@ pub fn decode_tex_mipmap_to_rgba8(
     // bypass `decode_parsed_tex_mipmap_to_rgba8` must consult `ParsedTex::is_mp4`
     // themselves (the renderer does).
 
-    // 1. Embedded standard image container (PNG / JPEG / BMP / GIF / WEBP).
+    // 1. Embedded standard image container (PNG / JPEG / BMP / GIF / WEBP / TGA).
     if free_image_format != FIF_UNKNOWN {
         // Downloaded files can declare huge sizes, so cap them before decoding.
         // 512 MiB, aligned with the container parser's total payload budget
@@ -3342,9 +3346,18 @@ pub fn decode_tex_mipmap_to_rgba8(
             limits.max_image_width = Some(16_384);
             limits.max_image_height = Some(16_384);
             limits.max_alloc = Some(MAX_RGBA_BYTES);
-            let mut reader = image::ImageReader::new(std::io::Cursor::new(&mipmap.raw_bytes))
-                .with_guessed_format()
-                .map_err(|e| invalid(format!("FreeImage decode failed: {e}")))?;
+            // TGA carries no magic bytes, so format guessing can never
+            // select it: a declared FIF_TGA is decoded as TGA explicitly.
+            let mut reader = if free_image_format == FIF_TGA {
+                image::ImageReader::with_format(
+                    std::io::Cursor::new(&mipmap.raw_bytes),
+                    image::ImageFormat::Tga,
+                )
+            } else {
+                image::ImageReader::new(std::io::Cursor::new(&mipmap.raw_bytes))
+                    .with_guessed_format()
+                    .map_err(|e| invalid(format!("FreeImage decode failed: {e}")))?
+            };
             reader.limits(limits);
             Ok::<_, Error>(reader)
         };
@@ -4148,6 +4161,7 @@ mod tests {
         dxt5.extend_from_slice(&dxt1);
         let px =
             decode_tex_mipmap_to_rgba8(TexFormat::DXT5, FIF_UNKNOWN, &mip(4, 4, dxt5)).unwrap();
+        assert_eq!(px.len(), 4 * 4 * 4);
         assert!(px.chunks(4).all(|p| p == [255, 0, 0, 255]));
 
         // DXT3 block: explicit 4-bit alpha 0x8 -> 0x88. BC2 colour uses the 4-colour mode even if
@@ -4156,6 +4170,7 @@ mod tests {
         dxt3.extend_from_slice(&[0x00, 0x00, 0x00, 0xF8, 0xFF, 0xFF, 0xFF, 0xFF]);
         let px =
             decode_tex_mipmap_to_rgba8(TexFormat::DXT3, FIF_UNKNOWN, &mip(4, 4, dxt3)).unwrap();
+        assert_eq!(px.len(), 4 * 4 * 4);
         assert!(px.chunks(4).all(|p| p[3] == 0x88 && p[0] > 0));
 
         assert!(

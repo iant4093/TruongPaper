@@ -1140,7 +1140,7 @@ if (effectiveUpdater != null && typeof effectiveUpdater === 'object' && Object.h
   if (first !== undefined && typeof first !== 'string') {
     fail('Invalid updater endpoints in the effective config: plugins.updater.endpoints must be an array of strings.');
   }
-  endpoint = first ?? '';
+  endpoint = (first ?? '').trim();
 }
 // Fail fast, before the sidecar bundle and the signed Tauri build below: an
 // empty or non-GitHub endpoint can never yield a publishable manifest, so

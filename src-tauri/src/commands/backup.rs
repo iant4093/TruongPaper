@@ -162,6 +162,48 @@ struct PendingWallpaperCustomizations {
     monitor_sources: BTreeMap<String, PendingMonitorSource>,
 }
 
+/// Per-field adjustment salvage shared by the pending-customizations
+/// load and [`parse_backup`]: strips only the bad adjustment fields
+/// (null numerics/bools/enums, wrong-typed known fields, and a `fitMode`
+/// string that is not a known [`IpcFitMode`] variant) so serde's
+/// per-field defaults fill just those, and the entry — favorite,
+/// properties, sibling presets — survives on its remaining fields. A
+/// bogus `fitMode` *variant* previously passed the `is_string` check and
+/// then failed the whole entry's deserialize, dropping everything.
+fn salvage_adjustment_fields(adjustments: Option<&mut Value>) {
+    const NUMERIC_FIELDS: [&str; 10] = [
+        "volume",
+        "audioSensitivity",
+        "playbackSpeed",
+        "zoom",
+        "offsetX",
+        "offsetY",
+        "brightness",
+        "contrast",
+        "saturation",
+        "hueShift",
+    ];
+    if let Some(Value::Object(fields)) = adjustments {
+        fields.retain(|key, value| {
+            if value.is_null() {
+                return false;
+            }
+            if NUMERIC_FIELDS.contains(&key.as_str()) {
+                value.is_number()
+            } else if key == "muted" {
+                value.is_boolean()
+            } else if key == "fitMode" {
+                value.is_string()
+                    && value.as_str().is_some_and(|s| {
+                        serde_json::from_value::<IpcFitMode>(Value::String(s.to_string())).is_ok()
+                    })
+            } else {
+                true
+            }
+        });
+    }
+}
+
 fn load_pending_wallpaper_customizations(
     conn: &Connection,
 ) -> Result<PendingWallpaperCustomizations, String> {
@@ -202,37 +244,7 @@ fn load_pending_wallpaper_customizations(
     // adjustment fields (null numerics/bools/enums, or wrong-typed known
     // fields) so serde's per-field defaults fill just those, and the entry
     // survives on its remaining fields. Preset adjustments get the same
-    // treatment per preset.
-    fn salvage_adjustment_fields(adjustments: Option<&mut Value>) {
-        const NUMERIC_FIELDS: [&str; 10] = [
-            "volume",
-            "audioSensitivity",
-            "playbackSpeed",
-            "zoom",
-            "offsetX",
-            "offsetY",
-            "brightness",
-            "contrast",
-            "saturation",
-            "hueShift",
-        ];
-        if let Some(Value::Object(fields)) = adjustments {
-            fields.retain(|key, value| {
-                if value.is_null() {
-                    return false;
-                }
-                if NUMERIC_FIELDS.contains(&key.as_str()) {
-                    value.is_number()
-                } else if key == "muted" {
-                    value.is_boolean()
-                } else if key == "fitMode" {
-                    value.is_string()
-                } else {
-                    true
-                }
-            });
-        }
-    }
+    // treatment per preset (shared `salvage_adjustment_fields` above).
     if let Some(wallpapers) = obj.get_mut("wallpapers").and_then(Value::as_object_mut) {
         for entry in wallpapers.values_mut() {
             if let Some(entry_obj) = entry.as_object_mut() {
@@ -1083,20 +1095,20 @@ pub fn build_backup(conn: &Connection, settings: Value) -> Result<Backup, String
                     .or_insert_with(|| adj.clone().sanitized());
             }
             if !entry.presets.is_empty() {
-                backup
-                    .wallpaper_presets
-                    .entry(id.clone())
-                    .or_insert_with(|| {
-                        entry
-                            .presets
-                            .iter()
-                            .cloned()
-                            .map(|mut preset| {
-                                preset.adjustments = preset.adjustments.sanitized();
-                                preset
-                            })
-                            .collect()
-                    });
+                // Merge pending presets with the live ones by preset id
+                // (union, live wins on a duplicate id): `or_insert` used
+                // to drop EVERY pending preset whenever the wallpaper
+                // had any live preset, losing not-yet-applied presets.
+                let live_presets = backup.wallpaper_presets.entry(id.clone()).or_default();
+                for mut preset in entry.presets.iter().cloned() {
+                    preset.adjustments = preset.adjustments.sanitized();
+                    if !live_presets
+                        .iter()
+                        .any(|live| live.preset_id == preset.preset_id)
+                    {
+                        live_presets.push(preset);
+                    }
+                }
             }
             if !known_ids.contains(id) {
                 // No live row (title unknown — the index entry's title is
@@ -1523,6 +1535,36 @@ pub fn parse_backup(text: &str) -> Result<Backup, String> {
         Some(v) if v == u64::from(BACKUP_VERSION) => {}
         Some(v) => return Err(format!("Unsupported backup version {v}")),
         None => return Err("Backup has no version".into()),
+    }
+    // Per-field adjustment salvage (reusing the pending-load salvage):
+    // one bad adjustment field (`null` numeric, bogus `fitMode` variant)
+    // previously dropped the WHOLE wallpaper-adjustment entry / preset
+    // in the tolerant parses below. Strip only the bad fields so serde
+    // defaults fill just those and the entries survive.
+    let mut value = value;
+    if let Some(salvage_obj) = value.as_object_mut() {
+        if let Some(adjustments) = salvage_obj
+            .get_mut("wallpaperAdjustments")
+            .and_then(Value::as_object_mut)
+        {
+            for entry in adjustments.values_mut() {
+                salvage_adjustment_fields(Some(entry));
+            }
+        }
+        if let Some(by_wallpaper) = salvage_obj
+            .get_mut("wallpaperPresets")
+            .and_then(Value::as_object_mut)
+        {
+            for presets in by_wallpaper.values_mut() {
+                if let Some(presets) = presets.as_array_mut() {
+                    for preset in presets.iter_mut() {
+                        if let Some(preset_obj) = preset.as_object_mut() {
+                            salvage_adjustment_fields(preset_obj.get_mut("adjustments"));
+                        }
+                    }
+                }
+            }
+        }
     }
     let Some(obj) = value.as_object() else {
         return Err("Invalid backup: top level is not an object".into());
@@ -2219,6 +2261,12 @@ pub fn apply_backup(
     // vanished without a trace.
     let mut dropped_unknown_playlist_sources = 0usize;
     let mut dropped_empty_source_ids = 0usize;
+    // Valid sources skipped for a bad monitor key (empty/overlong), and
+    // deferrals that failed for a bad key or the pending byte budget:
+    // both previously vanished without a trace (the deferral `continue`
+    // and the byte-budget `deferred_truncated` flag were untallied here).
+    let mut dropped_bad_monitor_keys = 0usize;
+    let mut dropped_failed_deferrals = 0usize;
     // Monitor sources naming a not-yet-present wallpaper defer like the
     // per-wallpaper customizations above, snapshot against the persisted
     // source each monitor shows at import time (superseded check at
@@ -2280,6 +2328,7 @@ pub fn apply_backup(
                     if applied_sources.len() + deferred_monitor_sources.len() >= MAX_IMPORT_SOURCES
                     {
                         sources_truncated = true;
+                        dropped_failed_deferrals += 1;
                     } else {
                         // Byte budget: charge the deferred source entry
                         // like the other deferred collections (the ids
@@ -2296,17 +2345,28 @@ pub fn apply_backup(
                         let entry_bytes = monitor_id.len() + json_blob_len(&pending_source) + 4;
                         if pending_blob_bytes + entry_bytes > MAX_PENDING_SETTINGS_BLOB_BYTES {
                             deferred_truncated = true;
+                            dropped_failed_deferrals += 1;
                         } else {
                             pending_blob_bytes += entry_bytes;
                             seen_deferred_monitors.insert(monitor_id.to_string());
                             deferred_monitor_sources.insert(monitor_id.to_string(), pending_source);
                         }
                     }
+                } else if !wallpaper_id.is_empty()
+                    && (monitor_id.is_empty() || monitor_id.len() > 256)
+                {
+                    // Deferral failed on the monitor key itself: tally it
+                    // (with the bad-key count) instead of vanishing.
+                    dropped_bad_monitor_keys += 1;
+                    dropped_failed_deferrals += 1;
                 }
             }
             continue;
         }
         if monitor_id.is_empty() || monitor_id.len() > 256 {
+            // A valid source with a bad monitor key: tally + log below
+            // instead of silently skipping it.
+            dropped_bad_monitor_keys += 1;
             continue;
         }
         // First trimmed monitor wins across both paths: a valid twin sorted
@@ -2343,6 +2403,19 @@ pub fn apply_backup(
         tracing::warn!(
             "backup import: dropped {dropped_empty_source_ids} monitor source(s) with \
              empty wallpaper/playlist ids"
+        );
+    }
+    if dropped_bad_monitor_keys > 0 {
+        tracing::warn!(
+            "backup import: dropped {dropped_bad_monitor_keys} monitor source(s) with \
+             empty/overlong monitor keys"
+        );
+    }
+    if dropped_failed_deferrals > 0 {
+        tracing::warn!(
+            "backup import: failed to defer {dropped_failed_deferrals} monitor \
+             source(s) for not-yet-present wallpapers (bad monitor key or \
+             pending-record budget/cap)"
         );
     }
     // Validate/dedupe before the cap: iterate all albums and count only
@@ -2488,25 +2561,16 @@ pub fn apply_backup(
     // whitespace or overlong ids.
     let mut seen_favorites: BTreeSet<String> = BTreeSet::new();
     let mut favorite_ids: Vec<String> = Vec::new();
-    let mut photo_favorites_truncated = false;
     for raw_id in &backup.photo_favorites {
         let id = raw_id.trim();
         if id.is_empty() || id.len() > 256 || !seen_favorites.insert(id.to_string()) {
             continue;
         }
-        // Parity with the wallpaper-favorites cap above: count distinct
-        // valid ids (duplicates/whitespace/overlong never consume a slot),
-        // and warn once when a further valid id is truncated away.
-        if favorite_ids.len() >= 10_000 {
-            photo_favorites_truncated = true;
-            break;
-        }
+        // No pre-cap here: the restore's own pending-favorites cap
+        // (existing pendings included, with its truncation tally) governs
+        // how many land — a blind 10k pre-cap would silently drop ids
+        // past the cap even when the pending budget had room for them.
         favorite_ids.push(id.to_string());
-    }
-    if photo_favorites_truncated {
-        tracing::warn!(
-            "backup import: photo favorites exceed the 10000 cap; importing the first 10000"
-        );
     }
     restore_photo_favorites(conn, &favorite_ids)?;
     if let Some(filter) = &backup.photo_filter {

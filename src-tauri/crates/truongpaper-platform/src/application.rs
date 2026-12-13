@@ -1199,16 +1199,21 @@ mod imp {
                 // would forget a tool-bit window `EnumWindows` cannot
                 // re-find. A window that dies in the race is proven
                 // dead next pass (`IsWindow` false below).
-                // SAFETY: `IsWindow` accepts any value.
-                if unsafe { IsWindow(Some(hwnd)) }.as_bool()
-                    && Self::window_owner_pid(hwnd).is_none()
-                {
+                // SAFETY: `IsWindow` accepts any value. The owner pid is
+                // read ONCE (round-42) and reused by both checks below:
+                // reading it a second time let a transient failure there
+                // (after a successful first read proved this window ours)
+                // fall past the ours-check and clear the tracked/stored
+                // slots. A failure on the single read is unknown
+                // ownership and takes the preserve return, exactly like
+                // the `pids_result` failure path above.
+                let is_window = unsafe { IsWindow(Some(hwnd)) }.as_bool();
+                let owner_pid = is_window.then(|| Self::window_owner_pid(hwnd)).flatten();
+                if is_window && owner_pid.is_none() {
                     return (None, true);
                 }
-                // SAFETY: `IsWindow`/`IsWindowVisible` accept any value.
-                if unsafe { IsWindow(Some(hwnd)) }.as_bool()
-                    && Self::window_owner_pid(hwnd).is_some_and(|pid| pids.contains(&pid))
-                {
+                // SAFETY: `IsWindowVisible` accepts any value.
+                if is_window && owner_pid.is_some_and(|pid| pids.contains(&pid)) {
                     // Verified attached-by-us (round-38): tracked HWND
                     // for this spawn and still a desktop `WS_CHILD`.
                     // Gates both the plausibility waivers and every

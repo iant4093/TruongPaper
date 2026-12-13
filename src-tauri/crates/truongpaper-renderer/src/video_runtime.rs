@@ -250,6 +250,10 @@ fn prefix_dos_device_stem(name: &str) -> String {
             // extension just like `COM1.txt` — fold them here too or
             // the stem split missed the device.
             '\u{3002}' | '\u{FF61}' => '.',
+            // Turkish dotted/dotless I fold to `I` under Windows filename
+            // normalization (`LPTı`, `PRNİ`... name the devices): fold
+            // here or the stem check missed them.
+            '\u{0130}' | '\u{0131}' => 'I',
             c => c,
         })
         .collect();

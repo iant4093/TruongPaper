@@ -877,4 +877,45 @@ describe('services/updates', () => {
     expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'restart_app_after_update')).toBe(false);
     expect(update.install).not.toHaveBeenCalled();
   });
+
+  it('round-42 #95: closed-update re-offer — a check resolving an already-closed Update object does not resurrect it (kept pending returned, no notify, no second close)', async () => {
+    const m = await freshModule();
+    const mk = (version: string) => ({
+      version, currentVersion: '1.0.0', date: '2025-01-02T00:00:00Z', body: `Notes ${version}`,
+      download: vi.fn(async () => {}), install: vi.fn(async () => {}), close: vi.fn(async () => {}),
+    });
+    const u1 = mk('2.0.0');
+    const u2 = mk('3.0.0');
+    const heard: Array<string | null> = [];
+    const unlisten = m.onUpdateChange((u) => { heard.push(u?.version ?? null); });
+    try {
+      checkMock.mockResolvedValueOnce(u1);
+      await expect(m.checkForUpdate()).resolves.toMatchObject({ version: '2.0.0' });
+      checkMock.mockResolvedValueOnce(u2);
+      await expect(m.checkForUpdate()).resolves.toMatchObject({ version: '3.0.0' });
+      // Replacing u1 closed it exactly once; u2 is the live pending.
+      expect(u1.close).toHaveBeenCalledTimes(1);
+      expect(u2.close).not.toHaveBeenCalled();
+      expect(heard).toEqual(['2.0.0', '3.0.0']);
+      // A later check re-offers the SAME closed u1 object: it must be
+      // skipped entirely — the caller receives the KEPT pending (u2)
+      // summary, listeners are NOT notified, and u1 is not closed again.
+      checkMock.mockResolvedValueOnce(u1);
+      await expect(m.checkForUpdate()).resolves.toMatchObject({ version: '3.0.0' });
+      expect(m.availableUpdate()).toMatchObject({ version: '3.0.0' });
+      expect(heard).toEqual(['2.0.0', '3.0.0']);
+      expect(u1.close).toHaveBeenCalledTimes(1);
+      expect(u2.close).not.toHaveBeenCalled();
+    } finally {
+      unlisten();
+    }
+  });
+
+  it('round-42 #95: appVersion sync-throw — a synchronous getVersion() throw becomes a rejected promise, never a sync throw at the call site', async () => {
+    getVersionMock.mockImplementation(() => { throw new Error('getVersion sync boom42'); });
+    const m = await freshModule();
+    let p: Promise<string> | undefined;
+    expect(() => { p = m.appVersion(); }).not.toThrow();
+    await expect(p!).rejects.toThrow('getVersion sync boom42');
+  });
 });

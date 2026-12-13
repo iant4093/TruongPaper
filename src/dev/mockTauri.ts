@@ -2,7 +2,7 @@
 // Browser-preview mock. Activates automatically when the UI is
 // opened at http://localhost:1420 without the Tauri shell and implements every
 // command with in-memory sample data so the whole studio is interactive.
-import { mockIPC, mockWindows } from '@tauri-apps/api/mocks';
+import { clearMocks, mockConvertFileSrc, mockIPC, mockWindows } from '@tauri-apps/api/mocks';
 import { parseSteamWorkshopId } from '../lib/importLinks';
 import type {
   AppSettings,
@@ -32,6 +32,50 @@ type Args = Record<string, unknown>;
 type Emitter = (event: string, payload: unknown) => void;
 
 const MB = 1024 * 1024;
+
+/** Deep clone for every live return/payload leaving the mock: callers (and
+ *  event listeners) must never alias — and mutate — the mock's stored rows
+ *  through a returned object/array. `structuredClone` first; on failure
+ *  (uncloneable test-double payloads carrying functions) a manual recursive
+ *  clone of arrays/plain objects, leaving primitives/functions as-is and
+ *  preserving cycles/shared references. */
+function safeClone<T>(value: T): T {
+  try { return structuredClone(value); } catch { /* manual fallback below */ }
+  const cloneValue = (input: unknown, seen: Map<object, unknown>): unknown => {
+    if (!input || typeof input !== 'object') return input;
+    if (seen.has(input)) return seen.get(input);
+    if (Array.isArray(input)) {
+      const out: unknown[] = [];
+      seen.set(input, out);
+      for (const item of input) out.push(cloneValue(item, seen));
+      return out;
+    }
+    const proto: unknown = Object.getPrototypeOf(input);
+    if (proto !== Object.prototype && proto !== null) return input;
+    const out: Record<string, unknown> = {};
+    seen.set(input, out);
+    for (const [key, entryValue] of Object.entries(input as Record<string, unknown>)) {
+      Object.defineProperty(out, key, {
+        value: cloneValue(entryValue, seen), enumerable: true, writable: true, configurable: true,
+      });
+    }
+    return out;
+  };
+  try { return cloneValue(value, new Map()) as T; } catch { return value; }
+}
+
+/** Compare by Unicode code points (one string per code point when spread),
+ *  matching Rust `String`/`BTreeMap` raw-key ordering — NOT UTF-16 units. */
+function compareCodePoints(a: string, b: string): number {
+  const aa = [...a];
+  const bb = [...b];
+  const n = Math.min(aa.length, bb.length);
+  for (let i = 0; i < n; i += 1) {
+    const diff = (aa[i].codePointAt(0) ?? 0) - (bb[i].codePointAt(0) ?? 0);
+    if (diff !== 0) return diff;
+  }
+  return aa.length - bb.length;
+}
 
 /** f32 rounding boundary for settings sanitization: a finite double strictly below
  *  `f32::MAX + 0.5 ULP` (ULP at the top binade is 2^104) rounds to a finite f32 in
@@ -508,6 +552,15 @@ export function createMockBackend(
       throw new Error('TruongPaper is shutting down to install an update; please try again after it restarts');
     }
   };
+  /** Steam admission after shutdown (Rust `steam.rs` `refused()`): the
+   *  sidecar task-slot admission refuses new Steam work with exactly
+   *  "Steam session is shutting down" — NOT the updater-shutdown text the
+   *  gated non-Steam commands above use. */
+  const ensureSteamSessionNotShuttingDown = (): void => {
+    if (updaterShutdownRequested) {
+      throw new Error('Steam session is shutting down');
+    }
+  };
   let isRefilling = false;
   /** Backend `SlidingRateLimiter` ceiling/window parity: at most 90
    *  requests per 300-second window (the Rust safe ceiling under the
@@ -624,9 +677,8 @@ export function createMockBackend(
       : currentDefaultFitMode();
     const resolved = fitMode === stored ? w : { ...w, adjustments: { ...w.adjustments, fitMode } };
     // IPC-style copy: callers must never alias (and mutate) the stored row
-    // through a read result. Uncloneable test-double payloads fall back to
-    // the resolved object rather than breaking the read.
-    try { return structuredClone(resolved); } catch { return resolved; }
+    // through a read result (safe-clone fallback for uncloneable payloads).
+    return safeClone(resolved);
   };
   /** SQLite `COLLATE NOCASE` ordering (db.rs list queries): case folding is
    *  ASCII-only (A–Z), then everything compares by UTF-8 byte order (SQLite
@@ -798,7 +850,9 @@ export function createMockBackend(
       items: [{ kind: 'photo_api_draw' }, { kind: 'workshop', wallpaperId: 'workshop:2841928371' }, { kind: 'photo_api_draw' }],
     },
   ];
-  const playlistsForRead = (): Playlist[] => [...playlists].sort(comparePlaylistsForRead);
+  // Deep clone: `playlist_list` results must never alias the live rows
+  // (items arrays included).
+  const playlistsForRead = (): Playlist[] => safeClone([...playlists].sort(comparePlaylistsForRead));
   /** Canonical playlist-id resolution (Rust db `resolve_stored_playlist_id` /
    *  `stored_playlist_ids_trim_eq`): trim the input id, prefer the exact
    *  stored spelling, else the first stored row whose trimmed id matches —
@@ -1075,11 +1129,14 @@ export function createMockBackend(
     // backend field name).
     featuredOnlyPersisted: featuredOnly,
     featured_only_persisted: featuredOnly,
-    unusedQueue: queue.filter(matchesActivePhotoFilter),
-    favoritePhotos: [...favorites.values()].sort(compareFavoritePhotos),
+    // Deep-cloned items: mutating a returned/emitted status (the
+    // `photo_get_status` result or any `photo-queue://updated` payload,
+    // which is this same object) must never alias the live pools.
+    unusedQueue: safeClone(queue.filter(matchesActivePhotoFilter)),
+    favoritePhotos: safeClone([...favorites.values()].sort(compareFavoritePhotos)),
     // IPC-style copy: mutating the returned status (or its per-monitor
     // photos) must never alias the live assignment map.
-    currentPhotoByMonitor: structuredClone(currentByMonitor),
+    currentPhotoByMonitor: safeClone(currentByMonitor),
     cachedBytes,
     maxCacheBytes: settings.maxPhotoCacheBytes,
     historyCount: totalHistory(),
@@ -1602,7 +1659,9 @@ export function createMockBackend(
     const source = monitors.find((m) => m.monitorId === monitorId)?.activeSource ?? { kind: 'photo_api' };
     // Installed transition (`transition_for(source)` / Rust `show_prepared`):
     // a playlist source reports its OWN transition, not the global setting.
-    emitEvent('wallpaper://changed', { monitorId, source, currentItem: shown, transitionUsed: transitionForSource(source) });
+    // Deep-cloned payload: listeners must never alias (and mutate) the live
+    // monitor source or the stored current photo through the emit.
+    emitEvent('wallpaper://changed', { monitorId, source: safeClone(source), currentItem: safeClone(shown), transitionUsed: transitionForSource(source) });
     emitLoadedForPresenting(landedId, null);
     // Background refill, backend `needs_deck_refill` + `trigger_refill`
     // shape: per-orientation when orientation skipping is on — the check is
@@ -1632,7 +1691,9 @@ export function createMockBackend(
       }, 800);
     }
     emitEvent('photo-queue://updated', photoStatus());
-    return shown;
+    // Deep-cloned return: the caller must never alias the stored current
+    // photo (the very object `shown` above is kept as) through the result.
+    return safeClone(shown);
   };
 
   /** Mirror of backend `parse_album_slug` (models.rs), in Rust ORDER:
@@ -1730,7 +1791,9 @@ export function createMockBackend(
       description: existing?.projectJson.description ?? 'A Wallpaper Engine Workshop item (browser preview data).',
       previewUrl: existing?.previewPath ?? svgThumb('#6366f1', '#0f172a', `#${workshopId}`),
       fileSizeBytes: existing?.bytes ?? 160 * MB,
-      tags: existing?.projectJson.tags ?? ['Scene'],
+      // Deep clone: the returned preview must never alias (and let callers
+      // mutate) the stored wallpaper's `projectJson.tags` array.
+      tags: safeClone(existing?.projectJson.tags ?? ['Scene']),
       timeUpdated: Math.floor(Date.now() / 1000) - 86400 * 3,
     };
   };
@@ -2188,17 +2251,22 @@ export function createMockBackend(
       }
     }
     if (s.photoCaptionByMonitor) {
-      // Mirror backend sanitize + the capped deserializer in WIRE order:
-      // Rust-trim each key first, then drop keys that are blank after
-      // trimming, overlong (>256 code points after trimming) or carrying a
-      // control character (C0/C1: U+0000–U+001F and U+007F–U+009F only,
-      // Rust `char::is_control`) after trimming. Trimmed duplicates dedupe
-      // to one entry — the later duplicate overwrites the value but keeps
-      // the FIRST position (Map#set semantics) — and the 64 cap counts
-      // DISTINCT valid trimmed keys in wire order. Missing caption parts
-      // default to false.
+      // Mirror backend sanitize + the capped deserializer in sorted
+      // raw-key (Value BTreeMap) order: Rust-trim each key first, then drop
+      // keys that are blank after trimming, overlong (>256 code points
+      // after trimming) or carrying a control character (C0/C1:
+      // U+0000–U+001F and U+007F–U+009F only, Rust `char::is_control`)
+      // after trimming. Trimmed duplicates dedupe first-wins — and the 64
+      // cap counts DISTINCT valid trimmed keys in that order. Missing
+      // caption parts default to false.
       const byTrimmedKey = new Map<string, { time: boolean; album: boolean; exif: boolean }>();
-      for (const [k, parts] of Object.entries(s.photoCaptionByMonitor)) {
+      // Backend `settings_update` merges through a `serde_json::Value`
+      // BTreeMap (sorted RAW keys), and the deserializer caps/dedupes in
+      // that order — simulate it by iterating raw keys sorted by code
+      // point, never JS insertion/wire order.
+      const sortedCaptionEntries = [...Object.entries(s.photoCaptionByMonitor)]
+        .sort(([a], [b]) => compareCodePoints(a, b));
+      for (const [k, parts] of sortedCaptionEntries) {
         const trimmedKey = rustTrim(k);
         if (!trimmedKey || [...trimmedKey].length > 256 || /[\u0000-\u001f\u007f-\u009f]/.test(trimmedKey)) continue;
         if (!byTrimmedKey.has(trimmedKey)) byTrimmedKey.set(trimmedKey, {
@@ -2301,7 +2369,9 @@ export function createMockBackend(
   const fetchMockCatalogLimited = (): PublicCatalogAlbum[] => {
     assertRateLimitBudget('rate limited by server (HTTP 429)');
     recordRateLimitRequest();
-    return catalog;
+    // Deep clone: the `photo_fetch_public_catalog` result must never alias
+    // (and let callers mutate) the live catalog rows.
+    return safeClone(catalog);
   };
 
   const handlers: Record<Exclude<IpcCommand, ExtraCommand>, (args: Args) => unknown> = {
@@ -2453,8 +2523,8 @@ export function createMockBackend(
     },
     // Backend `list_saved_albums`: `ORDER BY added_at, album_slug` (oldest
     // first) — same-millisecond adds order by slug, not insertion order.
-    photo_list_albums: () => [...savedAlbums].sort((a, b) =>
-      (a.addedAt - b.addedAt) || (a.albumSlug < b.albumSlug ? -1 : a.albumSlug > b.albumSlug ? 1 : 0)),
+    photo_list_albums: () => safeClone([...savedAlbums].sort((a, b) =>
+      (a.addedAt - b.addedAt) || (a.albumSlug < b.albumSlug ? -1 : a.albumSlug > b.albumSlug ? 1 : 0))),
     photo_toggle_album: (args) => {
       // Serde parity: `enabled: bool` — a missing/wrong-typed value rejects the
       // whole command before any mutation (no Boolean() coercion).
@@ -2943,8 +3013,33 @@ export function createMockBackend(
         throw new Error(`Unknown download source: expected 'steam' or 'ggnetwork'`);
       }
       const workshopId = parseWorkshopId(args.urlOrId);
-      // Updater gate: no new download may register inside the install window.
-      ensureNotUpdaterShutdown();
+      // Steam admission gate: no new download may register once the session
+      // is shutting down (Rust sidecar admission refusal text). A SIGNED-IN
+      // (Steam-source) download mirrors the Rust progress shape: the Rust
+      // download emits 0% `downloading` before admission, then its outer
+      // handler reports the admission failure as 0% `error` carrying the
+      // same text — emit both here before throwing.
+      if (updaterShutdownRequested) {
+        const earlySource = downloadSource === undefined || downloadSource === null
+          ? 'steam' : unitEnumVariant(downloadSource, ['steam', 'ggnetwork']);
+        if (earlySource === 'steam' && steamAccount) {
+          const refusedTitle = previewFor(workshopId).title;
+          emitEvent('steam-download://progress', {
+            workshopId,
+            title: refusedTitle,
+            progressPercent: 0,
+            state: 'downloading',
+          });
+          emitEvent('steam-download://progress', {
+            workshopId,
+            title: refusedTitle,
+            progressPercent: 0,
+            state: 'error',
+            error: 'Steam session is shutting down',
+          });
+        }
+        throw new Error('Steam session is shutting down');
+      }
       // Backend `track_download`: a second download of the same id is rejected and the
       // first download's record/steps stay exactly as they were.
       if (activeDownloads.has(workshopId)) throw new Error('This wallpaper is already downloading.');
@@ -3020,7 +3115,7 @@ export function createMockBackend(
       return wallpaperId;
     },
     steam_login_qr: () => {
-      ensureNotUpdaterShutdown();
+      ensureSteamSessionNotShuttingDown();
       // A newer sign-in supersedes any pending attempt (backend generation bump):
       // reject the prior QR/credentials promise instead of orphaning it.
       supersedePendingSteamLogins();
@@ -3055,9 +3150,10 @@ export function createMockBackend(
         || [...username].some((char) => isRustWhitespace(char) || badUsernameChar(char))) {
         throw new Error('Invalid Steam account name');
       }
-      // Updater gate after validation (backend order): a shut-down sign-in
-      // refuses without superseding any pending attempt.
-      ensureNotUpdaterShutdown();
+      // Steam admission gate after validation (backend order): a shut-down
+      // sign-in refuses with the Rust admission text without superseding
+      // any pending attempt.
+      ensureSteamSessionNotShuttingDown();
       supersedePendingSteamLogins();
       // Quiesce in-flight downloads BEFORE the token wipe/account switch
       // (backend `quiesce_downloads` at credentials login, after cancelling
@@ -3771,7 +3867,9 @@ export function createMockBackend(
       for (const wallpaperId of Object.keys(byWallpaper).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))) {
         sortedByWallpaper[wallpaperId] = byWallpaper[wallpaperId];
       }
-      return sortedByWallpaper;
+      // Deep clone: preset rows (and their nested properties/adjustments)
+      // must never alias the live preset store.
+      return safeClone(sortedByWallpaper);
     },
     wallpaper_apply_preset: (args) => {
       // The wallpaper is required FIRST (backend `apply_preset` loads the
@@ -4130,19 +4228,24 @@ export function createMockBackend(
           // defaults to false (unknown parts are dropped); a present non-boolean
           // still rejects the whole update, like the serde type error would.
           const normalizedByKey = new Map<string, { time: boolean; album: boolean; exif: boolean }>();
-          const captionEntries = Object.entries(value as Record<string, unknown>);
+          // The patch reaches the backend as a `serde_json::Value` BTreeMap
+          // (sorted RAW keys, no `preserve_order`), so the deserializer
+          // caps/dedupes in sorted-raw-key order — sort by code point here
+          // to simulate that Value order, never JS wire order.
+          const captionEntries = [...Object.entries(value as Record<string, unknown>)]
+            .sort(([a], [b]) => compareCodePoints(a, b));
           // The Rust deserializer (`de_photo_caption_by_monitor`) reads each
           // KEY first and parses the value only for keys that pass the
           // sanitize rules; invalid-key entries are skipped via `IgnoredAny`,
           // so bogus parts under them cannot reject the whole update. Mirror
-          // that pre-filter here, in WIRE order: Rust-trim the key, then skip
+          // that pre-filter here, in sorted-raw-key order: Rust-trim the key, then skip
           // keys blank after trimming, keys with control characters (Rust
           // `char::is_control`: C0/C1 only) after trimming, and keys over
           // 256 CODE POINTS after trimming — all WITHOUT validating their
-          // parts. Trimmed duplicates dedupe to one entry: the later
-          // duplicate overwrites the value but keeps the FIRST position
-          // (Map#set semantics). The 64 cap counts DISTINCT valid trimmed
-          // keys in wire order; a NEW distinct key past the cap skips
+          // parts. Trimmed duplicates dedupe to one entry: the FIRST valid
+          // occurrence in sorted-raw-key order wins (later duplicates are
+          // skipped via IgnoredAny, unvalidated). The 64 cap counts
+          // DISTINCT valid trimmed keys in that order; a NEW distinct key past the cap skips
           // WITHOUT validating its parts. Entries whose parts JSON-drop
           // (undefined/function/symbol) never reach the wire, so they do
           // not consume a cap slot either. Valid in-cap entries keep the
@@ -4567,12 +4670,28 @@ export function createMockBackend(
   };
 }
 
-export function installBrowserPreviewMocksIfNeeded(): void {
-  if (typeof window === 'undefined' || '__TAURI_INTERNALS__' in window) {
+export function installBrowserPreviewMocksIfNeeded(currentLabel: string = 'main'): void {
+  if (typeof window === 'undefined') {
+    return;
+  }
+  // Already live (the real Tauri shell, or this singleton already
+  // installed): internals present WITH a callable invoke. Internals
+  // present but invoke MISSING (post-`clearMocks`, which deletes the
+  // invoke field but leaves the internals object) must fall through and
+  // reinstall a fresh singleton instead of leaving invoke unusable.
+  let invokePresent = false;
+  try {
+    const internals = (window as unknown as { __TAURI_INTERNALS__?: { invoke?: unknown } })
+      .__TAURI_INTERNALS__;
+    invokePresent = !!internals && typeof internals.invoke === 'function';
+  } catch { invokePresent = false; }
+  if (invokePresent) {
     return;
   }
 
-  mockWindows('main', 'tray-popover');
+  const otherLabel = currentLabel === 'tray-popover' ? 'main' : 'tray-popover';
+  mockWindows(currentLabel, otherLabel);
+  mockConvertFileSrc('macos');
 
   // Minimal event bus (instead of mockIPC's `shouldMockEvents`, whose unlisten
   // leaves stale handler ids behind and logs "Couldn't find callback id").
@@ -4641,4 +4760,33 @@ export function installBrowserPreviewMocksIfNeeded(): void {
         return backend.handle(cmd, args);
     }
   });
+}
+
+/** Reset the browser-preview mocks to a FRESH singleton: clear the Tauri
+ *  mock internals (`clearMocks`, plus deleting the internals objects
+ *  themselves so the next install recreates them) and reinstall a brand
+ *  new backend + event bus under `currentLabel` (default `'main'`; the
+ *  tray passes `'tray-popover'`, which becomes the current window label
+ *  instead of `'main'`). Safe to call when nothing is installed. */
+export function resetBrowserPreviewMocks(currentLabel: string = 'main'): void {
+  if (typeof window === 'undefined') {
+    return;
+  }
+  try { clearMocks(); } catch { /* field deletion below still runs */ }
+  try {
+    const internalsWindow = window as unknown as Record<string, unknown>;
+    try { delete internalsWindow.__TAURI_INTERNALS__; } catch { /* non-configurable: field deletes below */ }
+    try { delete internalsWindow.__TAURI_EVENT_PLUGIN_INTERNALS__; } catch { /* non-configurable */ }
+    const internals = internalsWindow.__TAURI_INTERNALS__ as Record<string, unknown> | undefined;
+    if (internals && typeof internals === 'object') {
+      delete internals.invoke;
+      delete internals.convertFileSrc;
+      delete internals.metadata;
+      delete internals.transformCallback;
+      delete internals.unregisterCallback;
+      delete internals.runCallback;
+      delete internals.callbacks;
+    }
+  } catch { /* the installer below re-checks invoke presence */ }
+  installBrowserPreviewMocksIfNeeded(currentLabel);
 }

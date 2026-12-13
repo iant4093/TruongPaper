@@ -151,6 +151,20 @@ const PROBE_CONCURRENCY: usize = 4;
 
 type AvailabilityCache = HashMap<String, (Instant, GuestAvailability)>;
 
+/// Evicts every TTL-expired entry (swept on insert so expired
+/// verdicts for ids nobody asks about again cannot accumulate for
+/// the life of the process).
+fn evict_expired_availability(cache: &mut AvailabilityCache) {
+    cache.retain(|_, (at, value)| {
+        let ttl = if *value == GuestAvailability::Unknown {
+            UNKNOWN_TTL
+        } else {
+            AVAILABILITY_TTL
+        };
+        at.elapsed() < ttl
+    });
+}
+
 fn availability_cache() -> &'static parking_lot::Mutex<AvailabilityCache> {
     static CACHE: OnceLock<parking_lot::Mutex<AvailabilityCache>> = OnceLock::new();
     CACHE.get_or_init(Default::default)
@@ -275,9 +289,11 @@ pub async fn guest_availability(ids: &[String]) -> Result<HashMap<String, GuestA
         });
     }
     while let Some(Ok((id, value))) = set.join_next().await {
-        availability_cache()
-            .lock()
-            .insert(id.clone(), (Instant::now(), value));
+        {
+            let mut cache = availability_cache().lock();
+            evict_expired_availability(&mut cache);
+            cache.insert(id.clone(), (Instant::now(), value));
+        }
         if let Some(originals) = originals_by_canonical.get(&id) {
             for original in originals {
                 out.insert(original.clone(), value);

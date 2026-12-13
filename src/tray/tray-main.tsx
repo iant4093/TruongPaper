@@ -7,7 +7,11 @@ import { useFeedback } from '../store/feedback';
 import '../styles/theme.css';
 
 // The popover has no use for the web view's Reload / Inspect menu.
-document.addEventListener('contextmenu', (event) => event.preventDefault());
+// Guarded: a missing/throwing `document` at module evaluation must not
+// abort the tray bundle import.
+try {
+  document.addEventListener('contextmenu', (event) => event.preventDefault());
+} catch { /* no document events */ }
 
 /**
  * Guarded error-text extraction (mirrors `safeErrorText` in `src/App.tsx`,
@@ -247,7 +251,7 @@ export const TrayStatusBanner: React.FC = () => (
 
 async function boot() {
   // The browser-preview mock is dev-only; production builds do not carry it.
-  if (import.meta.env.DEV) (await import('../dev/mockTauri')).installBrowserPreviewMocksIfNeeded();
+  if (import.meta.env.DEV) (await import('../dev/mockTauri')).installBrowserPreviewMocksIfNeeded('tray-popover');
   const root = document.getElementById('tray-root');
   if (!root) throw new Error('The tray root element is missing.');
   ReactDOM.createRoot(root).render(

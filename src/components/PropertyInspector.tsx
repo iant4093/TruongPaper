@@ -521,6 +521,15 @@ const buildIdentifierRegexes = (): { word: RegExp; valueRef: RegExp } => {
 };
 const IDENT_REGEXES = buildIdentifierRegexes();
 
+/** Whether the code point at `index` in `text` continues an identifier:
+ *  the same continue set as `numBlockedByIdentContinue` ($ _ ZWNJ ZWJ
+ *  ID_Continue), read code-point-aware via codePointAt so an astral
+ *  continue char counts as one unit, not two surrogates. */
+const identContinueAt = (text: string, index: number): boolean => {
+  const cp = text.codePointAt(index);
+  return cp !== undefined && /[$_\u200C\u200D\p{ID_Continue}]/u.test(String.fromCodePoint(cp));
+};
+
 /** Tokenizes a condition, keeping quoted strings (which may contain operators) intact. */
 function tokenizeCondition(condition: string): ConditionToken[] | null {
   const tokens: ConditionToken[] = [];
@@ -653,8 +662,10 @@ function tokenizeCondition(condition: string): ConditionToken[] | null {
       // whole condition open). The strip-back applies to every numeric form
       // (underscored `1_0. value` too, not only all-digit prefixes): leaving
       // the dot to the next iteration tokenizes the member / `.value` suffix.
-      if (numText.endsWith('.')
-        && /^\s*(?:value|length|startsWith|endsWith|includes|indexOf|split|toLowerCase|toUpperCase|trim|replace|join)(?![A-Za-z0-9_])/.test(condition.slice(i + numText.length))) {
+      const afterDotText = condition.slice(i + numText.length);
+      const afterDotMember = /^\s*(?:value|length|startsWith|endsWith|includes|indexOf|split|toLowerCase|toUpperCase|trim|replace|join)/.exec(afterDotText);
+      if (numText.endsWith('.') && afterDotMember
+        && !identContinueAt(afterDotText, afterDotMember[0].length)) {
         numText = numText.slice(0, -1);
       }
       // Digit-led literal-shaped property names referenced as `<name>.value`
@@ -663,8 +674,8 @@ function tokenizeCondition(condition: string): ConditionToken[] | null {
       // used to fail the whole condition open). Checked BEFORE the JS
       // literal-validity rules below: as a WE property reference the name
       // is mine to resolve, whatever JS would make of the bare literal.
-      const valueSuffix = /^\s*\.\s*value(?![A-Za-z0-9_])/.exec(condition.slice(i + numText.length));
-      if (valueSuffix && /^\d/.test(numText) && !numText.includes('.')) {
+      const valueSuffix = /^\s*\.\s*value/.exec(condition.slice(i + numText.length));
+      if (valueSuffix && !identContinueAt(condition, i + numText.length + valueSuffix[0].length) && /^\d/.test(numText) && !numText.includes('.')) {
         tokens.push({ kind: 'prop', name: numText });
         i += numText.length + valueSuffix[0].length;
         continue;
@@ -695,8 +706,8 @@ function tokenizeCondition(condition: string): ConditionToken[] | null {
     // `.endsWith(..)`, `.includes(..)` — the `.value` is consumed by the
     // word branch below, the member arrives here on the next iteration.
     if (ch === '.') {
-      const member = /^\.\s*(length|startsWith|endsWith|includes|indexOf|split|toLowerCase|toUpperCase|trim|replace|join)(?![A-Za-z0-9_])/.exec(condition.slice(i));
-      if (member) {
+      const member = /^\.\s*(length|startsWith|endsWith|includes|indexOf|split|toLowerCase|toUpperCase|trim|replace|join)/.exec(condition.slice(i));
+      if (member && !identContinueAt(condition, i + member[0].length)) {
         tokens.push({ kind: 'member', member: member[1] as 'length' | 'startsWith' | 'endsWith' | 'includes' | 'indexOf' | 'split' | 'toLowerCase' | 'toUpperCase' | 'trim' | 'replace' | 'join' });
         i += member[0].length;
         continue;
@@ -1433,6 +1444,11 @@ export function resolveLocalizedText(
   locale = 'en-us'
 ): string {
   if (rawText === undefined || rawText === null) return '';
+  // A non-string OBJECT label (malformed project.json: {}, [], a nested
+  // locale map) has no usable text: return '' so the caller's fallback
+  // fires (prop.key for labels, the option value for combo labels)
+  // instead of String()-ifying to '[object Object]'.
+  if (typeof rawText === 'object') return '';
   if (typeof rawText !== 'string') return stripTagsSinglePass(String(rawText)).trim();
   if (!rawText) return '';
   const localization = project.general?.localization;
@@ -1538,6 +1554,11 @@ export function markdownPlainText(text: string): string {
   // at all, so 100k-star floods stay bounded instead of quadratic.
   if (text.length > 4096) return text.replace(/\s+/g, ' ').trim();
   const escapable = '*~[]()\\';
+  // Closer searches are windowed at 1024 exactly like renderMarkdownLite
+  // (MARKDOWN_SCAN_WINDOW below): a closer farther than that from its
+  // opener is literal in the visual render, so the aria/plain form must
+  // not strip it either — aria == visual.
+  const MARKDOWN_SCAN_WINDOW = 1024;
   // Paired-marker stripping with LINEAR scans: only PAIRED emphasis
   // markers strip (unpaired * / ~ are literal text — '2*3', 'a * b',
   // '~5' keep their markers for aria/combo names), closers are found
@@ -1568,23 +1589,32 @@ export function markdownPlainText(text: string): string {
     }
     const findCloseFrom = (needle: string, from: number): number => {
       if ((closeFailFrom.get(needle) ?? Number.POSITIVE_INFINITY) <= from) return -1;
+      const limit = Math.min(s.length, from + MARKDOWN_SCAN_WINDOW);
       let pos = from;
-      while (pos < s.length) {
+      let exhausted = false;
+      while (pos < limit) {
         const at = s.indexOf(needle[0], pos);
-        if (at < 0) break;
+        if (at < 0) { exhausted = true; break; }
+        if (at >= limit) break;
         if (!isEscapedAt(at) && s.startsWith(needle, at)) return at;
         pos = at + 1;
       }
-      closeFailFrom.set(needle, Math.min(closeFailFrom.get(needle) ?? Number.POSITIVE_INFINITY, from));
+      // Only an exhaustive failure (searched to the end) memoizes: a
+      // window cutoff is failed only for THIS start — a later start's
+      // window may still reach a closer beyond this window's end.
+      if (exhausted) closeFailFrom.set(needle, Math.min(closeFailFrom.get(needle) ?? Number.POSITIVE_INFINITY, from));
       return -1;
     };
     const findStrongClose = (from: number): number => {
       if (strongFailFrom <= from) return -1;
+      const limit = Math.min(s.length, from + MARKDOWN_SCAN_WINDOW);
       let pos = from;
       let italicOpen = false;
-      while (pos < s.length) {
+      let exhausted = false;
+      while (pos < limit) {
         const at = s.indexOf('*', pos);
-        if (at < 0) break;
+        if (at < 0) { exhausted = true; break; }
+        if (at >= limit) break;
         if (isEscapedAt(at)) { pos = at + 1; continue; }
         if (s[at + 1] === '*') {
           if (s[at + 2] === '*' && italicOpen) { italicOpen = false; pos = at + 1; continue; }
@@ -1593,7 +1623,8 @@ export function markdownPlainText(text: string): string {
         italicOpen = !italicOpen;
         pos = at + 1;
       }
-      strongFailFrom = Math.min(strongFailFrom, from);
+      // Window cutoffs do not memoize (see findCloseFrom).
+      if (exhausted) strongFailFrom = Math.min(strongFailFrom, from);
       return -1;
     };
     const findSingleClose = (from: number): number => {
@@ -1604,10 +1635,12 @@ export function markdownPlainText(text: string): string {
       // '*****' → '***'). Failed positions are recomputed per start, walking
       // the precomputed unescaped-star positions so each step advances over
       // a star (run) instead of rescanning the text between stars.
+      const limit = from + MARKDOWN_SCAN_WINDOW;
       let idx = 0;
       while (idx < starPositions.length && starPositions[idx] < from) idx += 1;
       while (idx < starPositions.length) {
         const at = starPositions[idx];
+        if (at >= limit) return -1;
         if (s[at + 1] === '*') {
           const pairClose = findCloseFrom('**', at + 2);
           const nextPos = pairClose < 0 ? at + 2 : pairClose + 2;
@@ -1657,7 +1690,8 @@ export function markdownPlainText(text: string): string {
         let j = failedLinkClose >= labelStart ? failedLinkClose : -1;
         if (j < 0) {
           let k = labelStart;
-          while (k < s.length) {
+          const labelLimit = Math.min(s.length, labelStart + MARKDOWN_SCAN_WINDOW);
+          while (k < labelLimit) {
             if (s[k] === '\\' && k + 1 < s.length && escapable.includes(s[k + 1])) { k += 2; continue; }
             if (s[k] === ']') { j = k; break; }
             k += 1;
@@ -1665,14 +1699,21 @@ export function markdownPlainText(text: string): string {
           // Unmatched '[': emit it literally and CONTINUE parsing the
           // remainder (mirroring the renderer's recovery) instead of
           // aborting to the literal rest — later emphasis/links after
-          // the '[' still strip. failedLinkClose=∞ records that no ']'
-          // exists from here on, so a '[' flood stays O(n) (each later
-          // '[' emits literally without rescanning the suffix).
-          if (j < 0) { failedLinkClose = Number.POSITIVE_INFINITY; out += '['; i += 1; continue; }
+          // the '[' still strip. A ']' past the scan window is NOT a
+          // global failure (a later '[' has a later window that may
+          // reach it), so only the no-']'-at-all case records
+          // failedLinkClose=∞ to keep a '[' flood O(n); a window miss
+          // rescans per '[' within its 1024 window instead.
+          if (j < 0) {
+            if (labelLimit >= s.length) failedLinkClose = Number.POSITIVE_INFINITY;
+            out += '['; i += 1; continue;
+          }
         }
         if (s[j + 1] === '(') {
           const end = destEndFor(j + 1);
-          if (end >= 0) { out += parse(s.slice(labelStart, j), depth + 1); i = end + 1; failedLinkClose = -1; continue; }
+          // Destination window parity: the renderer's findLinkDestEnd
+          // searches at most 1024 past the destination start.
+          if (end >= 0 && end < j + 2 + MARKDOWN_SCAN_WINDOW) { out += parse(s.slice(labelStart, j), depth + 1); i = end + 1; failedLinkClose = -1; continue; }
         }
         failedLinkClose = j;
         out += ch; i += 1; continue;
@@ -1915,7 +1956,11 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
         // An explicit `"value": null` (raw project.json) is NO default, not a
         // real substitute: it must fall through to the implicit defaults
         // below (bool false / slider min / text '') instead of bypassing them.
-        if (prop.value !== undefined && (prop.value as unknown) !== null) {
+        // An explicit `"value": ""` is likewise NO default for color/slider:
+        // the controls display their white/min fallback for an empty value,
+        // so conditions must judge that displayed default, not ''.
+        if (prop.value !== undefined && (prop.value as unknown) !== null
+          && !(prop.value === '' && (prop.type === 'color' || prop.type === 'slider'))) {
           substitute = prop.value;
           hasSubstitute = true;
         } else if (prop.type === 'bool') {
@@ -2546,7 +2591,19 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
                 // Cap at the backend's 4096 code points in the handler
                 // (maxLength counts UTF-16 units): an uncapped paste was
                 // written, rejected, and silently discarded on blur.
-                onChange={(e) => handleChange(prop.key, [...e.target.value].slice(0, 4096).join(''), false)}
+                onChange={(e) => {
+                  // Truncate by iterating code points with an early exit:
+                  // a full spread materialized the WHOLE pasted string
+                  // (unbounded) before slicing to the cap.
+                  let truncated = '';
+                  let codePoints = 0;
+                  for (const ch of e.target.value) {
+                    if (codePoints >= 4096) break;
+                    truncated += ch;
+                    codePoints += 1;
+                  }
+                  handleChange(prop.key, truncated, false);
+                }}
                 onBlur={flushWrites}
               />
             </label>

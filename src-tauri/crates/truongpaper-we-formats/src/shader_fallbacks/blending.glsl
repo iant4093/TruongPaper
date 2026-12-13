@@ -30,11 +30,11 @@ vec3 ApplyBlending(int mode, vec3 base, vec3 layer, float amount) {
     vec3 result = layer;
     if (mode == 1 || mode == 5) result = min(base, layer);
     else if (mode == 2) result = base * layer;
-    else if (mode == 3) result = 1.0 - min(vec3(1.0), (1.0 - base) / max(layer, vec3(1e-4)));
+    else if (mode == 3) result = mix(1.0 - min(vec3(1.0), (1.0 - base) / max(layer, vec3(1e-4))), vec3(0.0), step(layer, vec3(0.0)));
     else if (mode == 4) result = max(base + layer - 1.0, vec3(0.0));
     else if (mode == 6 || mode == 10) result = max(base, layer);
     else if (mode == 7) result = base + layer - base * layer;
-    else if (mode == 8) result = min(vec3(1.0), base / max(1.0 - layer, vec3(1e-4)));
+    else if (mode == 8) result = mix(min(vec3(1.0), base / max(1.0 - layer, vec3(1e-4))), vec3(1.0), step(vec3(1.0), layer));
     else if (mode == 9) result = min(base + layer, vec3(1.0));
     else if (mode == 11) result = mix(2.0 * base * layer, 1.0 - 2.0 * (1.0 - base) * (1.0 - layer), step(vec3(0.5), base));
     else if (mode == 12) result = mix(base - (1.0 - 2.0 * layer) * base * (1.0 - base), base + (2.0 * layer - 1.0) * (sqrt(max(base, vec3(0.0))) - base), step(vec3(0.5), layer));
@@ -62,7 +62,6 @@ vec3 ApplyBlending(int mode, vec3 base, vec3 layer, float amount) {
     // 32 is the default of the stock caustics effect: light on water. Screen keeps the bright
     // lines from clipping to white (WE's exact formula for 32 is not documented).
     else if (mode == 32) result = 1.0 - (1.0 - base) * (1.0 - layer);
-    if (mode == 5 || mode == 10) return result;
     return mix(base, result, amount);
 }
 // Per-mode blend functions (WE common_blending.h interface): Blend<Mode>f works on floats,

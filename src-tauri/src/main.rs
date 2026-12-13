@@ -144,6 +144,12 @@ fn trim_punctuation_padding(directive: &str) -> String {
     // frame's depth — a `,` inside a nested `[...]`/`{...}` value is
     // value content, not the field separator.
     let mut brace_in_values: Vec<(bool, usize)> = Vec::new();
+    // Indices into `brace_in_values` of the frames currently in a value,
+    // in increasing order (only the top brace frame's state ever changes,
+    // and it is the largest index, so push/pop at the end maintains the
+    // order): the last entry is the nearest in-value brace in O(1),
+    // instead of rescanning the whole stack per whitespace run.
+    let mut in_value_brace_indices: Vec<usize> = Vec::new();
     // Previous significant char for the quote check, tracked explicitly:
     // an escaped char (`\a`, `\{`) is pushed verbatim to `out` but must
     // NOT become prev — deriving prev by scanning `out` backwards found
@@ -209,11 +215,10 @@ fn trim_punctuation_padding(directive: &str) -> String {
             // commas are value content. The field frame's depth still
             // gates boundary runs below, so whitespace hugging a comma
             // inside the nested frame stays verbatim value content.
-            let (in_value, field_depth) = brace_in_values
-                .iter()
-                .rev()
-                .find(|(v, _)| *v)
-                .copied()
+            let (in_value, field_depth) = in_value_brace_indices
+                .last()
+                .and_then(|&idx| brace_in_values.get(idx).copied())
+                .map(|(_, depth)| (true, depth))
                 .unwrap_or((false, usize::MAX));
             let prev = out.chars().last();
             // An escaped char is content, never structure: `\{`/`\=`/`\,`
@@ -293,20 +298,35 @@ fn trim_punctuation_padding(directive: &str) -> String {
             '}' => {
                 if matches!(stack.last(), Some(Frame::Brace)) {
                     stack.pop();
+                    // The popped frame is the largest brace index, so when
+                    // it was in a value it is the last in-value index.
+                    if brace_in_values.last().is_some_and(|(v, _)| *v) {
+                        in_value_brace_indices.pop();
+                    }
                     brace_in_values.pop();
                 }
             }
             '=' => {
                 if matches!(stack.last(), Some(Frame::Brace)) {
                     if let Some(top) = brace_in_values.last_mut() {
-                        top.0 = true;
+                        if !top.0 {
+                            top.0 = true;
+                            let idx = brace_in_values.len() - 1;
+                            in_value_brace_indices.push(idx);
+                        }
                     }
                 }
             }
             ',' => {
                 if matches!(stack.last(), Some(Frame::Brace)) {
                     if let Some(top) = brace_in_values.last_mut() {
-                        top.0 = false;
+                        if top.0 {
+                            top.0 = false;
+                            let idx = brace_in_values.len() - 1;
+                            if in_value_brace_indices.last() == Some(&idx) {
+                                in_value_brace_indices.pop();
+                            }
+                        }
                     }
                 }
             }
@@ -759,7 +779,12 @@ fn salvage_unbalanced_directive(
         for end in (start + 1..=pieces.len()).rev() {
             total_attempts += 1;
             if total_attempts > MAX_SALVAGE_TOTAL_ATTEMPTS {
-                return;
+                // Per-start exhaustion, not whole-salvage failure: abandon
+                // this start's remaining joins and move to the next start
+                // (each later start likewise breaks on its first attempt
+                // while the total budget stays spent, so the scan still
+                // terminates promptly).
+                break;
             }
             if estimated_len(start, end) > MAX_SALVAGE_CANDIDATE_BYTES {
                 // Oversized candidate: skip it WITHOUT allocating the
@@ -983,12 +1008,55 @@ fn rewrite_field_value(value: &str) -> Option<String> {
                     if j >= chars.len() {
                         return None;
                     }
-                    let unit: String = chars[i..=j].iter().collect();
-                    if unit.bytes().any(|b| matches!(b, b',' | b'{' | b'}' | b'=')) {
+                    // Guard the hex *content* between the braces, not the
+                    // delimiters themselves: testing the whole `\u{...}`
+                    // unit always matched its own `{`/`}` and rejected
+                    // every well-formed escape. The content must be
+                    // non-empty hex (regex `\u{...}` syntax allows no
+                    // `,`/`=` separators either).
+                    let content = &chars[i + 2..j];
+                    if content.is_empty() || content.iter().any(|ch| !ch.is_ascii_hexdigit()) {
                         return None;
                     }
+                    let unit: String = chars[i..=j].iter().collect();
                     out.push_str(&unit);
                     i = j + 1;
+                } else if matches!(chars[i], 'p' | 'P') {
+                    // Unicode property escape: the whole `\pL` / `\PL` /
+                    // `\p{...}` / `\P{...}` is ONE atom. Consuming only
+                    // the `p` left the property letter as a separate atom
+                    // (a following quantifier expanded over just the
+                    // letter), and a `\p{...}` brace pair was literalized
+                    // quantifier-by-quantifier when a quantifier followed.
+                    out.push(chars[i]);
+                    i += 1;
+                    if i < chars.len() && chars[i] == '{' {
+                        let mut j = i + 1;
+                        while j < chars.len() && chars[j] != '}' {
+                            j += 1;
+                        }
+                        if j >= chars.len() {
+                            return None;
+                        }
+                        // Property content: no field-structure chars may
+                        // hide inside (they would end the field upstream
+                        // even though the braces here are literal).
+                        if chars[i + 1..j]
+                            .iter()
+                            .any(|ch| matches!(ch, ',' | '=' | '{' | '}'))
+                        {
+                            return None;
+                        }
+                        for ch in &chars[i..=j] {
+                            out.push(*ch);
+                        }
+                        i = j + 1;
+                    } else if i < chars.len() {
+                        out.push(chars[i]);
+                        i += 1;
+                    } else {
+                        return None;
+                    }
                 } else {
                     out.push(chars[i]);
                     i += 1;
@@ -1071,11 +1139,21 @@ fn rewrite_field_value(value: &str) -> Option<String> {
                 frames.last_mut()?.atoms.clear();
             }
             '{' => {
-                // Try a quantifier `{n}` / `{n,}` / `{n,m}` (+ lazy suffix).
+                // Try a quantifier `{n}` / `{n,}` / `{n,m}` (+ lazy suffix),
+                // allowing padding spaces (`{2, 3}`, `{ 2 , 3 }`): the
+                // directive normalization preserves value-internal padding
+                // inside a nested quantifier brace, so a spaceless-only
+                // parse literalized those braces instead of expanding.
                 let mut j = i + 1;
+                while j < chars.len() && chars[j].is_whitespace() {
+                    j += 1;
+                }
                 let mut min_s = String::new();
                 while j < chars.len() && chars[j].is_ascii_digit() {
                     min_s.push(chars[j]);
+                    j += 1;
+                }
+                while j < chars.len() && chars[j].is_whitespace() {
                     j += 1;
                 }
                 let mut is_range = false;
@@ -1083,8 +1161,14 @@ fn rewrite_field_value(value: &str) -> Option<String> {
                 if j < chars.len() && chars[j] == ',' {
                     is_range = true;
                     j += 1;
+                    while j < chars.len() && chars[j].is_whitespace() {
+                        j += 1;
+                    }
                     while j < chars.len() && chars[j].is_ascii_digit() {
                         max_s.push(chars[j]);
+                        j += 1;
+                    }
+                    while j < chars.len() && chars[j].is_whitespace() {
                         j += 1;
                     }
                 }
@@ -1113,22 +1197,57 @@ fn rewrite_field_value(value: &str) -> Option<String> {
                         if k < chars.len() && matches!(chars[k], '?' | '+') {
                             k += 1; // lazy/possessive: match-existence is unchanged
                         }
-                        out.truncate(atom_start);
-                        match max {
+                        // Cumulative OUTPUT cap checked *during* expansion
+                        // (before allocating/pushing the expanded form):
+                        // nested quantifiers multiply — each expansion
+                        // repeats an atom that may itself be a previous
+                        // expansion — so per-quantifier count caps alone
+                        // let one field grow without bound. Exceeding the
+                        // cap rejects the rewrite (caller fall back).
+                        const MAX_REWRITTEN_FIELD_BYTES: usize = 1024 * 1024;
+                        let expansion_len = match max {
                             Some(m) => {
                                 if m < min {
                                     return None;
                                 }
+                                let extra = (m - min) as usize;
+                                if extra > 1000 {
+                                    return None;
+                                }
+                                // `min` copies + the nested-optional tail
+                                // (`(?:atom<tail>)?` per extra repetition).
+                                atom.len().checked_mul(min as usize).and_then(|base| {
+                                    extra
+                                        .checked_mul(atom.len().saturating_add(6))
+                                        .and_then(|tail| base.checked_add(tail))
+                                })
+                            }
+                            None => atom.len().checked_mul(min as usize).and_then(|base| {
+                                base.checked_add(atom.len()).and_then(|v| v.checked_add(7))
+                            }),
+                        };
+                        let Some(expansion_len) = expansion_len else {
+                            return None;
+                        };
+                        if atom_start
+                            .checked_add(expansion_len)
+                            .is_none_or(|total| total > MAX_REWRITTEN_FIELD_BYTES)
+                        {
+                            return None;
+                        }
+                        out.truncate(atom_start);
+                        match max {
+                            Some(m) => {
                                 for _ in 0..min {
                                     out.push_str(&atom);
                                 }
                                 let extra = m - min;
-                                if extra > 1000 {
-                                    return None;
-                                }
                                 let mut tail = String::new();
                                 for _ in 0..extra {
                                     tail = format!("(?:{}{})?", atom, tail);
+                                    if tail.len() > MAX_REWRITTEN_FIELD_BYTES {
+                                        return None;
+                                    }
                                 }
                                 out.push_str(&tail);
                             }
@@ -1138,6 +1257,9 @@ fn rewrite_field_value(value: &str) -> Option<String> {
                                 }
                                 out.push_str(&format!("(?:{})*", atom));
                             }
+                        }
+                        if out.len() > MAX_REWRITTEN_FIELD_BYTES {
+                            return None;
                         }
                         frames.last_mut()?.atoms.clear();
                         i = k;
@@ -1238,20 +1360,45 @@ fn rewrite_problematic_directive(candidate: &str) -> Option<String> {
         let mut stack: Vec<char> = Vec::new();
         let mut close_brace: Option<usize> = None;
         let mut escaped = false;
+        // Quote-aware (mirroring `find_span_close`/`split_field_pieces`):
+        // a `}` inside a quoted field value is content, not the fields
+        // brace close — the old quote-blind scan ended the field list at
+        // that inner `}` and rejected (or mis-split) the directive.
+        let mut in_quote = false;
+        let mut prev_significant: Option<char> = None;
         for (off, ch) in fields_body_with_brace.char_indices() {
+            if in_quote {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    in_quote = false;
+                    prev_significant = Some('"');
+                }
+                continue;
+            }
             if escaped {
                 escaped = false;
                 continue;
             }
             match ch {
                 '\\' => escaped = true,
-                '[' | '{' => stack.push(ch),
+                '"' if quote_starts_field_value(prev_significant, stack.last() == Some(&'{')) => {
+                    in_quote = true;
+                }
+                '[' | '{' => {
+                    stack.push(ch);
+                    prev_significant = Some(ch);
+                }
                 ']' if stack.last() == Some(&'[') => {
                     stack.pop();
+                    prev_significant = Some(ch);
                 }
                 '}' => {
                     if stack.last() == Some(&'{') {
                         stack.pop();
+                        prev_significant = Some(ch);
                         if stack.is_empty() {
                             close_brace = Some(off);
                             break;
@@ -1261,7 +1408,11 @@ fn rewrite_problematic_directive(candidate: &str) -> Option<String> {
                         break;
                     }
                 }
-                _ => {}
+                _ => {
+                    if !ch.is_whitespace() {
+                        prev_significant = Some(ch);
+                    }
+                }
             }
         }
         let close_brace = close_brace?;

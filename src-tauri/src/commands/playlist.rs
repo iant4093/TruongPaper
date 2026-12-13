@@ -29,6 +29,24 @@ pub async fn playlist_save(
 }
 
 /// Deletes a playlist; displays that used it fall back to the Photo API.
+/// Whether `source` names the deleted playlist under trim-equivalence:
+/// a stored source may carry a padded playlist id (`" pl-1 "`) while the
+/// deleted-source construction uses the trimmed id — exact equality
+/// missed those and left a dangling deleted-playlist source in place.
+fn source_is_deleted_playlist(source: &WallpaperSource, deleted: &WallpaperSource) -> bool {
+    match (source, deleted) {
+        (
+            WallpaperSource::Playlist {
+                playlist_id: stored,
+            },
+            WallpaperSource::Playlist {
+                playlist_id: target,
+            },
+        ) => stored.trim() == target.trim(),
+        (a, b) => a == b,
+    }
+}
+
 #[tauri::command]
 pub async fn playlist_delete(
     app: AppHandle,
@@ -36,6 +54,10 @@ pub async fn playlist_delete(
     photo: State<'_, PhotoServiceState>,
     playlist_id: String,
 ) -> Result<(), String> {
+    // Canonicalize the id once (trim): the deleted-source construction,
+    // the pending-apply scan, and every source comparison below key off
+    // the trimmed spelling, matching how stored playlist ids read back.
+    let playlist_id = playlist_id.trim().to_string();
     // Entry gate: the delete rewrites persisted sources and then applies the Photo API
     // fallback to affected displays — neither may happen in the updater install window.
     crate::commands::updater::ensure_not_updater_shutdown()?;
@@ -47,20 +69,31 @@ pub async fn playlist_delete(
     // runtime, and has persisted/installed nothing yet).
     let pending_item_ids: Vec<String> = {
         let conn = state.db.lock();
-        db::get_playlist(&conn, &playlist_id)
-            .ok()
-            .flatten()
-            .map(|playlist| {
-                playlist
-                    .items
-                    .iter()
-                    .filter_map(|item| match item {
-                        PlaylistItem::Workshop { wallpaper_id } => Some(wallpaper_id.clone()),
-                        PlaylistItem::PhotoApiDraw => None,
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
+        // Fail closed on a DB read error (log + abort BEFORE the row is
+        // deleted): `ok().flatten().unwrap_or_default()` masked a failed
+        // read as "no Workshop items", so the in-flight-apply pass below
+        // would never visit monitors applying those wallpapers and a
+        // racing apply could resurrect the deleted playlist unchecked.
+        match db::get_playlist(&conn, &playlist_id) {
+            Ok(Some(playlist)) => playlist
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    PlaylistItem::Workshop { wallpaper_id } => Some(wallpaper_id.clone()),
+                    PlaylistItem::PhotoApiDraw => None,
+                })
+                .collect(),
+            Ok(None) => Vec::new(),
+            Err(err) => {
+                tracing::warn!(
+                    "playlist_delete: could not read playlist {playlist_id} \
+                     before deleting it: {err}"
+                );
+                return Err(format!(
+                    "could not read the playlist before deleting it: {err}"
+                ));
+            }
+        }
     };
     let affected = {
         let conn = state.db.lock();
@@ -90,7 +123,7 @@ pub async fn playlist_delete(
             match db::monitor_sources(&state.db.lock()) {
                 Ok(sources) => {
                     for (monitor_id, source) in sources {
-                        if source == deleted_source {
+                        if source_is_deleted_playlist(&source, &deleted_source) {
                             candidates.insert(monitor_id);
                         }
                     }
@@ -111,7 +144,7 @@ pub async fn playlist_delete(
                 if state
                     .host
                     .monitor(&drawn)
-                    .is_some_and(|rt| rt.source == deleted_source)
+                    .is_some_and(|rt| source_is_deleted_playlist(&rt.source, &deleted_source))
                 {
                     candidates.insert(monitor_id);
                 }
@@ -211,16 +244,18 @@ pub async fn playlist_delete(
                 let drawn_deleted = match &current {
                     Ok((_, playlist_exists)) if !playlist_exists => {
                         let drawn = state.host.routed_entry_id(monitor_id);
-                        state
-                            .host
-                            .monitor(&drawn)
-                            .is_some_and(|rt| rt.source == deleted_source)
+                        state.host.monitor(&drawn).is_some_and(|rt| {
+                            source_is_deleted_playlist(&rt.source, &deleted_source)
+                        })
                     }
                     _ => false,
                 };
                 let resurrects_deleted = match &current {
                     Ok((cur, playlist_exists)) if !playlist_exists => {
-                        let candidate = cur.as_ref() == Some(&deleted_source) || drawn_deleted;
+                        let candidate = cur
+                            .as_ref()
+                            .is_some_and(|s| source_is_deleted_playlist(s, &deleted_source))
+                            || drawn_deleted;
                         if !candidate {
                             false
                         } else {
@@ -241,7 +276,9 @@ pub async fn playlist_delete(
                             let conn = state.db.lock();
                             let still_deleted = db::monitor_sources(&conn)
                                 .and_then(|sources| {
-                                    Ok(sources.get(monitor_id) == Some(&deleted_source))
+                                    Ok(sources.get(monitor_id).is_some_and(|s| {
+                                        source_is_deleted_playlist(s, &deleted_source)
+                                    }))
                                 })
                                 .and_then(|is_deleted| {
                                     db::get_playlist(&conn, &playlist_id)
@@ -300,9 +337,11 @@ pub async fn playlist_delete(
                         // returning Ok with the dangling playlist source
                         // persisted (a later restore would fail on it).
                         let still_deleted = db::monitor_sources(&conn)
-                            .and_then(
-                                |sources| Ok(sources.get(monitor_id) == Some(&deleted_source)),
-                            )
+                            .and_then(|sources| {
+                                Ok(sources.get(monitor_id).is_some_and(|s| {
+                                    source_is_deleted_playlist(s, &deleted_source)
+                                }))
+                            })
                             .and_then(|is_deleted| {
                                 db::get_playlist(&conn, &playlist_id)
                                     .map(|playlist| (is_deleted, playlist.is_none()))
@@ -353,7 +392,11 @@ pub async fn playlist_delete(
                         // newer choice), but log them distinctly instead of
                         // silently skipping the safe-fallback persist.
                         let persisted_deleted = match db::monitor_sources(&conn) {
-                            Ok(sources) if sources.get(monitor_id) == Some(&deleted_source) => {
+                            Ok(sources)
+                                if sources.get(monitor_id).is_some_and(|s| {
+                                    source_is_deleted_playlist(s, &deleted_source)
+                                }) =>
+                            {
                                 match db::get_playlist(&conn, &playlist_id) {
                                     Ok(p) => p.is_none(),
                                     Err(err) => {

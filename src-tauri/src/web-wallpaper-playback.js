@@ -846,22 +846,33 @@
   // Preserve the wallpaper's own mix. Multiply media levels and Web Audio's
   // final output by the user's master level instead of replacing the mix.
   const media = HTMLMediaElement.prototype;
-  const volume = Object.getOwnPropertyDescriptor(media, 'volume');
+  let volume = null;
+  try { volume = Object.getOwnPropertyDescriptor(media, 'volume'); } catch {}
   function syncMedia(element) {
+    if (!volume || typeof volume.get !== 'function' || typeof volume.set !== 'function') return;
     if (!mediaLevels.has(element)) mediaLevels.set(element, volume.get.call(element));
     const level = mediaLevels.get(element) * (routedMedia.has(element) ? 1 : masterVolume);
     if (volume.get.call(element) !== level) volume.set.call(element, level);
   }
-  Object.defineProperty(media, 'volume', {
-    ...volume,
-    get() { return mediaLevels.get(this) ?? volume.get.call(this); },
-    set(value) {
-      const level = Number(value);
-      if (!(level >= 0 && level <= 1)) return volume.set.call(this, value);
-      mediaLevels.set(this, level);
-      syncMedia(this);
-    },
-  });
+  // Configurable check + guarded install (round-42), mirroring the
+  // `src`/`srcObject` traps below: a non-configurable `volume` (or a
+  // throwing `defineProperty` on an exotic engine) must skip the trap —
+  // `syncMedia` above still drives the native accessors — instead of
+  // unwinding out of the preload and losing every wrap after this point.
+  try {
+    if (volume && typeof volume.get === 'function' && typeof volume.set === 'function' && volume.configurable) {
+      Object.defineProperty(media, 'volume', {
+        ...volume,
+        get() { return mediaLevels.get(this) ?? volume.get.call(this); },
+        set(value) {
+          const level = Number(value);
+          if (!(level >= 0 && level <= 1)) return volume.set.call(this, value);
+          mediaLevels.set(this, level);
+          syncMedia(this);
+        },
+      });
+    }
+  } catch {}
 
   // Listener wiring (`pause`/`ended`/`emptied`) is separate from active
   // tracking: an element can carry intent without ever passing through
@@ -1749,7 +1760,21 @@
     const id = ++nextId;
     const frame = { callback, handle: null };
     frames.set(id, frame);
-    if (!paused) schedule(id, frame);
+    if (!paused) {
+      // Roll back the registration on a throwing native request
+      // (round-42): the entry was registered before `schedule` ran, and
+      // keeping it would strand a frame no native handle will ever fire
+      // (and no id the page can cancel — the throw reaches the page
+      // before `return id`). The thaw path's per-entry catch keeps its
+      // queued entries for a later retry; this immediate-registration
+      // path instead propagates the native throw like an unwrapped rAF.
+      try {
+        schedule(id, frame);
+      } catch (err) {
+        try { frames.delete(id); } catch {}
+        throw err;
+      }
+    }
     return id;
   };
   window.cancelAnimationFrame = (id) => {
@@ -2074,15 +2099,19 @@
         // Remove this root's listeners (stable refs recorded at wiring)
         // before forgetting it: a re-wire must not stack duplicates, and a
         // root the page keeps alive must not keep driving this preload.
-        try {
-          const handlers = wiredShadowHandlers.get(root);
-          if (handlers) {
-            root.removeEventListener('play', handlers.onPlay, true);
-            root.removeEventListener('animationstart', handlers.onShadowAnimation, true);
-            root.removeEventListener('transitionrun', handlers.onShadowAnimation, true);
-            wiredShadowHandlers.delete(root);
-          }
-        } catch {}
+        // Per-leg guards (round-42): one throwing removal (or handler
+        // read) must not skip the remaining legs, and the registry
+        // delete runs in its own try so a throwing leg cannot strand
+        // the pruned root in `wiredShadowHandlers` for a re-wire to
+        // stack duplicates on.
+        let handlers = null;
+        try { handlers = wiredShadowHandlers.get(root); } catch {}
+        if (handlers) {
+          try { root.removeEventListener('play', handlers.onPlay, true); } catch {}
+          try { root.removeEventListener('animationstart', handlers.onShadowAnimation, true); } catch {}
+          try { root.removeEventListener('transitionrun', handlers.onShadowAnimation, true); } catch {}
+        }
+        try { wiredShadowHandlers.delete(root); } catch {}
         // Forget the host's scan mark *and its ancestors'* so a later
         // re-insertion (moved subtree) is scanned and re-wired instead of
         // skipped at the first scan-marked ancestor: the scan only descends
@@ -2915,10 +2944,20 @@
   // before install are observed by the install itself.
   let shadowObserverInstalled = false;
   const installShadowObserver = () => {
-    if (shadowObserverInstalled || typeof MutationObserver !== 'function') return false;
-    const rootElement = document.documentElement;
+    if (shadowObserverInstalled) return false;
+    // Guarded ctor resolution (round-42): a hostile/replaced
+    // `MutationObserver` global (throwing getter, non-constructible
+    // function) must fail this attempt retryably, not unwind.
+    let MutationObserverCtor = null;
+    try { MutationObserverCtor = typeof MutationObserver === 'function' ? MutationObserver : null; } catch {}
+    if (!MutationObserverCtor) return false;
+    let rootElement = null;
+    try { rootElement = document.documentElement; } catch { return false; }
     if (!rootElement) return false;
-    shadowObserverInstalled = true;
+    // NOTE: `shadowObserverInstalled` is latched only after the ctor +
+    // observe below succeed (round-42) — latching it here (the old
+    // order) made a throwing ctor/observe permanent, so no retry through
+    // the deferred-install path could ever succeed.
     // Recursive scan: `querySelectorAll` alone stays in the light DOM, so nested
     // open roots (a shadow root inside a shadow root) were never wired. Walk
     // each element's open shadow root as well; observing wired roots (above)
@@ -2980,7 +3019,13 @@
       }
     };
     scanForShadowRootsFn = scanForShadowRoots;
-    shadowObserver = new MutationObserver((records) => {
+    // Guarded ctor + observe (round-42): either may throw on a hostile
+    // engine/page, and a throw here must fail the attempt retryably
+    // (latch stays clear, deferred install retries) instead of escaping
+    // the initial install call and aborting the rest of this IIFE.
+    let observer = null;
+    try {
+      observer = new MutationObserverCtor((records) => {
       // `<source>`-reset legs FIRST (round-31), keyed on the intent
       // generations captured at callback entry: a same-batch
       // reinsertion+swap (or a swap of a detached-parked element) must
@@ -3060,9 +3105,16 @@
       // item 2): generations as of this callback's end (including any
       // recordings its own prune/reattach legs made), for the elements
       // its records named as targets.
-      noteObserverDrain(records);
-    });
-    shadowObserver.observe(rootElement, { childList: true, subtree: true });
+        noteObserverDrain(records);
+      });
+      observer.observe(rootElement, { childList: true, subtree: true });
+    } catch {
+      try { observer?.disconnect?.(); } catch {}
+      return false;
+    }
+    shadowObserver = observer;
+    // Latch only after ctor + observe succeeded (round-42).
+    shadowObserverInstalled = true;
     // Roots wired before this install (the `attachShadow` wrap runs even
     // while `documentElement` was still missing) were never observed:
     // observe them now, or insertions inside them stay invisible.
@@ -3070,7 +3122,10 @@
       try { shadowObserver.observe(wiredRoot, { childList: true, subtree: true }); } catch {}
     }
     // Roots that already existed when this preload ran (no insertion will fire).
-    scanForShadowRoots(rootElement);
+    // Guarded (round-42): the observer is already live and latched, so a
+    // throwing initial scan must not unwind the install (or the IIFE);
+    // observer records will rescan their targets as they arrive.
+    try { scanForShadowRoots(rootElement); } catch {}
     // Frames already present likewise get insertion sync (their load may
     // still be in flight; a completed one's state applies immediately).
     // `subframeWindows` (hoisted below) includes shadow-tree iframes from
@@ -3078,14 +3133,21 @@
     try { subframeWindows().forEach(syncInsertedSubframe); } catch {}
     return true;
   };
-  if (!installShadowObserver()) {
+  // Initial install guarded (round-42): even though the install now
+  // fails soft internally, a throw here must fall into the deferred
+  // retry below — never abort the rest of this IIFE.
+  let shadowObserverReady = false;
+  try { shadowObserverReady = installShadowObserver(); } catch { shadowObserverReady = false; }
+  if (!shadowObserverReady) {
     // Deferred install (see above): retry until `documentElement` exists.
     // A `MutationObserver` on `document` fires when the parser inserts
     // `<html>` (the `wallpaper-stage.js` pattern); DOMContentLoaded is the
     // backstop if the mutation path is unavailable in some engine.
     let retryObserver = null;
     const retryInstall = () => {
-      if (!installShadowObserver()) return;
+      let ready = false;
+      try { ready = installShadowObserver(); } catch { ready = false; }
+      if (!ready) return;
       try { retryObserver?.disconnect(); } catch {}
       retryObserver = null;
     };

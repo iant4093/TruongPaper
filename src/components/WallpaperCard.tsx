@@ -171,7 +171,22 @@ export const anyModalOpenInDom = (): boolean =>
  *  The first caller in a frame computes it; later callers in the same frame
  *  reuse it, and the next frame recomputes. */
 let anyModalOpenCache: boolean | null = null;
+/** One guarded observer invalidating the per-frame cache when a modal
+ *  mounts/unmounts mid-frame (childList changes under <body>): without it,
+ *  a modal opening after the first caller in the frame computed `false`
+ *  kept handlers reading "no modal" until the next frame. The rAF clearing
+ *  below stays as the throttle for frames with no DOM change. */
+let anyModalCacheObserver: MutationObserver | null = null;
+const ensureAnyModalCacheObserver = (): void => {
+  if (anyModalCacheObserver) return;
+  if (typeof MutationObserver === 'undefined' || typeof document === 'undefined' || !document.body) return;
+  try {
+    anyModalCacheObserver = new MutationObserver(() => { anyModalOpenCache = null; });
+    anyModalCacheObserver.observe(document.body, { childList: true, subtree: true });
+  } catch { anyModalCacheObserver = null; }
+};
 const anyModalOpenInDomCached = (): boolean => {
+  ensureAnyModalCacheObserver();
   if (anyModalOpenCache !== null) return anyModalOpenCache;
   anyModalOpenCache = anyModalOpenInDom();
   if (typeof requestAnimationFrame === 'function') {

@@ -889,14 +889,41 @@ impl WallpaperHost {
     }
 
     /// Replaces album names made from a slug once the real titles are known.
+    ///
+    /// The `title` closure runs *without* the `photo_captions` lock held:
+    /// it reads the database (see the `photo.rs` caller), and holding the
+    /// captions lock across it inverted the lock order against paths that
+    /// reach captions under other locks — and deadlocked outright if the
+    /// closure ever re-entered a captions reader. Snapshot the distinct
+    /// slugs under the lock, resolve them unlocked, then re-acquire and
+    /// apply (a caption inserted/evicted in between simply keeps its
+    /// current album until the next refresh).
     pub fn refresh_album_titles(&self, title: impl Fn(&str) -> Option<String>) {
+        let slugs: Vec<String> = {
+            let captions = self.photo_captions.lock();
+            let mut seen = std::collections::HashSet::new();
+            let mut slugs = Vec::new();
+            for caption in captions.values() {
+                if seen.insert(caption.album_slug.clone()) {
+                    slugs.push(caption.album_slug.clone());
+                }
+            }
+            slugs
+        };
+        let titles: HashMap<String, String> = slugs
+            .iter()
+            .filter_map(|slug| title(slug).map(|t| (slug.clone(), t)))
+            .collect();
+        if titles.is_empty() {
+            return;
+        }
         let changed = {
             let mut captions = self.photo_captions.lock();
             let mut changed = false;
             for caption in captions.values_mut() {
-                if let Some(t) = title(&caption.album_slug) {
+                if let Some(t) = titles.get(&caption.album_slug) {
                     if caption.album.as_deref() != Some(t.as_str()) {
-                        caption.album = Some(t);
+                        caption.album = Some(t.clone());
                         changed = true;
                     }
                 }
@@ -1045,8 +1072,19 @@ impl WallpaperHost {
                 break;
             };
             let landing = entry.landing_snapshot();
-            restored |=
-                Self::materialize_written(monitors, global_paused, connected, &key, &landing);
+            // Transition-only guard (see `materialize_written_inner`): this
+            // entry's snapshot source/wallpaper/uniforms describe the span
+            // source, so they must not overwrite the target's direct paired
+            // fields where the target already carries them.
+            let transition_only = entry.paired_uniforms.is_none();
+            restored |= Self::materialize_written_inner(
+                monitors,
+                global_paused,
+                connected,
+                &key,
+                &landing,
+                transition_only,
+            );
             restored |= restore_clobbered_entry(monitors, &key.0, entry);
         }
         // Entries the chain unwind never matched (a direct apply landed on
@@ -1133,6 +1171,19 @@ impl WallpaperHost {
         restored
     }
 
+    /// Whether a target entry carries no direct paired `set_source` fields:
+    /// its source / wallpaper / uniforms are exactly the defaults a fresh
+    /// entry is created with (per-field defaults are indistinguishable from
+    /// a direct apply that installed defaults, so the test is entry-level —
+    /// a direct photo's non-default uniforms, for instance, count as direct
+    /// fields even though its source/wallpaper read as the defaults).
+    fn target_lacks_direct_fields(rt: &MonitorRuntime) -> bool {
+        let defaults = MonitorRuntime::default();
+        rt.source == defaults.source
+            && rt.wallpaper_id.is_none()
+            && uniforms_equal(&rt.uniforms, &defaults.uniforms)
+    }
+
     /// Materializes a discarded stash entry's written fields onto its *target*
     /// monitor: the routed write landed on the span source only, so the
     /// target's own entry still carries its pre-apply fields. Once the target
@@ -1145,8 +1196,32 @@ impl WallpaperHost {
         monitors: &mut HashMap<String, MonitorRuntime>,
         global_paused: bool,
         connected: &[String],
+        key: &(String, String),
+        written: &SpanSourceSnapshot,
+    ) -> bool {
+        Self::materialize_written_inner(monitors, global_paused, connected, key, written, false)
+    }
+
+    /// [`Self::materialize_written`] with the transition-only guard: a
+    /// transition-only stash entry (`paired_uniforms: None` — a routed
+    /// `set_transition_secs` with no paired routed `set_source`) carries the
+    /// *span source's* source/wallpaper/uniforms in its landing snapshot,
+    /// not the target's apply. Materializing those onto a target whose own
+    /// entry already holds direct paired `set_source` fields (landed there
+    /// directly while the span was up) would overwrite the incoming
+    /// wallpaper under the runtime about to land. So for such an entry the
+    /// snapshot's source/wallpaper/uniforms apply only where the target
+    /// entry lacks direct fields (see [`Self::target_lacks_direct_fields`]);
+    /// `transition_secs` — the entry's actual payload — always applies.
+    /// Call sites: the span-toggle drain and the per-display landing drain
+    /// in `replace_runtime_locked`.
+    fn materialize_written_inner(
+        monitors: &mut HashMap<String, MonitorRuntime>,
+        global_paused: bool,
+        connected: &[String],
         (source_id, target_id): &(String, String),
         written: &SpanSourceSnapshot,
+        preserve_target_direct_fields: bool,
     ) -> bool {
         if source_id == target_id {
             return false;
@@ -1172,8 +1247,15 @@ impl WallpaperHost {
                 user_paused: global_paused,
                 ..MonitorRuntime::default()
             });
-        rt.source = written.source.clone();
-        rt.wallpaper_id = written.wallpaper_id.clone();
+        // Transition-only guard (see the `_inner` doc): snapshot
+        // source/wallpaper/uniforms must not overwrite the target's direct
+        // paired fields; they apply only where the target entry lacks them.
+        let apply_snapshot_fields =
+            !preserve_target_direct_fields || Self::target_lacks_direct_fields(rt);
+        if apply_snapshot_fields {
+            rt.source = written.source.clone();
+            rt.wallpaper_id = written.wallpaper_id.clone();
+        }
         // The landed-runtime stamp never moves here: materialization
         // installs fields only — generation/active (and with them the
         // stamp naming the target's own landed runtime) stay put. (The
@@ -1186,7 +1268,11 @@ impl WallpaperHost {
         // (accent) would false-negative until the next install. Value
         // equality is not landed identity; only an install that replaces
         // generation/active restamps.)
-        rt.uniforms = written.uniforms;
+        if apply_snapshot_fields {
+            rt.uniforms = written.uniforms;
+        }
+        // The transition always applies: it is the transition-only entry's
+        // payload, and for paired entries it is part of the installed fields.
         rt.transition_secs = written.transition_secs;
         true
     }
@@ -2077,9 +2163,21 @@ impl WallpaperHost {
                 // copy its written fields onto its target first (like the
                 // span-toggle drain), or the target's own entry keeps its
                 // pre-apply source/wallpaper/uniforms/transition under the
-                // runtime installed below.
+                // runtime installed below. A transition-only entry is the
+                // exception for source/wallpaper/uniforms (see
+                // `materialize_written_inner`): its snapshot describes the
+                // span source, so it must not overwrite this target's direct
+                // paired fields — only its transition applies there.
                 let landing = entry.landing_snapshot();
-                Self::materialize_written(&mut monitors, global, &connected, &key, &landing);
+                let transition_only = entry.paired_uniforms.is_none();
+                Self::materialize_written_inner(
+                    &mut monitors,
+                    global,
+                    &connected,
+                    &key,
+                    &landing,
+                    transition_only,
+                );
                 if restore_clobbered_entry(&mut monitors, &key.0, entry)
                     && !restored_sources.contains(&key.0)
                 {
@@ -2326,6 +2424,15 @@ impl WallpaperHost {
             return pending.remove(monitor_id).map(|(_, img)| img);
         }
         None
+    }
+
+    /// The host's current generation for `monitor_id` (`None` when the host
+    /// has no entry for it). The render thread's photo drain validates a
+    /// delivered decode against this: the renderer's own synced generation
+    /// lags the host between a landing and the next sync pass, so a decode
+    /// superseded in that window must not install or arm its retry.
+    pub fn monitor_generation(&self, monitor_id: &str) -> Option<u64> {
+        self.monitors.lock().get(monitor_id).map(|rt| rt.generation)
     }
 
     /// Clones every monitor's runtime state (render loop / webview manager tick).
@@ -4951,6 +5058,122 @@ mod tests {
         assert_eq!(a.uniforms.zoom, 3.0);
         assert_eq!(a.transition_secs, Some(2.5));
         assert!(a.active.is_scene());
+    }
+
+    /// Span source A showing "orig", a transition-only routed entry for B
+    /// (no paired uniforms), and B's own entry already carrying direct
+    /// paired `set_source` fields for "incoming" (the shape a direct paired
+    /// write leaves on the target while span is up).
+    fn host_with_transition_only_entry_and_direct_b() -> WallpaperHost {
+        let host = WallpaperHost::new();
+        host.set_span_source(Some("A".into()));
+        host.set_source(
+            "A",
+            WallpaperSource::Workshop {
+                wallpaper_id: "orig".into(),
+            },
+            Some("orig".into()),
+            CompositorUniforms {
+                zoom: 1.25,
+                ..Default::default()
+            },
+        );
+        host.set_runtime("A", scene(), UniversalAdjustments::default(), false);
+        host.set_transition_secs("B", Some(2.5));
+        {
+            let mut monitors = host.monitors.lock();
+            let rt = monitors
+                .entry("B".to_string())
+                .or_insert_with(MonitorRuntime::default);
+            rt.source = WallpaperSource::Workshop {
+                wallpaper_id: "incoming".into(),
+            };
+            rt.wallpaper_id = Some("incoming".into());
+            rt.uniforms = CompositorUniforms {
+                zoom: 3.0,
+                ..Default::default()
+            };
+        }
+        host
+    }
+
+    fn assert_b_kept_direct_fields(host: &WallpaperHost) {
+        let b = host.monitor("B").unwrap();
+        assert_eq!(
+            b.source,
+            WallpaperSource::Workshop {
+                wallpaper_id: "incoming".into()
+            },
+            "the transition-only snapshot describes the span source, not B"
+        );
+        assert_eq!(b.wallpaper_id.as_deref(), Some("incoming"));
+        assert_eq!(b.uniforms.zoom, 3.0, "direct paired uniforms must survive");
+        // The entry's actual payload — the routed transition — does apply.
+        assert_eq!(b.transition_secs, Some(2.5));
+    }
+
+    #[test]
+    fn span_toggle_drain_transition_only_keeps_target_direct_fields() {
+        let host = host_with_transition_only_entry_and_direct_b();
+        // Span turns off: the drain materializes the entry onto B.
+        host.set_span_source(None);
+        assert_b_kept_direct_fields(&host);
+        let a = host.monitor("A").unwrap();
+        assert_eq!(a.wallpaper_id.as_deref(), Some("orig"));
+        assert_eq!(a.uniforms.zoom, 1.25);
+        assert_eq!(a.transition_secs, None, "the span source is restored");
+    }
+
+    #[test]
+    fn per_display_landing_transition_only_keeps_target_direct_fields() {
+        let host = host_with_transition_only_entry_and_direct_b();
+        // B's runtime lands per-display (Webview is not span-eligible): the
+        // landing drain materializes the entry onto B before installing.
+        host.set_runtime(
+            "B",
+            webview(WebviewKind::Web, "B"),
+            UniversalAdjustments::default(),
+            false,
+        );
+        assert_b_kept_direct_fields(&host);
+        assert!(matches!(
+            host.monitor("B").unwrap().active,
+            ActiveRuntime::Webview { .. }
+        ));
+        let a = host.monitor("A").unwrap();
+        assert_eq!(a.wallpaper_id.as_deref(), Some("orig"));
+        assert_eq!(a.uniforms.zoom, 1.25);
+        assert_eq!(a.transition_secs, None, "the span source is restored");
+    }
+
+    #[test]
+    fn refresh_album_titles_resolves_the_closure_without_the_captions_lock() {
+        let host = WallpaperHost::new();
+        let caption = |slug: &str, album: Option<&str>| crate::photo_caption::PhotoCaption {
+            album_slug: slug.into(),
+            album: album.map(str::to_string),
+            exif: None,
+        };
+        host.set_photo_caption(PathBuf::from("/a.jpg"), caption("slug-a", Some("Slug A")));
+        host.set_photo_caption(PathBuf::from("/b.jpg"), caption("slug-b", None));
+        // The closure re-enters a captions reader: it would deadlock if the
+        // refresh still held `photo_captions` across the call.
+        host.refresh_album_titles(|slug| {
+            assert!(host.photo_caption(Path::new("/a.jpg")).is_some());
+            (slug == "slug-a").then(|| "Real A".to_string())
+        });
+        assert_eq!(
+            host.photo_caption(Path::new("/a.jpg"))
+                .unwrap()
+                .album
+                .as_deref(),
+            Some("Real A")
+        );
+        assert_eq!(
+            host.photo_caption(Path::new("/b.jpg")).unwrap().album,
+            None,
+            "a slug with no known title keeps its current album"
+        );
     }
 
     #[test]

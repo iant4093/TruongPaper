@@ -1647,6 +1647,10 @@ struct GpuParticleSet {
     /// views when a referenced layer output is replaced on a resize.
     tex_path: Option<String>,
     slot0_rt_kind: Option<RtSlotKind>,
+    /// Colour slot 0 declared an `_rt_` render target (recognised or
+    /// not): an unrecognised one binds transparent black on rebind,
+    /// never the soft dot.
+    slot0_is_rt: bool,
 }
 
 /// Normal map and strength of a refracting particle material.
@@ -4906,6 +4910,7 @@ impl SceneRenderer {
                     .unwrap_or(&self.transparent.view),
                 None => match set.slot0_rt_kind {
                     Some(k) => self.rt_slot_view(k).unwrap_or(&self.transparent.view),
+                    None if set.slot0_is_rt => &self.transparent.view,
                     None => &self.soft_particle,
                 },
             };
@@ -4976,41 +4981,120 @@ impl SceneRenderer {
         let mut output_replaced = false;
         fx.plan.resize(new_size.0, new_size.1);
         fx.baked_size = new_size;
-        // Plan FBOs: recreate exactly the targets allocated at load.
+        // Two-pass rebuild mirroring load allocation order: pass 1
+        // refunds every SHRINKING allocation first so growers charge
+        // against the freed budget; pass 2 allocates in load order —
+        // referenced layer output, then plan FBOs in plan order, then
+        // the group target. The old interleaved HashMap-order loop
+        // could starve a grower behind an arbitrary shrinker and
+        // allocate 1px fallbacks despite the total fitting.
+        enum RebuildKind {
+            Output,
+            Target(RenderTargetId),
+            Group,
+        }
+        struct RebuildJob {
+            kind: RebuildKind,
+            old_w: u32,
+            old_h: u32,
+            old_format: wgpu::TextureFormat,
+            new_w: u32,
+            new_h: u32,
+            new_format: wgpu::TextureFormat,
+            refunded: bool,
+        }
+        let alloc_bytes = |w: u32, h: u32, format: wgpu::TextureFormat| -> u64 {
+            let bpp = u64::from(format.block_copy_size(None).unwrap_or(8)).max(1);
+            u64::from(w) * u64::from(h) * bpp
+        };
+        let mut jobs: Vec<RebuildJob> = Vec::new();
+        let old_output = layer.id.and_then(|id| self.layer_outputs.remove(&id));
+        if let Some(old) = &old_output {
+            jobs.push(RebuildJob {
+                kind: RebuildKind::Output,
+                old_w: old.width,
+                old_h: old.height,
+                old_format: FBO_FORMAT,
+                new_w: fx.plan.width,
+                new_h: fx.plan.height,
+                new_format: FBO_FORMAT,
+                refunded: false,
+            });
+        }
         let old_targets = std::mem::take(&mut fx.targets);
-        for (id, old) in old_targets {
-            self.refund_fbo_bytes(old.width, old.height, old.format);
-            let Some(desc) = fx.plan.all_fbos().find(|d| d.id == id).cloned() else {
-                continue;
-            };
-            let (w, h) = self
-                .budget_fbo(device, desc.width, desc.height, desc.format)
-                .unwrap_or((1, 1));
-            let label = format!("{}:{:?}", layer.key(), id);
-            fx.targets
-                .insert(id, create_target(device, &label, w, h, desc.format));
+        // Targets dropped from the resized plan refund outright (no job).
+        for (id, old) in &old_targets {
+            if !fx.plan.all_fbos().any(|d| &d.id == id) {
+                self.refund_fbo_bytes(old.width, old.height, old.format);
+            }
+        }
+        // Plan FBOs recreate exactly the targets allocated at load, in
+        // plan order.
+        for desc in fx.plan.all_fbos() {
+            if let Some(old) = old_targets.get(&desc.id) {
+                jobs.push(RebuildJob {
+                    kind: RebuildKind::Target(desc.id.clone()),
+                    old_w: old.width,
+                    old_h: old.height,
+                    old_format: old.format,
+                    new_w: desc.width,
+                    new_h: desc.height,
+                    new_format: desc.format,
+                    refunded: false,
+                });
+            }
         }
         // Composition group target (+ its base draw, which binds it).
-        if let Some(group) = fx.group.as_mut() {
-            self.refund_fbo_bytes(group.target.width, group.target.height, HDR_FORMAT);
-            let (w, h) = self
-                .budget_fbo(device, fx.plan.width, fx.plan.height, HDR_FORMAT)
-                .unwrap_or((1, 1));
-            group.target = create_target(device, "scene_group", w, h, HDR_FORMAT);
-            group.base = self.make_simple_draw(device, &group.target.view);
+        if let Some(group) = fx.group.as_ref() {
+            jobs.push(RebuildJob {
+                kind: RebuildKind::Group,
+                old_w: group.target.width,
+                old_h: group.target.height,
+                old_format: HDR_FORMAT,
+                new_w: fx.plan.width,
+                new_h: fx.plan.height,
+                new_format: HDR_FORMAT,
+                refunded: false,
+            });
         }
-        // Referenced composite output, if this layer has one.
-        if let Some(id) = layer.id {
-            if let Some(old) = self.layer_outputs.remove(&id) {
-                self.refund_fbo_bytes(old.width, old.height, FBO_FORMAT);
-                let (w, h) = self
-                    .budget_fbo(device, fx.plan.width, fx.plan.height, FBO_FORMAT)
-                    .unwrap_or((1, 1));
-                self.layer_outputs.insert(
-                    id,
-                    create_target(device, "scene_layer_output", w, h, FBO_FORMAT),
-                );
-                output_replaced = true;
+        // Pass 1: refund shrinkers first.
+        for job in &mut jobs {
+            if alloc_bytes(job.new_w, job.new_h, job.new_format)
+                < alloc_bytes(job.old_w, job.old_h, job.old_format)
+            {
+                self.refund_fbo_bytes(job.old_w, job.old_h, job.old_format);
+                job.refunded = true;
+            }
+        }
+        // Pass 2: refund-then-charge the rest and allocate, in order.
+        for job in jobs {
+            if !job.refunded {
+                self.refund_fbo_bytes(job.old_w, job.old_h, job.old_format);
+            }
+            let (w, h) = self
+                .budget_fbo(device, job.new_w, job.new_h, job.new_format)
+                .unwrap_or((1, 1));
+            match job.kind {
+                RebuildKind::Output => {
+                    if let Some(id) = layer.id {
+                        self.layer_outputs.insert(
+                            id,
+                            create_target(device, "scene_layer_output", w, h, FBO_FORMAT),
+                        );
+                        output_replaced = true;
+                    }
+                }
+                RebuildKind::Target(id) => {
+                    let label = format!("{}:{:?}", layer.key(), id);
+                    fx.targets
+                        .insert(id, create_target(device, &label, w, h, job.new_format));
+                }
+                RebuildKind::Group => {
+                    if let Some(group) = fx.group.as_mut() {
+                        group.target = create_target(device, "scene_group", w, h, HDR_FORMAT);
+                        group.base = self.make_simple_draw(device, &group.target.view);
+                    }
+                }
             }
         }
         // Quads at the new size (sprite-sheet plain-copy fallback keeps
@@ -5965,6 +6049,12 @@ impl SceneRenderer {
                             .and_then(|p| p.textures.first().cloned().flatten())
                             .filter(|t| !t.trim().is_empty())
                             .and_then(|t| rt_slot_kind(&t, layer.id));
+                        // Any `_rt_` colour slot — recognised or not — is a
+                        // render target, never the soft-particle dot.
+                        let slot0_is_rt = first_pass
+                            .as_ref()
+                            .and_then(|p| p.textures.first().cloned().flatten())
+                            .is_some_and(|t| t.trim().starts_with("_rt_"));
                         let tex_path = first_pass.map(|p| {
                             (
                                 p.textures
@@ -6078,6 +6168,10 @@ impl SceneRenderer {
                             // is only for sets with no colour slot at all.
                             None => match slot0_rt_kind {
                                 Some(k) => self.rt_slot_view(k).unwrap_or(&self.transparent.view),
+                                // Unknown `_rt_` slot name: transparent black,
+                                // not the soft dot (the slot declared a
+                                // render target, just not a recognised one).
+                                None if slot0_is_rt => &self.transparent.view,
                                 None => &self.soft_particle,
                             },
                         };
@@ -6137,6 +6231,7 @@ impl SceneRenderer {
                             binds_full_frame: matches!(slot0_rt_kind, Some(RtSlotKind::FullFrame)),
                             tex_path: tex_path.clone(),
                             slot0_rt_kind,
+                            slot0_is_rt,
                         });
                         set_plan.push(pi);
                     }
@@ -8212,8 +8307,10 @@ impl SceneRenderer {
                     &t.draw.uniform,
                     0,
                     bytemuck::bytes_of(&SimpleUniforms::new(
-                        matrices.model_view_projection
-                            * Mat4::from_translation(t.quad_offset.extend(0.0)),
+                        mat4_mul_sane(
+                            matrices.model_view_projection,
+                            Mat4::from_translation(t.quad_offset.extend(0.0)),
+                        ),
                         hdr_tint(layer.color, layer.brightness, layer.alpha),
                     )),
                 );

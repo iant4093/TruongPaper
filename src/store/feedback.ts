@@ -155,8 +155,34 @@ const safeArraySnapshotDetailed = (value: unknown): { items: unknown[]; incomple
       return { items: out, incomplete: isArray };
     }
     try {
-      for (const entry of value as Iterable<unknown>) {
-        out.push(entry);
+      // Obtain the iterator by calling the CAPTURED `Symbol.iterator`
+      // function with the value as receiver, then step it manually: a
+      // `for...of` would RE-READ `value[Symbol.iterator]` (a second,
+      // possibly different or throwing getter read) instead of using the
+      // function captured above.
+      let iterator: unknown;
+      try {
+        iterator = (iteratorFn as (this: unknown) => Iterator<unknown>).call(value);
+      } catch { return { items: out, incomplete: true }; }
+      if (!iterator || (typeof iterator !== 'object' && typeof iterator !== 'function')) {
+        return { items: out, incomplete: true };
+      }
+      let nextFn: unknown;
+      try { nextFn = (iterator as Iterator<unknown>).next; } catch { return { items: out, incomplete: true }; }
+      if (typeof nextFn !== 'function') return { items: out, incomplete: true };
+      const nextTyped = nextFn as (this: Iterator<unknown>) => IteratorResult<unknown, unknown>;
+      for (;;) {
+        let step: IteratorResult<unknown, unknown>;
+        try { step = nextTyped.call(iterator as Iterator<unknown>); } catch { return { items: out, incomplete: true }; }
+        if (!step || typeof step !== 'object') return { items: out, incomplete: true };
+        let done: unknown;
+        let stepValue: unknown;
+        try {
+          done = step.done;
+          if (!done) stepValue = step.value;
+        } catch { return { items: out, incomplete: true }; }
+        if (done) break;
+        out.push(stepValue);
         if (out.length > MAX_ARRAY_SNAPSHOT_ITEMS) {
           // Cap exceeded: stop consuming (never hang on an infinite
           // iterable) and treat the read as failed — skip this snapshot
@@ -227,8 +253,13 @@ const noteKnownConfirmToken = (token: object | undefined, id: number): void => {
 
 /** Non-array toasts (external partial reset) read as an empty list. */
 const safeToastsOf = (state: FeedbackState): Toast[] => {
-  try { return Array.isArray(state.toasts) ? state.toasts : []; }
-  catch { return []; }
+  try {
+    // Read `state.toasts` ONCE into a local: a per-read-varying getter
+    // must not pair the `Array.isArray` verdict from one read with a
+    // different value from a second read.
+    const local: unknown = state.toasts;
+    return Array.isArray(local) ? local as Toast[] : [];
+  } catch { return []; }
 };
 
 /** A toast entry that survives filtering, with every field read ONCE:
@@ -724,10 +755,15 @@ export const useFeedback = create<FeedbackState>((set, get) => {
                 return typeof value === 'function' ? value : originalFeedbackActions[key];
               };
               const toastsField = field('toasts');
+              // Snapshot ONCE and spread that already-taken snapshot array:
+              // re-snapshotting (or spreading the live field) would re-read
+              // the iterator and could pair one read's verdict with another
+              // read's entries.
+              const toastsSnapshot = safeArraySnapshotDetailed(toastsField);
               let toasts: Toast[] = [];
               if (Array.isArray(toastsField)) {
-                toasts = safeArraySnapshotDetailed(toastsField).incomplete ? toastsField as Toast[] : [...toastsField];
-              } else if (safeArraySnapshotDetailed(toastsField).incomplete) {
+                toasts = toastsSnapshot.incomplete ? toastsField as Toast[] : [...toastsSnapshot.items] as Toast[];
+              } else if (toastsSnapshot.incomplete) {
                 toasts = toastsField as Toast[];
               }
               const confirmField = field('confirm');
@@ -1022,10 +1058,11 @@ export const useFeedback = create<FeedbackState>((set, get) => {
       if (detailed.incomplete) return false;
       for (const candidate of detailed.items) {
         // Entry identity present in the CURRENT toasts: the very object this
-        // attempt built, with the id this attempt allocated (single guarded
-        // read — the object is this attempt's plain entry copy).
+        // attempt built. Identity alone proves it landed; the id the caller
+        // returns comes from the ONE read it captured into its local — the
+        // entry's `id` is never re-read here.
         if (candidate !== attemptEntry) continue;
-        try { if ((candidate as Toast).id === attemptEntry.id) return true; } catch { return false; }
+        return true;
       }
       return false;
     };
@@ -1118,9 +1155,19 @@ export const useFeedback = create<FeedbackState>((set, get) => {
       // no notification), which previously satisfied a ref-based
       // landed-check and returned a phantom id. Never-seen: retry instead.
       const landedEntry = attemptEntryHolder.entry;
-      if (landedEntry && (entryLanded(landedEntry) || seenToastEntries.has(landedEntry))) {
-        committedToastId = landedEntry.id;
-        return landedEntry.id;
+      // Read the published entry's id ONCE (guarded) into a local and use
+      // ONLY that local from here on — never re-read `landedEntry.id` for
+      // the landed comparison or the return value.
+      let landedId: number | null = null;
+      if (landedEntry) {
+        try {
+          const readId: unknown = landedEntry.id;
+          if (typeof readId === 'number' && Number.isFinite(readId)) landedId = readId;
+        } catch { landedId = null; }
+      }
+      if (landedEntry && landedId !== null && (entryLanded(landedEntry) || seenToastEntries.has(landedEntry))) {
+        committedToastId = landedId;
+        return landedId;
       }
     }
     return committedToastId ?? 0;

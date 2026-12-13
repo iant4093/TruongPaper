@@ -1869,6 +1869,18 @@ fn photo_rotation_allowed(source: &WallpaperSource, explicit: bool, photo_runtim
 /// coverage on a partial failure). The overall result is `Ok` when at
 /// least one monitor applied (mirroring the post-show recording-error
 /// pattern), else the first collected failure (or the no-photo message).
+/// Reloads the skip-mismatched-orientation setting (default `true` when
+/// unset): rotation reloads it at pick time, after decode, and again at
+/// revalidation — like the featured filter — so a settings edit landing
+/// during a refill/decode await is honored instead of the group-entry
+/// snapshot carrying stale.
+fn reload_skip_mismatched_setting(state: &PhotoServiceState) -> Result<bool, String> {
+    let conn = state.db.lock();
+    Ok(get_setting(&conn, SETTING_SKIP_MISMATCHED_ORIENTATION)
+        .map_err(e)?
+        .unwrap_or(true))
+}
+
 async fn rotate_photo_targets(
     app: &AppHandle,
     state: &PhotoServiceState,
@@ -2049,6 +2061,21 @@ async fn rotate_photo_targets(
         };
         active_filter.image_width = base_filter.image_width;
         active_filter.required_orientation = base_filter.required_orientation.clone();
+        // Reload skip-mismatched at pick time (like the filter above):
+        // a settings edit during the refill await must be honored here,
+        // not just the group-entry snapshot. On a reload failure keep
+        // the last value and surface the error instead of aborting.
+        match reload_skip_mismatched_setting(state) {
+            Ok(fresh) => skip_mismatched = fresh,
+            Err(err) => {
+                tracing::warn!(
+                    "photo rotation for {mid} failed to reload skip-mismatched at pick: {err}"
+                );
+                if first_recording_error.is_none() {
+                    first_recording_error = Some(err);
+                }
+            }
+        }
         // Re-read the carrier's orientation after the refill await: a
         // monitor rotation during the refill would otherwise pick with
         // the stale pre-refill `required_orientation` above.
@@ -2060,6 +2087,8 @@ async fn rotate_photo_targets(
                 .unwrap_or(*is_portrait);
             active_filter.required_orientation =
                 Some(display_orientation(portrait_now).as_str().into());
+        } else {
+            active_filter.required_orientation = None;
         }
         for id in on_screen {
             if !displayed_ids.contains(&id) {
@@ -2104,11 +2133,24 @@ async fn rotate_photo_targets(
                     continue;
                 }
             };
-            // Re-read the carrier's orientation after the decode await
-            // too: a monitor rotation during the decode must be reflected
-            // in the revalidation filter below (which copies
+            // Reload skip-mismatched after the decode await too, then
+            // re-read the carrier's orientation: a settings edit (or a
+            // monitor rotation) during the decode must be reflected in
+            // the revalidation filter below (which copies
             // `active_filter.required_orientation`), or a now-mismatched
-            // photo would pass the post-decode eligibility check.
+            // (or now-allowed) photo would pass/fail the post-decode
+            // eligibility check on a stale setting.
+            match reload_skip_mismatched_setting(state) {
+                Ok(fresh) => skip_mismatched = fresh,
+                Err(err) => {
+                    tracing::warn!(
+                        "photo rotation for {mid} failed to reload skip-mismatched after decode: {err}"
+                    );
+                    if first_recording_error.is_none() {
+                        first_recording_error = Some(err);
+                    }
+                }
+            }
             if skip_mismatched {
                 let portrait_now = live_monitor_orientations(app)
                     .iter()
@@ -2117,6 +2159,8 @@ async fn rotate_photo_targets(
                     .unwrap_or(*is_portrait);
                 active_filter.required_orientation =
                     Some(display_orientation(portrait_now).as_str().into());
+            } else {
+                active_filter.required_orientation = None;
             }
             {
                 // Revalidate after the decode window under ONE DB-lock scope: reload the
@@ -2131,8 +2175,24 @@ async fn rotate_photo_targets(
                         let (_, mut post_filter, _) =
                             truongpaper_photo_api::load_active_filter(&conn, None).map_err(e)?;
                         post_filter.image_width = active_filter.image_width;
-                        post_filter.required_orientation =
-                            active_filter.required_orientation.clone();
+                        // Reload skip-mismatched at revalidation too, from
+                        // this same locked connection: a settings edit
+                        // landing after the post-decode reload above must
+                        // still govern eligibility (and orientation is
+                        // re-read live for the same reason).
+                        let skip_now = get_setting(&conn, SETTING_SKIP_MISMATCHED_ORIENTATION)
+                            .map_err(e)?
+                            .unwrap_or(true);
+                        post_filter.required_orientation = if skip_now {
+                            let portrait_now = live_monitor_orientations(app)
+                                .iter()
+                                .find(|(live_id, _)| live_id == mid)
+                                .map(|(_, portrait)| *portrait)
+                                .unwrap_or(*is_portrait);
+                            Some(display_orientation(portrait_now).as_str().into())
+                        } else {
+                            None
+                        };
                         active_filter = post_filter;
                         let blacklisted: bool = conn
                             .query_row(
@@ -2868,41 +2928,42 @@ fn retry_empty_displays_with_budget(
     attempts_used: u32,
     wait: std::time::Duration,
 ) {
-    static RUNNING: AtomicBool = AtomicBool::new(false);
+    // Guard-id claim: `RUNNING` holds the owning task's guard id (0 =
+    // idle), claimed with a CAS from 0. Losers NEVER touch `RUN_TOKEN` —
+    // the previous publish-first scheme let every losing caller bump
+    // (and CAS-restore) the token the winner's guard compared against,
+    // racing the winner's own publication. Only the winner, after its
+    // CAS swap, fetch_adds a fresh token; its guard clears `RUNNING`
+    // only while both the guard id in `RUNNING` and the token in
+    // `RUN_TOKEN` are still its own (CAS back to 0), so a predecessor's
+    // drop can never clear a successor's claim and vice versa.
+    static RUNNING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     static RUN_TOKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    // Publish the token BEFORE claiming `RUNNING`: the previous task's
-    // guard-drop checks `RUN_TOKEN == own` before clearing `RUNNING`, and
-    // with swap-then-increment a successor that had swapped `RUNNING=true`
-    // but not yet bumped the token could have its flag cleared by the
-    // predecessor's guard drop (letting a third task run concurrently).
-    // Publishing first makes the predecessor's check fail closed. A caller
-    // that loses the swap race restores the token publication when it is
-    // still the latest value, so the running task's guard still matches.
-    let token = RUN_TOKEN.fetch_add(1, Ordering::AcqRel) + 1;
-    if RUNNING.swap(true, Ordering::AcqRel) {
-        let _ = RUN_TOKEN.compare_exchange(
-            token,
-            token.wrapping_sub(1),
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
+    static NEXT_GUARD_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let guard_id = NEXT_GUARD_ID.fetch_add(1, Ordering::AcqRel) + 1;
+    if RUNNING
+        .compare_exchange(0, guard_id, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
         return;
     }
+    // Winner only: publish a fresh token after claiming the guard id.
+    let token = RUN_TOKEN.fetch_add(1, Ordering::AcqRel) + 1;
     // RAII (mirrors `RefillingGuard`): reset the flag on drop too, so a panic or an aborted
-    // retry task cannot leave `RUNNING` stuck true and disable retries for the whole run.
-    // The token keeps this task's guard from clearing a *successor* task's flag (the
+    // retry task cannot leave `RUNNING` stuck at its guard id and disable retries for the whole run.
+    // The token+guard-id check keeps this task's guard from clearing a *successor* task's flag (the
     // post-loop recheck below may already have spawned one), and vice versa.
-    struct RetryGuard(u64);
+    struct RetryGuard(u64, u64);
     impl Drop for RetryGuard {
         fn drop(&mut self) {
-            if RUN_TOKEN.load(Ordering::Acquire) == self.0 {
-                RUNNING.store(false, Ordering::Release);
+            if RUN_TOKEN.load(Ordering::Acquire) == self.1 {
+                let _ = RUNNING.compare_exchange(self.0, 0, Ordering::AcqRel, Ordering::Acquire);
             }
         }
     }
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        let _guard = RetryGuard(token);
+        let _guard = RetryGuard(guard_id, token);
         let mut attempts_used = attempts_used;
         let mut wait = wait;
         while attempts_used < MAX_EMPTY_DISPLAY_RETRY_ATTEMPTS {
@@ -2925,8 +2986,13 @@ fn retry_empty_displays_with_budget(
         // display is still empty and the episode's attempt budget is not spent;
         // a racing new caller either wins the flag (its task handles it and ours
         // no-ops) or sees ours.
-        if RUN_TOKEN.load(Ordering::Acquire) == token {
-            RUNNING.store(false, Ordering::Release);
+        // End-check by token + guard id: only still clear `RUNNING` when
+        // both are still ours (CAS guard-id -> 0), then reschedule.
+        if RUN_TOKEN.load(Ordering::Acquire) == token
+            && RUNNING
+                .compare_exchange(guard_id, 0, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
             if attempts_used < MAX_EMPTY_DISPLAY_RETRY_ATTEMPTS
                 && !empty_photo_displays(&app).is_empty()
             {
@@ -3079,30 +3145,40 @@ pub async fn photo_add_album(
                     "photo_add_album: saved-albums list failed ({list_err}); \
                      falling back to a targeted read for {slug}"
                 );
-                match conn.query_row(
-                    "SELECT album_slug, title, description, category, album_url, \
-                            cover_thumbnail_url, cover_blurhash, image_count, \
-                            is_enabled, added_at \
-                     FROM saved_albums WHERE album_slug = ?1 \
-                     ORDER BY added_at, album_slug LIMIT 1",
-                    [&slug],
-                    |r| {
-                        Ok(SavedAlbumRow {
-                            album_slug: r.get(0)?,
-                            title: r.get(1)?,
-                            description: r.get(2)?,
-                            category: r.get(3)?,
-                            album_url: r.get(4)?,
-                            cover_thumbnail_url: r.get(5)?,
-                            cover_blurhash: r.get(6)?,
-                            image_count: r.get::<_, Option<i64>>(7)?.map(|n| n.max(0) as u32),
-                            is_enabled: r.get::<_, i64>(8)? != 0,
-                            added_at: r.get(9)?,
-                        })
-                    },
-                ) {
-                    Ok(row) => vec![row],
-                    Err(rusqlite::Error::QueryReturnedNoRows) => Vec::new(),
+                // Fetch the candidate rows and let
+                // `preservation_album_row` pick (exact canonical row,
+                // else the oldest canonical-equivalent legacy-spelling
+                // row): an exact-slug targeted read missed a stored row
+                // under a legacy spelling (case/padding) and treated the
+                // re-add as brand-new, overwriting its metadata.
+                let targeted_rows = (|| -> Result<Vec<SavedAlbumRow>, rusqlite::Error> {
+                    let mut stmt = conn.prepare(
+                        "SELECT album_slug, title, description, category, album_url, \
+                                cover_thumbnail_url, cover_blurhash, image_count, \
+                                is_enabled, added_at \
+                         FROM saved_albums \
+                         ORDER BY added_at, album_slug",
+                    )?;
+                    let rows = stmt
+                        .query_map([], |r| {
+                            Ok(SavedAlbumRow {
+                                album_slug: r.get(0)?,
+                                title: r.get(1)?,
+                                description: r.get(2)?,
+                                category: r.get(3)?,
+                                album_url: r.get(4)?,
+                                cover_thumbnail_url: r.get(5)?,
+                                cover_blurhash: r.get(6)?,
+                                image_count: r.get::<_, Option<i64>>(7)?.map(|n| n.max(0) as u32),
+                                is_enabled: r.get::<_, i64>(8)? != 0,
+                                added_at: r.get(9)?,
+                            })
+                        })?
+                        .collect::<Result<Vec<_>, _>>()?;
+                    Ok(rows)
+                })();
+                match targeted_rows {
+                    Ok(rows) => rows,
                     Err(targeted_err) => {
                         return Err(format!(
                             "could not read stored album {slug} before re-adding it \

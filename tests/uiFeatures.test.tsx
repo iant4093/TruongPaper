@@ -55,6 +55,10 @@ afterEach(() => {
   // The cap leg also releases its gate in its own finally (below); this
   // is the belt-and-braces reset for any other gated batch.
   setSettingsBusy({ backupAction: null, downloadingMissing: false, installing: false, savingCount: 0 });
+  // Round-42 #92: reset the playlistsBusy registry too — a save/import/delete
+  // leg gated by a failed batch would otherwise hold its flag across tests
+  // and disable every later playlist control.
+  setPlaylistsBusy({ savingDraft: false, importingPlaylists: false, deletingPlaylist: false });
 });
 
 const NEON = 'workshop:2841928371';
@@ -2222,6 +2226,13 @@ describe('Playlists', () => {
       }
       await cleanupOp(async () => { await useAppStore.getState().applyMonitorSource('DISPLAY-2', display2Before); });
       await cleanupOp(async () => { await useAppStore.getState().updateSettings({ rotationIntervalSeconds: rotationBefore }); });
+      // Round-42 #92: after the own-try cleanups above, VERIFY the
+      // restores actually landed backend-side — monitors_list for the
+      // DISPLAY-2 source, settings_get for the rotation interval.
+      const restoredMonitors = await invoke<Array<{ monitorId: string; activeSource: unknown }>>('monitors_list');
+      expect(restoredMonitors.find((m) => m.monitorId === 'DISPLAY-2')?.activeSource).toEqual(display2Before);
+      const restoredSettings = await invoke<{ rotationIntervalSeconds: number }>('settings_get');
+      expect(restoredSettings.rotationIntervalSeconds).toBe(rotationBefore);
     }
   }, 15000);
 
@@ -2907,24 +2918,31 @@ describe('Settings: backup & restore', () => {
     await openApp();
     useAppStore.setState({ steamAccount: 'ian' });
     await goto('Settings', /^Settings$/);
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Sign out' })); });
-    await act(async () => { fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Cancel' })); });
-    expect(useAppStore.getState().steamAccount).toBe('ian');
-    // Confirming actually signs out.
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Sign out' })); });
-    await act(async () => { fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Sign out' })); });
-    await waitFor(() => expect(useAppStore.getState().steamAccount).toBeNull());
-    expect(await screen.findByText('Signed out of Steam')).toBeTruthy();
-    // Round-31 #12: restore the BACKEND signed-in state, not just the
-    // local mirror — the sign-out above really signed the mock backend
-    // out, and a local-only setState leaves later download legs hitting
-    // the backend's signed-out gate. Re-login through the real backend
-    // flow (the beforeAll pattern) and pin the backend account.
-    const relogin = invoke('steam_login_credentials', { username: 'ian', password: 'secret' });
-    await invoke('steam_submit_2fa_code', { code: '12345' });
-    await relogin;
-    expect(await invoke('steam_account')).toBe('ian');
-    useAppStore.setState({ steamAccount: 'ian' });
+    // Round-42 #92: the backend re-login lives in FINALLY (round-31 #12
+    // intent): the sign-out really signs the mock backend out, and a
+    // re-login at the end of the body would be skipped by any failing
+    // assert above it, stranding later download legs on the signed-out
+    // gate. The finally re-logins through the real backend flow (the
+    // beforeAll pattern) only when actually signed out, and pins the
+    // backend account — verified restore, not best-effort.
+    try {
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Sign out' })); });
+      await act(async () => { fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Cancel' })); });
+      expect(useAppStore.getState().steamAccount).toBe('ian');
+      // Confirming actually signs out.
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Sign out' })); });
+      await act(async () => { fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Sign out' })); });
+      await waitFor(() => expect(useAppStore.getState().steamAccount).toBeNull());
+      expect(await screen.findByText('Signed out of Steam')).toBeTruthy();
+    } finally {
+      if (!(await invoke('steam_account'))) {
+        const relogin = invoke('steam_login_credentials', { username: 'ian', password: 'secret' });
+        await invoke('steam_submit_2fa_code', { code: '12345' });
+        await relogin;
+      }
+      expect(await invoke('steam_account')).toBe('ian');
+      await act(async () => { useAppStore.setState({ steamAccount: 'ian' }); });
+    }
     const fpsCapBefore = useAppStore.getState().settings!.fpsCap;
     try {
       await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Match display' })); });
@@ -3393,6 +3411,9 @@ describe('Workshop page', () => {
     // pin the backend precondition before rendering.
     await act(async () => { await useAppStore.getState().steamLogout(); });
     expect(await invoke('steam_account')).toBeNull();
+    // Round-42 #92: everything after the arrange sign-out runs under a
+    // try whose FINALLY re-logins the backend (see below).
+    try {
     await openApp();
     await goto('Workshop', /^Workshop$/);
     expect(screen.getByText('Not signed in to Steam.')).toBeTruthy();
@@ -3458,14 +3479,19 @@ describe('Workshop page', () => {
     } finally {
       await act(async () => { useAppStore.setState({ syncLocalSteamFolders: originalSync }); });
     }
-    // Round-31 #12: this leg signed the BACKEND out in its arrange step;
-    // restore the backend signed-in state so later legs exercise the
-    // real download path (the local store reset in afterEach cannot
-    // reach the mock backend's account).
-    const relogin = invoke('steam_login_credentials', { username: 'ian', password: 'secret' });
-    await invoke('steam_submit_2fa_code', { code: '12345' });
-    await relogin;
-    expect(await invoke('steam_account')).toBe('ian');
+    } finally {
+      // Round-42 #92 (round-31 #12 intent, finally form): this leg signed
+      // the BACKEND out in its arrange step — re-login here, in finally,
+      // so later legs exercise the real download path even when an assert
+      // above failed (the local store reset in afterEach cannot reach the
+      // mock backend's account). Verified: the backend account is pinned.
+      if (!(await invoke('steam_account'))) {
+        const relogin = invoke('steam_login_credentials', { username: 'ian', password: 'secret' });
+        await invoke('steam_submit_2fa_code', { code: '12345' });
+        await relogin;
+      }
+      expect(await invoke('steam_account')).toBe('ian');
+    }
   });
 
   it('never pops the Steam sign-in on its own; it offers a Sign in button instead', async () => {
@@ -4378,6 +4404,12 @@ describe('status banner and photo timer', () => {
       });
     } finally {
       await act(async () => { await useAppStore.getState().updateSettings({ rotationIntervalSeconds: rotationBefore }); });
+      // Round-42 #92: VERIFY the rotation restore landed backend-side
+      // (settings_get) — no swallowing catch on the restore/verify.
+      await vi.waitFor(async () => {
+        const saved = await invoke<{ rotationIntervalSeconds: number }>('settings_get');
+        expect(saved.rotationIntervalSeconds).toBe(rotationBefore);
+      });
     }
   });
 
@@ -4431,10 +4463,16 @@ describe('status banner and photo timer', () => {
       const created = useAppStore.getState().playlists.find((p) => p.playlistId === createdId)!;
       expect(created.intervalSeconds).toBe(60);
     } finally {
-      useAppStore.setState({ savePlaylist: realSavePlaylist });
+      // Round-42 #92: playlist finally cleanup in the own-try pattern —
+      // the mounted-app setState is wrapped in act, and each cleanup op
+      // gets its own try so a throwing restore/delete cannot mask the
+      // original failure or skip the remaining cleanup.
+      try { await act(async () => { useAppStore.setState({ savePlaylist: realSavePlaylist }); }); } catch { /* keep cleaning up */ }
       // The created playlist is removed from the shared backend even when an
       // assertion above failed.
-      if (createdId) await act(async () => { await useAppStore.getState().deletePlaylist(createdId!); });
+      if (createdId) {
+        try { await act(async () => { await useAppStore.getState().deletePlaylist(createdId!); }); } catch { /* keep cleaning up */ }
+      }
     }
   }, 15000);
 
@@ -4516,8 +4554,12 @@ describe('playlist form', () => {
       expect(created.transition?.type).toBe('crossfade');
       expect(created.items.some((i) => i.kind === 'workshop')).toBe(true);
     } finally {
-      useAppStore.setState({ savePlaylist: realSavePlaylist });
-      if (createdId) await act(async () => { await useAppStore.getState().deletePlaylist(createdId!); });
+      // Round-42 #92: own-try cleanup pattern (twin of the rotation
+      // playlist leg) — mounted setState wrapped in act, each op guarded.
+      try { await act(async () => { useAppStore.setState({ savePlaylist: realSavePlaylist }); }); } catch { /* keep cleaning up */ }
+      if (createdId) {
+        try { await act(async () => { await useAppStore.getState().deletePlaylist(createdId!); }); } catch { /* keep cleaning up */ }
+      }
     }
   }, 15000);
 
@@ -4535,6 +4577,158 @@ describe('playlist form', () => {
       });
     } finally {
       await act(async () => { await useAppStore.getState().updateSettings({ transitionType: transitionBefore }); });
+    }
+  });
+});
+
+describe('round-42 dialog-cancel + double-click legs (slice 92)', () => {
+  const internalsOf = () => (window as unknown as { __TAURI_INTERNALS__: { invoke: (cmd: string, args?: unknown) => Promise<unknown> } }).__TAURI_INTERNALS__;
+
+  it('dialog CANCEL on export: plugin:dialog|save invoked, Save backup DISABLED while the dialog is gated, enabled after cancel, no backup_export', async () => {
+    await openApp();
+    await goto('Settings', /^Settings$/);
+    await act(async () => { useFeedback.setState({ toasts: [] }); });
+    const realInvoke = internalsOf().invoke;
+    let releaseDialog!: (v: string | null) => void;
+    const dialogGate = new Promise<string | null>((resolve) => { releaseDialog = resolve; });
+    const invokeSpy = vi.spyOn(internalsOf(), 'invoke').mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === 'plugin:dialog|save') return dialogGate; // gated: dialog stays open
+      return realInvoke(cmd, args);
+    });
+    try {
+      const saveBtn = screen.getByRole('button', { name: /Save backup/ }) as HTMLButtonElement;
+      expect(saveBtn.disabled).toBe(false); // baseline: enabled before the click
+      await act(async () => { fireEvent.click(saveBtn); });
+      // Non-vacuous: the save dialog really was invoked...
+      await waitFor(() => expect(invokeSpy.mock.calls.some(([cmd]) => cmd === 'plugin:dialog|save')).toBe(true));
+      // ...and while it is gated open, the button is DISABLED (busy held;
+      // its label flips to the busy form 'Saving backup…').
+      expect((screen.getByRole('button', { name: /Saving backup/ }) as HTMLButtonElement).disabled).toBe(true);
+      expect((screen.getByRole('button', { name: /Restore from backup/ }) as HTMLButtonElement).disabled).toBe(true);
+      // Cancel the dialog (null): busy releases, nothing is exported.
+      await act(async () => { releaseDialog(null); });
+      await waitFor(() => expect((screen.getByRole('button', { name: /Save backup/ }) as HTMLButtonElement).disabled).toBe(false));
+      expect(invokeSpy.mock.calls.filter(([cmd]) => cmd === 'plugin:dialog|save')).toHaveLength(1);
+      expect(invokeSpy.mock.calls.some(([cmd]) => cmd === 'backup_export')).toBe(false);
+      expect(screen.queryByText('Backup saved')).toBeNull();
+      expect(useFeedback.getState().toasts).toEqual([]);
+    } finally {
+      invokeSpy.mockRestore();
+    }
+  });
+
+  it('dialog CANCEL on import: plugin:dialog|open invoked, Restore DISABLED while gated, enabled after cancel, no confirm, no backup_import', async () => {
+    await openApp();
+    await goto('Settings', /^Settings$/);
+    await act(async () => { useFeedback.setState({ toasts: [] }); });
+    const realInvoke = internalsOf().invoke;
+    let releaseDialog!: (v: string | null) => void;
+    const dialogGate = new Promise<string | null>((resolve) => { releaseDialog = resolve; });
+    const invokeSpy = vi.spyOn(internalsOf(), 'invoke').mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === 'plugin:dialog|open') return dialogGate;
+      return realInvoke(cmd, args);
+    });
+    try {
+      const restoreBtn = screen.getByRole('button', { name: /Restore from backup/ }) as HTMLButtonElement;
+      expect(restoreBtn.disabled).toBe(false);
+      await act(async () => { fireEvent.click(restoreBtn); });
+      await waitFor(() => expect(invokeSpy.mock.calls.some(([cmd]) => cmd === 'plugin:dialog|open')).toBe(true));
+      // Both backup buttons are held disabled while the dialog is open
+      // (the import button's label flips to the busy form 'Restoring…').
+      expect((screen.getByRole('button', { name: /Restoring/ }) as HTMLButtonElement).disabled).toBe(true);
+      expect((screen.getByRole('button', { name: /Save backup/ }) as HTMLButtonElement).disabled).toBe(true);
+      await act(async () => { releaseDialog(null); });
+      await waitFor(() => expect((screen.getByRole('button', { name: /Restore from backup/ }) as HTMLButtonElement).disabled).toBe(false));
+      expect(invokeSpy.mock.calls.filter(([cmd]) => cmd === 'plugin:dialog|open')).toHaveLength(1);
+      expect(screen.queryByRole('alertdialog')).toBeNull();
+      expect(invokeSpy.mock.calls.some(([cmd]) => cmd === 'backup_import')).toBe(false);
+      expect(useFeedback.getState().toasts).toEqual([]);
+    } finally {
+      invokeSpy.mockRestore();
+    }
+  });
+
+  it('double-click same-task detail<2: second landing in the SAME task (detail 1) on the successor confirm is BLOCKED; a deliberate detail-1 answer after a task boundary lands', async () => {
+    render(<FeedbackHost />);
+    let nowMs = 2_000_000;
+    const dateSpy = vi.spyOn(Date, 'now').mockImplementation(() => nowMs);
+    try {
+      let first!: Promise<boolean>;
+      let second!: Promise<boolean>;
+      act(() => { first = confirmAction('SameTask first42?', 'Yes same42'); });
+      act(() => { second = confirmAction('SameTask successor42?', 'Yes successor42', 'Successor body42'); });
+      let secondSettled: boolean | null = null;
+      void second.then((v) => { secondSettled = v; });
+      const dialog1 = screen.getByRole('alertdialog', { name: 'SameTask first42?' });
+      // BOTH clicks in ONE synchronous task (no await/microtask between —
+      // deliberately NOT wrapped in an outer async act, which would defer
+      // the successor render past the second click): click 1 (detail 1)
+      // answers #1 and promotes the successor; click 2 (also detail 1 —
+      // no double-click evidence in `detail`) lands on the successor in
+      // the same task, so the guard must block it.
+      fireEvent.click(within(dialog1).getByRole('button', { name: 'Yes same42' }), { detail: 1 });
+      const dialog2 = screen.getByRole('alertdialog', { name: 'SameTask successor42?' });
+      fireEvent.click(within(dialog2).getByRole('button', { name: 'Yes successor42' }), { detail: 1 });
+      expect(await first).toBe(true);
+      await act(async () => {});
+      expect(secondSettled).toBeNull();
+      expect(screen.getByRole('alertdialog', { name: 'SameTask successor42?' })).toBeTruthy();
+      // A deliberate detail-1 answer after the task boundary (and past the
+      // window) LANDS — the guard is evidence-gated, not a freeze.
+      nowMs += 700;
+      await act(async () => { fireEvent.click(within(screen.getByRole('alertdialog', { name: 'SameTask successor42?' })).getByRole('button', { name: 'Yes successor42' }), { detail: 1 }); });
+      expect(await second).toBe(true);
+      expect(screen.queryByRole('alertdialog')).toBeNull();
+    } finally {
+      dateSpy.mockRestore();
+    }
+  });
+
+  it('trust twin detail>=2 successor: second landing (detail 2) on the successor trust prompt within the window is BLOCKED (prompt unanswered); a deliberate detail-1 answer after the window lands', async () => {
+    render(<FeedbackHost />);
+    let nowMs = 3_000_000;
+    const dateSpy = vi.spyOn(Date, 'now').mockImplementation(() => nowMs);
+    const seedTrust = async (suffix: string) => {
+      const trustId = `workshop:trust-guard42-${suffix}`;
+      await act(async () => {
+        useAppStore.setState({
+          wallpapers: [{ wallpaperId: trustId, title: `Guard Trust42 ${suffix}`, type: 'application', userProperties: {}, adjustments: {} } as never],
+          pendingUntrustedApplication: {
+            wallpaperId: trustId, monitorId: 'DISPLAY-1',
+            source: { kind: 'workshop', wallpaperId: trustId },
+            fingerprint: `fp-guard42-${suffix}`, expectedFingerprint: `fp-guard42-${suffix}`,
+          } as never,
+        });
+      });
+      return trustId;
+    };
+    try {
+      const idA = await seedTrust('A');
+      const dialogA = await screen.findByRole('alertdialog', { name: /Run “Guard Trust42 A”\?/ });
+      // Answer #1 (detail 1): dismiss A — its slot clears.
+      await act(async () => { fireEvent.click(within(dialogA).getByRole('button', { name: 'Cancel' }), { detail: 1 }); });
+      await waitFor(() => expect(useAppStore.getState().pendingUntrustedApplication).toBeNull());
+      expect(idA).toBeTruthy();
+      // Successor prompt B promotes into the slot.
+      const idB = await seedTrust('B');
+      const dialogB = await screen.findByRole('alertdialog', { name: /Run “Guard Trust42 B”\?/ });
+      expect(useAppStore.getState().pendingUntrustedApplication?.wallpaperId).toBe(idB);
+      // Second landing of the same physical double-click (detail>=2) at
+      // T+300 — inside the guard window: BLOCKED. B stays visible and
+      // unanswered (slot intact, no trust recorded for B).
+      nowMs += 300;
+      await act(async () => { fireEvent.click(within(dialogB).getByRole('button', { name: 'Trust and run' }), { detail: 2 }); });
+      await act(async () => {});
+      expect(screen.getByRole('alertdialog', { name: /Run “Guard Trust42 B”\?/ })).toBeTruthy();
+      expect(useAppStore.getState().pendingUntrustedApplication?.wallpaperId).toBe(idB);
+      // Deliberate detail-1 answer past the window (anchor refreshed by
+      // the blocked attempt): LANDS — Cancel dismisses B.
+      nowMs += 700;
+      await act(async () => { fireEvent.click(within(dialogB).getByRole('button', { name: 'Cancel' }), { detail: 1 }); });
+      await waitFor(() => expect(useAppStore.getState().pendingUntrustedApplication).toBeNull());
+      expect(screen.queryByRole('alertdialog')).toBeNull();
+    } finally {
+      dateSpy.mockRestore();
     }
   });
 });

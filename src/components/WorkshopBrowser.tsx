@@ -10,6 +10,27 @@ import { plural, workshopTypeFromTags } from '../lib/format';
 import { safeWorkshopPreviewUrl } from './WorkshopPreviewModal';
 
 const DEFAULT_QUERY: WorkshopBrowseQuery = { search: '', sort: 'trending', page: 1, days: 7, tags: [] };
+
+/** Escape a value for a double-quoted CSS attribute selector (CSS.escape
+ *  when available, else manual quote/backslash/LF/CR/FF/control escaping). */
+const escapeCssAttributeValue = (value: string): string => {
+  try {
+    const css = (globalThis as { CSS?: { escape?: unknown } }).CSS;
+    if (css && typeof css.escape === 'function') return (css.escape as (v: string) => string)(value);
+  } catch { /* fall through to manual */ }
+  let out = '';
+  for (const ch of value) {
+    if (ch === '\n') out += '\\a ';
+    else if (ch === '\r') out += '\\d ';
+    else if (ch === '\f') out += '\\c ';
+    else if (ch === '"' || ch === '\\') out += `\\${ch}`;
+    else {
+      const code = ch.codePointAt(0) ?? 0;
+      out += code < 0x20 || code === 0x7f ? `\\${code.toString(16)} ` : ch;
+    }
+  }
+  return out;
+};
 const count = (value: number) => new Intl.NumberFormat(undefined, { notation: 'compact', maximumFractionDigits: 1 }).format(value);
 
 export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true }) => {
@@ -190,8 +211,9 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
   const activatedTileRef = useRef<string | null>(null);
   const inspectedId = useAppStore((s) => s.inspectedWorkshop?.workshopId ?? null);
   const focusPreviewTile = useCallback((id: string) => {
-    const escaped = typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(id) : id.replace(/["\\]/g, '\\$&');
-    document.querySelector<HTMLElement>(`[data-workshop-tile="${escaped}"]`)?.focus();
+    const escaped = escapeCssAttributeValue(id);
+    // An invalid selector (exotic id) is "no tile", never a throw.
+    try { document.querySelector<HTMLElement>(`[data-workshop-tile="${escaped}"]`)?.focus(); } catch { /* no tile to restore */ }
   }, []);
   const prevInspectedRef = useRef<string | null>(null);
   useEffect(() => {

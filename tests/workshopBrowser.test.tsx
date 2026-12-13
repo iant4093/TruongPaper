@@ -1340,12 +1340,39 @@ it('round-37 #19: PageJump INPUT blur with relatedTarget ON A STEPPER does not b
   expect(browseCount()).toBe(1); // NO commit/navigation from the input blur
   expect(box.value).toBe('2'); // draft untouched, still flushable by the stepper
   expect(nextBtn().disabled).toBe(false); // focus landing not clobbered by a loading commit
+  expect(document.activeElement).toBe(nextBtn()); // focus actually LANDED on the stepper
   expect(screen.queryByText(/Loading Steam Workshop/)).toBeNull();
   // Control: blur to OUTSIDE the pager (the search box) DOES commit to 2.
   fireEvent.blur(box, { relatedTarget: searchInput });
   expect(await screen.findByText(/Page 2/)).toBeTruthy();
   expectLastBrowse({ query: expect.objectContaining({ page: 2 }) });
   expect(browseCount()).toBe(2);
+  // Round-38 #17 PREV-stepper twin: the backward Tab path (input -> Prev)
+  // carries relatedTarget = the Prev stepper INSIDE .workshop-pagination,
+  // so the input blur must likewise skip its commit (the Next leg above
+  // cannot catch a guard that only recognizes the forward stepper).
+  const prevBtn = () => screen.getByLabelText('Previous Workshop page') as HTMLButtonElement;
+  await vi.waitFor(() => {
+    expect(box.value).toBe('2');
+    expect(prevBtn().disabled).toBe(false);
+    expect(screen.queryByText(/Loading Steam Workshop/)).toBeNull();
+  });
+  // Draft '3' (base 3 keeps Prev enabled; on page 2 the flushed base is
+  // what Prev's disabled state reads).
+  fireEvent.change(box, { target: { value: '3' } });
+  await act(async () => { box.focus(); });
+  fireEvent.blur(box, { relatedTarget: prevBtn() });
+  await act(async () => { prevBtn().focus(); });
+  expect(browseCount()).toBe(2); // NO commit/navigation from the input blur
+  expect(box.value).toBe('3'); // draft untouched, still flushable by the stepper
+  expect(prevBtn().disabled).toBe(false);
+  expect(document.activeElement).toBe(prevBtn());
+  expect(screen.queryByText(/Loading Steam Workshop/)).toBeNull();
+  // Control: blur to OUTSIDE the pager DOES commit the draft to page 3.
+  fireEvent.blur(box, { relatedTarget: searchInput });
+  expect(await screen.findByText(/Page 3/)).toBeTruthy();
+  expectLastBrowse({ query: expect.objectContaining({ page: 3 }) });
+  expect(browseCount()).toBe(3);
 });
 
 it('Next/Prev step from the FLUSHED typed page draft, not the stale displayed page (paginationBasePage)', async () => {

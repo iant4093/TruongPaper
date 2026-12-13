@@ -47,6 +47,14 @@ const MAX_PENDING_MANUAL_NOTES: usize = 256;
 /// The tick waits at most this long for one rotation (apply, including the macOS web ready
 /// wait) so a slow display does not hold up the others. The rotation itself is never cancelled.
 const PLAN_TIMEOUT: Duration = Duration::from_secs(30);
+/// Most detached (timed-out but still running) plans tracked per monitor in
+/// `detached_in_flight`. Entries are removed individually as each plan's real
+/// outcome arrives, so this only bounds plans that never report back (each
+/// such plan keeps running detached for the process lifetime); when a
+/// further timeout would exceed it, the smallest-`seq` (oldest) entry is
+/// evicted — the maximal-`seq` leader the suppression/supersede logic reads
+/// always survives.
+const MAX_DETACHED_TRACKED_PER_MONITOR: usize = 8;
 /// How long a rotation waits for the per-monitor apply lock (a long manual apply holds it).
 /// Kept short: the tick joins every plan, so a long wait would hold up the rotation of the other
 /// monitors. A busy monitor is retried like a failed rotation.
@@ -321,18 +329,25 @@ pub struct RotationScheduler {
     /// and in the DB) when the rotation that advanced it exhausts its retries, so the persisted
     /// position never permanently desyncs from the displayed item.
     position_prev: HashMap<String, (String, usize)>,
-    /// Detached (still-running) plans per monitor: `(seq, target index)` of
-    /// the maximal in-flight plan, recorded by `note_outcome` when a plan
-    /// outlives `PLAN_TIMEOUT`, cleared when its real outcome arrives. The
-    /// [`plan`] position loop must not overwrite an existing `position_prev`
-    /// while an entry stands (see there): the in-flight advance's
-    /// intermediate index was never shown, so basing a newer advance's
-    /// rollback on it would restore an unshown item on retry exhaustion
-    /// while the persisted position desyncs from the display. The target
-    /// index (an advancing `ShowPlaylistItem`'s slot, else `None`) lets the
-    /// loop still seed a *missing* rollback base from a position a later
-    /// shown advance moved to, instead of leaving the newer advance base-less.
-    detached_in_flight: HashMap<String, (u64, Option<usize>)>,
+    /// Detached (still-running) plans per monitor: a small bounded log of
+    /// `(seq, target index)` entries, recorded by `note_outcome` when a plan
+    /// outlives `PLAN_TIMEOUT`, each removed individually when its own real
+    /// outcome arrives (in any order). A second timeout must not replace the
+    /// first plan's entry: when the first (now stale) task then completes
+    /// successfully, its recorded target is what lets `note_outcome` rebase
+    /// `position_prev` to the index it actually displayed (see
+    /// `rebase_position_prev_to_shown`) instead of dropping it target-less.
+    /// The [`plan`] position loop must not overwrite an existing
+    /// `position_prev` while an entry stands (see there): an in-flight
+    /// advance's intermediate index was never shown, so basing a newer
+    /// advance's rollback on it would restore an unshown item on retry
+    /// exhaustion while the persisted position desyncs from the display.
+    /// The target index (an advancing `ShowPlaylistItem`'s slot, else
+    /// `None`) lets the loop still seed a *missing* rollback base from a
+    /// position a later shown advance moved to, instead of leaving the
+    /// newer advance base-less. Bounded by
+    /// [`MAX_DETACHED_TRACKED_PER_MONITOR`] per monitor.
+    detached_in_flight: HashMap<String, Vec<(u64, Option<usize>)>>,
     /// Earliest instant at which [`Self::plan`] could have work again (`None` = nothing timed).
     next_wake: Option<Instant>,
     /// Workshop ids that can actually be shown right now (installed, readable, OS-supported,
@@ -396,6 +411,80 @@ impl RotationScheduler {
                     .latest_seq
                     .get(&plan.monitor_id)
                     .is_some_and(|&latest| plan.seq < latest))
+    }
+
+    /// Records a plan that outlived `PLAN_TIMEOUT` as still running-detached
+    /// for its monitor. A second detached plan for the same monitor is
+    /// *added*, not substituted for the first: the first task can complete
+    /// (stale) after the second timed out, and its recorded target is what
+    /// its stale-drop rebase needs. The log stays bounded (see
+    /// [`MAX_DETACHED_TRACKED_PER_MONITOR`]): eviction removes the
+    /// smallest-`seq` entry, so the maximal leader survives even when
+    /// parallel plans time out out of order.
+    fn record_detached_plan(&mut self, monitor_id: &str, seq: u64, target: Option<usize>) {
+        let entries = self
+            .detached_in_flight
+            .entry(monitor_id.to_string())
+            .or_default();
+        if let Some(existing) = entries.iter_mut().find(|(tracked, _)| *tracked == seq) {
+            existing.1 = target;
+            return;
+        }
+        entries.push((seq, target));
+        while entries.len() > MAX_DETACHED_TRACKED_PER_MONITOR {
+            let oldest = entries
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, (tracked, _))| *tracked)
+                .map(|(pos, _)| pos)
+                .expect("a just-pushed entry exists");
+            entries.remove(oldest);
+        }
+    }
+
+    /// Removes and returns the tracked target of one detached plan (`Some`
+    /// outer when tracked, the inner `Option` being its target slot). Only
+    /// that plan's entry goes: a newer (or older) detached plan for the same
+    /// monitor stays tracked, and the monitor key drops once its last
+    /// detached plan reports.
+    fn take_detached_target(&mut self, monitor_id: &str, seq: u64) -> Option<Option<usize>> {
+        let (target, empty) = {
+            let entries = self.detached_in_flight.get_mut(monitor_id)?;
+            let pos = entries.iter().position(|(tracked, _)| *tracked == seq)?;
+            let (_, target) = entries.remove(pos);
+            let empty = entries.is_empty();
+            (target, empty)
+        };
+        if empty {
+            self.detached_in_flight.remove(monitor_id);
+        }
+        Some(target)
+    }
+
+    /// The tracked target of one detached plan, without removing it.
+    fn detached_target(&self, monitor_id: &str, seq: u64) -> Option<Option<usize>> {
+        self.detached_in_flight
+            .get(monitor_id)?
+            .iter()
+            .find(|(tracked, _)| *tracked == seq)
+            .map(|(_, target)| *target)
+    }
+
+    /// `seq`s of every detached plan still tracked for a monitor, in
+    /// tracking order. A fresh emission supersedes all of them (its stamp
+    /// kills every older `seq`), so its deferred-entry discard captures
+    /// all, not just the maximal leader's. Takes the map itself (rather
+    /// than `&self`) so callers inside the `plan` loop — where a schedule
+    /// entry is already mutably borrowed from `self.monitors` — keep the
+    /// disjoint field borrow the original direct field access had.
+    fn detached_seqs_in(
+        detached: &HashMap<String, Vec<(u64, Option<usize>)>>,
+        monitor_id: &str,
+    ) -> Vec<u64> {
+        detached
+            .get(monitor_id)
+            .map(|entries| entries.iter().map(|(seq, _)| *seq).collect())
+            .unwrap_or_default()
     }
 
     /// A planned rotation failed or timed out: plan the same rotation again after
@@ -533,10 +622,12 @@ impl RotationScheduler {
                 playlist_id, index, ..
             } = &plan.action
             {
-                let tracked = self
-                    .detached_in_flight
-                    .get(&plan.monitor_id)
-                    .is_some_and(|(seq, target)| *seq == plan.seq && *target == Some(*index));
+                // Any tracked detached entry for this plan counts, not just
+                // the maximal one: an older detached advance completing
+                // after a newer one timed out is still the tracked plan
+                // whose shown index the rebase below needs.
+                let tracked =
+                    self.detached_target(&plan.monitor_id, plan.seq) == Some(Some(*index));
                 if tracked {
                     self.rebase_position_prev_to_shown(
                         &plan.monitor_id,
@@ -1588,10 +1679,9 @@ impl RotationScheduler {
                 // not the prior one), so it would strand behind the deferred
                 // mark. Capture it like the timer branch and discard it
                 // slot-scoped against the slot actually emitted.
-                let mut superseded_seqs: Vec<u64> = Vec::new();
-                if let Some((seq, _)) = self.detached_in_flight.get(&m.monitor_id) {
-                    superseded_seqs.push(*seq);
-                } else if !self.position_prev.contains_key(&m.monitor_id) {
+                let mut superseded_seqs =
+                    Self::detached_seqs_in(&self.detached_in_flight, &m.monitor_id);
+                if superseded_seqs.is_empty() && !self.position_prev.contains_key(&m.monitor_id) {
                     if let Some(seq) = self.latest_seq.get(&m.monitor_id) {
                         superseded_seqs.push(*seq);
                     }
@@ -1633,10 +1723,11 @@ impl RotationScheduler {
                 // plan's stamp kills — the next timer's latest-capture would
                 // see the forced seq instead. Capture it like the timer
                 // branch and discard it slot-scoped at emission below.
-                let mut superseded_detached_seqs: Vec<u64> = Vec::new();
-                if let Some((seq, _)) = self.detached_in_flight.get(&m.monitor_id) {
-                    superseded_detached_seqs.push(*seq);
-                } else if !self.position_prev.contains_key(&m.monitor_id) {
+                let mut superseded_detached_seqs =
+                    Self::detached_seqs_in(&self.detached_in_flight, &m.monitor_id);
+                if superseded_detached_seqs.is_empty()
+                    && !self.position_prev.contains_key(&m.monitor_id)
+                {
                     if let Some(seq) = self.latest_seq.get(&m.monitor_id) {
                         superseded_detached_seqs.push(*seq);
                     }
@@ -1757,10 +1848,9 @@ impl RotationScheduler {
             // detached track first, else the latest stamped seq while no
             // rollback base stands) and discard its entry slot-scoped at
             // emission below.
-            let mut superseded_seqs: Vec<u64> = Vec::new();
-            if let Some((seq, _)) = self.detached_in_flight.get(&m.monitor_id) {
-                superseded_seqs.push(*seq);
-            } else if !self.position_prev.contains_key(&m.monitor_id) {
+            let mut superseded_seqs =
+                Self::detached_seqs_in(&self.detached_in_flight, &m.monitor_id);
+            if superseded_seqs.is_empty() && !self.position_prev.contains_key(&m.monitor_id) {
                 if let Some(seq) = self.latest_seq.get(&m.monitor_id) {
                     superseded_seqs.push(*seq);
                 }
@@ -2089,12 +2179,18 @@ impl RotationScheduler {
                         // this advance can have; suppressing it unconditionally
                         // would leave the advance base-less, so its exhaustion
                         // could not roll back and its deferred index would stick.
+                        // Any tracked detached plan counts here: `prev`
+                        // naming *any* in-flight advance's unshown target
+                        // suppresses seeding, not only the newest one's.
                         let detached_suppress = self
                             .detached_in_flight
                             .get(&m.monitor_id)
-                            .is_some_and(|(_, target)| {
-                                self.position_prev.contains_key(&m.monitor_id)
-                                    || *target == Some(prev.1)
+                            .is_some_and(|entries| {
+                                !entries.is_empty()
+                                    && (self.position_prev.contains_key(&m.monitor_id)
+                                        || entries
+                                            .iter()
+                                            .any(|(_, target)| *target == Some(prev.1)))
                             });
                         if prev.0 == current.0
                             && advanced
@@ -4084,41 +4180,31 @@ fn note_outcome(
     manual_current: bool,
 ) -> bool {
     if outcome.still_running {
-        // Record the in-flight detached plan (maximal `seq` wins): while it
-        // stands, `plan` must not overwrite `position_prev` with this
-        // advance's not-yet-shown intermediate index (see the position loop
-        // in `plan`). Cleared below when the real outcome for this `seq`
-        // arrives; a stale outcome for an older `seq` must not clear a
-        // newer in-flight plan.
+        // Record the in-flight detached plan alongside any already tracked
+        // for this monitor (a second timeout must not lose the first
+        // plan's target — see `record_detached_plan`): while entries stand,
+        // `plan` must not overwrite `position_prev` with an advance's
+        // not-yet-shown intermediate index (see the position loop in
+        // `plan`). Each entry is cleared below by its own plan's real
+        // outcome, in any arrival order; an outcome for one `seq` never
+        // clears another plan's entry.
         let target = match &plan.action {
             RotationAction::ShowPlaylistItem { index, .. } => Some(*index),
             _ => None,
         };
-        let tracked = scheduler
-            .detached_in_flight
-            .entry(plan.monitor_id.clone())
-            .or_insert((plan.seq, target));
-        if plan.seq > tracked.0 {
-            *tracked = (plan.seq, target);
-        }
+        scheduler.record_detached_plan(&plan.monitor_id, plan.seq, target);
         return false;
     }
-    // The tracked detached target for this plan, captured before the
-    // tracking entry is cleared below: the stale-drop rebase at the final
-    // gate needs to know this outcome belongs to the tracked in-flight
-    // advance (and which index it showed) after the entry is gone.
+    // This plan's tracked detached target, captured as its entry is removed
+    // (only its own entry — other detached plans for the monitor stay
+    // tracked): the stale-drop rebase at the final gate needs to know this
+    // outcome belongs to a tracked in-flight advance (and which index it
+    // showed) after the entry is gone. Finding the entry by *this* plan's
+    // `seq` is what lets an older detached advance completing after a
+    // newer one timed out still rebase.
     let detached_shown_index = scheduler
-        .detached_in_flight
-        .get(&plan.monitor_id)
-        .filter(|(seq, _)| *seq == plan.seq)
-        .and_then(|(_, target)| *target);
-    if scheduler
-        .detached_in_flight
-        .get(&plan.monitor_id)
-        .is_some_and(|(seq, _)| *seq == plan.seq)
-    {
-        scheduler.detached_in_flight.remove(&plan.monitor_id);
-    }
+        .take_detached_target(&plan.monitor_id, plan.seq)
+        .and_then(|target| target);
     if outcome.revision_dropped && manual_current {
         // The playlist was edited after this plan's snapshot, so the plan
         // never executed. Record it like a failure (retry with the edited
@@ -5985,6 +6071,76 @@ mod tests {
         }
         assert_eq!(s.playlist_index("A"), Some(1));
         assert_eq!(s.positions.get("A"), Some(&("p1".to_string(), 1)));
+        assert!(!s.position_prev.contains_key("A"));
+    }
+
+    #[test]
+    fn a_first_of_two_detached_advances_still_rebases_when_it_completes_stale() {
+        let _guard = MANUAL_NOTES_TEST_LOCK.lock();
+        let t0 = Instant::now();
+        let p = playlist(PlaylistMode::Mixed, vec![ws("a"), ws("b"), ws("c")]);
+        let ticks = [playlist_tick("A", &p)];
+        let mut s = RotationScheduler::new(0);
+        s.restore_positions(HashMap::from([("A".to_string(), ("p1".to_string(), 0))]));
+        let launch = s.plan(t0, &ticks, 0, false);
+        assert_eq!(s.position_prev.get("A"), Some(&("p1".into(), 0)));
+        // The launch advance (to index 1) outlives its timeout detached, and
+        // the superseding advance (to index 2) is emitted while it is in
+        // flight — then the *second* advance also outlives its timeout.
+        // The second timeout must not replace the first plan's tracked
+        // target: both detached plans stay tracked per monitor.
+        note_outcome(&mut s, launch[0].clone(), PLAN_STILL_RUNNING, t0, true);
+        let second = s.plan(secs(t0, 60), &ticks, 0, false);
+        assert_eq!(second.len(), 1);
+        assert_eq!(s.position_prev.get("A"), Some(&("p1".into(), 0)));
+        note_outcome(
+            &mut s,
+            second[0].clone(),
+            PLAN_STILL_RUNNING,
+            secs(t0, 60),
+            true,
+        );
+        assert_eq!(
+            s.detached_in_flight.get("A").map(Vec::len),
+            Some(2),
+            "both detached advances are tracked, not just the maximal seq"
+        );
+        // The first detached task completes successfully — its item (index
+        // 1) is displayed — but its outcome is stale (the second plan has a
+        // newer seq). It must still find its recorded target and rebase the
+        // rollback base to its shown index, and must not untrack the second
+        // plan's entry.
+        let accepted = note_outcome(
+            &mut s,
+            launch[0].clone(),
+            PlanOutcome::default(),
+            secs(t0, 120),
+            true,
+        );
+        assert!(!accepted, "a stale outcome is never an accepted success");
+        assert!(s.retries.is_empty());
+        assert!(s.failures.is_empty());
+        assert_eq!(
+            s.position_prev.get("A"),
+            Some(&("p1".into(), 1)),
+            "the first of two detached advances rebases to its shown index"
+        );
+        assert_eq!(
+            s.detached_in_flight.get("A").map(Vec::len),
+            Some(1),
+            "only the completing plan's entry is removed"
+        );
+        // The second detached task then completes as the latest plan: an
+        // accepted success confirming its item and clearing the base.
+        let accepted = note_outcome(
+            &mut s,
+            second[0].clone(),
+            PlanOutcome::default(),
+            secs(t0, 180),
+            true,
+        );
+        assert!(accepted, "the latest detached success is confirmed");
+        assert!(!s.detached_in_flight.contains_key("A"));
         assert!(!s.position_prev.contains_key("A"));
     }
 

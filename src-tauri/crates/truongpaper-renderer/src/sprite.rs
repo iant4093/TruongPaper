@@ -23,7 +23,7 @@ pub struct SpriteFrame {
 pub struct SpriteSheet {
     frames: Vec<SpriteFrame>,
     texture_size: Vec2,
-    total: f32,
+    total: f64,
 }
 
 /// Most frames one sheet may hold: mirrors the TEXS parser cap in
@@ -98,7 +98,7 @@ impl SpriteSheet {
             .iter()
             .map(|f| f.duration as f64)
             .sum::<f64>()
-            .clamp(0.0, f32::MAX as f64) as f32;
+            .clamp(0.0, f32::MAX as f64);
         Some(Self {
             frames,
             texture_size: Vec2::new(texture_width as f32, texture_height as f32),
@@ -115,12 +115,17 @@ impl SpriteSheet {
         if self.total <= 0.0 || !time.is_finite() {
             return 0;
         }
-        let mut t = time.rem_euclid(self.total);
+        // Accumulate frame boundaries in f64: subtracting each duration
+        // from the running f32 remainder drifted across long sheets
+        // (many frames / large durations), landing a frame early/late.
+        let t = (time as f64).rem_euclid(self.total);
+        let mut acc = 0.0f64;
         for (i, f) in self.frames.iter().enumerate() {
-            if t < f.duration {
+            let next = acc + f.duration as f64;
+            if t < next {
                 return i;
             }
-            t -= f.duration;
+            acc = next;
         }
         self.frames.len() - 1
     }
@@ -255,12 +260,16 @@ impl AtlasPacker {
         let needed = (pw as usize)
             .checked_mul(ph as usize)
             .and_then(|a| a.checked_mul(4));
-        if i as u32 >= self.n || pw > self.w || ph > self.h || needed.is_none_or(|n| src.len() < n)
-        {
+        // Checked cast: `i as u32` wrapped an index ≥ u32::MAX back into
+        // a valid-looking slot and packed into the wrong cell.
+        let Some(i) = u32::try_from(i).ok() else {
+            return false;
+        };
+        if i >= self.n || pw > self.w || ph > self.h || needed.is_none_or(|n| src.len() < n) {
             return false;
         }
         let step = 1usize << self.shift;
-        let (col, row) = (i as u32 % self.cols, i as u32 / self.cols);
+        let (col, row) = (i % self.cols, i / self.cols);
         let (dw, dh) = (pw as usize / step, ph as usize / step);
         let area = (step as u64) * (step as u64);
         if step == 1 {
@@ -374,6 +383,28 @@ impl AtlasPacker {
             let far_y = floor_div_sum(y, wy_comp, h_comp) as f64 - ny64;
             height_x = height_x + (far_x - (width + height_x));
             width_y = width_y + (far_y - (height + width_y));
+            // A rect wholly outside the slot (every corner past one edge)
+            // collapses like a dropped frame (zero-area UV at the slot
+            // origin): clamping it to the boundary line left a degenerate
+            // rect on the slot edge sampling the neighbouring slot.
+            {
+                let (sw0, sh0) = (self.sw as f64, self.sh as f64);
+                let xs = [nx64, nx64 + width, nx64 + height_x, nx64 + width + height_x];
+                let ys = [ny64, ny64 + height, ny64 + width_y, ny64 + height + width_y];
+                let outside_x = xs.iter().copied().fold(f64::MIN, f64::max) <= 0.0
+                    || xs.iter().copied().fold(f64::MAX, f64::min) >= sw0;
+                let outside_y = ys.iter().copied().fold(f64::MIN, f64::max) <= 0.0
+                    || ys.iter().copied().fold(f64::MAX, f64::min) >= sh0;
+                if outside_x || outside_y {
+                    f.x = clamp_f32((id % self.cols * self.sw) as f64);
+                    f.y = clamp_f32((id / self.cols * self.sh) as f64);
+                    f.width = 0.0;
+                    f.width_y = 0.0;
+                    f.height_x = 0.0;
+                    f.height = 0.0;
+                    continue;
+                }
+            }
             // Clamp *every* corner into the slot rect (local slot spans
             // [0, sw] x [0, sh] before the slot offset), origins included:
             // clamping only the far corner left a frame whose origin fell

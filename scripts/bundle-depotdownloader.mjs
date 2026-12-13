@@ -49,6 +49,17 @@ if (existsSync(destBinary)) {
   // The license files are still fetched/checked below (ensureLicenses), so an
   // already-bundled tree without its licenses cannot pass as complete.
   assertFileSha256(destBinary, exeSha256, 'already-bundled DepotDownloader sidecar');
+  // Restore the exec bit before this counts as bundled: a copy made
+  // from a Windows zip / file manager can arrive 0644, and the digest
+  // check above says nothing about execute permission — the packaged
+  // app would then fail to spawn the sidecar despite it verifying.
+  chmodSync(destBinary, 0o755);
+  if (!windows) {
+    const mode = statSync(destBinary).mode;
+    if ((mode & 0o111) === 0) {
+      throw new Error(`[depotdownloader] Bundled DepotDownloader sidecar ${destBinary} is not executable (mode ${(mode & 0o777).toString(8).padStart(3, '0')}) after chmod 0755; refusing to bundle it.`);
+    }
+  }
   alreadyBundled = true;
   console.log(`[depotdownloader] Already bundled and verified: ${destBinary}`);
 }

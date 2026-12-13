@@ -110,13 +110,33 @@ pub fn workshop_dir(app_data_dir: &Path) -> PathBuf {
     app_data_dir.join("wallpapers").join("workshop")
 }
 
+/// Clamps non-finite float fields to their defaults. `transition_duration_seconds`
+/// is `AppSettings`' only `f32` field, and a salvaged overflow literal (`1e999`
+/// clamped to `1e308` for the document parse) deserializes into it as `inf`.
+/// Left standing, the next [`merge_settings_patch`] serializes that base via
+/// `serde_json::to_value`, which renders non-finite floats as `null` — the
+/// `f32` then rejects the whole merged object, so an unrelated later field
+/// (e.g. `transitionType` applied after `transitionDurationSeconds` in the
+/// per-field salvage in [`load_settings`]) is dropped with the bad one.
+fn clamp_non_finite_settings_fields(s: &mut AppSettings) {
+    if !s.transition_duration_seconds.is_finite() {
+        s.transition_duration_seconds = AppSettings::default().transition_duration_seconds;
+    }
+}
+
 /// Applies a partial camelCase settings object on top of `current` (unknown keys are ignored,
 /// wrong value types are rejected).
 pub fn merge_settings_patch(current: &AppSettings, patch: &Value) -> Result<AppSettings, String> {
     let patch_obj = patch
         .as_object()
         .ok_or_else(|| "settings must be an object".to_string())?;
-    let mut merged = serde_json::to_value(current).map_err(|e| e.to_string())?;
+    // A base carrying a non-finite float (see
+    // `clamp_non_finite_settings_fields`) would serialize that field as
+    // `null` below and reject the whole patch; clamp the base copy first so
+    // the patch applies onto finite defaults instead.
+    let mut current = current.clone();
+    clamp_non_finite_settings_fields(&mut current);
+    let mut merged = serde_json::to_value(&current).map_err(|e| e.to_string())?;
     if let Some(cur_obj) = merged.as_object_mut() {
         for (k, v) in patch_obj {
             if cur_obj.contains_key(k) {
@@ -439,7 +459,20 @@ pub fn load_settings(conn: &Connection) -> AppSettings {
                     for (key, value) in obj {
                         let single = serde_json::json!({ key: value });
                         match merge_settings_patch(&fallback, &single) {
-                            Ok(next) => fallback = next,
+                            Ok(mut next) => {
+                                // Sanitize the intermediate before storing it
+                                // as the next field's base: an overflowing
+                                // duration deserializes as `inf`, and the
+                                // following field's merge would serialize
+                                // that as `null` and reject the whole patch
+                                // (dropping e.g. `transitionType`). Clamping
+                                // non-finite fields to defaults at salvage
+                                // time keeps each later field applicable;
+                                // the full `sanitize_settings` below still
+                                // runs on the final result.
+                                clamp_non_finite_settings_fields(&mut next);
+                                fallback = next;
+                            }
                             Err(err) => {
                                 tracing::warn!("ignoring stored setting {key}: {err}");
                             }
@@ -849,6 +882,64 @@ mod tests {
         .unwrap();
         let loaded = load_settings(&conn);
         assert_eq!(loaded.rotation_interval_seconds, 900);
+    }
+
+    #[test]
+    fn per_field_salvage_clamps_overflowing_duration_before_later_fields() {
+        // The wrongly-typed `pauseOnMaximized` forces the per-field
+        // fallback in `load_settings`. `transitionDurationSeconds:1e999`
+        // salvages to a finite `1e308` document value that deserializes
+        // into the `f32` field as `inf`; stored unsanitized as the next
+        // field's merge base it serialized as `null` and rejected the
+        // whole `transitionType` patch. The intermediate must be clamped
+        // to the default at salvage time so the later field applies.
+        let conn = test_db();
+        let raw = r#"{"transitionDurationSeconds":1e999,"transitionType":"crossfade",
+"pauseOnMaximized":"yes"}"#;
+        set_setting(
+            &conn,
+            SETTING_APP_SETTINGS,
+            &json!({"rotationIntervalSeconds": 60}),
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE settings SET value_json = ?1 WHERE key = ?2",
+            rusqlite::params![raw, SETTING_APP_SETTINGS],
+        )
+        .unwrap();
+        let loaded = load_settings(&conn);
+        assert_eq!(
+            loaded.transition_type, "crossfade",
+            "a field after the overflowing duration must not be dropped"
+        );
+        assert_eq!(
+            loaded.transition_duration_seconds,
+            AppSettings::default().transition_duration_seconds,
+            "non-finite duration clamps to the default"
+        );
+        assert!(loaded.transition_duration_seconds.is_finite());
+    }
+
+    #[test]
+    fn merge_onto_a_non_finite_base_clamps_instead_of_rejecting_the_patch() {
+        // Direct regression for the poisoned-base path: a hand-built
+        // non-finite duration (also covers NaN) must not make the next
+        // merge serialize `null` and reject an unrelated field.
+        for bad in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+            let poisoned = AppSettings {
+                transition_duration_seconds: bad,
+                ..AppSettings::default()
+            };
+            let merged =
+                merge_settings_patch(&poisoned, &json!({"transitionType": "blur_dissolve"}))
+                    .unwrap_or_else(|err| panic!("merge onto {bad} base must apply: {err}"));
+            assert_eq!(merged.transition_type, "blur_dissolve", "{bad}");
+            assert_eq!(
+                merged.transition_duration_seconds,
+                AppSettings::default().transition_duration_seconds,
+                "{bad}"
+            );
+        }
     }
 
     #[test]

@@ -414,8 +414,21 @@ export function compareSavedAlbums(a: SavedAlbum, b: SavedAlbum): number {
  * `#rrggbb`, and legacy transition/battery spellings canonicalize to their
  * modern names — a verbatim compare falsely rejects a landed write when the
  * first verification read transiently fails. Mirrors the mock's
- * `sanitizeMockSettings` field rules; unknown fields pass through verbatim.
+ * `sanitizeMockSettings` field rules. Callers must filter the patch to
+ * [`KNOWN_APP_SETTINGS_KEYS`] first: the backend merge ignores non-`AppSettings`
+ * keys, so canonicalizing one verbatim would false-fail the rollback
+ * intended-check forever and poison the synthesized `confirmedSettings`.
  */
+const KNOWN_APP_SETTINGS_KEYS: ReadonlySet<string> = new Set([
+  'rotationIntervalSeconds', 'transitionType', 'transitionDurationSeconds',
+  'skipMismatchedOrientation', 'defaultFitMode', 'exhaustionAutoReset',
+  'maxPhotoCacheBytes', 'fpsCap', 'qualityPreset', 'pauseOnFullscreen',
+  'pauseOnMaximized', 'batteryPolicy', 'launchAtLogin', 'syncLockScreen',
+  'multiMonitorMode', 'nextHotkey', 'pauseHotkey', 'renderGpu',
+  'adjustWindowsColor', 'photoDownloadsPerDay', 'photoShowTime',
+  'photoShowAlbum', 'photoShowExif', 'photoCaptionByMonitor', 'photoSchemeColor',
+]);
+
 function canonicalizeSettingsPatchValue(key: string, value: unknown): unknown {
   switch (key) {
     case 'photoSchemeColor': {
@@ -485,6 +498,26 @@ function canonicalizeSettingsPatchValue(key: string, value: unknown): unknown {
       // landed write and the synthesis poisons `confirmedSettings` with null.
       if (value === null) return {};
       if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+      // Tauri `invoke` serializes the patch as JSON before the backend sees
+      // it: a part (or a part FIELD) carrying `toJSON` — or a boxed wrapper
+      // like `new Boolean(true)` — reaches the backend as its JSON form,
+      // not as the object read here. Round-trip the whole map through JSON
+      // first (honoring `toJSON` on the map, each part, array elements and
+      // field values, with the proper property key, and unwrapping boxed
+      // primitives) so the canonical form below is decided by the WIRE
+      // values. A value JSON cannot serialize at all (circular/BigInt/a
+      // throwing `toJSON`) falls back to the pre-round-trip entries,
+      // preserving the previous field-read behavior there.
+      const jsonWireValue = (input: unknown): unknown => {
+        try {
+          const text = JSON.stringify(input);
+          return text === undefined ? undefined : JSON.parse(text) as unknown;
+        } catch { return input; }
+      };
+      const wireValue = jsonWireValue(value);
+      if (wireValue === null) return {};
+      if (!wireValue || typeof wireValue !== 'object' || Array.isArray(wireValue)) return wireValue;
+      const wireEntries = Object.entries(wireValue as Record<string, unknown>);
       // Core sanitize: drop empty/whitespace-only/overlong (>256 chars)/
       // control-char keys, keep the first 64 (BTreeMap = code-point order),
       // and default missing caption parts to false. Entries whose value
@@ -504,7 +537,7 @@ function canonicalizeSettingsPatchValue(key: string, value: unknown): unknown {
         return aa.length - bb.length;
       };
       return Object.fromEntries(
-        Object.entries(value as Record<string, unknown>)
+        wireEntries
           .filter(([, parts]) => parts !== undefined && typeof parts !== 'function' && typeof parts !== 'symbol')
           .filter(([k]) => rustTrim(k).length > 0 && [...k].length <= 256 && !/[\u0000-\u001f\u007f-\u009f]/.test(k))
           .sort(([a], [b]) => compareCodePoints(a, b))
@@ -1033,6 +1066,9 @@ export const useAppStore = create<AppState>((set, get) => {
       merged ??= { ...base };
       for (const [key, intended] of Object.entries(landedPatch.patch)) {
         if (intended === undefined) continue;
+        // Backend merge ignores non-AppSettings keys: never let a stray key
+        // poison the synthesized/confirmed settings with it.
+        if (!KNOWN_APP_SETTINGS_KEYS.has(key)) continue;
         (merged as unknown as Record<string, unknown>)[key] = canonicalizeSettingsPatchValue(key, intended);
       }
     }
@@ -3343,6 +3379,11 @@ export const useAppStore = create<AppState>((set, get) => {
       noteAlbumCommitted(urlOrSlug);
       if (album.albumSlug !== urlOrSlug) noteAlbumCommitted(album.albumSlug);
       setSavedAlbums(upsertSavedAlbum(get().savedAlbums, album));
+      // Refresh status like `toggleAlbum`: the backend refill emit cannot be
+      // relied on here (it is refused+swallowed during the updater install
+      // window), so the add's status change would otherwise never land
+      // locally. Best-effort: the mutation already succeeded.
+      await refreshPhotoStatusBestEffort();
       return album;
     },
 
@@ -3406,6 +3447,11 @@ export const useAppStore = create<AppState>((set, get) => {
         || (canonicalSlug !== null && typeof a.albumSlug === 'string'
           && parseCanonicalAlbumSlug(a.albumSlug) === canonicalSlug)
       )));
+      // Refresh status like `toggleAlbum`: the backend refill emit cannot be
+      // relied on here (it is refused+swallowed during the updater install
+      // window), so the removal's status change would otherwise never land
+      // locally. Best-effort: the mutation already succeeded.
+      await refreshPhotoStatusBestEffort();
     },
 
     setPhotoFilter: async (mode, featuredOnly) => {
@@ -4438,7 +4484,7 @@ export const useAppStore = create<AppState>((set, get) => {
     savePreset: async (wallpaperId, presetName) => {
       // Landed seq is per-preset (wallpaperId + name, backend-trimmed): a newer save
       // of a DIFFERENT preset landing first must not suppress this preset's landing.
-      const presetKey = `${wallpaperId}\u0000${presetName.trim()}`;
+      const presetKey = `${wallpaperId}\u0000${rustTrim(presetName)}`;
       const seq = (presetSaveSeqByWallpaper.get(presetKey) ?? 0) + 1;
       presetSaveSeqByWallpaper.set(presetKey, seq);
       const deleteGenerationsAtCapture = deleteGenerationsAtStart();
@@ -4590,7 +4636,7 @@ export const useAppStore = create<AppState>((set, get) => {
       // Seq is keyed consistently by the TRIMMED input id (the backend trims ids, so
       // a padded id and its saved form share one counter). Empty-id creates get a
       // unique temp key each, aliased to the backend saved id on landing.
-      const trimmedInputId = (playlist.playlistId ?? '').trim();
+      const trimmedInputId = rustTrim(playlist.playlistId ?? '');
       const inputId = trimmedInputId || `__create__${++playlistCreateSeq}`;
       const seq = (playlistSaveSeqById.get(inputId) ?? 0) + 1;
       playlistSaveSeqById.set(inputId, seq);
@@ -4754,6 +4800,10 @@ export const useAppStore = create<AppState>((set, get) => {
             // resolve a write that never landed.)
             const rollbackValuesMatch = Object.entries(partial).every(([key, intended]) => {
               if (intended === undefined) return true;
+              // Backend merge ignores non-AppSettings keys, so the re-read
+              // can never carry one: comparing it would false-fail a landed
+              // write forever. Known keys only.
+              if (!KNOWN_APP_SETTINGS_KEYS.has(key)) return true;
               const actual = (settings as unknown as Record<string, unknown>)[key];
               const canonical = canonicalizeSettingsPatchValue(key, intended);
               // f32-typed fields: the backend wire value is the shortest repr
@@ -4843,6 +4893,10 @@ export const useAppStore = create<AppState>((set, get) => {
                 const intendedSettings: AppSettings = { ...withEarlierLandedSettingsPatches(intendedBase, seq) };
                 for (const [key, intended] of Object.entries(partial)) {
                   if (intended === undefined) continue;
+                  // Known AppSettings keys only: the backend merge ignores
+                  // stray keys, so synthesizing one into the confirmed
+                  // settings would poison the rollback target with it.
+                  if (!KNOWN_APP_SETTINGS_KEYS.has(key)) continue;
                   (intendedSettings as unknown as Record<string, unknown>)[key] = canonicalizeSettingsPatchValue(key, intended);
                 }
                 // A cache-limit landing during this write predates the base

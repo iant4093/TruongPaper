@@ -70,14 +70,28 @@ const statusText = () => checkBtn().parentElement?.querySelector('[role="status"
 
 describe('SettingsView updates (round-37 #14)', () => {
   it('positive leg: clicking Check shows Checking…, then publishes the check result message and clears checking', async () => {
-    checkMock.mockResolvedValue(null);
+    // Round-38 #16: GATE the check promise so the Checking… intermediate
+    // is observable BEFORE release — with an immediately-resolved mock the
+    // label flips back inside the same act flush and a dead checking
+    // render (never showing Checking…) would pass the settle asserts.
+    let releaseCheck!: (found: unknown) => void;
+    const checkGate = new Promise<unknown>((resolve) => { releaseCheck = resolve; });
+    checkMock.mockImplementation(() => checkGate);
     await renderSettings();
     await act(async () => { fireEvent.click(checkBtn()); });
     expect(checkMock).toHaveBeenCalledTimes(1);
+    // Intermediate state, before release: Checking… label, button disabled,
+    // checking flag set in the busy registry.
+    expect(checkBtn().textContent).toContain('Checking…');
+    expect((checkBtn() as HTMLButtonElement).disabled).toBe(true);
+    expect(getSettingsBusyState().checking).toBe(true);
+    expect(statusText()).toBe('');
+    await act(async () => { releaseCheck(null); });
     await vi.waitFor(() => expect(statusText()).toBe('You are on the latest version'));
     // Checking cleared: the button is live again with its resting label.
     expect((checkBtn() as HTMLButtonElement).disabled).toBe(false);
     expect(checkBtn().textContent).toContain('Check for Updates');
+    expect(getSettingsBusyState().checking).toBe(false);
   });
 
   it('stale check discarded after install starts: a check resolving mid-install must not overwrite the install message or flip checking', async () => {
@@ -105,6 +119,12 @@ describe('SettingsView updates (round-37 #14)', () => {
     expect(installMock).toHaveBeenCalledTimes(1);
     expect(statusText()).toBe('Downloading update…');
     expect((checkBtn() as HTMLButtonElement).disabled).toBe(true); // installing gate
+    // Round-38 #16 checking-flip leg (precondition): the install handler
+    // already cleared checking, so the resting label shows and the
+    // registry flag reads false UNDER the install gate.
+    expect(checkBtn().textContent).toContain('Check for Updates');
+    expect(checkBtn().textContent).not.toContain('Checking…');
+    expect(getSettingsBusyState().checking).toBe(false);
     // The stale check now resolves with a DISTINCT result: discarded
     // entirely — message/progress/checking untouched by it.
     await act(async () => { releaseCheck({ version: '8.8.8', currentVersion: '1.0.0', date: null, notes: null }); });
@@ -112,11 +132,22 @@ describe('SettingsView updates (round-37 #14)', () => {
     expect(statusText()).toBe('Downloading update…');
     expect(statusText()).not.toContain('8.8.8');
     expect(statusText()).not.toContain('latest version');
+    // …and the stale check's finally must not FLIP checking back on (nor
+    // re-show the Checking… label) under the install: registry flag and
+    // button label both stay at the install-cleared state. A stale
+    // finally that re-set checking would flip the label to Checking…
+    // here even though the message assert above still passed.
+    expect(getSettingsBusyState().checking).toBe(false);
+    expect(checkBtn().textContent).toContain('Check for Updates');
+    expect(checkBtn().textContent).not.toContain('Checking…');
+    expect((checkBtn() as HTMLButtonElement).disabled).toBe(true); // still installing gate
     // Settle the install: installing clears (its own finally), the stale
     // check's finally must not have flipped anything either.
     await act(async () => { releaseInstall(); });
     await vi.waitFor(() => expect((checkBtn() as HTMLButtonElement).disabled).toBe(false));
     expect(checkBtn().textContent).toContain('Check for Updates');
+    expect(checkBtn().textContent).not.toContain('Checking…');
+    expect(getSettingsBusyState().checking).toBe(false);
     expect(statusText()).toBe('Downloading update…');
   });
 

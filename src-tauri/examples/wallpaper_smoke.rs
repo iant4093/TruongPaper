@@ -44,6 +44,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "particle_refract.wgsl",
             truongpaper_renderer::scene_renderer::SCENE_PARTICLE_REFRACT_WGSL,
         );
+        let composite = make_module(
+            "scene_composite.wgsl",
+            truongpaper_renderer::scene_renderer::SCENE_COMPOSITE_WGSL,
+        );
+        let scene_particle = make_module(
+            "scene_particle.wgsl",
+            truongpaper_renderer::scene_renderer::SCENE_PARTICLE_WGSL,
+        );
 
         const TARGET: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
         // SpriteParticleVertex layout consumed by particle_refract's vs_main.
@@ -78,6 +86,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             array_stride: 68,
             step_mode: wgpu::VertexStepMode::Vertex,
             attributes: PARTICLE_ATTRS,
+        };
+        // LayerVertex layout consumed by scene_composite's vs_main
+        // (@location(0) vec3 position, @location(1) vec2 uv).
+        const COMPOSITE_ATTRS: &[wgpu::VertexAttribute] = &[
+            wgpu::VertexAttribute {
+                offset: 0,
+                shader_location: 0,
+                format: wgpu::VertexFormat::Float32x3,
+            },
+            wgpu::VertexAttribute {
+                offset: 12,
+                shader_location: 1,
+                format: wgpu::VertexFormat::Float32x2,
+            },
+        ];
+        let composite_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<truongpaper_renderer::LayerVertex>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: COMPOSITE_ATTRS,
         };
 
         let mut pipelines: Vec<wgpu::RenderPipeline> = Vec::new();
@@ -154,7 +181,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             &modules[refract].1,
             "vs_main",
             "fs_main",
-            &[particle_layout],
+            &[particle_layout.clone()],
+        );
+        // Scene composite: both fragment entry points (fs_main is the
+        // plain textured-quad/blit path, fs_layer_color the blend-mode
+        // path reading the group(1) backdrop).
+        build(
+            "scene_composite fs_main".into(),
+            &modules[composite].1,
+            "vs_main",
+            "fs_main",
+            &[composite_layout.clone()],
+        );
+        build(
+            "scene_composite fs_layer_color".into(),
+            &modules[composite].1,
+            "vs_main",
+            "fs_layer_color",
+            &[composite_layout.clone()],
+        );
+        // Scene sprite particle shader (same 68-byte vertex layout as
+        // the refract variant).
+        build(
+            "scene_particle".into(),
+            &modules[scene_particle].1,
+            "vs_main",
+            "fs_main",
+            &[particle_layout.clone()],
         );
         drop(pipelines);
 

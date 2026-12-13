@@ -73,10 +73,22 @@ struct PlayState {
 
 /// Exact integer frame index for an integral frame value, else `None`
 /// (fractional frames keep the seconds roundtrip, which is exact
-/// enough below the magnitudes where the roundtrip drifts).
-fn exact_frame_index(frame64: f64) -> Option<i64> {
-    if frame64.is_finite() && frame64.fract() == 0.0 {
-        Some(frame64 as i64)
+/// enough below the magnitudes where the roundtrip drifts). The value
+/// is capped at `cap64` (the timeline length for TimeOfDay holds) and
+/// indices at/above 2^63 return `None` instead of saturating to
+/// `i64::MAX` (which reads back as 2^63 in f64 and poisoned the held
+/// frame): the seconds fallback then clamps to the length itself.
+fn exact_frame_index(frame64: f64, cap64: f64) -> Option<i64> {
+    if !frame64.is_finite() || frame64.fract() != 0.0 {
+        return None;
+    }
+    let capped = frame64.clamp(0.0, cap64);
+    if capped.is_finite()
+        && capped.fract() == 0.0
+        && capped < 9_223_372_036_854_775_808.0
+        && capped >= -9_223_372_036_854_775_808.0
+    {
+        Some(capped as i64)
     } else {
         None
     }
@@ -366,7 +378,7 @@ impl Timeline {
                     ((frame64 / fps64)
                         .clamp(0.0, len64 / fps64)
                         .clamp(0.0, f32::MAX as f64)) as f32,
-                    exact_frame_index(frame64),
+                    exact_frame_index(frame64, len64),
                 )
             } else if let Some(frozen) = s.frozen {
                 // No wall frame was ever shown (or `set_frame(non-finite)`
@@ -377,7 +389,7 @@ impl Timeline {
                     .clamp(0.0, f32::MAX as f64) as f32;
                 (
                     secs,
-                    preserved_frame.or_else(|| exact_frame_index(secs as f64 * fps64)),
+                    preserved_frame.or_else(|| exact_frame_index(secs as f64 * fps64, len64)),
                 )
             } else {
                 // Never sampled and never frozen at a value: fall back to
@@ -389,7 +401,7 @@ impl Timeline {
                     ((frame64 / fps64)
                         .clamp(0.0, len64 / fps64)
                         .clamp(0.0, f32::MAX as f64)) as f32,
-                    exact_frame_index(frame64),
+                    exact_frame_index(frame64, len64),
                 )
             };
             s.frozen = Some(frozen_secs);
@@ -398,7 +410,7 @@ impl Timeline {
         } else {
             s.frozen = Some(s.offset);
             s.frozen_frame = if self.fps.is_finite() && self.fps > 0.0 {
-                exact_frame_index(s.offset as f64 * self.fps as f64)
+                exact_frame_index(s.offset as f64 * self.fps as f64, f64::INFINITY)
             } else {
                 None
             };
@@ -421,49 +433,51 @@ impl Timeline {
         // instead of adding the delta since a pre-jump sample.
         s.last = f32::NAN;
         let preserved_frame = s.frozen_frame;
-        let (frozen_secs, frozen_frame) =
-            if self.fps.is_finite() && self.fps > 0.0 && frame.is_finite() {
-                // No one-year cap: frame/fps in f64, saturated to the f32 range.
-                // The exact integer index (when integral) is kept verbatim:
-                // the seconds roundtrip drifts off large frames.
-                let frame64 = (frame as f64).max(0.0);
-                (
-                    Some(((frame64 / self.fps as f64).clamp(0.0, f32::MAX as f64)) as f32),
-                    exact_frame_index(frame64),
-                )
-            } else if frame.is_finite() {
-                (Some(0.0), Some(0))
-            } else if s.frozen.is_some() {
-                // Non-finite frame: freeze at the currently shown/frozen frame
-                // (consistent with `pause()`'s fallback), not a reset to 0.
-                (s.frozen, preserved_frame)
-            } else if self.mode == TimelineMode::TimeOfDay && self.fps.is_finite() && self.fps > 0.0
-            {
-                // Never sampled and never frozen: leaving `frozen` unset made
-                // the next paused sample read frame 0 (midnight). Fall back
-                // to the current system wall clock exactly like `pause()`'s
-                // never-shown branch, so the invalid set holds *now*.
-                let len64 = self.length.max(f32::EPSILON) as f64;
-                let secs = system_time_of_day_seconds() as f64;
-                let frame64 = (secs / 86_400.0 * len64).clamp(0.0, len64);
-                (
-                    Some(
-                        ((frame64 / self.fps as f64).clamp(0.0, len64 / self.fps as f64))
-                            .clamp(0.0, f32::MAX as f64) as f32,
-                    ),
-                    exact_frame_index(frame64),
-                )
+        let (frozen_secs, frozen_frame) = if self.fps.is_finite()
+            && self.fps > 0.0
+            && frame.is_finite()
+        {
+            // No one-year cap: frame/fps in f64, saturated to the f32 range.
+            // The exact integer index (when integral) is kept verbatim:
+            // the seconds roundtrip drifts off large frames.
+            let frame64 = (frame as f64).max(0.0);
+            (
+                Some(((frame64 / self.fps as f64).clamp(0.0, f32::MAX as f64)) as f32),
+                exact_frame_index(frame64, f64::INFINITY),
+            )
+        } else if frame.is_finite() {
+            (Some(0.0), Some(0))
+        } else if s.frozen.is_some() {
+            // Non-finite frame: freeze at the currently shown/frozen frame
+            // (consistent with `pause()`'s fallback), not a reset to 0.
+            (s.frozen, preserved_frame)
+        } else if self.mode == TimelineMode::TimeOfDay && self.fps.is_finite() && self.fps > 0.0 {
+            // Never sampled and never frozen: leaving `frozen` unset made
+            // the next paused sample read frame 0 (midnight). Fall back
+            // to the current system wall clock exactly like `pause()`'s
+            // never-shown branch, so the invalid set holds *now*.
+            let len64 = self.length.max(f32::EPSILON) as f64;
+            let secs = system_time_of_day_seconds() as f64;
+            let frame64 = (secs / 86_400.0 * len64).clamp(0.0, len64);
+            (
+                Some(
+                    ((frame64 / self.fps as f64).clamp(0.0, len64 / self.fps as f64))
+                        .clamp(0.0, f32::MAX as f64) as f32,
+                ),
+                exact_frame_index(frame64, len64),
+            )
+        } else {
+            // Other modes freeze at the recorded offset like `pause()`
+            // (0 when never sampled), instead of leaving `frozen` unset
+            // for the next sample to read as frame 0 through a stale path.
+            let exact = if self.fps.is_finite() && self.fps > 0.0 {
+                preserved_frame
+                    .or_else(|| exact_frame_index(s.offset as f64 * self.fps as f64, f64::INFINITY))
             } else {
-                // Other modes freeze at the recorded offset like `pause()`
-                // (0 when never sampled), instead of leaving `frozen` unset
-                // for the next sample to read as frame 0 through a stale path.
-                let exact = if self.fps.is_finite() && self.fps > 0.0 {
-                    preserved_frame.or_else(|| exact_frame_index(s.offset as f64 * self.fps as f64))
-                } else {
-                    None
-                };
-                (Some(s.offset), exact)
+                None
             };
+            (Some(s.offset), exact)
+        };
         s.frozen = frozen_secs;
         s.frozen_frame = frozen_frame;
         s.offset = s.frozen.unwrap_or(0.0);
@@ -608,7 +622,7 @@ impl Timeline {
                 // at the shown frame.
                 let mut s = s;
                 s.last_wall_frame = frame;
-                s.frozen_frame = exact_frame_index(frame64);
+                s.frozen_frame = exact_frame_index(frame64, len as f64);
                 if self.fps.is_finite() && self.fps > 0.0 {
                     s.frozen = Some((frame64 / self.fps as f64).clamp(0.0, f32::MAX as f64) as f32);
                 }
@@ -625,7 +639,21 @@ impl Timeline {
                 // f64 frame math: `effective * fps` in f32 overflowed to
                 // infinity for huge (finite) elapsed times, and
                 // `rem_euclid` of infinity is NaN (frame 0).
-                let f = if self.fps.is_finite() && self.fps > 0.0 {
+                // Paused/set holds use the exact stored frame index when
+                // present (through the same mode mapping below) instead
+                // of roundtripping frozen seconds through f32 `* fps`,
+                // which drifts off large integral frames. While playing
+                // the stored index is stale (from the last pause), so it
+                // is only honoured when not playing.
+                let state = self.play_state.get();
+                let frozen_exact = if !state.playing {
+                    state.frozen_frame
+                } else {
+                    None
+                };
+                let f = if let Some(fi) = frozen_exact {
+                    fi as f64
+                } else if self.fps.is_finite() && self.fps > 0.0 {
                     effective.max(0.0) as f64 * self.fps as f64
                 } else {
                     0.0

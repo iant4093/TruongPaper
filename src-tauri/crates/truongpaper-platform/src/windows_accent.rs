@@ -228,6 +228,9 @@ fn send_setting_change(hwnd: HWND, timeout_ms: u32) -> Result<(), String> {
 /// the top-level windows and send per window, recomputing the remaining
 /// budget before *each* window: the total is capped by the shared deadline
 /// (≈1s), never by a fixed per-window timeout times the window count.
+/// Windows created after the first enumeration are caught by
+/// re-enumerating and sending only to not-yet-attempted windows
+/// (round-38), still within the same shared deadline.
 /// Partial success counts as success: once any window has accepted, budget
 /// exhaustion (or later per-window failures) is reported as success with
 /// the accepted count logged — every live window reads the same registry
@@ -242,72 +245,114 @@ fn broadcast_setting_change(deadline: std::time::Instant) -> Result<(), String> 
         Ok((remaining.as_millis() as u32).clamp(1, BROADCAST_PER_CALL_CAP_MS))
     }
 
-    struct EnumCtx {
-        windows: Vec<HWND>,
-    }
-    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        let ctx = &mut *(lparam.0 as *mut EnumCtx);
-        ctx.windows.push(hwnd);
-        BOOL(1)
-    }
-    let mut ctx = EnumCtx {
-        windows: Vec::new(),
-    };
-    // SAFETY: `ctx` outlives the synchronous enumeration. Enumeration
-    // failure is a failure, not an empty desktop: the `HWND_BROADCAST`
-    // fallback's per-window timeouts are applied by the system inside that
-    // one call and stack without bound across windows, defeating the
-    // shared budget — so a failed enumeration must not fall back to it.
-    // (A successful enumeration that found no windows keeps the fallback,
-    // with its timeout clamped to the remaining budget below.)
-    unsafe { SetLastError(ERROR_SUCCESS) };
-    if let Err(err) =
-        unsafe { EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut EnumCtx as isize)) }
-    {
-        // SAFETY: reads the error set by the failed call above.
-        let error = unsafe { GetLastError() }.0;
-        return Err(format!(
-            "EnumWindows failed ({err}; GetLastError {error}); \
-             refusing HWND_BROADCAST fallback"
-        ));
+    fn enumerate_windows() -> Result<Vec<HWND>, String> {
+        struct EnumCtx {
+            windows: Vec<HWND>,
+        }
+        unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            let ctx = &mut *(lparam.0 as *mut EnumCtx);
+            ctx.windows.push(hwnd);
+            BOOL(1)
+        }
+        let mut ctx = EnumCtx {
+            windows: Vec::new(),
+        };
+        // SAFETY: `ctx` outlives the synchronous enumeration. Enumeration
+        // failure is a failure, not an empty desktop: the `HWND_BROADCAST`
+        // fallback's per-window timeouts are applied by the system inside
+        // that one call and stack without bound across windows, defeating
+        // the shared budget — so a failed enumeration must not fall back
+        // to it. (A successful enumeration that found no windows keeps
+        // the fallback, with its timeout clamped to the remaining budget
+        // at the call site below.)
+        unsafe { SetLastError(ERROR_SUCCESS) };
+        if let Err(err) =
+            unsafe { EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut EnumCtx as isize)) }
+        {
+            // SAFETY: reads the error set by the failed call above.
+            let error = unsafe { GetLastError() }.0;
+            return Err(format!(
+                "EnumWindows failed ({err}; GetLastError {error}); \
+                 refusing HWND_BROADCAST fallback"
+            ));
+        }
+        Ok(ctx.windows)
     }
 
-    if ctx.windows.is_empty() {
+    let first_windows = enumerate_windows()?;
+    if first_windows.is_empty() {
         // Successful enumeration found no top-level windows: fall back to
         // one broadcast call with whatever budget remains.
         return send_setting_change(HWND_BROADCAST, remaining_ms(deadline)?);
     }
 
-    let total = ctx.windows.len();
+    // Send per window, then re-enumerate for windows created during the
+    // sends (round-38): a single pre-send snapshot misses every window
+    // that appears after it. Already-attempted windows are never sent
+    // twice; the loop ends when a re-enumeration finds no new window,
+    // and the shared deadline bounds it regardless (the per-window
+    // `remaining_ms` check below returns once it passes).
+    let mut attempted: Vec<HWND> = Vec::new();
     let mut first_error: Option<String> = None;
     let mut accepted = 0usize;
-    for hwnd in ctx.windows {
-        // Recompute the remaining shared budget per window.
-        let timeout_ms = match remaining_ms(deadline) {
-            Ok(ms) => ms,
+    let mut pending = first_windows;
+    loop {
+        for hwnd in pending {
+            attempted.push(hwnd);
+            // Recompute the remaining shared budget per window.
+            let timeout_ms = match remaining_ms(deadline) {
+                Ok(ms) => ms,
+                Err(err) => {
+                    if accepted > 0 {
+                        // Partial success counts as success (see doc
+                        // comment): windows that already accepted have
+                        // the new values.
+                        tracing::warn!(
+                            "accent broadcast: budget exhausted after {accepted}/{} \
+                             windows accepted; treating partial delivery as success",
+                            attempted.len()
+                        );
+                        return Ok(());
+                    }
+                    return Err(err);
+                }
+            };
+            match send_setting_change(hwnd, timeout_ms) {
+                Ok(()) => accepted += 1,
+                Err(err) => {
+                    tracing::debug!("accent broadcast: {err}");
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    }
+                }
+            }
+        }
+        let now_windows = match enumerate_windows() {
+            Ok(windows) => windows,
             Err(err) => {
+                // A failed re-enumeration after some windows accepted
+                // does not undo the delivery (partial success, above);
+                // with none accepted it is the broadcast failure.
                 if accepted > 0 {
-                    // Partial success counts as success (see doc comment):
-                    // windows that already accepted have the new values.
                     tracing::warn!(
-                        "accent broadcast: budget exhausted after {accepted}/{total} \
-                         windows accepted; treating partial delivery as success"
+                        "accent broadcast: re-enumeration failed after {accepted} \
+                         window(s) accepted ({err}); treating partial delivery as success"
                     );
-                    return Ok(());
+                    break;
                 }
                 return Err(err);
             }
         };
-        match send_setting_change(hwnd, timeout_ms) {
-            Ok(()) => accepted += 1,
-            Err(err) => {
-                tracing::debug!("accent broadcast: {err}");
-                if first_error.is_none() {
-                    first_error = Some(err);
-                }
-            }
+        let fresh: Vec<HWND> = now_windows
+            .into_iter()
+            .filter(|hwnd| !attempted.contains(hwnd))
+            .collect();
+        if fresh.is_empty() {
+            break;
         }
+        pending = fresh;
     }
+    let total = attempted.len();
     if accepted > 0 {
         if accepted < total {
             tracing::warn!(

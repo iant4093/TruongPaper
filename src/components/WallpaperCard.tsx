@@ -291,8 +291,14 @@ const WallpaperCardBase: React.FC<WallpaperCardProps> = ({
     const due = settled || starModalSuppressedRef.current;
     starModalSuppressedRef.current = false;
     if (!due || !starHadFocusRef.current) return;
-    starHadFocusRef.current = false;
     const activeEl = document.activeElement;
+    // Focus already back on the star (never left, or landed back there):
+    // preserve the record instead of consuming it (Apply mirror) — a
+    // no-op recovery here must not eat the rights a later disable-drop
+    // settle needs, since no onFocus will re-arm them while the star
+    // simply stays focused.
+    if (activeEl === starRef.current) return;
+    starHadFocusRef.current = false;
     if (activeEl !== document.body && activeEl !== starRef.current) {
       starAwayRef.current = false;
       return;

@@ -44,11 +44,11 @@ fn split_directives(raw: &str) -> Vec<&str> {
         }
         if escaped {
             // Backslash-escaped char outside a quote (e.g. `\{`/`\}` in a
-            // regex value): content, never structure.
+            // regex value): content, never structure. It must not update
+            // `prev_significant` either: the escaped char is not the last
+            // significant char for the next quote check — the pre-escape
+            // char remains prev (e.g. `=\a"` still has prev `=`).
             escaped = false;
-            if !ch.is_whitespace() {
-                prev_significant = Some(ch);
-            }
             continue;
         }
         if ch == '\\' {
@@ -145,6 +145,12 @@ fn trim_punctuation_padding(directive: &str) -> String {
     // `brace_in_values`): the `"` check below reads it in O(1) instead of
     // rescanning the whole stack per quote (O(n²) on long input).
     let mut brace_count: usize = 0;
+    // Previous significant char for the quote check, tracked explicitly:
+    // an escaped char (`\a`, `\{`) is pushed verbatim to `out` but must
+    // NOT become prev — deriving prev by scanning `out` backwards found
+    // the escaped char instead of the pre-escape char, so e.g. `=\a"..."`
+    // missed that the quote starts a field value.
+    let mut prev_significant: Option<char> = None;
     let mut i = 0;
     while i < chars.len() {
         let ch = chars[i];
@@ -156,13 +162,15 @@ fn trim_punctuation_padding(directive: &str) -> String {
                 escaped = true;
             } else if ch == '"' {
                 in_quote = false;
+                prev_significant = Some('"');
             }
             i += 1;
             continue;
         }
         if escaped {
             // `\{`/`\}` (or any escaped char) outside a quote is content:
-            // keep it verbatim without touching the frame stack.
+            // keep it verbatim without touching the frame stack, and
+            // without updating `prev_significant` (see its declaration).
             escaped = false;
             out.push(ch);
             i += 1;
@@ -178,11 +186,11 @@ fn trim_punctuation_padding(directive: &str) -> String {
             // Only a quote that starts a field value (after `=`, or after a
             // `,` inside braces) opens quote state; a bare mid-value quote
             // is regex content (see `quote_starts_field_value`).
-            let prev_significant = out.chars().rev().find(|c| !c.is_whitespace());
             let inside_braces = brace_count > 0;
             if quote_starts_field_value(prev_significant, inside_braces) {
                 in_quote = true;
             }
+            prev_significant = Some('"');
             out.push(ch);
             i += 1;
             continue;
@@ -285,6 +293,9 @@ fn trim_punctuation_padding(directive: &str) -> String {
             }
             _ => {}
         }
+        // Non-whitespace, non-escaped structural/content char (whitespace
+        // runs are handled above): it is the new prev_significant.
+        prev_significant = Some(ch);
         out.push(ch);
         i += 1;
     }
@@ -318,10 +329,9 @@ fn level_separator_index(directive: &str) -> Option<usize> {
             continue;
         }
         if escaped {
+            // Escaped char is content, never structure/significant: prev
+            // remains the pre-escape char for the next quote check.
             escaped = false;
-            if !ch.is_whitespace() {
-                prev_significant = Some(ch);
-            }
             continue;
         }
         if ch == '\\' {
@@ -413,10 +423,9 @@ fn directive_has_unbalanced(segment: &str) -> bool {
             continue;
         }
         if escaped {
+            // Escaped char is content, never structure/significant: prev
+            // remains the pre-escape char for the next quote check.
             escaped = false;
-            if !ch.is_whitespace() {
-                prev_significant = Some(ch);
-            }
             continue;
         }
         if ch == '\\' {
@@ -482,10 +491,9 @@ fn split_salvage_pieces(segment: &str) -> Vec<&str> {
             continue;
         }
         if escaped {
+            // Escaped char is content, never structure/significant: prev
+            // remains the pre-escape char for the next quote check.
             escaped = false;
-            if !ch.is_whitespace() {
-                prev_significant = Some(ch);
-            }
             continue;
         }
         match ch {
@@ -627,9 +635,14 @@ fn fresh_bracketed_directive_piece(piece: &str) -> bool {
     // in the head means this piece is a field continuation, not a head.
     let mut i = 0;
     while i < bytes.len()
-        && ((bytes[i] as char).is_ascii_alphanumeric()
+        && (bytes[i] >= 0x80
+            || (bytes[i] as char).is_ascii_alphanumeric()
             || matches!(bytes[i], b'_' | b'-' | b':' | b'.'))
     {
+        // Bytes >= 0x80 are the lead/continuation bytes of a UTF-8
+        // multibyte name char (e.g. `café[...]`): accept them as target
+        // name chars byte-wise, where an ASCII-only head scan stopped at
+        // `caf` and missed the bracketed directive entirely.
         i += 1;
     }
     if i == 0 {
@@ -1096,6 +1109,34 @@ mod tests {
             split_directives(r#"t[{msg="a,b"}]=info, valid=debug"#),
             vec![r#"t[{msg="a,b"}]=info"#, " valid=debug"]
         );
+    }
+
+    #[test]
+    fn escaped_char_does_not_update_prev_significant_for_next_quote() {
+        // `\a` is escaped content: the quote after it still sees the
+        // pre-escape `=` as prev_significant, so it starts the field
+        // value and the quoted comma stays inside the one directive in
+        // every scanner (splitter, trim, level scan, balance, salvage).
+        let raw = r#"t[{msg=\a"a,b"}]=info, valid=debug"#;
+        assert_eq!(
+            split_directives(raw),
+            vec![r#"t[{msg=\a"a,b"}]=info"#, " valid=debug"]
+        );
+        assert!(!directive_has_unbalanced(r#"t[{msg=\a"a,b"}]=info"#));
+        assert_eq!(
+            split_salvage_pieces(r#"bad[{msg=\a"a,b}",valid=debug"#),
+            vec![r#"bad[{msg=\a"a,b}""#, "valid=debug"]
+        );
+        // The trim scanner preserves the quoted value (and its comma)
+        // as one field value instead of treating the quote as bare.
+        assert_eq!(
+            normalize_directive(r#"t[{msg=\a"a,b"}] = info"#),
+            r#"t[{msg=\a"a,b"}]=info"#
+        );
+        // A UTF-8 target head is a fresh bracketed directive start.
+        assert!(fresh_bracketed_directive_piece("café[span{y=2}]=debug"));
+        assert!(fresh_bracketed_directive_piece("café[{y=2}]=debug"));
+        assert!(fresh_bracketed_directive_piece("über[span]=debug"));
     }
 
     #[test]

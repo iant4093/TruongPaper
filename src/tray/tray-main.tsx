@@ -10,7 +10,7 @@ document.addEventListener('contextmenu', (event) => event.preventDefault());
 
 /** Last-resort boot UI (plain DOM) when even mounting React fails — never a blank popover. */
 function showBootError(error: unknown): void {
-  const message = error instanceof Error ? error.message : String(error);
+  const message = (error instanceof Error ? error.message : String(error)) || 'Unknown error';
   const root = document.getElementById('tray-root') ?? document.body;
   root.replaceChildren();
   const box = document.createElement('div');
@@ -78,6 +78,29 @@ export class TrayErrorBoundary extends React.Component<{ children: React.ReactNo
   }
 }
 
+/** Boundary for the status banner ALONE: it sits outside `TrayErrorBoundary`
+ *  (so tray toasts/Undo survive a TrayApp crash), but that left IT with no
+ *  catcher at all — a banner throw would unmount the whole popover root.
+ *  This boundary catches banner throws (including falsy ones, via the
+ *  separate `hasError` boolean) and renders null: the tray itself stays up,
+ *  only the banner disappears. */
+export class StatusBannerErrorBoundary extends React.Component<{ children: React.ReactNode }, { hasError: boolean }> {
+  state: { hasError: boolean } = { hasError: false };
+
+  static getDerivedStateFromError(): { hasError: boolean } {
+    return { hasError: true };
+  }
+
+  componentDidCatch(error: unknown): void {
+    console.error('TruongPaper tray status banner failed', error);
+  }
+
+  render(): React.ReactNode {
+    if (!this.state.hasError) return this.props.children;
+    return null;
+  }
+}
+
 async function boot() {
   // The browser-preview mock is dev-only; production builds do not carry it.
   if (import.meta.env.DEV) (await import('../dev/mockTauri')).installBrowserPreviewMocksIfNeeded();
@@ -93,8 +116,11 @@ async function boot() {
         <TrayApp />
       </TrayErrorBoundary>
       {/* The tray mounts no floating toast stack; the status banner is how tray
-          toasts (and Undo) surface here. */}
-      <StatusBanner />
+          toasts (and Undo) surface here. Its own boundary keeps a banner
+          throw from unmounting the whole popover (renders null). */}
+      <StatusBannerErrorBoundary>
+        <StatusBanner />
+      </StatusBannerErrorBoundary>
     </React.StrictMode>
   );
 }

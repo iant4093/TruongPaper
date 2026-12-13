@@ -831,6 +831,15 @@ export const MonitorsView: React.FC = () => {
         confirmReplayWindows.add(id);
         const timer = setTimeout(() => {
           confirmReplayTimers.delete(id);
+          // Belt-and-braces for any restore path the tracker missed: if
+          // this monitor is once again the slot occupant for the same
+          // source, it is a live park, not a settled replay — close
+          // unsettled instead of dismissing it.
+          const slotNow = useAppStore.getState().pendingUntrustedApplication;
+          if (slotNow && slotNow.monitorId === id && sourceMatchesSlot(slotNow)) {
+            closeConfirmReplayWindow(id, false);
+            return;
+          }
           closeConfirmReplayWindow(id, true);
         }, 3000);
         confirmReplayTimers.set(id, timer);
@@ -851,6 +860,16 @@ export const MonitorsView: React.FC = () => {
           // is a new park taking the empty slot during a replay — it does
           // not close the replaying monitor's window.
           if (slot && sourceMatchesSlot(slot)) {
+            // Restored occupant: the store re-queued THIS monitor's park
+            // into the empty slot after a failed confirm (null → same
+            // monitor + source). Its confirm-replay window/timer must be
+            // cleared unsettled — never left to fire and settle the
+            // restored occupant as dismissed. The occupant is still
+            // pending via the slot identity itself (exactReplayStillPending
+            // checks the slot), and a later clear opens a fresh window.
+            if (confirmReplayWindows.has(slot.monitorId)) {
+              closeConfirmReplayWindow(slot.monitorId, false);
+            }
             const succPos = parkedOrder.indexOf(slot.monitorId);
             if (succPos >= 0) {
               const promotionEpoch = ++parkPromotionSeq;

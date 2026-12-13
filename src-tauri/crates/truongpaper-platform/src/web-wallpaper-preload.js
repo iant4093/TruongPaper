@@ -4,6 +4,12 @@
 
   const audioCallbacks = [];
   const audioErrorCounts = new Map();
+  // Safe console calls (round-38): every error-path log goes through these
+  // so a page-replaced/throwing `console` (or a throwing error object's
+  // formatting) can never escape an error-isolation catch and break the
+  // dispatch/watcher/setter it was guarding.
+  const safeConsoleError = (...args) => { try { console.error(...args); } catch (e) { /* best-effort */ } };
+  const safeConsoleWarn = (...args) => { try { console.warn(...args); } catch (e) { /* best-effort */ } };
   window.__truongpaper_fps_limit = 60;
 
   // 1. Wallpaper Engine Audio Listener Registration (128-float array: 0..63 Left, 64..127 Right)
@@ -78,7 +84,7 @@
         // so the count is left untouched for the current registration.
         const stillCurrent = reg.active && audioCallbacks.includes(reg);
         if (!stillCurrent) {
-          console.error('[TruongPaper WebBridge] Audio callback error:', err);
+          safeConsoleError('[TruongPaper WebBridge] Audio callback error:', err);
           continue;
         }
         // A consistently throwing listener is pruned after 3 strikes instead of spamming
@@ -90,10 +96,10 @@
           const at = audioCallbacks.indexOf(reg);
           if (at >= 0) audioCallbacks.splice(at, 1);
           audioErrorCounts.delete(cb);
-          console.error('[TruongPaper WebBridge] Audio callback removed after repeated errors:', err);
+          safeConsoleError('[TruongPaper WebBridge] Audio callback removed after repeated errors:', err);
         } else {
           audioErrorCounts.set(cb, n);
-          console.error('[TruongPaper WebBridge] Audio callback error:', err);
+          safeConsoleError('[TruongPaper WebBridge] Audio callback error:', err);
         }
       }
     }
@@ -454,7 +460,12 @@
   const deliveredMatches = (listener, name, fn, payload) => {
     const entries = deliveredEntries(listener, name, fn);
     if (!entries || !entries.length) return false;
-    const at = entries.findIndex((e) => e.payload === payload);
+    // `setPaused` boolean payloads dedupe generation-keyed (round-38):
+    // `true === true` across pause periods must not identity-match a
+    // previous period's delivery — only a record stamped at the CURRENT
+    // `hostPausedGeneration` counts (mirrors `deliverSetPausedValue`).
+    const at = entries.findIndex((e) => e.payload === payload
+      && (name !== 'setPaused' || e.gen === payloadGeneration(name)));
     if (at >= 0) {
       // LRU touch (sequence preserved): a matched re-registration keeps this
       // payload at the recent end of this fn's own list.
@@ -490,7 +501,8 @@
   const deliveredMatchesSince = (listener, name, fn, payload, sinceSeq) => {
     const entries = deliveredEntries(listener, name, fn);
     if (!entries) return false;
-    if (entries.some((e) => e.payload === payload && e.seq > sinceSeq)) return true;
+    if (entries.some((e) => e.payload === payload && e.seq > sinceSeq
+      && (name !== 'setPaused' || e.gen === payloadGeneration(name)))) return true;
     // Zero-key in-dispatch replay (round-29): the replay recorded the
     // merged buffered `{}` under a different identity than this
     // dispatch's `{}` delta; the current-generation empty record made
@@ -513,7 +525,8 @@
       const rec = watcherReplayed.get(listener);
       const recorded = rec && rec[name];
       if (!Array.isArray(recorded) || !recorded.length) return false;
-      if (recorded.some((e) => e && e.payload === payload)) return true;
+      if (recorded.some((e) => e && e.payload === payload
+        && (name !== 'setPaused' || e.gen === payloadGeneration(name)))) return true;
       // Zero-key payload, fn-agnostic form (round-29): see
       // `deliveredMatches` — current-generation empty record only.
       if (isZeroKeyPayload(payload) && zeroKeyDeliveredAtCurrentGeneration(recorded, name)) return true;
@@ -538,7 +551,8 @@
       if (!Array.isArray(recorded) || !recorded.length) return false;
       const since = recorded.filter((e) => e && e.seq > sinceSeq);
       if (!since.length) return false;
-      if (since.some((e) => e.payload === payload)) return true;
+      if (since.some((e) => e.payload === payload
+        && (name !== 'setPaused' || e.gen === payloadGeneration(name)))) return true;
       // Zero-key in-dispatch replay (round-29): a current-generation
       // empty record made during this dispatch matches this dispatch's
       // empty delta even though the identities differ (merged buffer
@@ -674,6 +688,17 @@
   // payloads (`cachedProps`/`cachedGeneral`) to the new listener instead
   // of only this dispatch's delta, which would otherwise leave the new
   // listener missing every payload buffered before it appeared.
+  // Initial paused+directory delivery for a switched-in listener, to run
+  // AFTER its buffered apply* props replay (round-38, matching the
+  // `wallpaperPropertyListener` setter order: props -> paused -> files).
+  // Guarded per leg: a paused callback that replaces the current
+  // listener must not then receive the directory snapshot either.
+  const deliverSwitchedListenerInitialState = (listener) => {
+    if (!listener || propertyListener !== listener) return;
+    try { deliverSetPausedValue(listener, hostPaused, false); } catch (err) { /* best-effort */ }
+    if (propertyListener !== listener) return;
+    try { deliverDirectorySnapshotToListener(listener); } catch (err) { /* best-effort */ }
+  };
   const syncPropertyListenerFromWindow = () => {
     let current;
     try {
@@ -688,14 +713,14 @@
     if (current) {
       try { instrumentPropertyListener(current); } catch (err) { /* dispatch below still uses the switched reference */ }
       // A switched-in listener has also missed the current host-pause
-      // state and the directory snapshot (round-37): deliver both
-      // initial-state notifications here (guarded, generation/set
-      // deduped inside) so every sync caller — dispatch, watcher tick,
-      // accessor replay, host-pause transition — starts the new
-      // listener from the same state. The apply* payload replay stays
-      // with the callers (`deliverProperties` consults its switch flag).
-      try { deliverSetPausedValue(current, hostPaused, false); } catch (err) { /* best-effort */ }
-      try { deliverDirectorySnapshotToListener(current); } catch (err) { /* best-effort */ }
+      // state and the directory snapshot (round-37), but those are NOT
+      // delivered here (round-38): the sync runs before the caller's
+      // buffered-props replay, and the setter order is props -> paused
+      // -> files. Each sync caller now runs
+      // `deliverSwitchedListenerInitialState` (or, for the host-pause
+      // transition, its forced paused delivery followed by the
+      // directory snapshot) immediately AFTER `deliverProperties` has
+      // replayed the buffered apply* payloads to the new listener.
     }
     return true;
   };
@@ -845,9 +870,13 @@
           recordWatcherReplay(listener, name, payload);
           if (deliveredPayload !== payload) recordWatcherReplay(listener, name, deliveredPayload);
         }
-        console.error('[TruongPaper WebBridge] ' + name + ' error:', err);
+        safeConsoleError('[TruongPaper WebBridge] ' + name + ' error:', err);
       }
     }
+    // Switched-in listener (round-38): its initial paused+directory
+    // state follows the buffered props replayed above (setter order),
+    // guarded inside against a mid-dispatch listener replacement.
+    if (switchedListener) deliverSwitchedListenerInitialState(listener);
   };
   // A page may assign the listener object first and attach `applyUserProperties`
   // (or `applyGeneralProperties`) to that existing object only later; assignment-
@@ -1102,16 +1131,17 @@
     } catch (err) {
       try { recordDelivery(listener, 'setPaused', effectiveFn, value); } catch (e) { /* best-effort */ }
       try { recordWatcherReplay(listener, 'setPaused', value); } catch (e) { /* best-effort */ }
-      try { console.error('[TruongPaper WebBridge] setPaused error:', err); } catch (e) { /* best-effort */ }
+      safeConsoleError('[TruongPaper WebBridge] setPaused error:', err);
     }
     return true;
   };
   // Host pause/resume transition entry (playback hook + standalone
   // fallback below): update the tracked state (bumping the generation
   // only on a real change), sync a page-redefined listener first
-  // (switch + instrument + its own initial deliveries run inside the
-  // sync; replay the buffered apply* payloads to it here), then deliver
-  // the new state to the current listener. Repeated calls with the
+  // (switch + instrument inside the sync; replay the buffered apply*
+  // payloads to it here), then deliver the new state to the current
+  // listener, then its directory snapshot when it just switched in
+  // (props -> paused -> files, round-38). Repeated calls with the
   // same value are deduped by the per-generation record inside
   // `deliverSetPausedValue`.
   const handleHostPausedTransition = (next) => {
@@ -1128,6 +1158,9 @@
     const listener = propertyListener;
     if (!listener) return;
     try { deliverSetPausedValue(listener, value, true); } catch (err) { /* guarded inside; belt-and-braces */ }
+    if (switched && propertyListener === listener) {
+      try { deliverDirectorySnapshotToListener(listener); } catch (err) { /* best-effort */ }
+    }
   };
   try {
     Object.defineProperty(window, '__truongpaper_host_paused_changed', {
@@ -1222,6 +1255,14 @@
     if (!listener || (typeof listener !== 'object' && typeof listener !== 'function')) return;
     let snapshot;
     try { snapshot = snapshotFromLiveDirectorySource(); } catch (err) { return; }
+    // Stale-reconcile guard (round-38, mirroring the identity rechecks
+    // in the apply* watcher/replay): after any directory callback, a
+    // listener switch (`propertyListener` moved on) or a newer snapshot
+    // assignment (a fresh `directorySnapshotMap`, whose own reconcile
+    // already ran reentrantly) aborts the rest of this stale pass
+    // instead of delivering more diffs to the old listener from the
+    // old snapshot.
+    const reconciliationStale = () => propertyListener !== listener || directorySnapshotMap !== snapshot;
     let delivered;
     try {
       delivered = directoryDelivered.get(listener);
@@ -1236,22 +1277,32 @@
     // (re-resolve differs) never resets — its set alone dedupes.
     try {
       let addedFnNow;
+      // A throwing getter is UNKNOWN, not "no handler" (round-38):
+      // recording `undefined` for it would make the next successful
+      // read look like a handler replacement, clearing the delivered
+      // set and re-delivering the full snapshot the same fn already
+      // received. Preserve the previously recorded identity (and the
+      // delivered set) across a throw; only a genuine non-function
+      // read records `undefined` below.
+      let addedFnKnown = false;
       try {
         const fn = listener.userDirectoryFilesAddedOrChanged;
         addedFnNow = typeof fn === 'function' ? fn : undefined;
-      } catch (err) { addedFnNow = undefined; }
-      if (typeof addedFnNow === 'function') {
+        addedFnKnown = true;
+      } catch (err) { addedFnKnown = false; }
+      if (addedFnKnown && typeof addedFnNow === 'function') {
         let freshPerAccess = false;
+        let reresolveKnown = true;
         try {
           const again = listener.userDirectoryFilesAddedOrChanged;
           freshPerAccess = again !== addedFnNow;
-        } catch (err) { freshPerAccess = false; }
-        if (!freshPerAccess) {
+        } catch (err) { reresolveKnown = false; }
+        if (reresolveKnown && !freshPerAccess) {
           const recorded = directoryAddedFnByListener.get(listener);
           if (!recorded || recorded.fn !== addedFnNow) delivered.clear();
           directoryAddedFnByListener.set(listener, { fn: addedFnNow });
         }
-      } else {
+      } else if (addedFnKnown) {
         directoryAddedFnByListener.set(listener, { fn: undefined });
       }
     } catch (err) { /* best-effort */ }
@@ -1276,11 +1327,12 @@
       try {
         fn.call(listener, propertyName, files.slice());
       } catch (err) {
-        try { console.error('[TruongPaper WebBridge] ' + name + ' error:', err); } catch (e) { /* best-effort */ }
+        safeConsoleError('[TruongPaper WebBridge] ' + name + ' error:', err);
       }
       return true;
     };
     for (const [propertyName, files] of snapshot) {
+      if (reconciliationStale()) return;
       let set = delivered.get(propertyName);
       if (!set) {
         set = new Set();
@@ -1291,7 +1343,10 @@
       for (const file of [...set]) {
         if (!snapshotSet.has(file)) removed.push(file);
       }
-      if (removed.length) deliverFiles('userDirectoryFilesRemoved', propertyName, removed);
+      if (removed.length) {
+        deliverFiles('userDirectoryFilesRemoved', propertyName, removed);
+        if (reconciliationStale()) return;
+      }
       const added = [];
       const seenLocal = new Set();
       for (const file of files) {
@@ -1300,7 +1355,15 @@
           added.push(file);
         }
       }
-      if (added.length && !deliverFiles('userDirectoryFilesAddedOrChanged', propertyName, added)) {
+      const deliveredAdded = added.length
+        ? deliverFiles('userDirectoryFilesAddedOrChanged', propertyName, added)
+        : true;
+      // Re-check after the Added callback (round-38): a callback that
+      // switched the listener or assigned a newer snapshot already had
+      // its own reconcile deliver the current diff — abort this stale
+      // pass instead of falling through to more properties.
+      if (reconciliationStale()) return;
+      if (added.length && !deliveredAdded) {
         // No Added handler (or it could not be read): still track the
         // files as known for this listener, so a later snapshot
         // removal reconciles to its Removed handler (WE reports
@@ -1315,9 +1378,13 @@
     // Properties gone from the snapshot entirely: everything the
     // listener was told about for them has been removed.
     for (const propertyName of [...delivered.keys()]) {
+      if (reconciliationStale()) return;
       if (snapshot.has(propertyName)) continue;
       const set = delivered.get(propertyName);
-      if (set && set.size) deliverFiles('userDirectoryFilesRemoved', propertyName, [...set]);
+      if (set && set.size) {
+        deliverFiles('userDirectoryFilesRemoved', propertyName, [...set]);
+        if (reconciliationStale()) return;
+      }
       if (!set || !set.size) delivered.delete(propertyName);
     }
   };
@@ -1331,6 +1398,9 @@
     try { switched = syncPropertyListenerFromWindow(); } catch (err) { switched = false; }
     if (switched) {
       try { deliverProperties(cachedProps, cachedGeneral, true); } catch (err) { /* best-effort */ }
+      // Initial paused (and directory) for the switched-in listener,
+      // after its props and before the reconcile below (round-38).
+      deliverSwitchedListenerInitialState(propertyListener);
     }
     try {
       if (propertyListener) deliverDirectorySnapshotToListener(propertyListener);
@@ -1378,6 +1448,9 @@
           try { switched = syncPropertyListenerFromWindow(); } catch (err) { switched = false; }
           if (switched) {
             try { deliverProperties(cachedProps, cachedGeneral, true); } catch (err) { /* best-effort */ }
+            // Initial paused+directory for the new listener, after its
+            // props (round-38), before this stale watcher retires below.
+            deliverSwitchedListenerInitialState(propertyListener);
           }
           if (propertyListener !== listener) {
             stop();
@@ -1531,13 +1604,14 @@
           // redefinition with no following dispatch would otherwise
           // leave this watcher polling the stale listener forever (and
           // the new listener uninstrumented). On a switch the sync
-          // instruments the new listener and delivers its initial
-          // setPaused/directory state; replay the buffered apply*
-          // payloads here too, then retire this watcher below.
+          // instruments the new listener; replay the buffered apply*
+          // payloads here too, deliver its initial setPaused/directory
+          // state after them (round-38), then retire this watcher below.
           let switchedAtTick = false;
           try { switchedAtTick = syncPropertyListenerFromWindow(); } catch (err) { switchedAtTick = false; }
           if (switchedAtTick) {
             try { deliverProperties(cachedProps, cachedGeneral, true); } catch (err) { /* best-effort */ }
+            deliverSwitchedListenerInitialState(propertyListener);
           }
           if (propertyListener !== listener) {
             stopWatcher();
@@ -1599,7 +1673,7 @@
             // buffered payload itself changes.
             recordDelivery(listener, name, current, payload);
             recordWatcherReplay(listener, name, payload);
-            console.error('[TruongPaper WebBridge] ' + name + ' error:', err);
+            safeConsoleError('[TruongPaper WebBridge] ' + name + ' error:', err);
           }
         } catch (err) { /* the watcher must never break the page */ }
       }, 50);
@@ -1807,14 +1881,15 @@
           // Sync a page-redefined `wallpaperPropertyListener` at the
           // replay entry (round-37): if the window value was redefined
           // without our setter running, switch + instrument the new
-          // listener (its initial setPaused/directory deliveries run
-          // inside the sync) and replay the buffered apply* payloads
-          // to it here — `deliverProperties` consults the switch and
-          // is deduped against what the sync already delivered.
+          // listener and replay the buffered apply* payloads to it
+          // here; its initial setPaused/directory deliveries follow
+          // the props (round-38) via the helper below, before the
+          // active-listener guard returns for this stale replay.
           let switchedAtReplay = false;
           try { switchedAtReplay = syncPropertyListenerFromWindow(); } catch (err) { switchedAtReplay = false; }
           if (switchedAtReplay) {
             try { deliverProperties(cachedProps, cachedGeneral, true); } catch (err) { /* best-effort */ }
+            deliverSwitchedListenerInitialState(propertyListener);
           }
           // Only the *active* listener replays: an instrumented listener
           // that has been replaced keeps its setter, and a late assignment
@@ -1900,7 +1975,7 @@
             recordDelivery(listener, name, effectiveFn, payload);
             recordWatcherReplay(listener, name, payload);
           }
-          console.error('[TruongPaper WebBridge] ' + name + ' error:', err);
+          safeConsoleError('[TruongPaper WebBridge] ' + name + ' error:', err);
         }
       };
       if (preserveForeignSetter) {
@@ -1945,7 +2020,7 @@
             try {
               sourceSetter.call(listener, fn);
             } catch (err) {
-              console.error('[TruongPaper WebBridge] ' + name + ' setter error:', err);
+              safeConsoleError('[TruongPaper WebBridge] ' + name + ' setter error:', err);
             } finally {
               own.callingSourceSetter = false;
             }
@@ -2239,7 +2314,7 @@
       try {
         callback(propertyName, value);
       } catch (err) {
-        try { console.error('[TruongPaper WebBridge] Random file callback error:', err); } catch (e) { /* guarded: answering must not throw */ }
+        safeConsoleError('[TruongPaper WebBridge] Random file callback error:', err);
       }
     };
     // queueMicrotask where available (real webviews); some embeddings
@@ -2263,7 +2338,7 @@
   window.wallpaperRequestRandomFileForProperty = function (propertyName, callback) {
     if (typeof callback !== 'function') return;
     // Whole-handler guard (round-37): the snapshot read, per-element
-    // reads, the bag pick and even `console.warn` can all throw on an
+    // reads, the bag pick and even the safe-console warn can all throw on an
     // exotic page (throwing snapshot getter, throwing array-element
     // getters, a replaced console) — none of that may leave the
     // requester unanswered. Any failure answers '' exactly once.
@@ -2284,6 +2359,10 @@
         try { switched = syncPropertyListenerFromWindow(); } catch (err) { switched = false; }
         if (switched) {
           try { deliverProperties(cachedProps, cachedGeneral, true); } catch (err) { /* best-effort */ }
+          // Initial paused+directory for the switched-in listener,
+          // after its props (round-38); the reconcile below then
+          // dedupes against the helper's directory delivery.
+          deliverSwitchedListenerInitialState(propertyListener);
         }
         if (propertyListener) deliverDirectorySnapshotToListener(propertyListener);
       } catch (err) { /* best-effort */ }
@@ -2309,11 +2388,11 @@
         for (let i = 0; i < list.length; i++) items.push(list[i]);
         answer(pickFromBag(propertyName, items));
       } else {
-        try { console.warn('[TruongPaper WebBridge] No files known for property:', propertyName); } catch (err) { /* guarded */ }
+        safeConsoleWarn('[TruongPaper WebBridge] No files known for property:', propertyName);
         answer('');
       }
     } catch (err) {
-      try { console.warn('[TruongPaper WebBridge] Random file request failed:', err); } catch (e) { /* guarded */ }
+      safeConsoleWarn('[TruongPaper WebBridge] Random file request failed:', err);
       try { answer(''); } catch (e) { /* guarded: nothing left to answer with */ }
     }
   };

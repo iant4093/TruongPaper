@@ -517,7 +517,15 @@ fn expanded_dir_variants(roots: &[String]) -> Vec<String> {
         }
     }
     let mut out: Vec<String> = Vec::new();
+    let mut seen_roots: Vec<&String> = Vec::new();
     for root in roots {
+        // Dedupe identical roots (e.g. callers passing both the lexical
+        // and its identical OS-separator spelling): the canonicalize +
+        // symlink scans below would otherwise run twice for one spelling.
+        if seen_roots.contains(&root) {
+            continue;
+        }
+        seen_roots.push(root);
         push(&mut out, root.clone());
         push(&mut out, canonical_dir_string(Path::new(root)));
         let os_form = root.replace('\\', &std::path::MAIN_SEPARATOR.to_string());
@@ -527,8 +535,12 @@ fn expanded_dir_variants(roots: &[String]) -> Vec<String> {
         for variant in symlink_target_variants(Path::new(root)) {
             push(&mut out, variant);
         }
-        for variant in symlink_target_variants(Path::new(&os_form)) {
-            push(&mut out, variant);
+        // Dedupe the identical os_form scan (native separators): same
+        // path, same symlink walk.
+        if os_form != *root {
+            for variant in symlink_target_variants(Path::new(&os_form)) {
+                push(&mut out, variant);
+            }
         }
     }
     out
@@ -567,7 +579,19 @@ fn expanded_dir_variants(roots: &[String]) -> Vec<String> {
 /// root) — are therefore tried unconditionally here, which is also what
 /// the coverage scan at the end of `rewrite_moved_paths` relies on.
 fn rewrite_dir_prefix(value: &str, olds: &[String], new: &str) -> String {
+    // Cold/single-call form: expand the supplied roots once here. Hot
+    // loops (per-row rewrite and the coverage scan in
+    // `rewrite_moved_paths`) call `rewrite_dir_prefix_expanded`
+    // directly with the variants computed once, instead of
+    // re-expanding (canonicalize + symlink scans) per row per call.
     let expanded_olds = expanded_dir_variants(olds);
+    rewrite_dir_prefix_expanded(value, &expanded_olds, new)
+}
+
+/// [`rewrite_dir_prefix`] with the old-root variants already expanded
+/// (frozen) by the caller: `expanded_olds` is used as-is, never
+/// re-expanded per call.
+fn rewrite_dir_prefix_expanded(value: &str, expanded_olds: &[String], new: &str) -> String {
     // Try a candidate spelling: rewrite it iff its lexically-normalized
     // form sits under an expanded old root (the `..`-escape guard above).
     let try_rewrite = |candidate: &str| -> Option<String> {
@@ -578,7 +602,7 @@ fn rewrite_dir_prefix(value: &str, olds: &[String], new: &str) -> String {
         {
             return None;
         }
-        for old in &expanded_olds {
+        for old in expanded_olds.iter() {
             let rewritten = path_with_new_prefix(&lexical, old, new);
             if rewritten != lexical {
                 return Some(rewritten);
@@ -633,7 +657,7 @@ fn rewrite_dir_prefix(value: &str, olds: &[String], new: &str) -> String {
     // does not qualify and stays untouched.
     let lexical = lexical_normalize_dir(value);
     let mut lexical_fallback: Option<String> = None;
-    for old in &expanded_olds {
+    for old in expanded_olds.iter() {
         if !dir_is_under_root(&lexical, old) {
             continue;
         }
@@ -663,9 +687,17 @@ fn rewrite_dir_prefix(value: &str, olds: &[String], new: &str) -> String {
     // above it, and its raw lexical pass (verbatim stripping) is the
     // one that can match. A real intermediate ancestor (`.../link`,
     // `.../link/..`) makes the canonical candidates authoritative.
-    let any_existing_prefix = [&value.to_string(), &os_form]
+    // Dedupe the identical os_form scan: when the OS-separator spelling
+    // is the supplied spelling (native separators), scanning both is
+    // the same ancestor walk twice.
+    let spellings: Vec<&str> = if os_form == value {
+        vec![value]
+    } else {
+        vec![value, os_form.as_str()]
+    };
+    let any_existing_prefix = spellings
         .iter()
-        .flat_map(|spelling| Path::new(spelling.as_str()).ancestors())
+        .flat_map(|spelling| Path::new(spelling).ancestors())
         .any(|ancestor| {
             ancestor.parent().is_some_and(|p| !p.as_os_str().is_empty())
                 && ancestor.symlink_metadata().is_ok()
@@ -717,11 +749,11 @@ fn marker_suffix_after_rewrite(
     new_variants: &[String],
     new_root: &str,
 ) -> String {
-    let rewritten = rewrite_dir_prefix(suffix, old_variants, new_root);
+    let rewritten = rewrite_dir_prefix_expanded(suffix, old_variants, new_root);
     if rewritten != suffix {
         return lexical_normalize_dir(&rewritten);
     }
-    let rewritten = rewrite_dir_prefix(suffix, new_variants, new_root);
+    let rewritten = rewrite_dir_prefix_expanded(suffix, new_variants, new_root);
     if rewritten != suffix {
         return lexical_normalize_dir(&rewritten);
     }
@@ -734,7 +766,11 @@ fn marker_suffix_after_rewrite(
             .iter()
             .any(|variant| dir_is_under_root(&lexical, variant))
     {
-        return lexical_normalize_dir(&rewrite_dir_prefix(&lexical, new_variants, new_root));
+        return lexical_normalize_dir(&rewrite_dir_prefix_expanded(
+            &lexical,
+            new_variants,
+            new_root,
+        ));
     }
     suffix.to_string()
 }
@@ -1096,6 +1132,38 @@ fn marker_matches(marker_old: &Path, expected_old: &Path) -> bool {
     if canon_matches {
         return true;
     }
+    // Expanded-variant intersection (like the suffix grouping's
+    // `suffix_variant_keys` intersection): canonical-only comparison
+    // collapses for a dangling junction alias — the alias folder is
+    // gone, so canonicalizing it yields the alias spelling itself
+    // while the marker carries the physical spelling (or vice versa),
+    // and the marker was ignored/cleared with paths stranded at the
+    // old root. The expanded variants include the `read_link`-resolved
+    // physical spelling even for a dangling link, so the two spellings
+    // intersect there. Case handling stays platform-true: folded
+    // equality only on Windows (case-insensitive filesystems); on
+    // case-sensitive filesystems distinct case-variant folders must
+    // not match.
+    let variant_eq = |a: &str, b: &str| -> bool {
+        if cfg!(windows) {
+            eq_ignore_case_unicode(a, b)
+        } else {
+            a == b
+        }
+    };
+    let marker_variants = expanded_dir_variants(&[marker_old.to_string_lossy().into_owned()]);
+    let expected_variants = expanded_dir_variants(&[expected_old.to_string_lossy().into_owned()]);
+    if marker_variants.iter().any(|marker_variant| {
+        expected_variants.iter().any(|expected_variant| {
+            variant_eq(marker_variant, expected_variant)
+                || variant_eq(
+                    &lexical_normalize_dir(marker_variant),
+                    &lexical_normalize_dir(expected_variant),
+                )
+        })
+    }) {
+        return true;
+    }
     #[cfg(windows)]
     {
         eq_ignore_case_unicode(
@@ -1217,6 +1285,46 @@ pub fn checkpoint_db_file(path: &Path) -> rusqlite::Result<()> {
     Err(last_err.expect("at least one attempt"))
 }
 
+/// Presence of the database file at one path, distinguishing a clean
+/// absence (`NotFound`) from a metadata error that merely *looks* like
+/// absence to `is_file()` (permission denied, transient I/O, a non-file
+/// entry at the DB path, ...). Conflating the two at the fresh-move
+/// decision chose the new folder on a transient error, and the caller
+/// then created a fresh empty DB there — abandoning the real library
+/// in the old folder forever. An unknown result must fail loudly /
+/// retry next launch (no marker clear, no new DB creation), never be
+/// read as absent.
+enum DbPresence {
+    Present,
+    Absent,
+    Unknown(std::io::Error),
+}
+
+fn db_presence(path: &Path) -> DbPresence {
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.is_file() => DbPresence::Present,
+        Ok(_) => DbPresence::Unknown(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "database path {} exists but is not a regular file",
+                path.display()
+            ),
+        )),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => DbPresence::Absent,
+        Err(err) => DbPresence::Unknown(err),
+    }
+}
+
+/// The first present-unknown DB-presence error among `paths`, if any.
+fn db_presence_unknown_error(paths: &[PathBuf]) -> Option<std::io::Error> {
+    for path in paths {
+        if let DbPresence::Unknown(err) = db_presence(path) {
+            return Some(err);
+        }
+    }
+    None
+}
+
 /// Picks the data folder: `new_dir` when it already has the database or nothing exists yet,
 /// otherwise moves `old_dir`'s contents into `new_dir`. Returns `(folder, Some(old))` when a
 /// move happened.
@@ -1283,8 +1391,30 @@ pub fn choose_and_migrate(
             clear_marker(new_dir);
             return (new_dir.to_path_buf(), None);
         }
-        let old_has_db = marker_old.join(db_name).is_file();
-        let new_has_db = new_dir.join(db_name).is_file();
+        // Presence distinguishes clean NotFound absence from other
+        // metadata errors: an unknown result is present-unknown, so
+        // fail loudly to the old folder (marker untouched, no move, no
+        // new DB at either folder this launch) and retry next launch
+        // instead of routing on a guess.
+        let (old_has_db, new_has_db) = match (
+            db_presence(&marker_old.join(db_name)),
+            db_presence(&new_dir.join(db_name)),
+        ) {
+            (DbPresence::Unknown(err), _) | (_, DbPresence::Unknown(err)) => {
+                tracing::error!(
+                    "could not determine whether the app data database exists while resuming \
+                     the move from {} to {} ({err}); keeping the old folder for this launch \
+                     and preserving the migration marker for the next launch",
+                    marker_old.display(),
+                    new_dir.display()
+                );
+                return (old_dir.to_path_buf(), None);
+            }
+            (old_p, new_p) => (
+                matches!(old_p, DbPresence::Present),
+                matches!(new_p, DbPresence::Present),
+            ),
+        };
         if old_has_db && !new_has_db {
             // Crashed before the commit point: finish the move (idempotent).
             return match move_contents(&marker_old, new_dir, db_name) {
@@ -1385,8 +1515,30 @@ pub fn choose_and_migrate(
         clear_marker(new_dir);
         return (new_dir.to_path_buf(), None);
     }
-    if new_dir.join(db_name).is_file() || !old_dir.join(db_name).is_file() {
-        return (new_dir.to_path_buf(), None);
+    // Clean absence (NotFound) only: a transient metadata error on
+    // either DB path is present-unknown, not absence. Treating it as
+    // absent here returned the new folder and the caller created a
+    // fresh DB there, abandoning the old library forever — instead
+    // fail loudly to the old folder (no marker write, no move, no new
+    // DB creation) so the next launch retries the check.
+    match (
+        db_presence(&new_dir.join(db_name)),
+        db_presence(&old_dir.join(db_name)),
+    ) {
+        (DbPresence::Unknown(err), _) | (_, DbPresence::Unknown(err)) => {
+            tracing::error!(
+                "could not determine whether the app data database exists in {} or {} \
+                 ({err}); keeping the old folder for this launch so the check is retried \
+                 on the next launch",
+                old_dir.display(),
+                new_dir.display()
+            );
+            return (old_dir.to_path_buf(), None);
+        }
+        (DbPresence::Present, _) | (_, DbPresence::Absent) => {
+            return (new_dir.to_path_buf(), None);
+        }
+        (DbPresence::Absent, DbPresence::Present) => {}
     }
     // Fresh move: marker first, so a crash at any later step is resumable. If the marker
     // cannot be written, move nothing and keep using the old folder.
@@ -1424,6 +1576,21 @@ pub fn choose_and_migrate_checked(
 ) -> Result<(PathBuf, Option<PathBuf>), std::io::Error> {
     if !same_canonical_dir(old_dir, new_dir) {
         if let MarkerRead::Unreadable(err) = read_marker(new_dir) {
+            return Err(err);
+        }
+        // Present-unknown DB presence propagates too (see `db_presence`):
+        // the plain variant's old-folder fallback must not become a
+        // checked Ok that lets startup create a fresh DB in the new
+        // folder. The marker-old DB path is checked when a matching
+        // marker is pending (the resume site), alongside both folders'
+        // paths (the fresh-move site).
+        let mut db_paths = vec![old_dir.join(db_name), new_dir.join(db_name)];
+        if let MarkerRead::Present(marker_old) = read_marker(new_dir) {
+            if marker_matches(&marker_old, old_dir) {
+                db_paths.push(marker_old.join(db_name));
+            }
+        }
+        if let Some(err) = db_presence_unknown_error(&db_paths) {
             return Err(err);
         }
     }
@@ -1737,7 +1904,7 @@ pub fn rewrite_moved_paths(
             if let Ok(dirs) = serde_json::from_str::<Vec<String>>(&raw) {
                 let rewritten: Vec<String> = dirs
                     .iter()
-                    .map(|dir| rewrite_dir_prefix(dir, &old_variants, &new))
+                    .map(|dir| rewrite_dir_prefix_expanded(dir, &old_variants, &new))
                     .collect();
                 if rewritten != dirs {
                     tx.execute(
@@ -2030,10 +2197,10 @@ pub fn rewrite_moved_paths(
         for (rowid, install_dir, preview_path) in rows {
             let new_install = install_dir
                 .as_deref()
-                .map(|v| rewrite_dir_prefix(v, &old_variants, &new));
+                .map(|v| rewrite_dir_prefix_expanded(v, &old_variants, &new));
             let new_preview = preview_path
                 .as_deref()
-                .map(|v| rewrite_dir_prefix(v, &old_variants, &new));
+                .map(|v| rewrite_dir_prefix_expanded(v, &old_variants, &new));
             if new_install != install_dir || new_preview != preview_path {
                 tx.execute(
                     "UPDATE wallpaper_configs SET install_dir = ?1, preview_path = ?2 WHERE rowid = ?3",
@@ -2083,7 +2250,7 @@ pub fn rewrite_moved_paths(
         for row in mapped {
             let (install_dir, preview_path) = row?;
             for value in [install_dir, preview_path].into_iter().flatten() {
-                if rewrite_dir_prefix(&value, &old_variants, &new) != value {
+                if rewrite_dir_prefix_expanded(&value, &old_variants, &new) != value {
                     remaining += 1;
                 }
             }
@@ -2102,7 +2269,9 @@ pub fn rewrite_moved_paths(
             if let Ok(dirs) = serde_json::from_str::<Vec<String>>(&raw) {
                 remaining += dirs
                     .iter()
-                    .filter(|dir| rewrite_dir_prefix(dir, &old_variants, &new) != dir.as_str())
+                    .filter(|dir| {
+                        rewrite_dir_prefix_expanded(dir, &old_variants, &new) != dir.as_str()
+                    })
                     .count();
             }
         }
@@ -2854,6 +3023,57 @@ mod tests {
             &format!("{}/sub", link.display()),
             &format!("{}/other", real.display()),
         ));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn marker_matches_a_dangling_junction_alias_both_ways() {
+        // The physical folder is gone, so canonicalizing the alias and
+        // the physical spelling yields two different supplied spellings
+        // (canonical-only matching missed): the expanded variants still
+        // intersect via the dangling link's `read_link` target.
+        let root = temp("dangling-marker-match");
+        let real = root.join("real-gone");
+        let link = root.join("link-alias");
+        std::fs::create_dir_all(&root).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(marker_matches(&real, &link));
+        assert!(marker_matches(&link, &real));
+        assert!(!marker_matches(&real, &root.join("elsewhere")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn transient_db_metadata_error_is_present_unknown_not_absence() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp("db-presence-unknown");
+        let (old, new) = (root.join("Roaming"), root.join("Local"));
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::create_dir_all(&new).unwrap();
+        wal_db(&old.join("truongpaper.db"));
+        // Metadata on old/truongpaper.db now fails with PermissionDenied
+        // (not NotFound): it must not read as "no old database" and
+        // route to a fresh DB in the new folder.
+        std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let checked = choose_and_migrate_checked(&old, &new, "truongpaper.db");
+        let plain = choose_and_migrate(&old, &new, "truongpaper.db");
+        std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            checked.is_err(),
+            "checked variant must fail startup: {checked:?}"
+        );
+        assert_eq!(plain, (old.clone(), None));
+        assert!(
+            old.join("truongpaper.db").is_file(),
+            "old library untouched"
+        );
+        assert!(
+            !new.join("truongpaper.db").exists(),
+            "no fresh DB created in the new folder"
+        );
+        assert!(!marker_path(&new).exists(), "no marker written/cleared");
         let _ = std::fs::remove_dir_all(&root);
     }
 

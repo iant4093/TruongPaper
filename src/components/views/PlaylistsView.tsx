@@ -171,6 +171,81 @@ const safeStoredAlbumSlug = (entry: unknown): string | null => {
   } catch { return null; }
 };
 
+/** Render snapshot for one STORE playlist entry: a null/partial/
+ *  throwing-getter entry (foreign seeded state) must never throw the
+ *  row render (the error boundary would replace the tab's repair UI).
+ *  Entries without a string id carry no Edit/Delete target and are
+ *  filtered out; every other field degrades to a default read in its
+ *  own guarded pass, and items keep only plain valid picks. */
+const snapshotPlaylistRow = (entry: unknown): Playlist | null => {
+  try {
+    if (!entry || typeof entry !== 'object') return null;
+    const rec = entry as { playlistId?: unknown; name?: unknown; mode?: unknown; intervalSeconds?: unknown; items?: unknown; transition?: unknown };
+    let rawId: unknown;
+    try { rawId = rec.playlistId; } catch { return null; }
+    if (typeof rawId !== 'string' || rustTrim(rawId) === '') return null;
+    let name: unknown;
+    try { name = rec.name; } catch { name = undefined; }
+    let mode: unknown;
+    try { mode = rec.mode; } catch { mode = undefined; }
+    let intervalSeconds: unknown;
+    try { intervalSeconds = rec.intervalSeconds; } catch { intervalSeconds = undefined; }
+    let rawItems: unknown;
+    try { rawItems = rec.items; } catch { rawItems = undefined; }
+    const items: Playlist['items'] = [];
+    try {
+      if (Array.isArray(rawItems)) {
+        for (const item of rawItems) {
+          try {
+            if (!item || typeof item !== 'object') continue;
+            const it = item as { kind?: unknown; wallpaperId?: unknown };
+            const kind = it.kind;
+            if (kind === 'photo_api_draw') items.push({ kind: 'photo_api_draw' });
+            else if (kind === 'workshop' && typeof it.wallpaperId === 'string') items.push({ kind: 'workshop', wallpaperId: it.wallpaperId });
+          } catch { /* skip the malformed item */ }
+        }
+      }
+    } catch { /* unreadable items read as empty */ }
+    let transition: Playlist['transition'];
+    try {
+      const rawTransition = rec.transition;
+      if (rawTransition && typeof rawTransition === 'object' && !Array.isArray(rawTransition)) {
+        const tr = rawTransition as { type?: unknown; durationSeconds?: unknown };
+        if ((tr.type === 'crossfade' || tr.type === 'blur_dissolve' || tr.type === 'liquid_glass')
+          && typeof tr.durationSeconds === 'number' && Number.isFinite(tr.durationSeconds)) {
+          transition = { type: tr.type, durationSeconds: tr.durationSeconds };
+        }
+      }
+    } catch { transition = undefined; }
+    return {
+      playlistId: rawId,
+      name: typeof name === 'string' && name !== '' ? name : 'Playlist',
+      mode: mode === 'photos_only' || mode === 'workshop_only' ? mode : 'mixed',
+      intervalSeconds: typeof intervalSeconds === 'number' && Number.isFinite(intervalSeconds) ? intervalSeconds : 0,
+      items,
+      ...(transition ? { transition } : {}),
+    };
+  } catch { return null; }
+};
+
+/** Shape-guarded playlist rows for render: the yielded prefix survives
+ *  a mid-array throw (like the handlers' distrust), and iteration is
+ *  bounded so a foreign infinite list cannot freeze the tab. */
+const safePlaylistRows = (list: unknown): Playlist[] => {
+  const out: Playlist[] = [];
+  try {
+    if (!Array.isArray(list)) return out;
+    let examined = 0;
+    for (const entry of list) {
+      examined += 1;
+      if (examined > 10_000) break;
+      const row = snapshotPlaylistRow(entry);
+      if (row) out.push(row);
+    }
+  } catch { /* preserve the yielded prefix */ }
+  return out;
+};
+
 export function parsePlaylistExport(raw: string): PlaylistExportFile {
   const data = JSON.parse(raw.replace(/^\uFEFF/, '')) as Partial<PlaylistExportFile> | null;
   // Null / non-object roots (a bare `null`, number, string, or array file)
@@ -375,9 +450,33 @@ export const PlaylistsView: React.FC<{
   const savePreset = useAppStore((s) => s.savePreset);
   const refreshAll = useAppStore((s) => s.refreshAll);
 
-  /** Which displays currently play each playlist. */
-  const usedBy = (playlistId: string) =>
-    monitors.filter((m) => m.activeSource.kind === 'playlist' && m.activeSource.playlistId === playlistId).map((m) => m.name);
+  /** Which displays currently play each playlist. Shape-guarded like
+   *  the render below: a malformed monitor entry (missing/throwing
+   *  `activeSource`) is skipped instead of throwing the row render. */
+  const usedBy = (playlistId: string): string[] => {
+    const out: string[] = [];
+    try {
+      if (!Array.isArray(monitors)) return out;
+      let examined = 0;
+      for (const m of monitors) {
+        examined += 1;
+        if (examined > 10_000) break;
+        try {
+          if (!m || typeof m !== 'object') continue;
+          const source = (m as { activeSource?: unknown }).activeSource;
+          if (!source || typeof source !== 'object') continue;
+          const src = source as { kind?: unknown; playlistId?: unknown };
+          if (src.kind !== 'playlist' || src.playlistId !== playlistId) continue;
+          const name = (m as { name?: unknown }).name;
+          out.push(typeof name === 'string' && name !== '' ? name : 'Display');
+        } catch { /* skip the malformed monitor */ }
+      }
+    } catch { return out; }
+    return out;
+  };
+  /** Shape-guarded rows for render (see safePlaylistRows): malformed
+   *  store entries are filtered/defaulted here, never thrown over. */
+  const playlistRows = safePlaylistRows(playlists);
 
   // Leaving the Playlists tab unmounts this view; the draft is lifted into App (which
   // stays mounted), so returning does not discard the user's edits.
@@ -613,6 +712,17 @@ export const PlaylistsView: React.FC<{
     document.querySelector<HTMLElement>('.view-content h2[tabindex="-1"]')?.focus();
   }, [draft]);
 
+  /** Live load gate for post-confirm rechecks: edit/delete confirm
+   *  dialogs await the user, and a refresh failing meanwhile (the
+   *  list going stale/unloaded) must stop the stale draft/delete
+   *  from proceeding — the pre-confirm gate alone is not enough. */
+  const playlistsLoadGateOk = (): boolean => {
+    try {
+      const live = useAppStore.getState() as unknown as SliceStateLike;
+      return !!live.loaded && !!live.playlistsLoaded && !live.loadFailed;
+    } catch { return false; }
+  };
+
   const startNewPlaylist = () => {
     if (anyPlaylistsBusy()) return;
     focusNewDraftRef.current = true;
@@ -633,6 +743,7 @@ export const PlaylistsView: React.FC<{
     // the live recheck covers a dispatched click on the disabled row.
     if (!playlistsLoaded || loadFailed || !useAppStore.getState().playlistsLoaded || useAppStore.getState().loadFailed) return;
     if (draftDirty && !(await confirmDiscardDraft())) return;
+    if (!playlistsLoadGateOk()) return;
     if (anyPlaylistsBusy()) return;
     openDraft(JSON.parse(JSON.stringify(playlist)) as Playlist);
   };
@@ -710,20 +821,26 @@ export const PlaylistsView: React.FC<{
     const ok = await confirmAction(`Delete the playlist “${p.name}”?`, 'Delete playlist',
       deleteDetails.length > 0 ? deleteDetails.join(' ') : undefined);
     if (!ok) return;
+    if (!playlistsLoadGateOk()) return;
     if (anyPlaylistsBusy()) return;
     // Shape-guarded existence check (safeTrimmedPlaylistId): a null /
     // partial / non-string-id store entry is skipped instead of throwing
     // a TypeError out of rustTrim — in undoDelete that throw would lose
     // the Undo, and in the post-row failure check below it would escape
     // the catch entirely instead of offering Undo for a deleted row.
+    // Fail CLOSED on an unreadable list (non-array, a throwing read, or
+    // an unreadable target id): it cannot prove the playlist absent, so
+    // it reads as EXISTS — undoDelete then refuses to overwrite a
+    // possibly-recreated playlist (with a toast) instead of silently
+    // clobbering it, mirroring the import's unreadable-list handling.
     const playlistStillExists = (): boolean => {
       try {
         const targetId = safeTrimmedPlaylistId(p);
-        if (!targetId) return false;
+        if (!targetId) return true;
         const rawPlaylists = useAppStore.getState().playlists;
-        if (!Array.isArray(rawPlaylists)) return false;
+        if (!Array.isArray(rawPlaylists)) return true;
         return rawPlaylists.some((existing) => safeTrimmedPlaylistId(existing) === targetId);
-      } catch { return false; }
+      } catch { return true; }
     };
     // Undo holds the busy registry for the whole savePlaylist (a bare
     // start-of-click busy check would let a save/import/delete started
@@ -1002,6 +1119,26 @@ export const PlaylistsView: React.FC<{
     finally { setExportingPlaylists(false); }
   };
 
+  /** Guarded duplicate-name check for preset restores: a non-array
+   *  list for the wallpaper, or a malformed/throwing entry in it, is
+   *  SKIPPED instead of throwing — an unguarded `.some` here threw
+   *  after the imported writes had landed, forcing a rollback of a
+   *  restore that should simply have proceeded (or skipped cleanly). */
+  const presetNameAlreadySaved = (wallpaperId: string, name: string): boolean => {
+    try {
+      const lists = useAppStore.getState().presetsByWallpaper as unknown;
+      if (!lists || typeof lists !== 'object') return false;
+      const list = (lists as Record<string, unknown>)[wallpaperId];
+      if (!Array.isArray(list)) return false;
+      return list.some((entry) => {
+        try {
+          return !!entry && typeof entry === 'object'
+            && (entry as { name?: unknown }).name === name;
+        } catch { return false; }
+      });
+    } catch { return false; }
+  };
+
   /** Restore one preset: temporarily apply its values, save it, then put the wallpaper back.
    *  The rollback snapshot covers only the imported keys: previously-set keys get their old
    *  value back and newly-introduced keys get their project default (the backend has no
@@ -1020,7 +1157,7 @@ export const PlaylistsView: React.FC<{
     const state = useAppStore.getState();
     let wallpaper = state.wallpapers.find((w) => w.wallpaperId === preset.wallpaperId);
     if (!wallpaper) return { outcome: 'skipped', missingKeys: 0, duplicateKeys: 0 };
-    if ((state.presetsByWallpaper[preset.wallpaperId] ?? []).some((p) => p.name === preset.name)) return { outcome: 'skipped', missingKeys: 0, duplicateKeys: 0 };
+    if (presetNameAlreadySaved(preset.wallpaperId, preset.name)) return { outcome: 'skipped', missingKeys: 0, duplicateKeys: 0 };
     // Flush pending debounced writes BEFORE applying the imported values:
     // savePreset flushes pending writes itself before snapshotting, so a
     // pre-restore slider write still debouncing would otherwise land AFTER
@@ -1058,7 +1195,7 @@ export const PlaylistsView: React.FC<{
     wallpaper = refreshedWallpaper;
     // Duplicate-name recheck after the awaits: a preset with this name may
     // have been saved while the drain above was in flight.
-    if ((useAppStore.getState().presetsByWallpaper[preset.wallpaperId] ?? []).some((p) => p.name === preset.name)) return { outcome: 'skipped', missingKeys: 0, duplicateKeys: 0 };
+    if (presetNameAlreadySaved(preset.wallpaperId, preset.name)) return { outcome: 'skipped', missingKeys: 0, duplicateKeys: 0 };
     // Trim keys everywhere: lookups, writes and rollback all use the trimmed form the
     // backend stores, so a padded key can't miss its prior value or default.
     // Null-prototype objects: a "__proto__" key must assign as an own
@@ -1315,7 +1452,7 @@ export const PlaylistsView: React.FC<{
       // Duplicate-name recheck immediately before savePreset, after all the
       // awaits above: a same-name preset saved meanwhile must skip this one
       // (tagged so the catch rolls back and reports 'skipped', not a failure).
-      if ((useAppStore.getState().presetsByWallpaper[preset.wallpaperId] ?? []).some((p) => p.name === preset.name)) {
+      if (presetNameAlreadySaved(preset.wallpaperId, preset.name)) {
         const duplicate = new Error('duplicate preset name') as Error & { presetRestoreSkipped?: boolean };
         duplicate.presetRestoreSkipped = true;
         throw duplicate;
@@ -1740,7 +1877,7 @@ export const PlaylistsView: React.FC<{
 
       <SectionTitle>Your playlists</SectionTitle>
       <div className="stack">
-        {playlists.map((p) => {
+        {playlistRows.map((p) => {
           const users = usedBy(p.playlistId);
           return (
             <div key={p.playlistId} className="card playlist-row">
@@ -1773,7 +1910,7 @@ export const PlaylistsView: React.FC<{
               onClick={() => void refreshAll().catch(() => {})}>Retry</button>
           </div>
         )}
-        {playlists.length === 0 && !draft && !loaded && !loadFailed && (
+        {playlistRows.length === 0 && !draft && !loaded && !loadFailed && (
           <div className="view-loading" role="status">
             Loading…
           </div>
@@ -1798,7 +1935,7 @@ export const PlaylistsView: React.FC<{
               onClick={() => void refreshAll().catch(() => {})}>Retry</button>
           </div>
         )}
-        {playlists.length === 0 && !draft && loaded && !loadFailed && playlistsLoaded && (
+        {playlistRows.length === 0 && !draft && loaded && !loadFailed && playlistsLoaded && (
           <div className="empty-state" role="status">
             No playlists yet.
             <div className="empty-actions">
@@ -1809,7 +1946,7 @@ export const PlaylistsView: React.FC<{
         {/* Hidden while the empty state's Create affordance shows (same
             action twice) and while a hard load failure is up (neither
             create path may run over a failed load). */}
-        {!draft && playlistsLoaded && !loadFailed && !(playlists.length === 0 && loaded) && (
+        {!draft && playlistsLoaded && !loadFailed && !(playlistRows.length === 0 && loaded) && (
           <button type="button" className="button" style={{ alignSelf: 'flex-start' }} disabled={savingDraft || importingPlaylists || deletingPlaylist} onClick={startNewPlaylist}>
             <Plus size={14} /> New playlist
           </button>

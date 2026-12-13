@@ -1489,6 +1489,13 @@ fn is_executable_companion_name(name: &str) -> bool {
         || lower.ends_with(".pif")
         || lower.ends_with(".application")
         || lower.ends_with(".appref-ms")
+        // ClickOnce / XBAP deployment manifests a shell/host launches by
+        // path (`.xbap` browser applications, `.vsto` Office/VSTO
+        // deployment manifests, `.appinstaller` ClickOnce installer
+        // manifests): their text names the executable/code to launch.
+        || lower.ends_with(".xbap")
+        || lower.ends_with(".vsto")
+        || lower.ends_with(".appinstaller")
         || lower.ends_with(".deps.json")
         || lower.ends_with(".runtimeconfig.json")
         || lower.ends_with(".runtimeconfig.dev.json")
@@ -1503,6 +1510,13 @@ fn is_executable_companion_name(name: &str) -> bool {
         || lower.ends_with(".rb")
         || lower.ends_with(".pl")
         || lower.ends_with(".php")
+        // PHP Archives (`.phar`): an executable PHP archive a PHP host
+        // loads/runs by path, like a script.
+        || lower.ends_with(".phar")
+        // Julia (`.jl`) and R (`.r`) interpreter scripts a host runs by
+        // path.
+        || lower.ends_with(".jl")
+        || lower.ends_with(".r")
         || lower.ends_with(".sh")
         || lower.ends_with(".bash")
         || lower.ends_with(".zsh")
@@ -1540,6 +1554,10 @@ fn is_executable_companion_name(name: &str) -> bool {
         // subsume the JSX-carrying spellings).
         || lower.ends_with(".mtsx")
         || lower.ends_with(".ctsx")
+        // C# (`.csx`) and F# (`.fsx`) script files a script host loads
+        // by path.
+        || lower.ends_with(".csx")
+        || lower.ends_with(".fsx")
         // Unreal Engine IoStore containers (`.ucas` payload + `.utoc`
         // table of contents): the engine memory-maps/loads these beside
         // the executable, so their bytes are fingerprint-bound.
@@ -1561,6 +1579,10 @@ fn is_executable_companion_name(name: &str) -> bool {
         // load/extract code from it, and renamed archives still carry
         // the `PK` magic probed in `bytes_have_loadable_magic`.
         || lower.ends_with(".zip")
+        // Chrome extension packages (`.crx`, `Cr24` magic — also probed
+        // in `bytes_have_loadable_magic`): packaged extension code a
+        // browser host installs/loads by path.
+        || lower.ends_with(".crx")
         // Other archive containers a host/tool can extract and load code
         // from by path (their magics are probed in
         // `bytes_have_loadable_magic`; `.tgz` is also subsumed by `.gz`
@@ -1594,12 +1616,23 @@ fn is_executable_companion_name(name: &str) -> bool {
         || lower.ends_with(".ins")
         || lower.ends_with(".isp")
         || lower.ends_with(".msp")
+        // Windows Installer transforms (`.mst`): a transform applied by
+        // an MSI install by path modifies the package's install/code
+        // actions, so its bytes are fingerprint-bound like `.msi`/`.msp`.
+        || lower.ends_with(".mst")
         // Unreal plugin descriptors: the engine loads the modules a
         // sibling `.uplugin` manifest names, so the manifest text
         // itself is fingerprint-bound. `.uproject` project descriptors
         // likewise name the modules/plugins a project loads.
         || lower.ends_with(".uplugin")
         || lower.ends_with(".uproject")
+        // Unreal Engine package/map/export payloads (`.uasset` asset
+        // packages, `.umap` maps, `.uexp` export payloads): the engine
+        // loads these cooked packages by path (their package-tag magic
+        // is also probed in `bytes_have_loadable_magic`).
+        || lower.ends_with(".uasset")
+        || lower.ends_with(".umap")
+        || lower.ends_with(".uexp")
         // Godot extension manifests: the engine loads the native
         // libraries `.gdextension` files name, so the manifest text
         // itself is fingerprint-bound. Godot scripts (`.gd`) and
@@ -1607,6 +1640,12 @@ fn is_executable_companion_name(name: &str) -> bool {
         || lower.ends_with(".gdextension")
         || lower.ends_with(".gd")
         || lower.ends_with(".gdc")
+        // Shader sources a shader host compiles/loads by path:
+        // Godot shaders (`.gdshader`) and HLSL/GLSL sources
+        // (`.hlsl`/`.glsl`) — text, so magic probing cannot see them.
+        || lower.ends_with(".gdshader")
+        || lower.ends_with(".hlsl")
+        || lower.ends_with(".glsl")
         // Godot scene/resource files: text scenes/resources (`.tscn`/
         // `.tres`, `[gd_scene`/`[gd_resource` magics) and their binary
         // forms (`.scn`/`.res`, `RSCC`/`RSRC` magics) — the engine loads
@@ -1759,6 +1798,18 @@ fn bytes_have_loadable_magic(bytes: &[u8]) -> bool {
     // bundles (`UnityFS` header): packaged code/data a host loads by
     // path regardless of name.
     if bytes.starts_with(b"GDPC") || bytes.starts_with(b"UnityFS") {
+        return true;
+    }
+    // Chrome extension packages (`Cr24` header): packaged extension
+    // code loadable by path regardless of name.
+    if bytes.starts_with(b"Cr24") {
+        return true;
+    }
+    // Unreal Engine packages (`.uasset`/`.umap`; package-file magic
+    // `0x9E2A83C1`, little-endian on disk `C1 83 2A 9E` — the
+    // `PACKAGE_FILE_TAG` every UE package reader checks first):
+    // cooked package payloads loadable by path regardless of name.
+    if bytes.starts_with(&[0xC1, 0x83, 0x2A, 0x9E]) {
         return true;
     }
     // SPIR-V shader modules (magic `0x07230203`, in either byte order:
@@ -5208,7 +5259,8 @@ mod tests {
         // probing cannot see text/archive payloads).
         for ext in [
             "asar", "jar", "wasm", "pyc", "py", "lua", "tcl", "ahk", "au3", "rb", "pl", "php",
-            "sh", "bash", "zsh", "ksh", "csh", "tcsh", "fish", "pck", "pak", "win", "pm", "luac",
+            "phar", "jl", "r", "sh", "bash", "zsh", "ksh", "csh", "tcsh", "fish", "pck", "pak",
+            "win", "pm", "luac",
         ] {
             assert!(
                 is_executable_companion_name(&format!("helper.{ext}")),
@@ -5290,6 +5342,19 @@ mod tests {
             "pif",
             "application",
             "appref-ms",
+            "xbap",
+            "vsto",
+            "appinstaller",
+            "mst",
+            "crx",
+            "gdshader",
+            "hlsl",
+            "glsl",
+            "csx",
+            "fsx",
+            "uasset",
+            "umap",
+            "uexp",
         ] {
             assert!(
                 is_executable_companion_name(&format!("helper.{ext}")),
@@ -5361,6 +5426,11 @@ mod tests {
         // Godot packs and Unity bundles bind regardless of name.
         assert!(bytes_have_loadable_magic(b"GDPCrest"));
         assert!(bytes_have_loadable_magic(b"UnityFS\0rest"));
+        // Chrome extension (`Cr24`) and UE package tag
+        // (`0x9E2A83C1` little-endian) headers bind regardless of name.
+        assert!(bytes_have_loadable_magic(b"Cr24rest"));
+        assert!(bytes_have_loadable_magic(&[0xC1, 0x83, 0x2A, 0x9E, 0x00]));
+        assert!(!bytes_have_loadable_magic(&[0xC1, 0x83, 0x2A, 0x9F, 0x00]));
         // SPIR-V in both byte orders, and DXBC shader blobs.
         assert!(bytes_have_loadable_magic(&[0x03, 0x02, 0x23, 0x07, 0x00]));
         assert!(bytes_have_loadable_magic(&[0x07, 0x23, 0x02, 0x03, 0x00]));

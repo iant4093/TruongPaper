@@ -1900,6 +1900,33 @@ struct JpegPrescanInfo {
     header_metadata_bytes: u64,
 }
 
+/// Charge model for an APP segment kind zune OVERWRITES in its info
+/// struct (`exif_data`, `xmp_data`, `multi_picture_information`,
+/// `iptc_data` are `Option<Vec<u8>>` assignments, not pushes): the
+/// retained charge is the latest segment's copy, but the peak includes
+/// the transient moment where the old Vec and the new Vec coexist during
+/// assignment (`old + new`). Charging every segment cumulatively (the
+/// old model) overstates retention for repeated singleton segments —
+/// repeated APP1 Exif/XMP, APP2 MPF or APP13 IPTC segments inflated the
+/// charge without bound and falsely rejected near-cap JPEGs. Mirrors
+/// we-formats' `OverwrittenCharge`; push-accumulated kinds (ICC chunks,
+/// gain-map infos, Extended-XMP segments) keep the cumulative charge.
+#[derive(Debug, Default)]
+struct OverwrittenCharge {
+    latest: u64,
+    peak: u64,
+}
+
+impl OverwrittenCharge {
+    fn observe(&mut self, new: u64) {
+        self.peak = self.peak.max(self.latest.saturating_add(new));
+        self.latest = new;
+    }
+    fn charge(&self) -> u64 {
+        self.peak.max(self.latest)
+    }
+}
+
 /// Retained coefficient bytes for a progressive (SOF2) frame: per
 /// component, MCU-padded DCT blocks of 128 B (64 `i16` coefficients) —
 /// `ceil(w/(8*h_max)) * hs` by `ceil(h/(8*v_max)) * vs` blocks, with
@@ -2168,7 +2195,10 @@ fn jpeg_exif_orientation<R: BufRead + Seek>(
 /// (c) the APP1/APP2/APP13 payload bytes zune-jpeg copies during header
 /// decode (Exif/XMP/Extended-XMP in APP1 — Extended-XMP is copied again
 /// into the reassembled Vec, charged twice — ICC/gain-map/MPF in APP2,
-/// and IPTC after the `Photoshop 3.0` prefix in APP13).
+/// and IPTC after the `Photoshop 3.0` prefix in APP13). Exif/XMP/MPF/IPTC
+/// are overwritten singletons in zune, charged per kind as latest copy +
+/// old/new transient peak (`OverwrittenCharge`), never cumulatively;
+/// Extended-XMP/ICC/gain-map push-accumulate and stay cumulative.
 /// The marker search mirrors zune-jpeg's header loop byte-for-byte:
 /// non-FF junk bytes between segments are skipped (non-strict mode), a
 /// run of FF fill bytes after an FF is skipped, an FF00-stuffed byte
@@ -2207,7 +2237,15 @@ fn jpeg_prescan<R: BufRead + Seek>(reader: &mut R, start: u64) -> JpegPrescanInf
         icc_entries: u64,
         gainmap_entries: u64,
         ext_xmp_entries: u64,
+        // Overwritten-singleton APP kinds (see `OverwrittenCharge`):
+        // APP1 Exif/XMP, APP2 MPF, APP13 IPTC. Charged at finalize as
+        // latest-retained + old/new transient peak, never cumulatively.
+        exif_charge: OverwrittenCharge,
+        xmp_charge: OverwrittenCharge,
+        mpf_charge: OverwrittenCharge,
+        iptc_charge: OverwrittenCharge,
     }
+    const XMP_PREFIX: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
     const EXT_XMP_PREFIX: &[u8] = b"http://ns.adobe.com/xmp/extension/\0";
     const HDR_META_PREFIX: &[u8] = b"urn:iso:std:iso:ts:21496:-1\0";
     const IPTC_PREFIX: &[u8] = b"Photoshop 3.0\0";
@@ -2574,10 +2612,19 @@ fn jpeg_prescan<R: BufRead + Seek>(reader: &mut R, start: u64) -> JpegPrescanInf
                     if !acc.saw_sos && payload_len > 6 && peek.starts_with(b"Exif\0\0") {
                         acc.orientation = jpeg_exif_orientation(reader, payload_start, payload_len);
                     }
-                    acc.info.header_metadata_bytes = acc
-                        .info
-                        .header_metadata_bytes
-                        .saturating_add(app_segment_copy_len(&peek, payload_len));
+                    // Exif / standard XMP are overwritten singletons in
+                    // zune (`exif_data`/`xmp_data` are `Option<Vec>`
+                    // assignments): observe into the per-kind overwritten
+                    // charges (latest retained + old/new transient peak,
+                    // charged at finalize), never cumulatively — repeated
+                    // singleton segments retain only the latest copy.
+                    // Extended-XMP below is push-accumulated instead.
+                    if peek.starts_with(b"Exif\0\0") {
+                        acc.exif_charge.observe(payload_len.saturating_sub(6));
+                    } else if peek.starts_with(XMP_PREFIX) {
+                        acc.xmp_charge
+                            .observe(payload_len.saturating_sub(XMP_PREFIX.len() as u64));
+                    }
                     // zune's ExtXMP arm requires payload STRICTLY longer
                     // than the prefix (`length > EXTENDED_XMP...len()`):
                     // a segment carrying exactly the 35-byte prefix and
@@ -2589,9 +2636,15 @@ fn jpeg_prescan<R: BufRead + Seek>(reader: &mut R, start: u64) -> JpegPrescanInf
                     // segment header is a header failure.
                     if payload_len > EXT_XMP_PREFIX.len() as u64 && peek.starts_with(EXT_XMP_PREFIX)
                     {
+                        // Extended-XMP segments PUSH-accumulate (never
+                        // overwritten): charge the segment copy plus the
+                        // reassembled copy — twice the after-prefix payload,
+                        // cumulatively across segments.
                         acc.info.header_metadata_bytes =
                             acc.info.header_metadata_bytes.saturating_add(
-                                payload_len.saturating_sub(EXT_XMP_PREFIX.len() as u64),
+                                payload_len
+                                    .saturating_sub(EXT_XMP_PREFIX.len() as u64)
+                                    .saturating_mul(2),
                             );
                         // zune pushes an ExtendedXmpSegment only with a
                         // full 40-byte segment header (guid+total+offset)
@@ -2606,12 +2659,17 @@ fn jpeg_prescan<R: BufRead + Seek>(reader: &mut R, start: u64) -> JpegPrescanInf
                     }
                 }
                 0xE2 => {
-                    let extra = if peek.starts_with(b"ICC_PROFILE\0") {
+                    // ICC / gain-map segments push-accumulate entries
+                    // (cumulative charge below); MPF is an overwritten
+                    // singleton (`multi_picture_information` Option<Vec>
+                    // assignment), observed into its overwritten charge.
+                    if peek.starts_with(b"ICC_PROFILE\0") {
                         let extra = payload_len.saturating_sub(14);
                         if extra > 0 {
                             acc.icc_entries = acc.icc_entries.saturating_add(1);
                         }
-                        extra
+                        acc.info.header_metadata_bytes =
+                            acc.info.header_metadata_bytes.saturating_add(extra);
                     } else if peek.starts_with(HDR_META_PREFIX) {
                         let extra = payload_len.saturating_sub(HDR_META_PREFIX.len() as u64);
                         // zune pushes a GainMapInfo only for a 4-byte
@@ -2619,24 +2677,22 @@ fn jpeg_prescan<R: BufRead + Seek>(reader: &mut R, start: u64) -> JpegPrescanInf
                         if extra >= 4 {
                             acc.gainmap_entries = acc.gainmap_entries.saturating_add(1);
                         }
-                        extra
+                        acc.info.header_metadata_bytes =
+                            acc.info.header_metadata_bytes.saturating_add(extra);
                     } else if peek.starts_with(b"MPF\0") {
-                        payload_len.saturating_sub(4)
-                    } else {
-                        0
-                    };
-                    acc.info.header_metadata_bytes =
-                        acc.info.header_metadata_bytes.saturating_add(extra);
+                        acc.mpf_charge.observe(payload_len.saturating_sub(4));
+                    }
                 }
                 0xED => {
                     // APP13 IPTC: zune copies the payload after the
                     // `Photoshop 3.0\0` prefix into `iptc_data`, retained
-                    // in the decoder info for the whole decode.
+                    // in the decoder info for the whole decode — an
+                    // overwritten singleton, so observe into the IPTC
+                    // overwritten charge (latest + transient peak), never
+                    // cumulatively across repeated segments.
                     if peek.starts_with(IPTC_PREFIX) {
-                        acc.info.header_metadata_bytes = acc
-                            .info
-                            .header_metadata_bytes
-                            .saturating_add(payload_len.saturating_sub(IPTC_PREFIX.len() as u64));
+                        acc.iptc_charge
+                            .observe(payload_len.saturating_sub(IPTC_PREFIX.len() as u64));
                     }
                 }
                 _ => {}
@@ -2745,6 +2801,19 @@ fn jpeg_prescan<R: BufRead + Seek>(reader: &mut R, start: u64) -> JpegPrescanInf
             .header_metadata_bytes
             .saturating_add(png_capacity_bound(entries).saturating_mul(PNG_ENTRY_OVERHEAD_BYTES));
     }
+    // Overwritten-singleton APP kinds (APP1 Exif/XMP, APP2 MPF, APP13
+    // IPTC): charge each kind's latest retained copy plus its old/new
+    // transient peak (see `OverwrittenCharge`), instead of every segment
+    // cumulatively. This is the same `header_metadata_bytes` the
+    // >64 MiB inspect shortcut and the decode-peak check consume, so
+    // repeated singleton segments no longer inflate those verdicts.
+    let overwritten_total = acc
+        .exif_charge
+        .charge()
+        .saturating_add(acc.xmp_charge.charge())
+        .saturating_add(acc.mpf_charge.charge())
+        .saturating_add(acc.iptc_charge.charge());
+    info.header_metadata_bytes = info.header_metadata_bytes.saturating_add(overwritten_total);
     // An unfinished walk that never reached a SOS (EOF, scan/segment
     // budget exhaustion, or a `seg_len < 2` breakdown before any SOS)
     // likewise cannot answer dims: every such exit returns with
@@ -2767,22 +2836,6 @@ fn jpeg_prescan<R: BufRead + Seek>(reader: &mut R, start: u64) -> JpegPrescanInf
         info.header_metadata_bytes = MAX_DECODE_BYTES;
     }
     info
-}
-
-/// Bytes zune copies out of an APP1 segment: payload after the recognized
-/// Exif/XMP/Extended-XMP prefix, else 0 (unknown APP1 formats are skipped).
-fn app_segment_copy_len(peek: &[u8], payload_len: u64) -> u64 {
-    const XMP_PREFIX: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
-    const EXT_XMP_PREFIX: &[u8] = b"http://ns.adobe.com/xmp/extension/\0";
-    if peek.starts_with(b"Exif\0\0") {
-        payload_len.saturating_sub(6)
-    } else if peek.starts_with(EXT_XMP_PREFIX) {
-        payload_len.saturating_sub(EXT_XMP_PREFIX.len() as u64)
-    } else if peek.starts_with(XMP_PREFIX) {
-        payload_len.saturating_sub(XMP_PREFIX.len() as u64)
-    } else {
-        0
-    }
 }
 
 /// Pre-construction JPEG verdict: the image JPEG decoder `read_to_end`s the
@@ -4102,6 +4155,66 @@ mod tests {
         assert_eq!(info.dims, Some((800, 800)));
         assert_eq!(info.coeff_bytes, 0);
         assert_eq!(info.header_metadata_bytes, 700 + PNG_ENTRY_OVERHEAD_BYTES);
+    }
+
+    #[test]
+    fn jpeg_prescan_charges_overwritten_singleton_app_kinds_by_latest_plus_transient() {
+        // APP1 Exif/XMP, APP2 MPF and APP13 IPTC are overwritten
+        // `Option<Vec<u8>>` singletons in zune: only the latest copy is
+        // retained, plus the old+new transient peak during assignment.
+        // Repeated segments of these kinds must NOT sum cumulatively
+        // (the old model inflated the charge unboundedly and falsely
+        // rejected near-cap JPEGs via the header-metadata verdicts,
+        // including the >64 MiB inspect shortcut, all of which consume
+        // this same `header_metadata_bytes`).
+        fn seg(marker: u8, payload: &[u8]) -> Vec<u8> {
+            let mut out = vec![0xFF, marker];
+            out.extend_from_slice(&((payload.len() + 2) as u16).to_be_bytes());
+            out.extend_from_slice(payload);
+            out
+        }
+        fn prefixed(prefix: &[u8], n: usize) -> Vec<u8> {
+            let mut p = prefix.to_vec();
+            p.extend_from_slice(&vec![b'x'; n]);
+            p
+        }
+        let mut jpeg = vec![0xFF, 0xD8];
+        // Exif copies 1000, 1000, 300.
+        for n in [1000usize, 1000, 300] {
+            jpeg.extend(seg(0xE1, &prefixed(b"Exif\0\0", n)));
+        }
+        // Standard XMP copies 400, 200.
+        for n in [400usize, 200] {
+            jpeg.extend(seg(0xE1, &prefixed(b"http://ns.adobe.com/xap/1.0/\0", n)));
+        }
+        // MPF copies 300, 300.
+        for n in [300usize, 300] {
+            jpeg.extend(seg(0xE2, &prefixed(b"MPF\0", n)));
+        }
+        // IPTC copies 700, 700, 700.
+        for _ in 0..3 {
+            jpeg.extend(seg(0xED, &prefixed(b"Photoshop 3.0\0", 700)));
+        }
+        jpeg.extend(seg(
+            0xC2,
+            &[
+                8u8, 0x03, 0x20, 0x03, 0x20, 3, 1, 0x22, 0, 2, 0x11, 0, 3, 0x11, 0,
+            ],
+        ));
+        jpeg.extend(seg(0xDA, &[3u8, 1, 0, 2, 0, 3, 0, 0, 0, 0]));
+        jpeg.extend_from_slice(&[0xFF, 0xD9]);
+        let info = jpeg_prescan(&mut Cursor::new(&jpeg), 0);
+        assert_eq!(info.dims, Some((800, 800)));
+        // Per kind (latest + transient peak):
+        // - Exif: max(1000, 1000+1000, 1000+300) = 2000 (latest is 300,
+        //   but the 1000+1000 transient peak is retained in the charge)
+        // - XMP: max(400, 400+200) = 600
+        // - MPF: max(300, 300+300) = 600
+        // - IPTC: max(700, 700+700, 700+700) = 1400
+        // No push-accumulated kinds present, so no entry overhead. The
+        // old cumulative model charged 2300+600+600+2100 = 5600; the
+        // overwritten model charges 4600.
+        assert_eq!(info.header_metadata_bytes, 2000 + 600 + 600 + 1400);
     }
 
     #[test]

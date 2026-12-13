@@ -629,6 +629,27 @@ fn active_camera_inner(
             }
             out
         };
+        // Rescale a composed orientation by its largest entry magnitude
+        // when extreme (>1e150 or <1e-150): applied to both operands
+        // before each multiply and to the product after, so huge/tiny
+        // ancestor scale chains cannot overflow f64 to inf/NaN (or
+        // underflow to zero) mid-composition before the final rescale
+        // below ever sees them. A positive global scale preserves every
+        // column direction and the determinant sign.
+        let rescale_extreme = |m: &Mat3x3| -> Mat3x3 {
+            let max_mag = m.iter().flatten().fold(0.0f64, |a, v| a.max(v.abs()));
+            if max_mag > 0.0 && max_mag.is_finite() && (max_mag > 1e150 || max_mag < 1e-150) {
+                let mut scaled = *m;
+                for col in &mut scaled {
+                    for v in col.iter_mut() {
+                        *v /= max_mag;
+                    }
+                }
+                scaled
+            } else {
+                *m
+            }
+        };
         let apply_mat3 = |m: &Mat3x3, v: [f64; 3]| -> [f64; 3] {
             [
                 m[0][0] * v[0] + m[1][0] * v[1] + m[2][0] * v[2],
@@ -662,7 +683,10 @@ fn active_camera_inner(
                 a_origin.y as f64 + a_att.y as f64 + rotated[1],
                 a_origin.z as f64 + a_att.z as f64 + rotated[2],
             ];
-            orient = mul_mat3(&a_mat, &orient);
+            orient = rescale_extreme(&mul_mat3(
+                &rescale_extreme(&a_mat),
+                &rescale_extreme(&orient),
+            ));
         }
         let eye = Vec3::new(
             clamp64(eye64[0]) as f32,
@@ -681,24 +705,26 @@ fn active_camera_inner(
         // per-column squared lengths overflow in `unit_axis` (fallback
         // axis chosen instead of the real one). A positive global scale
         // preserves the determinant sign and every column direction;
-        // the mirrored-world matrix below still uses the unscaled
-        // `orient64`.
+        // the mirrored-world matrix below is built from this rescaled
+        // orientation (with the inverse rescaled back by the same
+        // factor), not the clamped-cast unscaled one.
+        let orient_max = orient64
+            .iter()
+            .flatten()
+            .fold(0.0f64, |m, v| m.max(v.abs()));
+        let orient_scale = if orient_max > 0.0 && orient_max.is_finite() {
+            orient_max
+        } else {
+            1.0
+        };
         let orient_scaled = {
-            let max_mag = orient64
-                .iter()
-                .flatten()
-                .fold(0.0f64, |m, v| m.max(v.abs()));
-            if max_mag > 0.0 && max_mag.is_finite() {
-                let mut scaled = orient64;
-                for col in &mut scaled {
-                    for v in col.iter_mut() {
-                        *v /= max_mag;
-                    }
+            let mut scaled = orient64;
+            for col in &mut scaled {
+                for v in col.iter_mut() {
+                    *v /= orient_scale;
                 }
-                scaled
-            } else {
-                orient64
             }
+            scaled
         };
         let det64 = {
             let (c0, c1, c2) = (orient_scaled[0], orient_scaled[1], orient_scaled[2]);
@@ -741,8 +767,12 @@ fn active_camera_inner(
         // above): carry the inverse world matrix as the view instead of
         // reducing to eye/center/up, whose look-at basis would silently
         // un-mirror the image. Non-finite inverses fall back to the
-        // basis triple. The world columns cast from the f64 orientation
-        // (clamped to the f32 result range) as before.
+        // basis triple. The world is built from the magnitude-rescaled
+        // orientation (entries ≤ 1), not the unscaled f64 orientation
+        // clamped to f32::MAX (which destroyed column ratios at huge
+        // scales); the inverse is then divided by the same positive
+        // scale — linear part and translation alike — which is exactly
+        // the inverse of the unscaled world matrix.
         let view_matrix = if det64 < 0.0 {
             let cast_col = |col: [f64; 3]| {
                 Vec3::new(
@@ -752,12 +782,24 @@ fn active_camera_inner(
                 )
             };
             let world = Mat4::from_cols(
-                cast_col(orient64[0]).extend(0.0),
-                cast_col(orient64[1]).extend(0.0),
-                cast_col(orient64[2]).extend(0.0),
+                cast_col(orient_scaled[0]).extend(0.0),
+                cast_col(orient_scaled[1]).extend(0.0),
+                cast_col(orient_scaled[2]).extend(0.0),
                 Vec4::new(eye.x, eye.y, eye.z, 1.0),
             );
-            let inv = world.inverse();
+            let inv_scaled = world.inverse();
+            let mut inv_arr = inv_scaled.to_cols_array();
+            if inv_scaled.is_finite() {
+                // Column-major flat array: index = col*4 + row; rows
+                // 0..3 of every column (linear part + translation)
+                // rescale, the bottom row is untouched.
+                for entry in inv_arr.iter_mut().enumerate() {
+                    if entry.0 % 4 < 3 {
+                        *entry.1 = clamp64((*entry.1 as f64) / orient_scale) as f32;
+                    }
+                }
+            }
+            let inv = Mat4::from_cols_array(&inv_arr);
             inv.is_finite().then_some(inv)
         } else {
             None

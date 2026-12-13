@@ -165,7 +165,14 @@ fn get_uvs(v: &Value) -> Option<[f32; 4]> {
     }
     let mut out = [0.0f32; 4];
     for (i, item) in items.iter().enumerate() {
-        out[i] = condition_number(item)? as f32;
+        // Numeric-only parse: `condition_number` maps bools to 1.0/0.0,
+        // which silently turned a bool UV component into a full/empty
+        // sub-rect instead of falling back to the full target.
+        out[i] = match unwrap_value(item) {
+            Value::Number(n) | Value::BigNumber(n, _) if n.is_finite() => *n as f32,
+            Value::String(s) => s.trim().parse::<f32>().ok().filter(|n| n.is_finite())?,
+            _ => return None,
+        };
         if !out[i].is_finite() {
             return None;
         }
@@ -340,8 +347,13 @@ impl ModelJsonFile {
     pub fn from_json(v: &Value) -> Result<Self, SceneAssetError> {
         expect_object(v, "model")?;
         Ok(Self {
-            material: get_string_or(v, "material", ""),
-            puppet: get_str(v, "puppet").filter(|s| !s.is_empty()),
+            // Paths are trimmed (and empty-filtered) at parse: an
+            // untrimmed `" materials/x "` missed the VFS lookup, and a
+            // whitespace-only puppet read as a real puppet path.
+            material: get_string_or(v, "material", "").trim().to_string(),
+            puppet: get_str(v, "puppet")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
             // Fractional declared sizes are invalid (like the
             // scale/fit fields): truncating `100.9` to 100 silently
             // overrode the texture-size fallback with a wrong size.
@@ -525,7 +537,7 @@ const MAX_CONDITIONS: usize = 64;
 const MAX_CONDITION_VALUES: usize = 4096;
 
 fn parse_conditions(v: &Value) -> Vec<EffectCondition> {
-    let mut out: Vec<EffectCondition> = Vec::new();
+    let out: Vec<EffectCondition> = Vec::new();
     // List entries are ALL kept: conditions AND-match downstream, so a
     // same-name range (`x >= 1` plus `x <= 5` as separate list entries)
     // needs both bounds. Deduplication (last-wins) applies only to
@@ -579,50 +591,64 @@ fn parse_conditions(v: &Value) -> Vec<EffectCondition> {
         return out;
     };
     let unwrapped = unwrap_value(selected);
-    let raw = if matches!(unwrapped, Value::Array(_) | Value::Object(_))
-        || !matches!(selected, Value::Object(_))
-    {
-        unwrapped
-    } else {
-        selected
-    };
-    match raw {
-        Value::Array(items) => {
-            for item in items {
-                let item = unwrap_value(item);
-                if let Value::Object(_) = item {
-                    if let Some(name) = get_str(item, "name") {
-                        push_plain(condition_from_value(&name, item), &mut out);
-                        continue;
-                    }
-                    if let Value::Object(entries) = item {
-                        let scope_start = out.len();
-                        for (k, val) in entries {
-                            push_object_entry(
-                                k,
-                                condition_from_value(k, val),
-                                &mut out,
-                                scope_start,
-                            );
+    // Raw-first (like the combos fix): a raw object is tried as the
+    // conditions map before the unwrapped form, so a sole-`"value"`
+    // map whose unwrap yields an array (`{"value": [1, 2]}` — a combo
+    // literally named `value` with an in-list) parses as that in-list
+    // (or the never-matching marker for an empty/non-numeric list)
+    // instead of collapsing to a bare array of scalars. The unwrapped
+    // form is the fallback only when the raw map parses to nothing
+    // (the binding/wrapper spelling `{"value": {"x": 1}}`).
+    let mut candidates: Vec<&Value> = Vec::new();
+    if matches!(selected, Value::Object(_)) {
+        candidates.push(selected);
+    }
+    if !candidates.iter().any(|c| std::ptr::eq(*c, unwrapped)) {
+        candidates.push(unwrapped);
+    }
+    for raw in candidates {
+        let mut tmp: Vec<EffectCondition> = Vec::new();
+        match raw {
+            Value::Array(items) => {
+                for item in items {
+                    let item = unwrap_value(item);
+                    if let Value::Object(_) = item {
+                        if let Some(name) = get_str(item, "name") {
+                            push_plain(condition_from_value(&name, item), &mut tmp);
+                            continue;
+                        }
+                        if let Value::Object(entries) = item {
+                            let scope_start = tmp.len();
+                            for (k, val) in entries {
+                                push_object_entry(
+                                    k,
+                                    condition_from_value(k, val),
+                                    &mut tmp,
+                                    scope_start,
+                                );
+                            }
                         }
                     }
-                }
-                if out.len() >= MAX_CONDITIONS {
-                    break;
-                }
-            }
-        }
-        Value::Object(_) => {
-            if let Some(name) = get_str(raw, "name") {
-                push_plain(condition_from_value(&name, raw), &mut out);
-            } else if let Value::Object(entries) = raw {
-                let scope_start = out.len();
-                for (k, val) in entries {
-                    push_object_entry(k, condition_from_value(k, val), &mut out, scope_start);
+                    if tmp.len() >= MAX_CONDITIONS {
+                        break;
+                    }
                 }
             }
+            Value::Object(_) => {
+                if let Some(name) = get_str(raw, "name") {
+                    push_plain(condition_from_value(&name, raw), &mut tmp);
+                } else if let Value::Object(entries) = raw {
+                    let scope_start = tmp.len();
+                    for (k, val) in entries {
+                        push_object_entry(k, condition_from_value(k, val), &mut tmp, scope_start);
+                    }
+                }
+            }
+            _ => {}
         }
-        _ => {}
+        if !tmp.is_empty() {
+            return tmp;
+        }
     }
     out
 }

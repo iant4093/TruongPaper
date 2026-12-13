@@ -2,7 +2,6 @@
 // tests/steamAuthModal.test.tsx — QR matrix rendering & 2FA flow
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
-import type React from 'react';
 
 // Real sign-ins wait for the phone or a Steam Guard code, so keep them pending.
 const defaultInvoke = async (cmd: string, _args?: unknown): Promise<unknown> =>
@@ -35,7 +34,7 @@ async function initStoreListeners() {
 }
 
 import { SteamAuthModal } from '../src/components/SteamAuthModal';
-import { ModalErrorBoundary } from '../src/App';
+import { App } from '../src/App';
 import { useAppStore } from '../src/store/useAppStore';
 import { buildDemoQrMatrix } from '../src/dev/mockTauri';
 
@@ -745,31 +744,38 @@ describe('<SteamAuthModal />', () => {
     expect(screen.getByPlaceholderText('Steam Username')).toBeTruthy();
   });
 
-  it('round-37 #20: reopen via the APP boundary key rotation (steam:open/closed) — not a manual remount', async () => {
+  it('round-38 #18: reopen via the REAL App boundary key rotation (steam:open/closed) — not a manual remount, not a copied harness key', async () => {
     // App.tsx mounts the steam modal as
     //   <ModalErrorBoundary key={`steam:${steamModalOpen ? 'open' : 'closed'}`}>
     //     {authOpen && <SteamAuthModal/>}
-    // so EVERY open/close toggle rotates the boundary key and remounts the
-    // modal subtree fresh. Drive THAT structure (same key expression, real
-    // boundary) instead of the manual unmount/remount the leg above uses:
-    // a boundary that stopped rotating (stable key) would keep the old
+    // (steamModalOpen = the useAppStore authModalOpen selector) so EVERY
+    // open/close toggle rotates the boundary key and remounts the modal
+    // subtree fresh. Drive the REAL <App/> (not a harness copying the key
+    // expression): a hardcoded-key harness passes even if App's own key
+    // expression or its authModalOpen selector breaks, keeping the old
     // modal instance — and its local tab state — alive across reopen.
-    const Harness: React.FC = () => {
-      const open = useAppStore((s) => s.authModalOpen);
-      return (
-        <ModalErrorBoundary key={`steam:${open ? 'open' : 'closed'}`}>
-          <SteamAuthModal />
-        </ModalErrorBoundary>
-      );
-    };
+    // App's mount effect runs initAppListeners -> refreshAll, so serve the
+    // same canned refresh data initStoreListeners uses.
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'photo_get_status') return { filterMode: 'all', featuredOnly: false, unusedQueue: [], favoritePhotos: [], currentPhotoByMonitor: {}, cachedBytes: 0, maxCacheBytes: 1, historyCount: 0, blacklistCount: 0, isRefilling: false, rateLimitRemaining: 100 };
+      if (cmd === 'monitors_list') return [{ monitorId: 'M1', userPaused: false, activeSource: { kind: 'photo_api' } }];
+      if (cmd === 'library_list_wallpapers' || cmd === 'playlist_list' || cmd === 'photo_list_albums') return [];
+      if (cmd === 'settings_get') return {};
+      if (cmd === 'steam_account') return null;
+      if (cmd === 'wallpaper_list_presets') return {};
+      return defaultInvoke(cmd);
+    });
     await act(async () => {
       useAppStore.setState({
         authModalOpen: true,
         qrMatrix: [[true]],
         need2Fa: { kind: 'email', prompt: 'Check your email' },
       });
-      render(<Harness />);
+      render(<App />);
     });
+    // The lazy modal chunk loads inside App's Suspense: await the dialog
+    // (the modal-open selector drove authOpen -> mount under the boundary).
+    expect(await screen.findByRole('dialog', { name: 'Sign in to Steam' })).toBeTruthy();
     fireEvent.click(screen.getByText('Username and code'));
     expect(screen.getByText('Check your email')).toBeTruthy(); // local tab = credentials, prompt showing
     // Close through the modal itself: authModalOpen flips false → the

@@ -873,7 +873,11 @@ export const useFeedback = create<FeedbackState>((set, get) => {
     const entryLanded = (attemptEntry: Toast): boolean => {
       const landed = safeGetState();
       if (!landed) return false;
-      for (const candidate of safeArraySnapshot(safeToastsOf(landed))) {
+      const detailed = safeArraySnapshotDetailed(safeToastsOf(landed));
+      // An incomplete read (e.g. the >10000 cap discarding the whole list)
+      // cannot prove this entry landed — never read it as "gone".
+      if (detailed.incomplete) return false;
+      for (const candidate of detailed.items) {
         // Entry identity present in the CURRENT toasts: the very object this
         // attempt built, with the id this attempt allocated (single guarded
         // read — the object is this attempt's plain entry copy).
@@ -919,7 +923,13 @@ export const useFeedback = create<FeedbackState>((set, get) => {
         // per-read-varying getter could flip between reads).
         const existingUndo: boolean[] = [];
         const occupiedIds = new Set<number>();
-        for (const candidate of safeArraySnapshot(safeToastsOf(state))) {
+        const detailed = safeArraySnapshotDetailed(safeToastsOf(state));
+        // Incomplete read (e.g. the >10000 cap discarding the whole list):
+        // publishing the truncated snapshot would drop every existing toast
+        // unseen. Skip this publish (no-op); the retries ultimately
+        // return 0 for it.
+        if (detailed.incomplete) return {};
+        for (const candidate of detailed.items) {
           // SINGLE read per entry per attempt: the occupied id and the kept
           // entry come from ONE snapshot, so a per-read-varying `id` getter
           // can never pair the occupied set's read with a different second
@@ -989,7 +999,12 @@ export const useFeedback = create<FeedbackState>((set, get) => {
     // an attempt therefore retry instead of returning.
     const TOASTS_READ_FAILED = { toastsReadFailed: true };
     const toastStillPresent = (rawToasts: unknown): boolean => {
-      for (const candidate of safeArraySnapshot(rawToasts)) {
+      const detailed = safeArraySnapshotDetailed(rawToasts);
+      // An incomplete read (e.g. the >10000 cap discarding the whole list)
+      // cannot prove the target is gone: treat presence as unknown-present
+      // so the caller retries instead of falsely reporting dismissal.
+      if (detailed.incomplete) return true;
+      for (const candidate of detailed.items) {
         const kept = safeToastWithId(candidate);
         if (kept && kept.id === id) return true;
       }
@@ -1018,14 +1033,22 @@ export const useFeedback = create<FeedbackState>((set, get) => {
           return { toasts: keptIdsHolder.intendedToasts };
         }
         if (!Array.isArray(raw)) {
+          // A non-array iterable whose read exceeds the cap is a read
+          // FAILURE, not an empty reset: skip the publish (keep it).
+          if (safeArraySnapshotDetailed(raw).incomplete) return {};
           if (confirmStateVersion !== versionAtUpdater) return {};
           keptIdsHolder.ids = [];
           keptIdsHolder.intendedToasts = [];
           return { toasts: keptIdsHolder.intendedToasts };
         }
+        const detailed = safeArraySnapshotDetailed(raw);
+        // Incomplete read (e.g. the >10000 cap discarding the whole list):
+        // publishing the filtered truncated snapshot would wipe every
+        // toast. Skip this publish (keep the list) and retry instead.
+        if (detailed.incomplete) return {};
         const toasts: Toast[] = [];
         const keptIds: number[] = [];
-        for (const candidate of safeArraySnapshot(raw)) {
+        for (const candidate of detailed.items) {
           const kept = safeToastWithId(candidate);
           if (kept && kept.id !== id) { toasts.push(kept.toast); keptIds.push(kept.id); }
         }
@@ -1072,9 +1095,16 @@ export const useFeedback = create<FeedbackState>((set, get) => {
       safeSet(() => set((state) => {
         let raw: unknown;
         try { raw = state.toasts; } catch { forceHolder.intendedToasts = []; return { toasts: forceHolder.intendedToasts }; }
-        if (!Array.isArray(raw)) { forceHolder.intendedToasts = []; return { toasts: forceHolder.intendedToasts }; }
+        if (!Array.isArray(raw)) {
+          // Incomplete read (cap): keep the list, never wipe it.
+          if (safeArraySnapshotDetailed(raw).incomplete) return {};
+          forceHolder.intendedToasts = []; return { toasts: forceHolder.intendedToasts };
+        }
+        const detailed = safeArraySnapshotDetailed(raw);
+        // Incomplete read: the force publish must not wipe the list either.
+        if (detailed.incomplete) return {};
         const toasts: Toast[] = [];
-        for (const candidate of safeArraySnapshot(raw)) {
+        for (const candidate of detailed.items) {
           const kept = safeToastWithId(candidate);
           if (kept && kept.id !== id) toasts.push(kept.toast);
         }
@@ -1120,12 +1150,22 @@ export const useFeedback = create<FeedbackState>((set, get) => {
         safeSet(() => set((state) => {
           let raw: unknown;
           try { raw = state.toasts; } catch { raw = undefined; }
-          const toasts: Toast[] = [];
+          let toasts: Toast[] = [];
           if (Array.isArray(raw)) {
-            for (const candidate of safeArraySnapshot(raw)) {
-              const kept = safeToastWithId(candidate);
-              if (kept && kept.id !== id) toasts.push(kept.toast);
+            const detailed = safeArraySnapshotDetailed(raw);
+            // Incomplete read (e.g. the >10000 cap): keep the list verbatim
+            // instead of installing the truncated snapshot as a wipe.
+            if (detailed.incomplete) {
+              toasts = raw as Toast[];
+            } else {
+              for (const candidate of detailed.items) {
+                const kept = safeToastWithId(candidate);
+                if (kept && kept.id !== id) toasts.push(kept.toast);
+              }
             }
+          } else if (safeArraySnapshotDetailed(raw).incomplete) {
+            // Non-array iterable past the cap: keep it verbatim too.
+            toasts = raw as Toast[];
           }
           const field = (key: keyof FeedbackState): unknown => {
             try { return state[key]; } catch { return undefined; }
@@ -1191,6 +1231,43 @@ export const useFeedback = create<FeedbackState>((set, get) => {
             if (!settleConfirmByToken(token, false)) knownUnsettledConfirmTokens.delete(token);
           } catch { /* per-token isolation: keep settling the rest */ }
         }
+        // The replace fallback may have installed `confirm: null` while
+        // preserving a non-empty queue (an unreadable visible field reads
+        // as nullish and defaults slot-empty, a readable queue installs
+        // verbatim). The reset subscription cannot rescue that shape: its
+        // `prev` reads through the same throwing getters, so no cleared-
+        // head snapshot ever forms. Explicitly promote the queue head here
+        // (token-guarded: only a shape-valid, unsettled head, and never on
+        // an incomplete queue snapshot) whenever the slot is empty.
+        try {
+          let promoted = false;
+          for (let attempt = 0; attempt < 10 && !promoted; attempt += 1) {
+            const versionAtCompute = confirmStateVersion;
+            const freshState = safeGetState();
+            if (!freshState) break;
+            const visibleSnap = (() => { try { return safeConfirmSnapshot(freshState.confirm); } catch { return null; } })();
+            const visibleToken = visibleSnap ? tokenForConfirmEntry(visibleSnap.entry, visibleSnap.id) : undefined;
+            if (visibleSnap?.shapeValid && !isConfirmTokenSettled(visibleToken)) break;
+            const detailedQueue = queueSnapshotsDetailed(safeQueueOf(freshState));
+            if (confirmStateVersion !== versionAtCompute) continue;
+            if (detailedQueue.incomplete) break;
+            const live = detailedQueue.snaps
+              .filter((snap) => snap.shapeValid && !isConfirmTokenSettled(snap.token))
+              .map((snap) => snap.entry);
+            if (live.length === 0) break;
+            const headToPromote = live[0];
+            safeSet(() => set({ confirm: headToPromote, confirmQueue: live.slice(1) }));
+            const afterPromotion = safeGetState();
+            if (afterPromotion) {
+              const visibleAfter = (() => { try { return safeEntryWithId<ConfirmRequest>(afterPromotion.confirm); } catch { return null; } })();
+              if (visibleAfter && visibleAfter.entry === headToPromote) promoted = true;
+              else {
+                const headToken = tokenForConfirmEntryStrict(headToPromote);
+                if (headToken && isConfirmTokenSettled(headToken)) promoted = true;
+              }
+            }
+          }
+        } catch { /* the promotion fallback is best-effort */ }
       }
     } catch { /* a dismiss never throws to its caller */ }
   },

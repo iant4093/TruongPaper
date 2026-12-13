@@ -2164,20 +2164,31 @@ async fn rollback_and_verify(target: &Path, backup: &Path) -> bool {
 
 /// Undoes the install commit's DB effects after a post-commit rollback that
 /// removed a first-installed folder entirely (target *and* backup both gone):
-/// deletes the upserted row and re-asserts the pending-delete tombstone the
-/// commit cleared. Mirrors the cancelled-download rollback in
-/// `download_and_install_workshop_item`: without this, the row orphaned onto
-/// the missing folder and a later rediscovery of any leftover could
-/// resurrect it unchecked. When a previous copy was restored (target present)
-/// or the rollback could not be verified (a copy may remain for recovery),
-/// neither is undone — the restored folder is exactly what the row names, and
-/// recovery can still restore a stranded backup.
+/// deletes the upserted row and restores the pending-delete tombstone
+/// state exactly as it was before the commit cleared it.
+/// `tombstone_before_commit` is that snapshot, taken *before* the
+/// commit clear: `Some(true)` — a tombstone existed, so it is restored;
+/// `Some(false)` — none existed, so any tombstone covering the target
+/// is removed again (the helper must not invent one the user never
+/// had); `None` — no snapshot (the commit never reached its clear),
+/// so the tombstone state is left exactly as found. The tombstone is
+/// only added within the both-copies-gone gate (the current semantics
+/// this snapshot now gates): a restored previous copy keeps the
+/// cleared state and its row. Mirrors the cancelled-download rollback
+/// in `download_and_install_workshop_item`: without this, the row
+/// orphaned onto the missing folder and a later rediscovery of any
+/// leftover could resurrect it unchecked. When a previous copy was
+/// restored (target present) or the rollback could not be verified (a
+/// copy may remain for recovery), neither is undone — the restored
+/// folder is exactly what the row names, and recovery can still
+/// restore a stranded backup.
 async fn undo_commit_if_first_install_rolled_back(
     state: &AppState,
     wallpaper_id: &str,
     workshop_id: &str,
     target: &Path,
     backup: &Path,
+    tombstone_before_commit: Option<bool>,
 ) {
     let target_dir = target.to_string_lossy().into_owned();
     let (rollback_dir, rollback_backup) = (target.to_path_buf(), backup.to_path_buf());
@@ -2197,11 +2208,63 @@ async fn undo_commit_if_first_install_rolled_back(
              synced row could not be removed: {err}"
         );
     }
-    if let Err(err) = db::add_pending_delete_dir(&conn, &target_dir) {
-        tracing::warn!(
-            "rolled-back download for {workshop_id} removed its folder but its \
-             pending-delete record could not be restored: {err}"
-        );
+    match tombstone_before_commit {
+        Some(true) => {
+            if let Err(err) = db::add_pending_delete_dir(&conn, &target_dir) {
+                tracing::warn!(
+                    "rolled-back download for {workshop_id} removed its folder but its \
+                     pending-delete record could not be restored: {err}"
+                );
+            }
+        }
+        Some(false) => {
+            // No tombstone existed before the commit clear: restore
+            // that absence exactly instead of inventing one.
+            if let Err(err) = crate::commands::library::clear_pending_delete_dir(&conn, &target_dir)
+            {
+                tracing::warn!(
+                    "rolled-back download for {workshop_id} removed its folder but its \
+                     newly-added pending-delete record could not be removed: {err}"
+                );
+            }
+        }
+        None => {}
+    }
+}
+
+/// After a rollback verifiably restored the *previous* copy at
+/// `target`, re-upserts its row from the restored folder's own
+/// metadata (a fresh scan, under the DB lock via [`upsert_synced`]'s
+/// tombstone/deleting checks). The commit upserted the row from the
+/// discarded new copy before the rollback; leaving those values would
+/// name the restored folder with the new copy's title/type/preview
+/// metadata. No-ops when nothing is at `target` (first-install
+/// rollback — the row/tombstone undo above owns that state) or when
+/// the rescan fails (warned; the row keeps the new-copy values rather
+/// than failing the rollback path).
+async fn resync_restored_previous_copy(state: &AppState, target: &Path) {
+    if std::fs::symlink_metadata(target).is_err() {
+        return;
+    }
+    match scan_library_roots(state).await {
+        Ok((found, local)) => {
+            state.library.invalidate_all();
+            let conn = state.db.lock();
+            if let Err(err) = upsert_synced(&conn, &found, &local) {
+                tracing::warn!(
+                    "rolled-back download restored {} but re-upserting its row from the \
+                     restored copy failed: {err}",
+                    target.display()
+                );
+            }
+        }
+        Err(err) => {
+            tracing::warn!(
+                "rolled-back download restored {} but rescanning it to re-upsert its row \
+                 failed: {err}",
+                target.display()
+            );
+        }
     }
 }
 
@@ -2770,6 +2833,12 @@ pub async fn steam_download_workshop_item(
         // its tombstone first (same hold) lets the sync upsert it.
         let scanned = scan_library_roots(&state).await;
         let mut refused_deleting = false;
+        // Tombstone existence snapshot, taken under the commit's DB
+        // lock *before* the clear below: post-commit rollback paths
+        // restore exactly this state (existed → re-add, absent →
+        // remove) instead of always inventing a tombstone on a
+        // first-install rollback. `None` until/unless the clear runs.
+        let mut tombstone_before_commit: Option<bool> = None;
         let commit_result: Result<(), String> = match &scanned {
             Ok((found, local)) => {
                 state.library.invalidate_all();
@@ -2790,6 +2859,14 @@ pub async fn steam_download_workshop_item(
                 } else {
                     if installed.is_ok() {
                         let target_dir = out_dir.to_string_lossy().into_owned();
+                        tombstone_before_commit = db::pending_delete_dirs(&conn)
+                            .ok()
+                            .map(|pending| {
+                                crate::commands::library::tombstone_covers(
+                                    &pending,
+                                    &target_dir,
+                                )
+                            });
                         if let Err(err) =
                             crate::commands::library::clear_pending_delete_dir(&conn, &target_dir)
                         {
@@ -2869,8 +2946,15 @@ pub async fn steam_download_workshop_item(
                     &workshop_id,
                     &out_dir,
                     &backup_dir,
+                    tombstone_before_commit,
                 )
                 .await;
+                if rollback_verified {
+                    // Previous copy restored: its row still carries
+                    // the discarded new copy's metadata from the
+                    // commit upsert — rescan the restored folder.
+                    resync_restored_previous_copy(&state, &out_dir).await;
+                }
                 if !rollback_verified {
                     tracing::warn!(
                         "download for {workshop_id} was cancelled and rolling back its \
@@ -2886,6 +2970,9 @@ pub async fn steam_download_workshop_item(
                 // instead of defaulting to "verified".
                 rollback_verified =
                     verify_or_restore_previous_copy(&out_dir, &backup_dir).await;
+                if rollback_verified {
+                    resync_restored_previous_copy(&state, &out_dir).await;
+                }
                 if !rollback_verified {
                     tracing::warn!(
                         "download for {workshop_id} was cancelled and its failed \
@@ -2929,6 +3016,9 @@ pub async fn steam_download_workshop_item(
             // photos rather than reapplying onto a missing folder.
             let present =
                 verify_or_restore_previous_copy(&out_dir, &backup_dir).await;
+            if present {
+                resync_restored_previous_copy(&state, &out_dir).await;
+            }
             if present || !existed {
                 crate::commands::library::reapply_wallpaper(&app, &state, &wallpaper_id, &showing)
                     .await;
@@ -2967,8 +3057,10 @@ pub async fn steam_download_workshop_item(
                             &workshop_id,
                             &out_dir,
                             &backup_dir,
+                            tombstone_before_commit,
                         )
                         .await;
+                        resync_restored_previous_copy(&state, &out_dir).await;
                     }
                 }
                 if rollback_verified {
@@ -3008,8 +3100,10 @@ pub async fn steam_download_workshop_item(
                     &workshop_id,
                     &out_dir,
                     &backup_dir,
+                    tombstone_before_commit,
                 )
                 .await;
+                resync_restored_previous_copy(&state, &out_dir).await;
                 crate::commands::library::reapply_wallpaper(
                     &app,
                     &state,

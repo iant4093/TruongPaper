@@ -103,11 +103,26 @@ const packagedReleaseDir = process.env.TRUONGPAPER_PACKAGED_RELEASE_DIR
   // valid native build. Fallback when there is no `target` anchor: a path
   // segment exactly equal to a known triple anywhere (never a prefix).
   const segments = packagedReleaseDir.split(/[\\/]/);
-  const targetIdx = segments.indexOf('target');
+  // Anchor at the LAST `target` segment (the one closest to the file):
+  // in a nested layout (`.../target/<triple>/.../target/release`,
+  // e.g. a project or CARGO_TARGET_DIR nested under an outer target
+  // dir) the first anchor names the OUTER build's triple and would
+  // misjudge this file. When a target anchor exists but the segment
+  // after it is not a triple (the native `target/release` layout),
+  // there is no path triple at all — falling back to any triple-like
+  // segment elsewhere in the path would misreject that native build
+  // over an unrelated ancestor. The anywhere fallback (last matching
+  // segment, closest to the file) applies only with no anchor at all.
+  const targetIdx = segments.lastIndexOf('target');
   const anchored = targetIdx >= 0 ? segments[targetIdx + 1] : undefined;
-  const pathTriple = (anchored && Object.hasOwn(ASSETS_BY_TARGET, anchored) ? anchored : null)
-    ?? segments.find((seg) => Object.hasOwn(ASSETS_BY_TARGET, seg))
-    ?? null;
+  let pathTriple = null;
+  if (targetIdx >= 0) {
+    pathTriple = anchored && Object.hasOwn(ASSETS_BY_TARGET, anchored) ? anchored : null;
+  } else {
+    for (let i = segments.length - 1; i >= 0; i -= 1) {
+      if (Object.hasOwn(ASSETS_BY_TARGET, segments[i])) { pathTriple = segments[i]; break; }
+    }
+  }
   const effectiveHostTriple = effectiveHostTargetTriple();
   assertSidecarExecutableOnHost(pathTriple ?? target, effectiveHostTriple);
   if (pathTriple && pathTriple !== target) {
@@ -553,6 +568,13 @@ try {
     || after.mtimeMs !== before.mtimeMs || after.ctimeMs !== before.ctimeMs
   ) {
     throw new Error(`[depotdownloader] Packaged downloader changed while it was being read (${binary}); refusing to execute it.`);
+  }
+  // The bundled file ITSELF must be executable, not only the temp
+  // copy below (which is written 0755 regardless): a 0644 packaged
+  // sidecar would pass every digest gate and the temp-copy spawn,
+  // then fail to launch from the installed app. Fail here instead.
+  if (!isWindows && (before.mode & 0o111) === 0) {
+    throw new Error(`[depotdownloader] Packaged downloader ${binary} is not executable (mode ${(before.mode & 0o777).toString(8).padStart(3, '0')}); refusing to execute it.`);
   }
   packagedBytes = buf;
 } finally {

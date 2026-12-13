@@ -101,6 +101,11 @@ let lastSentAlbumsFeaturedOnly: boolean | null = null;
 let albumsFeaturedClock = 0;
 let lastSentAlbumsFeaturedStamp = 0;
 let photoStatusLandedStamp = 0;
+/** Per-write sequence token for tracked featured writes: the latest
+ *  write's token identifies the current send, so a superseded write
+ *  (even a newer SAME-value one, which boolean equality cannot tell
+ *  apart from the older) never restamps or restores over it. */
+let albumsFeaturedWriteSeq = 0;
 try {
   if (useAppStore.getState().photoStatus) photoStatusLandedStamp = ++albumsFeaturedClock;
 } catch { /* no status yet: stamp 0 (older than any send) */ }
@@ -139,24 +144,51 @@ const ensurePhotoFilterWriteTracking = (): void => {
     const current = useAppStore.getState().setPhotoFilter;
     if (!current || (current as unknown as Record<symbol, unknown>)[photoFilterTrackingMark]) return;
     const wrapped = async (mode: FilterMode, featuredOnly: boolean): Promise<void> => {
+      const writeSeq = ++albumsFeaturedWriteSeq;
       const previousSent = lastSentAlbumsFeaturedOnly;
       const previousStamp = lastSentAlbumsFeaturedStamp;
+      const landedStampAtSend = photoStatusLandedStamp;
       lastSentAlbumsFeaturedOnly = featuredOnly;
       lastSentAlbumsFeaturedStamp = ++albumsFeaturedClock;
       albumsFeaturedWritePendingCount += 1;
       notifyAlbumsFeaturedWrite();
       try {
         await current(mode, featuredOnly);
-        rememberAlbumsFeaturedOnly(featuredOnly);
-        // Landed: restamp the sent mirror so it stays newer than a status
-        // snapshot landed during the write's own (possibly stale/failed)
-        // refresh — the landed write is the preference until a genuinely
-        // later status lands. Only when no newer write superseded it.
-        if (lastSentAlbumsFeaturedOnly === featuredOnly) lastSentAlbumsFeaturedStamp = ++albumsFeaturedClock;
+        // A status that landed DURING this write's flight (e.g. a
+        // backup restore in the window) with a DIFFERENT preference
+        // wins over this send: restamping the sent mirror newer
+        // would outrank it and the next send would revert the
+        // restore. The landed pref comes from the landed status
+        // (persisted field, albums-mode derived flag, or the stored
+        // preference it carries).
+        let landedValue: boolean | null = null;
+        try {
+          if (photoStatusLandedStamp !== landedStampAtSend) {
+            const landedStatus = useAppStore.getState().photoStatus;
+            landedValue = persistedAlbumsFeaturedOnly(landedStatus)
+              ?? (landedStatus?.filterMode === 'albums' ? landedStatus.featuredOnly : null)
+              ?? storedAlbumsFeaturedOnly();
+          }
+        } catch { landedValue = null; }
+        const landedWins = landedValue !== null && landedValue !== featuredOnly;
+        if (landedWins) {
+          rememberAlbumsFeaturedOnly(landedValue as boolean);
+        } else {
+          rememberAlbumsFeaturedOnly(featuredOnly);
+          // Landed: restamp the sent mirror so it stays newer than a status
+          // snapshot landed during the write's own (possibly stale/failed)
+          // refresh — the landed write is the preference until a genuinely
+          // later status lands. Only when this write is still the latest
+          // (per-write token, not value equality: a newer same-value
+          // write must not be restamped over by this older completion).
+          if (writeSeq === albumsFeaturedWriteSeq) lastSentAlbumsFeaturedStamp = ++albumsFeaturedClock;
+        }
       } catch (err) {
         // Failed write: its optimistic sent value must not linger as
-        // the preference (only restore if no newer write superseded it).
-        if (lastSentAlbumsFeaturedOnly === featuredOnly) {
+        // the preference — restore only if this write is still the
+        // latest (token check: boolean equality cannot distinguish a
+        // newer same-value write that superseded this one).
+        if (writeSeq === albumsFeaturedWriteSeq) {
           lastSentAlbumsFeaturedOnly = previousSent;
           lastSentAlbumsFeaturedStamp = previousStamp;
         }

@@ -20,6 +20,12 @@ const LOGIN_TOKENS: u64 = 4;
 const GUARD_DATA: u64 = 5;
 /// Largest `account.config` read (real files are a few KB).
 const MAX_STORE_BYTES: u64 = 4 * 1024 * 1024;
+/// Largest field count materialized by [`fields`] (real stores have a
+/// handful of fields). A 4 MiB store of 1-byte varint fields could
+/// otherwise materialize ~2M `Field` entries (~100 MB transient) on
+/// every parse; past this bound the store is rejected outright, which
+/// every caller already treats fail-closed (present/malformed).
+const MAX_STORE_FIELDS: usize = 100_000;
 
 fn read_varint(b: &[u8], at: &mut usize) -> Option<u64> {
     let mut value = 0u64;
@@ -75,6 +81,9 @@ fn fields(b: &[u8]) -> Option<Vec<Field>> {
             }
             _ => return None,
         };
+        if out.len() >= MAX_STORE_FIELDS {
+            return None;
+        }
         out.push(Field {
             number,
             raw: start..at,
@@ -192,15 +201,29 @@ fn ordinal_ignore_case_eq(a: &str, b: &str) -> bool {
 
 /// `store` without the entries of `account` in the maps `remove` (field numbers). `None` when
 /// `store` is not an `AccountSettingsStore` or holds nothing for `account`.
+#[cfg(test)] // production path uses `without_account_parsed` directly
 fn without_account(store: &[u8], account: &str, remove: &[u64]) -> Option<Vec<u8>> {
     let parsed = fields(store)?;
+    without_account_parsed(store, &parsed, account, remove)
+}
+
+/// [`without_account`] on an already-parsed store, so callers that
+/// parsed once for validation (`forget_in_file`) reuse that parse
+/// instead of materializing a second field vec while the first is
+/// still retained.
+fn without_account_parsed(
+    store: &[u8],
+    parsed: &[Field],
+    account: &str,
+    remove: &[u64],
+) -> Option<Vec<u8>> {
     // Unknown/future fields are preserved byte-for-byte on rewrite (only entries in
     // `remove` whose key matches are dropped): rejecting them would make legacy or
     // newer stores unwritable even though the token removal itself is well-defined.
     // `has_login_token` applies the same no-whitelist rule, so both agree on a store.
     let mut out = Vec::with_capacity(store.len());
     let mut removed = false;
-    for f in &parsed {
+    for f in parsed {
         let drop = remove.contains(&f.number)
             && f.body
                 .clone()
@@ -593,6 +616,20 @@ fn store_files_scan(root: &Path) -> (Vec<PathBuf>, bool) {
                 } else {
                     found.push(path);
                 }
+            } else if file_name
+                .to_string_lossy()
+                .eq_ignore_ascii_case("account.config")
+            {
+                // A non-regular, non-symlink entry carrying the store
+                // name (FIFO, socket, device, …): it is neither
+                // scannable nor provably not a store, so fail closed
+                // exactly like an out-of-root/special-target symlink
+                // above instead of falling through as a complete scan.
+                complete = false;
+                tracing::warn!(
+                    "skipping non-regular account store entry: {}",
+                    path.display()
+                );
             }
         }
     }
@@ -647,7 +684,10 @@ fn forget_in_file(path: &Path, account: &str, remove: &[u64]) -> std::io::Result
             "account store has a malformed entry that cannot be attributed",
         ));
     }
-    let Some(updated) = without_account(&raw, account, remove) else {
+    // Reuse the parse above (dropped at the end of this call) instead
+    // of `without_account` materializing a second field vec while
+    // `parsed` is still live.
+    let Some(updated) = without_account_parsed(&raw, &parsed, account, remove) else {
         return Ok(false);
     };
     let packed = deflate(&updated)?;
@@ -1138,5 +1178,36 @@ mod tests {
         let (found, complete) = store_files_scan(root);
         assert!(complete);
         assert_eq!(found.len(), 1, "{found:?}");
+    }
+
+    #[test]
+    fn fields_count_is_capped() {
+        // One-byte varint fields (number 1, wire 0, value 0): at the
+        // bound the parse succeeds, one past it fails closed (`None`)
+        // instead of materializing an unbounded field vec.
+        let mut raw = Vec::new();
+        for _ in 0..MAX_STORE_FIELDS {
+            raw.extend_from_slice(&[0x08, 0x00]);
+        }
+        assert_eq!(fields(&raw).unwrap().len(), MAX_STORE_FIELDS);
+        raw.extend_from_slice(&[0x08, 0x00]);
+        assert!(fields(&raw).is_none());
+        // Fail-closed downstream: an over-bound store reads as a
+        // possible token rather than a clean absence.
+        assert!(store_has_login_entry(&raw, "ian_t", false));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_nonregular_account_config_fails_closed() {
+        // A socket (non-regular, non-symlink, non-dir) named exactly
+        // `account.config` must mark the scan incomplete instead of
+        // falling through unscanned-complete.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let _sock = std::os::unix::net::UnixListener::bind(root.join("account.config")).unwrap();
+        let (found, complete) = store_files_scan(root);
+        assert!(!complete);
+        assert!(found.is_empty());
     }
 }

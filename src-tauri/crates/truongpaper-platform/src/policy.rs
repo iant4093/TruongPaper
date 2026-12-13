@@ -662,22 +662,25 @@ pub unsafe fn evaluate_monitor_occlusion_win32(
 }
 
 /// macOS: `monitor_quartz_rect` is `(x, y, width, height)` in Quartz top-left space
-/// (see [`crate::cursor::cocoa_rect_to_quartz`]).
+/// (see [`crate::cursor::cocoa_rect_to_quartz`]). `None` is UNKNOWN
+/// (round-38): the window-list query failed, so callers must hold
+/// their previous decision instead of flapping to `Playing`.
 #[cfg(target_os = "macos")]
 pub fn evaluate_monitor_occlusion_macos(
     monitor_quartz_rect: (f64, f64, f64, f64),
     pause_on_fullscreen: bool,
     pause_on_maximized: bool,
-) -> MonitorPlaybackPolicy {
+) -> Option<MonitorPlaybackPolicy> {
     let (mx, my, mw, mh) = monitor_quartz_rect;
-    decide_occlusion_by_coverage(
+    let windows = crate::cursor::query_normal_window_bounds_macos()?;
+    Some(decide_occlusion_by_coverage(
         ScreenRect::new(mx, my, mw, mh),
-        &crate::cursor::query_normal_window_bounds_macos(),
+        &windows,
         OcclusionPrefs {
             pause_on_fullscreen,
             pause_on_maximized,
         },
-    )
+    ))
 }
 
 #[cfg(test)]

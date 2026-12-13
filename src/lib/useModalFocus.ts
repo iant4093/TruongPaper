@@ -3310,10 +3310,19 @@ export function useModalFocus(
     const observeShadowRoot = (shadowRoot: ShadowRoot) => {
       if (observedShadowRoots.has(shadowRoot) || typeof MutationObserver === 'undefined') return;
       observedShadowRoots.add(shadowRoot);
-      const observer = new MutationObserver((mutations) => {
-        if (mutationAddsIframeOrPopover(mutations) || mutationRemovesIframeOrPopover(mutations)) scanIframes();
-      });
-      observer.observe(shadowRoot, { childList: true, subtree: true, attributes: true, attributeFilter: ['popover', 'popovertarget'] });
+      // Guarded: a foreign/throwing shadow root must not throw out of
+      // a scan (the initial one runs before the effect's cleanup is
+      // returned, so the throw would leak the registered scope).
+      let observer: MutationObserver;
+      try {
+        observer = new MutationObserver((mutations) => {
+          if (mutationAddsIframeOrPopover(mutations) || mutationRemovesIframeOrPopover(mutations)) scanIframes();
+        });
+        observer.observe(shadowRoot, { childList: true, subtree: true, attributes: true, attributeFilter: ['popover', 'popovertarget'] });
+      } catch {
+        observedShadowRoots.delete(shadowRoot);
+        return;
+      }
       iframeCleanups.push(() => {
         observer.disconnect();
         observedShadowRoots.delete(shadowRoot);
@@ -3399,7 +3408,10 @@ export function useModalFocus(
         attachIframeListeners(frame);
       }
     };
-    scanIframes();
+    // Initial scan guarded: token/scope/listeners are already
+    // registered, so a throwing scan must degrade here — the effect
+    // still registers its observers and returns its cleanup.
+    try { scanIframes(); } catch { /* initial iframe scan is best-effort */ }
     let iframeObserver: MutationObserver | null = null;
     if (typeof MutationObserver !== 'undefined' && dialogRef.current) {
       iframeObserver = new MutationObserver((mutations) => {
@@ -3744,13 +3756,31 @@ export function useModalFocus(
             // Last resort inside a still-open scope: focus prev ONLY if it
             // is contained in the top scope — an unchecked prev.focus()
             // here escapes the trap to wherever prev lives. Otherwise land
-            // on the first tabbable in the scope.
+            // on the first tabbable in the scope, then (the initial/rescue
+            // paths' fallback) the dialog container itself when
+            // programmatically focusable, else its first -1 descendant —
+            // each verified, so a no-op focus() falls through instead of
+            // stranding focus on <body>.
             const prevInTop = !!prev?.isConnected && prev !== document.body && prev !== document.documentElement
               && composedContains(topDialog, prev);
+            const lastResort: Array<HTMLElement | undefined> = [];
+            if (prevInTop && prev) lastResort.push(prev);
+            try { lastResort.push(tabbableIn(topDialog)[0]); } catch { /* no tabbable */ }
+            try { if (isProgrammaticallyFocusable(topDialog)) lastResort.push(topDialog); } catch { /* not focusable */ }
             try {
-              if (prevInTop && prev) prev.focus();
-              else tabbableIn(topDialog)[0]?.focus();
-            } catch { /* nothing more to land on */ }
+              for (const el of flatElements(topDialog)) {
+                if (el === topDialog) continue;
+                const hel = el as HTMLElement;
+                if (parsedTabIndex(hel) === -1 && isProgrammaticallyFocusable(hel)) { lastResort.push(hel); break; }
+              }
+            } catch { /* no -1 descendant */ }
+            for (const candidate of lastResort) {
+              if (!candidate) continue;
+              try { candidate.focus(); } catch { continue; }
+              try {
+                if (deepActiveElement(document) === candidate || document.activeElement === candidate) break;
+              } catch { /* keep trying */ }
+            }
           }
         } else if (!prevLanded && prev?.isConnected) {
           prev.focus();

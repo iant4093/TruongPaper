@@ -683,12 +683,24 @@ fn wav_decoded_bound(bytes: &[u8]) -> Option<u64> {
                     audio_format = le16(&data[0..2]);
                     channels = u64::from(le16(&data[2..4]));
                     bits_per_sample = u64::from(le16(&data[14..16]));
-                    if channels > 0 && bits_per_sample > 0 {
+                    // A-law/µ-law (tags 6/7): symphonia ignores the
+                    // declared bits-per-sample and always codes one
+                    // byte per sample, so the spec frame is exactly
+                    // 1 byte/channel regardless of the bits field
+                    // (even a lying 16-bit declaration, which would
+                    // otherwise halve the frame count / bound).
+                    let alaw_mulaw = matches!(audio_format, 0x0006 | 0x0007);
+                    if channels > 0 && (bits_per_sample > 0 || alaw_mulaw) {
                         // Coded sample width in whole bytes (a multiple
                         // of 8 for every PCM/float format symphonia
                         // accepts; ceil keeps sub-byte ADPCM honest
                         // below via its block formula instead).
-                        spec_frame_size = channels.saturating_mul(bits_per_sample.div_ceil(8));
+                        let coded_bytes = if alaw_mulaw {
+                            1
+                        } else {
+                            bits_per_sample.div_ceil(8)
+                        };
+                        spec_frame_size = channels.saturating_mul(coded_bytes);
                     }
                 }
             }
@@ -2293,6 +2305,15 @@ fn ogg_any_setup_packet_dangerous(bytes: &[u8], max_alloc: u64) -> bool {
     let mut eos_by_serial: std::collections::HashSet<u32> = std::collections::HashSet::new();
     let mut packet_on_bos_by_serial: std::collections::HashMap<u32, bool> =
         std::collections::HashMap::new();
+    // Serials whose FIRST ident packet on the current BOS page has
+    // been consumed: symphonia consumes exactly one ident (its
+    // `first_packet`) per stream, so a second type-1 packet later on
+    // the SAME BOS page must not re-arm the BOS reset and overwrite
+    // the first ident's verdict. Cleared when a new BOS page for the
+    // serial arrives (a chained stream re-arms exactly once, for its
+    // own first ident).
+    let mut bos_ident_consumed_by_serial: std::collections::HashSet<u32> =
+        std::collections::HashSet::new();
     let mut setup_packets = 0usize;
     while let Some(page) = ogg_next_valid_page_budgeted(bytes, &mut pos, &mut scan_budget) {
         let serial = page.serial;
@@ -2304,6 +2325,10 @@ fn ogg_any_setup_packet_dangerous(bytes: &[u8], max_alloc: u64) -> bool {
             // the ident verdict and seen latch too, before any packet
             // of the new stream is judged.
             partials.remove(&serial);
+            // A new BOS page re-arms the first-ident latch for this
+            // serial (chained stream), wherever the previous stream's
+            // ident consumption stands.
+            bos_ident_consumed_by_serial.remove(&serial);
             if eos_by_serial.remove(&serial) {
                 ident_by_serial.remove(&serial);
                 seen_ident_by_serial.remove(&serial);
@@ -2319,7 +2344,7 @@ fn ogg_any_setup_packet_dangerous(bytes: &[u8], max_alloc: u64) -> bool {
         let mut p = page.body_start;
         for &seg in &bytes[page.seg_start..page.body_start] {
             let seg = seg as usize;
-            if packet.is_empty() && page_is_bos {
+            if packet.is_empty() && page_is_bos && !bos_ident_consumed_by_serial.contains(&serial) {
                 packet_on_bos_by_serial.insert(serial, true);
             }
             packet.extend_from_slice(&bytes[p..p + seg]);
@@ -2345,9 +2370,14 @@ fn ogg_any_setup_packet_dangerous(bytes: &[u8], max_alloc: u64) -> bool {
                     // (chained) stream on this serial, so the previous
                     // stream's ident verdict and seen latch are reset
                     // before recording it — its setup packet must be
-                    // judged against THIS ident.
+                    // judged against THIS ident. It also consumes this
+                    // BOS page's single first-ident slot: a second
+                    // ident packet later on the same page neither
+                    // re-arms this reset nor overwrites the verdict
+                    // (symphonia's per-stream `first_packet`).
                     ident_by_serial.remove(&serial);
                     seen_ident_by_serial.remove(&serial);
+                    bos_ident_consumed_by_serial.insert(serial);
                 }
                 if packet.starts_with(b"\x01vorbis") && seen_ident_by_serial.insert(serial) {
                     // First ident packet for this serial only (see
@@ -5101,6 +5131,31 @@ mod tests {
     fn decoded_bound_estimates_wav_mp3_and_flac_before_decode() {
         // WAV: exact frames (8000) * 8 B/frame.
         assert_eq!(decoded_size_bound(&wav_bytes(8000)), 8000 * 8);
+        // A-law with a lying 16-bit declaration: symphonia codes
+        // 1 byte/sample, so 8000 data bytes at 2 channels are 4000
+        // frames (not 2000 at the declared 2 bytes/sample).
+        for tag in [0x0006u16, 0x0007] {
+            let mut alaw = Vec::new();
+            alaw.extend_from_slice(b"RIFF");
+            alaw.extend((36 + 18 + 2 + 8000u32).to_le_bytes());
+            alaw.extend_from_slice(b"WAVEfmt ");
+            alaw.extend(18u32.to_le_bytes());
+            alaw.extend(tag.to_le_bytes());
+            alaw.extend(2u16.to_le_bytes()); // channels
+            alaw.extend(8000u32.to_le_bytes());
+            alaw.extend(16000u32.to_le_bytes());
+            alaw.extend(2u16.to_le_bytes()); // block align
+            alaw.extend(16u16.to_le_bytes()); // bits (ignored for A/µ-law)
+            alaw.extend(0u16.to_le_bytes()); // extra size
+            alaw.extend_from_slice(b"data");
+            alaw.extend(8000u32.to_le_bytes());
+            alaw.extend_from_slice(&vec![0u8; 8000]);
+            assert_eq!(
+                wav_decoded_bound(&alaw),
+                Some(4000 * DECODED_FRAME_BYTES),
+                "tag {tag:#x} must use 1 byte/sample"
+            );
+        }
         // MP3: MPEG1 Layer III 128 kbps @48 kHz frames are 384 B / 1152
         // samples; 100 frames -> 115200 samples * 8.
         let mut mp3 = Vec::new();
@@ -5990,6 +6045,41 @@ mod tests {
                 vorbis_setup_codebooks_dangerous(&chained, MAX_DECODED_SOUND_BYTES),
                 "chained setup judged against reset ident (bs0=6)"
             );
+            // Two ident packets on ONE BOS page: only the FIRST sets
+            // the ident (symphonia consumes one ident per stream), so
+            // the bs0=8 first ident wins and the rangebits=6 setup
+            // stays clean; the second (bs0=6) ident on the same page
+            // must not overwrite it.
+            {
+                let ident_pkt = |bs0: u8, bs1: u8| {
+                    let mut pkt = b"\x01vorbis".to_vec();
+                    pkt.extend_from_slice(&0u32.to_le_bytes());
+                    pkt.push(2);
+                    pkt.extend_from_slice(&44100u32.to_le_bytes());
+                    pkt.extend_from_slice(&[0u8; 12]);
+                    pkt.push((bs1 << 4) | bs0);
+                    pkt
+                };
+                let payload = [ident_pkt(8, 8).as_slice(), ident_pkt(6, 8).as_slice()].concat();
+                let mut page = b"OggS".to_vec();
+                page.push(0);
+                page.push(2); // BOS, both idents on this one page
+                page.extend_from_slice(&0i64.to_le_bytes());
+                page.extend_from_slice(&1234u32.to_le_bytes());
+                page.extend_from_slice(&0u32.to_le_bytes());
+                page.extend_from_slice(&0u32.to_le_bytes());
+                page.push(2);
+                page.push(29);
+                page.push(29);
+                page.extend_from_slice(&payload);
+                let crc = ogg_page_crc(&page, 0, page.len());
+                page[22..26].copy_from_slice(&crc.to_le_bytes());
+                page.extend_from_slice(&setup_page(6, &[5]));
+                assert!(
+                    !vorbis_setup_codebooks_dangerous(&page, MAX_DECODED_SOUND_BYTES),
+                    "second ident on the same BOS page must not overwrite the first (bs0=8)"
+                );
+            }
         }
         // Mapping/mode index bounds (each differs from clean by one field).
         for (stream, label) in [

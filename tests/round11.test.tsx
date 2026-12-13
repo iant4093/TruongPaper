@@ -169,6 +169,70 @@ describe('PresetBar', () => {
     expect(combo().textContent).not.toContain('Day');
   });
 
+  it('round-38 slice94 #1: same-preset rollback (target===failingId) — clears to placeholder, nonce-REMOUNTS the Dropdown, refocuses the remounted trigger, and allows re-pick', async () => {
+    useAppStore.setState({
+      presetsByWallpaper: { 'workshop:1': [
+        { presetId: 'p1', wallpaperId: 'workshop:1', name: 'Night', properties: {}, adjustments: {} } as never,
+        { presetId: 'p2', wallpaperId: 'workshop:1', name: 'Day', properties: {}, adjustments: {} } as never,
+      ] },
+    });
+    // Night's applies: 1st succeeds (becomes the last-applied target),
+    // 2nd (the re-pick after clearing) FAILS, 3rd (re-pick after the
+    // rollback remount) succeeds.
+    const appliedIds: string[] = [];
+    let nightCalls = 0;
+    invokeMock.mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === 'wallpaper_apply_preset') {
+        const presetId = (args as { presetId: string }).presetId;
+        appliedIds.push(presetId);
+        if (presetId === 'p1') {
+          nightCalls += 1;
+          if (nightCalls === 2) throw new Error('gone again');
+        }
+      }
+      return null;
+    });
+    render(<PresetBar wallpaperId="workshop:1" />);
+    const combo = () => screen.getByRole('combobox', { name: 'Preset' });
+    const choose = async (name: RegExp) => {
+      fireEvent.click(combo());
+      await act(async () => { fireEvent.click(await screen.findByRole('option', { name })); });
+    };
+    // Apply Night successfully: appliedId = p1 (the future rollback target).
+    await choose(/Night/);
+    await waitFor(() => expect(combo().textContent).toContain('Preset: Night'));
+    expect(appliedIds).toEqual(['p1']);
+    // Clear the selection back to the placeholder (appliedId stays p1),
+    // then FOCUS the trigger before the failing re-pick — the rollback
+    // refocus keys off the trigger having held focus.
+    await choose(/Choose a preset/);
+    await waitFor(() => expect(combo().textContent).toContain('Choose a preset'));
+    const triggerBefore = combo() as HTMLElement;
+    await act(async () => { triggerBefore.focus(); });
+    expect(document.activeElement).toBe(triggerBefore);
+    // Re-pick Night: this apply FAILS with target (p1) === failingId (p1).
+    await choose(/Night/);
+    await waitFor(() => expect(useFeedback.getState().toasts.some((t) => t.tone === 'error')).toBe(true));
+    expect(useFeedback.getState().toasts.filter((t) => t.tone === 'error').map((t) => t.message))
+      .toEqual(['Could not apply the preset: gone again']);
+    // target===failing rollback: selection CLEARED to the placeholder
+    // (not left on Night — an unchanged controlled value would suppress
+    // the re-pick), the Dropdown REMOUNTED under its new nonce key
+    // (a fresh trigger DOM node), and focus handed to that remounted
+    // trigger instead of stranding on <body>.
+    await waitFor(() => expect(combo().textContent).toContain('Choose a preset'));
+    expect(combo().textContent).not.toContain('Preset: Night');
+    const triggerAfter = combo() as HTMLElement;
+    expect(triggerAfter).not.toBe(triggerBefore);
+    await waitFor(() => expect(document.activeElement).toBe(triggerAfter));
+    expect(appliedIds).toEqual(['p1', 'p1']);
+    // The remount left the same preset RE-PICKABLE: picking Night again
+    // fires a fresh apply (3rd, succeeds) instead of being suppressed.
+    await choose(/Night/);
+    await waitFor(() => expect(combo().textContent).toContain('Preset: Night'));
+    expect(appliedIds).toEqual(['p1', 'p1', 'p1']);
+  });
+
   it('A→B→C queue: B is selected-not-applied (seq-skipped), C fails → rollback to A (last actually applied)', async () => {
     useAppStore.setState({
       presetsByWallpaper: { 'workshop:1': [
@@ -206,6 +270,15 @@ describe('PresetBar', () => {
     // settle re-enable asserts at the end are only meaningful against
     // this mid-flight baseline.
     expect((screen.getByLabelText('Preset name') as HTMLInputElement).disabled).toBe(true);
+    // Round-38 slice94 #3: the SAVE button is disabled mid-apply WITH A
+    // NAME FILLED — its disabled logic is `!rustTrim(name) ||
+    // controlsDisabled`, so only the filled-name state distinguishes the
+    // controlsDisabled operand: an invalid-name-only mutant (dropping
+    // `|| controlsDisabled`) passes the empty-name mid-flight pins above
+    // but would ENABLE Save here.
+    fireEvent.change(screen.getByLabelText('Preset name'), { target: { value: 'MidFlight94' } });
+    expect((screen.getByLabelText('Preset name') as HTMLInputElement).value).toBe('MidFlight94');
+    expect((screen.getByRole('button', { name: 'Save preset' }) as HTMLButtonElement).disabled).toBe(true);
     // Round-35: the preset COMBO itself stays ENABLED mid-apply (A gated)
     // — selecting B/C to queue behind A is the whole point of the chain
     // below; a combo gated on applyPending would deadlock the queue (the
@@ -238,6 +311,10 @@ describe('PresetBar', () => {
     // leave the name input (and the preset combo) disabled forever.
     await waitFor(() => expect((screen.getByLabelText('Preset name') as HTMLInputElement).disabled).toBe(false));
     expect((combo() as HTMLButtonElement).disabled).toBe(false);
+    // Slice94 #3 settle twin: with the name STILL filled, Save re-enables
+    // on settle — proving the mid-flight disable above was the pending
+    // apply gate, not the filled name.
+    expect((screen.getByRole('button', { name: 'Save preset' }) as HTMLButtonElement).disabled).toBe(false);
   });
 });
 
@@ -280,6 +357,83 @@ describe('Playlist export', () => {
     await waitFor(() => expect(useFeedback.getState().toasts).toEqual(
       expect.arrayContaining([expect.objectContaining({ tone: 'success', message: 'Playlists saved to a file' })]),
     ));
+  });
+
+  it('round-38 slice94 #4a: export REFUSES a non-canonical album slug (typeof string is not enough) — no dialog, no backend write, named error toast', async () => {
+    useAppStore.setState({
+      playlistsLoaded: true, loaded: true, savedAlbumsLoaded: true, presetsLoaded: true,
+      playlists: [playlist as never],
+      presetsByWallpaper: {},
+      // 'Bad Slug!' is a non-empty STRING whose canonical parse is null
+      // (space + '!' fail /^[a-z0-9-]+$/) — a typeof-only export check
+      // would write it and toast success over a file re-import drops.
+      savedAlbums: [
+        { albumSlug: 'Bad Slug!', displayName: 'Bad Album94', albumUrl: '', isEnabled: true, addedAt: 0 } as never,
+      ],
+    });
+    render(<PlaylistsView />);
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Save playlists to a file/ })); });
+    await waitFor(() => expect(useFeedback.getState().toasts.some((t) => t.tone === 'error')).toBe(true));
+    const errorMessages = useFeedback.getState().toasts.filter((t) => t.tone === 'error').map((t) => t.message);
+    expect(errorMessages).toHaveLength(1);
+    expect(errorMessages[0]).toContain('Could not save the playlists');
+    expect(errorMessages[0]).toContain('Album entry #1');
+    expect(errorMessages[0]).toContain('Bad Album94');
+    expect(errorMessages[0]).toContain('is invalid');
+    // Refused BEFORE the save dialog and before any backend export.
+    expect(saveMock).not.toHaveBeenCalled();
+    expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'playlist_export')).toBe(false);
+    // The exporting flag never engaged (validation throws before it), so
+    // the button is live for a corrected retry.
+    expect((screen.getByRole('button', { name: /Save playlists to a file/ }) as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it('round-38 slice94 #4b: export preset matching TRIMS the workshop id — padded playlist item wallpaperId matches the exact presets key', async () => {
+    const referenced = { presetId: 'keep-trim1', wallpaperId: 'workshop:1', name: 'Night', properties: { rain: 1 }, adjustments: {} };
+    const unreferenced = { presetId: 'drop-trim1', wallpaperId: 'workshop:2', name: 'Other', properties: {}, adjustments: {} };
+    useAppStore.setState({
+      playlistsLoaded: true, loaded: true, savedAlbumsLoaded: true, presetsLoaded: true,
+      // Item id PADDED: the referenced set is built with rustTrim, so this
+      // still references workshop:1's presets (an exact-match mutant on
+      // the item side would export zero presets here).
+      playlists: [{ ...playlist, items: [{ kind: 'photo_api_draw' }, { kind: 'workshop', wallpaperId: '  workshop:1  ' }] } as never],
+      presetsByWallpaper: { 'workshop:1': [referenced as never], 'workshop:2': [unreferenced as never] },
+      savedAlbums: [
+        { albumSlug: 'cape-horn-11-7', displayName: 'Cape Horn', albumUrl: '', isEnabled: true, addedAt: 0 } as never,
+      ],
+    });
+    render(<PlaylistsView />);
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Save playlists to a file/ })); });
+    expect(saveMock).toHaveBeenCalledTimes(1);
+    const call = invokeMock.mock.calls.find(([cmd]) => cmd === 'playlist_export');
+    expect(call).toBeTruthy();
+    const exported = JSON.parse((call![1] as { contents: string }).contents);
+    expect(exported.presets).toEqual([referenced]);
+    await waitFor(() => expect(useFeedback.getState().toasts.some((t) => t.tone === 'success' && t.message === 'Playlists saved to a file')).toBe(true));
+  });
+
+  it('round-38 slice94 #4c: export preset matching TRIMS the workshop id — padded presetsByWallpaper KEY matches the exact item id', async () => {
+    const referenced = { presetId: 'keep-trim2', wallpaperId: 'workshop:1', name: 'Night', properties: { rain: 1 }, adjustments: {} };
+    const unreferenced = { presetId: 'drop-trim2', wallpaperId: 'workshop:2', name: 'Other', properties: {}, adjustments: {} };
+    useAppStore.setState({
+      playlistsLoaded: true, loaded: true, savedAlbumsLoaded: true, presetsLoaded: true,
+      playlists: [{ ...playlist, items: [{ kind: 'photo_api_draw' }, { kind: 'workshop', wallpaperId: 'workshop:1' }] } as never],
+      // Key PADDED: the export loop trims each presetsByWallpaper key
+      // before the referenced-set lookup (a key-side exact-match mutant
+      // would export zero presets here).
+      presetsByWallpaper: { '  workshop:1  ': [referenced as never], 'workshop:2': [unreferenced as never] },
+      savedAlbums: [
+        { albumSlug: 'cape-horn-11-7', displayName: 'Cape Horn', albumUrl: '', isEnabled: true, addedAt: 0 } as never,
+      ],
+    });
+    render(<PlaylistsView />);
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Save playlists to a file/ })); });
+    expect(saveMock).toHaveBeenCalledTimes(1);
+    const call = invokeMock.mock.calls.find(([cmd]) => cmd === 'playlist_export');
+    expect(call).toBeTruthy();
+    const exported = JSON.parse((call![1] as { contents: string }).contents);
+    expect(exported.presets).toEqual([referenced]);
+    await waitFor(() => expect(useFeedback.getState().toasts.some((t) => t.tone === 'success' && t.message === 'Playlists saved to a file')).toBe(true));
   });
 
   it('does nothing when the dialog is cancelled', async () => {

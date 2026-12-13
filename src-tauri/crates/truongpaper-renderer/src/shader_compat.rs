@@ -89,6 +89,75 @@ pub(crate) fn strip_braceless_prefix(mut s: &str) -> &str {
     }
 }
 
+/// If `s` (trimmed) starts with a balanced `layout(…)` qualifier,
+/// returns the text after it; otherwise `None`. Declaration scans
+/// that re-read a statement's type/storage token must skip layout
+/// prefixes (`layout(location = 0) in vec4 v;`) instead of reading
+/// `layout` as the token.
+pub(crate) fn skip_layout_prefix(s: &str) -> Option<&str> {
+    let t = s.trim_start();
+    let rest = t.strip_prefix("layout")?;
+    // Word boundary: `layouted` is an identifier, not the qualifier.
+    if rest
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return None;
+    }
+    let after = rest.trim_start();
+    if !after.starts_with('(') {
+        return None;
+    }
+    let open = t.len() - after.len();
+    let close = matching_close_paren(t, open)?;
+    Some(&t[close + 1..])
+}
+
+/// `prefix` with every `location = …` entry removed from its
+/// `layout(…)` qualifiers (other layout entries and all other
+/// qualifiers kept; a layout left empty is dropped). Used when a
+/// grouped declaration carrying `layout(location = N)` is split into
+/// per-declarator lines: only the first line may keep the location,
+/// continuators would duplicate it.
+fn strip_location_layout_prefix(prefix: &str) -> String {
+    let bytes = prefix.as_bytes();
+    let mut out = String::with_capacity(prefix.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let at_word = prefix[i..].starts_with("layout")
+            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'));
+        if at_word {
+            let after_kw = &prefix[i + 6..];
+            let skipped = after_kw.len() - after_kw.trim_start().len();
+            let paren_at = i + 6 + skipped;
+            if prefix[paren_at..].starts_with('(') {
+                if let Some(close) = matching_close_paren(prefix, paren_at) {
+                    let inner = &prefix[paren_at + 1..close];
+                    let kept: Vec<&str> = split_top_level(inner)
+                        .into_iter()
+                        .map(|e| e.trim())
+                        .filter(|e| {
+                            !e.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                                .next()
+                                .is_some_and(|w| w == "location")
+                        })
+                        .collect();
+                    if !kept.is_empty() {
+                        out.push_str(&format!("layout({})", kept.join(", ")));
+                    }
+                    i = close + 1;
+                    continue;
+                }
+            }
+        }
+        let ch_len = prefix[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+        out.push_str(&prefix[i..i + ch_len]);
+        i += ch_len;
+    }
+    out
+}
+
 /// Strips `//` and `/* */` comments (string-aware: comment markers
 /// inside a string literal are data), preserving newlines so line
 /// structure survives. Block-comment bodies collapse to one space so
@@ -346,6 +415,10 @@ pub fn fixup_hlsl_source(body: &str) -> String {
         for segment in joined.split([';', '{', '}']) {
             let mut rest = strip_braceless_prefix(segment).trim();
             loop {
+                if let Some(after) = skip_layout_prefix(rest) {
+                    rest = after.trim_start();
+                    continue;
+                }
                 let first = rest.split_whitespace().next().unwrap_or("");
                 if matches!(
                     first,
@@ -587,6 +660,38 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                 | "uint"
         )
     };
+    // Struct-body spans (`struct S { … }` fields) in the stripped
+    // body: field declarations are not variable declarations, so the
+    // `decl_types` scans below exclude them — a field `float v;`
+    // otherwise conflict-cancelled a real `vec4 v;` variable (and the
+    // struct-scan further below reads the fields separately).
+    let struct_body_ranges: Vec<(usize, usize)> = {
+        let mut ranges = Vec::new();
+        for c in re!(r"\bstruct\s+(\w+)\s*\{").captures_iter(&comment_stripped_body) {
+            let open = c.get(0).map(|m| m.end()).unwrap_or(0).saturating_sub(1);
+            let mut depth = 0i32;
+            let mut close = None;
+            for (i, ch) in comment_stripped_body[open..].char_indices() {
+                match ch {
+                    '{' => depth += 1,
+                    '}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            close = Some(open + i);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(close) = close {
+                ranges.push((open + 1, close));
+            }
+        }
+        ranges
+    };
+    let in_struct_body =
+        |pos: usize, ranges: &[(usize, usize)]| ranges.iter().any(|&(a, b)| pos >= a && pos < b);
     // A name declared with two different conversion families anywhere in
     // the body (shadowing across scopes is common) is ambiguous and
     // dropped entirely, like `vector_widths`: keeping the last-seen type
@@ -600,6 +705,9 @@ pub fn fixup_hlsl_source(body: &str) -> String {
     )
     .captures_iter(&comment_stripped_body)
     {
+        if c.get(2).is_some_and(|m| in_struct_body(m.start(), &struct_body_ranges)) {
+            continue;
+        }
         let (name, conv) = (c[2].to_string(), conv_of_type(&c[1]));
         if decl_type_conflicts.contains(&name) {
             continue;
@@ -626,6 +734,12 @@ pub fn fixup_hlsl_source(body: &str) -> String {
     {
         fn strip_qualifiers<'a>(mut rest: &'a str) -> &'a str {
             loop {
+                // `layout(…)` prefixes (before/between qualifiers) are
+                // storage decoration, never the type token.
+                if let Some(after) = skip_layout_prefix(rest) {
+                    rest = after;
+                    continue;
+                }
                 let trimmed = rest.trim_start();
                 let word_end = trimmed
                     .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
@@ -698,7 +812,17 @@ pub fn fixup_hlsl_source(body: &str) -> String {
         // not masquerade as the declaration's type token.
         let joined: String = comment_stripped_body.clone();
         {
+            let mut seg_offset = 0usize;
             for segment in joined.split([';', '{', '}']) {
+                let seg_start = seg_offset;
+                seg_offset += segment.len() + 1;
+                // Struct-field declarations are not variables (see the
+                // regex scan above): skip segments starting inside a
+                // struct body.
+                let first_pos = seg_start + (segment.len() - segment.trim_start().len());
+                if in_struct_body(first_pos, &struct_body_ranges) {
+                    continue;
+                }
                 let rest = strip_qualifiers(strip_braceless_prefix(segment));
                 let Some((ty, declarators)) = rest.split_once(char::is_whitespace) else {
                     continue;
@@ -733,7 +857,7 @@ pub fn fixup_hlsl_source(body: &str) -> String {
         let bytes = comment_stripped_body.as_bytes();
         let mut i = 0usize;
         while i < bytes.len() {
-            if bytes[i] == b'(' {
+            if bytes[i] == b'(' && !in_struct_body(i, &struct_body_ranges) {
                 if let Some(close) = body_paren_matches.get(i).copied().flatten() {
                     let inner = &comment_stripped_body[i + 1..close];
                     let mut inherited: Option<&str> = None;
@@ -784,12 +908,41 @@ pub fn fixup_hlsl_source(body: &str) -> String {
             i += 1;
         }
     }
+    // Bool conflict cancellation (mirroring `decl_types`): a name that
+    // is also declared with a non-bool family anywhere (shadowing
+    // scopes) is not bool-typed for conversion purposes — cancelled
+    // names stay cancelled even if a later bool declaration agrees
+    // with the first. Matrix declarations (outside `decl_types`)
+    // cancel too; struct fields are excluded (not variables).
+    {
+        bools.retain(|name| {
+            if decl_type_conflicts.contains(name) {
+                return false;
+            }
+            match decl_types.get(name) {
+                None => true,
+                Some(conv) => matches!(*conv, "bvec2" | "bvec3" | "bvec4"),
+            }
+        });
+        for c in re!(r"\bmat[234]\s+(\w+)").captures_iter(&comment_stripped_body) {
+            if c.get(1)
+                .is_some_and(|m| !in_struct_body(m.start(), &struct_body_ranges))
+            {
+                bools.remove(&c[1]);
+            }
+        }
+    }
     // Struct field types and struct-typed variables, for member-access
     // assignment targets (`s.valid = flag`): the field's declared type
     // (`bool`/`int`/`uint`/`float`, recorded from the `struct` definition)
     // decides the conversion, never the base variable's name alone.
     let mut struct_fields: StructFieldTypes = HashMap::new();
     let mut struct_var_types: StructVarTypes = HashMap::new();
+    // Names declared with two different struct types cancel out of
+    // `struct_var_types` entirely (like `decl_types` conflicts):
+    // last-wins converted member accesses in the other scope through
+    // the wrong struct's field types.
+    let mut struct_var_conflicts: HashSet<String> = HashSet::new();
     {
         fn strip_q<'a>(mut rest: &'a str) -> &'a str {
             loop {
@@ -836,6 +989,27 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                 && name
                     .chars()
                     .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+        }
+        fn record_sv(
+            map: &mut StructVarTypes,
+            conflicts: &mut HashSet<String>,
+            name: &str,
+            ty: &str,
+        ) {
+            if conflicts.contains(name) {
+                return;
+            }
+            match map.entry(name.to_string()) {
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(ty.to_string());
+                }
+                std::collections::hash_map::Entry::Occupied(e) => {
+                    if e.get() != ty {
+                        e.remove();
+                        conflicts.insert(name.to_string());
+                    }
+                }
+            }
         }
         let struct_joined: String = comment_stripped_body.clone();
         // Struct definitions: field name -> raw field type.
@@ -917,7 +1091,7 @@ pub fn fixup_hlsl_source(body: &str) -> String {
             for declarator in parts {
                 let name = clean_sv_name(declarator);
                 if is_sv_ident(name) {
-                    struct_var_types.insert(name.to_string(), ty.to_string());
+                    record_sv(&mut struct_var_types, &mut struct_var_conflicts, name, ty);
                 }
             }
         }
@@ -944,8 +1118,12 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                                     if struct_fields.contains_key(sn) {
                                         let name = clean_sv_name(name_tok);
                                         if is_sv_ident(name) {
-                                            struct_var_types
-                                                .insert(name.to_string(), sn.to_string());
+                                            record_sv(
+                                                &mut struct_var_types,
+                                                &mut struct_var_conflicts,
+                                                name,
+                                                sn,
+                                            );
                                         }
                                         inherited = Some(sn.to_string());
                                     }
@@ -954,8 +1132,12 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                                 if let Some(name_tok) = toks.next() {
                                     let name = clean_sv_name(name_tok);
                                     if is_sv_ident(name) && !name_tok.contains('(') {
-                                        struct_var_types
-                                            .insert(name.to_string(), first.to_string());
+                                        record_sv(
+                                            &mut struct_var_types,
+                                            &mut struct_var_conflicts,
+                                            name,
+                                            first,
+                                        );
                                     }
                                     inherited = Some(first.to_string());
                                 }
@@ -964,7 +1146,12 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                             } else if let Some(ty) = &inherited {
                                 let name = clean_sv_name(first);
                                 if is_sv_ident(name) && !first.contains(['(', '.']) {
-                                    struct_var_types.insert(name.to_string(), ty.clone());
+                                    record_sv(
+                                        &mut struct_var_types,
+                                        &mut struct_var_conflicts,
+                                        name,
+                                        ty,
+                                    );
                                 }
                             }
                         }
@@ -2363,7 +2550,7 @@ fn vector_widths(body: &str) -> HashMap<String, usize> {
     // as an ambiguous width, a `/* … */` parameter list) is not code.
     let stripped_body = strip_comments(body);
     let decl = re!(
-        r"(?m)^\s*(?:(?:varying|uniform|in|out|attribute|const|static|flat|smooth|centroid|noperspective|sample)\s+)*(?:(?:highp|mediump|lowp|flat|smooth|centroid|noperspective|sample)\s+)?(vec[234]|[ibu]vec[234]|float[234]?|int|uint|bool|mat[234])\s+(\w+)\s*[;=,]"
+        r"(?m)^\s*(?:(?:layout\s*\([^)]*\)\s*)?(?:varying|uniform|in|out|attribute|const|static|flat|smooth|centroid|noperspective|sample)\s+|layout\s*\([^)]*\)\s+)*(?:(?:highp|mediump|lowp|flat|smooth|centroid|noperspective|sample)\s+)?(vec[234]|[ibu]vec[234]|float[234]?|int|uint|bool|mat[234])\s+(\w+)\s*[;=,]"
     );
     let mut widths: HashMap<String, Option<usize>> = HashMap::new();
     let record = |name: &str, width: usize, widths: &mut HashMap<String, Option<usize>>| {
@@ -2385,7 +2572,7 @@ fn vector_widths(body: &str) -> HashMap<String, usize> {
     }
     // Grouped declarators (`vec2 a = x, b = y;`): record every name, not just the first.
     let grouped = re!(
-        r"(?m)^\s*(?:(?:varying|uniform|in|out|attribute|const|static|flat|smooth|centroid|noperspective|sample)\s+)*(?:(?:highp|mediump|lowp|flat|smooth|centroid|noperspective|sample)\s+)?(vec[234]|[ibu]vec[234]|float[234]?|int|uint|bool)\s+(.+?);\s*(?://.*)?$"
+        r"(?m)^\s*(?:(?:layout\s*\([^)]*\)\s*)?(?:varying|uniform|in|out|attribute|const|static|flat|smooth|centroid|noperspective|sample)\s+|layout\s*\([^)]*\)\s+)*(?:(?:highp|mediump|lowp|flat|smooth|centroid|noperspective|sample)\s+)?(vec[234]|[ibu]vec[234]|float[234]?|int|uint|bool)\s+(.+?);\s*(?://.*)?$"
     );
     for c in grouped.captures_iter(&stripped_body) {
         let width = type_width(&c[1]);
@@ -2465,6 +2652,12 @@ fn vector_widths(body: &str) -> HashMap<String, usize> {
                     }
                 }
                 if stripped_control {
+                    continue;
+                }
+                // `layout(…)` prefixes between qualifiers are skipped
+                // so the type token below is the real type.
+                if let Some(after) = skip_layout_prefix(rest) {
+                    rest = after.trim_start();
                     continue;
                 }
                 let Some(first) = rest.split_whitespace().next() else {
@@ -2585,6 +2778,10 @@ fn vector_widths(body: &str) -> HashMap<String, usize> {
                 }
                 let mut rest = clause;
                 loop {
+                    if let Some(after) = skip_layout_prefix(rest) {
+                        rest = after.trim_start();
+                        continue;
+                    }
                     let mut parts = rest.split_whitespace();
                     let Some(first) = parts.next() else { break };
                     if matches!(
@@ -2743,7 +2940,11 @@ fn vector_widths(body: &str) -> HashMap<String, usize> {
 fn uniform_names(body: &str) -> HashSet<String> {
     let mut names = HashSet::new();
     for line in body.lines() {
-        let trimmed = line.trim();
+        // Skip `layout(…)` prefixes: `layout(...) uniform float x;`
+        // names a uniform like the bare spelling.
+        let trimmed = skip_layout_prefix(line.trim())
+            .unwrap_or_else(|| line.trim())
+            .trim();
         let Some(rest) = trimmed
             .strip_prefix("uniform")
             .filter(|r| r.starts_with(char::is_whitespace))
@@ -2781,6 +2982,10 @@ fn uniform_names(body: &str) -> HashSet<String> {
     for segment in joined.split([';', '{', '}']) {
         let mut rest = strip_braceless_prefix(segment).trim();
         loop {
+            if let Some(after) = skip_layout_prefix(rest) {
+                rest = after.trim_start();
+                continue;
+            }
             let first = rest.split_whitespace().next().unwrap_or("");
             if matches!(first, "highp" | "mediump" | "lowp") && rest.len() > first.len() {
                 rest = rest[first.len()..].trim_start();
@@ -2796,6 +3001,10 @@ fn uniform_names(body: &str) -> HashSet<String> {
         };
         let mut after = after.trim_start();
         loop {
+            if let Some(after_layout) = skip_layout_prefix(after) {
+                after = after_layout.trim_start();
+                continue;
+            }
             let first = after.split_whitespace().next().unwrap_or("");
             if matches!(first, "highp" | "mediump" | "lowp") && after.len() > first.len() {
                 after = after[first.len()..].trim_start();
@@ -9165,8 +9374,11 @@ pub fn localize_fragment_varyings(vert: &str, frag: &str) -> String {
     // HLSL vector spellings (`float4`, `int3`, …) localize like their
     // GLSL counterparts: a `float4` vertex varying against a
     // `float2` fragment declaration is the wider-match case too.
+    // Scalar vertex types are captured too: a scalar vertex varying
+    // against a wider fragment declaration is a narrower-vertex
+    // mismatch that localizes exactly like the wider-vertex case.
     let vert_decl = re!(
-        r"(?m)(?:^|[;{}])\s*(?:(?:highp|mediump|lowp|flat|smooth|centroid|noperspective|sample)\s+|layout\s*\([^)]*\)\s+)*(?:varying|out)(?:\s+(?:(?:highp|mediump|lowp|flat|smooth|centroid|noperspective|sample)|layout\s*\([^)]*\)))*\s+((?:vec|ivec|uvec|bvec|float|int|uint|bool)[234])\s+([^;\n]+);"
+        r"(?m)(?:^|[;{}])\s*(?:(?:highp|mediump|lowp|flat|smooth|centroid|noperspective|sample)\s+|layout\s*\([^)]*\)\s+)*(?:varying|out)(?:\s+(?:(?:highp|mediump|lowp|flat|smooth|centroid|noperspective|sample)|layout\s*\([^)]*\)))*\s+((?:vec|ivec|uvec|bvec|float|int|uint|bool)(?:[234])?)\s+([^;\n]+);"
     );
     // Wrapped grouped declarations (`varying vec2 v_A,\n v_B;`) are
     // joined onto one line first, so the per-line split below sees the
@@ -9479,18 +9691,37 @@ pub fn localize_fragment_varyings(vert: &str, frag: &str) -> String {
             // Passed to a writable (`out`/`inout`) parameter counts as
             // a write too (`tweak(v_TexCoord)`).
             let written = written || written_via_inout(name);
-            let wider_in_vertex = vert_types
-                .get(name)
-                .copied()
-                .filter(|vt| width_of(vt) > width_of(ty) && width_of(ty).is_some());
-            if !written && wider_in_vertex.is_none() {
+            // Any vertex/fragment width mismatch localizes (the link
+            // needs one shared type): wider in vertex truncates via a
+            // swizzle of the fragment width; narrower in vertex widens
+            // via the fragment constructor (`vec2(scalar)`, `vec4(vec2)`).
+            let vert_ty = vert_types.get(name).copied();
+            let wider_in_vertex = vert_ty.filter(
+                |vt| matches!((width_of(vt), width_of(ty)), (Some(vw), Some(fw)) if vw > fw),
+            );
+            let narrower_in_vertex = vert_ty.filter(
+                |vt| matches!((width_of(vt), width_of(ty)), (Some(vw), Some(fw)) if vw < fw),
+            );
+            if !written && wider_in_vertex.is_none() && narrower_in_vertex.is_none() {
                 continue;
             }
             if changes.iter().any(|(n, _, _, _)| n == name) {
                 continue;
             }
-            let input_type = wider_in_vertex.unwrap_or(ty).to_string();
-            let frag_width = wider_in_vertex.map(|_| width_of(ty)).unwrap_or(None);
+            let input_type = wider_in_vertex
+                .or(narrower_in_vertex)
+                .unwrap_or(ty)
+                .to_string();
+            // `Some(0)` is the narrower-vertex sentinel: initialise
+            // through the fragment-type constructor instead of a
+            // swizzle (a scalar has no `.xy` to swizzle).
+            let frag_width = if wider_in_vertex.is_some() {
+                width_of(ty)
+            } else if narrower_in_vertex.is_some() {
+                Some(0)
+            } else {
+                None
+            };
             changes.push((name.to_string(), ty.to_string(), input_type, frag_width));
         }
     }
@@ -9503,6 +9734,7 @@ pub fn localize_fragment_varyings(vert: &str, frag: &str) -> String {
         let local = format!("tp_local_{name}");
         globals.push_str(&format!("{ty} {local};\n"));
         match frag_width {
+            Some(0) => init.push_str(&format!("{local} = {ty}({name}); ")),
             Some(w) => init.push_str(&format!("{local} = {name}.{}; ", &"xyzw"[..*w])),
             None => init.push_str(&format!("{local} = {name}; ")),
         }
@@ -9731,6 +9963,18 @@ pub fn localize_fragment_varyings(vert: &str, frag: &str) -> String {
                 } else {
                     let mut emitted: Vec<String> = Vec::new();
                     let mut group: Vec<&str> = Vec::new();
+                    // Only the first emitted line keeps a
+                    // `layout(location = N)` prefix: continuators would
+                    // duplicate the location (non-location layout
+                    // entries and other qualifiers stay).
+                    let cont_prefix = strip_location_layout_prefix(prefix);
+                    let line_prefix = |emitted: &Vec<String>| -> &str {
+                        if emitted.is_empty() {
+                            prefix
+                        } else {
+                            &cont_prefix
+                        }
+                    };
                     for seg in &segments {
                         let diff_ty = seg_name(seg)
                             .and_then(|n| input_type_of(&n).map(str::to_string))
@@ -9738,17 +9982,19 @@ pub fn localize_fragment_varyings(vert: &str, frag: &str) -> String {
                         match diff_ty {
                             Some(it) => {
                                 if !group.is_empty() {
-                                    emitted
-                                        .push(format!("{prefix}{line_ty} {};", group.join(", ")));
+                                    let pfx = line_prefix(&emitted).to_string();
+                                    emitted.push(format!("{pfx}{line_ty} {};", group.join(", ")));
                                     group.clear();
                                 }
-                                emitted.push(format!("{prefix}{it} {seg};"));
+                                let pfx = line_prefix(&emitted).to_string();
+                                emitted.push(format!("{pfx}{it} {seg};"));
                             }
                             None => group.push(seg),
                         }
                     }
                     if !group.is_empty() {
-                        emitted.push(format!("{prefix}{line_ty} {};", group.join(", ")));
+                        let pfx = line_prefix(&emitted).to_string();
+                        emitted.push(format!("{pfx}{line_ty} {};", group.join(", ")));
                     }
                     emitted.join("\n")
                 };

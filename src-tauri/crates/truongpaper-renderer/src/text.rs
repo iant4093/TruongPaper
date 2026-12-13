@@ -370,12 +370,15 @@ fn glyph_delta_set_work(data: &[u8], glyph_id: u32) -> (u64, Option<(usize, usiz
     (0, None)
 }
 
-/// Number of GPOS pair-adjustment (type 2) subtables plus legacy `kern`
-/// subtables in the primary face: the per-pair `kern` scan work scales
-/// with the subtable count actually walked, not a flat charge. All
-/// offsets are bounds-checked through `sfnt_be_u16/u32` (`None` breaks
-/// the walk), so a crafted directory cannot inflate the count past
-/// what the buffer can describe.
+/// Number of legacy `kern` subtables in the primary face: the
+/// per-pair `kern` scan work scales with the subtable count actually
+/// walked, not a flat charge. GPOS pair-adjustment lookups are NOT
+/// counted: `ab_glyph`'s `kern` scans only the legacy `kern` table,
+/// and a crafted GPOS lookup list (65535 lookups × 65535 subtables)
+/// charged ~6.9e10 of phantom work, saturating the scan budget on the
+/// first pair. All offsets are bounds-checked through
+/// `sfnt_be_u16/u32` (`None` breaks the walk), so a crafted directory
+/// cannot inflate the count past what the buffer can describe.
 fn kern_subtable_count(data: &[u8]) -> u64 {
     let mut total: u64 = 0;
     for base in font_face_bases(data) {
@@ -383,51 +386,16 @@ fn kern_subtable_count(data: &[u8]) -> u64 {
             continue;
         };
         // Last record wins per tag, mirroring ttf-parser's table lookup.
-        let (mut gpos_off, mut kern_off) = (None, None);
+        let mut kern_off = None;
         for rec in 0..num_tables as usize {
             let at = base + 12 + rec * 16;
-            match data.get(at..at + 4) {
-                Some(b"GPOS") => {
-                    gpos_off = sfnt_be_u32(data, at + 8).map(|o| o as usize);
-                }
-                Some(b"kern") => {
-                    kern_off = sfnt_be_u32(data, at + 8).map(|o| o as usize);
-                }
-                _ => {}
+            if data.get(at..at + 4) == Some(b"kern") {
+                kern_off = sfnt_be_u32(data, at + 8).map(|o| o as usize);
             }
         }
         if let Some(off) = kern_off {
             // kern header: version u16, nTables u16.
             total = total.saturating_add(u64::from(sfnt_be_u16(data, off + 2).unwrap_or(0)));
-        }
-        if let Some(off) = gpos_off {
-            // GPOS header: major u16, minor u16, scriptListOffset u16,
-            // featureListOffset u16, lookupListOffset u16 at byte +8.
-            // Walk its type-2 (pair adjustment) lookups.
-            if let Some(list_rel) = sfnt_be_u16(data, off + 8).filter(|v| *v > 0) {
-                let list = off + list_rel as usize;
-                if let Some(count) = sfnt_be_u16(data, list) {
-                    for i in 0..count as usize {
-                        let Some(lrel) = sfnt_be_u16(data, list + 2 + i * 2) else {
-                            break;
-                        };
-                        if lrel == 0 {
-                            continue;
-                        }
-                        let lookup = list + lrel as usize;
-                        let Some(ty) = sfnt_be_u16(data, lookup) else {
-                            break;
-                        };
-                        if ty == 2 {
-                            // Lookup table: type u16, flag u16,
-                            // subTableCount u16 at +4.
-                            total = total.saturating_add(u64::from(
-                                sfnt_be_u16(data, lookup + 4).unwrap_or(0),
-                            ));
-                        }
-                    }
-                }
-            }
         }
         break;
     }
@@ -608,11 +576,14 @@ impl<'a> FontMetrics<'a> {
     }
 
     /// Charges the delta-set evaluation work `h_advance` is about to
-    /// pay for `glyph_id` (regions × axes, cached per delta-set id so
-    /// glyphs sharing a set charge once per instance; static faces
-    /// charge the flat advance cost). Returns nothing: the caller
-    /// re-checks `scan_exhausted` and fails soft to the nominal
-    /// advance instead of paying the evaluation past the cap.
+    /// pay for `glyph_id` (regions × axes: the tuple parse is cached
+    /// per delta-set id, but the phantom-point evaluation itself runs
+    /// per glyph on every `h_advance`, so the work is charged per
+    /// glyph evaluation — glyphs sharing a set do not share the
+    /// charge; static faces charge the flat advance cost). Returns
+    /// nothing: the caller re-checks `scan_exhausted` and fails soft
+    /// to the nominal advance instead of paying the evaluation past
+    /// the cap.
     fn charge_delta_set_work<F: Font>(&self, font: &F, glyph_id: u32) {
         let data = font.font_data();
         if data.is_empty() {
@@ -625,12 +596,10 @@ impl<'a> FontMetrics<'a> {
             return;
         };
         let key = (data.as_ptr() as usize, data.len(), table_off, range_start);
-        let already = self.delta_set_charged.borrow().contains(&key);
-        if already {
-            self.charge_scan(64);
-            return;
-        }
         {
+            // Remember the set was parsed (bounded), but do NOT skip
+            // the charge on later glyphs: each `h_advance` re-evaluates
+            // the set's phantom points for its own glyph.
             let mut charged = self.delta_set_charged.borrow_mut();
             if charged.len() >= MAX_METRICS_GLYPH_CACHE {
                 charged.clear();
@@ -641,8 +610,8 @@ impl<'a> FontMetrics<'a> {
     }
 
     /// Per-pair scan charge for `kern`: a flat base plus a per-subtable
-    /// term from this face's GPOS/kern subtable count (parsed once per
-    /// instance), instead of a flat charge regardless of subtables.
+    /// term from this face's legacy `kern` subtable count (parsed once
+    /// per instance), instead of a flat charge regardless of subtables.
     fn kern_scan_charge(&self) -> u64 {
         if let Some(subs) = self.kern_subtable_cache.get() {
             return 64 + subs.saturating_mul(16);
@@ -791,6 +760,12 @@ fn insert_range_cache<K, T>(
     K: Eq + std::hash::Hash + Clone,
 {
     let bytes = std::mem::size_of_val(value.as_slice()).saturating_add(128);
+    // A single entry larger than the whole aggregate budget is never
+    // retained (checking only the projected total cleared the caches
+    // and then retained the oversized entry anyway, thrashing both).
+    if bytes > MAX_RANGE_CACHE_AGGREGATE_BYTES {
+        return;
+    }
     let over = RANGE_CACHE_AGGREGATE_BYTES
         .with(|c| c.get().saturating_add(bytes) > MAX_RANGE_CACHE_AGGREGATE_BYTES);
     if over {
@@ -798,13 +773,26 @@ fn insert_range_cache<K, T>(
         FACE_KEY_TABLES_CACHE.with(|c| c.borrow_mut().clear());
         RANGE_CACHE_AGGREGATE_BYTES.with(|c| c.set(0));
     }
-    let already_present = cache.with(|c| c.borrow().contains_key(&key));
-    if !already_present {
-        RANGE_CACHE_AGGREGATE_BYTES.with(|c| c.set(c.get().saturating_add(bytes)));
-    }
     cache.with(|c| {
         cache_insert_bounded(&mut c.borrow_mut(), key, value);
     });
+    // Aggregate accounting from the caches' actual contents after the
+    // insert: a bounded-cache eviction (or a same-key replacement)
+    // during insert must not leave phantom bytes in the total.
+    let total = FACE_GVAR_TABLES_CACHE
+        .with(|c| {
+            c.borrow()
+                .values()
+                .map(|v| std::mem::size_of_val(v.as_slice()).saturating_add(128))
+                .fold(0usize, usize::saturating_add)
+        })
+        .saturating_add(FACE_KEY_TABLES_CACHE.with(|c| {
+            c.borrow()
+                .values()
+                .map(|v| std::mem::size_of_val(v.as_slice()).saturating_add(128))
+                .fold(0usize, usize::saturating_add)
+        }));
+    RANGE_CACHE_AGGREGATE_BYTES.with(|c| c.set(total));
 }
 
 /// FNV-1a update over 8-byte chunks (the whole-face contents hash is
@@ -1105,14 +1093,22 @@ fn font_dir_sample_hash(data: &[u8]) -> u64 {
         match sfnt_be_u16(data, base + 4) {
             Some(num_tables) => {
                 fnv1a_update(&mut h, &u64::from(num_tables).to_le_bytes());
+                // Hash EVERY directory record (tag/offset/length), not
+                // just first/last: a middle record changing (a table
+                // moving) previously collided with the sample and the
+                // memoised full hash served stale ranges for the new
+                // buffer at the reused address. Records are 16 bytes
+                // in-memory; hashing them all is bounded integer work,
+                // unlike hashing whole table bodies.
                 let first = base + 12;
-                if let Some(rec) = data.get(first..first + 16) {
-                    fnv1a_update(&mut h, rec);
-                }
-                if num_tables > 1 {
-                    let last = first + (num_tables as usize - 1) * 16;
-                    if let Some(rec) = data.get(last..last + 16) {
-                        fnv1a_update(&mut h, rec);
+                for rec_idx in 0..num_tables as usize {
+                    let at = first + rec_idx * 16;
+                    match data.get(at..at + 16) {
+                        Some(rec) => fnv1a_update(&mut h, rec),
+                        None => {
+                            fnv1a_update(&mut h, &[0xff]);
+                            fnv1a_update(&mut h, &(at as u64).to_le_bytes());
+                        }
                     }
                 }
             }

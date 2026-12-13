@@ -117,6 +117,36 @@ describe('toasts and confirmations', () => {
     ]);
   });
 
+  it('round-38 slice93 #2: Undo-toast EVICTION EXEMPTION — >MAX_TOASTS with Undo oldest: Undo retained (with its action), plain toasts evicted instead', async () => {
+    render(<FeedbackHost />);
+    const undoOldest = vi.fn();
+    // Push SEPARATELY (own act each, as the MAX_VISIBLE leg) so each push's
+    // eviction scan sees the settled store list.
+    act(() => { toast.info('Undo oldest93', undoOldest); });
+    act(() => { toast.success('Plain A93'); });
+    act(() => { toast.success('Plain B93'); });
+    expect(useFeedback.getState().toasts.map((t) => t.message)).toEqual([
+      'Undo oldest93', 'Plain A93', 'Plain B93',
+    ]);
+    // 4th push exceeds MAX_TOASTS (3): the eviction scan must evict the
+    // oldest PLAIN toast (A), never the Undo-bearing oldest entry.
+    act(() => { toast.success('Plain C93'); });
+    expect(useFeedback.getState().toasts.map((t) => t.message)).toEqual([
+      'Undo oldest93', 'Plain B93', 'Plain C93',
+    ]);
+    expect(typeof useFeedback.getState().toasts[0].undo).toBe('function');
+    // 5th push evicts the next plain (B); Undo STILL retained at the head.
+    act(() => { toast.success('Plain D93'); });
+    expect(useFeedback.getState().toasts.map((t) => t.message)).toEqual([
+      'Undo oldest93', 'Plain C93', 'Plain D93',
+    ]);
+    expect(useFeedback.getState().toasts[0].undo).toBe(undoOldest);
+    // And the retained Undo is still operable in the host (its button is
+    // the first visible toast's Undo).
+    const firstToast = document.querySelector('.toast')!;
+    expect(within(firstToast as HTMLElement).getByRole('button', { name: 'Undo' })).toBeTruthy();
+  });
+
   it('round-36 #14: hover / focus PAUSE auto-dismiss — expiry while hovered (then focused) re-arms instead of dismissing; leave/blur lets the re-armed timer fire', async () => {
     vi.useFakeTimers();
     render(<FeedbackHost />);
@@ -124,8 +154,8 @@ describe('toasts and confirmations', () => {
     // t=7999, where the grace chain (4000 + 500k) and a FULL 4000 re-arm
     // (deadline 8000) coincide, so both behaviours passed. Redesigned:
     // expiry at t=4000 while hovered re-arms a 500ms GRACE re-check
-    // (t=4500 -> t=5000 ...). Leave at t=4600 (just AFTER the t=4500
-    // re-check re-armed to t=5000): the toast must linger until the
+    // (t=4500 -> t=5000 ...). Leave AT the t=4500 re-check instant (the
+    // re-check just re-armed to t=5000): the toast must linger until the
     // t=5000 grace deadline — NOT instantly on leave, and NOT until a
     // full-rearm deadline of t=8000. Dismissal at t=5001 (≪8000) is only
     // possible under the grace re-arm.
@@ -139,14 +169,17 @@ describe('toasts and confirmations', () => {
     expect(screen.getByText('Hover held36')).toBeTruthy();
     await act(async () => { await vi.advanceTimersByTimeAsync(500); }); // t=4500 grace re-check (hovered) → re-arm t=5000
     expect(screen.getByText('Hover held36')).toBeTruthy();
-    await act(async () => { await vi.advanceTimersByTimeAsync(100); }); // t=4600
+    // Round-38 #10: leave AT the grace-check instant (t=4500, re-check
+    // just fired and re-armed to t=5000) — dismissal must land at that
+    // grace deadline (t=5001 assert below), well before any full-rearm
+    // deadline (t=8000).
     fireEvent.mouseLeave(hoverEl);
-    await act(async () => { await vi.advanceTimersByTimeAsync(399); }); // t=4999: still lingering to the grace deadline
+    await act(async () => { await vi.advanceTimersByTimeAsync(499); }); // t=4999: still lingering to the grace deadline
     expect(screen.getByText('Hover held36')).toBeTruthy();
     await act(async () => { await vi.advanceTimersByTimeAsync(2); }); // t=5001: grace deadline fires — BEFORE any full-rearm (8000) deadline
     expect(screen.queryByText('Hover held36')).toBeNull();
     // Focus leg (fresh toast; focus inside pauses independently of hover),
-    // same grace-distinct timing: blur at t=+4600 after the +4500 re-check.
+    // same grace-distinct timing: blur at the +4500 re-check instant.
     act(() => { toast.success('Focus held36'); });
     const closeBtn = screen.getByRole('button', { name: 'Dismiss message' });
     await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
@@ -156,9 +189,10 @@ describe('toasts and confirmations', () => {
     expect(screen.getByText('Focus held36')).toBeTruthy();
     await act(async () => { await vi.advanceTimersByTimeAsync(500); }); // +4500 grace re-check (focused) → re-arm +5000
     expect(screen.getByText('Focus held36')).toBeTruthy();
-    await act(async () => { await vi.advanceTimersByTimeAsync(100); }); // +4600
+    // Blur AT the grace-check instant (+4500): dismissal at the +5000
+    // grace deadline, well before a full re-arm (+8000).
     await act(async () => { closeBtn.blur(); });
-    await act(async () => { await vi.advanceTimersByTimeAsync(399); }); // +4999: lingering to the grace deadline
+    await act(async () => { await vi.advanceTimersByTimeAsync(499); }); // +4999: lingering to the grace deadline
     expect(screen.getByText('Focus held36')).toBeTruthy();
     await act(async () => { await vi.advanceTimersByTimeAsync(2); }); // +5001: grace fires, ≪ full-rearm +8000
     expect(screen.queryByText('Focus held36')).toBeNull();
@@ -178,9 +212,8 @@ describe('toasts and confirmations', () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(1000); }); // +4000 expiry, both held → grace re-arm
     expect(screen.getByText('Overlap held37')).toBeTruthy();
     await act(async () => { await vi.advanceTimersByTimeAsync(500); }); // +4500 re-check (both) → re-arm +5000
-    await act(async () => { await vi.advanceTimersByTimeAsync(100); }); // +4600
-    fireEvent.mouseLeave(overlapEl); // hover OFF, focus still ON
-    await act(async () => { await vi.advanceTimersByTimeAsync(401); }); // +5001: +5000 re-check fired FOCUS-ONLY → still paused
+    fireEvent.mouseLeave(overlapEl); // hover OFF at the grace-check instant, focus still ON
+    await act(async () => { await vi.advanceTimersByTimeAsync(501); }); // +5001: +5000 re-check fired FOCUS-ONLY → still paused
     expect(screen.getByText('Overlap held37')).toBeTruthy();
     await act(async () => { await vi.advanceTimersByTimeAsync(99); }); // +5100
     await act(async () => { overlapClose.blur(); }); // focus OFF too — now both released
@@ -188,6 +221,112 @@ describe('toasts and confirmations', () => {
     expect(screen.getByText('Overlap held37')).toBeTruthy();
     await act(async () => { await vi.advanceTimersByTimeAsync(2); }); // +5501: re-check fires unheld → dismissed
     expect(screen.queryByText('Overlap held37')).toBeNull();
+  });
+
+  it('round-38 slice93 #3: stationary-cursor RESAMPLE — mount-under-cursor hover prevents dismiss (toast + banner, no mouseenter); stale hover does not pin forever (toast pointermove resample, banner replacement resample)', async () => {
+    vi.useFakeTimers();
+    // Bounds geometry jsdom lacks: toast/banner rects get a real
+    // 100x50 box at the origin; elementFromPoint returns <body> (an
+    // ANCESTOR of the surfaces — inconclusive), so pointerInsideElement
+    // decides from the tracked point vs those bounds, point (50,25)
+    // inside / (500,500) outside.
+    const realRect = HTMLElement.prototype.getBoundingClientRect;
+    const realElementFromPoint = document.elementFromPoint;
+    const hadOwnElementFromPoint = Object.hasOwn(document, 'elementFromPoint');
+    HTMLElement.prototype.getBoundingClientRect = function (this: HTMLElement) {
+      if (this.classList?.contains('toast') || this.classList?.contains('status-banner')) {
+        return { x: 0, y: 0, left: 0, top: 0, right: 100, bottom: 50, width: 100, height: 50, toJSON: () => ({}) } as DOMRect;
+      }
+      return realRect.call(this);
+    };
+    document.elementFromPoint = (() => document.body) as typeof document.elementFromPoint;
+    const moveWindowPointer = (x: number, y: number) => {
+      window.dispatchEvent(new MouseEvent('mousemove', { clientX: x, clientY: y, bubbles: true }));
+    };
+    try {
+      // Leg A — TOAST mount resample: the cursor is ALREADY over the
+      // toast's spot before it mounts; no mouseenter ever fires. The
+      // mount/entrance-settle resample must mark it hovered so the
+      // t=4000 expiry re-arms grace instead of dismissing it.
+      render(<FeedbackHost />);
+      moveWindowPointer(50, 25);
+      act(() => { toast.success('Stationary toast93'); });
+      const stationaryToast = screen.getByText('Stationary toast93').closest('.toast') as HTMLElement;
+      expect(stationaryToast).toBeTruthy();
+      await act(async () => { await vi.advanceTimersByTimeAsync(140); }); // entrance settle re-sample
+      await act(async () => { await vi.advanceTimersByTimeAsync(3860); }); // t=4000 expiry (hovered) → grace
+      expect(screen.getByText('Stationary toast93')).toBeTruthy();
+      await act(async () => { await vi.advanceTimersByTimeAsync(500); }); // past expiry + grace re-check: STILL held by the stationary cursor
+      expect(screen.getByText('Stationary toast93')).toBeTruthy();
+      await act(async () => { fireEvent.click(within(stationaryToast).getByRole('button', { name: 'Dismiss message' })); });
+      expect(screen.queryByText('Stationary toast93')).toBeNull();
+      expect(useFeedback.getState().toasts).toEqual([]);
+      // Leg B — TOAST pointermove resample clears STALE hover: mouseEnter
+      // marks hovered, then the cursor moves AWAY with NO mouseLeave.
+      // The document pointermove handler re-samples against the live
+      // point (outside) and clears the record, so the t=4000 expiry
+      // DISMISSES instead of pinning forever on the stale mouseEnter.
+      act(() => { toast.success('Stale hover toast93'); });
+      const staleToast = screen.getByText('Stale hover toast93').closest('.toast') as HTMLElement;
+      fireEvent.mouseEnter(staleToast);
+      moveWindowPointer(500, 500);
+      await act(async () => {
+        document.dispatchEvent(new MouseEvent('pointermove', { clientX: 500, clientY: 500, bubbles: true }));
+      });
+      await act(async () => { await vi.advanceTimersByTimeAsync(3999); });
+      expect(screen.getByText('Stale hover toast93')).toBeTruthy();
+      await act(async () => { await vi.advanceTimersByTimeAsync(2); }); // expiry dismisses: stale hover did not pin
+      expect(screen.queryByText('Stale hover toast93')).toBeNull();
+      expect(useFeedback.getState().toasts).toEqual([]);
+      // Leg C — BANNER mount resample: cursor stationary over the slot
+      // before the banner mounts, no mouseenter; expiry at STATUS_MS
+      // re-arms grace instead of dismissing the hovered banner.
+      cleanup();
+      render(<StatusBanner />);
+      moveWindowPointer(50, 25);
+      act(() => { toast.success('Stationary banner93'); });
+      const bannerEl = () => document.querySelector('.status-banner');
+      expect(bannerEl()?.textContent).toContain('Stationary banner93');
+      await act(async () => { await vi.advanceTimersByTimeAsync(140); }); // entrance settle re-sample
+      await act(async () => { await vi.advanceTimersByTimeAsync(2359); }); // 2499
+      expect(bannerEl()?.textContent).toContain('Stationary banner93');
+      await act(async () => { await vi.advanceTimersByTimeAsync(2); }); // 2501: expiry passed while stationary-hovered → grace
+      expect(bannerEl()?.textContent).toContain('Stationary banner93');
+      await act(async () => { await vi.advanceTimersByTimeAsync(500); }); // 3001: grace re-check still hovered
+      expect(bannerEl()?.textContent).toContain('Stationary banner93');
+      const stationaryBannerId = useFeedback.getState().toasts[0].id;
+      await act(async () => { useFeedback.getState().dismiss(stationaryBannerId); });
+      expect(bannerEl()).toBeNull();
+      expect(useFeedback.getState().toasts).toEqual([]);
+      // Leg D — BANNER replacement resample clears STALE hover: banner1
+      // was mouseEntered (inside-record true), the cursor moved outside,
+      // then a successor banner REPLACES it (banner1 unmounts — its
+      // mouseLeave never fires, leaving the stale record). The successor's
+      // mount resample must validate the record against the live point
+      // (outside) and clear it, so the successor expires on schedule.
+      moveWindowPointer(50, 25);
+      act(() => { toast.success('Banner first93'); });
+      fireEvent.mouseEnter(bannerEl()!);
+      moveWindowPointer(500, 500); // cursor outside now; NO mouseLeave fired
+      const firstBannerId = useFeedback.getState().toasts[0].id;
+      act(() => { toast.success('Banner second93'); });
+      expect(bannerEl()?.textContent).toContain('Banner second93');
+      const secondBannerId = useFeedback.getState().toasts.find((t) => t.message === 'Banner second93')!.id;
+      await act(async () => { await vi.advanceTimersByTimeAsync(2499); });
+      expect(bannerEl()?.textContent).toContain('Banner second93');
+      await act(async () => { await vi.advanceTimersByTimeAsync(2); }); // STATUS_MS expiry dismisses the successor (no forever pin)
+      expect(bannerEl()).toBeNull();
+      expect(useFeedback.getState().toasts.map((t) => t.id)).not.toContain(secondBannerId);
+      await act(async () => { useFeedback.getState().dismiss(firstBannerId); });
+      expect(useFeedback.getState().toasts).toEqual([]);
+    } finally {
+      HTMLElement.prototype.getBoundingClientRect = realRect;
+      if (hadOwnElementFromPoint) {
+        document.elementFromPoint = realElementFromPoint;
+      } else {
+        delete (document as unknown as Record<string, unknown>).elementFromPoint;
+      }
+    }
   });
 
   it('round-36 #15: Dismiss-message close button removes THIS toast from host AND store (by id)', async () => {
@@ -241,6 +380,7 @@ describe('toasts and confirmations', () => {
       .mockResolvedValue(undefined);
     render(<FeedbackHost />);
     act(() => { toast.info('Deleted held', undo); });
+    const heldToastId = useFeedback.getState().toasts[0].id;
     // Click Undo and keep its flight pending far past the 4000ms
     // auto-dismiss boundary: the toast must SURVIVE (timer paused while
     // undoing) — a timer that kept running would take it mid-flight.
@@ -266,6 +406,63 @@ describe('toasts and confirmations', () => {
     expect(undo).toHaveBeenCalledTimes(2);
     await act(async () => {});
     expect(screen.queryByText('Deleted held')).toBeNull();
+    // Round-38 slice93 #6 (store-dismiss pin): the successful retry
+    // DISMISSED the original toast in the STORE (by id), not merely in
+    // the host queue — the Undo-failed error toast legitimately remains.
+    expect(useFeedback.getState().toasts.map((t) => t.id)).not.toContain(heldToastId);
+    expect(useFeedback.getState().toasts.map((t) => t.message).join(' ')).toContain('Undo failed');
+  });
+
+  it('round-38 slice93 #5: Undo FOCUSED failure refocus — focus Undo before click; failure (disable drops focus) rAF-refocuses the re-enabled Undo for keyboard retry', async () => {
+    const undo = vi.fn(async () => { throw new Error('focused undo exploded'); });
+    render(<FeedbackHost />);
+    act(() => { toast.info('Deleted focused93', undo); });
+    const undoButton = screen.getByRole('button', { name: 'Undo' }) as HTMLButtonElement;
+    // Focus Undo BEFORE the click (the keyboard path): the failure path's
+    // rAF recapture keys off hadFocus at click time.
+    await act(async () => { undoButton.focus(); });
+    expect(document.activeElement).toBe(undoButton);
+    await act(async () => { fireEvent.click(undoButton); });
+    await act(async () => {});
+    expect(undo).toHaveBeenCalledTimes(1);
+    // Failure kept the toast and re-enabled Undo…
+    expect(screen.getByText('Deleted focused93')).toBeTruthy();
+    const retryButton = screen.getByRole('button', { name: 'Undo' }) as HTMLButtonElement;
+    expect(retryButton.disabled).toBe(false);
+    // …and the rAF recapture handed focus BACK to the (same, reconnected)
+    // Undo button — not stranded on <body>. (Wait briefly for the frame;
+    // a missing recapture leaves activeElement on <body> and fails here.)
+    await vi.waitFor(() => expect(document.activeElement).toBe(retryButton));
+  });
+
+  it('round-38 slice93 #6: post-failure timer RE-ARM — a failed Undo re-arms the toast auto-dismiss (fake-time boundary), while the Undo-failed error toast runs its own longer timer', async () => {
+    vi.useFakeTimers();
+    const undo = vi.fn(async () => { throw new Error('rearm undo exploded'); });
+    render(<FeedbackHost />);
+    act(() => { toast.info('Deleted rearm93', undo); });
+    const toastId = useFeedback.getState().toasts[0].id;
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Undo' })); });
+    await act(async () => {});
+    expect(undo).toHaveBeenCalledTimes(1);
+    expect(screen.getByText('Deleted rearm93')).toBeTruthy(); // kept for retry
+    expect(useFeedback.getState().toasts.map((t) => t.id)).toContain(toastId);
+    // Failure settled at t≈0: the re-armed TOAST_MS timer runs from the
+    // FAILURE (undoing flipped false re-arms the effect), not from the
+    // original mount. 3999ms after failure the original still shows…
+    await act(async () => { await vi.advanceTimersByTimeAsync(3999); });
+    expect(screen.getByText('Deleted rearm93')).toBeTruthy();
+    // …and at +4001 it auto-dismisses WITHOUT any retry click — while the
+    // Undo-failed error toast (8000ms from failure) still stands.
+    await act(async () => { await vi.advanceTimersByTimeAsync(2); });
+    expect(screen.queryByText('Deleted rearm93')).toBeNull();
+    expect(useFeedback.getState().toasts.map((t) => t.id)).not.toContain(toastId);
+    expect(screen.getByText(/Undo failed/)).toBeTruthy();
+    // Error twin boundary: still there at +7999, gone at +8001; store empty.
+    await act(async () => { await vi.advanceTimersByTimeAsync(3998); }); // +7999
+    expect(screen.getByText(/Undo failed/)).toBeTruthy();
+    await act(async () => { await vi.advanceTimersByTimeAsync(2); }); // +8001
+    expect(screen.queryByText(/Undo failed/)).toBeNull();
+    expect(useFeedback.getState().toasts).toEqual([]);
   });
 
   it('round-29 #5: Undo async double-click — second click while pending does not re-run; button disabled while undoing', async () => {
@@ -281,6 +478,9 @@ describe('toasts and confirmations', () => {
     // flips to Undoing…) — a second activation must not re-run it.
     const pendingButton = screen.getByRole('button', { name: 'Undoing…' }) as HTMLButtonElement;
     expect(pendingButton.disabled).toBe(true);
+    // Round-38 slice93 #7: the CLOSE button is disabled too while the
+    // undo flight is pending (dismissing mid-flight would orphan it).
+    expect((screen.getByRole('button', { name: 'Dismiss message' }) as HTMLButtonElement).disabled).toBe(true);
     await act(async () => { fireEvent.click(pendingButton); });
     expect(undo).toHaveBeenCalledTimes(1);
     expect(screen.getByText('Deleted pending')).toBeTruthy(); // toast held during flight
@@ -3065,13 +3265,29 @@ describe('status banner and photo timer', () => {
     // a banner that fell back to the newest remaining toast would
     // resurrect it here.
     const savedId = useFeedback.getState().toasts.find((t) => t.message === 'Saved')!.id;
+    const firstId = useFeedback.getState().toasts.find((t) => t.message === 'First')!.id;
     const closeBtn = banner!.querySelector('.status-banner-close') as HTMLButtonElement;
     expect(closeBtn).toBeTruthy();
     await act(async () => { fireEvent.click(closeBtn); });
     expect(useFeedback.getState().toasts.map((t) => t.message)).toEqual(['First']); // Saved dismissed in the store
+    // Round-38 slice93 #8: store-based dismiss pin (replacing the old
+    // tautological savedId>0 assert): Saved's ID is gone, First's ID is
+    // the sole remaining entry.
+    expect(useFeedback.getState().toasts.map((t) => t.id)).toEqual([firstId]);
+    expect(useFeedback.getState().toasts.map((t) => t.id)).not.toContain(savedId);
     expect(document.querySelector('.app-sidebar .status-banner')).toBeNull(); // …but First does NOT resurrect
-    expect(document.querySelector('.app-sidebar .status-banner-slot')?.textContent ?? '').not.toContain('First');
-    expect(savedId).toBeGreaterThan(0);
+    // Non-vacuous post-dismiss structure: the sidebar + banner SLOT are
+    // still mounted (the old `slot?.textContent ?? ''` passed vacuously
+    // on a missing slot), the slot is inside the sidebar with its
+    // aria-live mount, and it holds NO banner element.
+    const sidebar = document.querySelector('.app-sidebar');
+    expect(sidebar).toBeTruthy();
+    const slot = sidebar!.querySelector('.status-banner-slot');
+    expect(slot).toBeTruthy();
+    expect(slot!.getAttribute('aria-live')).toBe('polite');
+    expect(slot!.querySelector('.status-banner')).toBeNull();
+    expect(slot!.textContent ?? '').not.toContain('First');
+    expect(sidebar!.querySelector('[aria-label="Studio views"]')).toBeTruthy();
   });
 
   it('round-36 #18: StatusBanner durations — plain 2500ms / error 8000ms / undo 4000ms (fake-timer boundary pins)', async () => {
@@ -3112,9 +3328,9 @@ describe('status banner and photo timer', () => {
     render(<StatusBanner />);
     const bannerEl = () => document.querySelector('.status-banner') as HTMLElement | null;
     // Hover leg (plain banner, STATUS_MS 2500, grace 500 — grace-distinct
-    // timing as in the toast leg: leave just after a grace re-check
-    // re-arms, dismissal lands at the next grace deadline ≪ the
-    // full-rearm deadline of 5000).
+    // timing as in the toast leg: leave AT a grace re-check instant,
+    // dismissal lands at the next grace deadline ≪ the full-rearm
+    // deadline of 5000).
     act(() => { toast.success('Banner hover37'); });
     expect(bannerEl()?.textContent).toContain('Banner hover37');
     await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
@@ -3122,9 +3338,8 @@ describe('status banner and photo timer', () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(1500); }); // 2500 expiry while hovered → grace re-arm (3000)
     expect(bannerEl()?.textContent).toContain('Banner hover37');
     await act(async () => { await vi.advanceTimersByTimeAsync(500); }); // 3000 grace re-check (hovered) → re-arm 3500
-    await act(async () => { await vi.advanceTimersByTimeAsync(100); }); // 3100
-    fireEvent.mouseLeave(bannerEl()!);
-    await act(async () => { await vi.advanceTimersByTimeAsync(399); }); // 3499: lingering to the grace deadline
+    fireEvent.mouseLeave(bannerEl()!); // leave AT the grace-check instant (3000)
+    await act(async () => { await vi.advanceTimersByTimeAsync(499); }); // 3499: lingering to the grace deadline
     expect(bannerEl()?.textContent).toContain('Banner hover37');
     await act(async () => { await vi.advanceTimersByTimeAsync(2); }); // 3501: grace fires — BEFORE a full 2500 re-arm (5000)
     expect(bannerEl()).toBeNull();
@@ -3139,11 +3354,139 @@ describe('status banner and photo timer', () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(1500); }); // expiry while focused → grace re-arm
     expect(bannerEl()?.textContent).toContain('Banner focus37');
     await act(async () => { await vi.advanceTimersByTimeAsync(500); }); // grace re-check (focused) → re-arm
-    await act(async () => { await vi.advanceTimersByTimeAsync(100); });
-    await act(async () => { closeBtn.blur(); });
-    await act(async () => { await vi.advanceTimersByTimeAsync(399); }); // lingering to the grace deadline
+    await act(async () => { closeBtn.blur(); }); // blur AT the grace-check instant
+    await act(async () => { await vi.advanceTimersByTimeAsync(499); }); // lingering to the grace deadline
     expect(bannerEl()?.textContent).toContain('Banner focus37');
     await act(async () => { await vi.advanceTimersByTimeAsync(2); }); // grace fires ≪ full re-arm
+    expect(bannerEl()).toBeNull();
+    expect(useFeedback.getState().toasts).toEqual([]);
+  });
+
+  it('round-38 slice93 #1: StatusBanner Undo DIRECT clicks — success dismisses banner+store; failure keeps the undo toast (error banner supersedes, dismissing it resurfaces Undo) + retry succeeds; pending double-click single-runs', async () => {
+    render(<StatusBanner />);
+    const bannerEl = () => document.querySelector('.status-banner') as HTMLElement | null;
+    const undoBtn = () => document.querySelector('.status-banner-undo') as HTMLButtonElement | null;
+    const closeBtn = () => document.querySelector('.status-banner-close') as HTMLButtonElement | null;
+    // Success leg: direct Undo click runs once and dismisses BOTH the
+    // banner and its store entry (by id).
+    const successUndo = vi.fn(async () => {});
+    act(() => { toast.info('Banner undo success93', successUndo); });
+    const successId = useFeedback.getState().toasts[0].id;
+    expect(bannerEl()?.textContent).toContain('Banner undo success93');
+    await act(async () => { fireEvent.click(undoBtn()!); });
+    await act(async () => {});
+    expect(successUndo).toHaveBeenCalledTimes(1);
+    expect(bannerEl()).toBeNull();
+    expect(useFeedback.getState().toasts.map((t) => t.id)).not.toContain(successId);
+    expect(useFeedback.getState().toasts).toEqual([]);
+    // Failure leg: Undo is FOCUSED before the click; the flight rejects —
+    // the undo toast is KEPT in the store (retryable) behind the
+    // Undo-failed error banner, focus lands on the successor banner's
+    // Close, dismissing that error resurfaces the Undo banner, and the
+    // retry succeeds (dismissing banner+store).
+    let rejectUndo!: (err: Error) => void;
+    const undoGate = new Promise<void>((_resolve, reject) => { rejectUndo = reject; });
+    const flakyUndo = vi.fn()
+      .mockImplementationOnce(() => undoGate)
+      .mockResolvedValue(undefined);
+    act(() => { toast.info('Banner undo failure93', flakyUndo); });
+    const failureId = useFeedback.getState().toasts[0].id;
+    expect(bannerEl()?.textContent).toContain('Banner undo failure93');
+    await act(async () => { undoBtn()!.focus(); });
+    expect(document.activeElement).toBe(undoBtn());
+    await act(async () => { fireEvent.click(undoBtn()!); });
+    expect(flakyUndo).toHaveBeenCalledTimes(1);
+    await act(async () => { rejectUndo(new Error('banner undo exploded')); });
+    await act(async () => {});
+    // Kept (not dismissed on failure) + error banner supersedes.
+    expect(useFeedback.getState().toasts.map((t) => t.id)).toContain(failureId);
+    expect(bannerEl()?.textContent).toContain('Undo failed');
+    expect(bannerEl()?.textContent).toContain('banner undo exploded');
+    // Focused-failure recapture: focus lands on the successor banner's
+    // Close (the focused Undo unmounted under supersession).
+    await vi.waitFor(() => expect(document.activeElement).toBe(closeBtn()));
+    // Dismiss the error banner → the kept Undo toast resurfaces.
+    await act(async () => { fireEvent.click(closeBtn()!); });
+    expect(bannerEl()?.textContent).toContain('Banner undo failure93');
+    expect(useFeedback.getState().toasts.map((t) => t.id)).toEqual([failureId]);
+    const retryBtn = undoBtn()!;
+    expect(retryBtn.disabled).toBe(false);
+    await act(async () => { fireEvent.click(retryBtn); });
+    await act(async () => {});
+    expect(flakyUndo).toHaveBeenCalledTimes(2);
+    expect(bannerEl()).toBeNull();
+    expect(useFeedback.getState().toasts).toEqual([]);
+    // Pending leg: double-click while the flight is pending single-runs;
+    // Undo AND Close are disabled mid-flight (slice93 #7 banner half).
+    let releaseUndo!: () => void;
+    const pendingGate = new Promise<void>((resolve) => { releaseUndo = resolve; });
+    const pendingUndo = vi.fn(() => pendingGate);
+    act(() => { toast.info('Banner undo pending93', pendingUndo); });
+    const pendingId = useFeedback.getState().toasts[0].id;
+    expect(bannerEl()?.textContent).toContain('Banner undo pending93');
+    await act(async () => { fireEvent.click(undoBtn()!); });
+    expect(pendingUndo).toHaveBeenCalledTimes(1);
+    const pendingBtn = undoBtn()!;
+    expect(pendingBtn.textContent).toContain('Undoing…');
+    expect(pendingBtn.disabled).toBe(true);
+    expect(closeBtn()!.disabled).toBe(true);
+    await act(async () => { fireEvent.click(pendingBtn); });
+    await act(async () => {});
+    expect(pendingUndo).toHaveBeenCalledTimes(1); // second click did not re-run
+    expect(bannerEl()?.textContent).toContain('Banner undo pending93'); // held during flight
+    await act(async () => { releaseUndo(); });
+    await act(async () => {});
+    expect(pendingUndo).toHaveBeenCalledTimes(1);
+    expect(bannerEl()).toBeNull();
+    expect(useFeedback.getState().toasts.map((t) => t.id)).not.toContain(pendingId);
+    expect(useFeedback.getState().toasts).toEqual([]);
+  });
+
+  it('round-38 slice93 #4: StatusBanner OVERLAP twin — blur while HOVERED stays paused, mouseLeave while FOCUSED stays paused (independent pause refs, grace-chain timing)', async () => {
+    vi.useFakeTimers();
+    render(<StatusBanner />);
+    const bannerEl = () => document.querySelector('.status-banner') as HTMLElement | null;
+    // Leg A — blur while hovered: focus releases first, hover alone must
+    // keep the banner paused through the next grace re-check; only the
+    // later mouseLeave releases it (dismissed at the following re-check).
+    act(() => { toast.success('Banner overlap A93'); });
+    const closeA = document.querySelector('.status-banner-close') as HTMLButtonElement;
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    fireEvent.mouseEnter(bannerEl()!);
+    await act(async () => { closeA.focus(); });
+    expect(document.activeElement).toBe(closeA);
+    await act(async () => { await vi.advanceTimersByTimeAsync(1500); }); // 2500 expiry, both held → grace (3000)
+    expect(bannerEl()?.textContent).toContain('Banner overlap A93');
+    await act(async () => { await vi.advanceTimersByTimeAsync(500); }); // 3000 re-check (both) → re-arm 3500
+    await act(async () => { closeA.blur(); }); // focus OFF, hover still ON
+    await act(async () => { await vi.advanceTimersByTimeAsync(501); }); // 3501: re-check fired HOVER-ONLY → still paused
+    expect(bannerEl()?.textContent).toContain('Banner overlap A93');
+    await act(async () => { await vi.advanceTimersByTimeAsync(99); }); // 3600
+    fireEvent.mouseLeave(bannerEl()!); // hover OFF too
+    await act(async () => { await vi.advanceTimersByTimeAsync(399); }); // 3999: lingering to the 4000 re-check
+    expect(bannerEl()?.textContent).toContain('Banner overlap A93');
+    await act(async () => { await vi.advanceTimersByTimeAsync(2); }); // 4001: dismissed
+    expect(bannerEl()).toBeNull();
+    expect(useFeedback.getState().toasts).toEqual([]);
+    // Leg B — mouseLeave while focused (banner twin of the toast
+    // overlap leg): hover releases first, focus alone keeps it paused.
+    act(() => { toast.success('Banner overlap B93'); });
+    const closeB = document.querySelector('.status-banner-close') as HTMLButtonElement;
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    fireEvent.mouseEnter(bannerEl()!);
+    await act(async () => { closeB.focus(); });
+    expect(document.activeElement).toBe(closeB);
+    await act(async () => { await vi.advanceTimersByTimeAsync(1500); }); // expiry, both held → grace
+    expect(bannerEl()?.textContent).toContain('Banner overlap B93');
+    await act(async () => { await vi.advanceTimersByTimeAsync(500); }); // re-check (both) → re-arm
+    fireEvent.mouseLeave(bannerEl()!); // hover OFF, focus still ON
+    await act(async () => { await vi.advanceTimersByTimeAsync(501); }); // re-check fired FOCUS-ONLY → still paused
+    expect(bannerEl()?.textContent).toContain('Banner overlap B93');
+    await act(async () => { await vi.advanceTimersByTimeAsync(99); });
+    await act(async () => { closeB.blur(); }); // focus OFF too
+    await act(async () => { await vi.advanceTimersByTimeAsync(399); }); // lingering to the next re-check
+    expect(bannerEl()?.textContent).toContain('Banner overlap B93');
+    await act(async () => { await vi.advanceTimersByTimeAsync(2); }); // dismissed
     expect(bannerEl()).toBeNull();
     expect(useFeedback.getState().toasts).toEqual([]);
   });

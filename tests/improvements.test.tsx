@@ -62,7 +62,9 @@ afterEach(async () => {
   // status included above) and feedback toasts — both are module state
   // surviving cleanup()/Zustand reset across tests in this file.
   setSettingsBusy({ ...initialSettingsBusy });
-  useFeedback.setState({ toasts: [] });
+  // Round-38 #14: clear confirm + confirmQueue too — a queued confirm must
+  // not leak into the next test (orphan-promote).
+  useFeedback.setState({ toasts: [], confirm: null, confirmQueue: [] });
   useAppStore.setState(initial, true);
   // Restore the shared mock backend, not just Zustand state (see above).
   // Each op is guarded INDIVIDUALLY: one rejected restore must neither
@@ -544,6 +546,9 @@ describe('settings and displays additions', () => {
       const loginToggle = screen.getByRole('checkbox', { name: 'Launch TruongPaper at login' }) as HTMLInputElement;
       expect(loginToggle.disabled).toBe(true);
       expect((screen.getByRole('button', { name: /Save backup/ }) as HTMLButtonElement).disabled).toBe(true);
+      // Round-38 #15: the Restore button is gated by savingCount too (the
+      // Save-backup pin above alone let a dropped Restore gate pass).
+      expect((screen.getByRole('button', { name: /Restore from backup/ }) as HTMLButtonElement).disabled).toBe(true);
       // A hotkey-save attempt mid-flight is refused: no second settings_update.
       const updatesMidSave = updates();
       await act(async () => { fireEvent.click(saveBtn()); });
@@ -556,6 +561,7 @@ describe('settings and displays additions', () => {
       await vi.waitFor(() => expect(useAppStore.getState().settings!.pauseOnFullscreen).toBe(!before));
       await vi.waitFor(() => expect(next.disabled).toBe(false));
       expect(saveBtn().disabled).toBe(false); // dirty again → enabled (draft survived)
+      expect((screen.getByRole('button', { name: /Restore from backup/ }) as HTMLButtonElement).disabled).toBe(false);
       expect(loginToggle.disabled).toBe(false);
     } finally {
       invokeSpy.mockRestore();

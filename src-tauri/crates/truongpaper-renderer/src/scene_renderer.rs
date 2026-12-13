@@ -828,7 +828,12 @@ pub fn pack_uniform_block_into(
     floats: &mut Vec<f32>,
 ) {
     buf.clear();
-    buf.resize(size.max(16), 0);
+    // CPU scratch guard: a reflected block size past the sane scene
+    // budget must not allocate/retain an unbounded Vec here (passes
+    // are rejected at build time against the device limit; this caps
+    // direct callers too — field writes past the buffer are dropped
+    // by `put_bytes` bounds checks).
+    buf.resize(size.max(16).min(MAX_SCENE_UNIFORM_BLOCK_SIZE), 0);
     for field in fields {
         let base = field.name.split('[').next().unwrap_or(&field.name).trim();
         let array_len = field
@@ -1269,6 +1274,11 @@ struct SimpleDraw {
     bind_group: wgpu::BindGroup,
 }
 
+/// Sane per-pass uniform-block budget (bytes): a reflected block past
+/// the device's `max_uniform_buffer_binding_size` (or past this budget)
+/// is rejected before any GPU/CPU allocation for it.
+const MAX_SCENE_UNIFORM_BLOCK_SIZE: usize = 1 << 20;
+
 /// Scratch buffers and the last uploaded bytes of one pass's uniform block.
 #[derive(Default)]
 struct UniformUpload {
@@ -1596,6 +1606,11 @@ struct GpuEffectLayer {
     /// Composition layers with child layers: the children render into this group target
     /// (layer-local space) instead of the scene, and it is the layer's base image.
     group: Option<GpuGroup>,
+    /// Precomputed at load (after groups are built): any descendant
+    /// member binds `_rt_FullFrameBuffer`, samples the scene, or is a
+    /// full-frame particle set — the group-entry scene snapshot must
+    /// be refreshed before this layer draws.
+    members_need_full_frame: bool,
     /// Layer size the plan FBOs/quads were baked at (mirrors
     /// `plan.width`/`plan.height`): compared per frame against the live
     /// `transform.size` so a size change rebuilds them instead of being
@@ -1804,6 +1819,13 @@ pub struct SceneRenderer {
     /// Composition layer whose group each layer draws into (`None` = the scene).
     group_owner: Vec<Option<usize>>,
     layer_outputs: HashMap<i32, GpuTarget>,
+    /// Scaled layer-output copy draws keyed by (layer index, layer id,
+    /// source size, output size): rebuilt on load/resize instead of
+    /// allocating a fresh uniform buffer + bind group per frame.
+    /// Interior mutability: the render paths keep `&self` receivers.
+    scaled_copy_draws: std::cell::RefCell<
+        HashMap<(usize, RenderTargetId, (u32, u32), (u32, u32)), std::sync::Arc<SimpleDraw>>,
+    >,
     bloom: Option<GpuBloom>,
     blit: SimpleDraw,
     model3d: Option<ModelResources>,
@@ -4202,6 +4224,7 @@ impl SceneRenderer {
             layers: Vec::new(),
             group_owner: Vec::new(),
             layer_outputs: HashMap::new(),
+            scaled_copy_draws: std::cell::RefCell::new(HashMap::new()),
             bloom: None,
             model3d: None,
             last_pointer: Vec2::splat(0.5),
@@ -4269,6 +4292,31 @@ impl SceneRenderer {
             &self.clamp_sampler,
             SimpleUniforms::new(Mat4::IDENTITY, Vec4::ONE),
         )
+    }
+
+    /// Cached scaled-copy draw for a layer-output copy (see
+    /// `scaled_copy_draws`): the same (layer, sizes) pair reuses its
+    /// uniform buffer + bind group across frames; the cache is
+    /// cleared on load and on layer-size refresh (target rebuild).
+    fn scaled_copy_draw(
+        &self,
+        device: &wgpu::Device,
+        key: (usize, RenderTargetId, (u32, u32), (u32, u32)),
+        view: &wgpu::TextureView,
+    ) -> std::sync::Arc<SimpleDraw> {
+        if let Ok(cache) = self.scaled_copy_draws.try_borrow() {
+            if let Some(draw) = cache.get(&key) {
+                return draw.clone();
+            }
+        }
+        let draw = std::sync::Arc::new(self.make_simple_draw(device, view));
+        if let Ok(mut cache) = self.scaled_copy_draws.try_borrow_mut() {
+            if cache.len() >= 64 {
+                cache.clear();
+            }
+            cache.insert(key, draw.clone());
+        }
+        draw
     }
 
     fn ensure_composite_pipeline(
@@ -4898,6 +4946,9 @@ impl SceneRenderer {
         let Some(GpuLayer::Effects(mut fx)) = self.layers[li].take() else {
             return false;
         };
+        // Targets are rebuilt below: cached scaled-copy draws bind the
+        // old source views and must not survive the resize.
+        self.scaled_copy_draws.borrow_mut().clear();
         let mut output_replaced = false;
         fx.plan.resize(new_size.0, new_size.1);
         fx.baked_size = new_size;
@@ -5270,6 +5321,12 @@ impl SceneRenderer {
         target_format: wgpu::TextureFormat,
         blending: BlendMode,
     ) -> Result<GpuPass, String> {
+        // A pass whose uniform block exceeds the device binding limit
+        // (or the sane scene budget) is rejected before allocation —
+        // callers fall back to a plain copy / skipped pass with a
+        // diagnostic, instead of an unbounded buffer + CPU scratch.
+        let uniform_budget = (device.limits().max_uniform_buffer_binding_size as usize)
+            .min(MAX_SCENE_UNIFORM_BLOCK_SIZE);
         let mut bound = [false; 8];
         for slot in bindings.keys() {
             if let Some(b) = bound.get_mut(*slot as usize) {
@@ -5347,6 +5404,12 @@ impl SceneRenderer {
                         blend_src_max,
                     )
                 })??;
+                let uniform_size = (compiled.uniform_buffer_size.max(16).saturating_add(15)) & !15;
+                if uniform_size > uniform_budget {
+                    return Err(format!(
+                        "pass {shader}: uniform block {uniform_size} bytes exceeds limit {uniform_budget}"
+                    ));
+                }
                 let slots = reflect_texture_slots(&[&vert, &frag]);
                 let metadata = parse_uniform_comment_metadata(&format!("{vert}\n{frag}"));
                 let attrs = layer_vertex_attributes(&vertex_attribute_locations(&vert));
@@ -5390,7 +5453,6 @@ impl SceneRenderer {
                 })
                 .map_err(|e| format!("pipeline {shader}: {e}"))?;
 
-                let uniform_size = (compiled.uniform_buffer_size.max(16) + 15) & !15;
                 let pixel_space = vertex_wants_pixel_positions(&vert);
                 let pipeline = Arc::new(pipeline);
                 let tex_layout = Arc::new(tex_layout);
@@ -5423,6 +5485,11 @@ impl SceneRenderer {
                     pixel_space,
                 )
             };
+        if uniform_size > uniform_budget {
+            return Err(format!(
+                "pass {shader}: uniform block {uniform_size} bytes exceeds limit {uniform_budget}"
+            ));
+        }
         let raw_constants = constants.clone();
         let constants = map_material_constants(&metadata, constants);
         let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -5592,6 +5659,7 @@ impl SceneRenderer {
         }
         self.layers.clear();
         self.layer_outputs.clear();
+        self.scaled_copy_draws.borrow_mut().clear();
         self.bloom = None;
         self.model3d = None;
         self.model_depth_live_synced = 0;
@@ -6417,6 +6485,54 @@ impl SceneRenderer {
             }
         }
         self.group_owner = owner;
+        // Precompute each group owner's `members_need_full_frame` flag
+        // once at load (the flags walk the whole descendant tree —
+        // doing it per frame cloned the member list and re-walked the
+        // tree every group draw).
+        let flags: Vec<bool> = self
+            .layers
+            .iter()
+            .map(|layer| {
+                let Some(Some(GpuLayer::Effects(fx))) = layer.as_ref().map(Some) else {
+                    return false;
+                };
+                let Some(group) = &fx.group else {
+                    return false;
+                };
+                let mut need = false;
+                let mut stack: Vec<usize> = group.members.clone();
+                let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
+                while let Some(mi) = stack.pop() {
+                    if !seen.insert(mi) {
+                        continue;
+                    }
+                    if let Some(Some(GpuLayer::Effects(mfx))) = self.layers.get(mi) {
+                        if mfx.plan.uses_full_frame_buffer
+                            || mfx.base_uses_full_frame
+                            || mfx.samples_scene
+                        {
+                            need = true;
+                            break;
+                        }
+                        if let Some(mg) = &mfx.group {
+                            stack.extend(mg.members.iter().copied());
+                        }
+                    }
+                    if let Some(Some(GpuLayer::Particles(mps))) = self.layers.get(mi) {
+                        if mps.sets.iter().any(|s| s.binds_full_frame) {
+                            need = true;
+                            break;
+                        }
+                    }
+                }
+                need
+            })
+            .collect();
+        for (layer, flag) in self.layers.iter_mut().zip(flags) {
+            if let Some(GpuLayer::Effects(fx)) = layer.as_mut() {
+                fx.members_need_full_frame = flag;
+            }
+        }
     }
 
     /// The blend a plain image layer can be drawn with straight into its destination (see
@@ -7044,6 +7160,7 @@ impl SceneRenderer {
             fullscreen,
             direct,
             group: None,
+            members_need_full_frame: false,
         })
     }
 
@@ -7692,6 +7809,18 @@ impl SceneRenderer {
                 }
             }
         }
+        // Total text bytes once per frame: each text layer's charge is
+        // the total minus its own (the per-layer rescan was O(n²) in
+        // text layers).
+        let total_text_bytes: u64 = self
+            .layers
+            .iter()
+            .filter_map(|l| l.as_ref())
+            .filter_map(|l| match l {
+                GpuLayer::Text(t) => Some(text_layer_bytes(t)),
+                _ => None,
+            })
+            .fold(0u64, u64::saturating_add);
         for li in 0..layer_count {
             let layer = &graph.layers[li];
             if !graph.effective_visible(li)
@@ -7704,17 +7833,11 @@ impl SceneRenderer {
             if let SceneLayerKind::Text { text, style } = &layer.kind {
                 // Aggregate text charge of every other text layer
                 // (computed before the mutable borrow of this layer).
-                let other_text_bytes = self
-                    .layers
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, _)| *i != li)
-                    .filter_map(|(_, l)| l.as_ref())
-                    .filter_map(|l| match l {
-                        GpuLayer::Text(t) => Some(text_layer_bytes(t)),
-                        _ => None,
-                    })
-                    .fold(0u64, u64::saturating_add);
+                let own_text_bytes = match &self.layers[li] {
+                    Some(GpuLayer::Text(t)) => text_layer_bytes(t),
+                    _ => 0,
+                };
+                let other_text_bytes = total_text_bytes.saturating_sub(own_text_bytes);
                 if let Some(GpuLayer::Text(t)) = self.layers[li].as_mut() {
                     Self::update_text(
                         device,
@@ -8344,40 +8467,9 @@ impl SceneRenderer {
         // group target, and its own gate never fires there (`into_scene` is
         // false against the group target). Aggregate the members' flags (OR
         // over the whole descendant tree) into this layer's gating.
-        let members_need_full_frame = {
-            let mut need = false;
-            if let Some(group) = &fx.group {
-                let mut stack: Vec<usize> = group.members.clone();
-                let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
-                while let Some(mi) = stack.pop() {
-                    if !seen.insert(mi) {
-                        continue;
-                    }
-                    if let Some(Some(GpuLayer::Effects(mfx))) = self.layers.get(mi) {
-                        if mfx.plan.uses_full_frame_buffer
-                            || mfx.base_uses_full_frame
-                            || mfx.samples_scene
-                        {
-                            need = true;
-                            break;
-                        }
-                        if let Some(mg) = &mfx.group {
-                            stack.extend(mg.members.iter().copied());
-                        }
-                    }
-                    // Particle members binding `_rt_FullFrameBuffer`
-                    // need the copy too (their own draw refreshes it,
-                    // but the group-entry scene snapshot must be fresh).
-                    if let Some(Some(GpuLayer::Particles(mps))) = self.layers.get(mi) {
-                        if mps.sets.iter().any(|s| s.binds_full_frame) {
-                            need = true;
-                            break;
-                        }
-                    }
-                }
-            }
-            need
-        };
+        // Precomputed at load over the whole descendant tree (member
+        // flags are load-fixed); see `build_groups`.
+        let members_need_full_frame = fx.members_need_full_frame;
         // The entry copy also fires for a nested group's backdrop at any
         // destination: a copybackground group inside a parent target
         // still needs a fresh scene snapshot behind it (its backdrop
@@ -8767,6 +8859,7 @@ impl SceneRenderer {
                         continue;
                     }
                     if let Some(output) = layer.id.and_then(|id| self.layer_outputs.get(&id)) {
+                        let source_id = source.clone();
                         if let Some(source) = fx.targets.get(source) {
                             if source.texture.size() == output.texture.size() {
                                 encoder.copy_texture_to_texture(
@@ -8785,7 +8878,16 @@ impl SceneRenderer {
                                 // sampling the whole source into the whole
                                 // output extent (the same draw the Copy step
                                 // uses for texture-to-target copies).
-                                let copy_draw = self.make_simple_draw(device, &source.view);
+                                let copy_draw = self.scaled_copy_draw(
+                                    device,
+                                    (
+                                        li,
+                                        source_id,
+                                        (source.texture.size().width, source.texture.size().height),
+                                        (output.texture.size().width, output.texture.size().height),
+                                    ),
+                                    &source.view,
+                                );
                                 run_pass(
                                     encoder,
                                     "scene_layer_output_copy_scaled",

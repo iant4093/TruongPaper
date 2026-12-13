@@ -2451,6 +2451,7 @@ pub(crate) fn set_host_caption(app: &AppHandle, state: &AppState, item: &PhotoIt
     if !title_known
         && !item.album_slug.is_empty()
         && state.host.overlay_prefs().album_anywhere()
+        && !crate::commands::updater::updater_shutdown_requested()
         && !CATALOG_FETCHED.swap(true, Ordering::AcqRel)
     {
         let app = app.clone();

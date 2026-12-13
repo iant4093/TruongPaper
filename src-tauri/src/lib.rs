@@ -304,6 +304,25 @@ pub fn tray_reopenable() -> bool {
 /// dialog through, and that path falls back to log + `exit(1)`.
 static STARTUP_APP_HANDLE: std::sync::OnceLock<tauri::AppHandle> = std::sync::OnceLock::new();
 
+/// A critical startup failure has been handed to the dialog thread, which
+/// owns the process exit (`exit(1)` after the dialog is dismissed/grace
+/// expires). Set synchronously in [`startup_fail_with_handle`] before the
+/// dialog thread spawns — setup early-returns `Ok(())` on that path, so the
+/// normal close-to-hide/close-to-exit window gate is never installed and
+/// closing the sole Studio window would otherwise exit `0`, masking the
+/// failure the dialog is about to report. The [`run`] event handler checks
+/// this on `ExitRequested` and prevents the exit until the dialog thread
+/// exits the process with the failure code.
+static STARTUP_FAILURE_PENDING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Whether an app-exit request must be prevented (see
+/// [`STARTUP_FAILURE_PENDING`]): only while a startup-failure dialog is
+/// pending, so its thread remains the one to end the process (with `1`).
+fn should_prevent_exit_for_startup_failure(startup_failure_pending: bool) -> bool {
+    startup_failure_pending
+}
+
 /// A critical startup step failed: log it, show it to the user (release GUI builds have no
 /// console to print to), then exit the process with a nonzero code. Never return an `Err`
 /// for the setup hook to propagate: Tauri 2.12.5 panics on a setup-hook `Err` in its Ready
@@ -331,6 +350,12 @@ fn startup_fail(app: &tauri::App, what: &str, err: impl std::fmt::Display) {
 fn startup_fail_with_handle(handle: tauri::AppHandle, what: &str, err: impl std::fmt::Display) {
     tracing::error!("startup failed while {what}: {err}");
     eprintln!("TruongPaper could not start ({what}): {err}");
+    // Latched before the dialog thread spawns (and before setup returns
+    // `Ok(())` into the event loop): any `ExitRequested` from closing the
+    // Studio window in this window is prevented in `run`, so the process
+    // cannot exit `0` past the pending dialog — the dialog thread's
+    // `exit(1)` is the only exit on this path.
+    STARTUP_FAILURE_PENDING.store(true, std::sync::atomic::Ordering::SeqCst);
     let what = what.to_string();
     let err = err.to_string();
     let spawned = std::thread::Builder::new()
@@ -895,6 +920,18 @@ pub fn run() {
     app.run(|handle, event| match event {
         #[cfg(target_os = "macos")]
         tauri::RunEvent::Reopen { .. } => tray::show_studio(handle),
+        tauri::RunEvent::ExitRequested { api, .. } => {
+            // Startup-failure dialog pending (setup early-returned without
+            // installing the Studio close gate): closing the sole window
+            // must not exit `0` and mask the failure. Prevent the exit and
+            // let the dialog thread end the process with `exit(1)` once the
+            // dialog is dismissed (or its grace/presentation cap expires).
+            if should_prevent_exit_for_startup_failure(
+                STARTUP_FAILURE_PENDING.load(std::sync::atomic::Ordering::SeqCst),
+            ) {
+                api.prevent_exit();
+            }
+        }
         tauri::RunEvent::Exit => {
             if let Some(state) = handle.try_state::<AppState>() {
                 // Await the sidecar teardown: `shutdown_now` only aborts the
@@ -992,6 +1029,30 @@ mod tests {
         assert!(
             !src.contains(first_signal_guard),
             "the presented signal sets the grace deadline unconditionally"
+        );
+    }
+
+    #[test]
+    fn startup_failure_pending_prevents_exit_so_dialog_thread_owns_the_exit_code() {
+        assert!(super::should_prevent_exit_for_startup_failure(true));
+        assert!(!super::should_prevent_exit_for_startup_failure(false));
+        // Wired into the run loop: `ExitRequested` (closing the Studio
+        // window during the pending dialog, before any close gate exists)
+        // is prevented while the latch set by `startup_fail_with_handle`
+        // stands, leaving the dialog thread's `exit(1)` as the only exit.
+        let src = include_str!("lib.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap();
+        assert!(
+            prod.contains("STARTUP_FAILURE_PENDING.store(true"),
+            "the startup-failure path latches the pending flag"
+        );
+        assert!(
+            prod.contains("tauri::RunEvent::ExitRequested"),
+            "the run handler intercepts exit requests"
+        );
+        assert!(
+            prod.contains("api.prevent_exit()"),
+            "a pending startup failure prevents the exit (no `0` masking)"
         );
     }
 

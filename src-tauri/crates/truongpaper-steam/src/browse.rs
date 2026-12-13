@@ -39,12 +39,37 @@ impl Default for WorkshopBrowseQuery {
     }
 }
 
+/// Serializes an interned author as a plain JSON string (the wire
+/// format is unchanged by the `Arc<str>` storage).
+fn serialize_author<S>(author: &std::sync::Arc<str>, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    serializer.serialize_str(author)
+}
+
+fn deserialize_author<'de, D>(deserializer: D) -> Result<std::sync::Arc<str>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    String::deserialize(deserializer).map(std::sync::Arc::from)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkshopBrowseItem {
     #[serde(flatten)]
     pub preview: WorkshopPreview,
-    pub author: String,
+    /// Interned persona name: one allocation per distinct author,
+    /// shared (`Arc` clone = refcount bump, no string copy) by every
+    /// item from that author. Cloning a whole browse page therefore
+    /// retains O(distinct authors) author bytes — bounded by the
+    /// response size — instead of one persona-name copy per item.
+    #[serde(
+        serialize_with = "serialize_author",
+        deserialize_with = "deserialize_author"
+    )]
+    pub author: std::sync::Arc<str>,
     pub subscribers: u64,
     pub rating: u8,
 }
@@ -662,6 +687,98 @@ const FOREIGN_HTML_SCOPE_STOP_TAGS: [&str; 9] = [
     "applet", "caption", "html", "table", "td", "th", "marquee", "object", "template",
 ];
 
+// HTML "special" category elements (subset sufficient for the
+// current-node test above): an end tag for one of these inside
+// foreign content makes it the current node. Retained as the
+// reference subset behind the broader HTML-inserted tracking
+// above (integration points + breakouts now cover specials and
+// non-specials alike).
+#[allow(dead_code)]
+const SPECIAL_HTML_TAGS: [&str; 82] = [
+    "address",
+    "applet",
+    "area",
+    "article",
+    "aside",
+    "base",
+    "basefont",
+    "bgsound",
+    "blockquote",
+    "body",
+    "br",
+    "button",
+    "caption",
+    "center",
+    "col",
+    "colgroup",
+    "dd",
+    "details",
+    "dir",
+    "div",
+    "dl",
+    "dt",
+    "embed",
+    "fieldset",
+    "figcaption",
+    "figure",
+    "footer",
+    "form",
+    "frame",
+    "frameset",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "head",
+    "header",
+    "hgroup",
+    "hr",
+    "html",
+    "iframe",
+    "img",
+    "input",
+    "li",
+    "link",
+    "listing",
+    "main",
+    "marquee",
+    "menu",
+    "meta",
+    "nav",
+    "noembed",
+    "noframes",
+    "noscript",
+    "object",
+    "ol",
+    "p",
+    "param",
+    "plaintext",
+    "pre",
+    "script",
+    "search",
+    "section",
+    "select",
+    "source",
+    "style",
+    "summary",
+    "table",
+    "tbody",
+    "td",
+    "template",
+    "textarea",
+    "tfoot",
+    "th",
+    "thead",
+    "title",
+    "tr",
+    "track",
+    "ul",
+    "wbr",
+    "xmp",
+];
+
 #[derive(Default)]
 struct ForeignHtmlStack {
     open: Vec<String>,
@@ -968,10 +1085,64 @@ impl ForeignHtmlStack {
         self.stamps.remove(idx);
         self.elem_lens.remove(idx);
         self.seqs.remove(idx);
-        // Cached segment-special verdicts quote (index, stamp) pairs
-        // whose physical indices just shifted — drop the cache rather
-        // than re-keying every entry.
-        self.segment_special_top.clear();
+        // Update the segment-special cache INCREMENTALLY instead of
+        // clearing it: clearing forced a full segment rescan on the
+        // next any-other end tag after every `</form>` removal, which
+        // is quadratic over repeated form cycles under a deep segment.
+        // Per cached entry (keyed by depth + SPECIAL total):
+        // - blocker slot removed (`bidx == idx`): drop only that entry;
+        //   the next lookup for its depth/total recomputes once.
+        // - blocker above the removal (`bidx > idx`): shift its index
+        //   down one (stamp/name unchanged, still the topmost SPECIAL).
+        //   When the removed entry is itself SPECIAL and sits in this
+        //   entry's depth, its era total included the removed entry
+        //   (the blocker scan passed over it), so re-key the total
+        //   down by one — otherwise a later SPECIAL push restoring the
+        //   old total would hit this stale entry and miss the new
+        //   topmost blocker.
+        // - blocker below the removal (`bidx < idx`): unchanged. A
+        //   SPECIAL removed entry there was pushed AFTER this entry's
+        //   era was cached (as a SPECIAL above the blocker it would
+        //   have been the blocker), so the era total already excludes
+        //   it and becomes correct again now that it is gone.
+        // - `None` entries (no SPECIAL in the segment at cache time)
+        //   stay valid for their total: removal cannot create one.
+        // Entries for OTHER depths only shift indices. Two eras can
+        // collide onto one re-keyed total (a stale pre-push era and a
+        // post-push era); the larger blocker index wins, as it is the
+        // topmost SPECIAL under the merged total.
+        if !self.segment_special_top.is_empty() {
+            let removed_is_special = SPECIAL_HTML_TAGS.contains(&name.as_str());
+            let old = std::mem::take(&mut self.segment_special_top);
+            let mut updated: HashMap<(usize, usize), (Option<(usize, u64, String)>, usize)> =
+                HashMap::with_capacity(old.len());
+            for ((entry_depth, total), (cached, _stored_total)) in old {
+                if matches!(&cached, Some((bidx, _, _)) if *bidx == idx) {
+                    continue;
+                }
+                let new_total = if entry_depth == depth
+                    && removed_is_special
+                    && matches!(&cached, Some((bidx, _, _)) if *bidx > idx)
+                {
+                    total.saturating_sub(1)
+                } else {
+                    total
+                };
+                let new_cached = cached.map(|(bidx, stamp, cached_name)| {
+                    (if bidx > idx { bidx - 1 } else { bidx }, stamp, cached_name)
+                });
+                let rank = |c: &Option<(usize, u64, String)>| {
+                    c.as_ref().map(|(b, _, _)| *b + 1).unwrap_or(0)
+                };
+                match updated.get(&(entry_depth, new_total)) {
+                    Some((existing, _)) if rank(existing) >= rank(&new_cached) => {}
+                    _ => {
+                        updated.insert((entry_depth, new_total), (new_cached, new_total));
+                    }
+                }
+            }
+            self.segment_special_top = updated;
+        }
     }
 
     /// Start index of the contiguous suffix segment at `depth` (the
@@ -3085,97 +3256,6 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
         // that context must not be pushed as an ordinary ancestor.
         const TABLE_PART_TAGS: [&str; 8] = [
             "caption", "colgroup", "tbody", "td", "tfoot", "th", "thead", "tr",
-        ];
-        // HTML "special" category elements (subset sufficient for the
-        // current-node test above): an end tag for one of these inside
-        // foreign content makes it the current node. Retained as the
-        // reference subset behind the broader HTML-inserted tracking
-        // above (integration points + breakouts now cover specials and
-        // non-specials alike).
-        #[allow(dead_code)]
-        const SPECIAL_HTML_TAGS: [&str; 82] = [
-            "address",
-            "applet",
-            "area",
-            "article",
-            "aside",
-            "base",
-            "basefont",
-            "bgsound",
-            "blockquote",
-            "body",
-            "br",
-            "button",
-            "caption",
-            "center",
-            "col",
-            "colgroup",
-            "dd",
-            "details",
-            "dir",
-            "div",
-            "dl",
-            "dt",
-            "embed",
-            "fieldset",
-            "figcaption",
-            "figure",
-            "footer",
-            "form",
-            "frame",
-            "frameset",
-            "h1",
-            "h2",
-            "h3",
-            "h4",
-            "h5",
-            "h6",
-            "head",
-            "header",
-            "hgroup",
-            "hr",
-            "html",
-            "iframe",
-            "img",
-            "input",
-            "li",
-            "link",
-            "listing",
-            "main",
-            "marquee",
-            "menu",
-            "meta",
-            "nav",
-            "noembed",
-            "noframes",
-            "noscript",
-            "object",
-            "ol",
-            "p",
-            "param",
-            "plaintext",
-            "pre",
-            "script",
-            "search",
-            "section",
-            "select",
-            "source",
-            "style",
-            "summary",
-            "table",
-            "tbody",
-            "td",
-            "template",
-            "textarea",
-            "tfoot",
-            "th",
-            "thead",
-            "title",
-            "tr",
-            "track",
-            "ul",
-            "wbr",
-            "xmp",
         ];
         // Frameset context (bounded model per spec's "in frameset" /
         // "after frameset" insertion modes, where a script start tag is an
@@ -5573,16 +5653,34 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
     let results = data["results"]
         .as_array()
         .context("Missing Workshop results")?;
-    let mut authors = HashMap::new();
+    // Intern persona names: one allocation per distinct NAME (the set
+    // holds the canonical `Arc<str>` and doubles as the dedupe index,
+    // keyed by the name itself via `Borrow<str>`), shared by every
+    // steamid/item carrying it. Retained author bytes are then
+    // bounded by the distinct-author total in this response, not by
+    // items × name length.
+    let mut authors: HashMap<String, std::sync::Arc<str>> = HashMap::new();
+    let mut interned_names: std::collections::HashSet<std::sync::Arc<str>> =
+        std::collections::HashSet::new();
     if let Some(details) = data["creator_player_link_details"].as_array() {
         for detail in details {
             // steamid may arrive as a bare number; key it the same way as `creator`.
             let key = author_key(&detail["public_data"]["steamid"]);
             if !key.is_empty() {
-                authors.insert(key, string(&detail["public_data"]["persona_name"]));
+                let name = string(&detail["public_data"]["persona_name"]);
+                let shared = match interned_names.get(name.as_str()) {
+                    Some(existing) => std::sync::Arc::clone(existing),
+                    None => {
+                        let shared: std::sync::Arc<str> = std::sync::Arc::from(name.as_str());
+                        interned_names.insert(std::sync::Arc::clone(&shared));
+                        shared
+                    }
+                };
+                authors.insert(key, shared);
             }
         }
     }
+    let empty_author: std::sync::Arc<str> = std::sync::Arc::from("");
     let mut items = Vec::new();
     for result in results {
         if number(&result["consumer_appid"]) != u64::from(WALLPAPER_ENGINE_APP_ID) {
@@ -5651,8 +5749,8 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
             },
             author: authors
                 .get(&author_key(&result["creator"]))
-                .cloned()
-                .unwrap_or_default(),
+                .map(std::sync::Arc::clone)
+                .unwrap_or_else(|| std::sync::Arc::clone(&empty_author)),
             subscribers: number(&result["subscriptions"]),
             rating: number(&result["star_rating"]).min(5) as u8,
         });
@@ -5754,11 +5852,33 @@ mod tests {
         assert_eq!(page.items.len(), 2);
         assert_eq!(page.page, 2);
         assert_eq!(page.total_pages, 1000);
-        assert_eq!(page.items[0].author, "Artist");
+        assert_eq!(&*page.items[0].author, "Artist");
         assert_eq!(page.items[0].preview.file_size_bytes, 184467);
         assert_eq!(page.items[0].preview.tags, vec!["Scene"]);
         assert!(page.items[1].preview.preview_url.is_empty());
         assert_eq!(page.tag_groups[0].tags.len(), 1);
+    }
+    #[test]
+    fn author_names_are_interned_shared_allocations() {
+        // Two items by the same author share ONE persona-name
+        // allocation (Arc), while the wire format stays a plain
+        // JSON string.
+        let html = fixture(json!([
+            {"publishedfileid":"1234567890","consumer_appid":431960,"creator":"123","title":"One"},
+            {"publishedfileid":"2222222222","consumer_appid":431960,"creator":"123","title":"Two"},
+            {"publishedfileid":"3333333333","consumer_appid":431960,"title":"Three"}
+        ]));
+        let page = parse_browse_page(&html).unwrap();
+        assert_eq!(page.items.len(), 3);
+        assert!(std::sync::Arc::ptr_eq(
+            &page.items[0].author,
+            &page.items[1].author
+        ));
+        assert_eq!(&*page.items[2].author, "");
+        let json = serde_json::to_string(&page.items[0]).unwrap();
+        assert!(json.contains("\"author\":\"Artist\""), "{json}");
+        let round_trip: WorkshopBrowseItem = serde_json::from_str(&json).unwrap();
+        assert_eq!(&*round_trip.author, "Artist");
     }
     #[test]
     fn encodes_search_and_restricts_pages_and_filters() {
@@ -5798,7 +5918,7 @@ mod tests {
         ]));
         let page = parse_browse_page(&html).unwrap();
         assert_eq!(page.items[0].preview.workshop_id, "1234567890");
-        assert_eq!(page.items[0].author, "Artist");
+        assert_eq!(&*page.items[0].author, "Artist");
         // 17-digit steamids (> 2^53) canonicalize EXACTLY, never through f64.
         assert_eq!(
             canonical_uint_string("76561198012345678.0").as_deref(),

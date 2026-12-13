@@ -5,6 +5,7 @@ import { RefreshCw, Search } from 'lucide-react';
 import { WorkshopBrowser } from '../WorkshopBrowser';
 import { WorkshopImport } from '../WorkshopImport';
 import { WallpaperCard, clearDownloadCancelling, clearDownloadRetrying, getCancellingDownloadsSnapshot, isDownloadCancelling, isDownloadRetrying, markDownloadCancelling, markDownloadRetrying, useCancellingDownloads, useRetryingDownloads } from '../WallpaperCard';
+import { sharedDownloadDismissHandledGen, sharedDownloadFlightGen, sharedDownloadInFlight, sharedDownloadRetryOwnerGen } from '../downloadFlightRegistry';
 import { VirtualGrid } from '../VirtualGrid';
 import { isCancelMessage, useAppStore } from '../../store/useAppStore';
 import { toast } from '../../store/feedback';
@@ -106,22 +107,16 @@ export const SteamStatusLine: React.FC = () => {
   );
 };
 
-/** Download flight generations in a module-level shared registry (like the
- *  cancelling/retrying marks in WallpaperCard): this list unmounts when the
- *  user leaves the Workshop tab, so a cancel/retry begun before leaving must
- *  still recognize a dismiss (or a newer flight) begun after remounting —
- *  per-instance refs would let its late settle toast and clear the shared
- *  marks a newer flight owns. */
-const sharedDownloadFlightGen = new Map<string, number>();
-const sharedDownloadDismissHandledGen = new Map<string, number>();
-/** Retry owner generation per workshop id (shared across mounts): the
- *  flight generation of the retry that currently owns the shared
- *  "Retrying…" mark. A retry settling after a cancel began in a fresh
- *  instance (whose empty in-flight set missed the shared retry flight,
- *  so its begin bumped the shared generation) must still clear that
- *  mark when no NEWER retry owns it — generation-foreign alone must not
- *  strand the mark for the session. */
-const sharedDownloadRetryOwnerGen = new Map<string, number>();
+/** Download flight generations / retry-owner generations / the in-flight
+ *  set live in the shared module registry (downloadFlightRegistry, also
+ *  used by AllWallpapersView): this list unmounts when the user leaves
+ *  the Workshop tab, so a cancel/retry begun before leaving must still
+ *  recognize a dismiss (or a newer flight) begun after remounting — or
+ *  on the Library surface — per-instance refs would let its late settle
+ *  toast, clear the shared marks a newer flight owns, or strand its id
+ *  in a dead instance's in-flight set forever. The retry-owner record
+ *  lets a retry settling after a cancel began in a fresh instance still
+ *  clear the shared "Retrying…" mark when no NEWER retry owns it. */
 
 /** Retries in flight live in the shared registry from WallpaperCard
  *  (subscribed via useSyncExternalStore, like Settings' busy registry):
@@ -160,7 +155,12 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
   // Per-flight away records keyed by workshop id: a single shared flag
   // reset by every initiation erased another flight's recorded away.
   const downloadAwayByIdRef = useRef(new Map<string, boolean>());
-  const downloadInFlightRef = useRef(new Set<string>());
+  // Alias of the module-level shared in-flight set (mirror of
+  // AllWallpapersView): a retry begun in mount 1 is still in flight in
+  // mount 2 / on the Library surface, and its settle (on the old
+  // instance's closure) must remove the record the new instance
+  // consults — a per-instance set stranded the id in mount 2 forever.
+  const downloadInFlightRef = useRef(sharedDownloadInFlight);
   // Per-download flight generation: a dismiss that handles a settle bumps
   // it, so a late settle of an earlier flight (e.g. a cancel still pending
   // when the failed card is dismissed) can tell its flight was already

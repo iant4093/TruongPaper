@@ -25,13 +25,32 @@ const loaders = {
   monitors: () => import('./components/views/MonitorsView'),
   settings: () => import('./components/views/SettingsView'),
 };
-const PhotosApiView = lazyView(loaders.photos, 'PhotosApiView');
-const SteamWorkshopView = lazyView(loaders.workshop, 'SteamWorkshopView');
-const PlaylistsView = lazyView(loaders.playlists, 'PlaylistsView');
-const MonitorsView = lazyView(loaders.monitors, 'MonitorsView');
-const SettingsView = lazyView(loaders.settings, 'SettingsView');
-const SteamAuthModal = lazyView(() => import('./components/SteamAuthModal'), 'SteamAuthModal');
-const WorkshopPreviewModal = lazyView(() => import('./components/WorkshopPreviewModal'), 'WorkshopPreviewModal');
+/**
+ * Retryable lazy components, cached by `name + resetNonce`. React `lazy`
+ * caches a REJECTED chunk load on the component itself, so merely
+ * remounting its error boundary (tab switch, modal reopen) re-throws the
+ * cached rejection forever — switching tabs never actually retried a
+ * failed chunk. Keying the component by a reset nonce lets the boundary
+ * reset create a FRESH lazy component (whose first render re-invokes the
+ * dynamic import) while the same nonce keeps returning the same component
+ * (no remount per render). Only the latest generation per name is kept.
+ */
+const retryableLazyCache = new Map<string, React.ComponentType<any>>();
+const retryableLazyView = <K extends string>(
+  load: () => Promise<Record<K, React.ComponentType<any>>>,
+  name: K,
+  resetNonce: string | number,
+): React.ComponentType<any> => {
+  const key = `${name}:${resetNonce}`;
+  const cached = retryableLazyCache.get(key);
+  if (cached) return cached;
+  const component = lazyView(load, name);
+  for (const existingKey of [...retryableLazyCache.keys()]) {
+    if (existingKey.startsWith(`${name}:`)) retryableLazyCache.delete(existingKey);
+  }
+  retryableLazyCache.set(key, component);
+  return component;
+};
 
 /**
  * Recoverable fallback for render/boot errors (including lazy view chunks that fail to
@@ -43,16 +62,16 @@ const WorkshopPreviewModal = lazyView(() => import('./components/WorkshopPreview
  * rendering) must not take the whole Studio/draft down with it — the modal simply
  * does not appear, and the rest of the app keeps working.
  */
-export class ModalErrorBoundary extends React.Component<{ children: React.ReactNode; onError?: (error: Error) => void }, { error: Error | null }> {
-  state: { error: Error | null } = { error: null };
+export class ModalErrorBoundary extends React.Component<{ children: React.ReactNode; onError?: (error: unknown) => void }, { error: unknown; hasError: boolean }> {
+  state: { error: unknown; hasError: boolean } = { error: null, hasError: false };
 
-  static getDerivedStateFromError(error: Error): { error: Error } {
-    return { error };
+  static getDerivedStateFromError(error: unknown): { error: unknown; hasError: boolean } {
+    return { error, hasError: true };
   }
 
   private reported = false;
 
-  componentDidCatch(error: Error): void {
+  componentDidCatch(error: unknown): void {
     console.error('A modal failed to load', error);
     // The parent clears the modal-open store flag (so a stale open modal cannot
     // re-render into this boundary forever) and surfaces the failure; the boundary
@@ -66,13 +85,25 @@ export class ModalErrorBoundary extends React.Component<{ children: React.ReactN
   }
 
   render(): React.ReactNode {
-    if (!this.state.error) return this.props.children;
-    // A failed lazy chunk stays rejected at module level, so remounting this
-    // boundary only re-throws: offer a reload, which is the only retry that
+    // `hasError` is tracked SEPARATELY from the caught value: a falsy
+    // thrown value (`throw ''` / `throw 0` / `throw null`) stored as
+    // `error` alone reads as "no error", re-rendering the throwing
+    // children into an unmount. The boolean records that a catch
+    // happened regardless of what was thrown.
+    if (!this.state.hasError) return this.props.children;
+    // Message fallback via `String(error)`: a truthy non-Error throw has
+    // no `.message` to read, and an `Error` with an empty message still
+    // stringifies to its name — never render a blank reason.
+    const caught = this.state.error;
+    const message = caught instanceof Error
+      ? caught.message || String(caught)
+      : String(caught);
+    // A failed lazy chunk stays rejected on this lazy component, so
+    // remounting this boundary only re-throws: offer a reload, which
     // re-imports it. The rest of the app keeps working behind this notice.
     return (
       <div role="alert" style={{ position: 'fixed', right: 16, bottom: 16, zIndex: 120, display: 'flex', gap: 10, alignItems: 'center', maxWidth: 420, padding: '10px 12px' }} className="card">
-        <span>That dialog could not be loaded{this.state.error.message ? `: ${this.state.error.message}` : ''}.</span>
+        <span>That dialog could not be loaded: {message || 'Unknown error'}.</span>
         <button type="button" className="button button-primary" onClick={() => window.location.reload()}>Reload app</button>
       </div>
     );
@@ -90,14 +121,14 @@ const ModalLoadSuccess: React.FC<{ onSuccess: () => void }> = ({ onSuccess }) =>
   return null;
 };
 
-export class ErrorBoundary extends React.Component<{ children: React.ReactNode }, { error: Error | null }> {
-  state: { error: Error | null } = { error: null };
+export class ErrorBoundary extends React.Component<{ children: React.ReactNode }, { error: unknown; hasError: boolean }> {
+  state: { error: unknown; hasError: boolean } = { error: null, hasError: false };
 
-  static getDerivedStateFromError(error: Error): { error: Error } {
-    return { error };
+  static getDerivedStateFromError(error: unknown): { error: unknown; hasError: boolean } {
+    return { error, hasError: true };
   }
 
-  componentDidCatch(error: Error): void {
+  componentDidCatch(error: unknown): void {
     console.error('TruongPaper hit a render error', error);
   }
 
@@ -106,11 +137,17 @@ export class ErrorBoundary extends React.Component<{ children: React.ReactNode }
   };
 
   render(): React.ReactNode {
-    if (!this.state.error) return this.props.children;
+    // `hasError` separate from the caught value (see ModalErrorBoundary):
+    // a falsy throw must latch the fallback, not re-render children.
+    if (!this.state.hasError) return this.props.children;
+    const caught = this.state.error;
+    const message = caught instanceof Error
+      ? caught.message || String(caught)
+      : String(caught);
     return (
       <div role="alert" style={{ maxWidth: 480, margin: '12vh auto', padding: 24, textAlign: 'center' }}>
         <h1 style={{ fontSize: 20 }}>TruongPaper ran into a problem</h1>
-        <p>{this.state.error.message}</p>
+        <p>{message || 'Unknown error'}</p>
         <button type="button" className="button button-primary" onClick={this.reload}>Reload TruongPaper</button>
       </div>
     );
@@ -173,6 +210,18 @@ export const App: React.FC = () => {
   const authOpen = useEverTrue(useAppStore((s) => s.authModalOpen));
   const previewOpen = useEverTrue(useAppStore((s) => !!s.inspectedWorkshop));
   const [activeTab, setActiveTab] = useState<StudioTab>('all');
+  // Lazy-retry nonce: bumped (during render, so the switch commits with
+  // the new nonce) on every tab change, so returning to a tab whose chunk
+  // failed re-creates its lazy component and re-invokes the import
+  // instead of re-throwing the cached rejection forever (see
+  // `retryableLazyView`). The view boundary's key includes it, so the
+  // latched error resets together with the component.
+  const [prevActiveTabForLazy, setPrevActiveTabForLazy] = useState(activeTab);
+  const [viewLazyNonce, setViewLazyNonce] = useState(0);
+  if (activeTab !== prevActiveTabForLazy) {
+    setPrevActiveTabForLazy(activeTab);
+    setViewLazyNonce((n) => n + 1);
+  }
   // A dirty playlist draft survives leaving the Playlists tab (the view unmounts, App does not).
   const [playlistDraftState, setPlaylistDraftState] = useState<{ draft: Playlist | null; original: Playlist | null; stash?: PlaylistModeStash | null; existed?: boolean } | null>(null);
   const [detailsOpen, setDetailsOpen] = useState(false);
@@ -276,6 +325,17 @@ export const App: React.FC = () => {
     return m.activeSource.kind === 'photo_api' ? s.selectedPhotoSource : false;
   });
   const steamModalOpen = useAppStore((s) => s.authModalOpen);
+  // Steam-modal lazy-retry nonce: bumped on each false→true open (the
+  // boundary-reset moment), so reopening after a failed chunk re-creates
+  // the lazy component and retries the import (see `retryableLazyView`).
+  // The preview modal instead keys its nonce by `previewBoundaryKey`,
+  // which already rotates exactly at its reset moments.
+  const [prevSteamModalOpenForLazy, setPrevSteamModalOpenForLazy] = useState(steamModalOpen);
+  const [steamLazyNonce, setSteamLazyNonce] = useState(0);
+  if (steamModalOpen !== prevSteamModalOpenForLazy) {
+    setPrevSteamModalOpenForLazy(steamModalOpen);
+    if (steamModalOpen) setSteamLazyNonce((n) => n + 1);
+  }
   const previewWorkshopId = useAppStore((s) => s.inspectedWorkshop?.workshopId ?? null);
   // The preview boundary key must stay stable while the modal's exit
   // animation is pending: `previewOpen` (useEverTrue) keeps
@@ -350,9 +410,13 @@ export const App: React.FC = () => {
   }, []);
   const clearSteamModalErrorEpisode = useCallback(() => clearModalErrorEpisode('steam'), [clearModalErrorEpisode]);
   const clearPreviewModalErrorEpisode = useCallback(() => clearModalErrorEpisode('preview'), [clearModalErrorEpisode]);
-  const reportModalError = useCallback((kind: 'steam' | 'preview', err: Error, cleanup: () => void) => {
+  const reportModalError = useCallback((kind: 'steam' | 'preview', err: unknown, cleanup: () => void) => {
     cleanup();
-    const key = `${kind}:${err.message}`;
+    // Guard a null/non-Error throw (`err.message` would throw on null):
+    // derive the episode message via `String(err)`, with the same
+    // empty-message fallback the boundaries render.
+    const message = err instanceof Error ? err.message || String(err) : String(err);
+    const key = `${kind}:${message || 'Unknown error'}`;
     if (reportedModalErrorsRef.current.has(key)) return;
     reportedModalErrorsRef.current = new Set(reportedModalErrorsRef.current).add(key);
     toast.error(err, kind === 'steam' ? 'Steam sign-in could not be loaded' : 'Workshop preview could not be loaded');
@@ -533,6 +597,18 @@ export const App: React.FC = () => {
     setPlaylistDraftState((prev) => (prev && (prev.draft?.playlistId === playlistId || prev.original?.playlistId === playlistId) ? null : prev));
   }, []);
 
+  // Retryable lazy components for this render's reset nonces (tab-switch
+  // nonce for views, steam-open nonce / preview boundary key for modals):
+  // a fresh nonce after a boundary reset yields a fresh lazy component
+  // that retries its import, the same nonce yields the cached one.
+  const PhotosApiView = retryableLazyView(loaders.photos, 'PhotosApiView', viewLazyNonce);
+  const SteamWorkshopView = retryableLazyView(loaders.workshop, 'SteamWorkshopView', viewLazyNonce);
+  const PlaylistsView = retryableLazyView(loaders.playlists, 'PlaylistsView', viewLazyNonce);
+  const MonitorsView = retryableLazyView(loaders.monitors, 'MonitorsView', viewLazyNonce);
+  const SettingsView = retryableLazyView(loaders.settings, 'SettingsView', viewLazyNonce);
+  const SteamAuthModal = retryableLazyView(() => import('./components/SteamAuthModal'), 'SteamAuthModal', steamLazyNonce);
+  const WorkshopPreviewModal = retryableLazyView(() => import('./components/WorkshopPreviewModal'), 'WorkshopPreviewModal', previewBoundaryKey);
+
   const view = (() => {
     switch (activeTab) {
       case 'all': return <AllWallpapersView onOpenDetails={openDetails} onNavigate={navigate} />;
@@ -629,7 +705,7 @@ export const App: React.FC = () => {
               </div>
             )}
             <div key={activeTab} ref={viewContentRef} className={`view-content${activeTab === 'settings' ? ' settings-enter' : ''}`}>
-              <ErrorBoundary>
+              <ErrorBoundary key={`${activeTab}:${viewLazyNonce}`}>
                 <Suspense fallback={<div className="view-loading" role="status">Loading…</div>}>{dormant ? null : view}</Suspense>
               </ErrorBoundary>
             </div>

@@ -3,7 +3,7 @@ import React, { useMemo, useRef, useState } from 'react';
 
 type PlaylistItem = Playlist['items'][number];
 import { Check } from 'lucide-react';
-import { ROTATION_INTERVALS, TRANSITION_LABEL, WALLPAPER_TYPE_LABEL, capTrimmedLength, rustTrim, wallpaperPreviewSrc } from '../lib/format';
+import { ROTATION_INTERVALS, TRANSITION_LABEL, WALLPAPER_TYPE_LABEL, capTrimmedLength, plural, rustTrim, wallpaperPreviewSrc } from '../lib/format';
 import { useAppStore } from '../store/useAppStore';
 import type { Playlist, TransitionType } from '../types/ipc';
 import { Dropdown } from './Dropdown';
@@ -222,8 +222,8 @@ export const PlaylistEditor: React.FC<{
       ? Math.max(0, effectivePhotoPicks.length - visiblePhotoPicks)
       : 0;
   const capHintBreakdown = [
-    ...(sameModePastCapPicks > 0 ? [`${sameModePastCapPicks} picks past the limit in this mode`] : []),
-    ...(otherModeHiddenPicks > 0 ? [`${otherModeHiddenPicks} picks hidden in the other mode`] : []),
+    ...(sameModePastCapPicks > 0 ? [`${plural(sameModePastCapPicks, 'pick')} past the limit in this mode`] : []),
+    ...(otherModeHiddenPicks > 0 ? [`${plural(otherModeHiddenPicks, 'pick')} hidden in the other mode`] : []),
   ].join(', ');
   const limitHit = draft.items.length > MAX_PLAYLIST_ITEMS
     || (limitHitAttempt && (draft.items.length >= MAX_PLAYLIST_ITEMS || stashTotalItems >= MAX_PLAYLIST_ITEMS));
@@ -352,6 +352,12 @@ export const PlaylistEditor: React.FC<{
                 // past-cap items, and the combined cap must be measured
                 // against the full list the rebuild starts from.
                 const workshop = fullList(draft.items.filter((i) => i.kind === 'workshop'), stash.workshop);
+                // At/past the cap on the full workshop list there is no
+                // room for any positive photo count: rebuilding to
+                // n=0 would silently destroy the existing photo picks
+                // on any edit. Refuse the edit while past-cap instead
+                // (no-op + hint), preserving the picks.
+                if (workshop.length >= MAX_PLAYLIST_ITEMS) { setLimitHit(true); return; }
                 // Cap the combined total at the backend limit, with the hint.
                 const n = Math.min(wanted, Math.max(0, MAX_PLAYLIST_ITEMS - workshop.length));
                 const photos = Array.from({ length: n }, () => ({ kind: 'photo_api_draw' as const }));
@@ -367,7 +373,7 @@ export const PlaylistEditor: React.FC<{
         )}
       </div>
       {limitHit && (
-        <div role="status" className="view-subtitle">Playlist limit of {MAX_PLAYLIST_ITEMS} items reached{capHintBreakdown ? ` (${stashTotalItems} picks including ${capHintBreakdown})` : stashTotalItems > draft.items.length ? ` (${stashTotalItems} picks including picks hidden in the other mode)` : ''} — remove an item before adding more.</div>
+        <div role="status" className="view-subtitle">Playlist limit of {MAX_PLAYLIST_ITEMS} items reached{capHintBreakdown ? ` (${plural(stashTotalItems, 'pick')} including ${capHintBreakdown})` : stashTotalItems > draft.items.length ? ` (${plural(stashTotalItems, 'pick')} including picks hidden in the other mode)` : ''} — remove an item before adding more.</div>
       )}
 
       <div className="playlist-editor-row">

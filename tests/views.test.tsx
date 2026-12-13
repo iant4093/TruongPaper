@@ -57,7 +57,8 @@ beforeAll(() => {
 afterEach(() => {
   cleanup();
   localStorage.clear();
-  useFeedback.setState({ toasts: [], confirm: null });
+  // Round-38 #14: clear confirmQueue too — a queued confirm must not leak.
+  useFeedback.setState({ toasts: [], confirm: null, confirmQueue: [] });
   useAppStore.setState(initial, true);
 });
 
@@ -178,18 +179,25 @@ describe('Main studio window', () => {
     const photoFit = settings!.defaultFitMode;
     const fit = screen.getByRole('combobox', { name: 'Scene fit mode' });
     try {
-      // Round-35 seed guard: SEEDED Photography default != 'fit_black'
-      // before the scene pick, whatever the shared backend default is —
-      // otherwise a backend default of 'fit_black' would make the
-      // unchanged-default assert below pass vacuously (the scene pick and
-      // the photo default reporting the same value). The scene's current
-      // framing is likewise asserted != the option about to be picked, so
-      // the saved fit_black assert proves a CHANGE. Both are restored in
-      // the finally.
+      // Round-35 seed guard, round-38 #8 backend-side form: SEEDED
+      // Photography default AND scene framing are both seeded to a literal
+      // 'fill' (!= the 'fit_black' pick below) and verified BACKEND-side
+      // (settings_get / library_list_wallpapers) before the pick — a
+      // merely local assert on the captured scene/default could pass
+      // vacuously when the shared backend already held 'fit_black' (the
+      // scene pick and the photo default reporting the same value), and
+      // the saved fit_black assert then proves no CHANGE. Both seeds are
+      // restored in the finally.
       await act(async () => { await updateSettings({ defaultFitMode: 'fill' }); });
-      expect(useAppStore.getState().settings!.defaultFitMode).toBe('fill');
-      expect(useAppStore.getState().settings!.defaultFitMode).not.toBe('fit_black');
-      expect(scene.adjustments.fitMode).not.toBe('fit_black');
+      await vi.waitFor(async () => {
+        const seededSettings = await invoke<{ defaultFitMode: string }>('settings_get');
+        expect(seededSettings.defaultFitMode).toBe('fill');
+      });
+      await act(async () => { await useAppStore.getState().updateWallpaperAdjustments(scene.wallpaperId, { ...scene.adjustments, fitMode: 'fill' }); });
+      await vi.waitFor(async () => {
+        const seededSaved = await invoke<Array<{ wallpaperId: string; adjustments: { fitMode?: string } }>>('library_list_wallpapers');
+        expect(seededSaved.find((wallpaper) => wallpaper.wallpaperId === scene.wallpaperId)?.adjustments.fitMode).toBe('fill');
+      });
       fireEvent.click(fit);
       await act(async () => { fireEvent.click(screen.getByRole('option', { name: 'Fit, black bars' })); });
       expect(fit.textContent).toBe('Fit, black bars');
@@ -309,7 +317,10 @@ describe('Main studio window', () => {
         expect(saved.rotationIntervalSeconds).toBe(nextRotation);
       });
     } finally {
-      await act(async () => { await useAppStore.getState().updateSettings({ rotationIntervalSeconds: rotationBefore }); });
+      // Round-38 #8: per-op own-try restore via the helper.
+      await restoreEachInOwnTry([
+        async () => { await useAppStore.getState().updateSettings({ rotationIntervalSeconds: rotationBefore }); },
+      ]);
     }
     const fit = details.getByRole('combobox', { name: 'Photo fit' });
     const [value, label] = fitBefore === 'fit_black' ? ['fill', 'Fill screen (crop)'] : ['fit_black', 'Fit, black bars'];
@@ -325,7 +336,9 @@ describe('Main studio window', () => {
       });
       expect(useAppStore.getState().monitors.map((monitor) => monitor.activeSource)).toEqual(sourcesBefore);
     } finally {
-      await act(async () => { await useAppStore.getState().updateSettings({ defaultFitMode: fitBefore }); });
+      await restoreEachInOwnTry([
+        async () => { await useAppStore.getState().updateSettings({ defaultFitMode: fitBefore }); },
+      ]);
     }
   });
 
@@ -364,7 +377,9 @@ describe('Main studio window', () => {
         expect(saved.defaultFitMode).toBe(nextFit);
       });
     } finally {
-      await act(async () => { await useAppStore.getState().updateSettings({ defaultFitMode: fitBefore }); });
+      await restoreEachInOwnTry([
+        async () => { await useAppStore.getState().updateSettings({ defaultFitMode: fitBefore }); },
+      ]);
     }
     // Drive the Match-display-orientation checkbox itself (counting it
     // alone let a dead onChange pass): toggling must flip
@@ -381,7 +396,9 @@ describe('Main studio window', () => {
         expect(saved.skipMismatchedOrientation).toBe(nextSkip);
       });
     } finally {
-      await act(async () => { await useAppStore.getState().updateSettings({ skipMismatchedOrientation: skipBefore }); });
+      await restoreEachInOwnTry([
+        async () => { await useAppStore.getState().updateSettings({ skipMismatchedOrientation: skipBefore }); },
+      ]);
     }
   });
 
@@ -418,12 +435,24 @@ describe('Main studio window', () => {
       return wallpapers.find((w) => label.startsWith(w.title))?.type ?? `unknown:${label}`;
     });
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Videos' })); });
-    await vi.waitFor(() => expect(visibleTypes().length).toBeGreaterThan(0));
+    // Round-38 #7: wait for the TYPE predicate itself (non-empty AND every
+    // visible tile is a video) — a bare length>0 wait satisfied instantly
+    // on the pre-filter grid, leaving the every-type assert below racing
+    // the filter landing.
+    await vi.waitFor(() => {
+      const types = visibleTypes();
+      expect(types.length).toBeGreaterThan(0);
+      expect(types.every((type) => type === 'video')).toBe(true);
+    });
     expect(visibleTypes().every((type) => type === 'video')).toBe(true);
     expect(screen.getByRole('button', { name: 'Details for Lo-fi Train Window' })).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Details for Neon Rain City' })).toBeNull();
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Scenes' })); });
-    await vi.waitFor(() => expect(visibleTypes().length).toBeGreaterThan(0));
+    await vi.waitFor(() => {
+      const types = visibleTypes();
+      expect(types.length).toBeGreaterThan(0);
+      expect(types.every((type) => type === 'scene')).toBe(true);
+    });
     expect(visibleTypes().every((type) => type === 'scene')).toBe(true);
     expect(screen.getByRole('button', { name: 'Details for Neon Rain City' })).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Details for Lo-fi Train Window' })).toBeNull();
@@ -434,7 +463,11 @@ describe('Main studio window', () => {
     expect(wallpapers.some((w) => w.type === 'web')).toBe(true);
     expect(screen.getByRole('button', { name: 'Web' })).toBeTruthy();
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Web' })); });
-    await vi.waitFor(() => expect(visibleTypes().length).toBeGreaterThan(0));
+    await vi.waitFor(() => {
+      const types = visibleTypes();
+      expect(types.length).toBeGreaterThan(0);
+      expect(types.every((type) => type === 'web')).toBe(true);
+    });
     expect(visibleTypes().every((type) => type === 'web')).toBe(true);
     expect(screen.getByRole('button', { name: 'Details for Audio Orb Visualizer' })).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Details for Neon Rain City' })).toBeNull();
@@ -467,6 +500,17 @@ describe('Main studio window', () => {
       await act(async () => { fireEvent.click(drawer.getByRole('button', { name: 'Set as wallpaper' })); });
       expect(drawer.getByText('Current on this display')).toBeTruthy();
 
+      // Round-38 #9: seed DISPLAY-2 UNPAUSED backend-side and WAIT for it
+      // landed BEFORE driving Studio's Pause — the DISPLAY-2 pin below
+      // (pause must be DISPLAY-1 only) is only meaningful against a
+      // verified-unpaused DISPLAY-2 baseline; an unseeded shared-backend
+      // paused flag would make that pin fail (or float) independently of
+      // the click under test.
+      await act(async () => { await useAppStore.getState().setPlaybackPaused(false, 'DISPLAY-2'); });
+      await vi.waitFor(async () => {
+        const seededMonitors = await invoke<Array<{ monitorId: string; userPaused: boolean }>>('monitors_list');
+        expect(seededMonitors.find((m) => m.monitorId === 'DISPLAY-2')?.userPaused).toBe(false);
+      });
       // Drive Studio's own Pause button while BOTH windows are mounted: it
       // must reach the backend (playback_set_paused) — proven by the
       // backend monitor list flipping to paused (only that invoke changes

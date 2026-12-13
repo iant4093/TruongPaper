@@ -14,11 +14,21 @@ pub const PUBLISHED_FILE_DETAILS_URL: &str =
 /// Largest metadata response that is read (1 MiB).
 const MAX_RESPONSE_BYTES: u64 = 1024 * 1024;
 
-/// Largest plausible Workshop file size kept from a response (2 GiB,
-/// the guest-download archive cap in this crate): larger declared
-/// sizes are absurd (they render as exabyte-scale "GB" in the UI) and
-/// drop to the 0 default instead of passing through unchecked.
-const MAX_PLAUSIBLE_FILE_SIZE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// Largest plausible Workshop file size kept from a response (1 TiB):
+/// larger declared sizes are absurd (they render as exabyte-scale "GB"
+/// in the UI) and drop to the 0 default instead of passing through
+/// unchecked. This is deliberately SEPARATE from (and far above) the
+/// guest-download archive cap: legitimate Steam items larger than
+/// 2 GiB exist and their declared size must survive for display even
+/// though the guest downloader would refuse the archive itself.
+const MAX_PLAUSIBLE_FILE_SIZE_BYTES: u64 = 1024 * 1024 * 1024 * 1024;
+
+/// Smallest plausible `time_updated` kept from a response (Unix secs):
+/// 2001-09-09. Steam/Workshop cannot have an update time before this
+/// era (Workshop launched years later), so anything older (e.g. `1`,
+/// which renders as a 1970 date in the UI) is implausible and drops to
+/// the 0 default, mirroring the future-skew clamp below.
+const MIN_PLAUSIBLE_TIME_UPDATED_SECS: u64 = 1_000_000_000;
 
 /// Clock-skew allowance for `time_updated`: a Steam timestamp modestly
 /// ahead of the local clock is kept, anything further out is not a
@@ -45,7 +55,7 @@ fn plausible_time_updated(details: &serde_json::Value) -> u64 {
         .saturating_add(MAX_TIME_UPDATED_SKEW_SECS)
         .min(MAX_DATE_SECS);
     u64_field(details, "time_updated")
-        .filter(|&time| time <= max)
+        .filter(|&time| time >= MIN_PLAUSIBLE_TIME_UPDATED_SECS && time <= max)
         .unwrap_or(0)
 }
 
@@ -515,6 +525,26 @@ mod tests {
         let p = parse_published_file_details("2841928371", &body).unwrap();
         assert_eq!(p.file_size_bytes, 0);
         assert_eq!(p.time_updated, 0);
+        // A legitimate >2 GiB item keeps its size (the cap is decoupled
+        // from the 2 GiB guest-download archive cap), while an
+        // implausibly PAST update time (1 = 1970 in the UI) drops to 0
+        // like the future clamp.
+        let mut body = sample(431960);
+        body["response"]["publishedfiledetails"][0]["file_size"] = json!(5 * 1024 * 1024 * 1024u64);
+        body["response"]["publishedfiledetails"][0]["time_updated"] = json!(1u64);
+        let p = parse_published_file_details("2841928371", &body).unwrap();
+        assert_eq!(p.file_size_bytes, 5 * 1024 * 1024 * 1024);
+        assert_eq!(p.time_updated, 0);
+        let mut body = sample(431960);
+        body["response"]["publishedfiledetails"][0]["time_updated"] =
+            json!(MIN_PLAUSIBLE_TIME_UPDATED_SECS - 1);
+        let p = parse_published_file_details("2841928371", &body).unwrap();
+        assert_eq!(p.time_updated, 0);
+        let mut body = sample(431960);
+        body["response"]["publishedfiledetails"][0]["time_updated"] =
+            json!(MIN_PLAUSIBLE_TIME_UPDATED_SECS);
+        let p = parse_published_file_details("2841928371", &body).unwrap();
+        assert_eq!(p.time_updated, MIN_PLAUSIBLE_TIME_UPDATED_SECS);
         // Just over the plausible file-size cap drops to the default;
         // a far-future (year 2100) update time drops too.
         let mut body = sample(431960);

@@ -1575,6 +1575,118 @@ fn declared_function_return_widths(src: &str) -> HashMap<String, usize> {
     map
 }
 
+/// Names of declared functions returning an integer type (`int`/`uint`/
+/// `ivec*`/`uvec*` and the `intN`/`uintN` spellings), by the same scan
+/// shape as [`declared_function_return_widths`]. A `%` operand that is a
+/// call to one of these is integer-typed (merged into the integer-name
+/// set by the scalar-conversion pass), so `getN(x) % 32` keeps its `%`
+/// instead of converting through float `mod()`.
+fn declared_int_function_names(src: &str) -> HashSet<String> {
+    let is_int_ty = |ty: &str| {
+        matches!(
+            ty,
+            "int"
+                | "uint"
+                | "ivec2"
+                | "ivec3"
+                | "ivec4"
+                | "uvec2"
+                | "uvec3"
+                | "uvec4"
+                | "int2"
+                | "int3"
+                | "int4"
+                | "uint2"
+                | "uint3"
+                | "uint4"
+        )
+    };
+    let cleaned: String = strip_comments(src);
+    let bytes = cleaned.as_bytes();
+    let is_id = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut map: HashMap<String, bool> = HashMap::new();
+    let mut ambiguous: HashSet<String> = HashSet::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'(' {
+            i += 1;
+            continue;
+        }
+        let mut end = i;
+        while end > 0 && bytes[end - 1].is_ascii_whitespace() {
+            end -= 1;
+        }
+        let mut start = end;
+        while start > 0 && is_id(bytes[start - 1]) {
+            start -= 1;
+        }
+        let name = &cleaned[start..end];
+        if name.is_empty() || matches!(name, "if" | "while" | "for" | "switch" | "return") {
+            i += 1;
+            continue;
+        }
+        let mut ty_end = start;
+        while ty_end > 0 && bytes[ty_end - 1].is_ascii_whitespace() {
+            ty_end -= 1;
+        }
+        let mut ty_start = ty_end;
+        while ty_start > 0 && is_id(bytes[ty_start - 1]) {
+            ty_start -= 1;
+        }
+        let ty_tok = &cleaned[ty_start..ty_end];
+        let prev_ok = ty_start == 0
+            || !matches!(cleaned.as_bytes()[ty_start - 1], b'.')
+                && !is_id(cleaned.as_bytes()[ty_start - 1]);
+        if !is_int_ty(ty_tok) || !prev_ok {
+            i += 1;
+            continue;
+        }
+        let Some(close) = matching_close_after(bytes, i, b'(', b')') else {
+            i += 1;
+            continue;
+        };
+        let after = cleaned[close + 1..].trim_start().chars().next();
+        if !matches!(after, Some('{') | Some(';')) {
+            i += 1;
+            continue;
+        }
+        if ambiguous.contains(name) {
+            i += 1;
+            continue;
+        }
+        match map.entry(name.to_string()) {
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(true);
+            }
+            std::collections::hash_map::Entry::Occupied(_) => {
+                ambiguous.insert(name.to_string());
+            }
+        }
+        i += 1;
+    }
+    map.into_keys().filter(|n| !ambiguous.contains(n)).collect()
+}
+
+/// Whether `word` is a built-in whose return type is integer (scalar or
+/// vector) regardless of its arguments: bit casts/counts and texture
+/// size reads. Type-preserving builtins (`abs`, `clamp`, …) are not
+/// listed — their result family follows the arguments.
+fn is_known_int_builtin(word: &str) -> bool {
+    matches!(
+        word,
+        "floatBitsToInt"
+            | "floatBitsToUint"
+            | "textureSize"
+            | "findLSB"
+            | "findMSB"
+            | "bitCount"
+            | "bitfieldExtract"
+            | "bitfieldReverse"
+            | "asint"
+            | "asuint"
+    )
+}
+
 /// Names declared with an integer type (`int`/`uint`/`ivec*`/`uvec*` and the
 /// `intN`/`uintN` spellings), statement- and parameter-scoped, grouped
 /// declarators included. Used to keep integer `%` unrewritten (GLSL `%` on
@@ -2301,8 +2413,22 @@ fn binary_operand_width(
         match bytes[i] {
             b'(' | b'[' | b'{' => bracket += 1,
             b')' | b']' | b'}' => bracket -= 1,
-            b'/' if bracket <= 0 && matches!(bytes.get(i + 1), Some(b'/') | Some(b'*')) => {
-                i += 2;
+            b'/' if matches!(bytes.get(i + 1), Some(b'/') | Some(b'*')) => {
+                // Skip the FULL comment: operators/brackets inside a
+                // block (or line) comment are not code and must not
+                // count as binary operators or move the bracket depth.
+                if bytes[i + 1] == b'*' {
+                    i += 2;
+                    while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                        i += 1;
+                    }
+                    i = (i + 2).min(bytes.len());
+                } else {
+                    i += 2;
+                    while i < bytes.len() && bytes[i] != b'\n' {
+                        i += 1;
+                    }
+                }
                 continue;
             }
             b'*' | b'/' | b'%' | b'+' | b'-' | b'<' | b'>' | b'=' | b'!' | b'&' | b'|'
@@ -2581,8 +2707,22 @@ fn widen_narrow_binary_operand_depth(
         match bytes[i] {
             b'(' | b'[' | b'{' => bracket += 1,
             b')' | b']' | b'}' => bracket -= 1,
-            b'/' if bracket <= 0 && matches!(bytes.get(i + 1), Some(b'/') | Some(b'*')) => {
-                i += 2;
+            b'/' if matches!(bytes.get(i + 1), Some(b'/') | Some(b'*')) => {
+                // Skip the FULL comment: operators/brackets inside a
+                // block (or line) comment are not code and must not
+                // count as binary operators or move the bracket depth.
+                if bytes[i + 1] == b'*' {
+                    i += 2;
+                    while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                        i += 1;
+                    }
+                    i = (i + 2).min(bytes.len());
+                } else {
+                    i += 2;
+                    while i < bytes.len() && bytes[i] != b'\n' {
+                        i += 1;
+                    }
+                }
                 continue;
             }
             byte if bracket <= 0 => {
@@ -5188,7 +5328,10 @@ pub fn apply_scalar_conversion_compatibility(src: &str) -> String {
     // Names declared with an integer type anywhere in the shader: a `%`
     // with an integer-typed operand is integer modulo in GLSL too and must
     // keep its `%` (see `rewrite_modulo_typed`).
-    let int_names = declared_integer_names(src);
+    let mut int_names = declared_integer_names(src);
+    // Int-returning declared functions read as integer-typed call
+    // operands for `%` retention (`getN(x) % 32` keeps its `%`).
+    int_names.extend(declared_int_function_names(src));
     let widths = declared_vector_widths(src);
     let array_dims = declared_array_names(src);
     let types = declared_scalar_types(src);
@@ -6251,6 +6394,35 @@ fn convert_scalar_decl(
     }
 }
 
+/// `s` with any leading `//` / `/* … */` comments removed (repeated,
+/// whitespace between them allowed): declaration-head scans must read
+/// the first real token, not a leading comment (`/*x*/ float a = …`
+/// previously read `/*x*/` as the type and missed the declaration).
+fn strip_leading_comments(mut s: &str) -> &str {
+    loop {
+        let t = s.trim_start();
+        if let Some(rest) = t.strip_prefix("/*") {
+            match rest.find("*/") {
+                Some(end) => {
+                    s = &rest[end + 2..];
+                    continue;
+                }
+                None => return t,
+            }
+        }
+        if let Some(rest) = t.strip_prefix("//") {
+            match rest.find('\n') {
+                Some(end) => {
+                    s = &rest[end + 1..];
+                    continue;
+                }
+                None => return "",
+            }
+        }
+        return t;
+    }
+}
+
 /// Converts one declaration statement core (no trailing `;`, no comment):
 /// `<qualifiers> <type> <declarators>`.
 fn convert_one_scalar_decl(
@@ -6267,6 +6439,7 @@ fn convert_one_scalar_decl(
     let mut rest = t;
     let mut qualifiers: Vec<&str> = Vec::new();
     loop {
+        rest = strip_leading_comments(rest);
         let Some(first) = rest.split_whitespace().next() else {
             return None;
         };
@@ -6312,7 +6485,7 @@ fn convert_one_scalar_decl(
     }
     // The segment is a single declaration by construction (the caller split
     // on `;` and stripped any leading boundary/control header).
-    let after_ty = rest.strip_prefix(ty)?.trim_start();
+    let after_ty = strip_leading_comments(rest.strip_prefix(ty)?);
     let declarators = split_top_level_commas(after_ty);
     if declarators.len() == 1 && !declarators[0].contains('=') {
         return None;
@@ -6918,7 +7091,8 @@ fn inside_index_bracket(s: &str, pos: usize) -> bool {
 /// Whether an operand expression is integer-typed for `%` purposes: a bare
 /// member/index chain over a declared integer variable, an `int(...)` /
 /// `uint(...)` conversion, or an arithmetic expression built only from
-/// declared integer variables and integer literals (no calls, no float
+/// declared integer variables and integer literals (no unknown-return
+/// calls except int-returning ones, no float
 /// literals). A lone integer literal is *not* typed here — `float % 32`
 /// still converts through `mod()`; the literal only matters once the other
 /// operand (or an index context) makes the operation integer.
@@ -7009,6 +7183,7 @@ fn operand_is_integer_typed(op: &str, int_names: &HashSet<String>) -> bool {
         let bytes = inner.as_bytes();
         let mut idents: Vec<String> = Vec::new();
         let mut has_call = false;
+        let mut has_int_call = false;
         let mut has_float = false;
         let mut i = 0usize;
         while i < bytes.len() {
@@ -7044,6 +7219,36 @@ fn operand_is_integer_typed(op: &str, int_names: &HashSet<String>) -> bool {
                 let is_int_cast =
                     (word == "int" || word == "uint") && j < bytes.len() && bytes[j] == b'(';
                 if j < bytes.len() && bytes[j] == b'(' && !is_int_cast {
+                    // Int-returning calls are integer-typed operands:
+                    // declared int functions (merged into `int_names`
+                    // by the caller), known int builtins, and int
+                    // vector constructors. Their arguments decide
+                    // nothing (only the return type does), so the
+                    // argument list is skipped whole.
+                    let is_int_call = int_names.contains(word)
+                        || is_known_int_builtin(word)
+                        || matches!(
+                            word,
+                            "ivec2"
+                                | "ivec3"
+                                | "ivec4"
+                                | "uvec2"
+                                | "uvec3"
+                                | "uvec4"
+                                | "int2"
+                                | "int3"
+                                | "int4"
+                                | "uint2"
+                                | "uint3"
+                                | "uint4"
+                        );
+                    if is_int_call {
+                        if let Some(close) = matching_close_after(bytes, j, b'(', b')') {
+                            has_int_call = true;
+                            i = close + 1;
+                            continue;
+                        }
+                    }
                     has_call = true;
                 }
                 // A word right after `.` is a swizzle/member suffix of the
@@ -7058,7 +7263,7 @@ fn operand_is_integer_typed(op: &str, int_names: &HashSet<String>) -> bool {
             }
             i += 1;
         }
-        !idents.is_empty()
+        (!idents.is_empty() || has_int_call)
             && !has_call
             && !has_float
             && idents.iter().all(|id| int_names.contains(id.as_str()))
@@ -8477,7 +8682,11 @@ pub(crate) fn attribute_declarations(src: &str) -> Vec<(u32, String, String)> {
     let mut out: Vec<(u32, String, String)> = Vec::new();
     let mut attr_loc = 0u32;
     let mut pending: std::collections::VecDeque<String> = std::collections::VecDeque::new();
-    let mut lines = src.lines();
+    // Scan the comment-stripped source: the per-line `//` split below
+    // missed declarations led by a `/* … */` block comment (the
+    // comment text read as the line head and the starter test failed).
+    let stripped_src = strip_comments(src);
+    let mut lines = stripped_src.lines();
     while let Some(line) = lines.next() {
         pending.push_back(line.to_string());
         while let Some(text) = pending.pop_front() {
@@ -9292,7 +9501,11 @@ fn collect_global_const_ints(
                     - masked_segment.matches('}').count() as i32;
                 seg_offset += segment.len();
                 if seg_depth_before == 0 {
-                    let seg_text = segment.trim().trim_end_matches([';', '}']).trim();
+                    // Head-parse the comment-MASKED segment: a leading
+                    // block comment (`/* note */ const int N = 4;`)
+                    // read as the decl head on the raw text and the
+                    // declaration was missed entirely.
+                    let seg_text = masked_segment.trim().trim_end_matches([';', '}']).trim();
                     // `(precision|static)* const (precision|static)* int
                     // <declarators>` — `static` before or after `const`.
                     let Some(rest) = const_int_decl_rest(seg_text)
@@ -10335,9 +10548,11 @@ fn upgrade_to_naga_glsl450(
             // their conditional originals stay in place entirely.
             if !stage_needed_names.is_empty() && depth_before[logical_start] == 0 {
                 // `static` before or after `const` strips its twin too
-                // (same head parser as the collector).
-                let const_int_rest =
-                    const_int_decl_rest(t).map(|rest| rest.trim().trim_end_matches(';').trim());
+                // (same head parser as the collector). Head-parse the
+                // comment-masked line: a leading block comment
+                // (`/* note */ const int N = 4;`) hid the declaration.
+                let const_int_rest = const_int_decl_rest(masked_t)
+                    .map(|rest| rest.trim().trim_end_matches(';').trim());
                 if let Some(rest) = const_int_rest {
                     // The declaration ends at its first `;`: anything
                     // after it on the same line is following code
@@ -10801,7 +11016,11 @@ fn upgrade_to_naga_glsl450(
                 // stays implicit; precision qualifiers are dropped.
                 let interp_prefix: String = {
                     let mut seen: Vec<&str> = Vec::new();
-                    for tok in masked_t.split_whitespace() {
+                    // Skip `layout(…)` first (like the linked-fix site):
+                    // `layout(location = 0) flat in …` broke the scan
+                    // at the layout token and dropped the `flat`.
+                    let layout_stripped = strip_layout_parens(masked_t);
+                    for tok in layout_stripped.split_whitespace() {
                         let tok = tok.trim_end_matches(';');
                         if matches!(tok, "flat" | "centroid" | "noperspective" | "sample") {
                             if !seen.contains(&tok) {
@@ -11355,7 +11574,10 @@ pub fn parse_uniform_comment_metadata(source: &str) -> Vec<UniformCommentMetadat
         // statement on the line (`uniform float a; uniform float b; //
         // {…}` annotates `b` only) — parsing the whole line as one
         // declaration produced a bogus `a; uniform float b` entry.
-        let Some(last_segment) = code
+        // Strip comments from the code part first (a leading block
+        // comment made `uniform_decl_rest` miss the declaration).
+        let code_clean = strip_comments(code);
+        let Some(last_segment) = code_clean
             .split([';', '}'])
             .filter(|s| !s.trim().is_empty())
             .last()
@@ -11387,7 +11609,7 @@ pub fn parse_uniform_comment_metadata(source: &str) -> Vec<UniformCommentMetadat
                 .trim()
                 .trim_end_matches(',')
                 .trim();
-            if name.is_empty() {
+            if !is_ident(name) {
                 continue;
             }
             out.push(UniformCommentMetadata {

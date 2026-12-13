@@ -1032,8 +1032,11 @@ pub fn classify_candidate(
                     None
                 }
             })
+            // Zero API dimensions are UNKNOWN, exactly like the cached
+            // branch above (which requires w/h > 0): (0, 4000) must not
+            // read as a known portrait orientation.
             .or(match (width, height) {
-                (Some(w), Some(h)) => Some((w, h)),
+                (Some(w), Some(h)) if w > 0 && h > 0 => Some((w, h)),
                 _ => None,
             });
         if let Some((w, h)) = dims {
@@ -1528,6 +1531,10 @@ fn sync_photo_deck_inner(
     Ok(unique.len())
 }
 
+/// Orientation clause for deck queries: zero width/height counts as
+/// UNKNOWN (falls through to the `ELSE 1` pass), exactly like the
+/// cached-dimensions branch in [`classify_candidate`] — a 0 dimension
+/// must never read as a known portrait/landscape.
 fn deck_orientation_clause(filter: &PhotoFilter) -> &'static str {
     match filter.orientation() {
         None => "",
@@ -1535,7 +1542,7 @@ fn deck_orientation_clause(filter: &PhotoFilter) -> &'static str {
             " AND (
                 CASE
                     WHEN c.orientation IS NOT NULL THEN c.orientation = 'landscape'
-                    WHEN d.width IS NOT NULL AND d.height IS NOT NULL THEN d.width >= d.height
+                    WHEN d.width IS NOT NULL AND d.height IS NOT NULL AND d.width > 0 AND d.height > 0 THEN d.width >= d.height
                     ELSE 1
                 END
               )"
@@ -1544,7 +1551,7 @@ fn deck_orientation_clause(filter: &PhotoFilter) -> &'static str {
             " AND (
                 CASE
                     WHEN c.orientation IS NOT NULL THEN c.orientation = 'portrait'
-                    WHEN d.width IS NOT NULL AND d.height IS NOT NULL THEN d.height > d.width
+                    WHEN d.width IS NOT NULL AND d.height IS NOT NULL AND d.width > 0 AND d.height > 0 THEN d.height > d.width
                     ELSE 1
                 END
               )"
@@ -2389,28 +2396,33 @@ pub fn upsert_saved_album(conn: &Connection, album: &SavedAlbumUpsert) -> CoreRe
     // rename the oldest legacy row onto the canonical slug when no canonical
     // row exists yet (preserving its `added_at`), and delete every other
     // equivalent spelling, so exactly one row denotes the album afterwards.
+    // The whole merge + insert runs in ONE transaction (like
+    // `set_album_enabled`): autocommitting each legacy rename/delete before
+    // the INSERT could leave the album deleted/renamed-but-not-upserted if
+    // a later statement failed.
+    let tx = conn.unchecked_transaction()?;
     {
-        let canonical_exists = all_saved_album_slugs(conn)?.contains(&album.album_slug);
-        let legacy: Vec<String> = equivalent_saved_album_slugs(conn, &album.album_slug)?
+        let canonical_exists = all_saved_album_slugs(&tx)?.contains(&album.album_slug);
+        let legacy: Vec<String> = equivalent_saved_album_slugs(&tx, &album.album_slug)?
             .into_iter()
             .filter(|stored| stored != &album.album_slug)
             .collect();
         for (index, legacy_slug) in legacy.iter().enumerate() {
             let renamed = index == 0
                 && !canonical_exists
-                && conn.execute(
+                && tx.execute(
                     "UPDATE saved_albums SET album_slug = ?1 WHERE album_slug = ?2",
                     params![album.album_slug, legacy_slug],
                 )? > 0;
             if !renamed {
-                conn.execute(
+                tx.execute(
                     "DELETE FROM saved_albums WHERE album_slug = ?1",
                     params![legacy_slug],
                 )?;
             }
         }
     }
-    conn.execute(
+    tx.execute(
         "INSERT INTO saved_albums (
             album_slug, title, description, category, album_url,
             cover_thumbnail_url, cover_blurhash, image_count, is_enabled, added_at
@@ -2439,11 +2451,13 @@ pub fn upsert_saved_album(conn: &Connection, album: &SavedAlbumUpsert) -> CoreRe
             album.added_at,
         ],
     )?;
+    tx.commit()?;
     Ok(())
 }
 
 /// Bulk form of [`upsert_saved_album`] plus the enabled flag, for restoring
-/// many saved albums under one DB lock / transaction (backup import).
+/// many saved albums under one DB lock, one transaction per entry
+/// (backup import).
 ///
 /// The single-album form re-scans and re-sorts every stored slug (twice per
 /// call, plus once more in [`set_album_enabled`]) — importing thousands of
@@ -2486,8 +2500,7 @@ pub fn upsert_saved_albums_bulk(
             .or_default()
             .push(stored.clone());
     }
-    let mut stmt = conn.prepare(
-        "INSERT INTO saved_albums (
+    const BULK_INSERT_SQL: &str = "INSERT INTO saved_albums (
             album_slug, title, description, category, album_url,
             cover_thumbnail_url, cover_blurhash, image_count, is_enabled, added_at
         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
@@ -2502,8 +2515,7 @@ pub fn upsert_saved_albums_bulk(
                 ELSE saved_albums.cover_blurhash
             END,
             image_count = COALESCE(excluded.image_count, saved_albums.image_count),
-            is_enabled = excluded.is_enabled",
-    )?;
+            is_enabled = excluded.is_enabled";
     let mut stored_count = 0usize;
     for (album, enabled) in albums {
         if parse_album_slug(&album.album_slug).as_deref() != Some(album.album_slug.as_str()) {
@@ -2517,11 +2529,24 @@ pub fn upsert_saved_albums_bulk(
             .into_iter()
             .filter(|stored| stored != &album.album_slug)
             .collect();
+        // One transaction per entry (like `set_album_enabled` and the
+        // single-album form): the legacy rename/delete merge and the
+        // INSERT commit or roll back together, instead of autocommitting
+        // each merge step before an INSERT that might fail. The
+        // in-memory snapshot maps below are only mutated AFTER this
+        // entry commits, so a rolled-back entry leaves them describing
+        // the pre-entry state exactly as the DB does.
+        let tx = match conn.unchecked_transaction() {
+            Ok(tx) => tx,
+            Err(_) => continue,
+        };
         let mut entry_failed = false;
+        let mut renames: Vec<String> = Vec::new();
+        let mut deletions: Vec<String> = Vec::new();
         for (index, legacy_slug) in legacy.iter().enumerate() {
             let mut renamed = false;
             if index == 0 && !canonical_exists {
-                match conn.execute(
+                match tx.execute(
                     "UPDATE saved_albums SET album_slug = ?1 WHERE album_slug = ?2",
                     params![album.album_slug, legacy_slug],
                 ) {
@@ -2533,16 +2558,8 @@ pub fn upsert_saved_albums_bulk(
                 break;
             }
             if renamed {
-                present.remove(legacy_slug);
-                present.insert(album.album_slug.clone());
-                if let Some(group) = by_canonical.get_mut(&album.album_slug) {
-                    for stored in group.iter_mut() {
-                        if stored == legacy_slug {
-                            *stored = album.album_slug.clone();
-                        }
-                    }
-                }
-            } else if conn
+                renames.push(legacy_slug.clone());
+            } else if tx
                 .execute(
                     "DELETE FROM saved_albums WHERE album_slug = ?1",
                     params![legacy_slug],
@@ -2552,37 +2569,55 @@ pub fn upsert_saved_albums_bulk(
                 entry_failed = true;
                 break;
             } else {
-                present.remove(legacy_slug);
-                if let Some(group) = by_canonical.get_mut(&album.album_slug) {
-                    group.retain(|stored| stored != legacy_slug);
-                }
+                deletions.push(legacy_slug.clone());
             }
         }
         if entry_failed {
             continue;
         }
-        match stmt.execute(params![
-            album.album_slug,
-            album.title,
-            album.description,
-            album.category,
-            album.album_url,
-            album.cover_thumbnail_url,
-            album.cover_blurhash,
-            album.image_count,
-            i32::from(*enabled),
-            album.added_at,
-        ]) {
-            Ok(_) => {
-                stored_count += 1;
-                if present.insert(album.album_slug.clone()) {
-                    by_canonical
-                        .entry(album.album_slug.clone())
-                        .or_default()
-                        .push(album.album_slug.clone());
+        let insert_result = tx.prepare(BULK_INSERT_SQL).and_then(|mut stmt| {
+            stmt.execute(params![
+                album.album_slug,
+                album.title,
+                album.description,
+                album.category,
+                album.album_url,
+                album.cover_thumbnail_url,
+                album.cover_blurhash,
+                album.image_count,
+                i32::from(*enabled),
+                album.added_at,
+            ])
+        });
+        if insert_result.is_err() {
+            continue;
+        }
+        if tx.commit().is_err() {
+            continue;
+        }
+        for legacy_slug in &deletions {
+            present.remove(legacy_slug);
+            if let Some(group) = by_canonical.get_mut(&album.album_slug) {
+                group.retain(|stored| stored != legacy_slug);
+            }
+        }
+        for legacy_slug in &renames {
+            present.remove(legacy_slug);
+            present.insert(album.album_slug.clone());
+            if let Some(group) = by_canonical.get_mut(&album.album_slug) {
+                for stored in group.iter_mut() {
+                    if stored == legacy_slug {
+                        *stored = album.album_slug.clone();
+                    }
                 }
             }
-            Err(_) => continue,
+        }
+        stored_count += 1;
+        if present.insert(album.album_slug.clone()) {
+            by_canonical
+                .entry(album.album_slug.clone())
+                .or_default()
+                .push(album.album_slug.clone());
         }
     }
     Ok(stored_count)
@@ -3004,6 +3039,34 @@ mod tests {
             c("new", None, None, Some("portrait"), &[]),
             CandidateStatus::UniqueAndUnseen
         );
+        // Zero API dimensions are unknown too (like the cached branch):
+        // (0, 4000) must not read as known portrait vs a landscape
+        // requirement, and (4000, 0) must not read as known landscape
+        // vs a portrait requirement.
+        assert_eq!(
+            c("new", Some(0), Some(4000), Some("landscape"), &[]),
+            CandidateStatus::UniqueAndUnseen
+        );
+        assert_eq!(
+            c("new", Some(4000), Some(0), Some("portrait"), &[]),
+            CandidateStatus::UniqueAndUnseen
+        );
+        assert_eq!(
+            c("new", Some(0), Some(0), Some("portrait"), &[]),
+            CandidateStatus::UniqueAndUnseen
+        );
+        // The deck clause treats zero dims as unknown the same way
+        // (both orientations fall through to the pass-through ELSE).
+        for req in ["landscape", "portrait"] {
+            let clause = deck_orientation_clause(&PhotoFilter {
+                required_orientation: Some(req.into()),
+                ..PhotoFilter::default()
+            });
+            assert!(
+                clause.contains("d.width > 0") && clause.contains("d.height > 0"),
+                "{req} deck clause must skip zero dims: {clause}"
+            );
+        }
         // A cached row's effective (EXIF-rotated) dimensions win over the
         // raw API dimensions: cached portrait 3000x4000 vs API landscape
         // 4000x3000.

@@ -305,9 +305,33 @@ pub unsafe fn poll_desktop_cursor_win32(
     Some((norm_x, norm_y, is_desktop_visible_under_cursor))
 }
 
+/// macOS desktop left-button certainty (round-38): `Some(true)` only
+/// when the button is held AND no normal app window covers the point;
+/// `Some(false)` when the button is not held (certain regardless of
+/// coverage); `None` (unknown sample) when the button is held but
+/// coverage is `Some(true)` or unknown (`None`) — a covered/unknown
+/// held button must never be reported as a release, which the consumer
+/// would turn into Up+Click crossing into the covering app. Returning
+/// `None` makes the consumer emit Up only (Windows parity).
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn macos_desktop_left_pressed(pressed: bool, covered: Option<bool>) -> Option<bool> {
+    if !pressed {
+        return Some(false);
+    }
+    match covered {
+        Some(false) => Some(true),
+        // Covered, or coverage itself unknown: button state for
+        // desktop-forwarding purposes is not certain.
+        _ => None,
+    }
+}
+
 /// macOS: returns `(norm_x, norm_y, left_pressed)` for `screen_frame` (Cocoa coordinates), where
-/// `left_pressed` is suppressed whenever a normal app window (`kCGWindowLayer == 0`) is under the
-/// cursor so clicks in other apps never reach the wallpaper.
+/// `left_pressed` is reported only when no normal app window
+/// (`kCGWindowLayer == 0`) covers (the cursor point), so clicks in
+/// other apps never reach the wallpaper. A covered (or
+/// coverage-unknown) held button yields `None` (unknown sample) rather
+/// than a conflated release — see [`macos_desktop_left_pressed`].
 #[cfg(target_os = "macos")]
 pub fn poll_desktop_cursor_macos(
     screen_frame: objc2_foundation::NSRect,
@@ -328,20 +352,28 @@ pub fn poll_desktop_cursor_macos(
         cocoa_point_to_quartz(mouse_cocoa.x, mouse_cocoa.y, primary_screen_height);
 
     let pressed_buttons = NSEvent::pressedMouseButtons();
-    let mut left_pressed = (pressed_buttons & 1) != 0;
+    let pressed = (pressed_buttons & 1) != 0;
 
-    // Only report left_pressed = true if no normal application window (kCGWindowLayer == 0) covers (quartz_x, quartz_y)
-    if left_pressed && is_point_covered_by_normal_window_macos(quartz_x, quartz_y) {
-        left_pressed = false;
-    }
+    // Only a held button needs the coverage query: report
+    // left_pressed = true only if no normal application window
+    // (kCGWindowLayer == 0) covers (quartz_x, quartz_y). Covered or
+    // unknown coverage with a held button returns `None` (unknown
+    // sample) via the helper — never a conflated `false` release.
+    let covered = pressed.then(|| is_point_covered_by_normal_window_macos(quartz_x, quartz_y));
+    let left_pressed = macos_desktop_left_pressed(pressed, covered.flatten())?;
 
     Some((norm_x, norm_y, left_pressed))
 }
 
 /// Bounds (Quartz, top-left origin) of every on-screen normal window (`kCGWindowLayer == 0`).
 /// Uses `CGWindowListCopyWindowInfo`, never `NSWindow.occlusionState`.
+///
+/// `None` is UNKNOWN: a NULL return from `CGWindowListCopyWindowInfo`
+/// (round-38) must never be conflated with an empty window list —
+/// consumers hold their previous decision/sample instead of flapping
+/// to "nothing covers" (Playing / unpressed).
 #[cfg(target_os = "macos")]
-pub fn query_normal_window_bounds_macos() -> Vec<ScreenRect> {
+pub fn query_normal_window_bounds_macos() -> Option<Vec<ScreenRect>> {
     use core_foundation::array::CFArray;
     use core_foundation::base::{CFType, TCFType};
     use core_foundation::boolean::CFBoolean;
@@ -361,7 +393,7 @@ pub fn query_normal_window_bounds_macos() -> Vec<ScreenRect> {
         )
     };
     if arr_ptr.is_null() {
-        return rects;
+        return None;
     }
     let arr: CFArray<CFDictionary<CFString, CFType>> =
         unsafe { CFArray::wrap_under_create_rule(arr_ptr as _) };
@@ -431,12 +463,15 @@ pub fn query_normal_window_bounds_macos() -> Vec<ScreenRect> {
             }
         }
     }
-    rects
+    Some(rects)
 }
 
+/// `Some(covered)` when the window list is known, `None` when it is
+/// unknown (see [`query_normal_window_bounds_macos`] round-38).
 #[cfg(target_os = "macos")]
-fn is_point_covered_by_normal_window_macos(quartz_x: f64, quartz_y: f64) -> bool {
-    is_point_covered_by_any(quartz_x, quartz_y, &query_normal_window_bounds_macos())
+fn is_point_covered_by_normal_window_macos(quartz_x: f64, quartz_y: f64) -> Option<bool> {
+    query_normal_window_bounds_macos()
+        .map(|rects| is_point_covered_by_any(quartz_x, quartz_y, &rects))
 }
 
 #[cfg(test)]
@@ -510,6 +545,21 @@ mod tests {
         assert!(cursor_window_does_not_cover(0, true, false));
         // WS_EX_LAYERED alone (0x80000) is not transparency.
         assert!(!cursor_window_does_not_cover(0x80000, false, false));
+    }
+
+    #[test]
+    fn macos_held_button_is_unknown_when_covered_or_coverage_unknown() {
+        // Held + uncovered: certain press.
+        assert_eq!(macos_desktop_left_pressed(true, Some(false)), Some(true));
+        // Held + covered: unknown sample, never a conflated release
+        // (round-38) — the consumer emits Up only, no spurious Click.
+        assert_eq!(macos_desktop_left_pressed(true, Some(true)), None);
+        // Held + unknown window list: likewise unknown.
+        assert_eq!(macos_desktop_left_pressed(true, None), None);
+        // Not held: certain release whatever coverage says.
+        assert_eq!(macos_desktop_left_pressed(false, Some(true)), Some(false));
+        assert_eq!(macos_desktop_left_pressed(false, Some(false)), Some(false));
+        assert_eq!(macos_desktop_left_pressed(false, None), Some(false));
     }
 
     #[test]

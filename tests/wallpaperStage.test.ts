@@ -161,7 +161,11 @@ function page(opts: { nullRootAtLoad?: boolean; reducedMotion?: boolean; compute
     // exactly like the real cascade: the previous any-element fake
     // returned the cover-adjusted root value for every element, so a
     // stage reading the WRONG element (e.g. the cover) could still pass.
-    if (el !== root) return { opacity: '1' };
+    // Round-38 #23: compare against the CURRENT documentElement, not the
+    // load-time root — after the parser/reveal swaps documentElement for
+    // a new root, reads on the NEW root must carry the custom/covered
+    // opacity and reads on the REPLACED root must read default.
+    if (el !== document.documentElement) return { opacity: '1' };
     // Internal sheet level (never the JS getter, which may throw): this
     // is the state the real cascade would see during the read.
     disabledDuringReads.push(disabledLevel);
@@ -312,7 +316,11 @@ it('round-27: a throwing getComputedStyle at reveal does not remove the cover; t
   expect(p.root.animate).not.toHaveBeenCalled();
   // Host retry once the platform read works again: full reveal, cover
   // removed exactly once, fade to the now-readable opacity.
-  p.getComputedStyle.mockImplementation(() => ({ opacity: '0.42' }));
+  // Round-38 #22: the heal RETAINS element-awareness — only the root
+  // carries the custom opacity; any other element still reads '1', so a
+  // reveal reading the wrong element keeps failing this leg.
+  p.getComputedStyle.mockImplementation((el: unknown) => ({ opacity: el === p.root ? '0.42' : '1' }));
+  expect(p.getComputedStyle(p.cover)).toEqual({ opacity: '1' });
   p.reveal();
   expect(p.root.animate).toHaveBeenCalledTimes(1);
   expect(p.root.animate).toHaveBeenCalledWith(
@@ -494,6 +502,30 @@ it("round-25: reveal fade animates from 0 to the root's computed opacity with th
     [{ opacity: 0 }, { opacity: '0.42' }],
     { id: 'truongpaper-reveal', duration: 180, easing: 'ease-out' },
   );
+});
+
+it('round-38 #23: getComputedStyle fake follows the CURRENT documentElement — a swapped-in root carries the custom opacity, the replaced root reads default', () => {
+  const p = page({ computedOpacity: '0.42' });
+  p.reveal();
+  expect(p.root.animate).toHaveBeenCalledTimes(1);
+  // <html> is REPLACED (a fresh root element): the fake must key on the
+  // CURRENT documentElement. The load-time-root compare read the new
+  // root as a non-root ('1') and the replaced root as the root ('0.42')
+  // — both wrong, and a reveal fading the new root to its custom
+  // opacity could not be pinned.
+  const newRoot = { append: vi.fn(), animate: vi.fn(() => ({})) };
+  p.document.documentElement = newRoot;
+  expect(p.getComputedStyle(newRoot)).toEqual({ opacity: '0.42' }); // current root: custom
+  expect(p.getComputedStyle(p.root)).toEqual({ opacity: '1' }); // replaced root: default
+  expect(p.getComputedStyle(p.cover)).toEqual({ opacity: '1' });
+  // The re-reveal on the new root fades to the CURRENT root's opacity.
+  p.reveal();
+  expect(newRoot.animate).toHaveBeenCalledTimes(1);
+  expect(newRoot.animate).toHaveBeenCalledWith(
+    [{ opacity: 0 }, { opacity: '0.42' }],
+    { id: 'truongpaper-reveal', duration: 180, easing: 'ease-out' },
+  );
+  expect(p.root.animate).toHaveBeenCalledTimes(1); // old root not re-faded
 });
 
 it('round-30 #19: a NON-DEFAULT prior cover disabled state is restored verbatim after a throwing reveal (not hardcoded enabled)', () => {

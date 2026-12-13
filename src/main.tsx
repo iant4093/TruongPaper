@@ -6,7 +6,7 @@ import './styles/theme.css';
 
 /** Last-resort boot UI (plain DOM) when even mounting React fails — never a white screen. */
 function showBootError(error: unknown): void {
-  const message = error instanceof Error ? error.message : String(error);
+  const message = (error instanceof Error ? error.message : String(error)) || 'Unknown error';
   const root = document.getElementById('root') ?? document.body;
   root.replaceChildren();
   const box = document.createElement('div');

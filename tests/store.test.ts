@@ -497,6 +497,10 @@ describe('store → invoke() contract', () => {
     expect(useAppStore.getState().pendingUntrustedApplication?.source).toEqual({ kind: 'workshop', wallpaperId: appC });
     expect(useAppStore.getState().pendingUntrustedApplication?.applySeq).toBe(1); // monC's first apply
     expect(useAppStore.getState().pendingUntrustedApplication?.wallpaperId).not.toBe(appB);
+    // Round-38 #6: settling the promoted C clears the slot — the seq-stale
+    // B, skipped at promotion, must never resurface behind it.
+    useAppStore.getState().dismissUntrustedApplication();
+    expect(useAppStore.getState().pendingUntrustedApplication).toBeNull();
   });
 
   it('round-37 #3: tombstoned OCCUPANT does not block promotion — deleting the occupant wallpaper promotes the valid queued prompt behind it', async () => {
@@ -539,6 +543,43 @@ describe('store → invoke() contract', () => {
     expect(useAppStore.getState().pendingUntrustedApplication?.source).toEqual({ kind: 'workshop', wallpaperId: appB });
     expect(useAppStore.getState().pendingUntrustedApplication?.applySeq).toBe(1);
     // Settling B clears the slot — the tombstoned A never resurfaces.
+    useAppStore.getState().dismissUntrustedApplication();
+    expect(useAppStore.getState().pendingUntrustedApplication).toBeNull();
+  });
+
+  it('round-38 #3: canonical Application classifier — type " Application " (Rust-trim + ASCII-fold) parks for trust, never skips to a blind apply', async () => {
+    const appId = 'workshop:trust-canonical-type38';
+    const mon = 'MCT1-38';
+    useAppStore.setState({
+      monitors: [{ monitorId: mon, userPaused: false, activeSource: { kind: 'photo_api' } } as never],
+      // The backend accepts this spelling as an Application; an exact
+      // `type === 'application'` gate would skip the trust park entirely
+      // and fall through to monitor_apply_wallpaper, which the backend
+      // then refuses at spawn with no prompt.
+      wallpapers: [{ wallpaperId: appId, title: 'Canonical Type App', type: ' Application ', userProperties: {}, adjustments: {} } as never],
+    });
+    invokeMock.mockImplementation(async (cmd: string, args?: never) => {
+      const a = (args ?? {}) as { wallpaperId?: string };
+      if (cmd === 'application_is_trusted') return false;
+      if (cmd === 'application_fingerprint') return `fp-${a.wallpaperId}`;
+      return responses[cmd] ?? null;
+    });
+    await expect(useAppStore.getState().applyMonitorSource(mon, { kind: 'workshop', wallpaperId: appId }))
+      .rejects.toMatchObject({ name: 'CancelledError' });
+    expect(useAppStore.getState().pendingUntrustedApplication).toMatchObject({
+      wallpaperId: appId,
+      monitorId: mon,
+      fingerprint: `fp-${appId}`,
+      expectedFingerprint: `fp-${appId}`,
+    });
+    expect(useAppStore.getState().pendingUntrustedApplication?.source).toEqual({ kind: 'workshop', wallpaperId: appId });
+    // No blind backend apply for the canonical-Application spelling.
+    expect(calls().filter(([cmd]) => cmd === 'monitor_apply_wallpaper')).toEqual([]);
+    // The park is the LOCAL-known shape (no list fetch/probe was needed).
+    expect(calls()).toEqual([
+      ['application_is_trusted', { wallpaperId: appId }],
+      ['application_fingerprint', { wallpaperId: appId }],
+    ]);
     useAppStore.getState().dismissUntrustedApplication();
     expect(useAppStore.getState().pendingUntrustedApplication).toBeNull();
   });
@@ -797,6 +838,60 @@ describe('store → invoke() contract', () => {
       ['application_fingerprint', { wallpaperId: appId }],
     ]);
     // Never parked a null fingerprint — consent cannot bind to unread bytes.
+    expect(useAppStore.getState().pendingUntrustedApplication).toBeNull();
+  });
+
+  it('round-38 #1: fingerprint-failure exit PROMOTES the queued prompt — a superseding apply whose fingerprint throws evicts the stale occupant and surfaces the valid queue', async () => {
+    const appA = 'workshop:trust-fp-promote38-a';
+    const appB = 'workshop:trust-fp-promote38-b';
+    const appC = 'workshop:trust-fp-promote38-c';
+    const monA = 'MFP1-38';
+    const monB = 'MFP2-38';
+    useAppStore.setState({
+      monitors: [
+        { monitorId: monA, userPaused: false, activeSource: { kind: 'photo_api' } } as never,
+        { monitorId: monB, userPaused: false, activeSource: { kind: 'photo_api' } } as never,
+      ],
+      wallpapers: [
+        { wallpaperId: appA, title: 'FpPromote App A', type: 'application', userProperties: {}, adjustments: {} } as never,
+        { wallpaperId: appB, title: 'FpPromote App B', type: 'application', userProperties: {}, adjustments: {} } as never,
+        { wallpaperId: appC, title: 'FpPromote App C', type: 'application', userProperties: {}, adjustments: {} } as never,
+      ],
+    });
+    invokeMock.mockImplementation(async (cmd: string, args?: never) => {
+      const a = (args ?? {}) as { wallpaperId?: string };
+      if (cmd === 'application_is_trusted') return false;
+      if (cmd === 'application_fingerprint') {
+        if (a.wallpaperId === appC) throw new Error('exe unreadable');
+        return `fp-${a.wallpaperId}`;
+      }
+      return responses[cmd] ?? null;
+    });
+    // A occupies monA's slot; B queues behind it on monB.
+    await expect(useAppStore.getState().applyMonitorSource(monA, { kind: 'workshop', wallpaperId: appA }))
+      .rejects.toMatchObject({ name: 'CancelledError' });
+    await expect(useAppStore.getState().applyMonitorSource(monB, { kind: 'workshop', wallpaperId: appB }))
+      .rejects.toMatchObject({ name: 'CancelledError' });
+    expect(useAppStore.getState().pendingUntrustedApplication).toMatchObject({ wallpaperId: appA, monitorId: monA });
+    // A NEWER apply on monA (appC) supersedes the occupant's seq, then its
+    // fingerprint read THROWS out of the known-Application path. The throw
+    // exit must promote FIRST: the now-stale A is evicted and the valid
+    // queued B surfaces — throwing straight out would strand B behind the
+    // dead A (and never park C on a null fingerprint).
+    await expect(useAppStore.getState().applyMonitorSource(monA, { kind: 'workshop', wallpaperId: appC }))
+      .rejects.toThrow(/Could not read the current executable fingerprint of .*FpPromote App C.*refusing to ask/);
+    expect(useAppStore.getState().pendingUntrustedApplication).toMatchObject({
+      wallpaperId: appB,
+      monitorId: monB,
+      fingerprint: `fp-${appB}`,
+      expectedFingerprint: `fp-${appB}`,
+    });
+    expect(useAppStore.getState().pendingUntrustedApplication?.source).toEqual({ kind: 'workshop', wallpaperId: appB });
+    expect(useAppStore.getState().pendingUntrustedApplication?.wallpaperId).not.toBe(appA);
+    expect(useAppStore.getState().pendingUntrustedApplication?.wallpaperId).not.toBe(appC);
+    // C never reached a backend apply.
+    expect(calls().filter(([cmd]) => cmd === 'monitor_apply_wallpaper')).toEqual([]);
+    useAppStore.getState().dismissUntrustedApplication();
     expect(useAppStore.getState().pendingUntrustedApplication).toBeNull();
   });
 
@@ -2010,6 +2105,60 @@ describe('store → invoke() contract', () => {
     await vi.waitFor(() => expect(useAppStore.getState().settings?.maxPhotoCacheBytes).toBe(200 * MB));
     expect(reads).toBe(3);
     expect(useAppStore.getState().settings).toMatchObject({ fpsCap: 60, maxPhotoCacheBytes: 200 * MB, transitionType: 'crossfade' });
+  });
+
+  it('round-38 #4: DEFERRED converge BOUND — a PERMANENT settings_get failure stops after the bounded requeued passes (no forever loop)', async () => {
+    const MB = 1024 * 1024;
+    useAppStore.setState({
+      settings: { maxPhotoCacheBytes: 100 * MB, transitionType: 'crossfade', fpsCap: 30 } as never,
+      photoStatus: status as never,
+    });
+    let backend: Record<string, unknown> = { maxPhotoCacheBytes: 100 * MB, transitionType: 'crossfade', fpsCap: 30 };
+    let releaseWrite!: () => void;
+    const writeGate = new Promise<void>((resolve) => { releaseWrite = resolve; });
+    let updates = 0;
+    let reads = 0;
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'settings_update') {
+        updates += 1;
+        if (updates === 1) { await writeGate; backend = { ...backend, fpsCap: 60 }; }
+        return null;
+      }
+      if (cmd === 'photo_set_cache_limit') {
+        backend = { ...backend, maxPhotoCacheBytes: 200 * MB }; // committed BEFORE the failing eviction
+        throw new Error('eviction exploded during write');
+      }
+      if (cmd === 'settings_get') {
+        reads += 1;
+        // Read 1 = the write's own verify snapshot (succeeds, predates the
+        // cache commit). EVERY converge read after it fails PERMANENTLY —
+        // the bounded retry chain must stop instead of re-reading forever.
+        if (reads === 1) return { maxPhotoCacheBytes: 100 * MB, transitionType: 'write-read', fpsCap: 60 };
+        throw new Error('settings_get permanently down');
+      }
+      if (cmd === 'photo_get_status') return { ...status, maxCacheBytes: 200 * MB };
+      return responses[cmd] ?? null;
+    });
+    const write = useAppStore.getState().updateSettings({ fpsCap: 60 } as never);
+    await vi.waitFor(() => expect(updates).toBe(1));
+    await expect(useAppStore.getState().setCacheLimit(200 * MB)).rejects.toThrow('eviction exploded during write');
+    expect(reads).toBe(0); // converge deferred behind the in-flight write
+    releaseWrite();
+    await write;
+    // 1 write-verify read + exactly 5 bounded converge passes (requeued
+    // passes 1..5; the 5th consecutive requeue drops the pending flag).
+    // A forever-loop mutant keeps invoking settings_get past this count
+    // (and/or never reaches a stable total), so the waitFor below plus the
+    // stability pin after it are the bound proof.
+    await vi.waitFor(() => expect(reads).toBe(6), { timeout: 10000 });
+    // The converged value never landed: the write's stale snapshot stands.
+    expect(useAppStore.getState().settings).toMatchObject({ fpsCap: 60, maxPhotoCacheBytes: 100 * MB, transitionType: 'write-read' });
+    // No forever loop: after the bound, timer advancement alone (well past
+    // the final backoff delays) fires NO further settings_get invokes.
+    const readsAtBound = reads;
+    await new Promise((resolve) => { setTimeout(resolve, 400); });
+    expect(reads).toBe(readsAtBound);
+    expect(calls().filter(([cmd]) => cmd === 'settings_get')).toHaveLength(readsAtBound);
   });
 
   it('best-effort refresh failure: photo_get_status rejecting AFTER a landed mutation does not reject the rotate wrapper (and rotate never re-executes)', async () => {
@@ -5053,7 +5202,9 @@ describe('round-9 landing/tombstone race pins', () => {
     // resurrectsDeleted(fresh) is true, so the targeted rollback is skipped
     // and the fallback mergeNew only adds the never-deleted new item.
     expect(useAppStore.getState().wallpapers.map((w) => w.wallpaperId)).not.toContain('workshop:1');
-    expect(useAppStore.getState().wallpapers.map((w) => w.wallpaperId)).toEqual(expect.arrayContaining(['workshop:2', 'workshop:3']));
+    // Round-38 #5: EXACT list (order included) — arrayContaining let a
+    // phantom extra entry (or a wrong order) pass the stale-merge pin.
+    expect(useAppStore.getState().wallpapers.map((w) => w.wallpaperId)).toEqual(['workshop:2', 'workshop:3']);
     expect(useAppStore.getState().writeError).toContain('write refused');
   });
 
@@ -5089,7 +5240,8 @@ describe('round-9 landing/tombstone race pins', () => {
     ]);
     await writingAssert;
     expect(useAppStore.getState().wallpapers.map((w) => w.wallpaperId)).not.toContain(absent);
-    expect(useAppStore.getState().wallpapers.map((w) => w.wallpaperId)).toEqual(expect.arrayContaining(['workshop:2', fresh]));
+    // Round-38 #5: EXACT list (order included), as the resurrectsDeleted twin.
+    expect(useAppStore.getState().wallpapers.map((w) => w.wallpaperId)).toEqual(['workshop:2', fresh]);
     expect(useAppStore.getState().writeError).toContain('write refused');
   });
 
@@ -5473,6 +5625,63 @@ describe('round-9 landing/tombstone race pins', () => {
       renderGpu: 'auto',
     });
     expect(useAppStore.getState().settings?.photoCaptionByMonitor).toEqual(canonicalCaptions);
+  });
+
+  it('round-38 #2: rollback canonical photoCaptionByMonitor BRANCHES — null map → {}, JSON-dropped entries excluded from the 64-cap, seq-form parts (landed + failing verify accepted and published canonical)', async () => {
+    const runLeg = async (patchCaptions: unknown, backendCaptions: unknown) => {
+      invokeMock.mockClear();
+      useAppStore.setState({
+        settings: { fpsCap: 30, photoCaptionByMonitor: { M9: { time: true, album: false, exif: false } } } as never,
+      });
+      let reads = 0;
+      invokeMock.mockImplementation(async (cmd: string) => {
+        if (cmd === 'settings_update') return null; // the write LANDS backend-side
+        if (cmd === 'settings_get') {
+          reads += 1;
+          if (reads === 1) throw new Error('verify read transiently down');
+          return { fpsCap: 30, photoCaptionByMonitor: backendCaptions };
+        }
+        return null;
+      });
+      await expect(useAppStore.getState().updateSettings({ photoCaptionByMonitor: patchCaptions } as never)).resolves.toBeUndefined();
+      expect(reads).toBe(2);
+      // The published settings are the backend's canonical map wholesale.
+      expect(useAppStore.getState().settings?.photoCaptionByMonitor).toEqual(backendCaptions);
+    };
+    // Leg A — null map: the backend stores `{}` for a null caption map.
+    // Canonicalizing null verbatim would falsely reject the landed write
+    // (and poison confirmedSettings with null); canonical null -> {} is
+    // what the re-read's `{}` must match.
+    await runLeg(null, {});
+    // Leg B — seq-form parts: `[time, album, exif]` arrays (the backend
+    // tuple spelling) map BY INDEX. Object-field mapping alone would read
+    // every part false and falsely reject; the canonical object form is
+    // what the re-read carries (missing third element -> false).
+    await runLeg(
+      { M1: [true, false, true], M2: [false, true] },
+      {
+        M1: { time: true, album: false, exif: true },
+        M2: { time: false, album: true, exif: false },
+      },
+    );
+    // Leg C — JSON-dropped entries never reach the backend map, so they
+    // must NOT count toward the 64-entry cap. The dropped keys sort FIRST
+    // ('00…' < 'M…'): counting them toward the cap would truncate the
+    // surviving map to 61 valid entries and falsely reject a landed write
+    // whose backend kept all 64.
+    const valid64 = Object.fromEntries(
+      Array.from({ length: 64 }, (_, i) => [`M${String(i).padStart(3, '0')}`, { time: true, album: false, exif: false }]),
+    );
+    await runLeg(
+      {
+        '00-dropped-undefined': undefined,
+        '01-dropped-function': () => {},
+        '02-dropped-symbol': Symbol('dropped'),
+        ...valid64,
+      },
+      valid64,
+    );
+    expect(Object.keys(useAppStore.getState().settings!.photoCaptionByMonitor!).length).toBe(64);
   });
 
   it('migration invalid-slug skip + "Invalid album" wording: flag written, legacy keys removed, no retry next launch', async () => {

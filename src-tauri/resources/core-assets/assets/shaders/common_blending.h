@@ -208,8 +208,8 @@ vec3 ApplyBlending(int mode, vec3 base, vec3 layer, float amount) {
     else if (mode == 11) result = mix(2.0 * base * layer, 1.0 - 2.0 * (1.0 - base) * (1.0 - layer), step(vec3(0.5), base));
     else if (mode == 12) result = mix(base - (1.0 - 2.0 * layer) * base * (1.0 - base), base + (2.0 * layer - 1.0) * (sqrt(max(base, vec3(0.0))) - base), step(vec3(0.5), layer));
     else if (mode == 13) result = mix(2.0 * base * layer, 1.0 - 2.0 * (1.0 - base) * (1.0 - layer), step(vec3(0.5), layer));
-    else if (mode == 14) result = BlendLinearLight(base, layer);
-    else if (mode == 15) result = BlendVividLight(base, layer);
+    else if (mode == 14) result = BlendVividLight(base, layer);
+    else if (mode == 15) result = BlendLinearLight(base, layer);
     else if (mode == 16) result = BlendPinLight(base, layer);
     else if (mode == 17) result = BlendHardMix(base, layer);
     else if (mode == 18) result = abs(base - layer);

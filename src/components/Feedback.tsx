@@ -9,6 +9,13 @@ import type { WallpaperSource } from '../types/ipc';
 /** At most this many toasts on screen; the rest wait their turn in the queue below. */
 const MAX_VISIBLE_TOASTS = 3;
 
+/** Hard iteration bound for foreign-list walks in this file, aligned
+ *  with the store's MAX_ARRAY_SNAPSHOT_ITEMS: a seeded list with a
+ *  hostile/infinite iterator (or a huge length) must never freeze a
+ *  render/effect — walks truncate at the cap, and presence proofs
+ *  based on a truncated walk skip/fail closed instead. */
+const MAX_FOREIGN_LIST_ITEMS = 10_000;
+
 /** Short re-check grace when the auto-dismiss timer fires while the toast /
  *  banner is hovered or focused: re-arming the FULL duration (the old
  *  behaviour) kept a just-unhovered toast alive for another whole
@@ -66,7 +73,10 @@ const safeToasts = (list: unknown): Toast[] => {
   const out: Toast[] = [];
   try {
     if (!Array.isArray(list)) return [];
+    let examined = 0;
     for (const entry of list) {
+      examined += 1;
+      if (examined > MAX_FOREIGN_LIST_ITEMS) break;
       const snap = snapshotToast(entry);
       if (!snap || seen.has(snap.id)) continue;
       seen.add(snap.id);
@@ -139,9 +149,16 @@ const snapshotPending = (entry: unknown): PendingUntrustedApplication | null => 
     } else {
       return null;
     }
-    const fingerprint = p.fingerprint;
+    // Fingerprints read in their OWN guarded passes (like applySeq
+    // below): a throwing getter defaults to undefined instead of
+    // nulling the whole entry via the outer catch — an evicted park
+    // silently cleared a prompt that should have rendered without
+    // its (unreadable) fingerprint.
+    let fingerprint: PendingUntrustedApplication['fingerprint'];
+    try { fingerprint = p.fingerprint; } catch { fingerprint = undefined; }
     if (fingerprint !== undefined && fingerprint !== null && typeof fingerprint !== 'string') return null;
-    const expectedFingerprint = p.expectedFingerprint;
+    let expectedFingerprint: PendingUntrustedApplication['expectedFingerprint'];
+    try { expectedFingerprint = p.expectedFingerprint; } catch { expectedFingerprint = undefined; }
     if (expectedFingerprint !== undefined && expectedFingerprint !== null && typeof expectedFingerprint !== 'string') return null;
     // Optional fields read in their OWN guarded passes: a throwing getter
     // must default them to undefined, not null the whole (otherwise valid)
@@ -163,7 +180,10 @@ const snapshotPending = (entry: unknown): PendingUntrustedApplication | null => 
 const safeWallpaperTitle = (list: unknown, wallpaperId: string): string | undefined => {
   try {
     if (!Array.isArray(list)) return undefined;
+    let examined = 0;
     for (const w of list) {
+      examined += 1;
+      if (examined > MAX_FOREIGN_LIST_ITEMS) break;
       try {
         if (!w || typeof w !== 'object') continue;
         if (!Object.hasOwn(w, 'wallpaperId')) continue;
@@ -434,6 +454,7 @@ const confirmPromotionFromQueue = (queue: unknown): { confirm: ConfirmRequest; c
     len = queue.length;
   } catch { return null; }
   if (!Number.isFinite(len) || len <= 0) return null;
+  len = Math.min(len, MAX_FOREIGN_LIST_ITEMS);
   let head: unknown;
   let headIndex = -1;
   for (let i = 0; i < len; i += 1) {
@@ -598,13 +619,26 @@ const ConfirmDialogContent: React.FC<{ request: ConfirmRequest }> = ({ request }
   }, []);
   const cancelRef = useRef<HTMLButtonElement>(null);
   const dialogRef = useRef<HTMLDivElement>(null);
+  // Backdrop-cancel press origin: a press starting IN the panel and
+  // released on the backdrop delivers the click to the backdrop —
+  // that straddle must not cancel. Only a press that started on the
+  // backdrop itself cancels (no recorded press = a bare/synthetic
+  // click, which keeps cancelling as before).
+  const backdropPressRef = useRef<boolean | null>(null);
   // Shared modal behaviour: focus moves to Cancel, Tab stays inside, Escape cancels, focus returns.
   // Every answer carries this prompt's id, so it can never resolve a different (newer) prompt.
   useModalFocus(true, dialogRef, () => answer(false, request.id), cancelRef);
   return (
-    <div className="modal-backdrop" onClick={() => answer(false, request.id)}>
+    <div className="modal-backdrop"
+      onPointerDown={(e) => { backdropPressRef.current = e.target === e.currentTarget; }}
+      onMouseDown={(e) => { backdropPressRef.current = e.target === e.currentTarget; }}
+      onClick={() => {
+        const onBackdrop = backdropPressRef.current;
+        backdropPressRef.current = null;
+        if (onBackdrop !== false) answer(false, request.id);
+      }}>
       <div ref={dialogRef} className="panel confirm-dialog" role="alertdialog" aria-modal="true" aria-labelledby="confirm-title"
-        aria-describedby={request.message ? 'confirm-message' : undefined} onClick={(e) => e.stopPropagation()}>
+        aria-describedby={request.message ? 'confirm-message' : undefined} onClick={(e) => { backdropPressRef.current = null; e.stopPropagation(); }}>
         <h3 id="confirm-title">{request.title}</h3>
         {request.message && <p id="confirm-message">{request.message}</p>}
         <div className="confirm-actions">
@@ -727,6 +761,7 @@ const trustPromotionFromQueue = (rawQueue: unknown, excludeIdentity: string | nu
     len = rawQueue.length;
   } catch { return null; }
   if (!Number.isFinite(len) || len <= 0) return null;
+  len = Math.min(len, MAX_FOREIGN_LIST_ITEMS);
   for (let qi = 0; qi < len; qi += 1) {
     let head: PendingUntrustedApplication | null = null;
     try {
@@ -787,6 +822,9 @@ const UntrustedApplicationPromptContent: React.FC<{
   const busy = confirming || (externalConfirming && !failed && !errorSettled);
   const dialogRef = useRef<HTMLDivElement>(null);
   const cancelRef = useRef<HTMLButtonElement>(null);
+  // Backdrop-cancel press origin (ConfirmDialogContent parity): a
+  // panel-start press released on the backdrop must not dismiss.
+  const backdropPressRef = useRef<boolean | null>(null);
   // Initial focus must never target the disabled Cancel button (busy prompts have both
   // buttons disabled, e.g. when a generic confirm interrupted and this prompt remounts):
   // hand the shared hook a proxy that is empty while busy, so it skips straight to the
@@ -994,9 +1032,16 @@ const UntrustedApplicationPromptContent: React.FC<{
     })();
   };
   return (
-    <div className="modal-backdrop" onClick={handleDismiss}>
+    <div className="modal-backdrop"
+      onPointerDown={(e) => { backdropPressRef.current = e.target === e.currentTarget; }}
+      onMouseDown={(e) => { backdropPressRef.current = e.target === e.currentTarget; }}
+      onClick={() => {
+        const onBackdrop = backdropPressRef.current;
+        backdropPressRef.current = null;
+        if (onBackdrop !== false) handleDismiss();
+      }}>
       <div ref={dialogRef} className="panel confirm-dialog" role="alertdialog" aria-modal="true" aria-labelledby="trust-title"
-        aria-describedby="trust-message" onClick={(e) => e.stopPropagation()}>
+        aria-describedby="trust-message" onClick={(e) => { backdropPressRef.current = null; e.stopPropagation(); }}>
         <h3 id="trust-title">Run “{name}”?</h3>
         <p id="trust-message">
           This Application wallpaper is a program and runs with your account’s access to your files.
@@ -1221,14 +1266,23 @@ export const StatusBanner: React.FC = () => {
     // Skip when the list is the unreadable fallback sentinel (getter
     // threw): an empty present-set would prune every dismissed id.
     if (toastsReadFailedRef.current || toastsRaw === EMPTY_TOASTS) return;
-    if (!Array.isArray(toastsRaw)) return;
+    // Array.isArray itself throws on a revoked proxy: unreadable
+    // means skip the prune (presence unprovable), never escape the
+    // effect and unmount the banner/root.
+    let isArray = false;
+    try { isArray = Array.isArray(toastsRaw); } catch { return; }
+    if (!isArray) return;
     const presentIds = new Set<number>();
     // A throwing iterator (foreign array/proxy whose next() throws
     // mid-walk) must skip the prune entirely: unguarded, it escaped the
     // effect and unmounted the banner/root, and the partially-walked
-    // present-set would also have pruned ids still in the list.
+    // present-set would also have pruned ids still in the list. Past
+    // the iteration cap the walk is likewise incomplete, so skip.
     try {
+      let examined = 0;
       for (const entry of toastsRaw) {
+        examined += 1;
+        if (examined > MAX_FOREIGN_LIST_ITEMS) return;
         const id = safeToastId(entry);
         if (id !== null) presentIds.add(id);
       }
@@ -1291,7 +1345,12 @@ export const StatusBanner: React.FC = () => {
       const raw = state ? state.toasts : undefined;
       if (Array.isArray(raw)) {
         gone = true;
+        let examined = 0;
         for (const entry of raw) {
+          // Past the iteration cap the list is unreadable-in-full: the
+          // id may still lurk beyond it, so gone cannot be proven.
+          examined += 1;
+          if (examined > MAX_FOREIGN_LIST_ITEMS) { gone = false; break; }
           // Single snapshot: id AND validity come from the SAME read, so a
           // per-read-varying entry cannot falsely read as gone (skipping
           // the local dismissal while its timer/undo latch already ran).

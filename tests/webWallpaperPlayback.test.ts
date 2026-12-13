@@ -340,7 +340,10 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
       return this.attrNodes.get(String(name).toLowerCase().split(':').pop()!) ?? null;
     }
     _namedGetItemNS(namespace: string | null, name: string) {
-      const key = String(name).toLowerCase().split(':').pop()!;
+      // Round-38 #20: LOCAL name VERBATIM — getNamedItemNS(ns,'xlink:src')
+      // MISSES a stored local 'src' (the name argument is a localName,
+      // never prefix-stripped).
+      const key = String(name).toLowerCase();
       const ns = namespace ? String(namespace) : null;
       return (ns !== null ? this.nsAttrNodes.get(`${ns}|${key}`) : this.attrNodes.get(key)) ?? null;
     }
@@ -386,7 +389,10 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
       if (key === 'src') this.srcLevel = String(value);
     }
     removeAttributeNS(namespace: string | null, name: string) {
-      const key = String(name).toLowerCase().split(':').pop()!;
+      // Round-38 #20: LOCAL name VERBATIM — removeAttributeNS(ns,
+      // 'xlink:src') removes NOTHING (a miss, src intact), never a
+      // prefix-stripped hit on the stored local 'src'.
+      const key = String(name).toLowerCase();
       const ns = namespace ? String(namespace) : null;
       if (ns !== null) {
         // Round-35: a foreign string removal DETACHES the attached
@@ -1027,7 +1033,10 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
       return this.attrNodes.get(String(name).toLowerCase().split(':').pop()!) ?? null;
     }
     _namedGetItemNS(namespace: string | null, name: string) {
-      const key = String(name).toLowerCase().split(':').pop()!;
+      // Round-38 #20: LOCAL name VERBATIM — getNamedItemNS(ns,'xlink:src')
+      // MISSES a stored local 'src' (the name argument is a localName,
+      // never prefix-stripped).
+      const key = String(name).toLowerCase();
       const ns = namespace ? String(namespace) : null;
       return (ns !== null ? this.nsAttrNodes.get(`${ns}|${key}`) : this.attrNodes.get(key)) ?? null;
     }
@@ -1070,7 +1079,10 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
       if (key === 'src') this.srcLevel = String(value);
     }
     removeAttributeNS(namespace: string | null, name: string) {
-      const key = String(name).toLowerCase().split(':').pop()!;
+      // Round-38 #20: LOCAL name VERBATIM — removeAttributeNS(ns,
+      // 'xlink:src') removes NOTHING (a miss, src intact), never a
+      // prefix-stripped hit on the stored local 'src'.
+      const key = String(name).toLowerCase();
       const ns = namespace ? String(namespace) : null;
       if (ns !== null) {
         // Round-35: a foreign string removal DETACHES the attached
@@ -7161,6 +7173,71 @@ it('round-31 #20/#22: ABSENT-attribute removes and force-MATCHED toggles are spe
   expect(parentToggle.paused).toBe(true); // NOT replayed
 });
 
+it('round-38 #20: NS fakes VERBATIM local names — removeAttributeNS/getNamedItemNS with a PREFIXED name miss (media + <source> twins; src intact, deferred play survives)', async () => {
+  const p = page();
+  const { win } = p;
+  const FOREIGN_NS = 'http://example.com/ns38';
+  const runMediaLeg = async (el: InstanceType<typeof p.Media>, op: () => void): Promise<boolean> => {
+    win.__truongpaper_set_paused(true);
+    await el.play();
+    expect(el.paused).toBe(true); // suppressed: deferred intent recorded
+    op();
+    win.__truongpaper_set_paused(false);
+    return el.paused === false; // true = deferred play SURVIVED the op
+  };
+  // Leg A — media, null-ns PREFIXED remove: 'xlink:src' is a localName
+  // VERBATIM miss (never prefix-stripped to 'src'), so the seeded src
+  // stays intact and the deferred play survives; getNamedItemNS misses
+  // the prefixed name while hitting the true local 'src'.
+  const mediaNull = new p.Media();
+  mediaNull.setAttribute('src', 'media-kept.mp4');
+  expect(mediaNull.attributes.getNamedItemNS(null, 'xlink:src')).toBeNull();
+  expect(mediaNull.attributes.getNamedItemNS(null, 'src')).not.toBeNull();
+  expect(await runMediaLeg(mediaNull, () => mediaNull.removeAttributeNS(null, 'xlink:src'))).toBe(true);
+  expect(mediaNull.src).toBe('media-kept.mp4');
+  expect(mediaNull.getAttribute('src')).toBe('media-kept.mp4');
+  expect(mediaNull.attributes.getNamedItemNS(null, 'xlink:src')).toBeNull();
+  expect(mediaNull.attributes.getNamedItemNS(null, 'src')).not.toBeNull();
+  // Leg B — media, FOREIGN-ns prefixed remove: misses the foreign local
+  // 'src' too (both the foreign attr and the no-namespace src intact).
+  const mediaForeign = new p.Media();
+  mediaForeign.setAttribute('src', 'media-nons.mp4');
+  mediaForeign.setAttributeNS(FOREIGN_NS, 'src', 'media-foreign.mp4');
+  expect(mediaForeign.attributes.getNamedItemNS(FOREIGN_NS, 'xlink:src')).toBeNull();
+  expect(mediaForeign.attributes.getNamedItemNS(FOREIGN_NS, 'src')).not.toBeNull();
+  expect(await runMediaLeg(mediaForeign, () => mediaForeign.removeAttributeNS(FOREIGN_NS, 'xlink:src'))).toBe(true);
+  expect(mediaForeign.src).toBe('media-nons.mp4');
+  expect(mediaForeign.getAttributeNS(FOREIGN_NS, 'src')).toBe('media-foreign.mp4');
+  expect(mediaForeign.attributes.getNamedItemNS(FOREIGN_NS, 'xlink:src')).toBeNull();
+  expect(mediaForeign.attributes.getNamedItemNS(FOREIGN_NS, 'src')).not.toBeNull();
+  // Leg C — <source>, foreign PREFIXED remove on the CHILD: the parent
+  // media's deferred play survives and both source attrs stay intact.
+  const parentForeign = new p.Media();
+  const sourceForeign = new p.FakeSourceElement();
+  sourceForeign.parentNode = parentForeign;
+  sourceForeign.setAttribute('src', 'source-nons.mp4');
+  sourceForeign.setAttributeNS(FOREIGN_NS, 'src', 'source-foreign.mp4');
+  expect(sourceForeign.attributes.getNamedItemNS(FOREIGN_NS, 'xlink:src')).toBeNull();
+  expect(sourceForeign.attributes.getNamedItemNS(FOREIGN_NS, 'src')).not.toBeNull();
+  expect(await runMediaLeg(parentForeign, () => sourceForeign.removeAttributeNS(FOREIGN_NS, 'xlink:src'))).toBe(true);
+  expect(sourceForeign.src).toBe('source-nons.mp4');
+  expect(sourceForeign.getAttributeNS(FOREIGN_NS, 'src')).toBe('source-foreign.mp4');
+  expect(sourceForeign.attributes.getNamedItemNS(FOREIGN_NS, 'xlink:src')).toBeNull();
+  expect(sourceForeign.attributes.getNamedItemNS(FOREIGN_NS, 'src')).not.toBeNull();
+  // Leg D — <source>, null-ns PREFIXED remove: same verbatim miss on the
+  // child (parent survives, child src intact).
+  const parentNull = new p.Media();
+  const sourceNull = new p.FakeSourceElement();
+  sourceNull.parentNode = parentNull;
+  sourceNull.setAttribute('src', 'source-kept.mp4');
+  expect(sourceNull.attributes.getNamedItemNS(null, 'xlink:src')).toBeNull();
+  expect(sourceNull.attributes.getNamedItemNS(null, 'src')).not.toBeNull();
+  expect(await runMediaLeg(parentNull, () => sourceNull.removeAttributeNS(null, 'xlink:src'))).toBe(true);
+  expect(sourceNull.src).toBe('source-kept.mp4');
+  expect(sourceNull.attributes.getNamedItemNS(null, 'xlink:src')).toBeNull();
+  expect(sourceNull.attributes.getNamedItemNS(null, 'src')).not.toBeNull();
+});
+
 it('round-25: toggleAttribute + NamedNodeMap resource resets (media and <source>) discard the deferred play while paused and withdraw detached parks', async () => {
   const p = page();
   const { win, idle, playing } = p;
@@ -8378,6 +8455,10 @@ it('round-37 #25: throwing animation.id getter between good animations — pause
   expect(otherAnim.playState).toBe('paused'); // CONTINUED past the bad entry
   win.__truongpaper_set_paused(false);
   expect(animation.playState).toBe('running');
+  // Round-38 #24: the throwing-id animation's OWN replay after thaw —
+  // its id read must be guarded at REPLAY too, not merely at pause/rate
+  // (a thaw-loop id read that threw would drop/skip its own play()).
+  expect(badAnim.playState).toBe('running');
   expect(otherAnim.playState).toBe('running'); // thaw replayed past the bad entry too
   // Rate sweep: same continuation under a rate change.
   expect(() => win.__truongpaper_apply_web_adjustments({ playbackSpeed: 2 })).not.toThrow();
@@ -8426,6 +8507,91 @@ it('round-37 #26a: throwing context.state BETWEEN good contexts — pause + thaw
   expect(good1.resume).toHaveBeenCalledTimes(1);
   expect(good2.resume).toHaveBeenCalledTimes(1);
   expect(badState.resume).toHaveBeenCalledTimes(0);
+});
+
+it('round-38 #21: throwing state poisoned AFTER pause (during suspended) — THAW collection guards exercised (liveSuspendedContexts skips it, liveMasterContexts skips it, addSuspendedContext sibling guard skips it)', async () => {
+  const p = page();
+  const { win, AudioNode, playing, animation } = p;
+  // Plain contexts (own suspend/resume, Captured masters) tracked via
+  // AudioNode.connect like the #26a leg — but here every context
+  // SUSPENDS NORMALLY first; the poison lands only once the bad context
+  // is INSIDE the suspended set, so the thaw-time collectors are the
+  // ones that must guard it (the #26a leg poisoned before pause, so its
+  // bad context never entered the suspended set and thaw never saw it).
+  const makeContext = () => {
+    const ctx: {
+      destination: object; state: string; master: { gain: { value: number } };
+      createGain: ReturnType<typeof vi.fn>; addEventListener: ReturnType<typeof vi.fn>;
+      suspend: ReturnType<typeof vi.fn>; resume: ReturnType<typeof vi.fn>;
+    } = {
+      destination: {},
+      state: 'running',
+      master: { gain: { value: 1 } },
+      createGain: vi.fn(() => ctx.master),
+      addEventListener: vi.fn(),
+      suspend: vi.fn(async () => { ctx.state = 'suspended'; }),
+      resume: vi.fn(async () => { ctx.state = 'running'; }),
+    };
+    new AudioNode(ctx).connect(ctx.destination); // track + master
+    return ctx;
+  };
+  win.__truongpaper_set_volume(0.5);
+  await playing.play();
+  const good1 = makeContext();
+  const bad = makeContext();
+  const good2 = makeContext();
+  // Pause NORMALLY: all three suspend and enter the suspended set.
+  win.__truongpaper_set_paused(true);
+  expect(good1.suspend).toHaveBeenCalledTimes(1);
+  expect(bad.suspend).toHaveBeenCalledTimes(1);
+  expect(good2.suspend).toHaveBeenCalledTimes(1);
+  expect(playing.paused).toBe(true);
+  expect(animation.playState).toBe('paused');
+  // Poison bad's state getter NOW (mid-suspension, bad already tracked
+  // in masterContexts/suspendedContexts/allContexts).
+  Object.defineProperty(bad, 'state', {
+    configurable: true,
+    get: () => { throw new Error('context state getter exploded at thaw'); },
+  });
+  // addSuspendedContext SIBLING guard: a late context connecting while
+  // paused adds itself via addSuspendedContext, which scans the existing
+  // suspended refs — the poisoned sibling must be skipped per-ref, the
+  // add must still land (late suspends), and the connect must not throw.
+  const late = makeContext();
+  // NOTE: makeContext's connect above already ran the connect-while-paused
+  // path for `late` (track + master + suspended-add + host suspend).
+  expect(late.suspend).toHaveBeenCalledTimes(1);
+  // liveMasterContexts guard: a mid-pause volume sync collects live
+  // masters through the poisoned sibling without throwing. (Gain VALUES
+  // are asserted after the thaw below: while paused every master gain
+  // sits at 0, so skip-vs-sync is only observable once the thaw's
+  // syncMasterNodes restores live masters to masterVolume.)
+  expect(() => win.__truongpaper_set_volume(0.75)).not.toThrow();
+  // THAW with the poison live: liveSuspendedContexts must skip bad
+  // per-ref (goods + late resume exactly once), the thaw must not throw,
+  // and the media/animation replay after the context loop must run.
+  expect(() => win.__truongpaper_set_paused(false)).not.toThrow();
+  expect(good1.resume).toHaveBeenCalledTimes(1);
+  expect(good2.resume).toHaveBeenCalledTimes(1);
+  expect(late.resume).toHaveBeenCalledTimes(1);
+  expect(bad.resume).toHaveBeenCalledTimes(0); // skipped at thaw: throwing state
+  expect(playing.paused).toBe(false); // media replay CONTINUED past the poisoned context
+  expect(animation.playState).toBe('running'); // animation replay CONTINUED
+  // liveMasterContexts at the thaw sync: live masters restore to the
+  // (mid-pause-set) volume; the poisoned sibling's master was skipped
+  // by the per-ref guard and stays at its paused 0.
+  expect(good1.master.gain.value).toBe(0.75);
+  expect(good2.master.gain.value).toBe(0.75);
+  expect(late.master.gain.value).toBe(0.75);
+  expect(bad.master.gain.value).toBe(0);
+  // Heal + re-run: bad was KEPT tracked through every throwing sweep
+  // (per-ref continue, never pruned-as-closed), so a fresh pause with a
+  // readable running state suspends it again.
+  Object.defineProperty(bad, 'state', { configurable: true, writable: true, value: 'running' });
+  win.__truongpaper_set_paused(true);
+  expect(bad.suspend).toHaveBeenCalledTimes(2);
+  win.__truongpaper_set_paused(false);
+  expect(bad.resume).toHaveBeenCalledTimes(1);
 });
 
 it('round-37 #26b: SYNCHRONOUSLY throwing suspend between good contexts — pause + thaw continue past it', async () => {

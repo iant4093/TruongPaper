@@ -120,6 +120,39 @@ struct PendingMonitorSource {
     expected_current: Option<WallpaperSource>,
 }
 
+/// Whether a deferred monitor source's import-time snapshot still
+/// matches the monitor's current source, for the supersede check.
+/// The system-default `PhotoApi` source is *not* a user choice: the
+/// scheduler creates/keeps a default PhotoApi row for unassigned
+/// monitors, so `expected_current: None` must match a PhotoApi current
+/// (and vice versa) as still-unassigned — otherwise a deferred source
+/// recorded against an unassigned monitor was dropped as superseded
+/// by a default row the scheduler created before the wallpaper
+/// arrived. Any other divergence is a newer user choice and wins.
+fn expected_current_matches(
+    expected: Option<&WallpaperSource>,
+    current: Option<&WallpaperSource>,
+) -> bool {
+    fn unassigned(source: Option<&WallpaperSource>) -> Option<&WallpaperSource> {
+        match source {
+            Some(WallpaperSource::PhotoApi) | None => None,
+            Some(source) => Some(source),
+        }
+    }
+    unassigned(expected) == unassigned(current)
+}
+
+/// The `expected_current` to record for a deferred source whose
+/// import-time current source is `current`: a system-default PhotoApi
+/// row normalizes to unassigned (`None`), matching
+/// [`expected_current_matches`].
+fn expected_current_for(current: Option<&WallpaperSource>) -> Option<WallpaperSource> {
+    match current {
+        Some(WallpaperSource::PhotoApi) | None => None,
+        Some(source) => Some(source.clone()),
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PendingWallpaperCustomizations {
@@ -181,7 +214,21 @@ fn save_pending_wallpaper_customizations(
     conn: &Connection,
     pending: &PendingWallpaperCustomizations,
 ) -> Result<(), String> {
-    truongpaper_core::set_setting(conn, SETTING_PENDING_WALLPAPER_CUSTOMIZATIONS, pending)
+    // Sanitize adjustments/presets before serializing (like every
+    // write path): a non-finite value (e.g. an overflowing literal
+    // salvaged into `f32::INFINITY` on load) serializes as JSON
+    // `null`, and the next load's per-entry parse then drops the
+    // whole entry instead of restoring it with defaults.
+    let mut sanitized = pending.clone();
+    for entry in sanitized.wallpapers.values_mut() {
+        if let Some(adjustments) = &mut entry.adjustments {
+            *adjustments = adjustments.clone().sanitized();
+        }
+        for preset in &mut entry.presets {
+            preset.adjustments = preset.adjustments.sanitized();
+        }
+    }
+    truongpaper_core::set_setting(conn, SETTING_PENDING_WALLPAPER_CUSTOMIZATIONS, &sanitized)
         .map_err(s)
 }
 
@@ -467,7 +514,10 @@ pub(crate) fn apply_pending_wallpaper_customizations_with_sources(
         }
         // Superseded check against the import-time snapshot: only apply
         // while the monitor still shows exactly what it showed then.
-        if sources_before.get(&monitor_id) != entry.expected_current.as_ref() {
+        if !expected_current_matches(
+            entry.expected_current.as_ref(),
+            sources_before.get(&monitor_id),
+        ) {
             continue;
         }
         db::set_monitor_source(conn, &monitor_id, &entry.source)?;
@@ -734,12 +784,16 @@ fn s(err: impl std::fmt::Display) -> String {
 /// "b"]`) or carries an overflowing number literal, while the tolerant
 /// parse keeps every string id (non-strings dropped, overflow literals
 /// clamped / unparseable elements salvaged away by
-/// [`crate::models::tolerant_json_value`]). Returns the salvaged ids
-/// plus whether the stored blob may be overwritten: `false` only when
-/// a blob is present but is not a salvageable array at all, in which
-/// case the raw value must be preserved untouched (see
-/// `restore_photo_favorites`).
-fn load_pending_photo_favorite_ids(conn: &Connection) -> Result<(Vec<String>, bool), String> {
+/// [`crate::models::tolerant_json_value`]). Returns the salvaged ids,
+/// whether the stored blob may be overwritten (`false` only when a
+/// blob is present but is not a salvageable array at all, in which
+/// case the raw value must be preserved untouched — see
+/// `restore_photo_favorites`), and whether the raw blob differs from
+/// the canonical serialization of the salvaged ids (a clean mixed
+/// blob like `["a", 42, "b"]` salvages to `["a", "b"]` and must be
+/// rewritten clean on import even when no id is added or normalized
+/// away — comparing only the salvaged lists never saw the dirt).
+fn load_pending_photo_favorite_ids(conn: &Connection) -> Result<(Vec<String>, bool, bool), String> {
     let raw_pending: Option<String> = conn
         .query_row(
             "SELECT value_json FROM settings WHERE key = ?1",
@@ -749,20 +803,24 @@ fn load_pending_photo_favorite_ids(conn: &Connection) -> Result<(Vec<String>, bo
         .optional()
         .map_err(s)?;
     let Some(raw) = raw_pending else {
-        return Ok((Vec::new(), true));
+        return Ok((Vec::new(), true, false));
     };
+    let raw_dirty =
+        |ids: &[String]| serde_json::to_string(ids).map_or(true, |canonical| canonical != raw);
     if let Ok(ids) = serde_json::from_str::<Vec<String>>(&raw) {
-        return Ok((ids, true));
+        let dirty = raw_dirty(&ids);
+        return Ok((ids, true, dirty));
     }
     match crate::models::tolerant_json_value(&raw) {
-        Some(Value::Array(items)) => Ok((
-            items
+        Some(Value::Array(items)) => {
+            let ids: Vec<String> = items
                 .iter()
                 .filter_map(|item| item.as_str().map(String::from))
-                .collect(),
-            true,
-        )),
-        _ => Ok((Vec::new(), false)),
+                .collect();
+            let dirty = raw_dirty(&ids);
+            Ok((ids, true, dirty))
+        }
+        _ => Ok((Vec::new(), false, true)),
     }
 }
 
@@ -777,8 +835,10 @@ pub fn build_backup(conn: &Connection, settings: Value) -> Result<Backup, String
         playlists: db::list_playlists(conn)?,
         monitor_sources: db::monitor_sources(conn)?.into_iter().collect(),
         favorites: db::list_wallpaper_favorites(conn)?,
-        saved_albums: truongpaper_core::list_saved_albums(conn)
-            .map_err(s)?
+        // Tolerant per-row read (see `list_saved_albums_tolerant_full`):
+        // the strict core list failed the whole export on one mistyped
+        // row, losing every other album with it.
+        saved_albums: list_saved_albums_tolerant_full(conn)
             .iter()
             .map(album_backup)
             .collect(),
@@ -818,7 +878,7 @@ pub fn build_backup(conn: &Connection, settings: Value) -> Result<Backup, String
     // the strict `get_setting` read lost every pending id on a
     // mixed-type/overflow blob, even though the import-side restore
     // salvages the same blob fine.
-    let (pending, _) = load_pending_photo_favorite_ids(conn)?;
+    let (pending, _, _) = load_pending_photo_favorite_ids(conn)?;
     photo_favorites.extend(
         pending
             .into_iter()
@@ -941,7 +1001,9 @@ pub fn build_backup(conn: &Connection, settings: Value) -> Result<Backup, String
             let live = backup.monitor_sources.get(monitor_id);
             let pending_wins = match live {
                 None => true,
-                Some(live) => pending_source.expected_current.as_ref() == Some(live),
+                Some(live) => {
+                    expected_current_matches(pending_source.expected_current.as_ref(), Some(live))
+                }
             };
             if pending_wins {
                 backup
@@ -1382,47 +1444,80 @@ pub fn parse_backup(text: &str) -> Result<Backup, String> {
 }
 
 /// Per-row tolerant `saved_albums` list for the import-time snapshot:
-/// one row whose columns no longer decode (a mistyped `image_count`/
-/// `is_enabled`/`added_at`, say) is skipped alone instead of failing
-/// the whole `list_saved_albums` collect — the old
-/// `unwrap_or_default()` emptied the snapshot on any row error, so
-/// every existing album's stored blurhash/`added_at` fallback was lost
-/// and the upsert below wiped them. Skips are tallied and warned once.
+/// decodes *only* the columns the snapshot actually reads
+/// (`album_slug`, `cover_blurhash`, `added_at`), tolerantly per row.
+/// The old all-columns decode dropped the whole row — losing its
+/// blurhash/`added_at` fallback, which the upsert then wiped — for a
+/// mistype in a column the snapshot never uses (`image_count`,
+/// `is_enabled`, `title`, ...). Columns not selected keep their
+/// defaults in the returned rows and are never read by the snapshot
+/// caller. Skips are tallied and warned once.
 fn list_saved_albums_tolerant(conn: &Connection) -> Vec<SavedAlbumRow> {
-    let mut stmt = match conn.prepare(
+    list_saved_albums_tolerant_inner(conn, true, "backup import")
+}
+
+/// Per-row tolerant full `saved_albums` list for the export path in
+/// [`build_backup`]: one mistyped row is skipped alone instead of
+/// failing the whole export (the strict core list's behaviour).
+fn list_saved_albums_tolerant_full(conn: &Connection) -> Vec<SavedAlbumRow> {
+    list_saved_albums_tolerant_inner(conn, false, "backup export")
+}
+
+fn list_saved_albums_tolerant_inner(
+    conn: &Connection,
+    snapshot_only: bool,
+    context: &str,
+) -> Vec<SavedAlbumRow> {
+    let sql = if snapshot_only {
+        "SELECT album_slug, cover_blurhash, added_at
+         FROM saved_albums ORDER BY added_at, album_slug"
+    } else {
         "SELECT album_slug, title, description, category, album_url, cover_thumbnail_url,
                 cover_blurhash, image_count, is_enabled, added_at
-         FROM saved_albums ORDER BY added_at, album_slug",
-    ) {
+         FROM saved_albums ORDER BY added_at, album_slug"
+    };
+    let mut stmt = match conn.prepare(sql) {
         Ok(stmt) => stmt,
         Err(err) => {
-            tracing::warn!(
-                "backup import: saved-albums snapshot query failed ({err}); continuing without it"
-            );
+            tracing::warn!("{context}: saved-albums query failed ({err}); continuing without it");
             return Vec::new();
         }
     };
     let rows = match stmt.query_map([], |r| {
-        Ok(SavedAlbumRow {
-            album_slug: r.get(0)?,
-            title: r.get(1)?,
-            description: r.get(2)?,
-            category: r.get(3)?,
-            album_url: r.get(4)?,
-            cover_thumbnail_url: r.get(5)?,
-            cover_blurhash: r.get(6)?,
-            image_count: r
-                .get::<_, Option<i64>>(7)?
-                .map(|v| v.clamp(0, u32::MAX as i64) as u32),
-            is_enabled: r.get::<_, i64>(8)? != 0,
-            added_at: r.get(9)?,
-        })
+        if snapshot_only {
+            Ok(SavedAlbumRow {
+                album_slug: r.get(0)?,
+                // Unused by the snapshot caller; defaults only.
+                title: String::new(),
+                description: None,
+                category: None,
+                album_url: String::new(),
+                cover_thumbnail_url: None,
+                cover_blurhash: r.get(1)?,
+                image_count: None,
+                is_enabled: true,
+                added_at: r.get(2)?,
+            })
+        } else {
+            Ok(SavedAlbumRow {
+                album_slug: r.get(0)?,
+                title: r.get(1)?,
+                description: r.get(2)?,
+                category: r.get(3)?,
+                album_url: r.get(4)?,
+                cover_thumbnail_url: r.get(5)?,
+                cover_blurhash: r.get(6)?,
+                image_count: r
+                    .get::<_, Option<i64>>(7)?
+                    .map(|v| v.clamp(0, u32::MAX as i64) as u32),
+                is_enabled: r.get::<_, i64>(8)? != 0,
+                added_at: r.get(9)?,
+            })
+        }
     }) {
         Ok(rows) => rows,
         Err(err) => {
-            tracing::warn!(
-                "backup import: saved-albums snapshot query failed ({err}); continuing without it"
-            );
+            tracing::warn!("{context}: saved-albums query failed ({err}); continuing without it");
             return Vec::new();
         }
     };
@@ -1436,8 +1531,8 @@ fn list_saved_albums_tolerant(conn: &Connection) -> Vec<SavedAlbumRow> {
     }
     if skipped > 0 {
         tracing::warn!(
-            "backup import: skipped {skipped} saved-album rows that did not decode \
-             while snapshotting existing albums"
+            "{context}: skipped {skipped} saved-album rows that did not decode \
+             while reading existing albums"
         );
     }
     out
@@ -1601,7 +1696,18 @@ pub fn apply_backup(
                     // Byte budget: a deferred property map is stored
                     // raw, so charge its serialized size here instead
                     // of letting the pending blob grow unchecked.
-                    let entry_bytes = id.len() + json_blob_len(props) + 4;
+                    // Charge the full stored entry (the
+                    // `PendingWallpaperCustomization` wrapper around
+                    // the payload, ~64 B of field-name/null overhead),
+                    // consistent with the favorite/monitor charges —
+                    // charging only the payload undercounted every
+                    // deferred entry by that wrapper.
+                    let entry_bytes = id.len()
+                        + json_blob_len(&PendingWallpaperCustomization {
+                            properties: Some(props.clone()),
+                            ..Default::default()
+                        })
+                        + 4;
                     if pending_blob_bytes + entry_bytes > MAX_PENDING_SETTINGS_BLOB_BYTES {
                         deferred_truncated = true;
                     } else {
@@ -1701,7 +1807,15 @@ pub fn apply_backup(
                     // and the whole record then fails to load, dropping
                     // every other deferred customization with it.
                     let sanitized = adj.clone().sanitized();
-                    let entry_bytes = id.len() + json_blob_len(&sanitized) + 4;
+                    // Charge the full stored entry including its
+                    // `PendingWallpaperCustomization` wrapper (see the
+                    // deferred-properties charge above).
+                    let entry_bytes = id.len()
+                        + json_blob_len(&PendingWallpaperCustomization {
+                            adjustments: Some(sanitized.clone()),
+                            ..Default::default()
+                        })
+                        + 4;
                     if pending_blob_bytes + entry_bytes > MAX_PENDING_SETTINGS_BLOB_BYTES {
                         deferred_truncated = true;
                     } else {
@@ -1782,8 +1896,15 @@ pub fn apply_backup(
                         })
                         .collect();
                     // Byte budget: charge the deferred list's
-                    // serialized size like the other deferred entries.
-                    let entry_bytes = id.len() + json_blob_len(&sanitized_presets) + 4;
+                    // serialized size like the other deferred entries,
+                    // including the full `PendingWallpaperCustomization`
+                    // wrapper around it (see deferred properties).
+                    let entry_bytes = id.len()
+                        + json_blob_len(&PendingWallpaperCustomization {
+                            presets: sanitized_presets.clone(),
+                            ..Default::default()
+                        })
+                        + 4;
                     if pending_blob_bytes + entry_bytes > MAX_PENDING_SETTINGS_BLOB_BYTES {
                         deferred_truncated = true;
                     } else {
@@ -1971,7 +2092,12 @@ pub fn apply_backup(
                         // alone were previously unchecked here).
                         let pending_source = PendingMonitorSource {
                             source: clean_source.clone(),
-                            expected_current: sources_before_import.get(monitor_id).cloned(),
+                            // A system-default PhotoApi row at import
+                            // time is unassigned, not a user choice to
+                            // snapshot (see `expected_current_for`).
+                            expected_current: expected_current_for(
+                                sources_before_import.get(monitor_id),
+                            ),
                         };
                         let entry_bytes = monitor_id.len() + json_blob_len(&pending_source) + 4;
                         if pending_blob_bytes + entry_bytes > MAX_PENDING_SETTINGS_BLOB_BYTES {
@@ -2388,7 +2514,8 @@ fn restore_photo_favorites(conn: &Connection, favorite_ids: &[String]) -> Result
         // entries). Salvage the string ids; when the blob cannot be
         // salvaged at all, preserve the raw value untouched (no
         // writeback this call).
-        let (loaded_pending, pending_overwrite_ok) = load_pending_photo_favorite_ids(conn)?;
+        let (loaded_pending, pending_overwrite_ok, raw_blob_dirty) =
+            load_pending_photo_favorite_ids(conn)?;
         // Normalize the existing pendings on load: trim, drop empties and
         // overlong ids, dedupe (whitespace-colliding entries are one photo).
         // A changed list is written back below even if no new id is added, so
@@ -2415,7 +2542,12 @@ fn restore_photo_favorites(conn: &Connection, favorite_ids: &[String]) -> Result
             }
             pending.push(id.to_string());
         }
-        let mut pending_dirty = pending != loaded_pending;
+        // Dirty also when the raw blob is not the canonical
+        // serialization of the salvaged list (a clean mixed blob):
+        // normalization above only compares salvaged lists, so a
+        // mixed blob whose string ids survive untouched would never
+        // be rewritten clean for later readers.
+        let mut pending_dirty = pending != loaded_pending || raw_blob_dirty;
         let mut dropped = 0usize;
         for photo_id in favorite_ids {
             // A blacklisted photo is never restored as a favorite: skip
@@ -3543,14 +3675,62 @@ mod tests {
             },
         );
         apply_backup(&dst, &b).unwrap();
-        // The user chose something else after the import.
-        db::set_monitor_source(&dst, "M1", &WallpaperSource::PhotoApi).unwrap();
+        // The user chose something else after the import (a real
+        // wallpaper source — a system-default PhotoApi row is not a
+        // user choice and does not supersede; see the next test).
+        db::set_monitor_source(
+            &dst,
+            "M1",
+            &WallpaperSource::Workshop {
+                wallpaper_id: "workshop:other".into(),
+            },
+        )
+        .unwrap();
         add_wallpaper(&dst, "workshop:9", Some("9"));
         apply_pending_wallpaper_customizations(&dst).unwrap();
         assert_eq!(
             db::monitor_sources(&dst).unwrap().get("M1"),
-            Some(&WallpaperSource::PhotoApi),
+            Some(&WallpaperSource::Workshop {
+                wallpaper_id: "workshop:other".into()
+            }),
             "superseded deferred source must not overwrite the newer choice"
+        );
+    }
+
+    #[test]
+    fn deferred_source_applies_over_a_scheduler_default_photoapi_row() {
+        // Imported against an unassigned monitor (expected_current
+        // None), then the scheduler created its default PhotoApi row
+        // before the wallpaper arrived: that system-default row must
+        // not supersede the deferred source.
+        let dst = test_db();
+        let mut b = parse_backup(r#"{"format":"truongpaper-backup","version":1}"#).unwrap();
+        b.monitor_sources.insert(
+            "M1".into(),
+            WallpaperSource::Workshop {
+                wallpaper_id: "workshop:9".into(),
+            },
+        );
+        apply_backup(&dst, &b).unwrap();
+        db::set_monitor_source(&dst, "M1", &WallpaperSource::PhotoApi).unwrap();
+        add_wallpaper(&dst, "workshop:9", Some("9"));
+        let (_applied, materialized) =
+            apply_pending_wallpaper_customizations_with_sources(&dst).unwrap();
+        assert_eq!(
+            db::monitor_sources(&dst).unwrap().get("M1"),
+            Some(&WallpaperSource::Workshop {
+                wallpaper_id: "workshop:9".into()
+            }),
+            "the deferred source applies over the default PhotoApi row"
+        );
+        assert_eq!(
+            materialized,
+            vec![(
+                "M1".to_string(),
+                WallpaperSource::Workshop {
+                    wallpaper_id: "workshop:9".into()
+                }
+            )]
         );
     }
 
@@ -4038,9 +4218,13 @@ mod tests {
             ],
         )
         .unwrap();
-        let (ids, overwrite_ok) = load_pending_photo_favorite_ids(&src).unwrap();
+        let (ids, overwrite_ok, raw_dirty) = load_pending_photo_favorite_ids(&src).unwrap();
         assert_eq!(ids, vec!["p1".to_string(), "p2".to_string()]);
         assert!(overwrite_ok);
+        assert!(
+            raw_dirty,
+            "the mixed raw blob is not the canonical serialization"
+        );
         // And the export read keeps them (the strict `get_setting`
         // read used to lose every pending id here).
         let backup = build_backup(&src, json!({})).unwrap();
@@ -4099,11 +4283,24 @@ mod tests {
         .unwrap();
         // The strict list fails whole on the bad row…
         assert!(truongpaper_core::list_saved_albums(&conn).is_err());
-        // …the tolerant snapshot keeps the good row (blurhash included).
+        // …the snapshot reader decodes only slug/blurhash/added_at, so
+        // the mistyped *unused* `image_count` column no longer drops
+        // the row's blurhash fallback at all.
         let rows = list_saved_albums_tolerant(&conn);
-        assert_eq!(rows.len(), 1);
+        assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].album_slug, "good");
         assert_eq!(rows[0].cover_blurhash.as_deref(), Some("hash-good"));
+        assert_eq!(rows[1].album_slug, "bad");
+        assert_eq!(rows[1].cover_blurhash.as_deref(), Some("hash-bad"));
+        // The full (export) tolerant reader still decodes every column,
+        // so it skips only the bad row — and the export succeeds with
+        // the good album instead of failing whole.
+        let full = list_saved_albums_tolerant_full(&conn);
+        assert_eq!(full.len(), 1);
+        assert_eq!(full[0].album_slug, "good");
+        let backup = build_backup(&conn, json!({})).unwrap();
+        assert_eq!(backup.saved_albums.len(), 1);
+        assert_eq!(backup.saved_albums[0].album_slug, "good");
     }
 
     #[test]
@@ -4133,5 +4330,67 @@ mod tests {
         let parsed = parse_backup(&text).unwrap();
         assert!(parsed.wallpaper_adjustments.contains_key("workshop:100002"));
         assert!(parsed.wallpaper_presets.contains_key("workshop:100002"));
+    }
+
+    #[test]
+    fn save_pending_sanitizes_adjustments_before_serializing() {
+        // Non-finite adjustments serialize as `null` unsanitized, and
+        // the next load's per-entry parse dropped the whole entry.
+        // `save_pending_...` sanitizes first, so the stored blob
+        // parses strictly and loads back finite.
+        let dst = test_db();
+        let mut pending = PendingWallpaperCustomizations::default();
+        pending.wallpapers.insert(
+            "w1".into(),
+            PendingWallpaperCustomization {
+                adjustments: Some(UniversalAdjustments {
+                    zoom: f32::INFINITY,
+                    ..Default::default()
+                }),
+                presets: vec![WallpaperPreset {
+                    preset_id: "p1".into(),
+                    wallpaper_id: "w1".into(),
+                    name: "A".into(),
+                    properties: Map::new(),
+                    adjustments: UniversalAdjustments {
+                        volume: f32::NEG_INFINITY,
+                        ..Default::default()
+                    },
+                }],
+                ..Default::default()
+            },
+        );
+        save_pending_wallpaper_customizations(&dst, &pending).unwrap();
+        let loaded = load_pending_wallpaper_customizations(&dst).unwrap();
+        let entry = &loaded.wallpapers["w1"];
+        assert!(entry.adjustments.as_ref().unwrap().zoom.is_finite());
+        assert!(entry.presets[0].adjustments.volume.is_finite());
+    }
+
+    #[test]
+    fn import_rewrites_a_clean_mixed_pending_favorites_blob() {
+        // The salvaged ids survive normalization untouched, but the
+        // raw blob (`42` in the list) is not the canonical
+        // serialization — the import must rewrite it clean instead of
+        // leaving the dirt for every later reader.
+        let dst = test_db();
+        dst.execute(
+            "INSERT INTO settings (key, value_json) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+            params![
+                truongpaper_core::SETTING_PENDING_FAVORITES,
+                r#"["p1",42,"p2"]"#
+            ],
+        )
+        .unwrap();
+        restore_photo_favorites(&dst, &[]).unwrap();
+        let raw: String = dst
+            .query_row(
+                "SELECT value_json FROM settings WHERE key = ?1",
+                params![truongpaper_core::SETTING_PENDING_FAVORITES],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(raw, r#"["p1","p2"]"#);
     }
 }

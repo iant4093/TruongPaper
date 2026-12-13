@@ -871,7 +871,9 @@ impl ModelResources {
             // alone left a budget-tight cache holding stale targets whose
             // refunds would have covered the allocation, and the draw
             // skipped instead of allocating.
-            let bytes = u64::from(size.0) * u64::from(size.1) * 4;
+            let bytes = u64::from(size.0)
+                .saturating_mul(u64::from(size.1))
+                .saturating_mul(4);
             loop {
                 let needs_count = cache.order.len() >= MAX_DEPTH_TARGETS;
                 let needs_budget = self.depth_budget.try_borrow().is_ok_and(|b| *b < bytes);
@@ -908,7 +910,9 @@ impl ModelResources {
                 // the `sync_model_depth_charges` delta instead of
                 // stranding the charge while a replacement re-charges.
                 let refund = if was_charged {
-                    u64::from(evicted.1) * u64::from(evicted.2) * 4
+                    u64::from(evicted.1)
+                        .saturating_mul(u64::from(evicted.2))
+                        .saturating_mul(4)
                 } else {
                     0
                 };

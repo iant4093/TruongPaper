@@ -10,6 +10,7 @@ import { LocalImport } from '../LocalImport';
 import { ViewHeader, SegmentedControl } from '../ui';
 import { VirtualGrid } from '../VirtualGrid';
 import { DownloadCard, WallpaperCard, clearDownloadCancelling, clearDownloadRetrying, getCancellingDownloadsSnapshot, isDownloadCancelling, isDownloadRetrying, markDownloadCancelling, markDownloadRetrying, useCancellingDownloads, useRetryingDownloads } from '../WallpaperCard';
+import { sharedDownloadDismissHandledGen, sharedDownloadFlightGen, sharedDownloadInFlight, sharedDownloadRetryOwnerGen } from '../downloadFlightRegistry';
 import { ensureApplicationTrusted } from '../applicationTrust';
 
 type LibraryFilter = 'all' | 'favorites' | 'playlists' | WallpaperType;
@@ -88,27 +89,15 @@ export function sortLibrary(items: WallpaperItem[], sort: LibrarySort): Wallpape
 /** Library tile ids for Workshop downloads in progress. */
 const DOWNLOAD_PREFIX = 'download:';
 
-/** Download flight generations in module-level shared maps (mirroring
- *  SteamWorkshopView): this view unmounts on a tab switch, so a
- *  cancel/retry begun before leaving must still recognize a dismiss
- *  (or a newer flight) begun after remounting — per-instance refs
- *  would let its late settle toast and clear the shared marks a newer
- *  flight owns. The component refs below alias these maps. */
-const sharedDownloadFlightGen = new Map<string, number>();
-const sharedDownloadDismissHandledGen = new Map<string, number>();
-/** Retry owner generation per workshop id (shared across mounts): see
- *  SteamWorkshopView — a retry settling after a cancel began in a fresh
- *  instance must still clear the shared "Retrying…" mark when no newer
- *  retry owns it, instead of stranding it for the session. */
-const sharedDownloadRetryOwnerGen = new Map<string, number>();
-/** In-flight download flights (shared across mounts, like the generation
- *  maps above): a retry begun before a tab-switch remount is still in
- *  flight in the fresh instance, and its settle (running on the dead
- *  instance's closure) must remove the flight record the fresh instance
- *  consults — a per-instance set stranded the fresh instance's record
- *  forever (the cancel-after-remount deferral), blocking its focus
- *  recovery. The component ref below aliases this set. */
-const sharedDownloadInFlight = new Set<string>();
+/** Download flight generations, the retry-owner record and the in-flight
+ *  set live in the shared module registry (downloadFlightRegistry, also
+ *  used by SteamWorkshopView — the SAME maps, not per-view copies): this
+ *  view unmounts on a tab switch, so a cancel/retry begun before leaving
+ *  must still recognize a dismiss (or a newer flight) begun after
+ *  remounting, and a cancel begun here must recognize a dismiss on the
+ *  Workshop surface — per-view/instance copies let a late settle toast
+ *  spuriously and clear the shared marks a newer flight owns. The
+ *  component refs below alias these registries. */
 
 type Entry = { id: string; kind: 'photos' } | { id: string; kind: 'wallpaper'; item: WallpaperItem } | { id: string; kind: 'playlist'; playlist: Playlist }
   | { id: string; kind: 'download'; download: SteamDownloadProgress };

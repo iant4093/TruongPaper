@@ -1425,7 +1425,12 @@ impl FollowingNulTracker {
 /// (score >= 60). Used to keep an anchored winner from preempting
 /// an earlier empty/unknown-mode clip header, which the anchored
 /// scan cannot generate candidates for.
-fn nonanchored_header_before(bytes: &[u8], from: usize, limit: usize) -> Option<usize> {
+fn nonanchored_header_before(
+    bytes: &[u8],
+    from: usize,
+    limit: usize,
+    memo: &mut ResyncMemo,
+) -> Option<usize> {
     if limit <= from.saturating_add(2) {
         return None;
     }
@@ -1467,7 +1472,11 @@ fn nonanchored_header_before(bytes: &[u8], from: usize, limit: usize) -> Option<
         if !prefilter_ok || header_mode_is_anchor(bytes, p) {
             continue;
         }
-        if let Some(score) = header_score(bytes, p, false).filter(|s| *s >= 60) {
+        // Through the shared resync memo (like the fallback scan
+        // below): positions scored here are reused by later scans and
+        // count against the resync scoring-work budget instead of
+        // bypassing both on every call.
+        if let Some(score) = memo.score(bytes, p, false).filter(|s| *s >= 60) {
             if best.is_none() {
                 window_end = Some(p.saturating_add(4096));
             }
@@ -1934,7 +1943,7 @@ fn find_next_header_inner_skip_memo(
     };
     if early_exact_exit {
         if let Some(p) = stream_best_exact {
-            if let Some(q) = nonanchored_header_before(bytes, from, p) {
+            if let Some(q) = nonanchored_header_before(bytes, from, p, memo) {
                 return (Some(q), false, certified_no_anchor, false);
             }
             if !generation_capped {
@@ -1992,7 +2001,7 @@ fn find_next_header_inner_skip_memo(
         }
     }
     if let Some(p) = best_exact {
-        if let Some(q) = nonanchored_header_before(bytes, from, p) {
+        if let Some(q) = nonanchored_header_before(bytes, from, p, memo) {
             return (Some(q), false, certified_no_anchor, false);
         }
         if !generation_capped {
@@ -2022,7 +2031,7 @@ fn find_next_header_inner_skip_memo(
     let low_anchored_best = match best {
         Some((bs, p)) if bs < 60 => Some((bs, p)),
         Some((_, p)) => {
-            if let Some(q) = nonanchored_header_before(bytes, from, p) {
+            if let Some(q) = nonanchored_header_before(bytes, from, p, memo) {
                 return (Some(q), false, certified_no_anchor, false);
             }
             // Anchored-best winner: subset-stable for later starts inside
@@ -2114,7 +2123,7 @@ fn find_next_header_inner_skip_memo(
                 (Some(fb_p), false, certified_no_anchor, false)
             }
             _ => {
-                if let Some(q) = nonanchored_header_before(bytes, from, anchored_p) {
+                if let Some(q) = nonanchored_header_before(bytes, from, anchored_p, memo) {
                     (Some(q), false, certified_no_anchor, false)
                 } else {
                     (Some(anchored_p), false, certified_no_anchor, true)

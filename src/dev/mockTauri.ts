@@ -505,21 +505,38 @@ export function createMockBackend(
   let isRefilling = false;
   /** Backend `SlidingRateLimiter` ceiling/window parity: at most 90
    *  requests per 300-second window (the Rust safe ceiling under the
-   *  100-request hard cap) — never seed above it. The window REPLENISHES:
-   *  like `rollDownloadsToday` below, the window stamp is recomputed from
-   *  the current (virtual) clock on every read/increment and the budget
-   *  resets to the ceiling when the 300s window rolls over, instead of
-   *  decrementing monotonically to zero for the mock's lifetime. Refill
-   *  stops consuming at zero, like the Rust `can_make_request` gate. */
+   *  100-request hard cap) — never seed above it. The Rust limiter keeps
+   *  one timestamp per request and prunes only those OLDER than the
+   *  window (`now - ts > window`), so the budget replenishes request by
+   *  request as timestamps age out — NOT in fixed epoch buckets (a bucket
+   *  rollover would instantly refill a just-spent budget at a boundary).
+   *  `remaining = 90 - count(ts within 300s)`, recomputed from the current
+   *  (virtual) clock on every read. Refill stops consuming at zero, like
+   *  the Rust `can_make_request` gate. */
   const RATE_LIMIT_MAX_REQUESTS = 90;
   const RATE_LIMIT_WINDOW_MS = 300_000;
-  let rateLimitRemaining = RATE_LIMIT_MAX_REQUESTS;
-  let rateLimitWindow = Math.floor(Date.now() / RATE_LIMIT_WINDOW_MS);
-  const rollRateLimitWindow = (): void => {
-    const window = Math.floor(Date.now() / RATE_LIMIT_WINDOW_MS);
-    if (window !== rateLimitWindow) {
-      rateLimitWindow = window;
-      rateLimitRemaining = RATE_LIMIT_MAX_REQUESTS;
+  let rateLimitTimestamps: number[] = [];
+  const pruneRateLimitTimestamps = (now: number): void => {
+    rateLimitTimestamps = rateLimitTimestamps.filter((ts) => now - ts <= RATE_LIMIT_WINDOW_MS);
+  };
+  const rateLimitRemainingNow = (): number => {
+    pruneRateLimitTimestamps(Date.now());
+    return Math.max(0, RATE_LIMIT_MAX_REQUESTS - rateLimitTimestamps.length);
+  };
+  /** Budget gate for a new request: refuses (without recording) at zero. */
+  const rateLimitBudgetAvailable = (): boolean => rateLimitRemainingNow() > 0;
+  /** Record one successful request against the sliding window. */
+  const recordRateLimitRequest = (): void => {
+    const now = Date.now();
+    pruneRateLimitTimestamps(now);
+    rateLimitTimestamps.push(now);
+  };
+  /** Assert budget for a command the backend runs through the limiter:
+   *  rejects with the backend `photo_add_album` budget message at zero
+   *  (recording nothing); the caller records on success. */
+  const assertRateLimitBudget = (): void => {
+    if (!rateLimitBudgetAvailable()) {
+      throw new Error('Photo API request budget reached; try again in a few minutes');
     }
   };
   // Seeded cached bytes are exactly the bytes of the photos present at
@@ -1022,7 +1039,6 @@ export function createMockBackend(
 
   const photoStatus = (): PhotoStatus => {
     rollDownloadsToday();
-    rollRateLimitWindow();
     return {
     filterMode,
     featuredOnly: filterMode === 'featured' || (filterMode === 'albums' && featuredOnly),
@@ -1039,7 +1055,7 @@ export function createMockBackend(
     historyCount: totalHistory(),
     blacklistCount: blacklistedIds.size,
     isRefilling,
-    rateLimitRemaining,
+    rateLimitRemaining: rateLimitRemainingNow(),
     offline: false,
     showingCachedOnly: false,
     downloadsToday,
@@ -1224,17 +1240,15 @@ export function createMockBackend(
       const overrides = overridesFor ? overridesFor() : {};
       if (!overrides) break;
       // Rate-limit gate (Rust `can_make_request`): at zero remaining in
-      // the current 300s window the refill stops consuming entirely —
-      // no photo is made — until the window rolls over and replenishes.
-      rollRateLimitWindow();
-      if (rateLimitRemaining <= 0) break;
+      // the sliding 300s window the refill stops consuming entirely —
+      // no photo is made — until the oldest timestamps age out.
+      if (!rateLimitBudgetAvailable()) break;
       const p = makePhoto(overrides);
       queue = [...queue, p];
       cachedBytes += p.bytes;
       rollDownloadsToday();
       downloadsToday += 1;
-      rollRateLimitWindow();
-      rateLimitRemaining = Math.max(0, rateLimitRemaining - 1);
+      recordRateLimitRequest();
       // Backend download commit evicts over-budget oldest-shown photos
       // (`evict_old_cached_files_preserving_history` after the insert):
       // the just-downloaded row counts toward the total but is itself
@@ -2243,6 +2257,13 @@ export function createMockBackend(
     // --- Photo API & Cache ---
     photo_get_status: () => photoStatus(),
     photo_fetch_public_catalog: () => {
+      // Backend parity: the catalog walk runs through the limiter (one
+      // `try_acquire` per page; this mock's catalog is a single page =
+      // 1 request) and rejects at zero budget. Recorded on success,
+      // before the status emit below (the backend records before
+      // `remember_album_titles`/emit too).
+      assertRateLimitBudget();
+      recordRateLimitRequest();
       // Backend parity: `photo_fetch_public_catalog` runs
       // `remember_album_titles`, which stores the catalog titles and then
       // UNCONDITIONALLY emits status (`photo.emit_status`) so the frontend's
@@ -2318,9 +2339,15 @@ export function createMockBackend(
       // dropped, slug after the last `/album/` (or last `/`), query/hash cut.
       const slug = parseAlbumSlug(args.urlOrSlug);
       if (!slug) throw new Error('Invalid album URL or slug');
+      // Backend parity: `photo_add_album` acquires 1 budget unit for its
+      // sample-photo fetch (after slug parsing, before the fetch) and
+      // rejects at zero with the budget message. Recorded on success
+      // (the sample fetch found the album), like the refill decrement.
+      assertRateLimitBudget();
       const known = catalog.find((c) => c.slug === slug);
       // The backend proves the album exists (a sample photo for the slug) before saving.
       if (!known) throw new Error(`Album '${slug}' not found or has no public photos`);
+      recordRateLimitRequest();
       const wantedName = typeof displayName === 'string' ? rustTrim(displayName) : '';
       const created: SavedAlbum = {
         albumSlug: slug,

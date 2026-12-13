@@ -647,6 +647,19 @@ export const PhotosApiView: React.FC = () => {
     const spanSource = monitors.find((m) => m.isPrimary) ?? monitors[0] ?? activeMonitor;
     const inSpanMode = settings?.multiMonitorMode === 'span';
     const activeIsSpanSource = activeMonitor.monitorId === spanSource.monitorId;
+    // Span-eligibility gate (useHere / MonitorsView landed checks): only an
+    // ELIGIBLE span source is what a secondary draws. When the primary is
+    // not span-eligible (video/web/application/none, or a playlist drawing
+    // such an item — it cannot be drawn spanned), a secondary keeps its
+    // own runtime, so drawn-source resolution must fall back to the
+    // secondary itself and its OWN entry
+    // is authoritative — treating it as drawing the primary hid its photo
+    // behind the primary's gates and routed fallbacks.
+    const secondaryDrawsSpan = inSpanMode && !activeIsSpanSource
+      && isSpanEligibleMonitor(spanSource, monitors, wallpapers, photoStatus);
+    // This display draws the span picture when it IS the span source in
+    // span mode, or when it is an eligible spanned secondary.
+    const drawingSpan = secondaryDrawsSpan || (inSpanMode && activeIsSpanSource);
     // For a spanned secondary the DRAWN source is the span source, so the
     // same source-kind + drawn-item gates the generic fallback applies to
     // the span source (:649) and to this display (:657) must also gate the
@@ -655,7 +668,7 @@ export const PhotosApiView: React.FC = () => {
     // source switched to workshop/none/a workshop-showing playlist. For
     // the span source itself (or in independent mode) the drawn source is
     // this display, so only its own drawn item gates.
-    const drawnGateBlocks = inSpanMode && !activeIsSpanSource
+    const drawnGateBlocks = secondaryDrawsSpan
       ? !isPhotoSource(spanSource) || drawnIsNonPhoto(spanSource) || drawnIsNonPhoto(activeMonitor)
       : drawnIsNonPhoto(activeMonitor);
     // A partner's direct photoStatus entry is a routed entry only when that
@@ -678,7 +691,7 @@ export const PhotosApiView: React.FC = () => {
     // still surface the span source's genuine routed photo) instead of
     // being presented unconditionally.
     const directSourceOk = isPhotoSource(activeMonitor)
-      || (inSpanMode && !activeIsSpanSource && isPhotoSource(spanSource));
+      || (secondaryDrawsSpan && isPhotoSource(spanSource));
     if (directCurrentPhoto && directSourceOk && !drawnGateBlocks) {
       // Span latest-wins BEFORE the direct return: a routed apply assigns
       // only its carrier, so another exact-source display's carrier
@@ -694,8 +707,8 @@ export const PhotosApiView: React.FC = () => {
       // source's routed entry — keying the group (and its gate) to the
       // secondary's own source found no exact partners and presented
       // that stale entry as current.
-      const drawnSource = inSpanMode && !activeIsSpanSource ? spanSource : activeMonitor;
-      if (inSpanMode && isPhotoSource(drawnSource)) {
+      const drawnSource = secondaryDrawsSpan ? spanSource : activeMonitor;
+      if (drawingSpan && isPhotoSource(drawnSource)) {
         const exact = others.filter((m) => sourceKey(m.activeSource) === sourceKey(drawnSource.activeSource));
         if (exact.length > 0) {
           return latestPhoto([directCurrentPhoto, ...partnerPhotos(exact)]) ?? directCurrentPhoto;
@@ -707,11 +720,13 @@ export const PhotosApiView: React.FC = () => {
     // same-source partner's photo is that partner's own picture, not this
     // display's, however identical the source. The drawn gates apply here
     // too, for the same stale-carrier reason as the direct branch.
-    if (inSpanMode && !drawnGateBlocks) {
+    if (drawingSpan && !drawnGateBlocks) {
       // Keyed to the drawn span source like the direct branch above: a
       // spanned secondary's routed entry belongs to the span source's
-      // exact-source group, not to its own retained source.
-      const drawnSource = !activeIsSpanSource ? spanSource : activeMonitor;
+      // exact-source group, not to its own retained source. An ineligible
+      // primary means no span drawing, so no exact routing at all — the
+      // secondary's own entry (handled above) is authoritative.
+      const drawnSource = secondaryDrawsSpan ? spanSource : activeMonitor;
       if (isPhotoSource(drawnSource)) {
         const exact = others.filter((m) => sourceKey(m.activeSource) === sourceKey(drawnSource.activeSource));
         const routed = latestPhoto(partnerPhotos(exact));
@@ -719,6 +734,9 @@ export const PhotosApiView: React.FC = () => {
       }
     }
     if (settings?.multiMonitorMode !== 'span') return null;
+    // Not drawing the span (ineligible primary): the primary's routed
+    // photo is another display's picture, never this one's.
+    if (!drawingSpan) return null;
     // Generic span fallback: this display is drawn from the span source
     // (the primary), so only fall back when the drawn source itself is a
     // photo/playlist-photo routed entry for that source monitor. A null/

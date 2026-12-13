@@ -1527,7 +1527,9 @@ fn text_style(obj: &SceneObject, props: &UserPropertyMap) -> TextStyle {
 }
 
 fn text_anchored_by_alignment(obj: &SceneObject) -> bool {
-    obj.alignment.is_none()
+    // An empty/whitespace alignment counts as absent (it derives from
+    // the text alignment in `resolve_transform`, not an explicit anchor).
+    obj.alignment.as_deref().is_none_or(|a| a.trim().is_empty())
         && obj
             .anchor
             .as_deref()
@@ -1696,7 +1698,9 @@ fn resolve_transform(
         ),
         alignment: obj
             .alignment
-            .clone()
+            .as_ref()
+            .filter(|a| !a.trim().is_empty())
+            .cloned()
             .or_else(|| obj.text.as_ref().map(|_| text_box_alignment(obj)))
             .unwrap_or_else(|| "center".into()),
     }
@@ -1906,8 +1910,15 @@ impl SceneGraph {
     /// (843532366 is a 480x300 image centered at 240,150).
     fn fit_gif_scene(&mut self) {
         let extent = self.layers.iter().fold(Vec2::ZERO, |acc, l| {
-            let half = (l.transform.size * l.transform.scale.truncate()).abs() * 0.5;
-            acc.max(l.transform.origin.truncate() + half)
+            // Include the alignment anchor: the quad centre is
+            // `origin + alignment_offset(alignment, scaled size)`, not
+            // the origin itself — a top-left-aligned GIF image at
+            // (0, height) spans to (width, height), which the centred
+            // assumption under-measured by half the size.
+            let scaled = l.transform.size * l.transform.scale.truncate();
+            let half = scaled.abs() * 0.5;
+            let anchor = alignment_offset(&l.transform.alignment, scaled);
+            acc.max(l.transform.origin.truncate() + anchor + half)
         });
         if extent.x >= 1.0 && extent.y >= 1.0 {
             let p = &mut self.scene.general.orthogonalprojection;
@@ -2487,7 +2498,15 @@ impl SceneGraph {
         } else {
             obj.name.clone()
         };
-        if let Some(model_path) = obj.image.as_deref() {
+        // Empty/whitespace (and the `"None"` placeholder) image is the
+        // editor's no-image spelling, not a path: fall through to the
+        // particle/text/sound payloads on the same object instead of
+        // failing the model read and skipping the whole object.
+        if let Some(model_path) = obj
+            .image
+            .as_deref()
+            .filter(|p| !p.trim().is_empty() && p.trim() != "None")
+        {
             return match self.load_model_kind(vfs, model_path) {
                 // A solid layer with effects runs them on a white image (tinted by `color`,
                 // like any image layer): 3122339805's audio bars are an effect on a solid.
@@ -2550,7 +2569,9 @@ impl SceneGraph {
                 }
             };
         }
-        if let Some(paths) = &obj.sound {
+        // An empty sound array is no payload: it must not create a
+        // sound layer (or block a text payload behind it).
+        if let Some(paths) = obj.sound.as_ref().filter(|p| !p.is_empty()) {
             return Some((
                 SceneLayerKind::Sound {
                     paths: paths.clone(),

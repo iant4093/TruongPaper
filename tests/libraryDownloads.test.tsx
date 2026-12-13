@@ -27,7 +27,8 @@ beforeAll(async () => {
 afterEach(() => {
   cleanup();
   localStorage.clear();
-  useFeedback.setState({ toasts: [], confirm: null });
+  // Round-38 #14: clear confirmQueue too — a queued confirm must not leak.
+  useFeedback.setState({ toasts: [], confirm: null, confirmQueue: [] });
   useAppStore.setState(initial, true);
 });
 

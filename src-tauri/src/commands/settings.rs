@@ -306,11 +306,19 @@ pub async fn settings_update(
     } else {
         false
     };
-    if overlay_applied {
+    if overlay_applied && !updater_shutdown() {
         // Captions are rebuilt from the host's live overlay prefs
         // (`set_host_caption` consults `overlay_prefs()`), so a newer
         // update landing after the lock released is reflected here rather
-        // than this call's captured overlay.
+        // than this call's captured overlay. The shutdown latch is
+        // rechecked here, after the settings lock release above (unlike
+        // the sibling effects, this refresh cannot hold that lock across
+        // its DB/EXIF work): `refresh_photo_captions` is only called from
+        // this site, so this entry recheck keeps a refresh started while
+        // the updater install window is open from doing that work. (The
+        // catalog-fetch spawn inside `set_host_caption` in `photo.rs` is
+        // that file's owner's gate to add; this recheck covers the
+        // refresh entry.)
         crate::commands::photo::refresh_photo_captions(&app);
     }
 
@@ -474,6 +482,27 @@ mod tests {
         assert!(
             quiet.is_empty(),
             "pre-bump in-flight refill insertions are cleared, got {quiet:?}"
+        );
+    }
+
+    #[test]
+    fn caption_refresh_rechecks_updater_shutdown_after_the_lock_release() {
+        // `refresh_photo_captions` (DB/EXIF work in `photo.rs`) is called
+        // only after the settings lock released above, unlike the sibling
+        // effects that recheck the latch under the lock. Its call site must
+        // therefore recheck `updater_shutdown()` at the entry itself.
+        let src = include_str!("settings.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap();
+        let gate = prod
+            .find("if overlay_applied && !updater_shutdown()")
+            .expect("caption refresh gated on the updater latch after lock release");
+        let refresh = prod[gate..]
+            .find("crate::commands::photo::refresh_photo_captions(&app)")
+            .expect("the gated call is the caption refresh");
+        let gated_block = &prod[gate..gate + refresh];
+        assert!(
+            !gated_block.contains("\n    }\n"),
+            "the refresh call sits inside the gated block, before its close"
         );
     }
 

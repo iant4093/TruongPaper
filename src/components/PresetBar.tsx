@@ -5,7 +5,7 @@ import { Dropdown } from './Dropdown';
 import React, { useEffect, useRef, useState } from 'react';
 import { Save } from 'lucide-react';
 import { errorMessage, useAppStore } from '../store/useAppStore';
-import { toast } from '../store/feedback';
+import { CancelledError, toast } from '../store/feedback';
 import { capTrimmedLength, rustTrim } from '../lib/format';
 import { getPlaylistsBusyState, isAnyPlaylistsBusy, setPlaylistsBusy, usePlaylistsBusy } from './playlistsBusy';
 
@@ -261,8 +261,18 @@ export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) =>
       setMsg(`Saved "${preset.name}"`);
       setMsgError(false);
     } catch (err) {
-      setMsg(errorMessage(err));
-      setMsgError(true);
+      // A declined trust prompt (CancelledError) is not an alert —
+      // suppress it like the apply path's toast suppression instead
+      // of showing its bare "Cancelled" message inline.
+      let cancelled = false;
+      try { cancelled = err instanceof CancelledError; } catch { cancelled = false; }
+      if (cancelled) {
+        setMsg(null);
+        setMsgError(false);
+      } else {
+        setMsg(errorMessage(err));
+        setMsgError(true);
+      }
     } finally {
       releasePresetBusy(busyToken);
       setSaving(false);

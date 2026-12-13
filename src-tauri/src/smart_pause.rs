@@ -273,10 +273,51 @@ fn prefs_from(settings: &AppSettings) -> (OcclusionPrefs, BatteryPolicy) {
     )
 }
 
+/// macOS per-monitor decisions for one tick (pure apart from `last`):
+/// a known window list derives + records each decision; an UNKNOWN
+/// list (`None`, round-38 — the CGWindowList query failed) holds each
+/// monitor's previous decision instead of flapping to `Playing` (a
+/// monitor with no previous decision keeps the `Playing` default).
+/// Held decisions are not re-recorded, so the stored value remains
+/// the last REAL (known-list) decision.
+#[cfg(target_os = "macos")]
+fn macos_occlusion_decisions(
+    monitors: &[(String, truongpaper_platform::ScreenRect)],
+    windows: Option<&[truongpaper_platform::ScreenRect]>,
+    prefs: OcclusionPrefs,
+    last: &mut std::collections::HashMap<String, MonitorPlaybackPolicy>,
+) -> Vec<(String, MonitorPlaybackPolicy)> {
+    match windows {
+        Some(windows) => monitors
+            .iter()
+            .map(|(id, rect)| {
+                let decision =
+                    truongpaper_platform::decide_occlusion_by_coverage(*rect, windows, prefs);
+                last.insert(id.clone(), decision);
+                (id.clone(), decision)
+            })
+            .collect(),
+        None => monitors
+            .iter()
+            .map(|(id, _)| {
+                (
+                    id.clone(),
+                    last.get(id)
+                        .copied()
+                        .unwrap_or(MonitorPlaybackPolicy::Playing),
+                )
+            })
+            .collect(),
+    }
+}
+
 #[cfg(target_os = "macos")]
 struct OcclusionProbe {
     monitors: Vec<(String, truongpaper_platform::ScreenRect)>,
     pending_enumeration: Option<(Vec<String>, u64)>,
+    /// Last known-list decision per monitor, held across an unknown
+    /// window-list tick (round-38, see `macos_occlusion_decisions`).
+    last_decisions: std::collections::HashMap<String, MonitorPlaybackPolicy>,
 }
 
 #[cfg(target_os = "macos")]
@@ -285,6 +326,7 @@ impl OcclusionProbe {
         Self {
             monitors: Vec::new(),
             pending_enumeration: None,
+            last_decisions: std::collections::HashMap::new(),
         }
     }
 
@@ -302,23 +344,27 @@ impl OcclusionProbe {
         if enumeration_acceptable(&prior, &ids, &mut self.pending_enumeration, stamp) {
             self.monitors = next;
         }
+        // Forget held decisions for monitors no longer enumerated (a
+        // replugged display starts from a fresh known-list decision).
+        let current_ids: std::collections::HashSet<&str> =
+            self.monitors.iter().map(|(id, _)| id.as_str()).collect();
+        self.last_decisions
+            .retain(|id, _| current_ids.contains(id.as_str()));
     }
 
     fn evaluate(&mut self, prefs: OcclusionPrefs) -> Vec<(String, MonitorPlaybackPolicy)> {
-        let windows = if prefs.pause_on_fullscreen || prefs.pause_on_maximized {
-            truongpaper_platform::cursor::query_normal_window_bounds_macos()
-        } else {
-            Vec::new()
-        };
-        self.monitors
-            .iter()
-            .map(|(id, rect)| {
-                (
-                    id.clone(),
-                    truongpaper_platform::decide_occlusion_by_coverage(*rect, &windows, prefs),
-                )
-            })
-            .collect()
+        // `None` = unknown window list (round-38): hold the previous
+        // decision per monitor (no `Playing` flap). With both pause
+        // kinds off there is nothing to query — a known empty list.
+        let windows_owned;
+        let windows: Option<&[truongpaper_platform::ScreenRect]> =
+            if prefs.pause_on_fullscreen || prefs.pause_on_maximized {
+                windows_owned = truongpaper_platform::cursor::query_normal_window_bounds_macos();
+                windows_owned.as_deref()
+            } else {
+                Some(&[])
+            };
+        macos_occlusion_decisions(&self.monitors, windows, prefs, &mut self.last_decisions)
     }
 }
 
@@ -899,6 +945,43 @@ mod tests {
         // A full list clears the suspicion.
         assert!(enumeration_acceptable(&prior, &prior, &mut pending, 4));
         assert_eq!(pending, None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn unknown_window_list_holds_previous_decision() {
+        let prefs = OcclusionPrefs {
+            pause_on_fullscreen: true,
+            pause_on_maximized: true,
+        };
+        let monitor = truongpaper_platform::ScreenRect::new(0.0, 0.0, 1000.0, 1000.0);
+        let monitors = vec![("A".to_string(), monitor)];
+        let covering = vec![monitor];
+        let mut last = std::collections::HashMap::new();
+        // Known list with a covering window: pause + record.
+        let known = macos_occlusion_decisions(&monitors, Some(&covering), prefs, &mut last);
+        assert_eq!(
+            known,
+            vec![("A".to_string(), MonitorPlaybackPolicy::PausedFullscreen)]
+        );
+        // Unknown list: hold the previous decision, no Playing flap,
+        // and the stored value stays the last real decision.
+        let held = macos_occlusion_decisions(&monitors, None, prefs, &mut last);
+        assert_eq!(held, known);
+        assert_eq!(
+            last.get("A"),
+            Some(&MonitorPlaybackPolicy::PausedFullscreen)
+        );
+        // Known empty list: a real Playing, recorded over the hold.
+        let playing = macos_occlusion_decisions(&monitors, Some(&[]), prefs, &mut last);
+        assert_eq!(
+            playing,
+            vec![("A".to_string(), MonitorPlaybackPolicy::Playing)]
+        );
+        // Unknown with no previous decision: Playing default.
+        let mut fresh = std::collections::HashMap::new();
+        let defaulted = macos_occlusion_decisions(&monitors, None, prefs, &mut fresh);
+        assert_eq!(defaulted, playing);
     }
 
     #[test]

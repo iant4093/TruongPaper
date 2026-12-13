@@ -532,10 +532,21 @@ fn compat_fold_str(c: char) -> Option<String> {
         // (Arabic-Indic per-mille spellings share the skeletons).
         '\u{2030}' | '\u{0609}' => "%/00",
         '\u{2031}' | '\u{060A}' => "%/000",
+        // Percent-sign slash skeletons (UTS #39): Arabic-Indic percent,
+        // commercial minus, small percent and fullwidth percent all
+        // carry a '/' in their skeleton, so the fold is "%/" — never a
+        // bare `%` (the FF05 arm here only fires for callers that reach
+        // `compat_fold_str`; `fold_str` has its own pre-FF arm below so
+        // the fullwidth range arm cannot win with a bare '%').
+        '\u{066A}' | '\u{2052}' | '\u{FE6A}' | '\u{FF05}' => "%/",
         // Lisu tone marks with multi-dot skeletons (UTS #39): a folded
         // segment carries a hidden `..` traversal or `.,` junk pair.
         '\u{A4FA}' => "..",
         '\u{A4FB}' => ".,",
+        // Lisu tone mark whose skeleton ends in '.': the "-." ending
+        // keeps a trailing-dot rejection able to catch a segment
+        // ending in this mark.
+        '\u{A4FE}' => "-.",
         // ASCII multi-letter units.
         '\u{20A8}' => "Rs",
         '\u{2120}' => "SM",
@@ -693,6 +704,12 @@ pub fn fold_str(s: &str) -> String {
         .chars()
         .flat_map(|c| match c {
             'ſ' => 's'.to_lowercase().collect::<Vec<_>>(),
+            // Fullwidth percent BEFORE the FF01–FF5E range arm below:
+            // its UTS #39 skeleton is "%/" (slash-bearing), not the
+            // bare '%' the range arm would produce. The other percent
+            // slash skeletons (066A/2052/FE6A) reach the same "%/" form
+            // via `compat_fold_str`.
+            '\u{FF05}' => "%/".chars().collect::<Vec<_>>(),
             '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0)
                 .unwrap_or(c)
                 .to_lowercase()
@@ -781,8 +798,10 @@ pub fn fold_str(s: &str) -> String {
             // combining grapheme joiner, Arabic letter mark, Mongolian
             // vowel separator and free variation selectors, bidi
             // controls (LRM/RLM, embeddings/overrides, isolates),
-            // variation selectors (FE00–FE0F, E0100–E01EF) and tags
-            // (E0001, E0020–E007F) all vanish, so `__vi<ZWSP>deo…` or
+            // variation selectors (FE00–FE0F, E0100–E01EF), tags
+            // (E0000–E001F, E0020–E007F, E0080–E00FF), the remaining
+            // Default_Ignorable ranges (FFF0–FFF8 specials, E01F0–E0FFF)
+            // all vanish, so `__vi<ZWSP>deo…` or
             // `COM<SHY>1` cannot hide their letters behind them. The
             // Hangul/Khmer/halfwidth fillers (115F, 1160, 3164, FFA0,
             // 17B4, 17B5) and the shorthand/musical format controls
@@ -804,9 +823,12 @@ pub fn fold_str(s: &str) -> String {
             | '\u{FFA0}'
             | '\u{1BCA0}'..='\u{1BCA3}'
             | '\u{1D173}'..='\u{1D17A}'
-            | '\u{E0000}'..='\u{E0001}'
+            | '\u{FFF0}'..='\u{FFF8}'
+            | '\u{E0000}'..='\u{E001F}'
             | '\u{E0020}'..='\u{E007F}'
-            | '\u{E0100}'..='\u{E01EF}' => Vec::new(),
+            | '\u{E0080}'..='\u{E00FF}'
+            | '\u{E0100}'..='\u{E01EF}'
+            | '\u{E01F0}'..='\u{E0FFF}' => Vec::new(),
             // Unicode space separators (Zs, incl. NBSP and ideographic
             // space) fold to a plain space for the trailing/leading-junk
             // checks that follow — plus the other Unicode whitespace the
@@ -1982,6 +2004,31 @@ mod tests {
         assert_eq!(fold_str("a\u{2031}b"), "a%/000b");
         assert_eq!(fold_str("a\u{0609}b"), "a%/00b");
         assert_eq!(fold_str("a\u{060A}b"), "a%/000b");
+        // Percent slash skeletons fold to "%/" (never a bare '%',
+        // including fullwidth FF05 ahead of the FF range arm), and the
+        // Lisu A4FE skeleton ends in '.': each folded segment carries
+        // a hidden separator/trailing dot and must reject.
+        for (src, folded) in [
+            ("a\u{066A}b", "a%/b"),
+            ("a\u{2052}b", "a%/b"),
+            ("a\u{FE6A}b", "a%/b"),
+            ("a\u{FF05}b", "a%/b"),
+        ] {
+            assert_eq!(fold_str(src), folded, "{src:?}");
+            assert!(
+                WeVirtualFileSystem::sanitize_virtual_path(src).is_err(),
+                "{src:?} folds to a hidden '/' and must reject"
+            );
+        }
+        assert_eq!(fold_str("a\u{A4FE}"), "a-.");
+        assert!(WeVirtualFileSystem::sanitize_virtual_path("a\u{A4FE}").is_err());
+        // Remaining Default_Ignorable ranges delete in the fold.
+        assert_eq!(
+            fold_case(
+                "a\u{FFF0}b\u{FFF8}c\u{E0002}d\u{E001F}e\u{E0080}f\u{E00FF}g\u{E01F0}h\u{E0FFF}i"
+            ),
+            "abcdefghi"
+        );
         for p in [
             "a\u{2254}b",
             "a\u{2255}b",

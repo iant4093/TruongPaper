@@ -226,6 +226,13 @@ export function VirtualGrid<T>({ items, getKey, renderItem, label, minColumn = 2
         if (document.activeElement !== document.body) return;
       }
       clearPendingFocus();
+      // Away expiry abandons the jump entirely: also drop the roving
+      // focus key and the had-focus rights. Leaving them behind let the
+      // stale-key effect (which only fires for a previously-visible key)
+      // miss the abandonment, and a later resize re-queue the abandoned
+      // jump and steal focus back to it.
+      setFocusKey(null);
+      hadFocusInGridRef.current = false;
     };
     document.addEventListener('wheel', onAwayInput, true);
     document.addEventListener('touchmove', onAwayInput, true);

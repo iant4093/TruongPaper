@@ -13,10 +13,20 @@ vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn(async () => vi.fn()), em
 
 import { useModalFocus } from '../src/lib/useModalFocus';
 import { FeedbackHost } from '../src/components/Feedback';
-import { confirmAction } from '../src/store/feedback';
+import { confirmAction, useFeedback } from '../src/store/feedback';
 import { useAppStore } from '../src/store/useAppStore';
 
-beforeEach(() => invokeMock.mockReset());
+// Round-38 slice94 #5: capture the pristine store states at load so
+// beforeEach can restore them wholesale — a test's seeded settings
+// (e.g. the rollback leg's {fpsCap:30}) or a queued confirm must not
+// leak into the next test.
+const initialAppState = useAppStore.getState();
+
+beforeEach(() => {
+  invokeMock.mockReset();
+  useAppStore.setState(initialAppState, true);
+  useFeedback.setState({ toasts: [], confirm: null, confirmQueue: [] });
+});
 afterEach(() => cleanup());
 
 const Dialog: React.FC<{ onClose: () => void; busy?: boolean; active?: boolean }> = ({ onClose, busy, active = true }) => {
@@ -78,6 +88,47 @@ describe('useModalFocus', () => {
     (document.activeElement as HTMLElement).blur();
     expect(fireEvent.keyDown(document, { key: 'Tab', shiftKey: true })).toBe(false);
     expect(document.activeElement).toBe(getByText('last'));
+  });
+
+  it('round-38 slice94 #2: modifier+Tab (ctrl/meta/alt) is NOT trapped — never prevented, focus unchanged at both edges and from <body>', () => {
+    const { getByText } = render(<Dialog onClose={() => {}} />);
+    const first = getByText('first');
+    const last = getByText('last');
+    const modifiers: Array<Record<string, boolean>> = [
+      { ctrlKey: true },
+      { metaKey: true },
+      { altKey: true },
+      { ctrlKey: true, shiftKey: true },
+      { metaKey: true, shiftKey: true },
+      { altKey: true, shiftKey: true },
+    ];
+    // FORWARD edge (plain Tab from last wraps + claims — pinned in the
+    // #16 leg above): every modifier+Tab must pass through UNCLAIMED
+    // (fireEvent true = default not prevented) with focus unmoved —
+    // Ctrl/Cmd+Tab browser tab-switching and Alt+Tab app-switching must
+    // never be swallowed by the trap.
+    (last as HTMLElement).focus();
+    expect(document.activeElement).toBe(last);
+    for (const mod of modifiers) {
+      expect(fireEvent.keyDown(document, { key: 'Tab', ...mod })).toBe(true);
+      expect(document.activeElement).toBe(last);
+    }
+    // REVERSE edge (plain Shift+Tab from first wraps): modifier variants
+    // likewise pass through untouched.
+    (first as HTMLElement).focus();
+    expect(document.activeElement).toBe(first);
+    for (const mod of modifiers) {
+      expect(fireEvent.keyDown(document, { key: 'Tab', shiftKey: true, ...mod })).toBe(true);
+      expect(document.activeElement).toBe(first);
+    }
+    // From <body> (plain Tab/Shift+Tab pull focus IN and claim): a
+    // modifier+Tab must not be claimed or pull focus in either.
+    (document.activeElement as HTMLElement).blur();
+    expect(document.activeElement).toBe(document.body);
+    for (const mod of modifiers) {
+      expect(fireEvent.keyDown(document, { key: 'Tab', ...mod })).toBe(true);
+      expect(document.activeElement).toBe(document.body);
+    }
   });
 
   it('one Escape closes only the confirm dialog opened over a modal', async () => {

@@ -1309,6 +1309,31 @@ impl ParticleSystemInstance {
                 let mut remaining = active_dt as f64;
                 let mut on_time = 0.0f64;
                 let mut transitions = 0usize;
+                // Restart-initializer indices, computed at most once per
+                // step (lazily on the first on-transition) instead of
+                // rescanning the compiled initializer list at every
+                // periodic transition.
+                let mut restart_cache: Option<Vec<usize>> = None;
+                // Zero-length period (both phase ranges empty): the
+                // transition walk ping-pongs between phases without
+                // consuming time and burns the 8192-transition cap
+                // every step. Treat it as continuous-on instead: the
+                // whole active step is on-time in the (single,
+                // continuing) period, with no transitions at all.
+                let zero_period =
+                    emitter.maxperiodicdelay <= 0.0 && emitter.maxperiodicduration <= 0.0;
+                if zero_period {
+                    if !st.emitting {
+                        st.emitted_this_period = 0;
+                        if per_cap > 0 {
+                            current_allowance = per_cap;
+                        }
+                    }
+                    st.emitting = true;
+                    st.timer = 0.0;
+                    on_time = remaining;
+                    remaining = 0.0;
+                }
                 loop {
                     if remaining <= 0.0 {
                         break;
@@ -1359,23 +1384,30 @@ impl ParticleSystemInstance {
                         // with periodic emission restart their sequence
                         // at each new on-period.
                         {
-                            let compiled = self.spec.compiled_initializers();
-                            for (idx, init) in compiled.iter().enumerate() {
-                                let restart = match init {
-                                    CompiledInitializer::MapSequenceAround {
-                                        restart_with_periodic,
-                                        ..
-                                    }
-                                    | CompiledInitializer::MapSequenceBetween {
-                                        restart_with_periodic,
-                                        ..
-                                    } => *restart_with_periodic,
-                                    _ => false,
-                                };
-                                if restart {
-                                    if let Some(c) = self.map_sequence_counters.get_mut(idx) {
-                                        *c = 0;
-                                    }
+                            let indices = restart_cache.get_or_insert_with(|| {
+                                self.spec
+                                    .compiled_initializers()
+                                    .iter()
+                                    .enumerate()
+                                    .filter_map(|(idx, init)| {
+                                        let restart = match init {
+                                            CompiledInitializer::MapSequenceAround {
+                                                restart_with_periodic,
+                                                ..
+                                            }
+                                            | CompiledInitializer::MapSequenceBetween {
+                                                restart_with_periodic,
+                                                ..
+                                            } => *restart_with_periodic,
+                                            _ => false,
+                                        };
+                                        restart.then_some(idx)
+                                    })
+                                    .collect::<Vec<usize>>()
+                            });
+                            for &idx in indices.iter() {
+                                if let Some(c) = self.map_sequence_counters.get_mut(idx) {
+                                    *c = 0;
                                 }
                             }
                         }
@@ -1527,9 +1559,16 @@ impl ParticleSystemInstance {
             // on-period (reset when the next period starts).
             if emitter.flags & 4 != 0 && emitter.maxtoemitperperiod > 0 {
                 if let Some(st) = self.emitter_periodic.get_mut(e_idx) {
+                    // Accumulate onto the continuing period's existing
+                    // count (reset to 0 by the transition walk when a
+                    // new period started this step): overwriting with
+                    // just this step's spawns re-earned the allowance
+                    // every step a period spanned.
                     st.emitted_this_period = if st.emitting {
-                        (spawned_this as u64)
-                            .saturating_sub(completed_allowance)
+                        (st.emitted_this_period as u64)
+                            .saturating_add(
+                                (spawned_this as u64).saturating_sub(completed_allowance),
+                            )
                             .min(emitter.maxtoemitperperiod as u64) as u32
                     } else {
                         0
@@ -1991,18 +2030,27 @@ impl ParticleSystemInstance {
                         .unwrap_or(Vec3::ZERO);
                     let count_u = (*count).max(1) as u64;
                     let step = if *mirror && count_u > 1 {
-                        let period = 2 * count_u;
+                        // Endpoint-inclusive ping-pong (like Between):
+                        // period 2*count-2, endpoints visited once per
+                        // cycle instead of doubled (2*count repeated
+                        // the first/last steps).
+                        let last = count_u - 1;
+                        let period = 2 * last;
                         let phase = seq % period;
-                        if phase < count_u {
+                        if phase <= last {
                             phase
                         } else {
-                            2 * count_u - 1 - phase
+                            2 * last - phase
                         }
                     } else {
                         seq % count_u
                     };
-                    let frac =
-                        bounds_min + (bounds_max - bounds_min) * (step as f64 / count_u as f64);
+                    // Weighted lerp form: `(max - min)` overflows to
+                    // inf for opposite-huge bounds (and inf * 0 = NaN
+                    // at f=0); `a*(1-f) + b*f` with f clamped to [0,1]
+                    // stays finite for finite huge endpoints.
+                    let frac_t = (step as f64 / count_u as f64).clamp(0.0, 1.0);
+                    let frac = bounds_min * (1.0 - frac_t) + bounds_max * frac_t;
                     let angle = frac * std::f64::consts::TAU;
                     let axis_n = normalize_vec3_f64(*axis);
                     let axis_u = if axis_n == Vec3::ZERO {
@@ -2130,7 +2178,10 @@ impl ParticleSystemInstance {
                         };
                         step as f64 / last as f64
                     };
-                    let t = bounds_min + (bounds_max - bounds_min) * step_frac;
+                    // Weighted lerp form (see MapSequenceAround): the
+                    // difference form overflows for opposite-huge bounds.
+                    let t = bounds_min * (1.0 - step_frac.clamp(0.0, 1.0))
+                        + bounds_max * step_frac.clamp(0.0, 1.0);
                     let line = [
                         end_cp.x as f64 - start_cp.x as f64,
                         end_cp.y as f64 - start_cp.y as f64,
@@ -2154,7 +2205,18 @@ impl ParticleSystemInstance {
                                 0.0,
                             ));
                             if arc_dir == Vec3::ZERO {
-                                arc_dir = Vec3::Z;
+                                // Chord parallel to Z: Vec3::Z would bulge
+                                // along the chord itself. Use a cross
+                                // product perpendicular instead
+                                // (cross(chord, X) = (0, chord.z, -chord.y)).
+                                arc_dir = normalize_vec3_f64(Vec3::new(
+                                    0.0,
+                                    clamp_f64_to_f32(line[2]),
+                                    clamp_f64_to_f32(-line[1]),
+                                ));
+                                if arc_dir == Vec3::ZERO {
+                                    arc_dir = Vec3::X;
+                                }
                             }
                         }
                         let bulge = *arc_amount as f64 * 4.0 * t * (1.0 - t) * line_len;

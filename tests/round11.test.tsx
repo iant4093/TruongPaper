@@ -57,10 +57,20 @@ describe('useModalFocus', () => {
     const first = screen.getByText('first');
     const last = screen.getByText('last');
     expect(document.activeElement).toBe(first);
+    // Round-32: a NON-EDGE Tab is not claimed by the hook (no wrap
+    // needed, so no preventDefault — fireEvent returns true when the
+    // default was NOT prevented): Tab from the first control and
+    // Shift+Tab from the last must both pass through to the browser's
+    // own tab order. A handler that preventDefaults every Tab would
+    // still pass the wrap asserts below.
+    expect(fireEvent.keyDown(document, { key: 'Tab' })).toBe(true);
     last.focus();
-    fireEvent.keyDown(document, { key: 'Tab' });
+    expect(fireEvent.keyDown(document, { key: 'Tab', shiftKey: true })).toBe(true);
+    // Edge wraps ARE claimed (preventDefault → fireEvent false).
+    last.focus();
+    expect(fireEvent.keyDown(document, { key: 'Tab' })).toBe(false);
     expect(document.activeElement).toBe(first);
-    fireEvent.keyDown(document, { key: 'Tab', shiftKey: true });
+    expect(fireEvent.keyDown(document, { key: 'Tab', shiftKey: true })).toBe(false);
     expect(document.activeElement).toBe(last);
     fireEvent.keyDown(document, { key: 'Escape' });
     expect(onClose).toHaveBeenCalledTimes(1);
@@ -103,6 +113,10 @@ describe('Steam sign-in form', () => {
     expect(pass.disabled).toBe(true);
     const button = screen.getByRole('button', { name: 'Signing in…' }) as HTMLButtonElement;
     expect(button.disabled).toBe(true);
+    // Round-32: BOTH auth tabs are disabled mid-sign-in too — switching
+    // tab mid-flight would strand the attempt's 2FA/QR state.
+    expect((screen.getByRole('button', { name: 'Steam app (QR)' }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole('button', { name: 'Username and code' }) as HTMLButtonElement).disabled).toBe(true);
   });
 
   it('forgets typed values when the window closes', async () => {
@@ -180,6 +194,11 @@ describe('PresetBar', () => {
     // so B and C are queued behind A's task in the chain.
     await choose(/Alpha/);
     await waitFor(() => expect(applied).toEqual(['pA']));
+    // Round-32: while A's apply is in flight the save controls are
+    // disabled (controlsDisabled includes the pending apply) — the
+    // settle re-enable asserts at the end are only meaningful against
+    // this mid-flight baseline.
+    expect((screen.getByLabelText('Preset name') as HTMLInputElement).disabled).toBe(true);
     await choose(/Bravo/);
     await choose(/Charlie/);
     // Let the chain drain: A completes (last actually applied = A), B's task
@@ -196,6 +215,11 @@ describe('PresetBar', () => {
     await waitFor(() => expect(combo().textContent).toContain('Preset: Alpha'));
     expect(combo().textContent).not.toContain('Bravo');
     expect(combo().textContent).not.toContain('Charlie');
+    // Round-32: once the chain SETTLES (C failed + rolled back), the
+    // controls re-enable — a leaked applyPending/saving claim would
+    // leave the name input (and the preset combo) disabled forever.
+    await waitFor(() => expect((screen.getByLabelText('Preset name') as HTMLInputElement).disabled).toBe(false));
+    expect((combo() as HTMLButtonElement).disabled).toBe(false);
   });
 });
 
@@ -249,6 +273,11 @@ describe('Playlist export', () => {
     expect(saveMock).toHaveBeenCalledTimes(1);
     // …but cancelling it writes nothing through the backend.
     expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'playlist_export')).toBe(false);
+    // Round-32: a cancel is SILENT — ZERO toasts of any tone (once the
+    // handler settles and the button re-enables, no success/error/info
+    // toast may have been pushed for the cancelled dialog).
+    await waitFor(() => expect((screen.getByRole('button', { name: /Save playlists to a file/ }) as HTMLButtonElement).disabled).toBe(false));
+    expect(useFeedback.getState().toasts).toEqual([]);
     // Round-31 #31: the exporting flag is RELEASED after a cancel — an
     // immediate re-click runs a fresh export to success (a leaked flag
     // would leave the button disabled / the handler early-returning).
@@ -257,5 +286,33 @@ describe('Playlist export', () => {
     expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'playlist_export')).toHaveLength(1);
     await waitFor(() => expect(useFeedback.getState().toasts.some((t) =>
       t.tone === 'success' && t.message === 'Playlists saved to a file')).toBe(true));
+  });
+
+  it('round-32: export mid-flight — button disabled + aria-busy while the save dialog is open, second click is a no-op', async () => {
+    useAppStore.setState({ playlistsLoaded: true, loaded: true, savedAlbumsLoaded: true, presetsLoaded: true, playlists: [playlist as never] });
+    // Gate the save dialog: the export stays mid-flight (dialog open)
+    // until released — the state the button/disabled pins must observe.
+    let releaseSave!: (path: string) => void;
+    saveMock.mockImplementationOnce(() => new Promise<string>((resolve) => { releaseSave = resolve; }));
+    render(<PlaylistsView />);
+    const exportBtn = () => screen.getByRole('button', { name: /Save playlists to a file/ }) as HTMLButtonElement;
+    await act(async () => { fireEvent.click(exportBtn()); });
+    await waitFor(() => expect(saveMock).toHaveBeenCalledTimes(1));
+    // Mid-flight (dialog gated): disabled AND aria-busy — a dropped
+    // disabled/aria-busy binding passes every settled-state assert.
+    await waitFor(() => expect(exportBtn().disabled).toBe(true));
+    expect(exportBtn().getAttribute('aria-busy')).toBe('true');
+    // Second click while mid-flight: no-op — no second dialog, no export.
+    await act(async () => { fireEvent.click(exportBtn()); });
+    expect(saveMock).toHaveBeenCalledTimes(1);
+    expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'playlist_export')).toBe(false);
+    // Release the dialog: the single export lands, success toast fires,
+    // and the button re-enables with aria-busy cleared.
+    await act(async () => { releaseSave('/tmp/playlists.json'); });
+    await waitFor(() => expect(useFeedback.getState().toasts.some((t) =>
+      t.tone === 'success' && t.message === 'Playlists saved to a file')).toBe(true));
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'playlist_export')).toHaveLength(1);
+    await waitFor(() => expect(exportBtn().disabled).toBe(false));
+    expect(exportBtn().getAttribute('aria-busy')).toBe('false');
   });
 });

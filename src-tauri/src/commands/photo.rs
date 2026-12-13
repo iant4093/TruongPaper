@@ -103,8 +103,56 @@ fn remove_cached_photo_files_retry(path: &Path) -> bool {
 /// escapes the root (`../` rel paths, a swapped-in symlink) must never be
 /// deleted on the strength of the DB row alone — callers treat `false`
 /// exactly like a removal failure (row restored/kept, retried later).
+///
+/// A *missing* final file cannot pass the canonicalize-based check (there
+/// is nothing to canonicalize), which used to loop forever: the row was
+/// restored `file_present = 1` for a final that is already gone while its
+/// preview/kept siblings stayed undeleted outside every budget. For a
+/// missing final, mirror the core evictor's parent-canonical gate
+/// (`is_confined_missing_cached_photo_path`): the canonical parent must
+/// be exactly the canonical photos root and the path must carry a plain
+/// filename, so the derived preview/`.fp`/`.kept` siblings (same parent,
+/// names derived from that filename) are confined to the cache root even
+/// though the final file itself is gone — deleting them then reports
+/// success truthfully.
 fn confined_photo_delete(path: &Path, app_data_dir: &Path) -> bool {
-    crate::photo_caption::is_confined_cache_path(path, &crate::data_dir::photos_root(app_data_dir))
+    let root = crate::data_dir::photos_root(app_data_dir);
+    if crate::photo_caption::is_confined_cache_path(path, &root) {
+        return true;
+    }
+    // The final exists (even as a dangling symlink) but is unconfined:
+    // never delete on the strength of the row alone.
+    if std::fs::symlink_metadata(path).is_ok() {
+        return false;
+    }
+    // Missing final: parent-canonical gate (mirrors the core evictor).
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    if path
+        .file_name()
+        .is_none_or(|n| n.is_empty() || n == ".." || n == ".")
+    {
+        return false;
+    }
+    // Canonical photos root without letting a swapped-in symlink
+    // component below the app-data anchor redefine it (mirrors the core
+    // evictor's `canonical_photos_root`): anchor canonicalized, then
+    // each remaining component must be a real directory, not a link.
+    let Some(mut canonical_root) = std::fs::canonicalize(app_data_dir).ok() else {
+        return false;
+    };
+    for component in ["wallpapers", "photos"] {
+        let next = canonical_root.join(component);
+        let Ok(metadata) = std::fs::symlink_metadata(&next) else {
+            return false;
+        };
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return false;
+        }
+        canonical_root = next;
+    }
+    std::fs::canonicalize(parent).is_ok_and(|canon| canon == canonical_root)
 }
 
 /// Ids of eviction-candidate rows whose stored file path is NOT confined to
@@ -1663,6 +1711,15 @@ async fn rotate_photo_targets(
             Vec::new(),
         );
     }
+    // Entry-time live list, captured before any refill/decode await: the
+    // post-decode liveness recheck below derives `was_live` from this
+    // (like `rotate_photo_next`'s entry-time fallback), NOT from
+    // `target_monitors` membership — every carrier is a target by
+    // construction, so membership there is always true and a target
+    // that was never live at entry (explicit-id / no-live fallback rows)
+    // would wrongly count as disconnected when it is simply absent
+    // from the post-decode live list too.
+    let entry_live = live_monitor_orientations(app);
     let (_, mut base_filter, max_cache_bytes, mut displayed_ids) =
         match state.load_active_filter(None) {
             Ok(loaded) => loaded,
@@ -1949,9 +2006,12 @@ async fn rotate_photo_targets(
                 // refill/decode must not show here — the install below
                 // would resurrect a ghost entry (and count it shown).
                 // A target never in the entry live list keeps entry-time
-                // behaviour (targets are built from the live list, so this
-                // is the entry snapshot for every carrier).
-                let was_live = target_monitors.iter().any(|(live_id, _)| live_id == mid);
+                // behaviour (`rotate_photo_next`'s fallback): `was_live`
+                // comes from the entry-time live snapshot captured
+                // above, not from target membership (always true for a
+                // carrier, including never-live explicit/fallback
+                // targets).
+                let was_live = entry_live.iter().any(|(live_id, _)| live_id == mid);
                 let disconnected = was_live
                     && !live_monitor_orientations(app)
                         .iter()
@@ -3589,8 +3649,14 @@ pub async fn photo_set_cache_limit(
     let displayed_ids = {
         let mut settings = state.settings.lock();
         let conn = state.db.lock();
-        save_max_cache_bytes(&conn, max_bytes).map_err(e)?;
+        // Read the displayed ids BEFORE committing the new limit: the
+        // read is fallible, and running it after `save_max_cache_bytes`
+        // left the DB committed with the in-memory mirror still holding
+        // the old limit when the read failed (DB and mirror diverged).
+        // Reading first keeps a failure here side-effect free; once the
+        // save lands, the mirror assignment below cannot fail.
         let displayed_ids = list_displayed_photo_ids(&conn).map_err(e)?;
+        save_max_cache_bytes(&conn, max_bytes).map_err(e)?;
         settings.max_photo_cache_bytes = max_bytes;
         displayed_ids
     };

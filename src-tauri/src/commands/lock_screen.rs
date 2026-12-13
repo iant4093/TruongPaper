@@ -127,7 +127,7 @@ mod sync {
                 // and no-still passes back off exponentially (see `retry_wait`).
                 match update(&app, &state, &mut last).await {
                     Ok(Some(applied)) => {
-                        last_signature = Some(applied);
+                        last_signature = Some(Some(applied));
                         retry_wait = std::time::Duration::from_secs(2);
                     }
                     Ok(None) => {

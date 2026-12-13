@@ -1681,8 +1681,21 @@ pub fn rewrite_moved_paths(
                 // owning delete's token check) actually use. The order is
                 // irrelevant for the truthiness/max merges.
                 let canonical_prefix = format!("{marker}:");
+                // The synthetic exact key (`new_key` fabricated above from
+                // this candidate's rewritten suffix) ranks 0 only when
+                // its suffix IS the canonical-resolved spelling: an
+                // alias-variant suffix fabricates an alias-spelled exact
+                // key, and ranking that above a canonical-head row at the
+                // canonical spelling let the alias value win the merge
+                // over the row readers actually resolve to. Grouping
+                // above already intersects the `expanded_dir_variants`
+                // sets via `same_dir_suffix_canonical`; the rank
+                // comparison here is against that same canonical-resolved
+                // group key.
+                let canonical_key =
+                    format!("{marker}:{}", canonical_dir_string(Path::new(&new_suffix)));
                 let head_rank = |k: &str| {
-                    if k == new_key {
+                    if k == canonical_key {
                         0
                     } else if k.starts_with(&canonical_prefix) {
                         1

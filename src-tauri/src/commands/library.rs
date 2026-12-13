@@ -203,8 +203,11 @@ pub(crate) fn seed_completed_delete_generations(conn: &rusqlite::Connection) {
             Ok((key, raw))
         })?;
         let mut out = Vec::new();
-        for row in mapped {
-            let (key, raw) = row?;
+        // Skip unreadable rows individually (like the seen-seed below)
+        // instead of aborting the whole seed on the first bad
+        // `value_json` and discarding every readable generation.
+        for row in mapped.flatten() {
+            let (key, raw) = row;
             let Some(dir) = key.strip_prefix(COMPLETED_DELETE_GENERATION_PREFIX) else {
                 continue;
             };
@@ -589,6 +592,42 @@ fn remove_dir_all_retry(path: &Path) -> bool {
     .is_ok()
 }
 
+/// Guarded removal of a refused import's *actual* destination (the
+/// import-error cleanup at the `Err` arm of the copy uses the same
+/// guard): re-run before every attempt, after the caller registered its
+/// own importing cover for `path` (so a covering count above 1 means a
+/// foreign import owns the folder now) and with a live-row probe — a
+/// concurrent committed import's folder must be preserved, not deleted
+/// from under its live row. `Err("foreign-import")` / `Err("live-row")`
+/// mean "leave it, and do not tombstone it"; any other `Err` is a
+/// removal failure the caller tombstones. The caller must exempt its
+/// own planned destination (whose pre-existing live row denotes the
+/// previous copy, not this refused one) by using the blind retry there,
+/// exactly like the error-path cleanup.
+fn remove_refused_import_dir(
+    path: &Path,
+    db: &std::sync::Arc<Mutex<rusqlite::Connection>>,
+) -> Result<(), String> {
+    let path_str = path.to_string_lossy().into_owned();
+    let guard_db = std::sync::Arc::clone(db);
+    remove_dir_all_with_retry_guarded(
+        path,
+        DELETE_RETRY_DELAYS,
+        |p| std::fs::remove_dir_all(p),
+        move || {
+            if wallpaper_importing_count_covering(&path_str) > 1 {
+                return Err("foreign-import".to_string());
+            }
+            let conn = guard_db.lock();
+            match live_row_dirs_covering(&conn, &path_str) {
+                Ok(rows) if rows.is_empty() => Ok(()),
+                Ok(_) => Err("live-row".to_string()),
+                Err(err) => Err(format!("live-row-check-failed: {err}")),
+            }
+        },
+    )
+}
+
 /// Records a pending-delete tombstone for `dir` (best effort, logged): the
 /// startup sweep retries the folder removal and clears the tombstone once it
 /// is gone (or a verified live row licenses keeping the folder).
@@ -630,6 +669,11 @@ struct ImportRestoreOutcome {
     dest_restored: bool,
     /// The swapped-in copy at `new_dir` is gone.
     new_dir_cleared: bool,
+    /// The swapped-in folder at `new_dir` turned out to be owned by a
+    /// concurrent committed import (foreign importing cover or a live
+    /// row), so its removal stood down: the folder stays in place and
+    /// must NOT be tombstoned by the caller.
+    new_dir_preserved: bool,
 }
 
 /// Restores the aside copy at `dest`, removing the swapped-in folder at
@@ -637,22 +681,44 @@ struct ImportRestoreOutcome {
 /// stranded folder(s) (per [`ImportRestoreOutcome`]) so sync cannot
 /// resurrect the refused copy while the aside/lock situation is retried
 /// by the startup sweep.
-fn restore_import_backup(new_dir: &Path, dest: &Path, backup: &Path) -> ImportRestoreOutcome {
+fn restore_import_backup(
+    new_dir: &Path,
+    dest: &Path,
+    backup: &Path,
+    db: &std::sync::Arc<Mutex<rusqlite::Connection>>,
+) -> ImportRestoreOutcome {
     let _dest_cover = register_wallpaper_importing(dest);
     let _new_dir_cover = (new_dir != dest).then(|| register_wallpaper_importing(new_dir));
     // Starts false even when `new_dir == dest`: the shared removal below
     // is attempted and may fail, leaving the refused copy at `dest` — it
     // only counts as cleared once that removal is verified (`dest` gone).
     let mut new_dir_cleared = false;
+    let mut new_dir_preserved = false;
     if new_dir != dest {
-        if remove_dir_all_retry(new_dir) {
-            new_dir_cleared = true;
-        } else {
-            tracing::warn!(
-                "could not remove the swapped-in import {} while restoring {}",
-                new_dir.display(),
-                dest.display()
-            );
+        // Actual ≠ planned: the folder at `new_dir` may be a concurrent
+        // committed import's copy by now — remove it under the same
+        // foreign-import/live-row guard the error-path cleanup uses
+        // instead of blindly deleting it. (When `new_dir == dest` this
+        // call's own planned destination is exempt, like the error
+        // path: the pre-existing live row denotes the previous copy
+        // being restored, not the refused one.)
+        match remove_refused_import_dir(new_dir, db) {
+            Ok(()) => new_dir_cleared = true,
+            Err(reason) if reason == "foreign-import" || reason == "live-row" => {
+                new_dir_preserved = true;
+                tracing::warn!(
+                    "import rollback: leaving {} in place ({reason}); \
+                     a concurrent committed import owns it",
+                    new_dir.display()
+                );
+            }
+            Err(reason) => {
+                tracing::warn!(
+                    "could not remove the swapped-in import {} while restoring {} ({reason})",
+                    new_dir.display(),
+                    dest.display()
+                );
+            }
         }
     }
     if !remove_dir_all_retry(dest) {
@@ -699,6 +765,7 @@ fn restore_import_backup(new_dir: &Path, dest: &Path, backup: &Path) -> ImportRe
     ImportRestoreOutcome {
         dest_restored,
         new_dir_cleared,
+        new_dir_preserved,
     }
 }
 
@@ -1927,7 +1994,7 @@ pub async fn library_import_local(
                 let mut failed: Vec<PathBuf> = Vec::new();
                 let dest_restored = match &backup_for_cleanup {
                     Some((dest, backup)) => {
-                        let outcome = restore_import_backup(dest, dest, backup);
+                        let outcome = restore_import_backup(dest, dest, backup, &cleanup_db);
                         if !outcome.dest_restored {
                             failed.push(dest.clone());
                         }
@@ -2216,11 +2283,47 @@ pub async fn library_import_local(
                     // completed, so no live row denotes it) so a sync cannot
                     // resurrect it, while the deferred aside keeps its
                     // discard marker for the startup sweep.
+                    // Actual ≠ planned: guard the removal like the
+                    // error-path cleanup (a concurrent committed import
+                    // owning the actual folder keeps it, untombstoned).
+                    // This call's own planned destination stays exempt
+                    // (blind retry), as in the error path.
+                    let planned_for_guard = import_backup
+                        .as_ref()
+                        .map(|(dest, _)| dest.clone())
+                        .or_else(|| planned_dest_string.clone().map(PathBuf::from));
+                    let guard_db = std::sync::Arc::clone(&state.db);
                     let failed_dirs = tokio::task::spawn_blocking(move || {
                         let dest_cover = register_wallpaper_importing(&new_dir);
                         let mut failed = Vec::new();
-                        if !remove_dir_all_retry(&new_dir) {
-                            failed.push(new_dir.clone());
+                        let is_own_planned = planned_for_guard.as_ref().is_some_and(|planned| {
+                            same_install_dir(&planned.to_string_lossy(), &new_dir.to_string_lossy())
+                        });
+                        if is_own_planned {
+                            if !remove_dir_all_retry(&new_dir) {
+                                failed.push(new_dir.clone());
+                            }
+                        } else {
+                            match remove_refused_import_dir(&new_dir, &guard_db) {
+                                Ok(()) => {}
+                                Err(reason)
+                                    if reason == "foreign-import" || reason == "live-row" =>
+                                {
+                                    tracing::warn!(
+                                        "import refusal rollback: leaving {} in place \
+                                         ({reason}); a concurrent committed import owns it",
+                                        new_dir.display()
+                                    );
+                                }
+                                Err(reason) => {
+                                    tracing::warn!(
+                                        "import refusal rollback: could not remove {} \
+                                         ({reason}); tombstoning the stranded copy",
+                                        new_dir.display()
+                                    );
+                                    failed.push(new_dir.clone());
+                                }
+                            }
                         }
                         if let Some(backup) = &backup {
                             // Discard marker first: if this removal fails
@@ -2250,13 +2353,15 @@ pub async fn library_import_local(
                     );
                     let (new_dir_for_tombstone, dest_for_tombstone) =
                         (new_dir.clone(), dest.clone());
+                    let restore_db = std::sync::Arc::clone(&state.db);
                     let outcome = tokio::task::spawn_blocking(move || {
-                        restore_import_backup(&new_dir, &dest, &backup)
+                        restore_import_backup(&new_dir, &dest, &backup, &restore_db)
                     })
                     .await
                     .unwrap_or(ImportRestoreOutcome {
                         dest_restored: false,
                         new_dir_cleared: false,
+                        new_dir_preserved: false,
                     });
                     // Per-destination tombstoning: only a folder whose
                     // restore actually failed is tombstoned (the refused
@@ -2265,7 +2370,10 @@ pub async fn library_import_local(
                     // over). A verified live row for the planned folder
                     // makes the startup sweep clear the tombstone again
                     // (and restore the aside) instead of deleting it.
-                    if !outcome.new_dir_cleared {
+                    // A preserved folder belongs to a concurrent committed
+                    // import: never tombstone it (the sweep would chase a
+                    // live row's folder).
+                    if !outcome.new_dir_cleared && !outcome.new_dir_preserved {
                         tombstone_dir_best_effort(&state.db, &new_dir_for_tombstone);
                     }
                     if !outcome.dest_restored && dest_for_tombstone != new_dir_for_tombstone {
@@ -2279,16 +2387,46 @@ pub async fn library_import_local(
                     // only now) keeps a starting delete's guarded removal
                     // standing down while the refused copy is taken away.
                     let new_dir = PathBuf::from(&found.install_dir);
-                    let removed = tokio::task::spawn_blocking(move || {
+                    // Actual ≠ planned: guard under the same
+                    // foreign-import/live-row check as the error-path
+                    // cleanup; a preserved folder is left untombstoned.
+                    // This call's own planned destination stays exempt.
+                    let planned_for_guard = planned_dest_string.clone().map(PathBuf::from);
+                    let guard_db = std::sync::Arc::clone(&state.db);
+                    let removal = tokio::task::spawn_blocking(move || {
                         let dest_cover = register_wallpaper_importing(&new_dir);
-                        let removed = remove_dir_all_retry(&new_dir);
+                        let is_own_planned = planned_for_guard.as_ref().is_some_and(|planned| {
+                            same_install_dir(&planned.to_string_lossy(), &new_dir.to_string_lossy())
+                        });
+                        let result = if is_own_planned {
+                            if remove_dir_all_retry(&new_dir) {
+                                Ok(())
+                            } else {
+                                Err("remove-failed".to_string())
+                            }
+                        } else {
+                            remove_refused_import_dir(&new_dir, &guard_db)
+                        };
                         drop(dest_cover);
-                        removed
+                        result
                     })
                     .await
-                    .unwrap_or(false);
-                    if !removed {
-                        tombstone_dir_best_effort(&state.db, &PathBuf::from(&found.install_dir));
+                    .unwrap_or_else(|_| Err("remove-task-failed".to_string()));
+                    match removal {
+                        Ok(()) => {}
+                        Err(reason) if reason == "foreign-import" || reason == "live-row" => {
+                            tracing::warn!(
+                                "import refusal rollback: leaving {} in place ({reason}); \
+                                 a concurrent committed import owns it",
+                                found.install_dir
+                            );
+                        }
+                        Err(_) => {
+                            tombstone_dir_best_effort(
+                                &state.db,
+                                &PathBuf::from(&found.install_dir),
+                            );
+                        }
                     }
                 }
             }
@@ -2355,7 +2493,13 @@ pub async fn library_import_local(
                     );
                 }
             }
-            let _ = std::fs::remove_file(import_backup_marker_path(&backup));
+            // Only drop the marker once the aside is actually gone: an
+            // unconditional removal after a failed `remove_dir_all` left
+            // the surviving aside unmarked, so the startup sweep could
+            // not tell it was a committed import's previous copy.
+            if std::fs::symlink_metadata(&backup).is_err() {
+                let _ = std::fs::remove_file(import_backup_marker_path(&backup));
+            }
         })
         .await;
     }

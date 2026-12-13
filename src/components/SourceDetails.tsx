@@ -77,6 +77,74 @@ export const storedAlbumsFeaturedOnly = (): boolean | null => {
 };
 
 /**
+ * Shared pending registry for albums-featured writes (settingsBusy-style):
+ * every `setPhotoFilter` write — the Photos view's Featured-only toggle
+ * and mode writes, and this drawer's Photos-from writes — is tracked
+ * here, so a drawer pick landing while a view toggle write is still in
+ * flight is gated instead of re-sending the stale stored preference
+ * over the toggle's optimistic value.
+ *
+ * Tracking wraps the store's `setPhotoFilter` action (installed at
+ * module load and re-checked on drawer mount, so a replaced action is
+ * wrapped too): the wrapper records the pending count and the last
+ * value SENT synchronously before delegating, restores the previous
+ * sent value on failure, and mirrors a successful send into
+ * `rememberAlbumsFeaturedOnly`. It delegates exactly once with the
+ * caller's arguments.
+ */
+let albumsFeaturedWritePendingCount = 0;
+let albumsFeaturedWritePendingSnapshot = false;
+let lastSentAlbumsFeaturedOnly: boolean | null = null;
+const albumsFeaturedWriteListeners = new Set<() => void>();
+const notifyAlbumsFeaturedWrite = (): void => {
+  const pending = albumsFeaturedWritePendingCount > 0;
+  if (pending !== albumsFeaturedWritePendingSnapshot) albumsFeaturedWritePendingSnapshot = pending;
+  albumsFeaturedWriteListeners.forEach((listener) => listener());
+};
+export const isAlbumsFeaturedWritePending = (): boolean => albumsFeaturedWritePendingCount > 0;
+const subscribeAlbumsFeaturedWrite = (listener: () => void): (() => void) => {
+  albumsFeaturedWriteListeners.add(listener);
+  return () => { albumsFeaturedWriteListeners.delete(listener); };
+};
+const getAlbumsFeaturedWriteSnapshot = (): boolean => albumsFeaturedWritePendingSnapshot;
+export const useAlbumsFeaturedWritePending = (): boolean =>
+  useSyncExternalStore(subscribeAlbumsFeaturedWrite, getAlbumsFeaturedWriteSnapshot, getAlbumsFeaturedWriteSnapshot);
+/** The featured value to send with a mode write NOW: the persisted/
+ *  remembered preference, falling back to the last value actually sent
+ *  by a tracked write. Callers gate on `isAlbumsFeaturedWritePending`
+ *  first, so a send never races an in-flight toggle with a stale read. */
+export const albumsFeaturedOnlyAtSend = (): boolean | null =>
+  storedAlbumsFeaturedOnly() ?? lastSentAlbumsFeaturedOnly;
+const photoFilterTrackingMark = Symbol('albums-featured-write-tracked');
+const ensurePhotoFilterWriteTracking = (): void => {
+  try {
+    const current = useAppStore.getState().setPhotoFilter;
+    if (!current || (current as unknown as Record<symbol, unknown>)[photoFilterTrackingMark]) return;
+    const wrapped = async (mode: FilterMode, featuredOnly: boolean): Promise<void> => {
+      const previousSent = lastSentAlbumsFeaturedOnly;
+      lastSentAlbumsFeaturedOnly = featuredOnly;
+      albumsFeaturedWritePendingCount += 1;
+      notifyAlbumsFeaturedWrite();
+      try {
+        await current(mode, featuredOnly);
+        rememberAlbumsFeaturedOnly(featuredOnly);
+      } catch (err) {
+        // Failed write: its optimistic sent value must not linger as
+        // the preference (only restore if no newer write superseded it).
+        if (lastSentAlbumsFeaturedOnly === featuredOnly) lastSentAlbumsFeaturedOnly = previousSent;
+        throw err;
+      } finally {
+        albumsFeaturedWritePendingCount = Math.max(0, albumsFeaturedWritePendingCount - 1);
+        notifyAlbumsFeaturedWrite();
+      }
+    };
+    (wrapped as unknown as Record<symbol, unknown>)[photoFilterTrackingMark] = true;
+    useAppStore.setState({ setPhotoFilter: wrapped });
+  } catch { /* tracking is best-effort: writes still delegate unwrapped */ }
+};
+try { ensurePhotoFilterWriteTracking(); } catch { /* store unavailable at import: drawer mount re-checks */ }
+
+/**
  * Shared playback-Next pending registry, keyed by monitor id (like the
  * playlistsBusy registry): the details drawer's Next, the PlaybackBar's
  * Next and the context menu's Next are separate component instances with
@@ -173,6 +241,12 @@ export const PhotoSourceSettings: React.FC<{ onMore: () => void }> = ({ onMore }
   const albumCount = useAppStore((s) => s.savedAlbums.filter((a) => a.isEnabled).length);
   const updateSettings = useAppStore((s) => s.updateSettings);
   const setPhotoFilter = useAppStore((s) => s.setPhotoFilter);
+  // A featured/mode write from the Photos view (or this drawer) is in
+  // flight: the Photos-from pick must wait instead of re-sending the
+  // stale stored preference over it. Re-wrap the current action on
+  // mount/identity change so a replaced setPhotoFilter is tracked too.
+  const featuredWritePending = useAlbumsFeaturedWritePending();
+  useEffect(() => { ensurePhotoFilterWriteTracking(); }, [setPhotoFilter]);
   // The derived status flag is forced in All/Featured modes; remember the albums-mode
   // preference so switching modes does not overwrite it with the derived value. Only
   // sync while already in albums mode: entering albums from All/Featured would
@@ -235,7 +309,7 @@ export const PhotoSourceSettings: React.FC<{ onMore: () => void }> = ({ onMore }
   // focused trigger's focus to <body> with no recovery. Record focus on
   // the trigger (the Dropdown refocuses it after a pick, so a keyboard
   // pick is captured here) and hand it back when the dropdown re-enables.
-  const photosFromDisabled = !hasPhotoStatus || backupImporting || settingsSavePending || photoRefilling;
+  const photosFromDisabled = !hasPhotoStatus || backupImporting || settingsSavePending || photoRefilling || featuredWritePending;
   const photosFromWrapRef = useRef<HTMLDivElement>(null);
   const photosFromHadFocusRef = useRef(false);
   const photosFromDisabledRenderRef = useRef(photosFromDisabled);
@@ -313,7 +387,13 @@ export const PhotoSourceSettings: React.FC<{ onMore: () => void }> = ({ onMore }
         <span>Photos from</span>
         {/* A dropdown: three long labels wrap unevenly as buttons in the narrow drawer. */}
         <Dropdown<FilterMode> label="Photos from" value={mode} options={PHOTO_POOL_OPTIONS} disabled={photosFromDisabled}
-          onChange={(next) => { if (backupImporting || photoRefilling) return; void saved(savePhotoFilter(next, storedAlbumsFeaturedOnly() ?? albumsFeaturedOnly)); }} />
+          onChange={(next) => {
+            if (backupImporting || photoRefilling || isAlbumsFeaturedWritePending()) return;
+            // Re-read the featured preference at SEND time (never a
+            // render-captured copy): after a tracked write settles this
+            // is its landed value, not the pre-toggle stale read.
+            void saved(savePhotoFilter(next, albumsFeaturedOnlyAtSend() ?? albumsFeaturedOnly));
+          }} />
         {mode === 'albums' && (
           <span className="view-subtitle">{albumCount ? plural(albumCount, 'album') + ' turned on.' : 'No albums turned on yet.'}</span>
         )}
@@ -394,11 +474,20 @@ const clonePlaylistStash = (s: PlaylistModeStash | null | undefined): PlaylistMo
 const stashDiffersFromDerived = (stash: PlaylistModeStash | null | undefined, base: Playlist): boolean => {
   if (!stash || stash.playlistId !== base.playlistId) return false;
   const derivedPhotosExplicit = base.items.some((i) => i.kind === 'photo_api_draw') || base.mode === 'mixed';
-  const norm = (workshop: Playlist['items'], photos: Playlist['items'], photosExplicit: boolean | undefined) => JSON.stringify({
-    workshop,
-    photos,
-    photosExplicit: photosExplicit ?? derivedPhotosExplicit,
-  });
+  // Normalize a lone synthetic fallback draw out of BOTH sides (the
+  // PlaylistsView draftDirty mirror): workshop_only -> mixed inserts a
+  // forced draw, and returning to workshop_only captures it as
+  // photos=[draw] / explicit — behaviourally the derived seed ([] /
+  // not explicit), not a stash edit. Explicit-zero ([] / explicit)
+  // stays distinct.
+  const norm = (workshop: Playlist['items'], photos: Playlist['items'], photosExplicit: boolean | undefined) => {
+    const loneDraw = photos.length === 1 && photos[0].kind === 'photo_api_draw';
+    return JSON.stringify({
+      workshop,
+      photos: loneDraw ? [] : photos,
+      photosExplicit: loneDraw ? false : (photosExplicit ?? derivedPhotosExplicit),
+    });
+  };
   return norm(stash.workshop ?? [], stash.photos ?? [], stash.photosExplicit)
     !== norm(
       base.items.filter((i) => i.kind === 'workshop'),
@@ -472,36 +561,70 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
   const nextPending = usePlaybackNextPending(monitorId ?? null);
   const nextPendingRef = useRef(nextPending);
   nextPendingRef.current = nextPending;
-  // This surface's shared Next claim, HELD until the monitor's item
+  // This surface's shared Next claims, HELD until each monitor's item
   // identity actually changes (like the PlaybackBar's snapshot): releasing
   // at invoke settle re-enabled Next on a fast ack before the next item
   // landed (double-advance), while a never-settling invoke would leak the
   // registry claim forever — hence the 8s failsafe release.
-  const nextClaimRef = useRef<{ monitorId: string; token: number; itemId: string | null; timer: ReturnType<typeof setTimeout> | null } | null>(null);
+  //
+  // Claims are keyed BY MONITOR, not held in a single ref: a monitor
+  // switch mid-flight lets a second claim (for the new monitor) start
+  // while the first is still held. With one ref, the second claim
+  // overwrote the first, its failsafe timer then token-mismatched
+  // against the current ref and no-opped, and the item-change
+  // subscription only ever checked the current claim — the first
+  // monitor's registry entry leaked forever (its Next disabled for the
+  // session). Release always goes by the CAPTURED monitor + token.
+  type NextClaim = { monitorId: string; token: number; itemId: string | null; timer: ReturnType<typeof setTimeout> | null; attempt: number };
+  const nextClaimsRef = useRef(new Map<string, NextClaim>());
+  const nextClaimRef = useRef<NextClaim | null>(null);
   const nextAttemptRef = useRef(0);
-  const releaseNextClaim = (expectedToken?: number): void => {
-    const claim = nextClaimRef.current;
-    if (!claim) return;
-    if (expectedToken !== undefined && claim.token !== expectedToken) return;
-    // Invalidate any still-in-flight invoke's catch: after a release
-    // (failsafe / item change / unmount) its rejection is stale.
-    nextAttemptRef.current += 1;
-    nextClaimRef.current = null;
-    if (claim.timer) clearTimeout(claim.timer);
-    endPlaybackNext(claim.monitorId, claim.token);
-    if (!isPlaybackNextPending(claim.monitorId)) nextPendingRef.current = false;
+  const releaseNextClaim = (expectedToken?: number, capturedMonitorId?: string): void => {
+    const releaseClaim = (claim: NextClaim): void => {
+      // Delete only while this exact claim is still the held one for
+      // its monitor (a newer claim for the same monitor owns it now).
+      if (nextClaimsRef.current.get(claim.monitorId)?.token !== claim.token) return;
+      nextClaimsRef.current.delete(claim.monitorId);
+      // Invalidate any still-in-flight invoke's catch for THIS claim:
+      // after a release (failsafe / item change / unmount) its
+      // rejection is stale. Other monitors' claims keep their attempts.
+      nextAttemptRef.current += 1;
+      if (nextClaimRef.current === claim) {
+        nextClaimRef.current = [...nextClaimsRef.current.values()].at(-1) ?? null;
+      }
+      if (claim.timer) clearTimeout(claim.timer);
+      endPlaybackNext(claim.monitorId, claim.token);
+      if (!isPlaybackNextPending(claim.monitorId)) nextPendingRef.current = false;
+    };
+    if (capturedMonitorId !== undefined) {
+      const held = nextClaimsRef.current.get(capturedMonitorId);
+      if (!held) return;
+      if (expectedToken !== undefined && held.token !== expectedToken) return;
+      releaseClaim(held);
+      return;
+    }
+    if (expectedToken !== undefined) {
+      const held = [...nextClaimsRef.current.values()].find((c) => c.token === expectedToken);
+      if (held) releaseClaim(held);
+      return;
+    }
+    // No selector: release every claim this surface holds (unmount).
+    [...nextClaimsRef.current.values()].forEach(releaseClaim);
   };
   useEffect(() => useAppStore.subscribe((state) => {
-    const claim = nextClaimRef.current;
-    if (!claim) return;
-    const m = state.monitors.find((x) => x.monitorId === claim.monitorId);
-    if (!m) return;
-    const itemId = m.activeWallpaperId ?? currentWallpaperForMonitor(m, state.wallpapers, state.photoStatus).photo?.id ?? null;
-    if (itemId !== claim.itemId) releaseNextClaim(claim.token);
+    // Check EVERY held claim's monitor, not just the latest: a claim
+    // for a monitor switched away from must still release when that
+    // monitor's item changes (see the per-monitor map above).
+    for (const claim of [...nextClaimsRef.current.values()]) {
+      const m = state.monitors.find((x) => x.monitorId === claim.monitorId);
+      if (!m) continue;
+      const itemId = m.activeWallpaperId ?? currentWallpaperForMonitor(m, state.wallpapers, state.photoStatus).photo?.id ?? null;
+      if (itemId !== claim.itemId) releaseNextClaim(claim.token, claim.monitorId);
+    }
   }), []);
-  // Release this surface's Next claim on unmount: a selection switch unmounts
-  // the panel AND this subscription, so without this the claim (and every
-  // other surface's Next for the monitor) is held until the failsafe.
+  // Release this surface's Next claims on unmount: a selection switch unmounts
+  // the panel AND this subscription, so without this the claims (and every
+  // other surface's Next for those monitors) are held until the failsafe.
   useEffect(() => () => { releaseNextClaim(); }, []);
   // Shared busy registry (Playlists view save/import/delete): subscribing
   // disables this panel's editor/Save/Undo/Delete while any of them is in
@@ -614,6 +737,18 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
     mountedRef.current = true;
     return () => { mountedRef.current = false; };
   }, []);
+  // Drawer-open tracking for the delete settle: if the user closes the
+  // drawer while the delete is in flight, the success path must NOT
+  // call onClose again (App's closeDetails would restore the opener
+  // focus over wherever the user has moved since). activeRef reads the
+  // CURRENT open state at settle time; the flag latches a close that
+  // happened at any point during the flight (even if reopened after).
+  const activeRef = useRef(active);
+  activeRef.current = active;
+  const deleteClosedWhileFlightRef = useRef(false);
+  useEffect(() => {
+    if (!active) deleteClosedWhileFlightRef.current = true;
+  }, [active]);
   const draftRef = useRef(draft);
   draftRef.current = draft;
   // The playlist id the deferred reset belongs to: a bare boolean would pair
@@ -757,9 +892,13 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
     // Dirty is judged against BOTH bases: the draft must actually diverge
     // from what it was seeded from (prevJson — else it is just a stale copy
     // a reset harmlessly refreshes) AND from the INCOMING playlist (else
-    // resetting would discard the user's edits).
-    const dirtyVsPrev = draftJson !== prevJson;
-    const dirtyVsIncoming = draftJson !== json;
+    // resetting would discard the user's edits). Dirtiness is draft OR
+    // stash (parkIsDirty against each base): a stash-diverged clean draft
+    // (other-mode picks with an untouched draft) saved elsewhere must
+    // warn + keep its edits instead of silently resetting the stash away.
+    const dirtyVsPrev = parkIsDirty({ draft: currentDraft, baseJson: prevJson, stash: editorStashRef.current });
+    const dirtyVsIncoming = draftJson !== json
+      || stashDiffersFromDerivedJson(editorStashRef.current, json);
     const samePlaylist = prevPlaylist.playlistId === playlist.playlistId && currentDraft.playlistId === playlist.playlistId;
     // Different-playlist switch on a REUSED instance (no key/remount —
     // the drawer now keys by id, but a direct prop switch reuses):
@@ -974,7 +1113,14 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
       const s = useAppStore.getState();
       return { playlistId: s.selectedPlaylistId, wallpaperId: s.selectedWallpaperId, photo: s.selectedPhotoSource };
     })();
+    // Open state at delete start, latched against a close during the
+    // flight: the success onClose is gated on the drawer STILL being
+    // open (selection identity alone would re-close an already-closed
+    // drawer and steal focus back to App's opener).
+    const drawerOpenAtDeleteStart = active;
+    deleteClosedWhileFlightRef.current = !active;
     const shouldCloseAfterDelete = (): boolean => {
+      if (!drawerOpenAtDeleteStart || !activeRef.current || deleteClosedWhileFlightRef.current) return false;
       const now = useAppStore.getState();
       const stillShowing = now.selectedPlaylistId === deletingFor
         && !now.selectedWallpaperId && !now.selectedPhotoSource;
@@ -1095,25 +1241,35 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
             nextPendingRef.current = true;
             const stateAtClaim = useAppStore.getState();
             const claimMonitor = stateAtClaim.monitors.find((x) => x.monitorId === monitorId);
-            const claimInfo: { monitorId: string; token: number; itemId: string | null; timer: ReturnType<typeof setTimeout> | null } = {
+            const attempt = ++nextAttemptRef.current;
+            const claimInfo: NextClaim = {
               monitorId,
               token: claim,
               itemId: claimMonitor ? (claimMonitor.activeWallpaperId ?? currentWallpaperForMonitor(claimMonitor, stateAtClaim.wallpapers, stateAtClaim.photoStatus).photo?.id ?? null) : null,
               timer: null,
+              attempt,
             };
+            // Keyed by monitor: a claim for another monitor started
+            // after a switch must not overwrite/orphan this one.
+            nextClaimsRef.current.set(monitorId, claimInfo);
             nextClaimRef.current = claimInfo;
-            claimInfo.timer = setTimeout(() => releaseNextClaim(claim), 8000);
-            const attempt = ++nextAttemptRef.current;
+            // Failsafe release by CAPTURED monitor + token, whatever
+            // claim is current when it fires (a same-monitor newer claim
+            // — impossible while held — would token-mismatch safely).
+            const capturedMonitorId = monitorId;
+            claimInfo.timer = setTimeout(() => releaseNextClaim(claim, capturedMonitorId), 8000);
             playbackNext(monitorId)
               .catch((e) => {
-                // Stale-reject guard (PlaybackBar parity): the failsafe or a
-                // newer Next superseded this attempt — never toast over it.
-                if (attempt !== nextAttemptRef.current) return;
-                if (nextClaimRef.current?.token !== claim) return;
+                // Stale-reject guard (PlaybackBar parity): this claim was
+                // released/superseded (failsafe, item change, unmount) —
+                // never toast over it. Checked against THIS monitor's
+                // held claim, not whichever claim is latest.
+                const held = nextClaimsRef.current.get(capturedMonitorId);
+                if (!held || held.token !== claim || held.attempt !== attempt) return;
                 toast.error(e, 'Could not go to the next one');
                 // A rejected advance will not change the item: release now
                 // instead of holding the claim until the failsafe.
-                releaseNextClaim(claim);
+                releaseNextClaim(claim, capturedMonitorId);
               });
           }}>
           Next in playlist<SkipForward size={14} />

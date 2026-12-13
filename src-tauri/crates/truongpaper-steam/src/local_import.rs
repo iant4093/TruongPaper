@@ -490,33 +490,34 @@ fn validated_import_dest(local_root: &Path, folder: &str) -> Option<PathBuf> {
 }
 
 /// Rollback copies for a failed install swap, in restore order: the
-/// copy moved aside from the current destination (primary) and any
+/// copy moved aside from the current destination (primary), any
 /// pre-existing stranded `.previous` copy kept untouched at the
-/// canonical aside path. When both exist, whichever predecessor
-/// actually validates (`finish`) goes first — a crashed earlier install
+/// canonical aside path, and any valid `.previous.new` temp copy
+/// preserved through the swap. Whichever predecessor actually
+/// validates (`finish`) goes first — a crashed earlier install
 /// leaves a BROKEN dest (primary) beside the only GOOD copy stranded
 /// at `.previous`, while a stale aside from a completed install sits
 /// beside a VALID dest — so validity, not position, picks the restore
-/// source. Falls back to primary-first when neither validates.
-fn rollback_candidates(
-    primary: Option<PathBuf>,
-    stranded: Option<PathBuf>,
-    folder: &str,
-) -> Vec<PathBuf> {
-    match (primary, stranded) {
-        (Some(a), Some(b)) if a != b => {
-            if finish(&a, folder).is_ok() {
-                vec![a, b]
-            } else if finish(&b, folder).is_ok() {
-                vec![b, a]
-            } else {
-                vec![a, b]
-            }
+/// source. Input order breaks ties among equally-valid (or equally
+/// invalid) candidates, falling back to primary-first.
+fn rollback_candidates(candidates: Vec<PathBuf>, folder: &str) -> Vec<PathBuf> {
+    let mut deduped: Vec<PathBuf> = Vec::new();
+    for candidate in candidates {
+        if !deduped.contains(&candidate) {
+            deduped.push(candidate);
         }
-        (Some(a), _) => vec![a],
-        (None, Some(b)) => vec![b],
-        (None, None) => Vec::new(),
     }
+    let mut valid: Vec<PathBuf> = Vec::new();
+    let mut invalid: Vec<PathBuf> = Vec::new();
+    for candidate in deduped {
+        if finish(&candidate, folder).is_ok() {
+            valid.push(candidate);
+        } else {
+            invalid.push(candidate);
+        }
+    }
+    valid.extend(invalid);
+    valid
 }
 
 /// Restores a rollback copy onto `dest` after a failed swap: optionally
@@ -603,25 +604,53 @@ fn install(staging: &Path, local_root: &Path, folder: &str) -> Result<Discovered
     // copy validates; a failure restores whichever predecessor
     // validates (`rollback_candidates`).
     let aside_new = local_root.join(format!(".{folder}.previous.new"));
+    // Overflow temp slot, used only when a VALID copy sits in the
+    // `.previous.new` slot and must be preserved through this swap
+    // instead of being deleted unseen to free the slot (validity-first,
+    // mirroring `scan_local_root` recovery): a crashed earlier swap can
+    // strand the only good copy there while `.previous` holds a broken
+    // one. The slot scan recovery never adopts is still safe here: it
+    // is deleted once the new dest validates, and it joins the rollback
+    // candidates (validity-first) if this swap fails.
+    let aside_tmp = local_root.join(format!(".{folder}.previous.tmp"));
+    let aside_tmp2 = local_root.join(format!(".{folder}.previous.tmp2"));
     let mut stranded_aside: Option<PathBuf> = None;
+    // Valid temp-slot copies preserved untouched until the new dest
+    // validates (or a rollback consumes them).
+    let mut preserved_asides: Vec<PathBuf> = Vec::new();
     let previous = if dest.exists() {
         write_marker_no_follow(&marker).context(
             "Could not mark the import in progress; the previous copy was left untouched",
         )?;
         marker_written = true;
         let stranded_present = fs::symlink_metadata(&aside).is_ok();
-        let dest_aside = if stranded_present {
+        if stranded_present {
             stranded_aside = Some(aside.clone());
-            aside_new.clone()
+        }
+        // Validate the temp slots before touching any of them: a slot
+        // holding a VALID copy is preserved (and offered as a rollback
+        // candidate, validity-first) rather than deleted to free the
+        // slot for the current dest. The dest moves into the first
+        // slot that is absent or invalid (cleared first, as before);
+        // the canonical stranded copy and dest itself stay put until
+        // the rename.
+        let temp_slots = [aside_new.clone(), aside_tmp.clone(), aside_tmp2.clone()];
+        for slot in &temp_slots {
+            if fs::symlink_metadata(slot).is_ok() && finish(slot, folder).is_ok() {
+                preserved_asides.push(slot.clone());
+            }
+        }
+        let dest_aside = if stranded_present {
+            let chosen = temp_slots
+                .iter()
+                .find(|slot| !preserved_asides.contains(slot))
+                .cloned()
+                .unwrap_or_else(|| aside_tmp2.clone());
+            let _ = remove_entry_tree(&chosen);
+            chosen
         } else {
             aside.clone()
         };
-        if stranded_present {
-            // Clear only the temp slot (a stale predecessor copy from a
-            // crashed swap): the canonical stranded copy and dest itself
-            // are the recovery-relevant copies and stay put.
-            let _ = remove_entry_tree(&dest_aside);
-        }
         if let Err(err) = fs::rename(&dest, &dest_aside) {
             // Dest was never moved aside. Clear our marker only when there
             // is no stranded copy: with one, the marker must survive so
@@ -647,15 +676,45 @@ fn install(staging: &Path, local_root: &Path, folder: &str) -> Result<Discovered
         // after the user deletes the new dest — would resurrect the
         // superseded aside copy. Adopted, the pair follows the normal
         // rules: restored on failure, cleared+removed on success.
+        // A VALID `.previous.new` temp copy stranded beside it is
+        // adopted the same way (validity-first, mirroring scan
+        // recovery): preserved as a rollback candidate instead of
+        // being ignored here and deleted unseen on success.
         let aside = local_root.join(format!(".{folder}.previous"));
-        let pair_present =
-            fs::symlink_metadata(&marker).is_ok() && fs::symlink_metadata(&aside).is_ok();
+        let marker_present = fs::symlink_metadata(&marker).is_ok();
+        let pair_present = marker_present && fs::symlink_metadata(&aside).is_ok();
+        for slot in [&aside_new, &aside_tmp, &aside_tmp2] {
+            if fs::symlink_metadata(slot).is_ok() && finish(slot, folder).is_ok() {
+                preserved_asides.push((*slot).clone());
+            }
+        }
         if pair_present {
             marker_written = true;
+        } else if marker_present && !preserved_asides.is_empty() {
+            // Marker + a valid temp copy but no canonical aside: the
+            // marker is crash evidence for the preserved copy, so it
+            // is ours to clear once this install resolves either way.
+            marker_written = true;
+        }
+        if pair_present {
             Some(aside)
         } else {
             None
         }
+    };
+    // Validity-first rollback pool: the copy this swap moved aside
+    // (primary), the stranded `.previous`, and any preserved valid
+    // temp-slot copies — in that input order for tie-breaking.
+    let rollback_vec = || {
+        let mut cands: Vec<PathBuf> = Vec::new();
+        if let Some(p) = &previous {
+            cands.push(p.clone());
+        }
+        if let Some(s) = &stranded_aside {
+            cands.push(s.clone());
+        }
+        cands.extend(preserved_asides.iter().cloned());
+        cands
     };
     if let Err(err) = fs::rename(staging, &dest) {
         // Restore the previous copy; only clear the crash marker when the
@@ -664,7 +723,7 @@ fn install(staging: &Path, local_root: &Path, folder: &str) -> Result<Discovered
         // `scan_local_root` retries instead of discarding the only copy.
         let restored = restore_rollback(
             &dest,
-            &rollback_candidates(previous.clone(), stranded_aside.clone(), folder),
+            &rollback_candidates(rollback_vec(), folder),
             false,
             "import failed",
         );
@@ -705,8 +764,15 @@ fn install(staging: &Path, local_root: &Path, folder: &str) -> Result<Discovered
             if let Some(aside) = &stranded_aside {
                 superseded.push(aside.clone());
             }
-            if !superseded.contains(&aside_new) {
-                superseded.push(aside_new.clone());
+            for aside in preserved_asides.iter().cloned() {
+                if !superseded.contains(&aside) {
+                    superseded.push(aside);
+                }
+            }
+            for slot in [&aside_new, &aside_tmp, &aside_tmp2] {
+                if !superseded.contains(slot) {
+                    superseded.push((*slot).clone());
+                }
             }
             for aside in &superseded {
                 if let Err(err) = remove_entry_tree(aside) {
@@ -726,7 +792,7 @@ fn install(staging: &Path, local_root: &Path, folder: &str) -> Result<Discovered
             // `scan_local_root` retries the restore.
             let restored = restore_rollback(
                 &dest,
-                &rollback_candidates(previous.clone(), stranded_aside.clone(), folder),
+                &rollback_candidates(rollback_vec(), folder),
                 true,
                 "import failed validation",
             );

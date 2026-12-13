@@ -415,13 +415,13 @@ fn expand_includes_recursive(
                     ));
                 }
                 result.push_str(cached);
+                result.push('\n');
                 if result.len() > MAX_EXPANDED_SHADER_BYTES {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
                         "shader is too large after #include expansion",
                     ));
                 }
-                result.push('\n');
                 continue;
             }
             if let Ok(inc_content) = vfs.read_string(&full_inc) {
@@ -447,18 +447,27 @@ fn expand_includes_recursive(
                 // Same post-append cap as the memoised path: an include
                 // at EOF (no following line to trip the loop-top check)
                 // otherwise returned several times the cap.
+                result.push('\n');
                 if result.len() > MAX_EXPANDED_SHADER_BYTES {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
                         "shader is too large after #include expansion",
                     ));
                 }
-                result.push('\n');
                 continue;
             }
         }
         result.push_str(line);
         result.push('\n');
+        // Post-append cap for ordinary lines too: the loop-top check
+        // only trips before the NEXT line, so an oversized final line
+        // otherwise returned Ok past `MAX_EXPANDED_SHADER_BYTES`.
+        if result.len() > MAX_EXPANDED_SHADER_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "shader is too large after #include expansion",
+            ));
+        }
     }
     Ok(())
 }
@@ -1346,11 +1355,7 @@ fn declared_function_return_widths(src: &str) -> HashMap<String, usize> {
         "vec4" | "float4" | "int4" | "uint4" | "bool4" | "ivec4" | "uvec4" | "bvec4" => Some(4),
         _ => None,
     };
-    let cleaned: String = src
-        .lines()
-        .map(|l| l.split("//").next().unwrap_or(l))
-        .collect::<Vec<_>>()
-        .join("\n");
+    let cleaned: String = strip_comments(src);
     let bytes = cleaned.as_bytes();
     let is_id = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
     let mut map: HashMap<String, usize> = HashMap::new();
@@ -2619,18 +2624,38 @@ fn rewrite_linked_assignments(
                 continue;
             };
             let rhs_start = idx + target_len + (after_name.len() - rest.len()) + op.len();
-            // The statement ends at the first top-level `;`.
+            // The statement ends at the first top-level `;`, skipping
+            // `/* */` comment contents: a `;` (or bracket) inside a
+            // block comment in the RHS (`v_X = f(/* ; */ uv)`) is
+            // comment text, not the statement terminator — reading it
+            // as the end wrapped a truncated RHS inside the comment.
             let mut depth = 0i32;
             let mut semi = None;
-            for (i, c) in code[rhs_start..].char_indices() {
-                match c {
-                    '(' | '[' | '{' => depth += 1,
-                    ')' | ']' | '}' => depth -= 1,
-                    ';' if depth <= 0 => {
-                        semi = Some(rhs_start + i);
-                        break;
+            {
+                let bytes = code.as_bytes();
+                let mut i = rhs_start;
+                while i < bytes.len() {
+                    if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                        i += 2;
+                        while i < bytes.len() {
+                            if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                                i += 2;
+                                break;
+                            }
+                            i += 1;
+                        }
+                        continue;
                     }
-                    _ => {}
+                    match bytes[i] {
+                        b'(' | b'[' | b'{' => depth += 1,
+                        b')' | b']' | b'}' => depth -= 1,
+                        b';' if depth <= 0 => {
+                            semi = Some(i);
+                            break;
+                        }
+                        _ => {}
+                    }
+                    i += 1;
                 }
             }
             let Some(semi) = semi else { continue };
@@ -2795,6 +2820,9 @@ fn inside_sample_call(src: &str) -> Option<String> {
         "textureProj",
         "textureLodProj",
         "textureProjGrad",
+        "texture2D",
+        "tex2D",
+        "tex2DLod",
     ];
     let chars: Vec<char> = src.chars().collect();
     let mut stack: Vec<String> = Vec::new();
@@ -2852,11 +2880,7 @@ fn declared_function_param_widths(src: &str) -> HashMap<String, Vec<Vec<usize>>>
         }
     };
     let mut map: HashMap<String, Vec<Vec<usize>>> = HashMap::new();
-    let cleaned: String = src
-        .lines()
-        .map(|l| l.split("//").next().unwrap_or(l))
-        .collect::<Vec<_>>()
-        .join("\n");
+    let cleaned: String = strip_comments(src);
     {
         let code = cleaned.as_str();
         let bytes = code.as_bytes();
@@ -4761,11 +4785,7 @@ fn function_return_ranges(src: &str) -> Vec<(usize, usize, usize, usize, String)
                 | "uvec4"
         )
     };
-    let cleaned: String = src
-        .lines()
-        .map(|l| l.split("//").next().unwrap_or(l))
-        .collect::<Vec<_>>()
-        .join("\n");
+    let cleaned: String = strip_comments(src);
     let line_of = |offset: usize| cleaned[..offset.min(cleaned.len())].matches('\n').count() + 1;
     let col_of = |offset: usize| {
         let o = offset.min(cleaned.len());
@@ -5761,15 +5781,28 @@ fn left_operand_start(s: &str) -> usize {
             if sign != b'-' && sign != b'+' {
                 return start;
             }
-            if start >= 3
-                && matches!(bytes[start - 2], b'e' | b'E')
-                && (bytes[start - 3].is_ascii_digit() || bytes[start - 3] == b'.')
-            {
-                start -= 2;
-                while start > 0 && is_ident_byte(bytes[start - 1]) {
-                    start -= 1;
+            if start >= 2 && matches!(bytes[start - 2], b'e' | b'E') {
+                // Exponent only when the token STARTED as a number:
+                // scan the token start back from the `e` and require a
+                // digit-start mantissa (digits with at most one dot).
+                // An identifier ending in digit+`e` (`a1e-3`, where the
+                // `-` is a binary minus after the identifier `a1e`)
+                // must not be read as a numeric literal extremum.
+                let mut tok = start - 2;
+                while tok > 0 && is_ident_byte(bytes[tok - 1]) {
+                    tok -= 1;
                 }
-                continue;
+                let mantissa = &bytes[tok..start - 2];
+                let starts_number = mantissa
+                    .first()
+                    .is_some_and(|b| b.is_ascii_digit() || *b == b'.')
+                    && mantissa.iter().any(|b| b.is_ascii_digit())
+                    && mantissa.iter().filter(|b| **b == b'.').count() <= 1
+                    && mantissa.iter().all(|b| b.is_ascii_digit() || *b == b'.');
+                if starts_number {
+                    start = tok;
+                    continue;
+                }
             }
             if start == 1 {
                 return 0;
@@ -5934,15 +5967,62 @@ fn strip_trailing_block_comments(s: &str) -> (&str, String) {
     let mut code = s.trim_end();
     let mut comments: Vec<&str> = Vec::new();
     while code.ends_with("*/") {
-        let Some(start) = code.rfind("/*") else {
+        // Find the opener of the TRAILING block comment by scanning
+        // forward: the first `/*` that opens a comment whose `*/`
+        // ends exactly at the trimmed end. `rfind("/*")` split at an
+        // inner opener (`a /* outer /* inner */` read the code as
+        // `a /* outer`), and a `/*` inside a `//` comment or a string
+        // literal is not an opener at all.
+        let bytes = code.as_bytes();
+        let mut start: Option<usize> = None;
+        let mut i = 0usize;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                    let open = i;
+                    i += 2;
+                    let mut closed_at_end = false;
+                    while i < bytes.len() {
+                        if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                            i += 2;
+                            closed_at_end = i == bytes.len();
+                            break;
+                        }
+                        i += 1;
+                    }
+                    if closed_at_end {
+                        start = Some(open);
+                        break;
+                    }
+                    // Unterminated (or closed before the end): not the
+                    // trailing comment — keep scanning after it.
+                    if i >= bytes.len() {
+                        break;
+                    }
+                }
+                b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                    while i < bytes.len() && bytes[i] != b'\n' {
+                        i += 1;
+                    }
+                }
+                b'"' => {
+                    i += 1;
+                    while i < bytes.len() && bytes[i] != b'"' && bytes[i] != b'\n' {
+                        if bytes[i] == b'\\' {
+                            i += 1;
+                        }
+                        i += 1;
+                    }
+                    if i < bytes.len() && bytes[i] == b'"' {
+                        i += 1;
+                    }
+                }
+                _ => i += 1,
+            }
+        }
+        let Some(start) = start else {
             break;
         };
-        // A `/*` inside a `//` comment on the same line is line-comment
-        // text, not a block opener.
-        let line_start = code[..start].rfind('\n').map_or(0, |at| at + 1);
-        if code[line_start..start].contains("//") {
-            break;
-        }
         comments.push(code[start..].trim_end());
         code = code[..start].trim_end();
     }
@@ -5983,6 +6063,71 @@ fn comments_removed(s: &str) -> String {
         }
     }
     out
+}
+
+/// `s` with every `//` and `/* */` comment blanked to spaces
+/// (newlines and byte length preserved, string literals kept verbatim
+/// so comment markers inside them are not comment openers): the
+/// shared comment-stripped view for declaration scans
+/// ([`declared_function_return_widths`] and twins), whose old
+/// `split("//")` cleaning kept block-comment contents as code — a
+/// declaration inside `/* … */` counted, and a `(` inside a block
+/// comment desynced the matching. Byte-preserving so offsets in the
+/// cleaned text still index the original source.
+fn strip_comments(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                out.push(b' ');
+                out.push(b' ');
+                i += 2;
+                while i < bytes.len() {
+                    if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                        out.push(b' ');
+                        out.push(b' ');
+                        i += 2;
+                        break;
+                    }
+                    out.push(if bytes[i] == b'\n' { b'\n' } else { b' ' });
+                    i += 1;
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    out.push(b' ');
+                    i += 1;
+                }
+            }
+            b'"' => {
+                // String literal: copy verbatim (escapes honoured) so a
+                // `//`/`/*` inside it is not read as a comment opener.
+                out.push(b'"');
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'"' && bytes[i] != b'\n' {
+                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        out.push(bytes[i]);
+                        out.push(bytes[i + 1]);
+                        i += 2;
+                    } else {
+                        out.push(bytes[i]);
+                        i += 1;
+                    }
+                }
+                if i < bytes.len() && bytes[i] == b'"' {
+                    out.push(b'"');
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
 /// Byte length of the operand at the start of `s` (see [`left_operand_start`]), or 0 when
@@ -7687,13 +7832,16 @@ pub(crate) fn attribute_declarations(src: &str) -> Vec<(u32, String, String)> {
             // (`float g; attribute vec4 a;`) never matched the
             // whole-line keyword check below, so reflection missed it
             // (and every later location) even though the rewrite
-            // assigns it one. Split at `;` boundaries (brace-balanced
-            // prefixes only, so a function-body `attribute` is not
-            // lifted out) and requeue each chunk in order.
+            // assigns it one. Split at `;` AND `}` boundaries segment-wise
+            // (brace-balanced prefixes only, so a function-body
+            // `attribute` is not lifted out): an attribute between two
+            // closing braces (`void m(){} attribute vec4 a_P; void
+            // main(){}`) sits in the segment after the FIRST `}`, which
+            // a last-`}` tail parse missed entirely.
             let midline_attr = {
                 let mut found = false;
                 let mut seg_start = 0usize;
-                for seg in t.split(';') {
+                for seg in t.split([';', '}']) {
                     if seg_start > 0 {
                         let prefix = &t[..seg_start];
                         if prefix.matches('{').count() == prefix.matches('}').count() {
@@ -7731,7 +7879,21 @@ pub(crate) fn attribute_declarations(src: &str) -> Vec<(u32, String, String)> {
                 found
             };
             if midline_attr {
-                for chunk in t.split_inclusive(';').collect::<Vec<_>>().into_iter().rev() {
+                // Requeue split at BOTH `;` and `}` boundaries (in order):
+                // a `;`-only split kept `void m(){} attribute …` in one
+                // chunk whose whole-line check still misses the attribute.
+                let mut chunks: Vec<&str> = Vec::new();
+                let mut chunk_start = 0usize;
+                for (i, c) in t.char_indices() {
+                    if c == ';' || c == '}' {
+                        chunks.push(&t[chunk_start..=i]);
+                        chunk_start = i + c.len_utf8();
+                    }
+                }
+                if chunk_start < t.len() {
+                    chunks.push(&t[chunk_start..]);
+                }
+                for chunk in chunks.into_iter().rev() {
                     pending.push_front(chunk.to_string());
                 }
                 continue;
@@ -7762,34 +7924,47 @@ pub(crate) fn attribute_declarations(src: &str) -> Vec<(u32, String, String)> {
                 // Segment-aware fallback: an attribute after a balanced
                 // same-line `}` (`void m() {} attribute vec4 a;`) never
                 // starts the logical line, so the whole-line check
-                // above missed it. The tail segment after the last `}`
-                // (brace-balanced prefix only) parses as the attribute.
-                let at = t.rfind('}')?;
-                let prefix = &t[..=at];
-                if prefix.matches('{').count() != prefix.matches('}').count() {
-                    return None;
-                }
-                let mut tail = t[at + 1..].trim();
-                loop {
-                    let first = tail.split_whitespace().next().unwrap_or("");
-                    if matches!(
-                        first,
-                        "highp"
-                            | "mediump"
-                            | "lowp"
-                            | "flat"
-                            | "smooth"
-                            | "centroid"
-                            | "noperspective"
-                            | "sample"
-                    ) && tail.len() > first.len()
-                    {
-                        tail = tail[first.len()..].trim_start();
-                    } else {
+                // above missed it. Parse tails after each `}` from the
+                // FIRST one (brace-balanced prefix only): the old
+                // last-`}` tail missed an attribute between two `}`s
+                // (`void m(){} attribute vec4 a_P; void main(){}`),
+                // whose segment follows the first `}`.
+                let mut found: Option<&str> = None;
+                for (at, _) in t.match_indices('}') {
+                    let prefix = &t[..=at];
+                    if prefix.matches('{').count() != prefix.matches('}').count() {
+                        continue;
+                    }
+                    let mut tail = t[at + 1..].trim();
+                    // The tail is only the first statement segment.
+                    if let Some(semi) = tail.find(';') {
+                        tail = &tail[..semi];
+                    }
+                    loop {
+                        let first = tail.split_whitespace().next().unwrap_or("");
+                        if matches!(
+                            first,
+                            "highp"
+                                | "mediump"
+                                | "lowp"
+                                | "flat"
+                                | "smooth"
+                                | "centroid"
+                                | "noperspective"
+                                | "sample"
+                        ) && tail.len() > first.len()
+                        {
+                            tail = tail[first.len()..].trim_start();
+                        } else {
+                            break;
+                        }
+                    }
+                    if let Some(rest) = attr_keyword_rest(tail) {
+                        found = Some(rest);
                         break;
                     }
                 }
-                attr_keyword_rest(tail)
+                found
             });
             let Some(rest) = rest_opt else {
                 continue;
@@ -9369,16 +9544,19 @@ fn upgrade_to_naga_glsl450(
             // the line): `float g; varying vec4 v_X;` — the
             // attribute/varying branches below match only at line
             // start, so a declaration after a `;` leaked its keyword
-            // verbatim. Split at `;` boundaries and requeue each chunk
-            // as its own logical line (like the uniform/attribute
-            // remainders) so every chunk re-enters the converting
-            // branches in order. Only a brace-balanced prefix splits:
-            // a `varying` inside a function body is not a global
-            // declaration and must not be lifted out of it.
+            // verbatim. Split at `;` AND `}` boundaries segment-wise
+            // and requeue each chunk as its own logical line (like the
+            // uniform/attribute remainders) so every chunk re-enters
+            // the converting branches in order: an attribute between
+            // two `}`s (`void m(){} attribute vec4 a_P; void main(){}`)
+            // sits in the segment after the FIRST `}`, which a
+            // `;`-only split never isolated. Only a brace-balanced
+            // prefix splits: a `varying` inside a function body is not
+            // a global declaration and must not be lifted out of it.
             let midline_decl = {
                 let mut found = false;
                 let mut seg_start = 0usize;
-                for seg in t.split(';') {
+                for seg in t.split([';', '}']) {
                     if seg_start > 0 {
                         let prefix = &t[..seg_start];
                         if prefix.matches('{').count() == prefix.matches('}').count() {
@@ -9418,8 +9596,26 @@ fn upgrade_to_naga_glsl450(
                 found
             };
             if midline_decl {
-                for chunk in line.split_inclusive(';') {
-                    pending_lines.push_back((chunk.to_string(), logical_start, false));
+                // Requeue split at BOTH `;` and `}` boundaries: a
+                // `;`-only split kept `void m(){} attribute …` in one
+                // chunk whose line-start branches still miss it.
+                let mut chunk_start = 0usize;
+                for (i, c) in line.char_indices() {
+                    if c == ';' || c == '}' {
+                        pending_lines.push_back((
+                            line[chunk_start..=i].to_string(),
+                            logical_start,
+                            false,
+                        ));
+                        chunk_start = i + c.len_utf8();
+                    }
+                }
+                if chunk_start < line.len() {
+                    pending_lines.push_back((
+                        line[chunk_start..].to_string(),
+                        logical_start,
+                        false,
+                    ));
                 }
                 continue;
             }
@@ -12120,5 +12316,93 @@ mod compat_tests {
             &HashMap::new(),
         );
         assert!(out.contains("mod("), "comment RHS blocked rewrite: {out}");
+    }
+
+    #[test]
+    fn round32_preprocessor_exponent_attribute_comments_and_caps() {
+        // (1) Exponent sign only for digit-start numeric tokens: an
+        // identifier ending digit+`e` is not a numeric literal.
+        assert_eq!(left_operand_start("a1e-3"), 4);
+        assert_eq!(left_operand_start("value1e-3"), 8);
+        assert_eq!(left_operand_start("1e-3"), 0);
+        assert_eq!(left_operand_start("1.5e-3"), 0);
+        assert_eq!(left_operand_start(".5e-3"), 0);
+        // (2) Attribute between two `}`s: reflection and the 450
+        // rewrite both parse the segment after the FIRST `}`.
+        let decls = attribute_declarations("void m(){} attribute vec4 a_P; void main(){}\n");
+        assert_eq!(
+            decls,
+            vec![(0, "vec4".to_string(), "a_P".to_string())],
+            "{decls:?}"
+        );
+        let (v450, _, _, _) = upgrade_to_naga_glsl450(
+            "void m(){} attribute vec4 a_P; void main(){}\n",
+            "void main() {}\n",
+        );
+        assert!(v450.contains("layout(location = 0) in vec4 a_P;"), "{v450}");
+        assert!(!v450.contains("attribute"), "{v450}");
+        // (3) A `;` inside a block comment does not end the statement.
+        let mut widths: HashMap<String, usize> = HashMap::new();
+        widths.insert("uv".to_string(), 2);
+        widths.insert("w".to_string(), 2);
+        let out = rewrite_linked_assignments(
+            "v_X = uv /* ; */ + w;",
+            &["v_X".to_string()],
+            &widths,
+            &HashMap::new(),
+            &HashMap::new(),
+        );
+        assert!(out.contains("vec4(uv /* ; */ + w, 0.0, 1.0)"), "{out}");
+        // (4) texture2D/tex2D/tex2DLod are sample calls too.
+        assert_eq!(
+            inside_sample_call("x = texture2D(s, uv").as_deref(),
+            Some("texture2D")
+        );
+        assert_eq!(
+            inside_sample_call("x = tex2D(s, uv").as_deref(),
+            Some("tex2D")
+        );
+        assert_eq!(
+            inside_sample_call("x = tex2DLod(s, uv, 0.0,").as_deref(),
+            Some("tex2DLod")
+        );
+        // (5) Block-commented declarations do not register (all twins).
+        let widths = declared_function_return_widths(
+            "/* vec4 fake() {} */\nvec3 real() { return vec3(0.0); }\n",
+        );
+        assert_eq!(widths.get("real"), Some(&3), "{widths:?}");
+        assert!(!widths.contains_key("fake"), "{widths:?}");
+        let params =
+            declared_function_param_widths("/* float fake(vec4 c); */ float real(float x);\n");
+        assert_eq!(params.get("real"), Some(&vec![vec![1]]), "{params:?}");
+        assert!(!params.contains_key("fake"), "{params:?}");
+        let ranges = function_return_ranges(
+            "/* vec4 fake() { return vec4(0.0); } */\nfloat real() { return 1.0; }\n",
+        );
+        assert_eq!(ranges.len(), 1, "{ranges:?}");
+        assert_eq!(ranges[0].4, "float", "{ranges:?}");
+        // (6) Trailing block comment opener is found by forward scan:
+        // an inner `/*` does not split the comment, and a `/*` inside
+        // a line comment is not an opener.
+        let (code, comments) = strip_trailing_block_comments("a /* outer /* inner */");
+        assert_eq!(code, "a");
+        assert_eq!(comments, "/* outer /* inner */");
+        let (code, comments) = strip_trailing_block_comments("a /*c1*/ /*c2*/");
+        assert_eq!(code, "a");
+        assert_eq!(comments, "/*c1*/ /*c2*/");
+        let (code, comments) = strip_trailing_block_comments("a // x /* y */");
+        assert_eq!(code, "a // x /* y */");
+        assert_eq!(comments, "");
+        // (7) An oversized ordinary final line fails the cap instead
+        // of returning Ok past it.
+        let dir =
+            std::env::temp_dir().join(format!("truongpaper-round32-cap-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let vfs =
+            truongpaper_we_formats::vfs::WeVirtualFileSystem::mount(dir.clone(), dir.join("core"));
+        let big = "x".repeat(MAX_EXPANDED_SHADER_BYTES + 1);
+        let result = expand_includes(&vfs, &big);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(result.is_err(), "oversized final line must fail closed");
     }
 }

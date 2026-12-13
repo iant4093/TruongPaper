@@ -2250,6 +2250,13 @@ fn embedded_jpeg_retained_bound(raw: &[u8]) -> u64 {
     const HDR_META_PREFIX: &[u8] = b"urn:iso:std:iso:ts:21496:-1\0";
     const IPTC_PREFIX: &[u8] = b"Photoshop 3.0\0";
     let mut header_metadata: u64 = 0;
+    // APP entry-Vec counts (ICC / gain-map / extended-XMP): their slot
+    // overhead is charged once at finalize at the Vecs' doubling
+    // CAPACITY (`png_capacity_bound(count) * slot`), mirroring
+    // photo-api's prescan — not a flat per-entry slot in the walk.
+    let mut icc_entries: u64 = 0;
+    let mut gainmap_entries: u64 = 0;
+    let mut ext_xmp_entries: u64 = 0;
     // Overwritten-singleton APP kinds (see `OverwrittenCharge`).
     let mut exif_charge = OverwrittenCharge::default();
     let mut xmp_charge = OverwrittenCharge::default();
@@ -2397,9 +2404,14 @@ fn embedded_jpeg_retained_bound(raw: &[u8]) -> u64 {
                     let after_prefix =
                         (payload_len as u64).saturating_sub(EXT_XMP_PREFIX.len() as u64);
                     let data_len = after_prefix.saturating_sub(44);
-                    header_metadata = header_metadata
-                        .saturating_add(png_capacity_bound(data_len))
-                        .saturating_add(56 + 32);
+                    // Slot overhead (56 B struct + 32 B guid Vec) is
+                    // charged at finalize at Vec capacity (see
+                    // `ext_xmp_entries`); zune pushes an entry only
+                    // with a full segment header (guid+total+offset).
+                    if after_prefix >= 40 {
+                        ext_xmp_entries = ext_xmp_entries.saturating_add(1);
+                    }
+                    header_metadata = header_metadata.saturating_add(png_capacity_bound(data_len));
                     // Reassembled Extended-XMP Vec: a second retained copy.
                     header_metadata = header_metadata.saturating_add(after_prefix);
                 } else if peek(6).starts_with(b"Exif\0\0") {
@@ -2419,15 +2431,24 @@ fn embedded_jpeg_retained_bound(raw: &[u8]) -> u64 {
                 // (24 B slot + data Vec) per segment.
                 if peek(14).starts_with(b"ICC_PROFILE\0") {
                     let data_len = (payload_len as u64).saturating_sub(14);
-                    header_metadata = header_metadata
-                        .saturating_add(png_capacity_bound(data_len))
-                        .saturating_add(32);
+                    // 32 B slot charged at finalize at Vec capacity;
+                    // an entry is pushed only with data present.
+                    if data_len > 0 {
+                        icc_entries = icc_entries.saturating_add(1);
+                    }
+                    header_metadata = header_metadata.saturating_add(png_capacity_bound(data_len));
                 } else if peek(HDR_META_PREFIX.len()).starts_with(HDR_META_PREFIX) {
                     let extra = (payload_len as u64).saturating_sub(HDR_META_PREFIX.len() as u64);
-                    let charge = if extra == 4 {
-                        24 // empty GainMapInfo entry (versions only)
-                    } else if extra > 4 {
-                        png_capacity_bound(extra).saturating_add(24)
+                    // 24 B slot charged at finalize at Vec capacity;
+                    // an entry is pushed for a versions-only remainder
+                    // or longer.
+                    if extra >= 4 {
+                        gainmap_entries = gainmap_entries.saturating_add(1);
+                    }
+                    let charge = if extra > 4 {
+                        png_capacity_bound(extra)
+                    } else if extra == 4 {
+                        0 // versions-only entry: slot only (finalize)
                     } else {
                         extra
                     };
@@ -2514,6 +2535,14 @@ fn embedded_jpeg_retained_bound(raw: &[u8]) -> u64 {
     if !finished {
         return CAP;
     }
+    // APP entry-Vec slot overhead at doubling capacity, per kind
+    // (ICCChunk 32 B, GainMapInfo 24 B, ExtendedXmpSegment 56 B + 32 B
+    // guid Vec): `png_capacity_bound(count) * slot`, mirroring
+    // photo-api's finalize charge for its entry Vecs.
+    header_metadata = header_metadata
+        .saturating_add(png_capacity_bound(icc_entries).saturating_mul(32))
+        .saturating_add(png_capacity_bound(gainmap_entries).saturating_mul(24))
+        .saturating_add(png_capacity_bound(ext_xmp_entries).saturating_mul(56 + 32));
     let overwritten_total = exif_charge
         .charge()
         .saturating_add(xmp_charge.charge())

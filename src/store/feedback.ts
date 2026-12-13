@@ -824,8 +824,16 @@ export const useFeedback = create<FeedbackState>((set, get) => {
     // Each attempt allocates its id at the publish moment (inside the
     // updater, against that snapshot's occupied ids) and builds its own
     // entry object, so a retry never reuses an id a nested seed now occupies.
-    for (let attempt = 0; attempt < 10; attempt += 1) {
-      const attemptEntryHolder: { entry: Toast | null } = { entry: null };
+    // Committed flag: once an attempt's updater returns the publish
+    // (`{ toasts }`, not the aborted `{}`), this push has LANDED — even if
+    // a subscriber synchronously dismisses/evicts it during the publish
+    // notification, or replaces the entry with a clone (identity check
+    // then fails). Retrying from the still-present check alone would
+    // re-push a duplicate toast the user already saw disappear. Retry
+    // only while nothing has committed.
+    let committedToastId: number | null = null;
+    for (let attempt = 0; attempt < 10 && committedToastId === null; attempt += 1) {
+      const attemptEntryHolder: { entry: Toast | null; committed: boolean } = { entry: null, committed: false };
       safeSet(() => set((state) => {
         const versionAtUpdater = confirmStateVersion;
         const existing: Toast[] = [];
@@ -863,13 +871,19 @@ export const useFeedback = create<FeedbackState>((set, get) => {
         }
         while (toasts.length > HARD_MAX_TOASTS) { toasts.splice(0, 1); undoFlags.splice(0, 1); }
         if (confirmStateVersion !== versionAtUpdater) return {};
+        attemptEntryHolder.committed = true;
+        committedToastId = attemptEntryHolder.entry.id;
         return { toasts };
       }));
       // The id is returned only when THIS attempt's entry actually landed.
+      // Committed wins over the still-present check: a toast landed and
+      // then synchronously dismissed/evicted/cloned during the publish
+      // notification is gone (or re-objected) by this read, but it DID
+      // land — return its id instead of retrying into a duplicate.
       const landedEntry = attemptEntryHolder.entry;
-      if (landedEntry && entryLanded(landedEntry)) return landedEntry.id;
+      if (landedEntry && (attemptEntryHolder.committed || entryLanded(landedEntry))) return landedEntry.id;
     }
-    return 0;
+    return committedToastId ?? 0;
   },
   // Guarded + shape-tolerant like push: a non-array `toasts` (external partial
   // reset) is reset to `[]` instead of throwing on `.filter`, null/throwing

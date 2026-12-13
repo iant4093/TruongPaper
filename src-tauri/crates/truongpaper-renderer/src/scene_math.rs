@@ -230,6 +230,26 @@ mod tests {
     }
 
     #[test]
+    fn round32_alignment_offset_is_bounded_whole_string_match() {
+        // (23) Anchors are whole-string (trimmed, case-insensitive)
+        // matches scanned allocation-free: text longer than the
+        // longest anchor ("bottom-right", 12) or merely CONTAINING an
+        // anchor is not an anchor and defaults to center.
+        let size = Vec2::new(200.0, 100.0);
+        assert_eq!(alignment_offset("TOP-LEFT", size), Vec2::new(100.0, -50.0));
+        assert_eq!(
+            alignment_offset("  bottom-right  ", size),
+            Vec2::new(-100.0, 50.0)
+        );
+        assert_eq!(alignment_offset("xxxtop-left", size), Vec2::ZERO);
+        assert_eq!(alignment_offset("top-leftxxx", size), Vec2::ZERO);
+        let long = "x".repeat(1_000_000);
+        assert_eq!(alignment_offset(&long, size), Vec2::ZERO);
+        let padded = format!("{}top-left{}", " ".repeat(1000), " ".repeat(1000));
+        assert_eq!(alignment_offset(&padded, size), Vec2::new(100.0, -50.0));
+    }
+
+    #[test]
     fn singular_layer_inverses_are_finite_identity_at_the_source() {
         let layer = LayerTransform {
             scale: Vec3::ZERO,

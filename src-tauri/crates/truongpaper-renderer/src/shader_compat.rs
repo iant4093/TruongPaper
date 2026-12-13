@@ -526,9 +526,25 @@ pub fn fixup_hlsl_source(body: &str) -> String {
             "vec3"
         } else if ty == "vec4" || ty == "float4" {
             "vec4"
-        } else if ty.starts_with("ivec") || ty.starts_with("int") {
+        } else if ty == "ivec2" || ty == "int2" {
+            // Int-vector declarators/returns record `ivec{n}` like
+            // the float vectors above: scalar returns/assignments
+            // splat through `ivec{n}(…)` instead of collapsing to a
+            // scalar `int(…)` store. Scalar `int` keeps `"int"`.
+            "ivec2"
+        } else if ty == "ivec3" || ty == "int3" {
+            "ivec3"
+        } else if ty == "ivec4" || ty == "int4" {
+            "ivec4"
+        } else if ty == "uvec2" || ty == "uint2" {
+            "uvec2"
+        } else if ty == "uvec3" || ty == "uint3" {
+            "uvec3"
+        } else if ty == "uvec4" || ty == "uint4" {
+            "uvec4"
+        } else if ty == "int" {
             "int"
-        } else if ty.starts_with("uvec") || ty.starts_with("uint") {
+        } else if ty == "uint" {
             "uint"
         } else {
             "float"
@@ -1557,7 +1573,7 @@ pub fn fixup_hlsl_source(body: &str) -> String {
             let mut pieces: Vec<String> = Vec::new();
             let mut rest = l.clone();
             loop {
-                let Some(c) = re!(r"^((?:.*?[;{})]|\s*.*?\b(?:else|do)\b|\s*case\b[^;{}]*?:|\s*default\s*:)??\s*)float\s+(\w+)\s*\[\s*\]\s*=\s*(\w+)\s*;(.*)$")
+                let Some(c) = re!(r"^((?:.*?[;{})]|\s*.*?\b(?:else|do)\b|\s*case\b[^;{}]*?:|\s*default\s*:)??\s*)(?:float[234]?|vec[234]|ivec[234]|uvec[234]|bvec[234]|int[234]?|uint[234]?|bool[234]?|mat[234])\s+(\w+)\s*\[\s*\]\s*=\s*(\w+)\s*;(.*)$")
                     .captures(&rest)
                 else {
                     pieces.push(rest);
@@ -3075,9 +3091,25 @@ fn fn_header_types(line: &str) -> Vec<(usize, bool, &'static str)> {
                 "vec3"
             } else if ty == "vec4" || ty == "float4" {
                 "vec4"
-            } else if ty.starts_with("ivec") || ty.starts_with("int") {
+            } else if ty == "ivec2" || ty == "int2" {
+                // Int-vector returns keep their `ivec{n}` family (like
+                // the float/bool vectors): scalar returns splat
+                // through `ivec{n}(…)` instead of collapsing to a
+                // scalar `int(…)` store.
+                "ivec2"
+            } else if ty == "ivec3" || ty == "int3" {
+                "ivec3"
+            } else if ty == "ivec4" || ty == "int4" {
+                "ivec4"
+            } else if ty == "uvec2" || ty == "uint2" {
+                "uvec2"
+            } else if ty == "uvec3" || ty == "uint3" {
+                "uvec3"
+            } else if ty == "uvec4" || ty == "uint4" {
+                "uvec4"
+            } else if ty == "int" {
                 "int"
-            } else if ty.starts_with("uvec") || ty.starts_with("uint") {
+            } else if ty == "uint" {
                 "uint"
             } else {
                 "float"
@@ -3536,7 +3568,18 @@ fn bool_rvalue_conversion_typed(
                     conv: ret_conv,
                     ret_cast: matches!(
                         ret_conv,
-                        "bvec2" | "bvec3" | "bvec4" | "vec2" | "vec3" | "vec4"
+                        "bvec2"
+                            | "bvec3"
+                            | "bvec4"
+                            | "vec2"
+                            | "vec3"
+                            | "vec4"
+                            | "ivec2"
+                            | "ivec3"
+                            | "ivec4"
+                            | "uvec2"
+                            | "uvec3"
+                            | "uvec4"
                     )
                     .then_some(ret_conv),
                     skip: false,
@@ -5144,7 +5187,13 @@ fn for_loop_int_bounds_typed(
     let prefix = &line[..fm.end()];
     let open = fm.end() - 1;
     let Some(close) = matching_close_paren(line, open) else {
-        return line.to_string();
+        // Unclosed header: keep scanning after this `for (` for a
+        // later well-formed loop on the same line.
+        return format!(
+            "{}{}",
+            &line[..fm.end()],
+            for_loop_int_bounds_typed(&line[fm.end()..], decl_types)
+        );
     };
     let header = &line[open + 1..close];
     // Split the header at its two top-level `;` (init/condition/increment);
@@ -5167,7 +5216,14 @@ fn for_loop_int_bounds_typed(
         clauses.push(&header[start..]);
     }
     if clauses.len() != 3 {
-        return line.to_string();
+        // Malformed header: emit this `for` segment verbatim and keep
+        // scanning the rest of the line — a later well-formed loop
+        // must still convert.
+        return format!(
+            "{}{}",
+            &line[..close + 1],
+            for_loop_int_bounds_typed(&line[close + 1..], decl_types)
+        );
     }
     let (init_clause, condition_clause, incr_clause) = (clauses[0], clauses[1], clauses[2]);
     let init_t = init_clause.trim();
@@ -5234,7 +5290,11 @@ fn for_loop_int_bounds_typed(
         conv = if ty == "uint" { "uint" } else { "int" };
         let after_ty = init_head[ty.len()..].trim_start();
         let Some((var, rest)) = leading_ident(after_ty) else {
-            return line.to_string();
+            return format!(
+                "{}{}",
+                &line[..close + 1],
+                for_loop_int_bounds_typed(&line[close + 1..], decl_types)
+            );
         };
         let rest = rest.trim_start();
         if let Some(rhs) = rest.strip_prefix('=').filter(|rhs| !rhs.starts_with('=')) {
@@ -5248,12 +5308,26 @@ fn for_loop_int_bounds_typed(
                 text: init_t.to_string(),
             };
         } else {
-            return line.to_string();
+            // Unrecognized init shape for THIS loop: keep scanning
+            // subsequent `for` loops on the line (below).
+            return format!(
+                "{}{}",
+                &line[..close + 1],
+                for_loop_int_bounds_typed(&line[close + 1..], decl_types)
+            );
         }
     } else if let Some((var, rest)) = leading_ident(init_t) {
         ty_tok = None;
         let Some(c) = predeclared_conv(var) else {
-            return line.to_string();
+            // Float (or unknown) loop variable: this loop needs no
+            // int-bound conversion, but a later loop on the same line
+            // still might — process each segment instead of returning
+            // the whole line unconverted.
+            return format!(
+                "{}{}",
+                &line[..close + 1],
+                for_loop_int_bounds_typed(&line[close + 1..], decl_types)
+            );
         };
         conv = c;
         let rest = rest.trim_start();
@@ -5268,10 +5342,18 @@ fn for_loop_int_bounds_typed(
                 text: var.to_string(),
             };
         } else {
-            return line.to_string();
+            return format!(
+                "{}{}",
+                &line[..close + 1],
+                for_loop_int_bounds_typed(&line[close + 1..], decl_types)
+            );
         }
     } else {
-        return line.to_string();
+        return format!(
+            "{}{}",
+            &line[..close + 1],
+            for_loop_int_bounds_typed(&line[close + 1..], decl_types)
+        );
     }
     let conv_prefix = format!("{conv}(");
     // (`re!` caches per call site, so a variable pattern must not be
@@ -6572,8 +6654,11 @@ fn scalar_returning_fn_names(body: &str) -> HashSet<String> {
             }
         }
     };
+    // `(?m)` so `^` also matches at line starts: without it a scalar
+    // prototype after a preprocessor line (`#endif`/`#define`, which
+    // ends in neither `;` nor `}`) was never recorded.
     let quals =
-        r"(?:^|[;{}])\s*(?:(?:static|const|highp|mediump|lowp|flat|smooth|inline|extern)\s+)*";
+        r"(?m)(?:^|[;{}])\s*(?:(?:static|const|highp|mediump|lowp|flat|smooth|inline|extern)\s+)*";
     let mut scalar = HashSet::new();
     let mut other = HashSet::new();
     collect(
@@ -6853,6 +6938,10 @@ fn convert_vector_statement(
     convert_vector_statement_typed(line, widths, decl_types, &HashMap::new(), &HashMap::new())
 }
 
+/// Depth-capped entry for [`convert_vector_statement_typed_depth`]:
+/// the per-statement recursion is one frame per segment on the line,
+/// so a crafted line with thousands of statements overflowed the
+/// stack. The depth counter starts at 0 for each line.
 #[allow(clippy::too_many_arguments)]
 fn convert_vector_statement_typed(
     line: &str,
@@ -6861,6 +6950,23 @@ fn convert_vector_statement_typed(
     struct_fields: &StructFieldTypes,
     var_structs: &StructVarTypes,
 ) -> String {
+    convert_vector_statement_typed_depth(line, widths, decl_types, struct_fields, var_structs, 0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn convert_vector_statement_typed_depth(
+    line: &str,
+    widths: &HashMap<String, usize>,
+    decl_types: &HashMap<String, &'static str>,
+    struct_fields: &StructFieldTypes,
+    var_structs: &StructVarTypes,
+    depth: usize,
+) -> String {
+    // Fail-soft depth cap: past 64 nested statement segments on one
+    // line, leave the rest verbatim instead of recursing to overflow.
+    if depth >= 64 {
+        return line.to_string();
+    }
     // `float v = texSample2D(...)` keeps the first channel; `int bar = step(...)` is a float in
     // HLSL terms (it later multiplies vectors).
     // Statements may start mid-line (after a `{`, `}` or `;` boundary), not
@@ -6889,22 +6995,24 @@ fn convert_vector_statement_typed(
             let call = truncate_texture_calls(&c[4], width);
             return format!(
                 "{}{} {} = {};{}",
-                &convert_vector_statement_typed(
+                &convert_vector_statement_typed_depth(
                     &c[1],
                     widths,
                     decl_types,
                     struct_fields,
-                    var_structs
+                    var_structs,
+                    depth + 1
                 ),
                 ty,
                 &c[3],
                 call,
-                convert_vector_statement_typed(
+                convert_vector_statement_typed_depth(
                     &c[5],
                     widths,
                     decl_types,
                     struct_fields,
-                    var_structs
+                    var_structs,
+                    depth + 1
                 )
             );
         }
@@ -6931,21 +7039,23 @@ fn convert_vector_statement_typed(
             if call_spans_whole_expression(&c[3]) {
                 return format!(
                     "{}{} = {};{}",
-                    &convert_vector_statement_typed(
+                    &convert_vector_statement_typed_depth(
                         &c[1],
                         widths,
                         decl_types,
                         struct_fields,
-                        var_structs
+                        var_structs,
+                        depth + 1
                     ),
                     c[2].trim_end(),
                     truncate_texture_calls(&c[3], w),
-                    convert_vector_statement_typed(
+                    convert_vector_statement_typed_depth(
                         &c[4],
                         widths,
                         decl_types,
                         struct_fields,
-                        var_structs
+                        var_structs,
+                        depth + 1
                     )
                 );
             }
@@ -7004,12 +7114,13 @@ fn convert_vector_statement_typed(
                 return format!(
                     "{}{}",
                     &line[..=brace],
-                    convert_vector_statement_typed(
+                    convert_vector_statement_typed_depth(
                         &line[brace + 1..],
                         widths,
                         decl_types,
                         struct_fields,
                         var_structs,
+                        depth + 1
                     )
                 );
             }
@@ -7054,12 +7165,13 @@ fn convert_vector_statement_typed(
             let joined = if let Some((first, tail)) = pieces.split_first() {
                 let mut s = format!(
                     "{}{first}",
-                    &convert_vector_statement_typed(
+                    &convert_vector_statement_typed_depth(
                         &c[1],
                         widths,
                         decl_types,
                         struct_fields,
-                        var_structs
+                        var_structs,
+                        depth + 1
                     )
                 );
                 for p in tail {
@@ -7074,12 +7186,13 @@ fn convert_vector_statement_typed(
                 Some(s) => format!(
                     "{}{}",
                     joined,
-                    convert_vector_statement_typed(
+                    convert_vector_statement_typed_depth(
                         &rest[s + 1..],
                         widths,
                         decl_types,
                         struct_fields,
                         var_structs,
+                        depth + 1
                     )
                 ),
                 None => joined,
@@ -7112,12 +7225,13 @@ fn convert_vector_statement_typed(
             return format!(
                 "{}{}",
                 &line[..cut],
-                convert_vector_statement_typed(
+                convert_vector_statement_typed_depth(
                     &c[5],
                     widths,
                     decl_types,
                     struct_fields,
-                    var_structs
+                    var_structs,
+                    depth + 1
                 )
             );
         }
@@ -7132,12 +7246,13 @@ fn convert_vector_statement_typed(
             return format!(
                 "{}{}",
                 &line[..cut],
-                convert_vector_statement_typed(
+                convert_vector_statement_typed_depth(
                     &c[5],
                     widths,
                     decl_types,
                     struct_fields,
-                    var_structs
+                    var_structs,
+                    depth + 1
                 )
             );
         }
@@ -7205,16 +7320,24 @@ fn convert_vector_statement_typed(
             .collect();
         return format!(
             "{}{}{} {};",
-            &convert_vector_statement_typed(&c[1], widths, decl_types, struct_fields, var_structs),
+            &convert_vector_statement_typed_depth(
+                &c[1],
+                widths,
+                decl_types,
+                struct_fields,
+                var_structs,
+                depth + 1
+            ),
             &c[2],
             ty,
             declarators.join(", ")
-        ) + &convert_vector_statement_typed(
+        ) + &convert_vector_statement_typed_depth(
             &c[5],
             widths,
             decl_types,
             struct_fields,
             var_structs,
+            depth + 1,
         );
     }
     if let Some(c) = assign.captures(line) {
@@ -7223,12 +7346,13 @@ fn convert_vector_statement_typed(
             format!(
                 "{}{}",
                 &line[..cut],
-                convert_vector_statement_typed(
+                convert_vector_statement_typed_depth(
                     tail,
                     widths,
                     decl_types,
                     struct_fields,
-                    var_structs
+                    var_structs,
+                    depth + 1
                 )
             )
         };
@@ -7291,9 +7415,24 @@ fn convert_vector_statement_typed(
                 && is_swizzle_ident(target_idents[1]));
         let int_wrap = if c[3] == *"="
             && bare_or_single_swizzle
-            && matches!(decl_types.get(target_base).copied(), Some("int" | "uint"))
-        {
-            let fam = decl_types.get(target_base).copied().unwrap_or("float");
+            && matches!(
+                decl_types.get(target_base).copied(),
+                Some("int" | "uint" | "ivec2" | "ivec3" | "ivec4" | "uvec2" | "uvec3" | "uvec4")
+            ) {
+            // Bare int-vector target splats through its `ivec{n}`/
+            // `uvec{n}` family; a single-component swizzle target
+            // (`v.x = …` on an ivec3) stores a scalar, so it wraps
+            // through the scalar `int(`/`uint(` family.
+            let recorded = decl_types.get(target_base).copied().unwrap_or("float");
+            let fam: &'static str = if target_idents.len() == 2 {
+                if recorded.starts_with('u') {
+                    "uint"
+                } else {
+                    "int"
+                }
+            } else {
+                recorded
+            };
             let t = rhs.trim();
             if expr_starts_with_float_builtin(t) && !t.starts_with(&format!("{fam}(")) {
                 Some(format!("{fam}({t})"))
@@ -7334,8 +7473,8 @@ fn convert_vector_statement_typed(
                     Some("bool") | Some("bvec2") | Some("bvec3") | Some("bvec4") => {
                         format!("bvec{n}")
                     }
-                    Some("int") => format!("ivec{n}"),
-                    Some("uint") => format!("uvec{n}"),
+                    Some("int" | "ivec2" | "ivec3" | "ivec4") => format!("ivec{n}"),
+                    Some("uint" | "uvec2" | "uvec3" | "uvec4") => format!("uvec{n}"),
                     _ => format!("vec{n}"),
                 },
             };
@@ -7347,10 +7486,24 @@ fn convert_vector_statement_typed(
         };
         return format!(
             "{}{} {} {rhs};{}",
-            &convert_vector_statement_typed(&c[1], widths, decl_types, struct_fields, var_structs),
+            &convert_vector_statement_typed_depth(
+                &c[1],
+                widths,
+                decl_types,
+                struct_fields,
+                var_structs,
+                depth + 1
+            ),
             c[2].trim_end(),
             &c[3],
-            convert_vector_statement_typed(&c[5], widths, decl_types, struct_fields, var_structs)
+            convert_vector_statement_typed_depth(
+                &c[5],
+                widths,
+                decl_types,
+                struct_fields,
+                var_structs,
+                depth + 1
+            )
         );
     }
     line.to_string()
@@ -7400,7 +7553,10 @@ fn split_top_level(s: &str) -> Vec<&str> {
 }
 
 /// Appends a swizzle to every bare wider-vector variable of `expr` that is not inside a call or
-/// constructor (those take the full vector legitimately).
+/// constructor (those take the full vector legitimately), and truncates
+/// the RESULTS of wider constructor/texture calls at the expression
+/// top level (`vec4(…)` into a float target becomes `vec4(…).x`, like
+/// the texture-call truncation): call interiors stay verbatim.
 fn truncate_operands(expr: &str, width: usize, widths: &HashMap<String, usize>) -> String {
     // Width 1 (a `.x` swizzle assignment or a scalar target) truncates wider
     // operands to `.x` exactly like the vector widths truncate to their swizzle;
@@ -7408,20 +7564,112 @@ fn truncate_operands(expr: &str, width: usize, widths: &HashMap<String, usize>) 
     if !(1..=4).contains(&width) {
         return expr.to_string();
     }
+    // Result width of a call whose width is known from its name alone:
+    // vector constructors (`vec4`/`float3`/`ivec2`/…) encode it in the
+    // spelling, texture samples always return vec4. Arbitrary user
+    // calls have unknown width here and are left alone.
+    let known_call_width = |word: &str| -> Option<usize> {
+        const TEXTURE_CALLS: &[&str] = &[
+            "texture",
+            "textureLod",
+            "textureGrad",
+            "textureProj",
+            "textureLodProj",
+            "textureProjGrad",
+            "texture2D",
+            "tex2D",
+            "tex2DLod",
+            "texSample2D",
+            "texSample2DLod",
+        ];
+        if TEXTURE_CALLS.contains(&word) {
+            return Some(4);
+        }
+        for prefix in [
+            "ivec", "uvec", "bvec", "float", "uint", "bool", "int", "vec",
+        ] {
+            if let Some(digits) = word.strip_prefix(prefix) {
+                if digits.is_empty() {
+                    return Some(1);
+                }
+                return digits.parse::<usize>().ok().filter(|w| (1..=4).contains(w));
+            }
+        }
+        None
+    };
     let bytes = expr.as_bytes();
     let mut out = String::with_capacity(expr.len() + 8);
     let mut call_depth = 0usize;
-    let mut stack: Vec<bool> = Vec::new();
+    let mut bracket_depth = 0i32;
+    let mut stack: Vec<(bool, Option<usize>)> = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
         let ch = bytes[i] as char;
+        let mut close_width: Option<usize> = None;
         if ch == '(' {
-            let prev = expr[..i].trim_end().chars().last();
+            let prev_end = expr[..i].trim_end().len();
+            let prev = expr[..prev_end].chars().last();
             let is_call = prev.is_some_and(|p| p.is_ascii_alphanumeric() || p == '_');
-            stack.push(is_call);
+            let call_width = if is_call {
+                let mut cs = prev_end;
+                while cs > 0 && (bytes[cs - 1].is_ascii_alphanumeric() || bytes[cs - 1] == b'_') {
+                    cs -= 1;
+                }
+                let before_callee = expr[..cs].trim_end().chars().last();
+                if before_callee == Some('.') {
+                    None
+                } else {
+                    known_call_width(&expr[cs..prev_end])
+                }
+            } else {
+                None
+            };
+            stack.push((is_call, call_width));
             call_depth += usize::from(is_call);
-        } else if ch == ')' && stack.pop() == Some(true) {
-            call_depth -= 1;
+        } else if ch == ')' {
+            let (is_call, call_width) = stack.pop().unwrap_or((false, None));
+            if is_call {
+                call_depth -= 1;
+            }
+            close_width = call_width;
+        }
+        if ch == ')' {
+            out.push(')');
+            i += 1;
+            // Truncate a wider ctor/texture-call RESULT at the top level
+            // (call_depth back to 0, not inside an index bracket): append
+            // the target swizzle, or shorten an existing wider swizzle.
+            if let Some(w) = close_width {
+                if w > width && call_depth == 0 && bracket_depth == 0 {
+                    let mut j = i;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    match bytes.get(j) {
+                        Some(b'.') => {
+                            let run_start = j + 1;
+                            let mut run_end = run_start;
+                            while run_end < bytes.len()
+                                && "xyzwrgba".contains(bytes[run_end] as char)
+                            {
+                                run_end += 1;
+                            }
+                            let run = &expr[run_start..run_end];
+                            if run.len() > width && run.chars().all(|c| "xyzwrgba".contains(c)) {
+                                out.push('.');
+                                out.push_str(&run[..width]);
+                                i = run_end;
+                            }
+                        }
+                        Some(b'[' | b'(') => {}
+                        _ => {
+                            out.push('.');
+                            out.push_str(&"xyzw"[..width]);
+                        }
+                    }
+                }
+            }
+            continue;
         }
         if ch.is_ascii_alphabetic() || ch == '_' {
             let start = i;
@@ -7475,6 +7723,11 @@ fn truncate_operands(expr: &str, width: usize, widths: &HashMap<String, usize>) 
             }
             out.push_str(&expr[start..i]);
             continue;
+        }
+        match ch {
+            '[' => bracket_depth += 1,
+            ']' => bracket_depth -= 1,
+            _ => {}
         }
         out.push(ch);
         i += 1;
@@ -10792,5 +11045,66 @@ mod tests {
         // Terminates fail-soft below the cap; the outermost bool-call
         // result still wraps exactly once.
         assert_eq!(out, format!("float({deep_call})"), "{out}");
+    }
+
+    #[test]
+    fn round32_compat_for_loops_truncation_depth_and_types() {
+        // (8) A float/malformed first `for` no longer abandons the
+        // line: a later int loop on the same line still converts.
+        let out = for_loop_int_bounds(
+            "for (float f = 0.0; f <= r; f++) {} for (int i = lo; i <= hi; i++) {}",
+        );
+        assert!(out.contains("for (float f = 0.0; f <= r; f++)"), "{out}");
+        assert!(out.contains("int i = int(lo); i <= int(hi); i++"), "{out}");
+        let out =
+            for_loop_int_bounds("for (int i = 0; i < 8) {} for (int j = lo; j <= hi; j++) {}");
+        assert!(out.contains("int j = int(lo); j <= int(hi); j++"), "{out}");
+        // (9) Wider ctor/call results truncate to the target width;
+        // call interiors stay verbatim.
+        let empty: HashMap<String, usize> = HashMap::new();
+        let out = convert_vector_statement("float f = vec4(1.0);", &empty, &HashMap::new());
+        assert_eq!(out, "float f = vec4(1.0).x;", "{out}");
+        let out = convert_vector_statement("vec2 d = vec4(1.0);", &empty, &HashMap::new());
+        assert_eq!(out, "vec2 d = vec4(1.0).xy;", "{out}");
+        let out = convert_vector_statement("float f = vec4(1.0).xyzw;", &empty, &HashMap::new());
+        assert_eq!(out, "float f = vec4(1.0).x;", "{out}");
+        let out = convert_vector_statement("vec2 d = vec2(vec4(1.0));", &empty, &HashMap::new());
+        assert_eq!(out, "vec2 d = vec2(vec4(1.0));", "{out}");
+        let out = convert_vector_statement("vec3 c = texture2D(s, uv);", &empty, &HashMap::new());
+        assert_eq!(out, "vec3 c = texture2D(s, uv).xyz;", "{out}");
+        // (10) The per-statement recursion is depth-capped (64)
+        // fail-soft: a many-statement line converts a prefix and
+        // leaves the tail verbatim instead of recursing without bound.
+        let mut widths: HashMap<String, usize> = HashMap::new();
+        widths.insert("v4".to_string(), 4);
+        let line = "vec2 a = v4;".repeat(200);
+        let out = convert_vector_statement(&line, &widths, &HashMap::new());
+        let converted = out.matches("vec2 a = v4.xy;").count();
+        assert!(
+            (1..200).contains(&converted),
+            "converted {converted}: {out}"
+        );
+        assert!(
+            out.contains("vec2 a = v4;"),
+            "tail must stay verbatim: {out}"
+        );
+        // (11) ivec/uvec returns splat through their family cast
+        // instead of collapsing to a scalar int/uint store.
+        let out = fixup_hlsl_source("int3 f() { return 1; }\n");
+        assert!(out.contains("return ivec3(1)"), "{out}");
+        let out = fixup_hlsl_source("ivec3 f() {\nreturn 2;\n}\n");
+        assert!(out.contains("return ivec3(2)"), "{out}");
+        let out = fixup_hlsl_source("uint2 g() { return 5; }\n");
+        assert!(out.contains("return uvec2(5)"), "{out}");
+        // (12) Unsized-array aliases generalize beyond float elements.
+        let out = fixup_hlsl_source("vec4 cols[] = g_Cols;\nint ids[] = g_Ids;\n");
+        assert!(out.contains("#define cols g_Cols"), "{out}");
+        assert!(out.contains("#define ids g_Ids"), "{out}");
+        assert!(!out.contains("vec4 cols[]"), "{out}");
+        // (13) Scalar-returning names after preprocessor lines count
+        // (multiline anchor).
+        let names =
+            scalar_returning_fn_names("#define X 1\n#endif\nfloat getS() { return 1.0; }\n");
+        assert!(names.contains("getS"), "{names:?}");
     }
 }

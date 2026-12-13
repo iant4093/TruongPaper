@@ -5,7 +5,7 @@
 use crate::db;
 use crate::models::{IpcFitMode, Playlist, UniversalAdjustments, WallpaperPreset, WallpaperSource};
 use crate::state::AppState;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -423,11 +423,30 @@ pub(crate) async fn drain_pending_monitor_refresh(
     // done (applied, superseded, already showing, shadowed, or its
     // monitor is gone — the persisted source restores on reconnect).
     if let Ok(mut queue) = PENDING_MONITOR_REFRESH.lock() {
-        let mut next: Vec<(String, WallpaperSource)> = queue
-            .iter()
-            .filter(|entry| retained.contains(entry) || !queued_snapshot.contains(entry))
-            .cloned()
-            .collect();
+        // Count-based rewrite: drop exactly the snapshot copies this
+        // pass finished (snapshot multiplicity minus retained
+        // multiplicity per entry). A set-based filter also dropped a
+        // *concurrently re-enqueued duplicate* of a finished snapshot
+        // entry — it matched `queued_snapshot`, so the new copy that
+        // arrived during this pass was lost with the old one.
+        let mut drops: Vec<((String, WallpaperSource), usize)> = Vec::new();
+        for entry in &queued_snapshot {
+            let retained_count = retained.iter().filter(|r| *r == entry).count();
+            let snapshot_count = queued_snapshot.iter().filter(|s| *s == entry).count();
+            if !drops.iter().any(|(e, _)| e == entry) {
+                drops.push((entry.clone(), snapshot_count - retained_count));
+            }
+        }
+        let mut next: Vec<(String, WallpaperSource)> = Vec::new();
+        for entry in queue.iter() {
+            if let Some((_, remaining)) = drops.iter_mut().find(|(e, _)| e == entry) {
+                if *remaining > 0 {
+                    *remaining -= 1;
+                    continue;
+                }
+            }
+            next.push(entry.clone());
+        }
         for entry in &retained {
             if !next.contains(entry) {
                 next.push(entry.clone());
@@ -1084,7 +1103,12 @@ pub fn apply_backup(
                     && !deferred_adjustments.contains_key(id)
                     && deferred_adjustments.len() < MAX_PENDING_WALLPAPER_CUSTOMIZATIONS
                 {
-                    deferred_adjustments.insert(id.to_string(), adj.clone());
+                    // Sanitize before deferring (like the direct path's
+                    // `set_adjustments` below): a non-finite/out-of-range
+                    // f32 serializes as `null` into the pending record,
+                    // and the whole record then fails to load, dropping
+                    // every other deferred customization with it.
+                    deferred_adjustments.insert(id.to_string(), adj.clone().sanitized());
                 } else if !id.is_empty() && !deferred_adjustments.contains_key(id) {
                     deferred_truncated = true;
                 }
@@ -1145,7 +1169,19 @@ pub fn apply_backup(
                     deferred_truncated = true;
                 } else {
                     deferred_presets_total += presets.len();
-                    deferred_presets.insert(id.to_string(), presets.clone());
+                    // Sanitize each preset's adjustments before deferring
+                    // (like the direct path's row write below): the same
+                    // non-finite-f32 `null` poison must not be able to
+                    // fail loading the whole pending record.
+                    let sanitized_presets: Vec<WallpaperPreset> = presets
+                        .iter()
+                        .cloned()
+                        .map(|mut p| {
+                            p.adjustments = p.adjustments.sanitized();
+                            p
+                        })
+                        .collect();
+                    deferred_presets.insert(id.to_string(), sanitized_presets);
                 }
             }
             continue;
@@ -1707,10 +1743,37 @@ fn restore_photo_favorites(conn: &Connection, favorite_ids: &[String]) -> Result
     // apply on every path, not only inside a caller's transaction.
     const MAX_PENDING_FAVORITES: usize = 10_000;
     fn restore_inner(conn: &Connection, favorite_ids: &[String]) -> Result<usize, String> {
-        let loaded_pending: Vec<String> =
-            truongpaper_core::get_setting(conn, truongpaper_core::SETTING_PENDING_FAVORITES)
-                .map_err(s)?
-                .unwrap_or_default();
+        // Tolerant load mirroring core `restore_favorites`: `get_setting`
+        // maps an undecodable blob to empty, and overwriting it below
+        // would silently discard ids a tolerant parse could have
+        // salvaged (a JSON array with some non-string entries). Salvage
+        // the string ids; when the blob cannot be salvaged at all,
+        // preserve the raw value untouched (no writeback this call).
+        let raw_pending: Option<String> = conn
+            .query_row(
+                "SELECT value_json FROM settings WHERE key = ?1",
+                params![truongpaper_core::SETTING_PENDING_FAVORITES],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(s)?;
+        let mut pending_overwrite_ok = true;
+        let loaded_pending: Vec<String> = match &raw_pending {
+            None => Vec::new(),
+            Some(raw) => match serde_json::from_str::<Vec<String>>(raw) {
+                Ok(v) => v,
+                Err(_) => match serde_json::from_str::<Value>(raw) {
+                    Ok(Value::Array(items)) => items
+                        .iter()
+                        .filter_map(|item| item.as_str().map(String::from))
+                        .collect(),
+                    _ => {
+                        pending_overwrite_ok = false;
+                        Vec::new()
+                    }
+                },
+            },
+        };
         // Normalize the existing pendings on load: trim, drop empties and
         // overlong ids, dedupe (whitespace-colliding entries are one photo).
         // A changed list is written back below even if no new id is added, so
@@ -1773,7 +1836,7 @@ fn restore_photo_favorites(conn: &Connection, favorite_ids: &[String]) -> Result
                 }
             }
         }
-        if pending_dirty {
+        if pending_dirty && pending_overwrite_ok {
             truongpaper_core::set_setting(
                 conn,
                 truongpaper_core::SETTING_PENDING_FAVORITES,
@@ -2334,6 +2397,13 @@ pub async fn backup_import(
             enum RefreshOutcome {
                 Applied(Result<(), String>),
                 Superseded,
+                /// The persisted-source recheck itself failed (DB error):
+                /// neither proven superseded nor safe to apply blind. The
+                /// imported source stays persisted; the monitor is
+                /// reported in `refresh_failures` and its materialized
+                /// source is retained in the pending-refresh queue for a
+                /// later drain instead of being dropped as superseded.
+                Unverified(String),
                 Shutdown,
                 Disconnected,
                 /// Span-shadowed secondary: its imported source is persisted,
@@ -2367,37 +2437,44 @@ pub async fn backup_import(
                     // during the settings apply above) changed the persisted
                     // source, and refreshing the imported source now would silently
                     // overwrite that newer choice. Skip and report it as not
-                    // refreshed (superseded) instead. A DB read failure likewise
-                    // skips the refresh rather than applying blind.
-                    let still_imported = db::monitor_sources(&state.db.lock())
-                        .map(|sources| sources.get(&monitor_id) == Some(&source))
-                        .unwrap_or(false);
-                    if !still_imported {
-                        RefreshOutcome::Superseded
-                    } else if state.host.routed_entry_id(&monitor_id) != *monitor_id {
-                        // Span-shadowed secondary (see `RefreshOutcome`):
-                        // skip the live apply; the span source's own refresh
-                        // drives the drawn entry, and this monitor's
-                        // imported source is already persisted for when the
-                        // span ends.
-                        RefreshOutcome::Shadowed
-                    } else {
-                        let res = crate::commands::monitor::apply_source(
-                            &app,
-                            &state,
-                            &photo,
-                            &monitor_id,
-                            &source,
-                        )
-                        .await;
-                        // Noted while the `_apply` guard is still held (scheduler
-                        // contract: the generation bump must land before the lock is
-                        // released, or a waiting scheduled draw could recheck the
-                        // pre-bump generation and overwrite this refresh).
-                        if res.is_ok() {
-                            crate::scheduler::note_manual_rotation(Some(&monitor_id), true);
+                    // refreshed (superseded) instead. A DB read failure is NOT
+                    // superseded evidence: it skips the refresh rather than
+                    // applying blind, but is reported/retained as unverified
+                    // (see `RefreshOutcome::Unverified`) instead of
+                    // misreporting the monitor as superseded.
+                    let still_imported = match db::monitor_sources(&state.db.lock()) {
+                        Ok(sources) => Ok(sources.get(&monitor_id) == Some(&source)),
+                        Err(err) => Err(err.to_string()),
+                    };
+                    match still_imported {
+                        Err(err) => RefreshOutcome::Unverified(err),
+                        Ok(false) => RefreshOutcome::Superseded,
+                        Ok(true) if state.host.routed_entry_id(&monitor_id) != *monitor_id => {
+                            // Span-shadowed secondary (see `RefreshOutcome`):
+                            // skip the live apply; the span source's own refresh
+                            // drives the drawn entry, and this monitor's
+                            // imported source is already persisted for when the
+                            // span ends.
+                            RefreshOutcome::Shadowed
                         }
-                        RefreshOutcome::Applied(res)
+                        Ok(true) => {
+                            let res = crate::commands::monitor::apply_source(
+                                &app,
+                                &state,
+                                &photo,
+                                &monitor_id,
+                                &source,
+                            )
+                            .await;
+                            // Noted while the `_apply` guard is still held (scheduler
+                            // contract: the generation bump must land before the lock is
+                            // released, or a waiting scheduled draw could recheck the
+                            // pre-bump generation and overwrite this refresh).
+                            if res.is_ok() {
+                                crate::scheduler::note_manual_rotation(Some(&monitor_id), true);
+                            }
+                            RefreshOutcome::Applied(res)
+                        }
                     }
                 }
             };
@@ -2428,6 +2505,18 @@ pub async fn backup_import(
                         "backup import: {monitor_id} was changed after the import \
                          committed; skipping its refresh (superseded)"
                     );
+                    summary.refresh_failures.push(monitor_id);
+                }
+                RefreshOutcome::Unverified(err) => {
+                    // DB error, not superseded evidence: log it, report
+                    // the refresh failure, and retain the materialized
+                    // source in the pending-refresh queue so a later
+                    // drain retries it instead of dropping it.
+                    tracing::warn!(
+                        "backup import: {monitor_id} refresh not verified ({err}); \
+                         keeping its imported source queued for a later retry"
+                    );
+                    queue_pending_monitor_refresh(vec![(monitor_id.clone(), source.clone())]);
                     summary.refresh_failures.push(monitor_id);
                 }
                 RefreshOutcome::Applied(Ok(())) => {}

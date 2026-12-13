@@ -93,7 +93,12 @@ describe('store → invoke() contract', () => {
     // Seed a stale selection first: with the library below not containing it,
     // refresh must repair it to null (asserting null after refresh from the
     // initial null would pass even if the repair were deleted).
-    useAppStore.setState({ selectedWallpaperId: 'workshop:does-not-exist' });
+    // Round-32: seed a STALE non-null steamAccount too, with the backend
+    // returning a DISTINCT non-null login — asserting the landed value
+    // below then proves the steam_account slice really landed (from the
+    // initial null, a missing landing would also read null).
+    useAppStore.setState({ selectedWallpaperId: 'workshop:does-not-exist', steamAccount: 'stale-account-before-refresh' });
+    responses.steam_account = 'refreshed-user';
     await useAppStore.getState().refreshAll();
     expect(calls().map((c) => c[0]).sort()).toEqual(
       ['library_list_wallpapers', 'monitors_list', 'photo_get_status', 'photo_list_albums', 'playlist_list', 'settings_get', 'steam_account', 'wallpaper_list_presets'].sort()
@@ -104,6 +109,8 @@ describe('store → invoke() contract', () => {
     // normalize a stored playlist filter must be set (a load that leaves it
     // false after a successful read would block that normalization forever).
     expect(useAppStore.getState().playlistsLoaded).toBe(true);
+    expect(useAppStore.getState().steamAccount).toBe('refreshed-user'); // seeded stale non-null replaced by the landing
+    delete responses.steam_account;
   });
 
   it('refreshAll soft-fails playlist_list: playlistsLoaded stays false and the prior playlists/filter survive', async () => {
@@ -573,6 +580,18 @@ describe('store → invoke() contract', () => {
     expect(calls().some(([cmd]) => cmd === 'monitor_apply_wallpaper')).toBe(false);
     // Fingerprint read twice: the shortcut compare + the refresh re-read.
     expect(calls().filter(([cmd]) => cmd === 'application_fingerprint')).toHaveLength(2);
+    // Round-32: the WHOLE parked shape survives the refreshed restore —
+    // the replay `source` included (a restore that rebuilt the pending
+    // without it would pass the fingerprint pins above but replay wrong).
+    expect(useAppStore.getState().pendingUntrustedApplication?.source).toEqual({ kind: 'workshop', wallpaperId: appId });
+    // Retry replay: confirming the refreshed prompt (is_trusted true, the
+    // fingerprint now reading fp-new) takes the already-trusted shortcut
+    // and REPLAYS the parked source onto M1 — no set_trusted write.
+    invokeMock.mockClear();
+    await useAppStore.getState().confirmApplicationTrust(appId);
+    expect(useAppStore.getState().pendingUntrustedApplication).toBeNull();
+    expect(calls()).toContainEqual(['monitor_apply_wallpaper', { monitorId: 'M1', source: { kind: 'workshop', wallpaperId: appId } }]);
+    expect(calls().some(([cmd]) => cmd === 'application_set_trusted')).toBe(false);
   });
 
   it('round-30 #17 changed-since with a SEQ-PRESENT park (real applyMonitorSource park): refreshed restore preserves the parked applySeq', async () => {
@@ -612,6 +631,19 @@ describe('store → invoke() contract', () => {
     });
     expect(calls().some(([cmd]) => cmd === 'application_set_trusted')).toBe(false);
     expect(calls().some(([cmd]) => cmd === 'monitor_apply_wallpaper')).toBe(false);
+    // Round-32: the refreshed restore keeps the WHOLE parked shape — the
+    // replay `source` and the probe-park marker (this real park came from
+    // the probe path), not just id/fingerprint/seq.
+    expect(useAppStore.getState().pendingUntrustedApplication?.source).toEqual({ kind: 'workshop', wallpaperId: appId });
+    expect(useAppStore.getState().pendingUntrustedApplication?.probeParked).toBe(true);
+    // Retry replay: confirming the refreshed prompt (already trusted, the
+    // fingerprint now reading fp-seq-new-30) replays the parked source
+    // onto its monitor and clears the slot — no set_trusted write.
+    invokeMock.mockClear();
+    await useAppStore.getState().confirmApplicationTrust(appId);
+    expect(useAppStore.getState().pendingUntrustedApplication).toBeNull();
+    expect(calls()).toContainEqual(['monitor_apply_wallpaper', { monitorId, source: { kind: 'workshop', wallpaperId: appId } }]);
+    expect(calls().some(([cmd]) => cmd === 'application_set_trusted')).toBe(false);
   });
 
   it('confirmApplicationTrust with a MISSING parked fingerprint stays cleared (require re-park; fingerprint never re-read at click time)', async () => {
@@ -959,8 +991,11 @@ describe('store → invoke() contract', () => {
     // preset's — including `contrast`, which differs from the preset's (2.5
     // vs 1) even though volume/brightness are the fields the write "touches".
     // A field-wise-from-preset adjustments merge would land contrast=1 and
-    // fail the toEqual below (round-31 #1).
-    const localAdjustments = { ...presetAdjustments, volume: 0.11, brightness: 0.9, contrast: 2.5 };
+    // fail the toEqual below (round-31 #1). Round-32: `saturation` (2.2
+    // local vs 1 preset) is a SECOND untouched-field differentiator — it
+    // was spread-identical before, so a merge preserving only the named
+    // touched fields plus contrast could still have passed on it.
+    const localAdjustments = { ...presetAdjustments, volume: 0.11, brightness: 0.9, contrast: 2.5, saturation: 2.2 };
     const propWrite = useAppStore.getState().updateWallpaperProperty('workshop:1', 'rain_speed', 9.9);
     const adjWrite = useAppStore.getState().updateWallpaperAdjustments('workshop:1', localAdjustments as never);
     releaseApply();
@@ -993,7 +1028,7 @@ describe('store → invoke() contract', () => {
     // preset invoke is still gated. Preservation must key off the schedule
     // generation, not liveness: a pending-only check would let the preset
     // landing clobber these settled values.
-    const localAdjustments = { ...presetAdjustments, volume: 0.11, brightness: 0.9, contrast: 2.5 };
+    const localAdjustments = { ...presetAdjustments, volume: 0.11, brightness: 0.9, contrast: 2.5, saturation: 2.2 };
     await useAppStore.getState().updateWallpaperProperty('workshop:1', 'rain_speed', 9.9);
     await useAppStore.getState().updateWallpaperAdjustments('workshop:1', localAdjustments as never);
     expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'monitor_update_property')).toBe(true);
@@ -1036,7 +1071,7 @@ describe('store → invoke() contract', () => {
     // from-listed in both directions. The listed-only title/`other`
     // distinguishers (asserted FROM the listed payload itself) catch a
     // wholesale-skip of the landing (skip-on-any-settled-write).
-    const localAdjustments = { ...listedAdjustments, volume: 0.11, zoom: 1.5, brightness: 0.33 };
+    const localAdjustments = { ...listedAdjustments, volume: 0.11, zoom: 1.5, brightness: 0.33, saturation: 2.2 };
     expect(listedAdjustments.brightness).not.toBe(localAdjustments.brightness);
     await useAppStore.getState().updateWallpaperProperty('workshop:1', 'rain_speed', 9.9);
     await useAppStore.getState().updateWallpaperAdjustments('workshop:1', localAdjustments as never);
@@ -2499,7 +2534,17 @@ describe('new contracts: favorites, playlists, backup, offline retry', () => {
   });
 
   it('deletePlaylist calls playlist_delete, drops the playlist, clears its selection and reloads the displays', async () => {
-    useAppStore.setState({ playlists: [{ playlistId: 'a', name: 'A' } as never, { playlistId: 'b', name: 'B' } as never] });
+    // Round-32: seed a STALE display playing the deleted playlist and
+    // select it — the reload's fresh landing must be VISIBLE in state
+    // (monitors replaced by the fresh list, selection repaired to the
+    // fresh display), not merely invoked: asserting only the
+    // monitors_list call would pass with the landing deleted entirely.
+    useAppStore.setState({
+      playlists: [{ playlistId: 'a', name: 'A' } as never, { playlistId: 'b', name: 'B' } as never],
+      monitors: [{ monitorId: 'M-stale', userPaused: false, activeSource: { kind: 'playlist', playlistId: 'a' }, activeWallpaperId: null } as never],
+      selectedMonitorId: 'M-stale',
+    });
+    responses.monitors_list = [{ monitorId: 'M-fresh', userPaused: false, activeSource: { kind: 'photo_api' }, activeWallpaperId: null }];
     useAppStore.getState().selectPlaylist('a');
     expect(useAppStore.getState().selectedPlaylistId).toBe('a');
     await useAppStore.getState().deletePlaylist('a');
@@ -2507,6 +2552,12 @@ describe('new contracts: favorites, playlists, backup, offline retry', () => {
     expect(useAppStore.getState().playlists.map((p) => p.playlistId)).toEqual(['b']);
     expect(useAppStore.getState().selectedPlaylistId).toBeNull();
     expect(invokeMock).toHaveBeenCalledWith('monitors_list', undefined);
+    // Fresh landing visible: the stale playlist-playing display is gone,
+    // replaced by the backend's fresh list, and the selection (which
+    // pointed at the stale display) is repaired to the fresh one.
+    expect(useAppStore.getState().monitors.map((m) => m.monitorId)).toEqual(['M-fresh']);
+    expect(useAppStore.getState().monitors[0].activeSource).toEqual({ kind: 'photo_api' });
+    expect(useAppStore.getState().selectedMonitorId).toBe('M-fresh');
   });
 
   it('selectPlaylist is exclusive, and deleting another playlist keeps the selection', async () => {
@@ -3664,7 +3715,7 @@ describe('round-9 landing/tombstone race pins', () => {
     await vi.waitFor(() => expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'library_import_local')).toBe(true));
     // A debounced property + adjustments edit lands locally while the
     // re-import flight is pending (its optimistic values are not yet sent).
-    const localAdjustments = { ...importedAdjustments, volume: 0.11, brightness: 0.9, contrast: 2.5 };
+    const localAdjustments = { ...importedAdjustments, volume: 0.11, brightness: 0.9, contrast: 2.5, saturation: 2.2 };
     const propWrite = useAppStore.getState().updateWallpaperProperty(id, 'rain_speed', 9.9);
     const adjWrite = useAppStore.getState().updateWallpaperAdjustments(id, localAdjustments as never);
     // The re-import snapshot carries stale values for BOTH touched fields:
@@ -3672,6 +3723,8 @@ describe('round-9 landing/tombstone race pins', () => {
     // snapshot's), while adjustments merge WHOLE-OBJECT — the local object
     // wins wholesale, including contrast (2.5 local vs 1 imported), which a
     // field-wise-from-imported merge would overwrite (round-31 #2).
+    // Round-32: saturation (2.2 local vs 1 imported) is a second
+    // untouched-field differentiator (it was spread-identical before).
     releaseImport({ wallpaperId: id, title: 'clip', userProperties: { rain_speed: 2.5, other: 'imported-other' }, adjustments: importedAdjustments });
     await importing;
     const wallpaper = useAppStore.getState().wallpapers.find((w) => w.wallpaperId === id)!;
@@ -3704,7 +3757,7 @@ describe('round-9 landing/tombstone race pins', () => {
     await vi.waitFor(() => expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'library_import_local')).toBe(true));
     // Both post-flight-start writes SETTLE (backend invokes land, nothing
     // debounced-pending remains) while the import is still gated.
-    const localAdjustments = { ...importedAdjustments, volume: 0.11, brightness: 0.9, contrast: 2.5 };
+    const localAdjustments = { ...importedAdjustments, volume: 0.11, brightness: 0.9, contrast: 2.5, saturation: 2.2 };
     await useAppStore.getState().updateWallpaperProperty(id, 'rain_speed', 9.9);
     await useAppStore.getState().updateWallpaperAdjustments(id, localAdjustments as never);
     expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'monitor_update_property')).toBe(true);

@@ -81,7 +81,23 @@ fn plain_response(
         .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
         .header(header::CONTENT_LENGTH, body.len().to_string())
         .body(Cow::Borrowed(if include_body { body } else { &b""[..] }))
-        .unwrap_or_else(|_| Response::new(Cow::Borrowed(&b""[..])))
+        .unwrap_or_else(|_| {
+            // Builder-failure fallback (near-unreachable with static
+            // headers): keep the status and the would-be `Content-Length`
+            // so a HEAD caller still sees its headers-only answer shape
+            // instead of a bare 200.
+            let mut response = Response::new(Cow::Borrowed(&b""[..]));
+            *response.status_mut() = status;
+            let headers = response.headers_mut();
+            headers.insert(
+                header::CONTENT_TYPE,
+                header::HeaderValue::from_static("text/plain; charset=utf-8"),
+            );
+            if let Ok(value) = header::HeaderValue::from_str(&body.len().to_string()) {
+                headers.insert(header::CONTENT_LENGTH, value);
+            }
+            response
+        })
 }
 
 /// Serves the built-in video host page for the reserved root path. A wallpaper bundle
@@ -95,7 +111,21 @@ fn serve_video_host_builtin(request: &Request<Vec<u8>>) -> Response<Cow<'static,
             .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
             .header(header::CONTENT_LENGTH, html.len().to_string())
             .body(body)
-            .unwrap_or_else(|_| Response::new(Cow::Borrowed(&b""[..])))
+            .unwrap_or_else(|_| {
+                // Builder-failure fallback: keep the 200 + would-be
+                // `Content-Length` (the HEAD shape) instead of a bare 200
+                // with no length.
+                let mut response = Response::new(Cow::Borrowed(&b""[..]));
+                let headers = response.headers_mut();
+                headers.insert(
+                    header::CONTENT_TYPE,
+                    header::HeaderValue::from_static("text/html; charset=utf-8"),
+                );
+                if let Ok(value) = header::HeaderValue::from_str(&html.len().to_string()) {
+                    headers.insert(header::CONTENT_LENGTH, value);
+                }
+                response
+            })
     };
     // Mirror the platform handler's preflight/error shape (see
     // `handle_wpe_protocol_request`): a same-origin `fetch` with custom
@@ -128,7 +158,16 @@ fn serve_video_host_builtin(request: &Request<Vec<u8>>) -> Response<Cow<'static,
             )
             .header(header::CONTENT_LENGTH, "0")
             .body(Cow::Borrowed(&b""[..]))
-            .unwrap_or_else(|_| Response::new(Cow::Borrowed(&b""[..]))),
+            .unwrap_or_else(|_| {
+                // Builder-failure fallback: keep the 204 + empty-body
+                // length instead of a bare 200.
+                let mut response = Response::new(Cow::Borrowed(&b""[..]));
+                *response.status_mut() = StatusCode::NO_CONTENT;
+                if let Ok(value) = header::HeaderValue::from_str("0") {
+                    response.headers_mut().insert(header::CONTENT_LENGTH, value);
+                }
+                response
+            }),
         _ => {
             let mut resp = plain_response(
                 StatusCode::METHOD_NOT_ALLOWED,
@@ -450,5 +489,40 @@ mod tests {
             .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
             .is_none());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn head_early_exits_suppress_body_but_keep_content_length() {
+        let head_req = |uri: &str| {
+            Request::builder()
+                .method(Method::HEAD)
+                .uri(uri)
+                .body(Vec::new())
+                .unwrap()
+        };
+        // Forbidden origin.
+        let res = serve(None, "main", head_req("wpe://evil/clip.mp4"));
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        assert!(res.body().is_empty());
+        assert_eq!(res.headers()[header::CONTENT_LENGTH], "9"); // "Forbidden"
+                                                                // Unknown webview label.
+        let res = serve(
+            None,
+            "some-other-webview",
+            head_req("wpe://localhost/clip.mp4"),
+        );
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        assert!(res.body().is_empty());
+        assert_eq!(res.headers()[header::CONTENT_LENGTH], "19"); // "No active wallpaper"
+                                                                 // No wallpaper mounted.
+        let res = serve(None, "main", head_req("wpe://localhost/clip.mp4"));
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        assert!(res.body().is_empty());
+        assert_eq!(res.headers()[header::CONTENT_LENGTH], "19");
+        // NUL-bearing path.
+        let res = serve(None, "main", head_req("wpe://localhost/clip.mp4%00.png"));
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        assert!(res.body().is_empty());
+        assert_eq!(res.headers()[header::CONTENT_LENGTH], "11"); // "Bad Request"
     }
 }

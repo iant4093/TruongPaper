@@ -43,8 +43,8 @@ struct WebpPrescan {
     animated: bool,
     canvas: Option<(u32, u32)>,
     has_vp8l: bool,
-    /// The consumed VP8L stream carries alpha (its header
-    /// `alpha_is_used` bit, or the VP8X alpha flag on the extended
+    /// The consumed VP8L stream carries alpha (the VP8X alpha flag on
+    /// the extended path; its header `alpha_is_used` bit on the simple
     /// path): image-webp then decodes straight into the RGBA output
     /// instead of through the no-alpha temporary, so the static VP8L
     /// retained floor is lower (see `check_decoder_limits`).
@@ -720,12 +720,29 @@ fn png_ancillary_retained_bound<R: BufRead + Seek>(
                 // is the growth peak, not merely the retained capacity;
                 // iTXt's keyword/string capacities are charged at their
                 // next-pow2 bound.
+                // CRC gate first (mirroring the iCCP/eXIf arms): png
+                // validates the chunk CRC while reading and skips the
+                // ancillary parse entirely on a mismatch, so a bad-CRC
+                // text chunk retains nothing — compressed growth peak
+                // only, no entry counted. A truncated chunk (validity
+                // `Unknown`: the CRC cannot even be read) keeps the
+                // full fail-closed retained charge below.
+                let crc_valid = png_chunk_crc_valid(
+                    reader,
+                    start.saturating_add(rel).saturating_add(4),
+                    chunk_len,
+                );
                 let validity = png_text_chunk_validity(
                     reader,
                     start.saturating_add(rel).saturating_add(8),
                     chunk_len,
                     ty,
                 );
+                let validity = if !crc_valid && validity != PngTextValidity::Unknown {
+                    PngTextValidity::Invalid
+                } else {
+                    validity
+                };
                 let extra = if validity == PngTextValidity::Invalid {
                     png_growth_peak(chunk_len)
                 } else {
@@ -752,12 +769,25 @@ fn png_ancillary_retained_bound<R: BufRead + Seek>(
                 // growth peak + the retained Latin-1 `String` (up to
                 // 2 B/byte expanded, doubling-growth peak on the
                 // expanded length) + entry overhead.
+                // CRC gate first (see the zTXt/iTXt arm): a bad-CRC
+                // tEXt is skipped pre-parse by png and retains nothing
+                // (a truncated chunk keeps the fail-closed charge).
+                let crc_valid = png_chunk_crc_valid(
+                    reader,
+                    start.saturating_add(rel).saturating_add(4),
+                    chunk_len,
+                );
                 let validity = png_text_chunk_validity(
                     reader,
                     start.saturating_add(rel).saturating_add(8),
                     chunk_len,
                     ty,
                 );
+                let validity = if !crc_valid && validity != PngTextValidity::Unknown {
+                    PngTextValidity::Invalid
+                } else {
+                    validity
+                };
                 let extra = if validity == PngTextValidity::Invalid {
                     png_growth_peak(chunk_len)
                 } else {
@@ -1714,7 +1744,10 @@ fn webp_prescan<R: BufRead + Seek>(reader: &mut R) -> WebpPrescan {
             top_vp8l.or_else(|| reg_find(b"VP8L").map(|(p, s, _)| (p, s)))
         {
             out.has_vp8l = true;
-            out.vp8l_alpha = vp8x_alpha || vp8l_alpha_at(reader, payload, size);
+            // Extended path: alpha presence is floored by the VP8X flag
+            // ONLY — the VP8L stream's own `alpha_is_used` bit is not
+            // consulted here (it governs the simple path above).
+            out.vp8l_alpha = vp8x_alpha;
             set_meta(reader, &mut out, payload, size, None);
         } else {
             let mut vp8_consumed = false;
@@ -2078,6 +2111,9 @@ fn jpeg_prescan<R: BufRead + Seek>(reader: &mut R, start: u64) -> JpegPrescanInf
         sof_marker: Option<u8>,
         sof_num_components: usize,
         sof_sampling: Vec<(u32, u32)>,
+        // Per-component IDs from the recorded SOF (in SOF order):
+        // SOS scans must name only these IDs, each at most once.
+        sof_component_ids: Vec<u8>,
         orientation: Option<u8>,
         // A malformed or duplicate SOF0/1/2 (zune rejects it): sticky —
         // no dims are recorded from it or any later SOF.
@@ -2276,6 +2312,31 @@ fn jpeg_prescan<R: BufRead + Seek>(reader: &mut R, start: u64) -> JpegPrescanInf
                         && reader.read_exact(&mut ns).is_ok()
                         && (1..=4).contains(&ns[0])
                         && seg_len == 6 + 2 * u64::from(ns[0])
+                        && {
+                            // Every scanned component ID must name a
+                            // SOF component, with no duplicates: zune's
+                            // scan setup indexes its frame components
+                            // by these IDs, so an unknown or repeated
+                            // ID makes the scan (and the dims answered
+                            // from this walk) untrustworthy. Each SOS
+                            // component entry is id(1) + td/ta(1); the
+                            // reader position is restored below either
+                            // way.
+                            let mut seen_ids: Vec<u8> = Vec::new();
+                            let mut ids_ok = true;
+                            for _ in 0..ns[0] {
+                                let mut entry = [0u8; 2];
+                                if reader.read_exact(&mut entry).is_err()
+                                    || !acc.sof_component_ids.contains(&entry[0])
+                                    || seen_ids.contains(&entry[0])
+                                {
+                                    ids_ok = false;
+                                    break;
+                                }
+                                seen_ids.push(entry[0]);
+                            }
+                            ids_ok
+                        }
                 };
                 if !sos_valid {
                     acc.header_rejected = true;
@@ -2409,6 +2470,7 @@ fn jpeg_prescan<R: BufRead + Seek>(reader: &mut R, start: u64) -> JpegPrescanInf
                             }
                             acc.info.scratch_bytes = jpeg_scratch_bytes(width, &sampling);
                             acc.sof_sampling = sampling;
+                            acc.sof_component_ids = comps.chunks_exact(3).map(|c| c[0]).collect();
                             acc.sof_marker = Some(marker);
                             acc.sof_num_components = num_components;
                             acc.info.dims = Some((width, height));
@@ -2897,7 +2959,26 @@ pub fn inspect_display_dimensions_from_reader<R: BufRead + Seek>(
             // Over-limit JPEG with in-limit prescan dims: answer from the
             // prescan alone (EXIF orientation swap included) — the stream
             // is never handed to the decoder, whose constructor would
-            // `read_to_end` the oversized file.
+            // `read_to_end` the oversized file. But the shortcut must not
+            // bypass the retained-peak totals `check_decoder_limits`
+            // would charge for this frame: the output buffer plus the
+            // whole-input read-to-end peak, the APP header-metadata
+            // copies, and the coefficient/scratch buffers retained
+            // through decode. A near-cap progressive frame (or a huge
+            // padded input) whose output alone fits can still bust the
+            // budget on those charges, and must answer `None` here too.
+            let retained_total = u64::from(w)
+                .saturating_mul(u64::from(h))
+                .saturating_mul(bytes_per_pixel)
+                .saturating_add(jpeg_read_to_end_peak(
+                    prescan.input_bytes.min(MAX_DECODE_BYTES),
+                ))
+                .saturating_add(prescan.jpeg_header_metadata_bytes)
+                .saturating_add(prescan.jpeg_coeff_bytes)
+                .saturating_add(prescan.jpeg_scratch_bytes);
+            if retained_total > MAX_DECODE_BYTES {
+                return None;
+            }
             return Some(match jpeg_info.orientation {
                 5 | 6 | 7 | 8 => (h, w),
                 _ => (w, h),
@@ -3610,7 +3691,7 @@ mod tests {
         ];
         jpeg.extend(seg(0xC2, &sof));
         sof.clear();
-        jpeg.extend(seg(0xDA, &[3u8, 0, 0, 0, 0, 0, 0, 0, 0, 0])); // SOS ends the walk
+        jpeg.extend(seg(0xDA, &[3u8, 1, 0, 2, 0, 3, 0, 0, 0, 0])); // SOS ends the walk
         jpeg.extend_from_slice(&[0xFF, 0xD9]);
         let info = jpeg_prescan(&mut Cursor::new(&jpeg), 0);
         assert_eq!(info.dims, Some((800, 800)));
@@ -3650,7 +3731,7 @@ mod tests {
                 8u8, 0x03, 0x20, 0x03, 0x20, 3, 1, 0x22, 0, 2, 0x11, 0, 3, 0x11, 0,
             ],
         ));
-        junky.extend(seg(0xDA, &[3u8, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+        junky.extend(seg(0xDA, &[3u8, 1, 0, 2, 0, 3, 0, 0, 0, 0]));
         let info = jpeg_prescan(&mut Cursor::new(&junky), 0);
         assert_eq!(info.dims, Some((800, 800)));
         assert_eq!(info.coeff_bytes, 15_000 * 128);
@@ -3664,7 +3745,7 @@ mod tests {
                 8u8, 0x03, 0x20, 0x03, 0x20, 3, 1, 0x22, 0, 2, 0x11, 0, 3, 0x11, 0,
             ],
         ));
-        fake.extend(seg(0xDA, &[3u8, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+        fake.extend(seg(0xDA, &[3u8, 1, 0, 2, 0, 3, 0, 0, 0, 0]));
         let info = jpeg_prescan(&mut Cursor::new(&fake), 0);
         assert_eq!(info.dims, Some((800, 800)));
         assert_eq!(info.coeff_bytes, 15_000 * 128);
@@ -3706,10 +3787,10 @@ mod tests {
         // after scan 2, then EOI.
         let mut prog = vec![0xFF, 0xD8];
         prog.extend(sof(0xC2));
-        prog.extend(seg(0xDA, &[1u8, 0, 0, 0, 0, 0]));
+        prog.extend(seg(0xDA, &[1u8, 1, 0, 0, 0, 0]));
         prog.extend_from_slice(&entropy);
         prog.extend(app2_icc(500));
-        prog.extend(seg(0xDA, &[1u8, 0, 0, 0, 0, 0]));
+        prog.extend(seg(0xDA, &[1u8, 1, 0, 0, 0, 0]));
         prog.extend_from_slice(&entropy);
         let mut ext = b"http://ns.adobe.com/xmp/extension/\0".to_vec();
         ext.extend_from_slice(&vec![b'x'; 300]);
@@ -3727,7 +3808,7 @@ mod tests {
         // restart): the inter-scan APP2 is counted too.
         let mut base = vec![0xFF, 0xD8];
         base.extend(sof(0xC0));
-        base.extend(seg(0xDA, &[3u8, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+        base.extend(seg(0xDA, &[3u8, 1, 0, 2, 0, 3, 0, 0, 0, 0]));
         base.extend_from_slice(&entropy);
         base.extend(app2_icc(700));
         base.extend_from_slice(&[0xFF, 0xD9]);

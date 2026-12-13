@@ -998,8 +998,11 @@ globalThis.__WEColor = {
     // character set is disjoint from every variable-width atom's in the
     // same frame (round-29: `a`/`a?`, `\d`/`.?` overlap and stay
     // dangerous) — and adjacent unbounded
-    // quantifiers on the same/overlapping atom — zero-repeat atoms such as
-    // `a{0}` between them do not break adjacency, since they match empty)
+    // quantifiers on the same/overlapping atom — only a mandatory
+    // consuming atom between them breaks adjacency (round-32: zero-width
+    // atoms/groups/assertions, empty groups, zero-repeat `a{0}` and
+    // optional atoms are transparent, so `.*(?:).*b`, `.*(?=a).*b` and
+    // `(a)*(a)*(a)*$` are rejected like `.*.*b`/`a*a*`)
     // before calling native. Unicode-mode braced escapes (`\u{...}`,
     // `\p{...}`) are parsed as single atoms when the pattern carries
     // the u/v flag (read via the captured proto flags getter).
@@ -1033,21 +1036,24 @@ globalThis.__WEColor = {
         } catch { return undefined; }
     })();
     // Single-conversion ToString: converts a value to its primitive string
-    // EXACTLY once (string-hint ToPrimitive for objects, via the captured
-    // String.prototype.valueOf fast path for String objects) and returns
-    // that primitive, so callers measure/use the measured string and never
-    // hand the original object to a native conversion that would run a
-    // stateful getter/toString a second time. Symbols throw the native
-    // ToString TypeError (bare `String(symbol)` would not).
+    // EXACTLY once (string-hint ToPrimitive for objects) and returns that
+    // primitive, so callers measure/use the measured string and never hand
+    // the original object to a native conversion that would run a stateful
+    // getter/toString a second time. Symbols throw the native ToString
+    // TypeError (bare `String(symbol)` would not).
+    // Round-32: the conversion order is spec string-hint ToPrimitive —
+    // `Symbol.toPrimitive('string')` first (Date objects reach it too,
+    // and Date's own @@toPrimitive applies the string hint), then
+    // OrdinaryToPrimitive with the string hint (`toString`, then
+    // `valueOf`). The previous unconditional String.prototype.valueOf
+    // fast path ran BEFORE @@toPrimitive for every object, so a String
+    // object's own @@toPrimitive shadow was silently bypassed and its
+    // underlying string measured instead of the string-hint result.
     const __reToStringOnce = (v) => {
         const tv = typeof v;
         if (tv === 'string') return v;
         if (tv === 'symbol') throw new TypeError('Cannot convert a Symbol value to a string');
         if (v === null || tv === 'undefined' || tv === 'number' || tv === 'boolean' || tv === 'bigint') return __StringFn(v);
-        try {
-            const prim0 = __callVia(__strProtoValueOf, v, []);
-            if (typeof prim0 === 'string') return prim0;
-        } catch {}
         const exotic = v[__symToPrimitive];
         let prim;
         let foundPrim = false;
@@ -1070,7 +1076,7 @@ globalThis.__WEColor = {
         return __StringFn(prim);
     };
     const __reCheckCatastrophic = (src, unicode, icase, dotAll) => {
-        const stack = [{ unb: false, nested: false, alt: false, varWidth: false, fixed: false, assert: false, fixedToks: [], varToks: [], dotAll: dotAll === true, consume: { neg: false, ranges: [] } }];
+        const stack = [{ unb: false, nested: false, alt: false, varWidth: false, fixed: false, assert: false, fixedToks: [], varToks: [], dotAll: dotAll === true, consume: { neg: false, ranges: [] }, prevQuant: null, branchMin: false, altMin: true }];
         const top = () => stack[stack.length - 1];
         const isHexDigit = (c) => (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
         // Round-31 #1: decoded codepoint for a decimal escape the
@@ -1128,6 +1134,26 @@ globalThis.__WEColor = {
                 return !(c === 'b' || c === 'B' || c === 'k');
             }
             return tok !== '.' && tok !== '^' && tok !== '$';
+        };
+        // Round-32: mandatory-consuming simple atom — an unquantified (or
+        // min>=1-quantified) occurrence always consumes at least one unit.
+        // Unlike `isFixedTok` this includes `.` and classes; it excludes
+        // zero-width anchors/assertions (`^`, `$`, `\b`, `\B`), u-mode
+        // named backreferences (`\k<name>`, which may match empty), and
+        // genuine backreferences (a capture may be empty/unmatched, so
+        // they are not guaranteed to consume — conservative: adjacent
+        // stars across one stay adjacent). `rxDigitCode` distinguishes
+        // plain-char decimal escapes from backreferences (see above).
+        const isMandatoryTok = (tok) => {
+            if (!tok || tok === '^' || tok === '$') return false;
+            if (tok[0] === '\\') {
+                const c = tok[1];
+                if (c === 'b' || c === 'B') return false;
+                if (c === 'k' && unicode) return false;
+                if (c >= '0' && c <= '9') return rxDigitCode !== null;
+                return true;
+            }
+            return true;
         };
         // Round-29: character sets for the fixed-delimiter exemption.
         // A set is `{neg:false, ranges}` (finite union of inclusive
@@ -1502,7 +1528,6 @@ globalThis.__WEColor = {
             }
             return false;
         };
-        let prevQuant = null;
         let i = 0;
         const parseQuantAt = (pos) => {
             const c = src[pos];
@@ -1513,9 +1538,9 @@ globalThis.__WEColor = {
             // inner one: the outer repeat can partition the subject
             // between the inner widths exponentially many ways,
             // regardless of the inner upper bound.
-            if (c === '*') return { end: pos + 1, unbounded: true, repeats: true, variable: true };
-            if (c === '+') return { end: pos + 1, unbounded: true, repeats: true, variable: true };
-            if (c === '?') return { end: pos + 1, unbounded: false, repeats: false, variable: true };
+            if (c === '*') return { end: pos + 1, unbounded: true, repeats: true, variable: true, min: 0 };
+            if (c === '+') return { end: pos + 1, unbounded: true, repeats: true, variable: true, min: 1 };
+            if (c === '?') return { end: pos + 1, unbounded: false, repeats: false, variable: true, min: 0 };
             if (c !== '{') return null;
             let j = pos + 1;
             let minV = 0, minDigits = 0;
@@ -1525,7 +1550,7 @@ globalThis.__WEColor = {
                 j++;
             }
             if (minDigits === 0) return null;
-            if (src[j] === '}') return { end: j + 1, unbounded: false, repeats: minV > 1, zero: minV === 0, variable: false };
+            if (src[j] === '}') return { end: j + 1, unbounded: false, repeats: minV > 1, zero: minV === 0, variable: false, min: minV };
             if (src[j] !== ',') return null;
             j++;
             let maxV = 0, maxDigits = 0;
@@ -1535,18 +1560,20 @@ globalThis.__WEColor = {
                 j++;
             }
             if (src[j] !== '}') return null;
-            if (maxDigits === 0) return { end: j + 1, unbounded: true, repeats: true, variable: true };
-            return { end: j + 1, unbounded: false, repeats: maxV !== 1, zero: minV === 0 && maxV === 0, variable: minV !== maxV };
+            if (maxDigits === 0) return { end: j + 1, unbounded: true, repeats: true, variable: true, min: minV };
+            return { end: j + 1, unbounded: false, repeats: maxV !== 1, zero: minV === 0 && maxV === 0, variable: minV !== maxV, min: minV };
         };
         const afterAtom = (tok, group) => {
             const q = parseQuantAt(i);
             let hasQ = false, unb = false, rep = false, zero = false, variable = false;
+            let qMin = null;
             if (q) {
                 hasQ = true;
                 unb = q.unbounded;
                 rep = q.repeats;
                 zero = q.zero === true;
                 variable = q.variable === true;
+                qMin = typeof q.min === 'number' ? q.min : 0;
                 i = q.end;
                 if (src[i] === '?') i++;
             }
@@ -1563,13 +1590,33 @@ globalThis.__WEColor = {
                     for (const fs of group.fixedToks) top().fixedToks.push(fs);
                 } else top().fixedToks.push(atomSet);
             };
+            // Round-32 adjacency: an atom occurrence is mandatory-consuming
+            // when its base always consumes (a consuming simple token, or
+            // a group whose every path consumes — `group.minConsuming`)
+            // and its quantifier (if any) has min >= 1. Only such an atom
+            // RESETS the frame's `prevQuant`; zero-width atoms, assertions,
+            // empty/zero-width groups, zero repeats (`a{0}`) and optional
+            // atoms (`a?`, `a{0,2}`) are transparent and preserve it, so
+            // `.*(?:).*b` / `.*(?=a).*b` stay adjacent. A starred
+            // group atom participates in adjacency exactly like a simple
+            // atom (previously group atoms skipped the check, so
+            // `(a)*(a)*(a)*$` slipped past): two starred groups are
+            // adjacent (both carry the `(group)` token), and a starred
+            // group next to a simple starred atom is adjacent when their
+            // consumable sets overlap (or either side is `.`/same token).
+            // `prevQuant` lives on the frame, so atoms inside a group
+            // never clobber the enclosing frame's tracking.
+            const baseMandatory = group ? group.minConsuming === true : isMandatoryTok(tok);
+            const effectiveMandatory = baseMandatory && (!hasQ || qMin >= 1);
+            const canConsume = atomSet.neg || atomSet.ranges.length !== 0;
             if (hasQ) {
-                if (group) {
-                    if ((unb || rep) && (group.dangerous || group.alt)) {
-                        throw new RangeError('RegExp pattern too catastrophic');
-                    }
-                } else if (unb && prevQuant !== null && prevQuant.depth === stack.length
-                    && (prevQuant.tok === tok || prevQuant.tok === '.' || tok === '.')) {
+                if (group && (unb || rep) && (group.dangerous || group.alt)) {
+                    throw new RangeError('RegExp pattern too catastrophic');
+                }
+                const prevQ = top().prevQuant;
+                if (unb && canConsume && prevQ !== null && prevQ.depth === stack.length
+                    && (prevQ.tok === tok || prevQ.tok === '.' || tok === '.'
+                        || ((prevQ.isGroup || group) && __rxSetsOverlap(prevQ.set, atomSet)))) {
                     throw new RangeError('RegExp pattern too catastrophic');
                 }
                 // Record a variable-width quantifier on the ENCLOSING
@@ -1599,16 +1646,23 @@ globalThis.__WEColor = {
                 if (fixedAtom && !unb && !variable && !zero) markFixed();
                 if (unb) {
                     top().unb = true;
-                    prevQuant = { tok: group ? '(group)' : tok, depth: stack.length };
-                } else if (!zero) prevQuant = null;
-                // A zero-repeat atom (`a{0}` / `a{0,0}`) matches empty only:
-                // it must NOT reset adjacency tracking, or `.*a{0}.*…`
-                // would slip past the adjacent-unbounded check and hang in
-                // native backtracking on a mismatch subject.
+                    // Only a consuming unbounded atom becomes the tracked
+                    // previous quantifier; a starred empty/assertion atom
+                    // is transparent and preserves it (round-32).
+                    if (canConsume) top().prevQuant = { tok: group ? '(group)' : tok, depth: stack.length, set: atomSet, isGroup: !!group };
+                } else if (effectiveMandatory) top().prevQuant = null;
+                // Otherwise (zero-repeat `a{0}`, optional `a?`/`a{0,2}`,
+                // zero-width bounded atom) the atom may match empty, so it
+                // must NOT reset adjacency tracking — `.*a{0}.*…` and
+                // `.*a?.*…` would otherwise slip past the check.
             } else {
                 if (fixedAtom) markFixed();
-                prevQuant = null;
+                if (effectiveMandatory) top().prevQuant = null;
+                // Unquantified zero-width/backreference/assertion/empty
+                // atoms are transparent (round-32); only a mandatory
+                // consuming atom resets (above).
             }
+            if (effectiveMandatory) top().branchMin = true;
         };
         while (i < src.length) {
             const ch = src[i];
@@ -1787,13 +1841,17 @@ globalThis.__WEColor = {
                     } else j = k + 1;
                 }
                 if (j > src.length) j = src.length;
-                stack.push({ unb: false, nested: false, alt: false, varWidth: false, fixed: false, assert: isAssert, fixedToks: [], varToks: [], dotAll: frameDotAll, consume: { neg: false, ranges: [] } });
-                prevQuant = null;
+                stack.push({ unb: false, nested: false, alt: false, varWidth: false, fixed: false, assert: isAssert, fixedToks: [], varToks: [], dotAll: frameDotAll, consume: { neg: false, ranges: [] }, prevQuant: null, branchMin: false, altMin: true });
+                // Round-32: entering a group does NOT reset the enclosing
+                // frame's `prevQuant` (it now lives on that frame); atoms
+                // inside the group track adjacency in the new frame only.
+                // Whether the group as a whole breaks adjacency is decided
+                // by `afterAtom` at `)` from `group.minConsuming`.
                 i = j;
             } else if (ch === ')') {
                 i++;
                 if (stack.length <= 1) {
-                    prevQuant = null;
+                    top().prevQuant = null;
                     continue;
                 }
                 const fr = stack.pop();
@@ -1820,6 +1878,15 @@ globalThis.__WEColor = {
                     fixed: fr.fixed && !fr.assert && !fr.alt,
                     fixedToks: (fr.fixed && !fr.assert && !fr.alt) ? fr.fixedToks : [],
                     set: fr.assert ? { neg: false, ranges: [] } : fr.consume,
+                    // Round-32: every path through the body consumes at
+                    // least one unit (sequence OR over atoms, AND over
+                    // alternation branches folded at `|`; assertions
+                    // consume nothing in the parent). An unquantified (or
+                    // min>=1-quantified) such group is a mandatory
+                    // consuming separator for adjacency; empty, assertion
+                    // and zero-width groups are transparent.
+                    minConsuming: fr.assert ? false : (fr.altMin && fr.branchMin),
+                    assert: fr.assert,
                 };
                 top().nested = top().nested || fr.unb || fr.nested;
                 top().varWidth = top().varWidth || fr.varWidth;
@@ -1830,7 +1897,9 @@ globalThis.__WEColor = {
             } else if (ch === '|') {
                 top().alt = true;
                 i++;
-                prevQuant = null;
+                top().prevQuant = null;
+                top().altMin = top().altMin && top().branchMin;
+                top().branchMin = false;
             } else if (ch === '*' || ch === '+' || ch === '?' || ch === '{') {
                 // Round-30 #7: in non-u mode a `{` with no atom to quantify
                 // (or left over after an atom because it is not valid
@@ -1845,7 +1914,7 @@ globalThis.__WEColor = {
                     afterAtom('{', null);
                 } else {
                     i++;
-                    prevQuant = null;
+                    top().prevQuant = null;
                 }
             } else {
                 // Round-30 #3: in u-mode a raw high-surrogate literal
@@ -1864,6 +1933,15 @@ globalThis.__WEColor = {
             }
         }
     };
+    // Captured at prelude time (before any script can replace the bare
+    // globals) for the @@split/@@matchAll species guard below: the
+    // intrinsic Object/RegExp constructors, `Symbol.species`, and a holder
+    // for the wrapper constructor defined further down (assigned there,
+    // before any script runs).
+    const __reObjectCtorCap = Object;
+    const __reOrigCtorCap = RegExp;
+    const __reSymSpeciesCap = Symbol.species;
+    const __reWrapperHolder = { ctor: undefined };
     const __reGuard = (self, subject) => {
         // Descriptor-safe proto-source read via the captured getter:
         // an own shadowed `source` accessor/data property on the instance
@@ -1910,9 +1988,10 @@ globalThis.__WEColor = {
             // once, so an overlong/catastrophic first-read pattern is
             // rejected here instead of sailing past every cap. Conversion
             // failures are left for the native call to raise. (`@@split`/
-            // `@@matchAll` on such a fake additionally route the native
-            // source read through the wrapped constructor below, which
-            // measures that read before compiling; the remaining fake-`this`
+            // `@@matchAll` on such a fake additionally go through
+            // `__reGuardSpecies` below, which re-reads `source` at the
+            // species-construction point and routes the native read
+            // through the wrapped constructor; the remaining fake-`this`
             // methods throw on the missing internal matcher before any
             // pattern executes.)
             let fakeSrc = undefined;
@@ -1937,6 +2016,75 @@ globalThis.__WEColor = {
         }
         return subj;
     };
+    // Round-32 #2: @@split/@@matchAll on a fake `this` re-read `source`
+    // when native constructs the splitter/matcher via species — long
+    // after `__reGuard` measured the FIRST read above. For a plain-object
+    // fake (`constructor === Object`, no `@@species`) QuickJS falls back
+    // to the intrinsic RegExp constructor there, bypassing the wrapper's
+    // 2048-char cap entirely, so a flipping source getter (small on the
+    // guard read, huge on the species read) fed an unmeasured pattern to
+    // native compile on every call. Returns `[subject, nativeThis]`:
+    // genuine RegExps (stable internal source, already checked by
+    // `__reGuard`) and fakes whose species already resolves to the
+    // wrapper (or a script custom constructor, whose construction is
+    // ordinary interruptible JS) pass through untouched. When species
+    // resolves to the intrinsic RegExp (including the `constructor ===
+    // undefined` default) or to Object, the SECOND source read is
+    // cap/catastrophic-checked here and the wrapper is forced as the
+    // fake's `constructor`, so native species construction — whenever
+    // it re-reads — goes through the wrapped constructor's cap. If the
+    // fake cannot be pinned (frozen/non-configurable), a genuine RegExp
+    // built from the second-read source/flags is substituted as `this`
+    // so native never re-reads the fake at all.
+    const __reGuardSpecies = (self, subject) => {
+        const subj = __reGuard(self, subject);
+        if (self === null || (typeof self !== 'object' && typeof self !== 'function')) return [subj, self];
+        if (__reSourceGet) {
+            try { if (typeof __callVia(__reSourceGet, self, []) === 'string') return [subj, self]; } catch {}
+        }
+        const wrapperCtor = __reWrapperHolder.ctor;
+        if (!wrapperCtor) return [subj, self];
+        let ctor;
+        try { ctor = self.constructor; } catch { return [subj, self]; }
+        let effective;
+        if (ctor === undefined) {
+            effective = __reOrigCtorCap;
+        } else {
+            if (ctor === null || (typeof ctor !== 'object' && typeof ctor !== 'function')) return [subj, self];
+            let species;
+            try { species = ctor[__reSymSpeciesCap]; } catch { return [subj, self]; }
+            effective = species === undefined ? ctor : species;
+        }
+        if (effective === wrapperCtor) return [subj, self];
+        if (effective !== __reOrigCtorCap && effective !== __reObjectCtorCap) return [subj, self];
+        let secondSrc;
+        try { secondSrc = __reToStringOnce(self.source); } catch { return [subj, self]; }
+        if (typeof secondSrc !== 'string') return [subj, self];
+        if (secondSrc.length > MAX_REGEXP_PATTERN_CHARS) throw new RangeError('RegExp pattern too large');
+        if (typeof subj === 'string' && subj.length > MAX_REGEXP_INPUT_CHARS) throw new RangeError('RegExp input too large');
+        let secondFlags = undefined;
+        let flagsOk = true;
+        let sUnicode = false, sIcase = false, sDotAll = false;
+        try {
+            const rawFlags = self.flags;
+            if (rawFlags !== undefined && rawFlags !== null) {
+                secondFlags = __reToStringOnce(rawFlags);
+                if (typeof secondFlags === 'string') {
+                    if (secondFlags.indexOf('u') !== -1 || secondFlags.indexOf('v') !== -1) sUnicode = true;
+                    if (secondFlags.indexOf('i') !== -1) sIcase = true;
+                    if (secondFlags.indexOf('s') !== -1) sDotAll = true;
+                }
+            }
+        } catch { flagsOk = false; }
+        __reCheckCatastrophic(secondSrc, sUnicode, sIcase, sDotAll);
+        try {
+            __objDefineProperty(self, 'constructor', { value: wrapperCtor, writable: true, configurable: true, enumerable: false });
+            return [subj, self];
+        } catch {}
+        if (!flagsOk) return [subj, self];
+        const genuine = __reflectConstruct(wrapperCtor, [secondSrc, secondFlags], wrapperCtor);
+        return [subj, genuine];
+    };
     const __reProto = RegExp.prototype;
     const __origReExec = __reProto.exec, __origReTest = __reProto.test;
     __objDefineProperty(__reProto, 'exec', {
@@ -1956,9 +2104,17 @@ globalThis.__WEColor = {
     ];
     for (const [sym, orig, nargs] of __reSymWraps) {
         if (typeof orig !== 'function') continue;
-        const wrapper = nargs === 2
-            ? function (a, b) { return __callVia(orig, this, [__reGuard(this, a), b]); }
-            : function (a) { return __callVia(orig, this, [__reGuard(this, a)]); };
+        const speciesSym = sym === Symbol.split || sym === Symbol.matchAll;
+        let wrapper;
+        if (nargs === 2) {
+            wrapper = speciesSym
+                ? function (a, b) { const g = __reGuardSpecies(this, a); return __callVia(orig, g[1], [g[0], b]); }
+                : function (a, b) { return __callVia(orig, this, [__reGuard(this, a), b]); };
+        } else {
+            wrapper = speciesSym
+                ? function (a) { const g = __reGuardSpecies(this, a); return __callVia(orig, g[1], [g[0]]); }
+                : function (a) { return __callVia(orig, this, [__reGuard(this, a)]); };
+        }
         __objDefineProperty(__reProto, sym, { value: wrapper, writable: true, configurable: true, enumerable: false });
     }
     // Bounded RegExp CONSTRUCTION (round-23 slice-79 #7): the pattern
@@ -2053,11 +2209,10 @@ globalThis.__WEColor = {
                 if (flags === undefined) patternFlags = __reToStringOnce(pattern.flags);
                 return { src: srcStr, pat: srcStr, patternFlags, isRe: false, symbolPattern: false };
             }
-            // Generic object (String objects included, via the captured
-            // valueOf fast path in `__reToStringOnce`): string-hint
-            // conversion exactly once; no primitive produced throws the
-            // conversion TypeError HERE rather than delegating the
-            // original object to a native second conversion.
+            // Generic object (String objects included): string-hint
+            // conversion exactly once (`__reToStringOnce`); no primitive
+            // produced throws the conversion TypeError HERE rather than
+            // delegating the original object to a native second conversion.
             const srcStr = __reToStringOnce(pattern);
             return { src: srcStr, pat: srcStr, patternFlags: undefined, isRe: false, symbolPattern: false };
         }
@@ -2096,6 +2251,7 @@ globalThis.__WEColor = {
         else flagsArg = __reToStringOnce(flags);
         return __reflectConstruct(__origReCtor, [measured.pat, flagsArg], nt);
     };
+    __reWrapperHolder.ctor = __RegExpWrapper;
     try { __objDefineProperty(__RegExpWrapper, 'name', { value: 'RegExp' }); } catch {}
     try { __objDefineProperty(__RegExpWrapper, 'length', { value: 2 }); } catch {}
     __objDefineProperty(__RegExpWrapper, 'prototype', {
@@ -5368,17 +5524,26 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         const props = __JSONParse(propsJson);
         const layersObj = getLayersObj();
         const layerVal = isObjectLike(layersObj) ? own(layersObj, layerName) : undefined;
-        const spStore = {};
+        // Round-32: null-prototype store written only via defineProperty
+        // (mirrors the localStorage fix): plain `spStore[name] = v` with
+        // `name === '__proto__'` invoked the inherited setter — an object
+        // value replaced the store's prototype (key lost) and a primitive
+        // value was silently dropped. On a null-prototype object created
+        // through `__objCreate(null)`, `__proto__` is an ordinary own key.
+        const spStore = __objCreate(null);
+        const spSet = (name, value) => {
+            __objDefineProperty(spStore, name, { value, writable: true, enumerable: true, configurable: true });
+        };
         const pick = (o, fallback) => {
             const nm = own(o, 'name');
             return typeof nm === 'string' && __callVia(__ObjectProtoHasOwn, props, [nm]) ? own(props, nm) : fallback;
         };
         const optVal = (o) => own(o, 'value');
         const builder = {
-            addSlider(o) { spStore[own(o, 'name')] = pick(o, optVal(o)); return builder; },
-            addCheckbox(o) { spStore[own(o, 'name')] = pick(o, optVal(o)); return builder; },
-            addColor(o) { spStore[own(o, 'name')] = __makeVecImpl(pick(o, optVal(o))); return builder; },
-            addText(o) { spStore[own(o, 'name')] = pick(o, optVal(o)); return builder; },
+            addSlider(o) { spSet(own(o, 'name'), pick(o, optVal(o))); return builder; },
+            addCheckbox(o) { spSet(own(o, 'name'), pick(o, optVal(o))); return builder; },
+            addColor(o) { spSet(own(o, 'name'), __makeVecImpl(pick(o, optVal(o)))); return builder; },
+            addText(o) { spSet(own(o, 'name'), pick(o, optVal(o))); return builder; },
             addCombo(o) {
                 let fb = optVal(o);
                 if (fb === undefined || fb === null) {
@@ -5387,10 +5552,10 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
                     const fv = isObjectLike(first) ? own(first, 'value') : undefined;
                     fb = fv === undefined || fv === null ? 0 : fv;
                 }
-                spStore[own(o, 'name')] = pick(o, fb);
+                spSet(own(o, 'name'), pick(o, fb));
                 return builder;
             },
-            addFile(o) { spStore[own(o, 'name')] = pick(o, optVal(o)); return builder; },
+            addFile(o) { spSet(own(o, 'name'), pick(o, optVal(o))); return builder; },
             finish() { return spStore; },
         };
         // (Re-)registration clears the slot's timer stop (round-21
@@ -11304,6 +11469,193 @@ export function update(v) { return v; }",
                  ].join('|'); }"#,
         );
         assert_eq!(out, "XRangeError|XRangeError|T|T");
+    }
+
+    #[test]
+    fn regexp_adjacent_unbounded_zero_width_and_group_stars_are_rejected() {
+        // Round-32 #1: adjacency tracking previously reset on every
+        // unquantified atom and at every `(`, and group atoms skipped the
+        // adjacency check entirely, so zero-width separators and starred
+        // groups slipped past: `.*(?:).*b`, `.*(?=a).*b`, `(a)*(a)*(a)*$`
+        // executed adjacent unbounded repeats in native code (O(n^2) on
+        // a 64 KiB subject). Only a mandatory consuming atom between
+        // stars breaks adjacency now. Legit counterparts keep passing:
+        // `(ab?)+$`, a single starred group, starred groups/simple stars
+        // separated by a mandatory `b` (or a mandatory consuming group),
+        // `.*a.*b` with its single-char mandatory separator, and disjoint
+        // adjacent stars (`a*b*`). Rejected cases use tiny subjects so a
+        // guard regression fails fast instead of hanging.
+        let e = engine();
+        let out = run(
+            &e,
+            "r",
+            "L",
+            r#"export function update(v) {
+                 const t = (p, s) => { try { return new RegExp(p).test(s) ? 'T' : 'F'; } catch (err) { return 'X' + err.name; } };
+                 const lit = () => { try { return /(a)*(a)*(a)*$/.test('aaa!') ? 'T' : 'F'; } catch (err) { return 'X' + err.name; } };
+                 return [
+                  t('.*(?:).*b', 'aaa!'),
+                  t('.*(?=a).*b', 'aaa!'),
+                  t('.*(?<=a).*b', 'aaa!'),
+                  t('(a)*(a)*(a)*$', 'aaa!'),
+                  t('(a)*(a)*$', 'aaa!'),
+                  t('(a)*a*$', 'aaa!'),
+                  t('a*(a)*$', 'aaa!'),
+                  t('.*a?.*b', 'aaa!'),
+                  t('.*(?:a{0}).*b', 'aaa!'),
+                  t('.*\\b.*b', 'aaa!'),
+                  t('(a)*(?:)*(b)*$', 'aaa!'),
+                  lit(),
+                  t('(ab?)+$', 'abab'),
+                  t('(a)*b', 'aaab'),
+                  t('(a)*b(a)*$', 'aaabaaa'),
+                  t('(a)*b?', 'aaa'),
+                  t('.*a.*b', 'aaab'),
+                  t('.*a.*b', 'aaa!'),
+                  t('(a)*(?:b)(a)*$', 'aabaa'),
+                  t('.*(.).*b', 'xayb'),
+                  t('a*b*', 'aabbb'),
+                  t('(a)*b*', 'aabbb'),
+                  t('(ab)+$', 'abab'),
+                 ].join('|'); }"#,
+        );
+        assert_eq!(
+            out,
+            "XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|T|T|T|T|T|F|T|T|T|T|T"
+        );
+    }
+
+    #[test]
+    fn regexp_split_matchall_fake_species_rechecks_second_source_read() {
+        // Round-32 #2: @@split/@@matchAll on a fake `this` re-read
+        // `source` at species construction — after the guard measured
+        // the first read. A plain-object fake (constructor=Object, no
+        // @@species) made QuickJS fall back to the intrinsic RegExp
+        // there, bypassing the wrapper's 2048-char cap, so a flipping
+        // getter fed a huge pattern to native compile every call. The
+        // second read is now cap/catastrophic-checked and the wrapper
+        // is forced as the fake's constructor (or a genuine RegExp is
+        // substituted when the fake is frozen). Stable plain fakes
+        // still split/matchAll normally. (Segments 1/3: a plain fake
+        // without @@match is constructed by QuickJS from the fake
+        // itself — ToString gives "[object Object]" — so its third
+        // read never reaches a compile there; the @@match and
+        // RegExp-prototype fakes below do feed `source` to species
+        // construction and their third-read flips are capped by the
+        // forced wrapper.)
+        let e = engine();
+        let out = run(
+            &e,
+            "r",
+            "L",
+            r#"export function update(v) {
+                 const parts = [];
+                 const attempt = (f) => { try { return f(); } catch (err) { return 'X' + err.constructor.name; } };
+                 parts.push(attempt(() => JSON.stringify(RegExp.prototype[Symbol.split].call({ source: 'a+', flags: '' }, 'aaa'))));
+                 let c = 0;
+                 const flip = { get source() { c++; return c === 1 ? 'a+' : 'b'.repeat(3000); }, flags: '' };
+                 parts.push(attempt(() => JSON.stringify(RegExp.prototype[Symbol.split].call(flip, 'aaa'))));
+                 let c3 = 0;
+                 const flip3 = { get source() { c3++; return c3 <= 2 ? 'a+' : 'b'.repeat(3000); }, flags: '' };
+                 parts.push(attempt(() => JSON.stringify(RegExp.prototype[Symbol.split].call(flip3, 'aaa'))));
+                 parts.push(attempt(() => JSON.stringify(RegExp.prototype[Symbol.split].call(Object.freeze({ source: 'a+', flags: '' }), 'aaa'))));
+                 let cf = 0;
+                 const flipF = Object.freeze({ get source() { cf++; return cf === 1 ? 'a+' : 'b'.repeat(3000); }, flags: '' });
+                 parts.push(attempt(() => JSON.stringify(RegExp.prototype[Symbol.split].call(flipF, 'aaa'))));
+                 let cm = 0;
+                 const flipM = { [Symbol.match]: true, get source() { cm++; return cm === 1 ? 'a+' : 'b'.repeat(3000); }, flags: 'g' };
+                 parts.push(attempt(() => { const it = RegExp.prototype[Symbol.matchAll].call(flipM, 'aaa'); return String([...it].length); }));
+                 let cm3 = 0;
+                 const flipM3 = { [Symbol.match]: true, get source() { cm3++; return cm3 <= 2 ? 'a+' : 'b'.repeat(3000); }, flags: 'g' };
+                 parts.push(attempt(() => { const it = RegExp.prototype[Symbol.matchAll].call(flipM3, 'aaa'); return String([...it].length); }));
+                 parts.push(attempt(() => { const it = RegExp.prototype[Symbol.matchAll].call({ [Symbol.match]: true, source: 'a', flags: 'g' }, 'aaa'); return String([...it].length); }));
+                 let cms = 0;
+                 const flipMSplit = { [Symbol.match]: true, get source() { cms++; return cms <= 2 ? 'a+' : 'b'.repeat(3000); }, flags: '' };
+                 parts.push(attempt(() => JSON.stringify(RegExp.prototype[Symbol.split].call(flipMSplit, 'aaa'))));
+                 let cp = 0;
+                 const protoFake = Object.create(RegExp.prototype);
+                 Object.defineProperty(protoFake, 'constructor', { value: Object, writable: true, configurable: true, enumerable: true });
+                 Object.defineProperty(protoFake, 'source', { get() { cp++; return cp <= 2 ? 'a+' : 'b'.repeat(3000); } });
+                 Object.defineProperty(protoFake, 'flags', { value: '', writable: true, configurable: true, enumerable: true });
+                 parts.push(attempt(() => JSON.stringify(RegExp.prototype[Symbol.split].call(protoFake, 'aaa'))));
+                 parts.push(attempt(() => JSON.stringify(RegExp.prototype[Symbol.split].call({ [Symbol.match]: true, source: 'a+', flags: '' }, 'aaa'))));
+                 return parts.join('|');
+               }"#,
+        );
+        assert_eq!(
+            out,
+            "[\"aaa\"]|XRangeError|[\"aaa\"]|[\"\",\"\"]|XRangeError|XRangeError|XRangeError|3|XRangeError|XRangeError|[\"\",\"\"]"
+        );
+    }
+
+    #[test]
+    fn script_properties_proto_key_is_stored_not_proto_replacing() {
+        // Round-32 #3: the createScriptProperties builder used plain
+        // assignment into `{}`, so a `__proto__` property name invoked
+        // the inherited setter — an object value replaced the store's
+        // prototype (key lost) and a primitive value was dropped. The
+        // store is now null-prototype and written via defineProperty.
+        let e = engine();
+        let out = run(
+            &e,
+            "r",
+            "L",
+            r#"export var scriptProperties = createScriptProperties().addSlider({ name: '__proto__', value: { tag: 7 } }).addText({ name: 'x', value: 'hi' }).finish();
+               export function update(v) {
+                 const p = scriptProperties;
+                 const pv = p.__proto__;
+                 return [String(pv && pv.tag), String(Object.getPrototypeOf(p) === null), String({}.tag), String(p.x), Object.keys(p).join(',')].join('|');
+               }"#,
+        );
+        assert_eq!(out, "7|true|undefined|hi|__proto__,x");
+
+        let e2 = engine();
+        let out2 = run(
+            &e2,
+            "r",
+            "L",
+            r#"export var scriptProperties = createScriptProperties().addSlider({ name: '__proto__', value: 5 }).addCombo({ name: 'y', value: 'z' }).finish();
+               export function update(v) {
+                 const p = scriptProperties;
+                 return [String(p.__proto__), String(p.y), Object.keys(p).join(',')].join('|');
+               }"#,
+        );
+        assert_eq!(out2, "5|z|__proto__,y");
+    }
+
+    #[test]
+    fn regexp_tostring_once_uses_string_hint_to_primitive_order() {
+        // Round-32 #4: `__reToStringOnce` tried String.prototype.valueOf
+        // before string-hint ToPrimitive for every object, bypassing a
+        // String object's own @@toPrimitive. The order is now spec
+        // string-hint ToPrimitive: @@toPrimitive('string') first, then
+        // toString, then valueOf (Date reaches the same path through its
+        // inherited @@toPrimitive).
+        let e = engine();
+        let out = run(
+            &e,
+            "r",
+            "L",
+            r#"export function update(v) {
+                 const parts = [];
+                 let tc = 0, vc = 0;
+                 const ord = { valueOf() { vc++; return 'a+'; }, toString() { tc++; return 'b+'; } };
+                 parts.push(new RegExp(ord).source + '/t' + tc + '/v' + vc);
+                 let ec = 0;
+                 const so = new String('a+');
+                 so[Symbol.toPrimitive] = (h) => { ec++; return h === 'string' ? 'c+' : 'd+'; };
+                 parts.push(new RegExp(so).source + '/ec' + ec);
+                 parts.push(new RegExp(new String('d+')).source);
+                 parts.push(String(new RegExp(new Date(0)).source === String(new Date(0))));
+                 const num = { [Symbol.toPrimitive](h) { return h === 'string' ? 42 : 'x'; } };
+                 parts.push(String(new RegExp(num).source === '42'));
+                 let t2 = 0, v2 = 0;
+                 const fb = { toString() { t2++; return {}; }, valueOf() { v2++; return 'e+'; } };
+                 parts.push(new RegExp(fb).source + '/t' + t2 + '/v' + v2);
+                 return parts.join('|');
+               }"#,
+        );
+        assert_eq!(out, "b+/t1/v0|c+/ec1|d+|true|true|e+/t1/v1");
     }
 
     #[test]

@@ -1301,6 +1301,18 @@ fn hash_open_exe_inner(
             {
                 continue;
             }
+            // Confirm pass: the final companion pass above ran *after*
+            // the exe re-read, so a same-size/mtime-restored exe rewrite
+            // landing during that companion pass would go unseen (the
+            // exe comparison happened before it). Re-read the exe
+            // content hash once more, after the companions, and require
+            // it to equal the first pass — the exe↔companions double
+            // equality is then closed on both sides.
+            let mut confirm_file = open_exe_no_follow(&canon)?;
+            let confirm_hex = sha256_reader(&mut confirm_file)?;
+            if confirm_hex != hex {
+                continue;
+            }
         }
         if allow_memo {
             fingerprint_cache_put(&canon, &cache_key, &fingerprint);
@@ -4111,7 +4123,8 @@ pub(crate) async fn show_photo(
                 rotate_photo_for_locked_monitor(app, photo, monitor_id, draw_new).await
             {
                 tracing::warn!("no photo available for {monitor_id} yet: {err}");
-                if let Some(item) = current_any.filter(|item| Path::new(&item.file_path).exists()) {
+                if let Some(item) = current_any.filter(|item| Path::new(&item.file_path).is_file())
+                {
                     let path = PathBuf::from(&item.file_path);
                     // Same on-screen guard as the main branch above: the failed
                     // rotate left the current photo installed, and decoding +
@@ -4380,6 +4393,12 @@ pub(crate) async fn apply_source(
             if playlist.items.is_empty() {
                 return Err(format!("Playlist '{}' has no items", playlist.name));
             }
+            // Snapshot the items the scan is about to run against: the
+            // post-scan recheck below compares the live row against this
+            // (the `items_json` hash equivalent — `Playlist` has no
+            // revision column), so an edit landing during the scan
+            // cannot be shown/persisted from the stale snapshot.
+            let scanned_items = playlist.items.clone();
             let index = first_playable_playlist_index_async(state, &playlist)
                 .await
                 .ok_or_else(|| {
@@ -4396,11 +4415,23 @@ pub(crate) async fn apply_source(
             // playlist deleted during the scan may already be gone, and
             // showing/persisting from the stale snapshot would resurrect a
             // dangling source. Bail under the caller's apply lock instead;
-            // the delete's own fallback visits this monitor next.
+            // the delete's own fallback visits this monitor next. An
+            // *edit* during the scan is likewise not safe to show from
+            // the stale snapshot (the chosen index may now name a
+            // different item): when the live items differ from the
+            // scan-start snapshot, bail the same way instead of
+            // persisting/showing the stale choice.
             {
                 let conn = state.db.lock();
-                if db::get_playlist(&conn, playlist_id)?.is_none() {
-                    return Err(format!("Playlist '{playlist_id}' not found"));
+                match db::get_playlist(&conn, playlist_id)? {
+                    None => return Err(format!("Playlist '{playlist_id}' not found")),
+                    Some(current) if current.items != scanned_items => {
+                        return Err(format!(
+                            "Playlist '{playlist_id}' was edited while it was being \
+                             applied; please try again"
+                        ));
+                    }
+                    Some(_) => {}
                 }
             }
             show_playlist_item(

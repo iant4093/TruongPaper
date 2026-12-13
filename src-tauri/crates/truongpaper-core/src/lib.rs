@@ -410,11 +410,15 @@ fn sync_parent_dir(path: &Path) {
 
 /// Whether `path` is a usable SQLite snapshot worth keeping as the migration
 /// backup: a non-empty regular file with the SQLite header magic whose
-/// `PRAGMA quick_check` reports `ok`. A partial/corrupt pre-existing `.bak`
-/// (an interrupted publication from a build without atomic publishing, a
-/// truncated copy, …) must not be trusted by `exists()` alone — it would be
-/// kept forever as the "oldest snapshot" while holding no usable data.
-fn backup_is_valid(path: &Path) -> bool {
+/// `PRAGMA quick_check` reports `ok`, whose `PRAGMA user_version` equals the
+/// expected pre-migration version, and that actually carries user tables.
+/// A partial/corrupt pre-existing `.bak` (an interrupted publication from a
+/// build without atomic publishing, a truncated copy, …) must not be trusted
+/// by `exists()` alone — it would be kept forever as the "oldest snapshot"
+/// while holding no usable data. The version/tables checks stop an intact
+/// but unrelated/empty SQLite file (e.g. a freshly-opened empty database
+/// renamed onto the backup path) from being trusted as the snapshot either.
+fn backup_is_valid(path: &Path, expected_old_version: i64) -> bool {
     use std::io::Read as _;
     // Stat the file type BEFORE opening: opening a FIFO (or other
     // non-regular file placed at the backup path) can block indefinitely,
@@ -456,7 +460,20 @@ fn backup_is_valid(path: &Path) -> bool {
             return false;
         }
     }
-    saw_row
+    if !saw_row {
+        return false;
+    }
+    // The snapshot must be OF the pre-migration database: its stamped
+    // `user_version` must be the version migration is about to upgrade
+    // from, and it must carry user tables (an empty database quick-checks
+    // clean but holds no data worth keeping).
+    let Ok(version) = user_version(&conn) else {
+        return false;
+    };
+    if version != expected_old_version {
+        return false;
+    }
+    matches!(has_user_tables(&conn), Ok(true))
 }
 
 /// Deletes stale migration-backup temp siblings (`<db>.bak-v<N>.tmp-<pid>`)
@@ -517,7 +534,7 @@ fn backup_before_migration(
     let mut backup_name = name.to_os_string();
     backup_name.push(format!(".bak-v{old_version}"));
     let backup = db_path.with_file_name(backup_name);
-    if backup.exists() && backup_is_valid(&backup) {
+    if backup.exists() && backup_is_valid(&backup, old_version) {
         return Ok(()); // Keep the first (oldest) valid snapshot.
     }
     // No complete snapshot yet: fold the WAL into the main file so a plain
@@ -571,7 +588,7 @@ fn backup_before_migration(
     // must never become the kept backup — once published, its stamped
     // `user_version` would suppress re-validation on later opens. Failing
     // here leaves no published backup, so the next open retries the prep.
-    if !backup_is_valid(&tmp) {
+    if !backup_is_valid(&tmp, old_version) {
         tracing::warn!("copied database backup before migration failed validation");
         let _ = std::fs::remove_file(&tmp);
         return Err(rusqlite::Error::SqliteFailure(
@@ -579,7 +596,7 @@ fn backup_before_migration(
             Some("copied migration backup failed quick_check".to_string()),
         ));
     }
-    if backup.exists() && backup_is_valid(&backup) {
+    if backup.exists() && backup_is_valid(&backup, old_version) {
         let _ = std::fs::remove_file(&tmp);
         return Ok(());
     }
@@ -1100,11 +1117,11 @@ mod tests {
         }
         let backup = path.with_file_name("truongpaper.db.bak-v1");
         std::fs::write(&backup, b"garbage, not sqlite").unwrap();
-        assert!(!backup_is_valid(&backup));
+        assert!(!backup_is_valid(&backup, 1));
         let conn = open_and_initialize_db(&path).unwrap();
         assert_eq!(user_version(&conn).unwrap(), SCHEMA_VERSION);
         assert!(
-            backup_is_valid(&backup),
+            backup_is_valid(&backup, 1),
             "invalid backup replaced via temp+rename"
         );
         let old = Connection::open(&backup).unwrap();
@@ -1132,7 +1149,8 @@ mod tests {
             let kept = Connection::open(&backup).unwrap();
             kept.execute_batch(
                 "CREATE TABLE marker (x TEXT);
-                 INSERT INTO marker VALUES ('kept');",
+                 INSERT INTO marker VALUES ('kept');
+                 PRAGMA user_version = 1;",
             )
             .unwrap();
         }

@@ -2,10 +2,34 @@
 // tests/photoCaption.test.tsx — photo caption on every display or per display (Photography).
 import { useState } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
-import { CaptionControls } from '../src/components/views/PhotosApiView';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+
+// Round-32 #42: a stateful settings backend so CaptionControls can be
+// driven through the REAL PhotosApiView host (its onChange is the view's
+// gated saveSettings → store updateSettings, which verifies via
+// settings_get). settings_update merges into backendSettings;
+// settings_get returns it — a null-returning mock would publish null
+// settings back over the store and mask every landing below.
+let backendSettings: Record<string, unknown> = {};
+const invokeMock = vi.fn(async (cmd: string, args?: { settings?: Record<string, unknown> }) => {
+  if (cmd === 'settings_update') { backendSettings = { ...backendSettings, ...(args?.settings ?? {}) }; return null; }
+  if (cmd === 'settings_get') return structuredClone(backendSettings);
+  if (cmd === 'photo_list_albums') return [];
+  return null;
+});
+vi.mock('@tauri-apps/api/core', () => ({
+  invoke: (cmd: string, args?: unknown) => invokeMock(cmd, args as never),
+  convertFileSrc: (p: string) => p,
+}));
+
+import { CaptionControls, PhotosApiView } from '../src/components/views/PhotosApiView';
 import { ALL_DISPLAYS, captionFor, captionPatch, followDefaultCaptionPatch, hasOwnCaption } from '../src/lib/photoCaption';
+import { useAppStore } from '../src/store/useAppStore';
+import { useFeedback } from '../src/store/feedback';
+import { setSettingsBusy } from '../src/components/settingsBusy';
 import type { AppSettings, MonitorInfo } from '../src/types/ipc';
+
+const initialAppState = useAppStore.getState();
 
 afterEach(cleanup);
 
@@ -447,5 +471,90 @@ describe('CaptionControls', () => {
     render(<CaptionControls settings={s} monitors={[two[0], two[1], monitor('C', 'Third')]} onChange={vi.fn()} />);
     expect(screen.getByText('Right, Third have their own caption.')).toBeTruthy();
     expect(screen.queryByText(/has its own caption\./)).toBeNull();
+  });
+
+  it('round-32 #42: CaptionControls through the REAL PhotosApiView host — toggle/reset LAND in store+backend, backup gate blocks both', async () => {
+    // The legs above drive CaptionControls with a vi.fn()/local-state
+    // onChange: they cannot see the host wiring (PhotosApiView's
+    // runPhotoAction → gated saveSettings → updateSettings) break. Here
+    // the controls render inside the real view over the real store.
+    const seed = settings({ photoCaptionByMonitor: { B: { time: false, album: true, exif: false } } });
+    backendSettings = structuredClone(seed) as unknown as Record<string, unknown>;
+    invokeMock.mockClear();
+    useAppStore.setState({
+      settings: structuredClone(seed),
+      monitors: two,
+      photoStatus: null,
+      savedAlbums: [],
+    });
+    useFeedback.setState({ toasts: [], confirm: null });
+    const settingsUpdates = () => invokeMock.mock.calls.filter(([cmd]) => cmd === 'settings_update').length;
+    const backendSaved = async () => (await invokeMock('settings_get')) as {
+      photoShowAlbum?: boolean; photoShowExif?: boolean;
+      photoCaptionByMonitor?: Record<string, { time: boolean; album: boolean; exif: boolean }>;
+    };
+    try {
+      render(<PhotosApiView />);
+      const albumBox = () => screen.getByRole('checkbox', { name: 'Album name' }) as HTMLInputElement;
+      const timeBox = () => screen.getByRole('checkbox', { name: 'Time and date' }) as HTMLInputElement;
+      // All-displays scope defaults from the seed (time on, album off).
+      expect(timeBox().checked).toBe(true);
+      expect(albumBox().checked).toBe(false);
+
+      // BACKUP GATE: a toggle attempt is refused (error toast, ZERO
+      // settings_update invokes, store + checkbox unchanged).
+      await act(async () => { setSettingsBusy({ backupAction: 'import' }); });
+      const updatesBeforeGate = settingsUpdates();
+      await act(async () => { fireEvent.click(albumBox()); });
+      await waitFor(() => expect(useFeedback.getState().toasts.some((t) =>
+        t.tone === 'error' && t.message.includes('A backup is being restored'))).toBe(true));
+      expect(useAppStore.getState().settings!.photoShowAlbum).toBe(false);
+      expect(albumBox().checked).toBe(false);
+      expect(settingsUpdates()).toBe(updatesBeforeGate);
+
+      // BACKUP GATE also blocks the per-display RESET: Right's override
+      // survives, button stays, still zero writes.
+      await act(async () => { fireEvent.click(screen.getByRole('combobox', { name: 'Caption display' })); });
+      await act(async () => { fireEvent.click(screen.getByRole('option', { name: 'Right' })); });
+      expect(timeBox().checked).toBe(false); // B's override drives the scope
+      await act(async () => { useFeedback.setState({ toasts: [] }); });
+      const resetBtn = screen.getByRole('button', { name: 'Use All displays setting' });
+      await act(async () => { fireEvent.click(resetBtn); });
+      await waitFor(() => expect(useFeedback.getState().toasts.some((t) =>
+        t.tone === 'error' && t.message.includes('A backup is being restored'))).toBe(true));
+      expect(useAppStore.getState().settings!.photoCaptionByMonitor).toEqual({ B: { time: false, album: true, exif: false } });
+      expect(screen.getByRole('button', { name: 'Use All displays setting' })).toBeTruthy();
+      expect(settingsUpdates()).toBe(updatesBeforeGate);
+
+      // Gate lifted: a per-display TOGGLE lands in the store AND the
+      // backend (settings_get), and the checkbox re-renders landed.
+      await act(async () => { setSettingsBusy({ backupAction: null }); });
+      await act(async () => { fireEvent.click(timeBox()); });
+      await waitFor(() => expect(useAppStore.getState().settings!.photoCaptionByMonitor?.B.time).toBe(true));
+      await waitFor(async () => expect((await backendSaved()).photoCaptionByMonitor?.B).toEqual({ time: true, album: true, exif: false }));
+      expect(settingsUpdates()).toBeGreaterThan(updatesBeforeGate);
+      expect(timeBox().checked).toBe(true);
+
+      // The RESET now lands too: override cleared in store + backend,
+      // button unmounts.
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Use All displays setting' })); });
+      await waitFor(() => expect(useAppStore.getState().settings!.photoCaptionByMonitor).toEqual({}));
+      await waitFor(async () => expect((await backendSaved()).photoCaptionByMonitor).toEqual({}));
+      expect(screen.queryByRole('button', { name: 'Use All displays setting' })).toBeNull();
+
+      // All-scope toggle through the host lands the DEFAULT patch.
+      await act(async () => { fireEvent.click(screen.getByRole('combobox', { name: 'Caption display' })); });
+      await act(async () => { fireEvent.click(screen.getByRole('option', { name: 'All displays' })); });
+      await act(async () => { fireEvent.click(albumBox()); });
+      await waitFor(() => expect(useAppStore.getState().settings!.photoShowAlbum).toBe(true));
+      await waitFor(async () => expect((await backendSaved()).photoShowAlbum).toBe(true));
+      expect(albumBox().checked).toBe(true);
+    } finally {
+      await act(async () => { setSettingsBusy({ backupAction: null }); });
+      useFeedback.setState({ toasts: [], confirm: null });
+      useAppStore.setState(initialAppState, true);
+      backendSettings = {};
+      invokeMock.mockClear();
+    }
   });
 });

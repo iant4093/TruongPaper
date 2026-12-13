@@ -131,7 +131,21 @@ describe('store', () => {
     await expect(useAppStore.getState().cancelWorkshopDownload('2841928371')).resolves.toBe(true);
     invokeMock.mockResolvedValueOnce(null);
     await expect(useAppStore.getState().cancelWorkshopDownload('2841928371')).resolves.toBe(true);
+    // Round-32: a REJECTED cancel IPC propagates as a rejection (it must
+    // NOT collapse into the found=false return) — the views' .catch legs
+    // key their error toast + cancelling-mark clear off this rejection
+    // (pinned at the UI level in libraryDownloads/workshopBrowser); the
+    // store leg here pins the propagation they rely on. A catch-and-
+    // return-false mutant would pass every resolved-value leg above.
+    invokeMock.mockRejectedValueOnce(new Error('cancel backend down'));
+    await expect(useAppStore.getState().cancelWorkshopDownload('2841928371')).rejects.toThrow('cancel backend down');
+    // …and the next call is unaffected (no wedged single-flight): the
+    // found=false path still resolves false afterwards.
+    invokeMock.mockResolvedValueOnce(false);
+    await expect(useAppStore.getState().cancelWorkshopDownload('2841928371')).resolves.toBe(false);
     expect(invokeMock.mock.calls).toEqual([
+      ['steam_cancel_download', { urlOrId: '2841928371' }],
+      ['steam_cancel_download', { urlOrId: '2841928371' }],
       ['steam_cancel_download', { urlOrId: '2841928371' }],
       ['steam_cancel_download', { urlOrId: '2841928371' }],
       ['steam_cancel_download', { urlOrId: '2841928371' }],

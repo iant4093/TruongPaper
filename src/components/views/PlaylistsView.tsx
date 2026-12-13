@@ -518,11 +518,23 @@ export const PlaylistsView: React.FC<{
     if (JSON.stringify(draft) !== JSON.stringify(draftOriginal)) return true;
     if (!draftStash || draftStash.playlistId !== draftOriginal.playlistId) return false;
     const derivedPhotosExplicit = draftOriginal.items.some((i) => i.kind === 'photo_api_draw') || draftOriginal.mode === 'mixed';
-    const norm = (workshop: Playlist['items'], photos: Playlist['items'], photosExplicit: boolean | undefined) => JSON.stringify({
-      workshop,
-      photos,
-      photosExplicit: photosExplicit ?? derivedPhotosExplicit,
-    });
+    // Normalize a lone synthetic fallback draw out of BOTH sides: going
+    // workshop_only -> mixed inserts one forced draw (no real pick), and
+    // returning mixed -> workshop_only captures that draw into the stash
+    // as photos=[draw] / explicit. That pair is behaviourally identical
+    // to the derived seed ([] / not explicit) — both re-enter mixed with
+    // the same single fallback draw — so it must not read as a stash edit
+    // (spurious discard prompts on a draft that is back to its original).
+    // An explicit-zero stash ([] / explicit) stays distinct from the
+    // normalized lone draw ([] / not explicit).
+    const norm = (workshop: Playlist['items'], photos: Playlist['items'], photosExplicit: boolean | undefined) => {
+      const loneDraw = photos.length === 1 && photos[0].kind === 'photo_api_draw';
+      return JSON.stringify({
+        workshop,
+        photos: loneDraw ? [] : photos,
+        photosExplicit: loneDraw ? false : (photosExplicit ?? derivedPhotosExplicit),
+      });
+    };
     return norm(draftStash.workshop ?? [], draftStash.photos ?? [], draftStash.photosExplicit)
       !== norm(
         draftOriginal.items.filter((i) => i.kind === 'workshop'),
@@ -1396,7 +1408,14 @@ export const PlaylistsView: React.FC<{
             Loading…
           </div>
         )}
-        {loaded && !loadFailed && !playlistsLoaded && !draft && (
+        {/* Soft slice failures too, not just !playlistsLoaded: an albums/
+            presets soft-fail leaves playlistsLoaded true but disables
+            Save/Load to a file (exportImportReady) over empty/stale
+            sections — that needs the same visible alert + retry instead
+            of silently disabled buttons. `loaded && !loadFailed` keeps
+            this disjoint from the loading state and the hard-failure
+            alert above (exportImportReady already subsumes both). */}
+        {loaded && !loadFailed && !exportImportReady && !draft && (
           <div className="view-loading" role="alert">
             Could not load your playlists.
             <button type="button" className="button" style={{ marginLeft: 10 }}

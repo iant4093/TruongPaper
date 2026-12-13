@@ -201,8 +201,10 @@ export function contextMenuItems(
       if (fieldDriftedSinceBuild()) return;
       // Disabled-drift aborts ALL field commands (Copy included — it used
       // to check only Cut, so Copy proceeded from a disabled field).
-      // Inert is disabled-equivalent here too.
-      if (field.disabled || fieldIsInert(field) || (command === 'cut' && field.readOnly)) return;
+      // Inert is disabled-equivalent here too. A type flip to password
+      // behind the menu blocks Cut/Copy too (both are disabled for
+      // password fields at build/refresh time).
+      if (field.disabled || fieldIsInert(field) || field.type === 'password' || (command === 'cut' && field.readOnly)) return;
       field.focus();
       // Intent snapshot at start (same pattern as Paste below): after the
       // clipboard await, a detached field, a focus the user has since
@@ -225,7 +227,7 @@ export function contextMenuItems(
       } catch { selAtStart = null; }
       const intentLost = (): boolean => {
         if (!field.isConnected) return true;
-        if (field.disabled || fieldIsInert(field) || (command === 'cut' && field.readOnly)) return true;
+        if (field.disabled || fieldIsInert(field) || field.type === 'password' || (command === 'cut' && field.readOnly)) return true;
         if (valueAtStart !== null) {
           try { if (field.value !== valueAtStart) return true; } catch { /* unreadable: skip */ }
         }
@@ -594,6 +596,11 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
       try {
         stateBlocked = !field.isConnected || field.disabled || fieldIsInert(field)
           || ((item.label === 'Paste' || item.label === 'Cut') && field.readOnly)
+          // A password flip behind the menu blocks Cut/Copy at verify time
+          // too (refreshMenuForFieldDrift re-disables them, but the item
+          // object being activated is the pre-refresh one and value/
+          // selection drift alone does not count a type flip).
+          || ((item.label === 'Cut' || item.label === 'Copy') && field.type === 'password')
           || (item.label === 'Select all' && !fieldSupportsSelection(field));
       } catch { stateBlocked = true; }
       if (stateBlocked) return;

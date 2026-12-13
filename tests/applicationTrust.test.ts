@@ -25,15 +25,19 @@ type Script = {
   // Round-28 #7: when true, application_set_trusted rejects like the
   // backend's atomic fingerprint-mismatch refusal.
   setTrustedRejects?: boolean;
+  // Round-32: when true, the application_is_trusted READ itself rejects
+  // (backend down) — for the initial-read propagation leg.
+  isTrustedRejects?: boolean;
 };
 
-function scriptBackend({ trusted, fingerprints, setTrustedRejects }: Script) {
+function scriptBackend({ trusted, fingerprints, setTrustedRejects, isTrustedRejects }: Script) {
   let trustedIdx = 0;
   let fpIdx = 0;
   const calls: Array<[string, unknown]> = [];
   invokeMock.mockImplementation(async (cmd: string, args?: unknown) => {
     calls.push([cmd, args]);
     if (cmd === 'application_is_trusted') {
+      if (isTrustedRejects) throw new Error('is_trusted backend down');
       const v = trusted[Math.min(trustedIdx, trusted.length - 1)];
       trustedIdx += 1;
       return v;
@@ -166,6 +170,51 @@ describe('applicationTrust (round-27 #20)', () => {
       'application_set_trusted', 'application_fingerprint',
       'application_is_trusted',
     ]);
+  });
+
+  it('round-32: null-fingerprint shortcut fallthrough with a TRUE final verdict resolves true (write path taken, verdict consumed)', async () => {
+    // Twin of the false-verdict leg above: the shortcut fingerprint read
+    // FAILS (null → currentFingerprint null), so the helper must FALL
+    // THROUGH to the atomic set_trusted write — and with the post-write
+    // fingerprint matching the prompt-time one and the final verdict
+    // TRUE, the whole check resolves true. A fallthrough-to-false mutant
+    // would resolve false here with no write and only 2 trusted reads.
+    const calls = scriptBackend({
+      trusted: [false, true, true],
+      fingerprints: ['fp-reviewed', null, 'fp-reviewed'],
+    });
+    confirmMock.mockResolvedValue(true);
+    await expect(ensureApplicationTrusted(app('workshop:app-nullfp-true'))).resolves.toBe(true);
+    expect(calls.find(([c]) => c === 'application_set_trusted')?.[1]).toEqual({
+      wallpaperId: 'workshop:app-nullfp-true', expectedFingerprint: 'fp-reviewed',
+    });
+    expect(countCmd(calls, 'application_is_trusted')).toBe(3); // final verdict consumed
+    expect(countCmd(calls, 'application_fingerprint')).toBe(3); // prompt, failed shortcut read, post-write re-read
+    expect(calls.map(([c]) => c)).toEqual([
+      'application_is_trusted', 'application_fingerprint',
+      'application_is_trusted', 'application_fingerprint',
+      'application_set_trusted', 'application_fingerprint',
+      'application_is_trusted',
+    ]);
+  });
+
+  it('round-32: an is_trusted INITIAL-read rejection propagates (no prompt, no fingerprint read, no write)', async () => {
+    const calls = scriptBackend({
+      trusted: [false],
+      fingerprints: ['fp-reviewed'],
+      isTrustedRejects: true,
+    });
+    confirmMock.mockResolvedValue(true);
+    // The very first read rejects: ensureApplicationTrusted must reject
+    // with that backend error (callers toast IPC failures) — swallowing
+    // it into a prompt/write or a false verdict would fail here.
+    await expect(ensureApplicationTrusted(app('workshop:app-isreject'))).rejects.toThrow('is_trusted backend down');
+    expect(confirmMock).not.toHaveBeenCalled();
+    expect(countCmd(calls, 'application_is_trusted')).toBe(1);
+    expect(countCmd(calls, 'application_fingerprint')).toBe(0);
+    expect(countCmd(calls, 'application_set_trusted')).toBe(0);
+    // Direct helper propagation too.
+    await expect(isApplicationTrusted('workshop:app-isreject')).rejects.toThrow('is_trusted backend down');
   });
 
   it('round-28 #7: application_set_trusted rejection propagates as failure (backend atomic refusal)', async () => {

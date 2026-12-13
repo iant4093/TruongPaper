@@ -5416,10 +5416,26 @@ impl Drop for PollOnDrop {
     }
 }
 
-/// Sleeps `total` in short slices, returning early on shutdown.
-fn sleep_unless_shutdown(host: &WallpaperHost, total: Duration) {
+/// Sleeps `total` in short slices, returning early on shutdown or on a
+/// platform display change. The display-change poll is the same signal the
+/// render loop consumes each iteration (`DesktopSurfaces::take_changed`):
+/// the supervisor owns the surfaces handle between runs, and a change
+/// consumed here is honored by the fresh `run_renderer` the wake leads
+/// straight into (it re-queries geometries from scratch), so consuming it
+/// loses nothing — while sleeping through a display attach for the rest of
+/// a 30 s backoff (zero-display launch) left the desktop blank long after
+/// a display appeared. Polling also drives the Windows watcher supervision
+/// inside `take_changed` during the backoff.
+fn sleep_unless_shutdown(
+    host: &WallpaperHost,
+    desktop: &mut platform::DesktopSurfaces,
+    total: Duration,
+) {
     let end = Instant::now() + total;
     while !host.is_shutting_down() {
+        if desktop.take_changed() {
+            return;
+        }
         let Some(left) = end.checked_duration_since(Instant::now()) else {
             return;
         };
@@ -5515,7 +5531,7 @@ fn render_main(app: AppHandle, host: Arc<WallpaperHost>, settings: Arc<Mutex<App
             backoff = INITIAL_BACKOFF;
         }
         tracing::info!("retrying the desktop renderer in {backoff:?}");
-        sleep_unless_shutdown(&host, backoff);
+        sleep_unless_shutdown(&host, &mut desktop, backoff);
         backoff = next_backoff(backoff);
     }
     tracing::info!("desktop render thread stopped");
@@ -5579,7 +5595,11 @@ fn run_renderer(
             }
         });
     }
-    let multi_display = targets.len() > 1;
+    // Present-mode class follows the TARGET display count, not the subset
+    // that came up: a 1-of-2 partial survivor must carry the class its
+    // target set implies, or a later partial-retry keep would retain a
+    // surface in the wrong class (see the keep decision in the loop below).
+    let multi_display = geoms.len() > 1;
     let mut monitors: Vec<MonitorRenderer> = Vec::new();
     for target in targets.drain(..) {
         let monitor_id = target.monitor_id.clone();
@@ -5752,10 +5772,16 @@ fn run_renderer(
                 // bypass the added/removed full rebuild when the present mode
                 // class changes with the display count (single-display `Fifo` vs
                 // multi-display `Mailbox`/`Immediate`): a kept surface would keep
-                // the old mode. Keep only when the target count stays in the same
-                // single/multi class as the surfaces already up.
+                // the old mode. The class is judged between the previous TARGET
+                // set (`geoms`) and the new target set (`next`), never against
+                // the surface subset (`surface_geoms`): a 1-of-2 partial
+                // survivor is not single-vs-multi — it was created for the
+                // target class (see the `multi_display` derivations at setup) —
+                // and judging by the subset made every retry recreate the
+                // working display, flashing the system wallpaper each time
+                // instead of retrying only the missing one.
                 let present_mode_class_unchanged =
-                    !present_class_changed && (surface_geoms.len() > 1) == (next.len() > 1);
+                    !present_class_changed && (geoms.len() > 1) == (next.len() > 1);
                 let keep = if present_class_changed {
                     // Recreate every surface in the new present-mode class (the
                     // survivor's content still carries over below when unchanged).
@@ -5853,7 +5879,9 @@ fn run_renderer(
                 } else {
                     desktop.recreate_except(app, instance, &geoms, &keep)
                 };
-                let multi_display = targets.len() + kept.len() > 1;
+                // Target count (`geoms` is already `next` here), not the
+                // recreated-plus-kept subset: same class rule as at setup.
+                let multi_display = geoms.len() > 1;
                 monitors = kept;
                 for target in targets {
                     let monitor_id = target.monitor_id.clone();

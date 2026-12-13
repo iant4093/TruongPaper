@@ -1106,6 +1106,20 @@ mod tests {
     }
 
     #[test]
+    fn round32_salvage_span_trims_bom_ws_bom_tail() {
+        // (26) BOM-ws-BOM trailing tail: the first FEFF trim exposes
+        // whitespace whose trim re-exposes the earlier BOM — the
+        // alternating loop (not a single pass) reaches the value.
+        let src = "{\"a\":123\u{FEFF} \u{FEFF},\"b\":1}";
+        let v = Value::parse_scene_lenient(src).unwrap();
+        assert_eq!(v.get("a").and_then(Value::as_i64), Some(123), "{v:?}");
+        assert_eq!(v.get("b").and_then(Value::as_i64), Some(1));
+        let src = "{\"a\":123 \u{FEFF} \u{FEFF} ,\"b\":1}";
+        let v = Value::parse_scene_lenient(src).unwrap();
+        assert_eq!(v.get("a").and_then(Value::as_i64), Some(123), "{v:?}");
+    }
+
+    #[test]
     fn round30_salvage_span_trims_trailing_bom() {
         // (23) A BOM between a salvaged member's value and its comma is
         // trimmed from the span end (`trim` alone keeps U+FEFF).

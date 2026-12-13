@@ -24,18 +24,28 @@
     observer.observe(document, { childList: true });
   }
   let scheduled = false;
+  // Shared across attempts (round-32): a retry after a throwing rAF
+  // request arms a second fallback timer, and both timers (and any
+  // late frame) must still send exactly once.
+  let sent = false;
+  const sendReady = () => {
+    if (sent) return;
+    sent = true;
+    window.location.href = 'wpe://localhost/__truongpaper_ready__';
+  };
   window.__truongpaper_signal_ready = () => {
     if (scheduled) return;
+    // Fallback FIRST (round-32): a covered desktop may have throttled
+    // animation callbacks, and a throwing `requestAnimationFrame`
+    // must not leave this call with no fallback armed — previously the
+    // latch was set before the rAF call, so the throw skipped the
+    // timer below and blocked every retry behind the latch.
+    setTimeout(sendReady, 200);
+    requestAnimationFrame(() => requestAnimationFrame(sendReady));
+    // Latch only AFTER both requests succeeded (mirrors reveal's
+    // latch-after-success): a throw above propagates with no latch, so
+    // the host's retry re-runs the whole handshake.
     scheduled = true;
-    let sent = false;
-    const send = () => {
-      if (sent) return;
-      sent = true;
-      window.location.href = 'wpe://localhost/__truongpaper_ready__';
-    };
-    requestAnimationFrame(() => requestAnimationFrame(send));
-    // A covered desktop may have throttled animation callbacks.
-    setTimeout(send, 200);
   };
   // Once per document (like `__truongpaper_signal_ready`'s `scheduled`):
   // the host has several reveal paths, and dispatching twice restarted

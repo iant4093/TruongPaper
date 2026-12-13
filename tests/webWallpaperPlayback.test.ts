@@ -2617,6 +2617,52 @@ it('round-31 #21: observer-episode legs — pure source append + post-detection 
   expect(playing.paused).toBe(false); // control replayed
 });
 
+it('round-32 #39: UNPAUSED observer episode — a reinsert+source-swap in the SAME batch does not replay the swapped element', async () => {
+  const p = page();
+  const { win, playing } = p;
+  const observer = p.mutationObservers[0];
+  const fireRecords = (records: unknown[]) => observer.cb(records as never);
+  // Park the element detached-resume style, then thaw while detached so
+  // the reinsertion below happens while UNPAUSED (native playback would
+  // restart inside reattach if the swap leg did not land first).
+  await playing.play();
+  expect(playing.paused).toBe(false);
+  win.__truongpaper_set_paused(true);
+  expect(playing.paused).toBe(true); // host pause recorded the intent
+  playing.isConnected = false;
+  fireRecords([{ target: p.root, removedNodes: [playing], addedNodes: [] }]);
+  win.__truongpaper_set_paused(false);
+  expect(playing.paused).toBe(true); // park kept through thaw (ghost not played)
+  // SAME batch: the reinsert record FIRST, the <source>-swap record
+  // SECOND. The <source> reset legs are scheduled before any
+  // prune/reattach leg of the batch, so the reattach's flush lands the
+  // clear (withdrawing the park) BEFORE it could play the swapped
+  // resource natively. Sequential processing would reattach+play on the
+  // first record and only then clear the (already-playing) intent.
+  const swappedSource = new p.FakeSourceElement();
+  swappedSource.parentNode = playing;
+  playing.isConnected = true;
+  fireRecords([
+    { target: p.root, addedNodes: [playing], removedNodes: [] },
+    { target: playing, addedNodes: [swappedSource], removedNodes: [] },
+  ]);
+  expect(playing.paused).toBe(true); // NOT replayed: same-batch swap withdrew the park first
+  // Control: the identical park flow with a reinsert-ONLY batch (no swap
+  // in it) DOES resume on reinsertion while unpaused — so the leg above
+  // is the swap's doing, not a broken reinsert path.
+  await playing.play();
+  expect(playing.paused).toBe(false);
+  win.__truongpaper_set_paused(true);
+  expect(playing.paused).toBe(true);
+  playing.isConnected = false;
+  fireRecords([{ target: p.root, removedNodes: [playing], addedNodes: [] }]);
+  win.__truongpaper_set_paused(false);
+  expect(playing.paused).toBe(true);
+  playing.isConnected = true;
+  fireRecords([{ target: p.root, addedNodes: [playing], removedNodes: [] }]);
+  expect(playing.paused).toBe(false); // replayed: no swap intervened
+});
+
 it('a dispatched emptied after a DEFERRED (suppressed) play discards that deferred play', async () => {
   const { win, idle, playing } = page();
   win.__truongpaper_set_paused(true);
@@ -5983,6 +6029,37 @@ it('string timer handlers still run via the eval branch in fireTimer', () => {
   p.fireTimerHandle(armed[0]);
   expect(mark).toHaveBeenCalledTimes(1);
   expect(mark).toHaveBeenCalledWith('fired');
+});
+
+it('round-32: INVALID timer handlers (null/object) throw TypeError at the wrapper and create NO timer entry', async () => {
+  const p = page();
+  const { win } = p;
+  const setTimeoutBad = win.setTimeout as unknown as (handler: unknown, delay?: number) => number;
+  const setIntervalBad = win.setInterval as unknown as (handler: unknown, delay?: number) => number;
+  expect(p.timerHandles.size).toBe(0);
+  // Native shape: a handler that is neither callable nor a string throws
+  // TypeError SYNCHRONOUSLY — for both APIs and both invalid shapes. The
+  // preload runs in a vm realm, so its TypeError fails host `instanceof`;
+  // pin by NAME (+ the native message) instead.
+  const thrownName = (fn: () => unknown): string => {
+    try { fn(); } catch (err) { return (err as Error).name; }
+    return '';
+  };
+  expect(thrownName(() => setTimeoutBad(null, 100))).toBe('TypeError');
+  expect(() => setTimeoutBad(null, 100)).toThrow(/Failed to execute 'setTimeout' on 'Window': parameter 1 is not of type 'Function'/);
+  expect(thrownName(() => setTimeoutBad({}, 100))).toBe('TypeError');
+  expect(thrownName(() => setIntervalBad(null, 100))).toBe('TypeError');
+  expect(() => setIntervalBad({}, 100)).toThrow(/Failed to execute 'setInterval' on 'Window': parameter 1 is not of type 'Function'/);
+  // NO entry was created by any rejected call: the native timer registry
+  // is still empty (a wrapper that accepted then no-opped would leave a
+  // dead pendingTimers entry whose interval reschedules forever).
+  expect(p.timerHandles.size).toBe(0);
+  expect(p.latestTimer()).toBeUndefined();
+  // Positive control: a valid function handler still arms exactly one
+  // native timer — so the zero-size pins above are live, not a dead fake.
+  const id = win.setTimeout(() => {}, 100);
+  expect(id).toBeGreaterThan(0);
+  expect(p.timerHandles.size).toBe(1);
 });
 
 it('round-22: a resource reset while DETACHED (host unpaused) withdraws detached-resume and was-playing parks', async () => {

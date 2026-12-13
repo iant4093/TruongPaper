@@ -303,10 +303,16 @@ function explicitReadingOrderOf(el: Element | null): number | null {
   if (inline !== null) {
     if (inline.important) return inline.value;
     // Inline normal loses to a stylesheet !important: a differing valid
-    // computed value wins (read with the same computed-zero-as-unset rule
-    // as the no-inline branch below).
+    // computed value wins — INCLUDING a computed 0. With an inline
+    // declaration present, a differing computed value can only be a
+    // real cascaded rule overriding it (inline normal would otherwise
+    // win over stylesheet normal), so cascaded-zero is explicit here,
+    // unlike the no-inline branch below where a computed 0 is the
+    // indistinguishable default. Returning null for it would keep
+    // walking ancestors and let a wrapper's reading-order misposition
+    // this element's stops.
     const computed = computedIntegerValue(el, 'readingOrder');
-    if (computed !== null && computed !== inline.value) return computed !== 0 ? computed : null;
+    if (computed !== null && computed !== inline.value) return computed;
     return inline.value;
   }
   const parsed = computedIntegerValue(el, 'readingOrder');
@@ -363,9 +369,11 @@ function explicitCssOrderOf(el: Element | null): number | null {
   if (inline !== null) {
     if (inline.important) return inline.value;
     // Inline normal loses to a stylesheet !important: a differing valid
-    // computed value wins (with the computed-zero-as-unset rule below).
+    // computed value wins — INCLUDING a computed 0 (an explicit cascaded
+    // zero when an inline declaration is present; see
+    // explicitReadingOrderOf for why it must not read as unset here).
     const computed = computedIntegerValue(el, 'order');
-    if (computed !== null && computed !== inline.value) return computed !== 0 ? computed : null;
+    if (computed !== null && computed !== inline.value) return computed;
     return inline.value;
   }
   const parsed = computedIntegerValue(el, 'order');

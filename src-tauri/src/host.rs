@@ -9,7 +9,7 @@
 
 use crate::models::{UniversalAdjustments, WallpaperSource};
 use parking_lot::{Condvar, Mutex, RwLock};
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -89,14 +89,6 @@ pub(crate) fn scene_content_revision(roots: &[PathBuf]) -> std::io::Result<u64> 
             .iter()
             .any(|root| path == root || path.starts_with(root))
     };
-    // FIFO queue: roots are walked in caller order, so the first root
-    // (the install dir) claims the entry-cap budget before later roots
-    // (core assets). A LIFO stack seeded `[install, core]` popped core
-    // first, and past the cap the install root was never visited at all
-    // — in-place scene edits stayed invisible (only the root's own
-    // metadata hashed in the capped marker below).
-    let mut pending: VecDeque<(PathBuf, u32)> =
-        roots.iter().map(|root| (root.clone(), 0)).collect();
     let mut visited_dirs = std::collections::HashSet::new();
     let mut visited = 0usize;
     let mut capped = false;
@@ -119,85 +111,33 @@ pub(crate) fn scene_content_revision(roots: &[PathBuf]) -> std::io::Result<u64> 
             }
         }};
     }
-    'walk: while let Some((path, depth)) = pending.pop_front() {
-        visited += 1;
-        if visited > REVISION_MAX_ENTRIES {
-            capped = true;
-            break;
-        }
-        let link_metadata = match std::fs::symlink_metadata(&path) {
-            Ok(metadata) => metadata,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(err) => {
-                // A root-level failure aborts the revision (the caller cannot
-                // apply against a root it cannot even stat). A non-root entry
-                // failing mid-walk (a transient permission/transient error on
-                // one subpath) must not abort the whole revision — like the
-                // tolerated vanishing/broken-link cases above, skip it and
-                // hash an error marker carrying its path so the failure is
-                // still revision-visible.
-                if depth == 0 {
-                    return Err(err);
-                }
-                push_revision_entry!(
-                    PathBuf::from(format!("<revision-error>:{}", path.display())),
-                    0,
-                    None
-                );
-                continue;
-            }
-        };
-        // Resolve symlinks (the path itself or through a symlinked parent) to the
-        // canonical target the OS would open: its identity is hashed below, and a
-        // directory target is traversed. An unresolvable link (broken or looping)
-        // contributes its own link metadata as a plain file instead of failing the
-        // revision (or looping the walk). A directory symlink resolving *outside*
-        // the roots is not traversed (the link itself contributes as a file): the
-        // external tree behind it is never stat-walked.
-        let (resolved, metadata) = if link_metadata.file_type().is_symlink() {
-            match std::fs::canonicalize(&path)
-                .and_then(|canon| std::fs::metadata(&canon).map(|metadata| (canon, metadata)))
-            {
-                Ok((canon, metadata)) => {
-                    if metadata.is_dir() && !within_roots(&canon) {
-                        push_revision_entry!(
-                            path,
-                            link_metadata.len(),
-                            link_metadata.modified().ok()
-                        );
-                        continue;
-                    }
-                    (canon, metadata)
-                }
-                Err(_) => {
-                    push_revision_entry!(path, link_metadata.len(), link_metadata.modified().ok());
-                    continue;
-                }
-            }
-        } else {
-            match std::fs::canonicalize(&path) {
-                Ok(canon) => (canon, link_metadata),
-                Err(_) => (path.clone(), link_metadata),
-            }
-        };
-        if metadata.is_dir() {
-            // Depth rejection comes *before* the visited mark: a directory
-            // first reached at (or beyond) the depth cap must not be marked
-            // visited, or a later shallow path to it would be skipped and
-            // never contribute a revision through the shallow route.
-            if depth >= REVISION_MAX_DEPTH {
+    // Each root is walked COMPLETELY (depth-first, on its own stack) before
+    // the next root starts, in caller order: the first root (the install
+    // dir) claims the entry-cap budget with its whole tree before later
+    // roots (core assets) are visited. A single FIFO queue seeded with both
+    // roots interleaved them by depth — core's depth-1 entries queued ahead
+    // of the install dir's depth-2 entries and claimed the cap, so edits in
+    // install subdirectories went unhashed; a single LIFO stack seeded
+    // `[install, core]` popped core first, with the same effect past the cap.
+    'walk: for root in roots {
+        let mut pending: Vec<(PathBuf, u32)> = vec![(root.clone(), 0)];
+        while let Some((path, depth)) = pending.pop() {
+            visited += 1;
+            if visited > REVISION_MAX_ENTRIES {
                 capped = true;
-                continue;
+                break 'walk;
             }
-            if !visited_dirs.insert(resolved) {
-                continue;
-            }
-            let entries = match std::fs::read_dir(&path) {
-                Ok(entries) => entries,
+            let link_metadata = match std::fs::symlink_metadata(&path) {
+                Ok(metadata) => metadata,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(err) => {
-                    // Root-level read failure aborts (see the metadata case
-                    // above); an unreadable subdir is skipped with an error
-                    // marker instead of aborting the whole revision.
+                    // A root-level failure aborts the revision (the caller cannot
+                    // apply against a root it cannot even stat). A non-root entry
+                    // failing mid-walk (a transient permission/transient error on
+                    // one subpath) must not abort the whole revision — like the
+                    // tolerated vanishing/broken-link cases above, skip it and
+                    // hash an error marker carrying its path so the failure is
+                    // still revision-visible.
                     if depth == 0 {
                         return Err(err);
                     }
@@ -209,42 +149,109 @@ pub(crate) fn scene_content_revision(roots: &[PathBuf]) -> std::io::Result<u64> 
                     continue;
                 }
             };
-            for entry in entries {
-                let entry = match entry {
-                    Ok(entry) => entry,
+            // Resolve symlinks (the path itself or through a symlinked parent) to the
+            // canonical target the OS would open: its identity is hashed below, and a
+            // directory target is traversed. An unresolvable link (broken or looping)
+            // contributes its own link metadata as a plain file instead of failing the
+            // revision (or looping the walk). A directory symlink resolving *outside*
+            // the roots is not traversed (the link itself contributes as a file): the
+            // external tree behind it is never stat-walked.
+            let (resolved, metadata) = if link_metadata.file_type().is_symlink() {
+                match std::fs::canonicalize(&path)
+                    .and_then(|canon| std::fs::metadata(&canon).map(|metadata| (canon, metadata)))
+                {
+                    Ok((canon, metadata)) => {
+                        if metadata.is_dir() && !within_roots(&canon) {
+                            push_revision_entry!(
+                                path,
+                                link_metadata.len(),
+                                link_metadata.modified().ok()
+                            );
+                            continue;
+                        }
+                        (canon, metadata)
+                    }
                     Err(_) => {
-                        // Per-entry enumeration failure: skip the entry and
-                        // hash a marker (keyed by the parent being walked).
-                        // Past the entry cap the marker push refuses: stop
-                        // the whole walk (the capped marker hashes below)
-                        // instead of looping over persistent enumeration
-                        // errors without bound.
-                        if !push_revision_entry!(
+                        push_revision_entry!(
+                            path,
+                            link_metadata.len(),
+                            link_metadata.modified().ok()
+                        );
+                        continue;
+                    }
+                }
+            } else {
+                match std::fs::canonicalize(&path) {
+                    Ok(canon) => (canon, link_metadata),
+                    Err(_) => (path.clone(), link_metadata),
+                }
+            };
+            if metadata.is_dir() {
+                // Depth rejection comes *before* the visited mark: a directory
+                // first reached at (or beyond) the depth cap must not be marked
+                // visited, or a later shallow path to it would be skipped and
+                // never contribute a revision through the shallow route.
+                if depth >= REVISION_MAX_DEPTH {
+                    capped = true;
+                    continue;
+                }
+                if !visited_dirs.insert(resolved) {
+                    continue;
+                }
+                let entries = match std::fs::read_dir(&path) {
+                    Ok(entries) => entries,
+                    Err(err) => {
+                        // Root-level read failure aborts (see the metadata case
+                        // above); an unreadable subdir is skipped with an error
+                        // marker instead of aborting the whole revision.
+                        if depth == 0 {
+                            return Err(err);
+                        }
+                        push_revision_entry!(
                             PathBuf::from(format!("<revision-error>:{}", path.display())),
                             0,
                             None
-                        ) {
-                            break 'walk;
-                        }
+                        );
                         continue;
                     }
                 };
-                // Embedded MP4 extraction creates this runtime cache during the first load.
-                if entry.file_name() != ".cache" {
-                    // Bound the pending queue *during* enumeration: a flat
-                    // directory with more children than the cap must not push
-                    // every child onto `pending` before the pop-side cap check
-                    // ever runs (unbounded `Vec<PathBuf>`). Past the cap, stop
-                    // pushing; the capped marker below still hashes.
-                    if visited + pending.len() >= REVISION_MAX_ENTRIES {
-                        capped = true;
-                        break;
+                for entry in entries {
+                    let entry = match entry {
+                        Ok(entry) => entry,
+                        Err(_) => {
+                            // Per-entry enumeration failure: skip the entry and
+                            // hash a marker (keyed by the parent being walked).
+                            // Past the entry cap the marker push refuses: stop
+                            // the whole walk (the capped marker hashes below)
+                            // instead of looping over persistent enumeration
+                            // errors without bound.
+                            if !push_revision_entry!(
+                                PathBuf::from(format!("<revision-error>:{}", path.display())),
+                                0,
+                                None
+                            ) {
+                                break 'walk;
+                            }
+                            continue;
+                        }
+                    };
+                    // Embedded MP4 extraction creates this runtime cache during the first load.
+                    if entry.file_name() != ".cache" {
+                        // Bound the pending queue *during* enumeration: a flat
+                        // directory with more children than the cap must not push
+                        // every child onto `pending` before the pop-side cap check
+                        // ever runs (unbounded `Vec<PathBuf>`). Past the cap, stop
+                        // pushing; the capped marker below still hashes.
+                        if visited + pending.len() >= REVISION_MAX_ENTRIES {
+                            capped = true;
+                            break;
+                        }
+                        pending.push((entry.path(), depth + 1));
                     }
-                    pending.push_back((entry.path(), depth + 1));
                 }
+            } else {
+                push_revision_entry!(resolved, metadata.len(), metadata.modified().ok());
             }
-        } else {
-            push_revision_entry!(resolved, metadata.len(), metadata.modified().ok());
         }
     }
     if capped {
@@ -3968,6 +3975,11 @@ mod tests {
         std::fs::create_dir_all(&install).unwrap();
         std::fs::create_dir_all(&core).unwrap();
         std::fs::write(install.join("scene.json"), b"{}").unwrap();
+        // Depth-2 install file: a breadth-first walk interleaving both roots
+        // by depth would queue core's depth-1 entries ahead of this file and
+        // claim the cap with them, leaving this edit unhashed.
+        std::fs::create_dir_all(install.join("sub")).unwrap();
+        std::fs::write(install.join("sub").join("nested.txt"), b"nested").unwrap();
         for i in 0..8300 {
             std::fs::write(core.join(format!("f{i:05}.txt")), b"x").unwrap();
         }
@@ -3975,9 +3987,15 @@ mod tests {
         let revision = || scene_content_revision(&roots).unwrap();
         let initial = revision();
         assert_eq!(initial, revision(), "capped multi-root walk is stable");
+        std::fs::write(install.join("sub").join("nested.txt"), b"nested-changed").unwrap();
+        let after_nested = revision();
+        assert_ne!(
+            initial, after_nested,
+            "an install-subdir edit is seen even when a later root saturates the cap"
+        );
         std::fs::write(install.join("scene.json"), b"{\"changed\":true}").unwrap();
         assert_ne!(
-            initial,
+            after_nested,
             revision(),
             "an install-root edit is seen even when a later root saturates the cap"
         );

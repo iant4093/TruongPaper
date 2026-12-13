@@ -1,11 +1,20 @@
 // @vitest-environment jsdom
 // tests/photoSchemeColor.test.tsx — Windows accent color while photos are on the main display.
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 
-const invokeMock = vi.fn(async (cmd: string, _args?: unknown) => (cmd === 'photo_list_albums' ? [] : null));
+// Round-32 #44: stateful settings backend so a pick/apply through the
+// real PhotosApiView host can prove PERSISTENCE (settings_update merges,
+// settings_get reads back) — the null mock would publish null settings
+// over the store on the updateSettings verification read.
+let backendSettings: Record<string, unknown> = {};
+const invokeMock = vi.fn(async (cmd: string, args?: { settings?: Record<string, unknown> }) => {
+  if (cmd === 'settings_update') { backendSettings = { ...backendSettings, ...(args?.settings ?? {}) }; return null; }
+  if (cmd === 'settings_get') return structuredClone(backendSettings);
+  return cmd === 'photo_list_albums' ? [] : null;
+});
 vi.mock('@tauri-apps/api/core', () => ({
-  invoke: (cmd: string, args?: unknown) => invokeMock(cmd, args),
+  invoke: (cmd: string, args?: unknown) => invokeMock(cmd, args as never),
   convertFileSrc: (p: string) => p,
 }));
 
@@ -61,6 +70,55 @@ describe('PhotoSchemeColorControls', () => {
     } finally {
       stubPlatform(originalPlatform);
       useAppStore.setState(initial, true);
+    }
+  });
+
+  it('round-32 #44: pick/apply through the REAL PhotosApiView host PERSISTS to store+backend (mode pick, custom pick, picker apply)', async () => {
+    // The legs below drive PhotoSchemeColorControls with a vi.fn()
+    // onChange — they cannot see the host gate/wiring (isWindowsPlatform
+    // call site → runPhotoAction → gated saveSettings → updateSettings)
+    // break. Here the pick happens in the full view on a Windows stub.
+    const originalPlatform = navigator.platform;
+    const stubPlatform = (value: string) => {
+      Object.defineProperty(navigator, 'platform', { value, configurable: true });
+    };
+    const initial = useAppStore.getState();
+    const seed = settings({ photoSchemeColor: '' });
+    backendSettings = structuredClone(seed) as unknown as Record<string, unknown>;
+    invokeMock.mockClear();
+    useAppStore.setState({ settings: structuredClone(seed), monitors: [], photoStatus: null, savedAlbums: [] });
+    const backendScheme = async () => ((await invokeMock('settings_get')) as { photoSchemeColor?: string }).photoSchemeColor;
+    try {
+      stubPlatform('Win32');
+      expect(isWindowsPlatform()).toBe(true);
+      render(<PhotosApiView />);
+      expect(screen.getByRole('combobox', { name: 'Windows color for photos' }).textContent).toContain('Don’t change');
+      // Mode pick through the host: lands in the store AND the backend.
+      await pick('Match each photo');
+      await waitFor(() => expect(useAppStore.getState().settings!.photoSchemeColor).toBe('auto'));
+      await waitFor(async () => expect(await backendScheme()).toBe('auto'));
+      expect(screen.getByRole('combobox', { name: 'Windows color for photos' }).textContent).toContain('Match each photo');
+      // Custom pick through the host: starts at the Windows blue, persisted.
+      await pick('Custom color');
+      await waitFor(() => expect(useAppStore.getState().settings!.photoSchemeColor).toBe('#0078D4'));
+      await waitFor(async () => expect(await backendScheme()).toBe('#0078D4'));
+      expect(screen.getByRole('combobox', { name: 'Windows color for photos' }).textContent).toContain('Custom color');
+      // Picker APPLY through the host: the applied hex persists too.
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: /^Color(:|$)/ })); });
+      fireEvent.change(screen.getByRole('textbox', { name: 'Hex' }), { target: { value: '#12ab34' } });
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Apply' })); });
+      await waitFor(() => expect(useAppStore.getState().settings!.photoSchemeColor).toBe('#12AB34'));
+      await waitFor(async () => expect(await backendScheme()).toBe('#12AB34'));
+      // Proof the writes went through settings_update with these patches.
+      const patches = invokeMock.mock.calls
+        .filter(([cmd]) => cmd === 'settings_update')
+        .map(([, args]) => (args as { settings?: { photoSchemeColor?: string } }).settings?.photoSchemeColor);
+      expect(patches).toEqual(expect.arrayContaining(['auto', '#0078D4', '#12AB34']));
+    } finally {
+      stubPlatform(originalPlatform);
+      useAppStore.setState(initial, true);
+      backendSettings = {};
+      invokeMock.mockClear();
     }
   });
 

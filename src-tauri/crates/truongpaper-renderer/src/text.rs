@@ -448,13 +448,23 @@ thread_local! {
         HashMap<(usize, usize, u64), Rc<Vec<(usize, usize)>>>,
     > = std::cell::RefCell::new(HashMap::new());
     /// Whole-font contents hash memoised per buffer identity
-    /// (pointer + length + directory hash): the hash itself is
-    /// computed ONCE per face buffer instead of re-reading the whole
-    /// font on every advance miss (per distinct glyph). The directory
-    /// hash in the key is cheap (directory records only, not the
-    /// whole font) and invalidates the memo when a different font
-    /// reuses the address with a different directory.
-    static FACE_CONTENTS_HASH_CACHE: std::cell::RefCell<HashMap<(usize, usize, u64), u64>> =
+    /// (pointer + length + directory hash + `gvar` table-bytes hash):
+    /// the hash itself is computed ONCE per face buffer instead of
+    /// re-reading the whole font on every advance miss (per distinct
+    /// glyph). The directory hash alone was NOT a strong identity —
+    /// two different fonts at a reused address with the same-length
+    /// buffer and identical directory records (same table offsets/
+    /// lengths, different contents) collided — so the key also hashes
+    /// the `gvar` table bytes (the bounded region directory ranges
+    /// delimit), recomputed per call.
+    static FACE_CONTENTS_HASH_CACHE: std::cell::RefCell<HashMap<(usize, usize, u64, u64), u64>> =
+        std::cell::RefCell::new(HashMap::new());
+    /// Directory hash memoised once per buffer identity (pointer +
+    /// length + first-bytes fingerprint): `font_dir_hash` rescans
+    /// every directory record (up to 65535 tables on a crafted face)
+    /// on every contents/tables cache miss; the memoised form pays
+    /// that scan once per face buffer.
+    static FACE_DIR_HASH_CACHE: std::cell::RefCell<HashMap<(usize, usize, u64), u64>> =
         std::cell::RefCell::new(HashMap::new());
 }
 
@@ -486,18 +496,59 @@ fn font_contents_hash(data: &[u8]) -> u64 {
 }
 
 /// [`font_contents_hash`] memoised once per buffer identity
-/// (pointer + length + [`font_dir_hash`]): per-call cost after the
-/// first miss is the small directory hash plus a map lookup, never
-/// another whole-font read. A different font at a reused address
-/// misses whenever its directory bytes differ (the cheap check); the
-/// memo is bounded like the other per-face caches.
+/// (pointer + length + [`font_dir_hash_memoized`] + `gvar` bytes
+/// hash): per-call cost after the first miss is the memoised
+/// directory hash, the bounded `gvar`-region hash, and a map lookup,
+/// never another whole-font read. A different font at a reused
+/// address misses whenever its directory bytes OR its `gvar` table
+/// contents differ; the memo is bounded like the other per-face
+/// caches.
 fn font_contents_hash_memoized(data: &[u8]) -> u64 {
-    let key = (data.as_ptr() as usize, data.len(), font_dir_hash(data));
+    let key = (
+        data.as_ptr() as usize,
+        data.len(),
+        font_dir_hash_memoized(data),
+        font_gvar_bytes_hash(data),
+    );
     if let Some(h) = FACE_CONTENTS_HASH_CACHE.with(|c| c.borrow().get(&key).copied()) {
         return h;
     }
     let h = font_contents_hash(data);
     FACE_CONTENTS_HASH_CACHE.with(|c| {
+        cache_insert_bounded(&mut c.borrow_mut(), key, h);
+    });
+    h
+}
+
+/// Hash of exactly the `gvar` table bytes the precheck walks (each
+/// directory-declared range, validated inside `data` by
+/// [`gvar_table_ranges`]): the strong identity component for the
+/// contents-hash memo — same directory records with different `gvar`
+/// contents must not collide.
+fn font_gvar_bytes_hash(data: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &(off, len) in gvar_table_ranges(data).iter() {
+        fnv1a_update(&mut h, &(off as u64).to_le_bytes());
+        fnv1a_update(&mut h, &(len as u64).to_le_bytes());
+        fnv1a_update(&mut h, &data[off..off + len]);
+    }
+    h
+}
+
+/// [`font_dir_hash`] memoised once per buffer identity (pointer +
+/// length + first-bytes fingerprint over the head of the buffer,
+/// where the sfnt header and face directory live): the directory
+/// rescan runs once per face buffer instead of on every
+/// contents/tables cache miss.
+fn font_dir_hash_memoized(data: &[u8]) -> u64 {
+    let mut fp: u64 = 0xcbf2_9ce4_8422_2325;
+    fnv1a_update(&mut fp, &data[..data.len().min(2048)]);
+    let key = (data.as_ptr() as usize, data.len(), fp);
+    if let Some(h) = FACE_DIR_HASH_CACHE.with(|c| c.borrow().get(&key).copied()) {
+        return h;
+    }
+    let h = font_dir_hash(data);
+    FACE_DIR_HASH_CACHE.with(|c| {
         cache_insert_bounded(&mut c.borrow_mut(), key, h);
     });
     h
@@ -558,7 +609,11 @@ fn font_dir_hash(data: &[u8]) -> u64 {
 /// (TTC containers contribute each face), directory-scan memoised
 /// per face-buffer identity.
 fn gvar_table_ranges(data: &[u8]) -> Rc<Vec<(usize, usize)>> {
-    let key = (data.as_ptr() as usize, data.len(), font_dir_hash(data));
+    let key = (
+        data.as_ptr() as usize,
+        data.len(),
+        font_dir_hash_memoized(data),
+    );
     if let Some(hit) = FACE_GVAR_TABLES_CACHE.with(|c| c.borrow().get(&key).cloned()) {
         return hit;
     }
@@ -1697,18 +1752,44 @@ fn glyph_expansion_exceeds_cap_in_face(
     let mut pushed = 1usize;
     let mut expanded_points = 0usize;
     let mut stack = vec![glyph_id];
+    // Charge one glyph instance's `gvar` tuple×point work, returning
+    // true (over budget) like the simple/composite arms below. Used
+    // for EVERY glyph shape — including missing/truncated/empty/
+    // contours==0 glyphs, whose outlines the parser may skip but
+    // whose phantom points `h_advance` still walks (tuple headers +
+    // shared point counts, estimated here from the `gvar` ranges
+    // alone with 0 outline points).
+    macro_rules! charge_gvar {
+        ($gid:expr, $points:expr) => {{
+            if let (Some(info), Some((go, ge))) = (&gvar_parsed, gvar_range_opt) {
+                let w = gvar_work_for_glyph(&data[go..ge], info, gvar_coords_len, $gid, $points);
+                *work = work.saturating_add(w);
+                gvar_work_total = gvar_work_total.saturating_add(w);
+                if gvar_work_total > MAX_GVAR_WORK {
+                    return true;
+                }
+            }
+        }};
+    }
     while let Some(gid) = stack.pop() {
         visited += 1;
         if visited > MAX_EXPANDED_GLYPH_COMPONENTS {
+            charge_gvar!(gid, 0);
             return true;
         }
         let Some((start, end)) = glyph_range(gid) else {
+            // Missing/truncated glyph (bad loca entry): no outline to
+            // charge points from, but phantom-point work still walks
+            // this glyph's tuples — charge it (0 outline points).
+            charge_gvar!(gid, 0);
             continue;
         };
         *work = work
             .saturating_add(end.saturating_sub(start) as u64)
             .saturating_add(16);
         if end.saturating_sub(start) < 10 {
+            // Empty/truncated glyph record: same phantom charge.
+            charge_gvar!(gid, 0);
             continue;
         }
         let contours = sfnt_be_u16(data, start).map(|v| v as i16);
@@ -1732,6 +1813,10 @@ fn glyph_expansion_exceeds_cap_in_face(
                     .and_then(|b| b.checked_add(10))
                     .unwrap_or(usize::MAX);
                 if array_len > end.saturating_sub(start) {
+                    // Truncated endpoints array: charge the phantom
+                    // work (0 outline points) before refusing, so the
+                    // advance gate's work total still reflects it.
+                    charge_gvar!(gid, 0);
                     return true;
                 }
                 if let Some(last) = sfnt_be_u16(data, start + 10 + 2 * (n - 1)) {
@@ -1742,27 +1827,21 @@ fn glyph_expansion_exceeds_cap_in_face(
                     // first left `work` at the byte charge alone, so a
                     // >16384-point glyph's phantom work in `h_advance`
                     // was never gated.
-                    if let (Some(info), Some((go, ge))) = (&gvar_parsed, gvar_range_opt) {
-                        let w = gvar_work_for_glyph(
-                            &data[go..ge],
-                            info,
-                            gvar_coords_len,
-                            gid,
-                            last as usize + 1,
-                        );
-                        *work = work.saturating_add(w);
-                        gvar_work_total = gvar_work_total.saturating_add(w);
-                        if gvar_work_total > MAX_GVAR_WORK {
-                            return true;
-                        }
-                    }
+                    charge_gvar!(gid, last as usize + 1);
                     if expanded_points > MAX_EXPANDED_GLYPH_POINTS {
                         return true;
                     }
+                } else {
+                    charge_gvar!(gid, 0);
                 }
             }
             Some(c) if c < 0 => {}
-            _ => continue,
+            // contours == 0 (or unreadable): no outline points, but
+            // phantom-point tuple work still runs in `h_advance`.
+            _ => {
+                charge_gvar!(gid, 0);
+                continue;
+            }
         }
         // Composite glyph: walk component records (flags, glyph id, args,
         // optional scale), pushing each referenced glyph for expansion.
@@ -1832,16 +1911,7 @@ fn glyph_expansion_exceeds_cap_in_face(
                     // Non-root glyph (the root's own charge already
                     // ran): charge this glyph's partial tuple×points
                     // work before returning, mirroring the simple arm.
-                    if let (Some(info), Some((go, ge))) = (&gvar_parsed, gvar_range_opt) {
-                        let w = gvar_work_for_glyph(
-                            &data[go..ge],
-                            info,
-                            gvar_coords_len,
-                            gid,
-                            comp_count,
-                        );
-                        *work = work.saturating_add(w);
-                    }
+                    charge_gvar!(gid, comp_count);
                     return true;
                 }
             } else {
@@ -1855,14 +1925,7 @@ fn glyph_expansion_exceeds_cap_in_face(
         // Composite `gvar` work is per component (the parser's
         // `points_len` for a composite glyph), charged like the
         // simple-glyph arm above.
-        if let (Some(info), Some((go, ge))) = (&gvar_parsed, gvar_range_opt) {
-            let w = gvar_work_for_glyph(&data[go..ge], info, gvar_coords_len, gid, comp_count);
-            *work = work.saturating_add(w);
-            gvar_work_total = gvar_work_total.saturating_add(w);
-            if gvar_work_total > MAX_GVAR_WORK {
-                return true;
-            }
-        }
+        charge_gvar!(gid, comp_count);
         if components_overflow {
             return true;
         }
@@ -6096,5 +6159,125 @@ mod tests {
         dir2[23] = 48; // different gvar offset -> different ranges
         assert_ne!(font_dir_hash(&dir), font_dir_hash(&dir2));
         assert_eq!(font_dir_hash(&dir), font_dir_hash(&dir.clone()));
+    }
+
+    #[test]
+    fn round32_gvar_charge_for_missing_and_empty_glyphs() {
+        // (19) Phantom-point work is charged even when the glyph has
+        // no outline to charge points from: contours==0 and
+        // missing/truncated-loca glyphs still walk their gvar tuples
+        // (headers + shared point counts) in `h_advance`.
+        let build =
+            |tuples: u16, num_glyphs: u16, contours: i16, truncated_loca: bool| -> Vec<u8> {
+                let mut var = Vec::new();
+                var.extend((0x8000u16 | tuples).to_be_bytes());
+                var.extend(((4 + 4 * tuples as usize) as u16).to_be_bytes());
+                for _ in 0..tuples {
+                    var.extend(2u16.to_be_bytes()); // serialized len
+                    var.extend(0u16.to_be_bytes()); // shared tuple 0, peak 0
+                }
+                // Shared packed points: long-form count 32767, one point
+                // per run (control 0x00 + 1 delta byte).
+                var.extend([0xffu8, 0xff]);
+                var.extend(vec![0u8; 2 * 32767]);
+                var.extend(vec![0u8; 2 * tuples as usize]);
+                if var.len() % 2 == 1 {
+                    var.push(0);
+                }
+                let mut gvar = Vec::new();
+                gvar.extend(0x0001_0000u32.to_be_bytes());
+                gvar.extend(1u16.to_be_bytes()); // axisCount
+                gvar.extend(1u16.to_be_bytes()); // sharedTupleCount
+                gvar.extend(24u32.to_be_bytes()); // sharedTuples offset
+                gvar.extend(1u16.to_be_bytes()); // glyphCount
+                gvar.extend(0u16.to_be_bytes()); // flags: short offsets
+                let data_off = 26u32;
+                gvar.extend(data_off.to_be_bytes());
+                gvar.extend(0u16.to_be_bytes());
+                gvar.extend(((var.len() / 2) as u16).to_be_bytes());
+                gvar.extend(0i16.to_be_bytes()); // shared peak tuple: (0)
+                assert_eq!(gvar.len(), data_off as usize);
+                gvar.extend(&var);
+                let mut fvar = Vec::new();
+                fvar.extend(0x0001_0000u32.to_be_bytes());
+                fvar.extend(16u16.to_be_bytes()); // axesArrayOffset
+                fvar.extend(0u16.to_be_bytes());
+                fvar.extend(1u16.to_be_bytes()); // axisCount
+                fvar.extend(20u16.to_be_bytes()); // axisSize
+                fvar.extend(0u16.to_be_bytes());
+                fvar.extend(0u16.to_be_bytes());
+                fvar.extend([0u8; 20]); // one axis record
+                let mut head = vec![0u8; 54];
+                head[50..52].copy_from_slice(&0i16.to_be_bytes());
+                let mut maxp = vec![0u8; 6];
+                maxp[4..6].copy_from_slice(&num_glyphs.to_be_bytes());
+                // 12-byte glyph record: contours + bbox + instructionLength.
+                let mut glyf = Vec::new();
+                glyf.extend(contours.to_be_bytes());
+                glyf.extend([0u8; 8]); // bbox
+                glyf.extend(0u16.to_be_bytes()); // instructionLength
+                let mut loca = Vec::new();
+                loca.extend(0u16.to_be_bytes());
+                if !truncated_loca {
+                    loca.extend(((glyf.len() / 2) as u16).to_be_bytes());
+                }
+                build_sfnt(&[
+                    (b"glyf", glyf),
+                    (b"loca", loca),
+                    (b"head", head),
+                    (b"maxp", maxp),
+                    (b"gvar", gvar),
+                    (b"fvar", fvar),
+                ])
+            };
+        // contours == 0: 300 active tuples × 32767 shared points of
+        // phantom work must be charged (and gate) with 0 outline points.
+        let empty_bomb = build(300, 1, 0, false);
+        assert!(glyph_expansion_exceeds_cap(&empty_bomb, 0));
+        let (_, work) = glyph_expansion_exceeds_cap_charged(&empty_bomb, 0);
+        assert!(work > MAX_GVAR_WORK, "empty-glyph gvar work: {work}");
+        // Missing glyph (loca truncated to a single entry, 100
+        // declared): glyph 0 has no complete loca pair — no range at
+        // all — still charged.
+        let missing_bomb = build(300, 100, 0, true);
+        assert!(glyph_expansion_exceeds_cap(&missing_bomb, 0));
+        let (_, work) = glyph_expansion_exceeds_cap_charged(&missing_bomb, 0);
+        assert!(work > MAX_GVAR_WORK, "missing-glyph gvar work: {work}");
+        // One tuple stays bounded in both shapes.
+        assert!(!glyph_expansion_exceeds_cap(&build(1, 1, 0, false), 0));
+        assert!(!glyph_expansion_exceeds_cap(&build(1, 100, 0, true), 0));
+    }
+
+    #[test]
+    fn round32_contents_memo_keys_gvar_bytes_and_dir_hash_is_memoized() {
+        // (20/21) Same directory records, different `gvar` contents:
+        // the gvar-bytes hash component separates them where the
+        // directory hash alone collided.
+        let mut dir = vec![0u8; 128];
+        dir[4..6].copy_from_slice(&1u16.to_be_bytes()); // numTables = 1
+        dir[12..16].copy_from_slice(b"gvar");
+        dir[20..24].copy_from_slice(&32u32.to_be_bytes()); // gvar offset
+        dir[24..28].copy_from_slice(&16u32.to_be_bytes()); // gvar length
+        let mut a = dir.clone();
+        a[32] = 1;
+        let mut b = dir.clone();
+        b[32] = 2;
+        assert_eq!(font_dir_hash(&a), font_dir_hash(&b), "same directory");
+        assert_ne!(
+            font_gvar_bytes_hash(&a),
+            font_gvar_bytes_hash(&b),
+            "different gvar bytes must separate the contents memo key"
+        );
+        // Memoized directory hash agrees with the direct scan and is
+        // stable across calls.
+        assert_eq!(font_dir_hash_memoized(&a), font_dir_hash(&a));
+        assert_eq!(
+            font_dir_hash_memoized(&a),
+            font_dir_hash_memoized(&a.clone())
+        );
+        assert_ne!(
+            font_contents_hash_memoized(&a),
+            font_contents_hash_memoized(&b)
+        );
     }
 }

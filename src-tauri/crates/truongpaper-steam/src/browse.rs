@@ -1136,6 +1136,10 @@ fn foreign_elem_truncate_with_roots(
 }
 
 fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
+    // The input-stream decoder skips a leading byte-order mark: strip
+    // it up front so the BOM cannot act as a (non-whitespace) text
+    // token or interfere with the first markup construct.
+    let html = html.strip_prefix('\u{FEFF}').unwrap_or(html);
     // Tolerant extraction: id attribute with either quote style /name case, start-tag end
     // found while skipping quoted attribute values, case-insensitive close tag.
     let lower = html.to_ascii_lowercase();
@@ -1303,6 +1307,9 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
         // early (which would expose a spelled-out script tag inside the
         // identifier as real markup).
         let mut bogus_is_doctype = false;
+        // A `<?…` processing instruction ends only at `?>` (the spec's
+        // processing-instruction questionable state), not at a bare `>`.
+        let mut bogus_is_pi = false;
         let mut bogus_doctype_quote: Option<u8> = None;
         let mut bogus_doctype_phase: u8 = 0;
         // Foreign-content (SVG/MathML) element stack: inside it, HTML
@@ -1422,6 +1429,16 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
             if let Some(q) = *quote {
                 if b == q {
                     *quote = None;
+                    // Identifier closed: a PUBLIC identifier is followed
+                    // by the optional SYSTEM identifier (phase 4 also
+                    // covers that slot), but after a SYSTEM identifier
+                    // (phase 4) quotes/characters are ignored until `>`
+                    // (bogus phase 5) — no new identifier opens.
+                    match *phase {
+                        3 => *phase = 4,
+                        4 => *phase = 5,
+                        _ => {}
+                    }
                 }
                 return false;
             }
@@ -2403,6 +2420,13 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
             if depth == 0 {
                 return false;
             }
+            // `</body>`/`</html>` never pop the stack (in-body they only
+            // switch the insertion mode), and a stale `<head>` leftover
+            // is likewise not a pop-through target: exclude all three
+            // from any-other pop-through here.
+            if matches!(tag, "body" | "html" | "head") {
+                return false;
+            }
             // Heading end tags pop through ANY heading ancestor.
             const HEADINGS: [&str; 6] = ["h1", "h2", "h3", "h4", "h5", "h6"];
             let is_heading = HEADINGS.contains(&tag);
@@ -2412,7 +2436,14 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
             // of popping through it (checked per branch below), and
             // otherwise pops through the named ancestor, foreign root
             // included (`<span><svg><g></span>`).
-            let is_any_other = !IN_BODY_ANCESTOR_END_TAGS.contains(&tag) && tag != "p";
+            // `</td>`/`</th>` are in-cell end tags, not any-other: they
+            // pop through intervening SPECIAL elements (the in-cell rule
+            // generates implied ends and pops the cell), so the
+            // any-other SPECIAL block below must not stop them.
+            let is_any_other = !IN_BODY_ANCESTOR_END_TAGS.contains(&tag)
+                && tag != "p"
+                && tag != "td"
+                && tag != "th";
             // Ancestor inside foreign content (outer segment): pop
             // through it, removing the nested root(s) and foreign
             // elements inserted after it. Every query here is indexed
@@ -2631,6 +2662,13 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
         const VOID_HTML_TAGS: [&str; 18] = [
             "area", "base", "basefont", "bgsound", "br", "col", "embed", "frame", "hr", "img",
             "input", "keygen", "link", "meta", "param", "source", "track", "wbr",
+        ];
+        // Table-part start tags: in-body they are ignored unless a
+        // table (or template, whose insertion modes reset to in-table
+        // for them) element is open — a stray `<td>`/`<tr>`/… outside
+        // that context must not be pushed as an ordinary ancestor.
+        const TABLE_PART_TAGS: [&str; 8] = [
+            "caption", "colgroup", "tbody", "td", "tfoot", "th", "thead", "tr",
         ];
         // HTML "special" category elements (subset sufficient for the
         // current-node test above): an end tag for one of these inside
@@ -2856,6 +2894,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
         let mut template_in_comment = false;
         let mut template_in_bogus_comment = false;
         let mut template_bogus_is_doctype = false;
+        let mut template_bogus_is_pi = false;
         let mut template_bogus_doctype_quote: Option<u8> = None;
         let mut template_bogus_doctype_phase: u8 = 0;
         let mut template_script_escape = 0u8;
@@ -3026,6 +3065,14 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                 // a run of at least two `]` followed by `>` closes (`]]]>`
                 // closes at the `>` with the extra bracket as data; a single
                 // `]` or a `]` run followed by data does not).
+                // Character data here clears frameset-ok like ordinary
+                // foreign text (non-whitespace sets it "not ok"); BOM and
+                // NUL data are ignored for the flag, as in ordinary text.
+                if window.starts_with(&[0xEF, 0xBB, 0xBF]) {
+                    cdata_brackets = 0;
+                    i += 3;
+                    continue;
+                }
                 match lower_bytes[i] {
                     b']' => {
                         cdata_brackets = (cdata_brackets + 1).min(2);
@@ -3038,6 +3085,10 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                     }
                     _ => {
                         cdata_brackets = 0;
+                        if !matches!(lower_bytes[i], b' ' | b'\t' | b'\n' | 0x0C | b'\r' | 0x00) {
+                            body_inserted = true;
+                            frameset_ok = false;
+                        }
                         i += 1;
                     }
                 }
@@ -3047,12 +3098,18 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                 // Bogus comment (`<!…`, `<?…`, HTML-namespace `<![CDATA[`):
                 // consumed up to and including the first `>` — except in
                 // a DOCTYPE declaration, where quoted identifiers are
-                // consumed first and a `>` inside quotes is data.
+                // consumed first and a `>` inside quotes is data, and in
+                // a processing instruction, which ends only at `?>`.
                 let b = lower_bytes[i];
                 if bogus_is_doctype {
                     if doctype_scan_byte(&mut bogus_doctype_phase, &mut bogus_doctype_quote, b) {
                         in_bogus_comment = false;
                         bogus_is_doctype = false;
+                    }
+                } else if bogus_is_pi {
+                    if b == b'>' && i > 0 && lower_bytes[i - 1] == b'?' {
+                        in_bogus_comment = false;
+                        bogus_is_pi = false;
                     }
                 } else if b == b'>' {
                     in_bogus_comment = false;
@@ -3092,6 +3149,11 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                             ) {
                                 template_in_bogus_comment = false;
                                 template_bogus_is_doctype = false;
+                            }
+                        } else if template_bogus_is_pi {
+                            if b == b'>' && i > 0 && lower_bytes[i - 1] == b'?' {
+                                template_in_bogus_comment = false;
+                                template_bogus_is_pi = false;
                             }
                         } else if b == b'>' {
                             template_in_bogus_comment = false;
@@ -3236,7 +3298,9 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                         // `<!doctype` in any following char is a DOCTYPE
                         // (no whitespace/`>` required after the keyword);
                         // `<!` + a letter that is not this keyword is a
-                        // bogus comment regardless of what follows.
+                        // bogus comment regardless of what follows. A
+                        // `<?…` processing instruction ends only at `?>`.
+                        template_bogus_is_pi = window.starts_with(b"<?");
                         template_bogus_is_doctype = window.starts_with(b"<!doctype");
                         template_bogus_doctype_quote = None;
                         template_bogus_doctype_phase = 0;
@@ -3250,6 +3314,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                     {
                         template_in_bogus_comment = true;
                         template_bogus_is_doctype = false;
+                        template_bogus_is_pi = false;
                         template_bogus_doctype_quote = None;
                         i += 2;
                         continue;
@@ -4304,6 +4369,19 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                             if auto_ok
                                 && !VOID_HTML_TAGS.contains(&eff_name)
                                 && (!self_closing || solidus_ignored)
+                                // Table-part starts are ignored outside a
+                                // table/template context (see the ordinary
+                                // twin below): no ancestor entry is pushed.
+                                && !(TABLE_PART_TAGS.contains(&eff_name)
+                                    && template_depth == 0
+                                    && !html_ancestor_counts.contains_key("table")
+                                    && !html_ancestor_counts.contains_key("template")
+                                    && !foreign_html_stack
+                                        .positions
+                                        .contains_key("table")
+                                    && !foreign_html_stack
+                                        .positions
+                                        .contains_key("template"))
                             {
                                 ancestry_seq += 1;
                                 foreign_html_stack.push_entry(
@@ -4372,7 +4450,18 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                             0,
                             eff_name,
                         );
-                        if should_push && !VOID_HTML_TAGS.contains(&eff_name) {
+                        // Table-part starts are ignored outside a
+                        // table/template context: with no table/template
+                        // open in either HTML stack (and no template
+                        // being scanned), the token inserts nothing.
+                        let table_part_ignored = TABLE_PART_TAGS.contains(&eff_name)
+                            && template_depth == 0
+                            && !html_ancestor_counts.contains_key("table")
+                            && !html_ancestor_counts.contains_key("template")
+                            && !foreign_html_stack.positions.contains_key("table")
+                            && !foreign_html_stack.positions.contains_key("template");
+                        if should_push && !table_part_ignored && !VOID_HTML_TAGS.contains(&eff_name)
+                        {
                             html_ancestor_push(
                                 &mut html_ancestor_stack,
                                 &mut html_ancestor_counts,
@@ -4586,6 +4675,8 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
             }
             if window.starts_with(b"<!") || window.starts_with(b"<?") {
                 in_bogus_comment = true;
+                // A `<?…` processing instruction ends only at `?>`.
+                bogus_is_pi = window.starts_with(b"<?");
                 // `<!doctype` in any following char is a DOCTYPE (no
                 // whitespace/`>` required after the keyword); `<!` + a
                 // letter that is not this keyword is a bogus comment
@@ -4619,6 +4710,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                 {
                     in_bogus_comment = true;
                     bogus_is_doctype = false;
+                    bogus_is_pi = false;
                     bogus_doctype_quote = None;
                     i = j;
                     continue;
@@ -4665,7 +4757,9 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
             // one token, so a decoded `<` never reopens markup).
             if lower_bytes[i] == b'&' {
                 if let Some((ch, next)) = decode_char_ref_at(html.as_bytes(), i) {
-                    if matches!(ch, ' ' | '\t' | '\n' | '\x0C' | '\r') {
+                    // A decoded BOM is skipped like whitespace (it never
+                    // sets frameset-ok "not ok").
+                    if matches!(ch, ' ' | '\t' | '\n' | '\x0C' | '\r' | '\u{FEFF}') {
                         i = next;
                         continue;
                     }
@@ -4679,8 +4773,14 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
             }
             // Body/foreign text rule: ASCII-whitespace characters do not
             // touch frameset-ok; any other character token sets it "not
-            // ok" (in-body and foreign-content rules alike).
-            if !matches!(lower_bytes[i], b' ' | b'\t' | b'\n' | 0x0C | b'\r') {
+            // ok" (in-body and foreign-content rules alike). U+0000 is
+            // ignored by the in-body character rule, and a BOM is
+            // skipped by the decoder — neither clears frameset-ok.
+            if window.starts_with(&[0xEF, 0xBB, 0xBF]) {
+                i += 3;
+                continue;
+            }
+            if !matches!(lower_bytes[i], b' ' | b'\t' | b'\n' | 0x0C | b'\r' | 0x00) {
                 // Implicit-body reset, immediately superseded by this
                 // character token's own not-ok setting.
                 body_inserted = true;
@@ -5343,6 +5443,12 @@ mod tests {
             // Double-escaped script data: the inner `</script>` only drops back to
             // single-escaped; the marker script tag stays inert text until `-->`.
             "<script><!--<script></script><script id=\"valve-ssr-data\">{}</script>--></script>",
+            // `--!>` in double-escaped script data has NO exit (WHATWG
+            // §13.2.5.29: `!` in the double-escaped dash-dash state is
+            // ordinary data reconsumed in the double-escaped state), so
+            // the following `</script>` only drops back to single-escaped
+            // and the marker tag after it stays inert text.
+            "<script><!--<script>--!></script><script id=\"valve-ssr-data\">{}</script>--></script>",
             // A quote still open (not the id value's own) at the marker: the marker
             // sits inside another attribute's quoted value.
             "<script data-x=\"oops <script id='valve-ssr-data'>\"></script>",

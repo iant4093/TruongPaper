@@ -349,12 +349,29 @@ pub async fn playlist_delete(
                         // itself is still surfaced below, so a
                         // scheduler/UI retry stays possible.
                         let conn = state.db.lock();
-                        let persisted_deleted = db::monitor_sources(&conn)
-                            .map(|s| s.get(monitor_id) == Some(&deleted_source))
-                            .unwrap_or(false)
-                            && db::get_playlist(&conn, &playlist_id)
-                                .map(|p| p.is_none())
-                                .unwrap_or(false);
+                        // Fail closed on read errors (don't clobber an unknown
+                        // newer choice), but log them distinctly instead of
+                        // silently skipping the safe-fallback persist.
+                        let persisted_deleted = match db::monitor_sources(&conn) {
+                            Ok(sources) if sources.get(monitor_id) == Some(&deleted_source) => {
+                                match db::get_playlist(&conn, &playlist_id) {
+                                    Ok(p) => p.is_none(),
+                                    Err(err) => {
+                                        tracing::warn!(
+                                            "playlist_delete: could not verify the playlist is                                              gone before persisting the photo fallback for                                              {monitor_id}: {err}"
+                                        );
+                                        false
+                                    }
+                                }
+                            }
+                            Ok(_) => false,
+                            Err(err) => {
+                                tracing::warn!(
+                                    "playlist_delete: could not read monitor sources before                                      persisting the photo fallback for {monitor_id}: {err}"
+                                );
+                                false
+                            }
+                        };
                         if persisted_deleted {
                             if let Err(err) = db::set_monitor_source(
                                 &conn,

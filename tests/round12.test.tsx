@@ -89,6 +89,18 @@ describe('load', () => {
       return {};
     });
     localStorage.setItem('truongpaper.savedAlbums', JSON.stringify([{ albumSlug: 'never-migrated' }]));
+    // Round-32: seed the slices the light path must NOT touch, with
+    // non-default values — the landed-slice asserts below (from the
+    // empty initial state) cannot distinguish "preserved" from "never
+    // written". Playlists (+selection/gate), saved albums, presets and
+    // the Steam account must all SURVIVE a light load byte-identical.
+    const seededPlaylists = [{ playlistId: 'keep-pl', name: 'Keep' } as never];
+    const seededAlbums = [{ albumSlug: 'keep-album', displayName: 'Keep Album', albumUrl: '', isEnabled: true, addedAt: 7 } as never];
+    const seededPresets = { 'w-light': [{ presetId: 'keep-preset', wallpaperId: 'w-light', name: 'Keep', properties: {}, adjustments: {} } as never] };
+    useAppStore.setState({
+      playlists: seededPlaylists, playlistsLoaded: true, selectedPlaylistId: 'keep-pl',
+      savedAlbums: seededAlbums, presetsByWallpaper: seededPresets, steamAccount: 'keep-user',
+    });
     await useAppStore.getState().refreshAll({ light: true });
     const cmds = invokeMock.mock.calls.map((c) => c[0]);
     // Exact invoke set: the four light fetches, nothing else (in particular
@@ -112,6 +124,14 @@ describe('load', () => {
     // light path silently deleted the un-migrated albums.)
     expect(localStorage.getItem('truongpaper.savedAlbums')).toBe(JSON.stringify([{ albumSlug: 'never-migrated' }]));
     expect(useAppStore.getState().loaded).toBe(true);
+    // Seeded slices survive the light load untouched (not wiped to the
+    // initial []/{}/null by a light landing that rewrote them).
+    expect(useAppStore.getState().playlists).toEqual(seededPlaylists);
+    expect(useAppStore.getState().playlistsLoaded).toBe(true);
+    expect(useAppStore.getState().selectedPlaylistId).toBe('keep-pl');
+    expect(useAppStore.getState().savedAlbums).toEqual(seededAlbums);
+    expect(useAppStore.getState().presetsByWallpaper).toEqual(seededPresets);
+    expect(useAppStore.getState().steamAccount).toBe('keep-user');
   });
 
   it('flags a failed load and clears it on the next success', async () => {

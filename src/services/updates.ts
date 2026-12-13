@@ -90,6 +90,11 @@ export function checkForUpdate(): Promise<AvailableUpdate | null> {
       if (installingUpdate === previous) deferredClose.add(previous);
       else closeUpdate(previous);
     }
+    // A check RE-OFFERED the very object an in-flight install deferred a
+    // close for: it is the live pending update again, so the deferred
+    // close is spent — keeping it would let the install's `finally`
+    // close the now-pending update out from under the next install.
+    if (pending) deferredClose.delete(pending);
     const info = availableUpdate();
     notify(info);
     return info;
@@ -175,6 +180,11 @@ TruongPaper will restart so your wallpapers come back.`, {
   await invoke('restart_app_after_update');
   } finally {
     if (installingUpdate === update) installingUpdate = null;
-    if (deferredClose.delete(update)) closeUpdate(update);
+    // Only close a deferred update that a later check has not
+    // RE-OFFERED as the live pending one: identity against `pending`
+    // (the object `availableUpdate()` summarizes), never a stale
+    // deferred-close entry. A re-offered same object stays open so a
+    // subsequent install against it still works.
+    if (deferredClose.delete(update) && pending !== update) closeUpdate(update);
   }
 }

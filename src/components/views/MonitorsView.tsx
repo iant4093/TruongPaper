@@ -420,14 +420,15 @@ export const MonitorsView: React.FC = () => {
     ['none', 'No wallpaper (system wallpaper)'] as const,
   ], [wallpapers, playlists, untrustedApps]);
   // A newer picker change supersedes an older one's toasts: only the latest
-  // may speak — but PER DISPLAY: a pick on a second display must not cancel
-  // the first display's still-pending (trust-awaiting) apply, so the picker
-  // sequence is keyed by monitor and a re-pick supersedes only that same
-  // display's earlier pick.
+  // may speak. The picker sequence is keyed by monitor (a re-pick supersedes
+  // that same display's earlier pick), and the shared clone epoch below is
+  // bumped by every pick so it also supersedes a still-running clone.
   // Clone-to-all epoch (the former shared picker sequence): a clone bumps
   // it to supersede every picker's still-deciding apply, and checks it to
-  // bail when superseded itself. Picker picks no longer bump it (they bump
-  // only their own display's sequence above). The in-flight picker applies
+  // bail when superseded itself. A picker pick bumps it too, at start (see
+  // setShows), so a pick begun after a remount supersedes a background
+  // clone still running from before the unmount instead of capturing its
+  // epoch and racing it. The in-flight picker applies
   // (keyed by monitor, module-level above) let clone-to-all wait ALL of
   // them out: a single latest flight is not enough, since an earlier flight
   // overwritten by a later picker change can still land after the clone.
@@ -436,9 +437,13 @@ export const MonitorsView: React.FC = () => {
     const monitorId = monitor.monitorId;
     const seq = (sharedShowsSeqByMonitor.get(monitorId) ?? 0) + 1;
     sharedShowsSeqByMonitor.set(monitorId, seq);
-    // A clone starting after this pick began supersedes it (epoch bump);
-    // a pick on ANOTHER display does neither of those things.
-    const cloneEpoch = sharedCloneEpoch;
+    // Bump (never merely capture) the shared epoch at start: a clone still
+    // running in the background — e.g. begun before an unmount/remount —
+    // is superseded by this pick and bails at its next epoch check instead
+    // of overwriting the picker's choice and claiming its success tally.
+    // A clone starting after this pick bumps the epoch again and thereby
+    // supersedes this pick in turn.
+    const cloneEpoch = ++sharedCloneEpoch;
     const isCurrent = () =>
       sharedShowsSeqByMonitor.get(monitorId) === seq && sharedCloneEpoch === cloneEpoch;
     const source = sourceFromKey(key);
@@ -461,9 +466,9 @@ export const MonitorsView: React.FC = () => {
         }
       }
     }
-    // Gate the apply itself, not just its toast: a newer picker change on
-    // THIS display made while the trust prompt was up supersedes this one
-    // and must not be overwritten (a pick on another display does not).
+    // Gate the apply itself, not just its toast: a newer picker change made
+    // while the trust prompt was up supersedes this one (per-display seq, or
+    // a clone's epoch bump) and must not be overwritten.
     if (!isCurrent()) return;
     try {
       await applyMonitorSource(monitor.monitorId, source);
@@ -608,8 +613,16 @@ export const MonitorsView: React.FC = () => {
           if (wallpaper?.type === 'application') {
             let trusted = false;
             try { trusted = await ensureApplicationTrusted(wallpaper); }
-            catch (err) { toast.error(err, `Could not check trust for ${wallpaper.title}`); return; }
-            if (!trusted) { toast.info(`“${wallpaper.title}” was not run — it needs your trust first.`); return; }
+            catch (err) {
+              // Epoch-guard: a clone superseded while the trust check was in
+              // flight (a newer clone, or a picker pick) must not toast.
+              if (seq === sharedCloneEpoch) toast.error(err, `Could not check trust for ${wallpaper.title}`);
+              return;
+            }
+            if (!trusted) {
+              if (seq === sharedCloneEpoch) toast.info(`“${wallpaper.title}” was not run — it needs your trust first.`);
+              return;
+            }
             forgetUntrusted(wallpaper.wallpaperId);
           }
         }

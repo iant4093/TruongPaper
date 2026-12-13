@@ -23,10 +23,10 @@ use tauri::{AppHandle, Emitter, State};
 use tokio::sync::{mpsc, Notify};
 use truongpaper_steam::{
     core_assets_bootstrap_args, core_assets_bootstrapped, fetch_workshop_preview,
-    find_local_we_core_assets_dir, parse_workshop_url_or_id, password_login_args,
-    pubfile_download_args, qr_login_args, run_depot_downloader_sidecar, scan_workshop_directories,
-    validate_password, write_core_assets_filelist, SidecarEvent, WorkshopPreview,
-    DEFAULT_MAX_DOWNLOADS,
+    find_local_we_core_assets_dir, mark_core_assets_bootstrapped, parse_workshop_url_or_id,
+    password_login_args, pubfile_download_args, qr_login_args, run_depot_downloader_sidecar,
+    scan_workshop_directories, validate_password, write_core_assets_filelist, SidecarEvent,
+    WorkshopPreview, DEFAULT_MAX_DOWNLOADS,
 };
 
 const SECRET_STEAM_USERNAME: &str = "steam_username";
@@ -146,17 +146,35 @@ fn folder_activity_capped(
     max_entries: usize,
 ) -> (u64, Option<std::time::SystemTime>, bool) {
     let (mut bytes, mut newest, mut seen) = (0u64, None, 0usize);
+    // Any walk error (unreadable directory, failed entry/metadata)
+    // makes the result partial: writes under the failed subtree are
+    // invisible, so the walk must report incomplete (fail-safe: never
+    // read as "nothing changed"/"stale") instead of silently skipping
+    // the failed entries and claiming a complete, unchanged snapshot.
+    let mut incomplete = false;
     let mut stack = vec![dir.to_path_buf()];
     while let Some(next) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&next) else {
-            continue;
+        let entries = match std::fs::read_dir(&next) {
+            Ok(entries) => entries,
+            Err(_) => {
+                incomplete = true;
+                continue;
+            }
         };
-        for entry in entries.flatten() {
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(_) => {
+                    incomplete = true;
+                    continue;
+                }
+            };
             seen += 1;
             if seen > max_entries {
                 return (bytes, newest, true);
             }
             let Ok(kind) = entry.file_type() else {
+                incomplete = true;
                 continue;
             };
             if kind.is_dir() {
@@ -166,6 +184,7 @@ fn folder_activity_capped(
             // Not `entry.metadata()`: on Windows that comes from the directory listing, which
             // does not change while DepotDownloader keeps the (preallocated) file open.
             let Ok(meta) = std::fs::metadata(entry.path()) else {
+                incomplete = true;
                 continue;
             };
             bytes = bytes.saturating_add(meta.len());
@@ -174,7 +193,7 @@ fn folder_activity_capped(
             }
         }
     }
-    (bytes, newest, false)
+    (bytes, newest, incomplete)
 }
 
 /// How long a GGNetwork guest-download tempdir (`workshop-staging/.guest-*`,
@@ -2281,12 +2300,16 @@ fn upsert_synced(
 /// completed-generation checks inside the pass freshness-cover deletes
 /// registering/completing after this snapshot. The live-download
 /// recheck is per entry inside the pass.
-async fn recover_install_leftovers_before_scan(state: &AppState) {
+async fn recover_install_leftovers_before_scan(state: &AppState) -> Result<(), String> {
     let root = state.workshop_dir();
     let session = Arc::clone(&state.steam);
+    // Fail closed: a pending-delete read error must abort the recovery
+    // pass instead of running it against an empty snapshot — with no
+    // tombstones visible, the pass could restore a backup folder whose
+    // delete is in flight/pending.
     let pending_snapshot = {
         let conn = state.db.lock();
-        db::pending_delete_dirs(&conn).unwrap_or_default()
+        db::pending_delete_dirs(&conn).map_err(|e| e.to_string())?
     };
     let _ = tokio::task::spawn_blocking(move || {
         recover_install_leftovers(
@@ -2298,10 +2321,11 @@ async fn recover_install_leftovers_before_scan(state: &AppState) {
         )
     })
     .await;
+    Ok(())
 }
 
 pub async fn sync_library(app: &AppHandle, state: &AppState) -> Result<Vec<WallpaperItem>, String> {
-    recover_install_leftovers_before_scan(state).await;
+    recover_install_leftovers_before_scan(state).await?;
     let (found, local) = scan_library_roots(state).await?;
     // Downloads and Steam updates rewrite project.json files: drop the parsed copies.
     state.library.invalidate_all();
@@ -2378,6 +2402,22 @@ async fn bootstrap_core_assets_if_needed(session: Arc<SteamSession>, root: PathB
     .await;
     if let Err(err) = result {
         tracing::warn!("core assets bootstrap failed: {err}");
+        return;
+    }
+    // Successful bootstrap commit: record completion so later launches
+    // trust the marker immediately instead of re-scanning file
+    // completeness (and re-running the bootstrap whenever the
+    // completeness heuristic — nonzero-byte sampling — disagrees).
+    // Only mark when the assets actually verify complete.
+    if core_assets_bootstrapped(&root) {
+        if let Err(err) = mark_core_assets_bootstrapped(&root) {
+            tracing::warn!("core assets bootstrap finished but its completion marker could not be written: {err}");
+        }
+    } else {
+        tracing::warn!(
+            "core assets bootstrap sidecar finished but the assets do not verify \
+             complete; not marking completion (it retries on a later launch)"
+        );
     }
 }
 
@@ -2473,7 +2513,7 @@ pub async fn steam_download_workshop_item(
     // The recovery task re-checks the live download registry per entry (instead of a
     // snapshot taken here, before the blocking task even starts): a download that begins
     // after this call must not have its staging/backup deleted from under it.
-    recover_install_leftovers_before_scan(&state).await;
+    recover_install_leftovers_before_scan(&state).await?;
     let existed = out_dir.exists();
     let staging = staging_dir.clone();
     // A staging folder that cannot be cleared (locked files) must fail the download instead
@@ -3544,7 +3584,10 @@ mod folder_activity_tests {
         assert!(first.1.is_some());
         std::fs::write(dir.join("depot/sub/scene.pkg"), [0u8; 25]).unwrap();
         assert_ne!(folder_activity(&dir), first);
-        assert_eq!(folder_activity(&dir.join("missing")), (0, None, false));
+        // A read-dir failure (missing root included) is a walk error:
+        // the snapshot is partial, so it reports incomplete instead of
+        // a complete "nothing here" a stall check could act on.
+        assert_eq!(folder_activity(&dir.join("missing")), (0, None, true));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

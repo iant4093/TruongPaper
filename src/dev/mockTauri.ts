@@ -415,7 +415,7 @@ export function createMockBackend(
       bytes: Math.round((12 + (photoSeq % 7) * 1.4) * MB),
       featured: photoSeq % 2 === 1,
       isFavorite: false,
-      downloadedAt: Date.now() - (10 - photoSeq) * 60_000,
+      downloadedAt: Date.now() - Math.max(0, 10 - photoSeq) * 60_000,
       lastShownAt: null,
       ...overrides,
     };
@@ -1675,7 +1675,7 @@ export function createMockBackend(
    *  previous runtime does an empty Photo{None} change succeed. Always emits
    *  `wallpaper://changed` + `wallpaper://loaded` like the apply paths do
    *  (except on the rollback-and-throw path, which emits nothing). */
-  const drawPhotoForMonitor = (monitorId: string): PhotoItem | null => {
+  const drawPhotoForMonitor = (monitorId: string, previousBeforeRewrite?: MonitorInfo | null): PhotoItem | null => {
     const source = monitors.find((m) => m.monitorId === monitorId)?.activeSource ?? ({ kind: 'photo_api' } as WallpaperSource);
     // The current-photo assignment keys on the REQUESTED monitor (Rust
     // `current_photo_by_monitor[monitor_id]`); the drawn runtime installs
@@ -1689,8 +1689,13 @@ export function createMockBackend(
       return current;
     }
     // Captured BEFORE the rotate attempt (a failed rotate rewrites host
-    // source fields; re-reading afterwards could rollback to those).
-    const previous = previousNonPhotoRuntime(monitorId, landedId);
+    // source fields; re-reading afterwards could rollback to those). A
+    // caller that already rewrote the entries to the incoming source
+    // (a playlist photo item) passes the runtime captured BEFORE that
+    // rewrite — the post-rewrite entries no longer carry the evidence.
+    const previous = previousBeforeRewrite !== undefined
+      ? previousBeforeRewrite
+      : previousNonPhotoRuntime(monitorId, landedId);
     try {
       // `rotate` already emits changed + loaded for the drawn photo.
       const shown = rotate(monitorId, true);
@@ -1731,6 +1736,11 @@ export function createMockBackend(
     const incomingGpu = item.kind === 'photo_api_draw'
       || (item.kind === 'workshop' && wallpapers.find((w) => w.wallpaperId === item.wallpaperId)?.type === 'scene');
     const landedId = routedApplyId(monitorId, incomingGpu);
+    // The playlist position before this show: an advancing show whose
+    // draw fails over a previous non-Photo runtime never persists its
+    // advance (Rust defers the position to the scheduler outcome), so
+    // the advance path restores this entry on failure.
+    const playlistIndexBeforeShow = playlistIndexByMonitor.get(monitorId);
     // Pinned guard BEFORE any entry rewrite (and before the playlist
     // position records): a photo item on a pinned secondary would rewrite
     // both entries to playlist/null first, destroying the pinned evidence
@@ -1739,7 +1749,16 @@ export function createMockBackend(
     // entry untouched.
     if (item.kind !== 'workshop') {
       const refusal = pinnedDrawRefusal(monitorId, landedId);
-      if (refusal) throw new Error(refusal);
+      if (refusal) {
+        // Advance (`playback_next`): Rust's forced-Next only QUEUES the
+        // advance and returns Ok — the scheduler's later show fails on
+        // the pinned guard silently, with the deferred position never
+        // persisted. Mirror that observable shape: Ok no-op here, every
+        // entry and the stored position untouched, nothing emitted.
+        // Apply path: the refusal surfaces as an error (above).
+        if (drawPhoto) return null;
+        throw new Error(refusal);
+      }
     }
     playlistIndexByMonitor.set(monitorId, { playlistId: playlist.playlistId, index });
     if (item.kind === 'workshop') {
@@ -1762,6 +1781,23 @@ export function createMockBackend(
       noteSpanUnsupportedInstall(monitorId, item.wallpaperId);
       return wallpaper;
     }
+    // Capture the previous non-Photo runtime and BOTH entries about to be
+    // rewritten BEFORE the rewrite below destroys that evidence (Rust
+    // `previous_before_rotate`): a failed draw rolls back to them instead
+    // of succeeding empty over the Scene/pinned wallpaper still on screen.
+    const previousBeforeRewrite = previousNonPhotoRuntime(monitorId, landedId);
+    const entriesBeforeRewrite = new Map(
+      [...new Set([monitorId, landedId])].flatMap((id) => {
+        const entry = monitors.find((m) => m.monitorId === id);
+        return entry ? [[id, { activeSource: entry.activeSource, activeWallpaperId: entry.activeWallpaperId }] as const] : [];
+      }),
+    );
+    const restoreEntriesBeforeRewrite = () => {
+      monitors = monitors.map((m) => {
+        const snapshot = entriesBeforeRewrite.get(m.monitorId);
+        return snapshot ? { ...m, activeSource: snapshot.activeSource, activeWallpaperId: snapshot.activeWallpaperId } : m;
+      });
+    };
     stashClobberedSpanSource(landedId, monitorId, { activeSource: source, activeWallpaperId: null });
     monitors = monitors.map((m) => (m.monitorId === monitorId || m.monitorId === landedId
       ? { ...m, activeSource: source, activeWallpaperId: null } : m));
@@ -1769,6 +1805,17 @@ export function createMockBackend(
       try {
         return rotate(monitorId, true);
       } catch {
+        if (previousBeforeRewrite) {
+          // Advance failed over a previous wallpaper still on screen:
+          // keep that wallpaper (entries restored, nothing emitted —
+          // the display never changed) and leave the playlist position
+          // UNSAVED, so the advance retries the same item next time.
+          // The forced-Next caller still sees Ok (queued advance).
+          restoreEntriesBeforeRewrite();
+          if (playlistIndexBeforeShow === undefined) playlistIndexByMonitor.delete(monitorId);
+          else playlistIndexByMonitor.set(monitorId, playlistIndexBeforeShow);
+          return currentByMonitor[monitorId] ?? null;
+        }
         // No drawable photo: Rust's forced-Next simulation queues the
         // advance and returns Ok — the scheduler's show then falls back
         // to the previous photo (or an empty Photo{None} change) instead
@@ -1781,8 +1828,15 @@ export function createMockBackend(
       }
     }
     // Re-applying a photo item reuses the current photo only when it matches the
-    // display orientation; otherwise `show_photo` draws a new one (see helper).
-    return drawPhotoForMonitor(monitorId);
+    // display orientation; otherwise `show_photo` draws a new one (see helper,
+    // with the pre-rewrite previous runtime for its rollback). A rolled-back
+    // failure restores EVERY entry this rewrite overwrote, then surfaces.
+    try {
+      return drawPhotoForMonitor(monitorId, previousBeforeRewrite);
+    } catch (error) {
+      restoreEntriesBeforeRewrite();
+      throw error;
+    }
   };
 
   /**
@@ -2910,6 +2964,17 @@ export function createMockBackend(
       const viaPlaylistMonitorIds = monitors
         .filter((m) => m.activeSource.kind === 'playlist' && m.activeWallpaperId === wallpaperId)
         .map((m) => m.monitorId);
+      // Pinned-draw refusals captured BEFORE the wallpaper row (and the
+      // PhotoApi rewrite below) destroy the pinned evidence: a pinned
+      // display's type lookup needs the row, and the rewrite to
+      // photo_api/null erases the pin `rotate`'s guard keys on — letting
+      // a fallback draw land on (and clobber) the span source. Captured
+      // for every monitor now; consulted by the fallback draws below.
+      const pinnedDrawRefusalsBeforeDelete = new Map<string, string>();
+      for (const m of monitors) {
+        const refusal = pinnedDrawRefusal(m.monitorId, routedApplyId(m.monitorId, true));
+        if (refusal) pinnedDrawRefusalsBeforeDelete.set(m.monitorId, refusal);
+      }
       wallpapers = wallpapers.filter((w) => w.wallpaperId !== wallpaperId);
       fitModeUnsetWallpaperIds.delete(wallpaperId);
       // Presets cascade-delete with the wallpaper (backend deletes the rows in the
@@ -2952,6 +3017,9 @@ export function createMockBackend(
       // rewrite above still stands.
       for (const monitorId of photoFallbackMonitorIds) {
         if (routedDrawId(monitorId) !== monitorId) continue;
+        // Pinned refusal (captured pre-rewrite): swallowed like every
+        // gated fallback here — no draw, no emit, the delete stands.
+        if (pinnedDrawRefusalsBeforeDelete.has(monitorId)) continue;
         try { ensureNotUpdaterShutdown(); drawPhotoForMonitor(monitorId); } catch { /* gated fallback: swallowed */ }
       }
       // Advance surviving-playlist displays to their next playable item; if none is
@@ -2973,7 +3041,11 @@ export function createMockBackend(
           playlistIndexByMonitor.delete(monitorId);
           monitors = monitors.map((m) => (m.monitorId === monitorId
             ? { ...m, activeSource: { kind: 'photo_api' } as WallpaperSource, activeWallpaperId: null } : m));
-          try { ensureNotUpdaterShutdown(); drawPhotoForMonitor(monitorId); } catch { /* gated fallback: swallowed */ }
+          // Pinned refusal (captured pre-rewrite, above): swallowed —
+          // no draw, no emit; the persisted PhotoApi rewrite stands.
+          if (!pinnedDrawRefusalsBeforeDelete.has(monitorId)) {
+            try { ensureNotUpdaterShutdown(); drawPhotoForMonitor(monitorId); } catch { /* gated fallback: swallowed */ }
+          }
         }
       }
       return null;
@@ -3895,6 +3967,17 @@ export function createMockBackend(
         .filter((m) => m.activeSource.kind === 'playlist' && m.activeSource.playlistId === args.playlistId);
       const affectedMonitorIds = affectedMonitors.map((m) => m.monitorId);
       const wasShowingWorkshop = new Map(affectedMonitors.map((m) => [m.monitorId, m.activeWallpaperId !== null]));
+      // Pinned-draw refusals captured BEFORE the PhotoApi rewrite below:
+      // the rewrite to photo_api/null would destroy the pinned evidence
+      // `rotate`'s guard keys on, letting the fallback draw land on (and
+      // clobber) the span source. Only displays that own their drawn
+      // entry are checked (span-shadowed secondaries never draw here).
+      const pinnedRefusalsByMonitor = new Map<string, string>();
+      for (const monitorId of affectedMonitorIds) {
+        if (routedDrawId(monitorId) !== monitorId) continue;
+        const refusal = pinnedDrawRefusal(monitorId, routedApplyId(monitorId, true));
+        if (refusal) pinnedRefusalsByMonitor.set(monitorId, refusal);
+      }
       playlists = playlists.filter((p) => p.playlistId !== args.playlistId);
       // Displays that played it go back to photos — applied for real like the
       // backend (`apply_source` -> `show_photo`): draw + emit, not just a rewrite.
@@ -3909,6 +3992,18 @@ export function createMockBackend(
         // and emit a change for a display that did not change. The span
         // source's own visit owns the drawn entry. `routedDrawId` is the
         // mock's installed-attribution routing (`routed_entry_id`).
+        // Pinned refusal FIRST (captured pre-rewrite, drawn-entry owners
+        // only): after the rewrite the pinned display no longer reads as
+        // pinned, so the routed-draw skip below would silently swallow
+        // the refusal instead of surfacing it. No draw, no emit — the
+        // PhotoApi rewrite above stands as the persisted fallback.
+        const pinnedRefusal = pinnedRefusalsByMonitor.get(monitorId);
+        if (pinnedRefusal) {
+          if (!firstError) {
+            firstError = `a display could not switch to photos: ${pinnedRefusal}`;
+          }
+          continue;
+        }
         if (routedDrawId(monitorId) !== monitorId) continue;
         const current = currentByMonitor[monitorId] ?? null;
         if (photoMatchesMonitorOrientation(current, monitorId)) {
@@ -4021,7 +4116,12 @@ export function createMockBackend(
 
   return {
     handle: (cmd, args = {}) => {
-      if (cmd.startsWith('plugin:')) return handlePlugin(cmd, args);
+      // Top-level own-only snapshot, like the JSON wire: prototype-inherited
+      // properties of the caller's args object are dropped (spread copies
+      // own enumerable keys only), and each own getter reads once here
+      // instead of per handler read. A non-object args passes through.
+      const ownArgs: Args = args && typeof args === 'object' ? { ...args } : args;
+      if (cmd.startsWith('plugin:')) return handlePlugin(cmd, ownArgs);
       // Own-only dispatch: prototype members (`constructor`, `toString`, …) are
       // not commands and must fall through to the unhandled error.
       const ownHandler = (table: Record<string, (a: Args) => unknown>) =>
@@ -4029,7 +4129,7 @@ export function createMockBackend(
       const handler = ownHandler(handlers as Record<string, (a: Args) => unknown>)
         ?? ownHandler(extraHandlers as Record<string, (a: Args) => unknown>);
       if (!handler) throw new Error(`[mockTauri] Unhandled command: ${cmd}`);
-      return handler(args);
+      return handler(ownArgs);
     },
     state: () => ({ photoStatus: photoStatus(), savedAlbums, wallpapers: wallpapersForRead(), monitors, playlists: playlistsForRead(), settings }),
   };

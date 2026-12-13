@@ -16,11 +16,11 @@ import {
   Trash2,
   Monitor as MonitorIcon,
 } from 'lucide-react';
-import { compareSavedAlbums, useAppStore } from '../../store/useAppStore';
+import { compareSavedAlbums, currentWallpaperForMonitor, useAppStore } from '../../store/useAppStore';
 import { confirmAction, toast } from '../../store/feedback';
 import { parseImportLink } from '../../lib/importLinks';
 import { ALL_DISPLAYS, captionFor, captionOverrides, captionPatch, followDefaultCaptionPatch, hasOwnCaption } from '../../lib/photoCaption';
-import { FIT_MODE_HINT, FIT_MODE_LABEL, GB, MB, OFFLINE_NOTICE, PHOTO_POOL_OPTIONS, PHOTO_ROTATION_INTERVALS, formatBytes, formatOfflinePhotoCount, offlinePhotosForDisplay, photoAlbumTitle, photoPreviewSrc, plural, rustTrim, safeAlbumUrl } from '../../lib/format';
+import { FIT_MODE_HINT, FIT_MODE_LABEL, GB, MB, OFFLINE_NOTICE, PHOTO_POOL_OPTIONS, PHOTO_ROTATION_INTERVALS, formatBytes, formatOfflinePhotoCount, offlinePhotosForDisplay, photoAlbumTitle, photoPreviewSrc, plural, rustTrim, safeAlbumUrl, sourceKey } from '../../lib/format';
 import type { AppSettings, FitMode, MonitorInfo, PhotoCaptionParts, PhotoItem, PhotoStatus, SavedAlbum } from '../../types/ipc';
 import { Badge, SectionTitle, SegmentedControl, Thumb, ToggleRow, ViewHeader, cardGrid } from '../ui';
 import { Dropdown } from '../Dropdown';
@@ -250,6 +250,7 @@ export const PhotosApiView: React.FC = () => {
   const savedAlbums = useAppStore((s) => s.savedAlbums);
   const publicCatalog = useAppStore((s) => s.publicCatalog);
   const monitors = useAppStore((s) => s.monitors);
+  const wallpapers = useAppStore((s) => s.wallpapers);
   const selectedMonitorId = useAppStore((s) => s.selectedMonitorId);
   const setPhotoFilter = useAppStore((s) => s.setPhotoFilter);
   const fetchPublicCatalog = useAppStore((s) => s.fetchPublicCatalog);
@@ -550,8 +551,46 @@ export const PhotosApiView: React.FC = () => {
   const storageLoading = settings === null || photoStatus === null;
   const activeMonitor = monitors.find((monitor) => monitor.monitorId === selectedMonitorId) ?? monitors[0];
   const activeMonitorId = activeMonitor?.monitorId;
-  const currentPhoto =
+  const directCurrentPhoto =
     (activeMonitorId ? photoStatus?.currentPhotoByMonitor?.[activeMonitorId] : null) ?? null;
+  // Span routing: a photo/playlist applied via a secondary carrier lands its
+  // runtime on the span source, but its photoStatus assignment stays keyed by
+  // that carrier — selecting the span source then misses the on-screen photo
+  // with a selected-monitor-only lookup. Fall back across span partners via
+  // the same routed resolution MonitorsView uses: exact-source partners
+  // first (resolved photo or direct entry, newest shown wins), then, in span
+  // mode, any non-pinned partner carrying a photo.
+  const currentPhoto: PhotoItem | null = (() => {
+    if (directCurrentPhoto || !activeMonitor || !photoStatus) return directCurrentPhoto;
+    const latestPhoto = (photos: Array<PhotoItem | null>): PhotoItem | null => {
+      let best: PhotoItem | null = null;
+      let bestTime = -Infinity;
+      for (const photo of photos) {
+        if (!photo) continue;
+        const time = photo.lastShownAt ?? -Infinity;
+        if (time >= bestTime) { best = photo; bestTime = time; }
+      }
+      return best;
+    };
+    const partnerPhotos = (partners: MonitorInfo[]): Array<PhotoItem | null> => partners.flatMap((partner) => [
+      currentWallpaperForMonitor(partner, wallpapers, photoStatus).photo ?? null,
+      photoStatus.currentPhotoByMonitor?.[partner.monitorId] ?? null,
+    ]);
+    const others = monitors.filter((m) => m.monitorId !== activeMonitor.monitorId);
+    if (activeMonitor.activeSource.kind === 'playlist' || activeMonitor.activeSource.kind === 'photo_api') {
+      const exact = others.filter((m) => sourceKey(m.activeSource) === sourceKey(activeMonitor.activeSource));
+      const routed = latestPhoto(partnerPhotos(exact));
+      if (routed) return routed;
+    }
+    if (settings?.multiMonitorMode !== 'span') return null;
+    const activeItem = currentWallpaperForMonitor(activeMonitor, wallpapers, photoStatus).wallpaper;
+    if (activeItem && activeItem.type !== 'photo') return null;
+    const carriers = others.filter((partner) => {
+      const item = currentWallpaperForMonitor(partner, wallpapers, photoStatus).wallpaper;
+      return !item || item.type === 'photo';
+    });
+    return latestPhoto(partnerPhotos(carriers));
+  })();
   const queue = offlinePhotosForDisplay(photoStatus, activeMonitor, settings?.skipMismatchedOrientation ?? true);
   const favorites = photoStatus?.favoritePhotos ?? [];
 
@@ -769,7 +808,12 @@ export const PhotosApiView: React.FC = () => {
       if (landed?.activeSource.kind === 'photo_api') toast.success(`Photos are now on ${displayName}`);
     })();
   };
-  const onPhotos = activeMonitor?.activeSource.kind === 'photo_api';
+  // A playlist displaying a photo is rotated photos too (the backend
+  // supports rotating it): presence of the current photo, not the
+  // photo_api source kind, decides "on photos" — otherwise playlists
+  // falsely claim "not showing photos", offer the destructive Use-photos
+  // here, and disable the queue's Show-next.
+  const onPhotos = currentPhoto !== null;
   const hide = (photo: PhotoItem) =>
     // Honest wording: the backend has no un-hide path — `photo_reset_history`
     // only clears shown history, never the blacklist — so a hidden photo
@@ -884,6 +928,9 @@ export const PhotosApiView: React.FC = () => {
       setAlbumInput((current) => (current === submittedInput ? '' : current));
     } catch (err) {
       setAlbumMsg(err instanceof Error ? err.message : String(err));
+      // Global toast too: switching tabs loses the local message (and input),
+      // so a failure seen only here would vanish with the view.
+      toast.error(err, 'Could not add album');
       // The seq bump discarded any in-flight load: surface its failure (with
       // Retry) instead of leaving the saved-albums area on "Loading…".
       if (loadDiscarded) { albumsLoadInFlightRef.current = false; setAlbumsLoadState('failed'); }
@@ -896,7 +943,6 @@ export const PhotosApiView: React.FC = () => {
 
   const savedSlugs = new Set(savedAlbums.map((a) => a.albumSlug));
   const albumsConfirmed = albumsLoadState === 'ready';
-  const noSavedAlbums = albumsConfirmed && savedAlbums.length === 0;
   const noAlbumsEnabled = albumsConfirmed && savedAlbums.length > 0 && !savedAlbums.some((a) => a.isEnabled);
   const effectiveMaxCache = Math.min(MAX_CACHE, Math.max(MIN_CACHE, maxCache));
   const displayedCache = Math.min(MAX_CACHE, Math.max(MIN_CACHE, cacheDraft ?? effectiveMaxCache));
@@ -1041,11 +1087,8 @@ export const PhotosApiView: React.FC = () => {
             <button type="button" className="button" data-settle-key="albums-retry" disabled={photoActionPending || albumSubmitting} onClick={() => { unmountFocusKeyRef.current = 'albums-retry'; setAlbumsLoadState('unknown'); setAlbumsRetry((n) => n + 1); }}>Retry</button>
           </div>
         )}
-        {mode === 'albums' && noSavedAlbums && (
-          <div role="status" className="offline-notice" style={{ marginTop: 12, marginBottom: 0 }}>
-            <span>No saved albums yet. Add one below, or pick “All public photos” above.</span>
-          </div>
-        )}
+        {/* The empty-albums hint lives once, at the saved-albums grid below;
+            a second copy here duplicated it in Albums mode. */}
         {mode === 'albums' && noAlbumsEnabled && (
           <div role="alert" className="offline-notice" style={{ marginTop: 12, marginBottom: 0 }}>
             <span>No albums are turned on, so “Selected saved albums” can’t pick any photos. Turn on at least one album below.</span>
@@ -1131,6 +1174,7 @@ export const PhotosApiView: React.FC = () => {
                     type="button"
                     className="button button-primary"
                     style={{ width: '100%', marginTop: 10, fontSize: 12 }}
+                    aria-label={savedSlugs.has(album.slug) ? `Saved ${album.title}` : `Add album ${album.title}`}
                     data-settle-key={`catalog-add:${album.slug}`}
                     disabled={savedSlugs.has(album.slug) || photoActionPending || photoStatus?.isRefilling}
                     onClick={() => {

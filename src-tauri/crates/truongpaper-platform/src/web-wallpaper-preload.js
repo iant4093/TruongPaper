@@ -52,6 +52,19 @@
         cb(stereo128Array);
         audioErrorCounts.delete(cb);
       } catch (err) {
+        // Strike only a registration that is STILL current at catch
+        // time (round-32): a callback that unsubscribed itself (or was
+        // replaced) during dispatch and then threw must not earn a
+        // strike — the count is keyed by callback identity, so the
+        // stray entry would be inherited by a later re-registration of
+        // the same function and prune it early. Replacement and
+        // unsubscribe already delete the count; the dead-registration
+        // branch deletes again so nothing the catch recreates survives.
+        if (!reg.active || !audioCallbacks.includes(reg)) {
+          audioErrorCounts.delete(cb);
+          console.error('[TruongPaper WebBridge] Audio callback error:', err);
+          continue;
+        }
         // A consistently throwing listener is pruned after 3 strikes instead of spamming
         // the console (and burning frame time) forever; fresh closures from re-init are
         // new registrations and get their own budget.

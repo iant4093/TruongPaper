@@ -1015,6 +1015,23 @@ struct SceneNode {
     /// in the vector alone, and the parent alignment offset must only be
     /// added for genuinely attached nodes).
     has_attachment: bool,
+    /// Attachment point name + rig index for the per-frame posed
+    /// refresh (`refresh_attachment_points`): the bind-pose point stored
+    /// in `attachment` at load is re-evaluated against the puppet's
+    /// animated bone pose every frame, so attached objects follow the
+    /// moving bone instead of the bind pose.
+    attachment_name: Option<String>,
+    attachment_rig: Option<usize>,
+}
+
+/// A puppet rig referenced by at least one `"attachment"` object: the
+/// parsed skeleton (bones + animations + bind offsets) and its MDAT
+/// attachment points, retained so the graph can re-evaluate attachment
+/// points at the current animated pose per frame.
+#[derive(Debug, Clone)]
+struct PuppetAttachmentRig {
+    skeleton: crate::puppet::PuppetSkeleton,
+    attachments: Vec<crate::scene_attachment::PuppetAttachment>,
 }
 
 /// Loaded scene graph.
@@ -1063,6 +1080,12 @@ pub struct SceneGraph {
     /// load): `layer_tint_may_change` reads this instead of rescanning
     /// every object (including every effect/pass) on each call.
     any_object_has_script: bool,
+    /// Puppet rigs referenced by `"attachment"` objects (see
+    /// `PuppetAttachmentRig`), indexed by `SceneNode::attachment_rig`.
+    attachment_rigs: Vec<PuppetAttachmentRig>,
+    /// Last `seconds` seen by `step_animations`: `apply_user_properties`
+    /// (which carries no clock) refreshes attachment poses at this time.
+    last_animation_seconds: f32,
 }
 
 impl std::fmt::Debug for SceneGraph {
@@ -1278,9 +1301,19 @@ where
                             // true}}`) normalizes like the bare scalar.
                             loop {
                                 match v {
-                                    Value::Object(entries) if entries.len() == 1 => {
-                                        match entries.first() {
-                                            Some((k, inner)) if k == "value" => {
+                                    // Duplicate `value` keys (the Vec-backed
+                                    // object preserves them; serde's map
+                                    // would dedupe last-wins to one entry):
+                                    // unwrap by the last-wins `value` when
+                                    // EVERY key is `value`, regardless of
+                                    // entry count — the len==1 requirement
+                                    // dropped `{"value":1,"value":2}`.
+                                    Value::Object(entries)
+                                        if !entries.is_empty()
+                                            && entries.iter().all(|(k, _)| k == "value") =>
+                                    {
+                                        match entries.last() {
+                                            Some((_, inner)) => {
                                                 v = inner;
                                                 continue;
                                             }
@@ -1751,6 +1784,8 @@ impl SceneGraph {
             animated_objects,
             raw_object_bounds,
             any_object_has_script,
+            attachment_rigs: Vec::new(),
+            last_animation_seconds: 0.0,
         };
         let perspective = raw.is_some()
             && graph
@@ -2105,6 +2140,8 @@ impl SceneGraph {
                 fallback_size,
                 attachment: Vec3::ZERO,
                 has_attachment: false,
+                attachment_name: None,
+                attachment_rig: None,
             };
             if let Some((kind, _)) = loaded {
                 let layer_index = self.layers.len();
@@ -2180,14 +2217,17 @@ impl SceneGraph {
     }
 
     /// Places objects that name a parent puppet's attachment point (`"attachment": "head"`)
-    /// relative to that point's bind pose (see [`crate::scene_attachment`]).
+    /// relative to that point (see [`crate::scene_attachment`]). The bind-pose
+    /// point is stored now; the rig (skeleton + attachments) is retained per
+    /// node so `refresh_attachment_points` can re-evaluate the point at the
+    /// puppet's animated pose every frame instead of only at load.
     fn apply_attachments(&mut self, vfs: &WeVirtualFileSystem, raw: &Value) {
         let Some(objects) = raw.get("objects").and_then(Value::as_array) else {
             return;
         };
-        let mut cache: HashMap<String, Option<(Vec<crate::puppet::PuppetBone>, Vec<_>)>> =
-            HashMap::new();
-        let mut changed = false;
+        // Collect (node, attachment name, puppet path) first so rig
+        // loading can mutate `self.attachment_rigs` freely.
+        let mut wanted: Vec<(usize, String, String)> = Vec::new();
         for (i, obj) in objects.iter().enumerate().take(self.nodes.len()) {
             let Some(name) = obj.get("attachment").and_then(Value::as_str) else {
                 continue;
@@ -2207,18 +2247,39 @@ impl SceneGraph {
             else {
                 continue;
             };
-            let rig = cache.entry(path.clone()).or_insert_with(|| {
-                let bytes = vfs.read_bytes(&path).ok()?;
-                let mesh = truongpaper_we_formats::parse_mdl(&bytes, [0.0, 0.0]).ok()?;
-                let skeleton = crate::puppet::parse_mdl_skeleton(&bytes, &mesh).ok()?;
-                Some((
-                    skeleton.bones,
-                    crate::scene_attachment::parse_attachments(&bytes),
-                ))
+            wanted.push((i, name.to_string(), path));
+        }
+        let mut rig_by_path: HashMap<String, Option<usize>> = HashMap::new();
+        let mut changed = false;
+        for (i, name, path) in wanted {
+            let rig_idx = *rig_by_path.entry(path.clone()).or_insert_with(|| {
+                let loaded = (|| -> Option<PuppetAttachmentRig> {
+                    let bytes = vfs.read_bytes(&path).ok()?;
+                    let mesh = truongpaper_we_formats::parse_mdl(&bytes, [0.0, 0.0]).ok()?;
+                    let skeleton = crate::puppet::parse_mdl_skeleton(&bytes, &mesh).ok()?;
+                    Some(PuppetAttachmentRig {
+                        skeleton,
+                        attachments: crate::scene_attachment::parse_attachments(&bytes),
+                    })
+                })();
+                loaded.map(|rig| {
+                    self.attachment_rigs.push(rig);
+                    self.attachment_rigs.len() - 1
+                })
             });
-            let point = rig.as_ref().and_then(|(bones, attachments)| {
-                crate::scene_attachment::attachment_point(bones, attachments, name)
-            });
+            let Some(rig_idx) = rig_idx else {
+                continue;
+            };
+            let point = {
+                let rig = &self.attachment_rigs[rig_idx];
+                crate::scene_attachment::attachment_point(
+                    &rig.skeleton.bones,
+                    &rig.attachments,
+                    &name,
+                )
+            };
+            self.nodes[i].attachment_rig = Some(rig_idx);
+            self.nodes[i].attachment_name = Some(name);
             if let Some(point) = point {
                 self.nodes[i].attachment = point;
                 self.nodes[i].has_attachment = true;
@@ -2228,6 +2289,84 @@ impl SceneGraph {
         if changed {
             self.recompute_world();
         }
+    }
+
+    /// Re-evaluates every attached node's point at the parent puppet's
+    /// animated bone pose for `seconds` (the same layered clips the
+    /// renderer poses with, resolved against current user properties).
+    /// Returns whether any stored point moved. Skinning matrices are
+    /// cached per rig within the call (several objects may hang off one
+    /// puppet).
+    fn refresh_attachment_points(&mut self, seconds: f32) -> bool {
+        if self.attachment_rigs.is_empty() {
+            return false;
+        }
+        let seconds = if seconds.is_finite() {
+            seconds
+        } else {
+            self.last_animation_seconds
+        };
+        let mut skin_by_rig: HashMap<usize, Vec<Mat4>> = HashMap::new();
+        let mut changed = false;
+        for i in 0..self.nodes.len() {
+            let (Some(rig_idx), Some(name)) = (
+                self.nodes[i].attachment_rig,
+                self.nodes[i].attachment_name.clone(),
+            ) else {
+                continue;
+            };
+            let Some(parent) = self.nodes[i].parent else {
+                continue;
+            };
+            if !skin_by_rig.contains_key(&rig_idx) {
+                let rig = &self.attachment_rigs[rig_idx];
+                let configured = self
+                    .scene
+                    .objects
+                    .get(parent)
+                    .map(|o| o.animation_layers.as_slice())
+                    .unwrap_or(&[]);
+                let mut clips: Vec<crate::puppet::PuppetLayer> = configured
+                    .iter()
+                    .filter(|clip| resolve_bound_bool(&clip.visible, &self.user_props))
+                    .map(|clip| crate::puppet::PuppetLayer {
+                        animation: clip.animation,
+                        blend: resolve_bound_value(&clip.blend, &self.user_props),
+                        rate: resolve_bound_value(&clip.rate, &self.user_props),
+                        additive: clip.additive,
+                    })
+                    .collect();
+                if configured.is_empty() {
+                    if let Some(clip) = rig.skeleton.animations.first() {
+                        clips.push(crate::puppet::PuppetLayer {
+                            animation: clip.id,
+                            blend: 1.0,
+                            rate: 1.0,
+                            additive: false,
+                        });
+                    }
+                }
+                let skin = crate::puppet::layered_bone_matrices(&rig.skeleton, &clips, seconds);
+                skin_by_rig.insert(rig_idx, skin);
+            }
+            let point = {
+                let rig = &self.attachment_rigs[rig_idx];
+                crate::scene_attachment::attachment_point_posed(
+                    &rig.skeleton.bones,
+                    &rig.attachments,
+                    &name,
+                    &skin_by_rig[&rig_idx],
+                )
+            };
+            if let Some(point) = point {
+                if point != self.nodes[i].attachment || !self.nodes[i].has_attachment {
+                    self.nodes[i].attachment = point;
+                    self.nodes[i].has_attachment = true;
+                    changed = true;
+                }
+            }
+        }
+        changed
     }
 
     fn load_layer_kind(
@@ -2587,7 +2726,18 @@ impl SceneGraph {
                 self.camera.zoom = sane_zoom(z);
             }
         }
+        // Puppet attachment points follow the animated bone pose:
+        // re-evaluate them at this frame's pose (even when no keyframe
+        // timeline exists — the puppet clips run on scene time).
+        if seconds.is_finite() {
+            self.last_animation_seconds = seconds;
+        }
+        let attachment_changed = self.refresh_attachment_points(seconds);
         if self.animations.is_empty() {
+            if attachment_changed {
+                self.recompute_world();
+                self.refresh_camera();
+            }
             return;
         }
         let mut transform_changed = false;
@@ -2611,13 +2761,14 @@ impl SceneGraph {
             visibility_changed |= ok && *prop == ScriptProperty::Visible;
         }
         self.animations = anims;
-        if transform_changed {
+        if transform_changed || attachment_changed {
             self.recompute_world();
         }
         // Animated transforms/visibility on a camera ancestor move the
         // composed camera exactly like authored ones: re-resolve it
-        // from the post-animation node states.
-        if transform_changed || visibility_changed {
+        // from the post-animation node states. A moved attachment point
+        // (e.g. a camera hung off a puppet bone) moves it too.
+        if transform_changed || visibility_changed || attachment_changed {
             self.refresh_camera();
         }
     }
@@ -3518,6 +3669,10 @@ impl SceneGraph {
         for li in 0..self.layers.len() {
             self.resolve_layer_values(li);
         }
+        // Attachment poses resolve against the just-updated properties
+        // (animation-layer visibility/blend/rate) at the last stepped
+        // scene time, before the camera reads attachment offsets.
+        let _ = self.refresh_attachment_points(self.last_animation_seconds);
         let perspective = self.camera.projection.is_perspective();
         self.resolve_general(perspective);
         self.recompute_world();
@@ -3995,5 +4150,69 @@ mod round2_tests {
             None,
         );
         assert!(center0.z < -0.9, "zero delta fallback: {center0:?}");
+    }
+
+    #[test]
+    fn round32_raw_bound_mirrors_de_condition_and_dup_value_keys() {
+        // (14) `raw_bound`'s condition normalization mirrors
+        // `de_condition` (we-formats) exactly — same condition string,
+        // same evaluation: numeric cond 2 with mode 1/3 does NOT
+        // enable; mode 2 does. Compared against the schema-deserialized
+        // bound for the same JSON text.
+        let condition_of = |b: &UserBoundValue<bool>| match b {
+            UserBoundValue::Bound {
+                user: Some(UserConditionSpec::Conditional { condition, .. }),
+                ..
+            } => condition.clone(),
+            other => panic!("unexpected bound: {other:?}"),
+        };
+        for cond_json in [
+            "2",
+            "2.5",
+            "true",
+            "false",
+            "\"on\"",
+            "null",
+            "[1]",
+            "{\"a\":1}",
+            "{\"value\":2}",
+            "{\"value\":{\"value\":true}}",
+            "{\"value\":null}",
+            "{\"value\":2,\"x\":1}",
+            // (18) Duplicate `value` keys: serde dedupes last-wins to a
+            // single entry (unwrap -> "2"); the Vec-backed object keeps
+            // both, so the renderer unwraps all-`value` objects by the
+            // last entry regardless of count.
+            "{\"value\":1,\"value\":2}",
+        ] {
+            let src =
+                format!(r#"{{"user":{{"name":"mode","condition":{cond_json}}},"value":true}}"#);
+            let props = UserPropertyMap::new();
+            let raw = raw_bound(Some(&Value::parse(&src).unwrap()), value_to_bool, &props).unwrap();
+            let schema: UserBoundValue<bool> = serde_json::from_str(&src).unwrap();
+            assert_eq!(
+                condition_of(&raw),
+                condition_of(&schema),
+                "condition mismatch for {cond_json}"
+            );
+            for (mode, expected) in [(1, false), (2, true), (3, false)] {
+                let mut p = UserPropertyMap::new();
+                p.insert("mode".into(), serde_json::json!(mode));
+                let raw_bound =
+                    raw_bound(Some(&Value::parse(&src).unwrap()), value_to_bool, &p).unwrap();
+                assert_eq!(
+                    resolve_bound_bool(&raw_bound, &p),
+                    resolve_bound_bool(&schema, &p),
+                    "bool eval mismatch cond={cond_json} mode={mode}"
+                );
+                if cond_json == "2" {
+                    assert_eq!(
+                        resolve_bound_bool(&raw_bound, &p),
+                        expected,
+                        "numeric cond 2, mode {mode}"
+                    );
+                }
+            }
+        }
     }
 }

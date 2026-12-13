@@ -297,7 +297,14 @@ function conditionNumber(value: ConditionValue): number {
       const hit = cache.get(value);
       if (hit !== undefined) return hit;
     }
-    const result = Number(value);
+    // Same bool-word encoding as the string branch, applied to the
+    // joined primitive: Number(['true']) is NaN (the old raw conversion),
+    // but a split result "true" is the bool encoding 1 in arithmetic
+    // (and "false" is 0), exactly as for the scalar string. Recursing
+    // through the string branch gives the identical -0/bool/memo
+    // semantics for the joined text (Number([]) === Number('') === 0,
+    // Number(['-0']) preserves -0, multi-element joins stay NaN).
+    const result = conditionNumber(value.join(','));
     cache?.set(value, result);
     return result;
   }
@@ -725,14 +732,20 @@ export function evaluatePropertyCondition(
       const member = (peek() as { member: 'length' | 'startsWith' | 'endsWith' | 'includes' | 'indexOf' | 'split' | 'toLowerCase' | 'toUpperCase' | 'trim' | 'replace' | 'join' }).member;
       pos += 1;
       if (member === 'length') {
-        // Charge per .length member (plain per-token step, like the other
-        // members' entry charges): the paren backtracking in parseOperand
-        // re-parses a chain ~1000x, and an uncharged .length loop let that
-        // reparse work run unbounded under MAX_STEPS (reading a length is
-        // O(1), but CONSUMING the token is the work being repeated).
+        // Charge per .length member AND scan length-scaled: the paren
+        // backtracking in parseOperand re-parses a chain ~1000x, and an
+        // uncharged .length loop let that reparse work run unbounded
+        // under MAX_STEPS (consuming the token is the work being
+        // repeated). The length-scaled scan charge prices reading the
+        // input's length per reparse like the other members' scans, so
+        // a huge operand re-parsed in a backtracking nest exhausts the
+        // budget proportionally instead of after a fixed token count.
+        const inputLength = value === undefined || value === null ? 0
+          : Array.isArray(value) ? value.length : String(value).length;
         steps += 1;
         if (steps > MAX_STEPS) return PARSE_FAILURE;
-        value = value === undefined || value === null ? 0 : Array.isArray(value) ? value.length : String(value).length;
+        if (!chargeScan(inputLength)) return PARSE_FAILURE;
+        value = inputLength;
         continue;
       }
       // Method members require call parens: a bare reference (`.trim` with no

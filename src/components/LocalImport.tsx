@@ -83,6 +83,10 @@ export const LocalImport: React.FC<{
   // to the trigger and scroll it into view after the user moved on.
   const importInFlightRef = useRef(false);
   const importAwayRef = useRef(false);
+  // Flight generation: a settle scheduled by flight N must not clear
+  // the flight flag (or focus) of a NEWER flight that superseded it
+  // before the rAF fired.
+  const importFlightGenRef = useRef(0);
   // Held-Escape repeat suppression: the first Escape closes the menu and
   // unregisters its handler, so auto-repeat keydowns would sail through to
   // the DetailsDrawer beneath and close it too. The guard stays armed
@@ -175,14 +179,27 @@ export const LocalImport: React.FC<{
   // from wherever the user has put it while the import ran. A recorded
   // away move during the flight cancels the reclaim entirely.
   const refocusTrigger = (hadTriggerFocusAtStart = false) => {
-    const focus = () => {
-      if (importAwayRef.current) return;
-      if (document.activeElement === document.body || (hadTriggerFocusAtStart && document.activeElement === document.body)) {
-        triggerRef.current?.focus();
-      }
+    // The flight flag stays SET until the rAF settle check has run (see
+    // pick()'s finally): clearing it before the frame would leave the
+    // window between settle and frame unrecorded — an away move there
+    // (a click landing focus on <body>) would then be stolen back by
+    // the deferred refocus. Away listeners consult importInFlightRef,
+    // so it clears only here, after the away check, on every path.
+    const flightGen = importFlightGenRef.current;
+    const settleFlight = () => {
+      if (importFlightGenRef.current === flightGen) importInFlightRef.current = false;
     };
-    if (importAwayRef.current) return;
-    if (document.activeElement !== document.body && !hadTriggerFocusAtStart) return;
+    const focus = () => {
+      try {
+        if (importFlightGenRef.current !== flightGen) return;
+        if (importAwayRef.current) return;
+        if (document.activeElement === document.body || (hadTriggerFocusAtStart && document.activeElement === document.body)) {
+          triggerRef.current?.focus();
+        }
+      } finally { settleFlight(); }
+    };
+    if (importAwayRef.current) { settleFlight(); return; }
+    if (document.activeElement !== document.body && !hadTriggerFocusAtStart) { settleFlight(); return; }
     if (typeof requestAnimationFrame === 'function') requestAnimationFrame(focus);
     else window.setTimeout(focus, 0);
   };
@@ -431,6 +448,7 @@ export const LocalImport: React.FC<{
 
   const pick = async (kind: 'folder' | 'video') => {
     if (busyRef.current) return;
+    importFlightGenRef.current += 1;
     importInFlightRef.current = true;
     importAwayRef.current = false;
     setChoosing(false);
@@ -472,7 +490,9 @@ export const LocalImport: React.FC<{
         try { onStatus?.(`Imported “${importedItem.title}”.`); } catch { /* status only */ }
       }
     } finally {
-      importInFlightRef.current = false;
+      // importInFlightRef is NOT cleared here: refocusTrigger clears it
+      // after its rAF/setTimeout settle check, so an away move in the
+      // settle window is still recorded (and cancels the refocus).
       setSharedBusy(false);
       refocusTrigger(hadTriggerFocusAtStart);
     }

@@ -184,7 +184,9 @@
   // schedule time — post-detection intent is spared by the same
   // `gen` vs `resetGen` rule, and the `<source>` legs are scheduled
   // before any prune/reattach leg of the batch so a reattach flushes
-  // the pending clear before it can play a swapped resource.
+  // the pending clear before it can play a swapped resource. Round-32
+  // adds the pure-append stale budget for a play issued after the
+  // append but before the callback (see `noteObserverDrain`).
   const mediaIntentStates = new WeakMap();
   const pendingAsyncResetMedia = new Set();
   function mediaIntentState(element) {
@@ -197,6 +199,18 @@
         resetToggle: -1,
         handledResetEpisode: -1,
         pending: null,
+        // Synchronous-reset counter (round-32): only `resetDeferredPlay`
+        // increments it (observer pure legs increment `resetEpisode`
+        // too), so a drain baseline can tell "a sync src/srcObject/load
+        // reset landed since the last observer drain" apart from this
+        // drain's own observer episode openings.
+        syncResetEpisode: 0,
+        // Intent generation / sync-reset counter as of the END of the
+        // last observer drain that named this element as a record
+        // target (round-32, updated in `noteObserverDrain`). -1 = no
+        // drain has named this element yet.
+        lastObserverDrainGen: -1,
+        lastObserverDrainSyncEpisode: -1,
       };
       mediaIntentStates.set(element, state);
     }
@@ -234,6 +248,7 @@
   function resetDeferredPlay(element) {
     const state = mediaIntentState(element);
     state.resetEpisode += 1;
+    state.syncResetEpisode += 1;
     state.resetGen = state.gen;
     state.resetToggle = hostToggleSeq;
     clearDeferredPlay(element);
@@ -267,21 +282,68 @@
   // native playback already started. Scheduling first means the
   // reattach's `flushAsyncResetClear` lands the clear (and withdraws
   // the park it targets) before any play.
+  // End-of-drain baseline for the pure-append stale budget (round-32,
+  // item 2): a MutationObserver record carries no intent generation,
+  // so a `play()` issued after a `<source>` append but before the
+  // observer callback runs (a microtask after the appending task) is
+  // indistinguishable from a pre-append play by generation alone —
+  // both are already folded into `detectionGen` at callback entry.
+  // The stale-budget approximation: remember the intent generation (and
+  // sync-reset counter) as of the end of the last drain that NAMED the
+  // element as a record target; an observer pure leg then spares the
+  // intent when `gen` advanced since that baseline and no synchronous
+  // reset landed in between (any play since the last drain is assumed
+  // post-append). A legit pre-append intent recorded before the last
+  // drain has `gen == lastObserverDrainGen` and is cleared as before;
+  // an element no drain has named yet (`-1`) keeps the pre-round-32
+  // detection-generation behavior. Existing intent states only — a
+  // drain must not mint state (and a baseline) for never-played media.
+  function noteObserverDrain(records) {
+    try {
+      for (const record of records ?? []) {
+        const target = record?.target;
+        if (!target || (typeof target !== 'object' && typeof target !== 'function')) continue;
+        const state = mediaIntentStates.get(target);
+        if (!state) continue;
+        state.lastObserverDrainGen = state.gen;
+        state.lastObserverDrainSyncEpisode = state.syncResetEpisode;
+      }
+    } catch {}
+  }
+  // Records whose `<source>`-reset legs already ran (round-32, item 1):
+  // the prune drain now schedules them at BOTH the prune entry (before
+  // its reattach backstop) and the drain batch start, and a second
+  // scheduling of the same record object must be a no-op (it would
+  // open a spurious extra episode and re-key the pending clear).
+  const sourceResetProcessedRecords = new WeakSet();
   function processSourceResetRecords(records, detectionGens) {
     if (typeof HTMLSourceElement === 'undefined') return;
     for (const record of records ?? []) {
+      if (record && (typeof record === 'object' || typeof record === 'function')) {
+        if (sourceResetProcessedRecords.has(record)) continue;
+        sourceResetProcessedRecords.add(record);
+      }
       if (!(record.target instanceof HTMLMediaElement)) continue;
-      for (const node of [...(record.addedNodes ?? []), ...(record.removedNodes ?? [])]) {
+      // Added-node legs may take the pure-append stale budget
+      // (round-32, item 2); removal legs never do — a removal
+      // discards the intent keyed at detection, as before.
+      for (const node of record.addedNodes ?? []) {
         if (node instanceof HTMLSourceElement) {
-          scheduleAsyncResetClear(record.target, true, detectionGens?.get(record.target));
+          scheduleAsyncResetClear(record.target, true, detectionGens?.get(record.target), true);
           // Map-form resets on this (possibly newly inserted) source
           // child must clear its parent media too (see wrapSourceAttrMap).
           wrapSourceAttrMap(node, record.target);
         }
       }
+      for (const node of record.removedNodes ?? []) {
+        if (node instanceof HTMLSourceElement) {
+          scheduleAsyncResetClear(record.target, true, detectionGens?.get(record.target), false);
+          wrapSourceAttrMap(node, record.target);
+        }
+      }
     }
   }
-  function scheduleAsyncResetClear(element, observerDetected, detectionGen) {
+  function scheduleAsyncResetClear(element, observerDetected, detectionGen, staleBudgetSpare) {
     if (!element) return;
     const state = mediaIntentState(element);
     // Episode captured at detection time (this call runs in the
@@ -320,6 +382,23 @@
       state.resetToggle = hostToggleSeq;
       state.handledResetEpisode = episode;
       if (detectionGen !== undefined && state.gen !== detectionGen) return;
+      // Pure append+play stale budget (round-32, item 2; see
+      // `noteObserverDrain`): `gen == detectionGen` here, but the play
+      // that produced the current intent may have been issued AFTER
+      // the `<source>` append in the same task, before this observer
+      // callback ran — `detectionGen` (callback entry) already
+      // includes it, so the deferred clear below would wrongly drop a
+      // post-append intent. Spare when the generation advanced since
+      // the last drain that named this element AND no synchronous
+      // reset landed since that drain: the sync counter is what keeps
+      // a handled-sync-then-observer swap clearing (its post-sync play
+      // advanced `gen` too, but a sync reset intervened, and the
+      // append it discards is the one after that play). The episode
+      // opened+handled above still dedupes the paired `emptied`.
+      if (staleBudgetSpare && detectionGen !== undefined
+          && state.lastObserverDrainGen >= 0
+          && state.gen > state.lastObserverDrainGen
+          && state.syncResetEpisode === state.lastObserverDrainSyncEpisode) return;
     } else if (liveEpisode) {
       // Dedupe by element+episode: only the first async leg of this
       // reset acts (spare or schedule the single clear below);
@@ -401,6 +480,22 @@
   }
   function attributeRemovalChanges(element, name, namespace, useNamespace) {
     return attributePresence(element, name, namespace, useNamespace);
+  }
+  // Presence probe for the `removeAttributeNodeNS` wraps (round-32,
+  // item 3): unlike `removeAttributeNS` (a silent no-op when absent),
+  // `removeAttributeNodeNS` THROWS when no such node is associated —
+  // an unconditional pre-native clear discarded the deferred play for
+  // a removal that changed nothing (and then threw anyway). Probe
+  // node presence directly (`getAttributeNodeNS` null check) where
+  // the engine exposes it; engines/fakes without it fall back to the
+  // `attributeRemovalChanges` NS probe above.
+  function attributeNodeRemovalChanges(element, namespace, name) {
+    try {
+      if (element && typeof element.getAttributeNodeNS === 'function') {
+        return element.getAttributeNodeNS(namespace, name) != null;
+      }
+    } catch {}
+    return attributeRemovalChanges(element, name, namespace, true);
   }
   function attributeToggleChanges(element, name, force) {
     if (force === undefined) return true; // a bare toggle always flips
@@ -692,19 +787,30 @@
       const map = element?.attributes;
       if (!map || attrMapWrapped.has(map) || typeof map.setNamedItem !== 'function') return;
       attrMapWrapped.add(map);
-      const wrapMapMethod = (name, resets) => {
+      // `clearAfterNative` (round-32, item 4): the remove forms throw
+      // `NotFoundError` when the named attribute is absent, so clearing
+      // before the native call discarded the deferred play for a
+      // removal that changed nothing (then threw anyway). Remove legs
+      // clear only AFTER the native call succeeds; set legs keep the
+      // clear-before ordering (a set always replaces/adds on success,
+      // and the pinned semantics clear even when the native set then
+      // throws, e.g. an in-use Attr).
+      const wrapMapMethod = (name, resets, clearAfterNative) => {
         try {
           const native = map[name];
           if (typeof native !== 'function') return;
           Object.defineProperty(map, name, {
             configurable: true, writable: true,
             value: function (...args) {
-              if (resets(...args)) {
+              const clearIfResetting = () => {
                 let target = element;
                 try { if (resolveClearTarget) target = resolveClearTarget(); } catch {}
                 if (target) resetDeferredPlay(target);
-              }
-              return native.apply(this, args);
+              };
+              if (!clearAfterNative && resets(...args)) clearIfResetting();
+              const result = native.apply(this, args);
+              if (clearAfterNative && resets(...args)) clearIfResetting();
+              return result;
             },
           });
         } catch {}
@@ -712,9 +818,9 @@
       const nodeResets = (attr) => ['src', 'srcobject'].includes(String(attr?.name ?? '').toLowerCase().split(':').pop());
       const nameResets = (name) => ['src', 'srcobject'].includes(String(name ?? '').toLowerCase().split(':').pop());
       wrapMapMethod('setNamedItem', (attr) => nodeResets(attr));
-      wrapMapMethod('removeNamedItem', (name) => nameResets(name));
+      wrapMapMethod('removeNamedItem', (name) => nameResets(name), true);
       wrapMapMethod('setNamedItemNS', (_ns, attr) => nodeResets(attr));
-      wrapMapMethod('removeNamedItemNS', (_ns, name) => nameResets(name));
+      wrapMapMethod('removeNamedItemNS', (_ns, name) => nameResets(name), true);
     } catch {}
   }
   // A `<source>` child's own NamedNodeMap (`source.attributes.setNamedItem`
@@ -1149,7 +1255,8 @@
       const nativeRemoveAttributeNodeNS = media.removeAttributeNodeNS;
       media.removeAttributeNodeNS = function (namespace, name) {
         const attr = String(name ?? '').toLowerCase().split(':').pop();
-        if (attr === 'src' || attr === 'srcobject') resetDeferredPlay(this);
+        if ((attr === 'src' || attr === 'srcobject')
+            && attributeNodeRemovalChanges(this, namespace, name)) resetDeferredPlay(this);
         return nativeRemoveAttributeNodeNS.apply(this, arguments);
       };
     }
@@ -1290,7 +1397,8 @@
       if (typeof sourceProto.removeAttributeNodeNS === 'function') {
         const nativeSourceRemoveAttributeNodeNS = sourceProto.removeAttributeNodeNS;
         sourceProto.removeAttributeNodeNS = function (namespace, name) {
-          if (sourceNsResets(name)) clearParentMedia(this);
+          if (sourceNsResets(name)
+              && attributeNodeRemovalChanges(this, namespace, name)) clearParentMedia(this);
           return nativeSourceRemoveAttributeNodeNS.apply(this, arguments);
         };
       }
@@ -1726,9 +1834,17 @@
     let queuedRecords = null;
     try { queuedRecords = shadowObserver?.takeRecords() ?? null; } catch {}
     try { processSourceResetRecords(queuedRecords ?? [], observerDetectionGens(queuedRecords ?? [])); } catch {}
-    // Tracked media whose element left the document drops out of the
-    // resume/volume sets on every sweep (see `dropRemovedMediaNodes`).
-    try { pruneDetachedMedia(); } catch {}
+    // The `pruneDetachedMedia` reattach backstop runs AFTER the drain
+    // below (round-32, item 1): it can reattach+play a connected parked
+    // element, and if it ran before the drain its reattach would flush
+    // (consume) the pending `<source>`-reset clear scheduled above —
+    // the drain's own drop leg could then re-park the element
+    // (was-playing) and its restore leg would resurrect+play the
+    // swapped resource, the later clear having already been spent.
+    // Draining first (source legs scheduled, drop parks, restore
+    // flushes the clear before any play) makes the drain the first
+    // reattach opportunity for drained records; the backstop after it
+    // still catches disconnections/reinsertions no record delivered.
     for (const root of [...wiredShadowRoots]) {
       let host = null;
       try { host = wiredShadowHosts.get(root) ?? root.host ?? null; } catch {}
@@ -1785,6 +1901,15 @@
         const drainQueued = new Set();
         const drainSeen = new Set();
         const drainRecords = (recordsToDrain) => {
+          // `<source>`-reset legs FIRST for the whole drained batch
+          // (round-32, item 1), before any per-record drop/restore:
+          // a same-batch reinsertion+swap must have its pending clear
+          // scheduled before the restore leg can reattach+play it.
+          // Deduped per record object, so the up-front scheduling for
+          // the queued batch (and the explicit late-batch call below)
+          // stays the single scheduling; this makes the drain itself
+          // carry the ordering for every batch it is handed.
+          try { processSourceResetRecords(recordsToDrain, observerDetectionGens(recordsToDrain)); } catch {}
           for (const record of recordsToDrain) {
             // A media element removed *itself* (or inside a removed
             // subtree) leaves the resume sets here too, not only in the
@@ -1808,6 +1933,10 @@
               try { syncInsertedSubframes(node, drainSeen); } catch {}
             }
           }
+          // Drain baseline for the pure-append stale budget (round-32,
+          // item 2): generations as of this drain's end, for the
+          // elements its records named.
+          noteObserverDrain(recordsToDrain);
         };
         if (queuedRecords?.length) drainRecords(queuedRecords);
         // Records queued while this prune ran (no page code runs during
@@ -1820,11 +1949,20 @@
         }
       }
     } catch {}
+    // Tracked media whose element left the document drops out of the
+    // resume/volume sets on every sweep (see `dropRemovedMediaNodes`);
+    // connected parked elements reattach here as the missed-record
+    // backstop — after the drain above (round-32, item 1).
+    try { pruneDetachedMedia(); } catch {}
   }
 
   function collectAnimations() {
     pruneDisconnectedShadowRoots();
-    const all = new Set(document.getAnimations());
+    // Unguarded `document.getAnimations()` aborted the pause sweep
+    // mid-way when it threw (round-32, item 5): collect what the
+    // shadow/detached legs below can still reach and continue.
+    let all = new Set();
+    try { all = new Set(document.getAnimations()); } catch {}
     for (const root of wiredShadowRoots) {
       try {
         if (typeof root.getAnimations === 'function') {
@@ -2618,6 +2756,11 @@
         if (paused) { pauseSmilAnimations(); pauseAnimations(); }
         else syncSmilRateStepper();
       } catch {}
+      // Drain baseline for the pure-append stale budget (round-32,
+      // item 2): generations as of this callback's end (including any
+      // recordings its own prune/reattach legs made), for the elements
+      // its records named as targets.
+      noteObserverDrain(records);
     });
     shadowObserver.observe(rootElement, { childList: true, subtree: true });
     // Roots wired before this install (the `attachShadow` wrap runs even
@@ -2806,7 +2949,19 @@
       }
     }
   }
+  // Shared handler validation (round-31 wrapper check, round-32 entry
+  // guard): native timers throw a TypeError for a handler that is
+  // neither callable nor a string. The wrappers below validate with
+  // their own api name as before; validating again at entry creation
+  // keeps a dead, forever-rescheduling entry out of `pendingTimers`
+  // on every path that creates one.
+  function validateTimerHandler(handler, api) {
+    if (typeof handler !== 'function' && typeof handler !== 'string') {
+      throw new TypeError(`Failed to execute '${api}' on 'Window': parameter 1 is not of type 'Function'.`);
+    }
+  }
   function addTimer(handler, delay, intervalMs, args) {
+    validateTimerHandler(handler, intervalMs === null ? 'setTimeout' : 'setInterval');
     const id = ++nextTimerId;
     const ms = Math.max(0, Number(delay) || 0);
     const entry = { id, handler, args, intervalMs, duePage: pageClock(realPerfNow()) + ms, handle: null };
@@ -2833,11 +2988,6 @@
     // `fireTimer`. Validate at the wrapper (mirroring the native
     // error shape) so no such entry is ever created; function and
     // string handlers keep their exact existing semantics.
-    const validateTimerHandler = (handler, api) => {
-      if (typeof handler !== 'function' && typeof handler !== 'string') {
-        throw new TypeError(`Failed to execute '${api}' on 'Window': parameter 1 is not of type 'Function'.`);
-      }
-    };
     window.setTimeout = (handler, delay, ...args) => {
       validateTimerHandler(handler, 'setTimeout');
       return addTimer(handler, delay, null, args);
@@ -3024,7 +3174,15 @@
       // until the thaw reschedules them.
       for (const entry of idleCallbacks.values()) unscheduleIdle(entry);
       for (const element of activeMedia) pauseMedia(element);
-      document.querySelectorAll('video, audio').forEach(pauseMedia);
+      // Unguarded, this aborted the rest of the pause sweep
+      // (round-32, item 5): a throwing query — or one throwing element
+      // — must not skip the detached-park pause or `pauseAnimations`
+      // below. Guard the call and each element.
+      try {
+        document.querySelectorAll('video, audio').forEach((element) => {
+          try { pauseMedia(element); } catch {}
+        });
+      } catch {}
       // Detached was-playing parks are out of `activeMedia` and out of
       // the document query, but still sounding: pause them here too.
       // `pauseMedia` records the resume intent in `playingMedia`

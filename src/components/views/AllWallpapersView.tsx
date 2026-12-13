@@ -329,6 +329,28 @@ export const AllWallpapersView: React.FC<{
     const insideDownloadCard = (target: EventTarget | null) =>
       target instanceof Element && !!target.closest?.('.wallpaper-card.is-downloading');
     const clearIfOutside = (event: Event) => {
+      // Reveal-scroll exemption: tabbing to a below-fold Cancel makes the
+      // browser scroll its scroller to reveal the button — a scroll event
+      // whose target is that scroller ancestor (never inside the card)
+      // while focus sits in the card. Treating it as an away move wiped
+      // the had-focus refs before the activation could read them. Only a
+      // scroll while focus is outside every download card clears: exempt
+      // when the active element is in a download card, or when the scroll
+      // target is the scroller ancestor of the last-focused card.
+      if (event.type === 'scroll') {
+        const activeEl = document.activeElement;
+        const activeCard = activeEl instanceof Element ? activeEl.closest('.wallpaper-card.is-downloading') : null;
+        if (activeCard) return;
+        const focusedId = focusedDownloadIdRef.current;
+        if (focusedId) {
+          let focusedCard = downloadCardElRef.current.get(focusedId) ?? null;
+          if (!focusedCard || !focusedCard.isConnected) {
+            const escaped = focusedId.replace(/["\\]/g, '\\$&');
+            focusedCard = document.querySelector(`.wallpaper-card.is-downloading[data-workshop-id="${escaped}"]`);
+          }
+          if (focusedCard && event.target instanceof Node && event.target.contains(focusedCard)) return;
+        }
+      }
       if (!insideDownloadCard(event.target)) {
         downloadCardHadFocusRef.current = false;
         focusedDownloadIdRef.current = null;

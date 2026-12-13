@@ -956,8 +956,19 @@ fn top_level_object_members(json: &str) -> Option<Vec<(&str, &str)>> {
             }
         }
         let value_end = value_end.or((i >= bytes.len()).then_some(i))?;
-        let raw_value = json[value_start..value_end].trim();
-        let raw_value = raw_value.trim_end_matches('\u{FEFF}').trim_end();
+        let mut raw_value = json[value_start..value_end].trim();
+        // Alternate FEFF/whitespace trailing trims until stable
+        // (mirroring the renderer's salvage loop): a BOM-ws-BOM tail
+        // (`123<BOM> <BOM>`) needs a second pass — the first FEFF trim
+        // exposes whitespace whose trim in turn exposes the earlier
+        // BOM, which a single pass retained.
+        loop {
+            let next = raw_value.trim_end_matches('\u{FEFF}').trim_end();
+            if next.len() == raw_value.len() {
+                break;
+            }
+            raw_value = next;
+        }
         members.push((key, raw_value));
         i = skip_ws(value_end);
         match bytes.get(i) {

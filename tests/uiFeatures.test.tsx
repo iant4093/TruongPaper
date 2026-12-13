@@ -85,9 +85,60 @@ describe('toasts and confirmations', () => {
     const undo = vi.fn();
     render(<FeedbackHost />);
     act(() => { toast.info('Deleted', undo); });
+    // Round-32: the close must go through the STORE dismiss(id) for THIS
+    // toast (the host's local queue splice alone would hide it on screen
+    // while the store entry — and its id — lingered): wrap the store
+    // action so the call is counted, delegating to the real one.
+    const toastId = useFeedback.getState().toasts[0].id;
+    const realDismiss = useFeedback.getState().dismiss;
+    const dismissSpy = vi.fn((id: number) => realDismiss(id));
+    useFeedback.setState({ dismiss: dismissSpy });
+    try {
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Undo' })); });
+      expect(undo).toHaveBeenCalledTimes(1);
+      expect(screen.queryByText('Deleted')).toBeNull();
+      expect(dismissSpy).toHaveBeenCalledWith(toastId);
+      expect(useFeedback.getState().toasts).toEqual([]); // store entry gone, not just hidden
+    } finally {
+      useFeedback.setState({ dismiss: realDismiss });
+    }
+  });
+
+  it('round-32: Undo held across the 4000ms dismiss boundary while pending; rejection keeps the toast + Undo failed toast, retry succeeds', async () => {
+    vi.useFakeTimers();
+    let rejectUndo!: (err: Error) => void;
+    const undoGate = new Promise<void>((_resolve, reject) => { rejectUndo = reject; });
+    // First flight rejects (at release); the retry resolves.
+    const undo = vi.fn()
+      .mockImplementationOnce(() => undoGate)
+      .mockResolvedValue(undefined);
+    render(<FeedbackHost />);
+    act(() => { toast.info('Deleted held', undo); });
+    // Click Undo and keep its flight pending far past the 4000ms
+    // auto-dismiss boundary: the toast must SURVIVE (timer paused while
+    // undoing) — a timer that kept running would take it mid-flight.
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Undo' })); });
     expect(undo).toHaveBeenCalledTimes(1);
-    expect(screen.queryByText('Deleted')).toBeNull();
+    await act(async () => { await vi.advanceTimersByTimeAsync(4001); });
+    expect(screen.getByText('Deleted held')).toBeTruthy();
+    await act(async () => { await vi.advanceTimersByTimeAsync(6000); });
+    expect(screen.getByText('Deleted held')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Undoing…' })).toBeTruthy();
+    // Reject the flight: the toast is KEPT (retryable) and an error toast
+    // says why — the original message never disappears underneath.
+    await act(async () => { rejectUndo(new Error('undo backend exploded')); });
+    await act(async () => {});
+    expect(screen.getByText('Deleted held')).toBeTruthy();
+    expect(useFeedback.getState().toasts.some((t) =>
+      t.tone === 'error' && t.message.includes('Undo failed') && t.message.includes('undo backend exploded'))).toBe(true);
+    // The Undo button is live again (not stuck Undoing…/disabled).
+    const retryButton = screen.getByRole('button', { name: 'Undo' }) as HTMLButtonElement;
+    expect(retryButton.disabled).toBe(false);
+    // Retry succeeds: second undo run, toast closes.
+    await act(async () => { fireEvent.click(retryButton); });
+    expect(undo).toHaveBeenCalledTimes(2);
+    await act(async () => {});
+    expect(screen.queryByText('Deleted held')).toBeNull();
   });
 
   it('round-29 #5: Undo async double-click — second click while pending does not re-run; button disabled while undoing', async () => {
@@ -570,6 +621,63 @@ describe('Application trust declines (round-27 #18)', () => {
     await act(async () => { fireEvent.change(screen.getByRole('textbox', { name: 'Search library' }), { target: { value: 'Aquarium' } }); });
     await screen.findByRole('button', { name: 'Details for Desktop Aquarium (EXE)' });
   };
+  // Round-32 grant counterpart harness (Shows-picker confirm pattern):
+  // intercept application_set_trusted WITHOUT delegating it to the shared
+  // mock backend (the decline legs above and the clone test below still
+  // need APP untrusted there), and arm a landing stub for the apply that
+  // follows the grant — armed BEFORE the trigger click, because these
+  // surfaces run ensureApplicationTrusted first (the prompt is that
+  // helper's confirmAction) and then call the applyMonitorSource their
+  // click handler captured; a stub armed only after the prompt appears
+  // would miss that closure and the real apply would hit the mac-shaped
+  // mock backend's Windows-only refusal.
+  const grantIntercept = () => {
+    const internals = (window as unknown as { __TAURI_INTERNALS__: { invoke: (cmd: string, args?: unknown) => Promise<unknown> } }).__TAURI_INTERNALS__;
+    const realInvoke = internals.invoke;
+    const setTrustedCalls: unknown[] = [];
+    const orderLog: string[] = [];
+    let writeRecorded = false;
+    const invokeSpy = vi.spyOn(internals, 'invoke').mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === 'application_set_trusted') { setTrustedCalls.push(args); orderLog.push('set_trusted'); writeRecorded = true; return null; }
+      if (cmd === 'application_is_trusted' && writeRecorded) return true;
+      return realInvoke(cmd, args);
+    });
+    const realApply = useAppStore.getState().applyMonitorSource;
+    const landingApply = vi.fn(async (monitorId: string, source: Parameters<typeof realApply>[1]) => {
+      if (monitorId === 'DISPLAY-1' && source.kind === 'workshop' && source.wallpaperId === APP_ID) {
+        orderLog.push('landing');
+        useAppStore.setState((state) => ({
+          monitors: state.monitors.map((m) => m.monitorId === monitorId ? { ...m, activeSource: source, activeWallpaperId: APP_ID } : m),
+        }));
+        return;
+      }
+      return realApply(monitorId, source);
+    });
+    return {
+      invokeSpy, setTrustedCalls, orderLog, realApply,
+      armLanding: async () => { await act(async () => { useAppStore.setState({ applyMonitorSource: landingApply }); }); },
+    };
+  };
+  type GrantIntercept = ReturnType<typeof grantIntercept>;
+  const confirmGrantPrompt = async (_intercept: GrantIntercept) => {
+    const prompt = await screen.findByRole('alertdialog', { name: /Run “Desktop Aquarium \(EXE\)”\?/ });
+    await act(async () => { fireEvent.click(within(prompt).getByRole('button', { name: 'Trust and run' })); });
+  };
+  const expectGranted = async (intercept: GrantIntercept) => {
+    await vi.waitFor(() => expect(intercept.setTrustedCalls).toHaveLength(1));
+    expect(intercept.setTrustedCalls[0]).toMatchObject({ wallpaperId: APP_ID });
+    expect(typeof (intercept.setTrustedCalls[0] as { expectedFingerprint?: unknown }).expectedFingerprint).toBe('string');
+    // Grant → applies: the parked source lands on DISPLAY-1, the prompt
+    // clears, and the success toast names the wallpaper.
+    await vi.waitFor(() => expect(useAppStore.getState().monitors[0].activeSource).toEqual({ kind: 'workshop', wallpaperId: APP_ID }));
+    expect(useAppStore.getState().monitors[0].activeWallpaperId).toBe(APP_ID);
+    expect(useAppStore.getState().pendingUntrustedApplication).toBeNull();
+    expect(screen.queryByRole('alertdialog', { name: /Run “Desktop Aquarium \(EXE\)”\?/ })).toBeNull(); // grant prompt closed
+    await vi.waitFor(() => expect(useFeedback.getState().toasts.some((t) =>
+      t.tone === 'success' && t.message === 'Now showing Desktop Aquarium (EXE)')).toBe(true));
+    // Consent strictly before the landing apply.
+    expect(intercept.orderLog).toEqual(['set_trusted', 'landing']);
+  };
 
   it('DetailsDrawer: declining the trust prompt does not apply (info toast, no park)', async () => {
     await openApp();
@@ -729,6 +837,63 @@ describe('Application trust declines (round-27 #18)', () => {
       expect(await screen.findByRole('option', { name: /Desktop Aquarium \(EXE\) \(Application — not trusted\)/ })).toBeTruthy();
     } finally {
       invokeSpy.mockRestore();
+    }
+  });
+
+  it('round-32: DetailsDrawer CONFIRM counterpart — granting the trust prompt applies the wallpaper', async () => {
+    await openApp();
+    await act(async () => { useFeedback.setState({ toasts: [] }); });
+    const before = sourcesNow();
+    const intercept = grantIntercept();
+    try {
+      await intercept.armLanding();
+      await searchAquarium();
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Details for Desktop Aquarium (EXE)' })); });
+      const drawer = within(await screen.findByRole('complementary', { name: 'Wallpaper details' }));
+      await act(async () => { fireEvent.click(drawer.getByRole('button', { name: 'Set as wallpaper' })); });
+      await confirmGrantPrompt(intercept);
+      await expectGranted(intercept);
+    } finally {
+      intercept.invokeSpy.mockRestore();
+      await act(async () => { useAppStore.setState({ applyMonitorSource: intercept.realApply }); });
+      await act(async () => { await intercept.realApply('DISPLAY-1', before[0]); });
+    }
+  });
+
+  it('round-32: Library card CONFIRM counterpart — granting the trust prompt applies the wallpaper', async () => {
+    await openApp();
+    await act(async () => { useFeedback.setState({ toasts: [] }); });
+    const before = sourcesNow();
+    const intercept = grantIntercept();
+    try {
+      await intercept.armLanding();
+      await searchAquarium();
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Set as wallpaper: Desktop Aquarium (EXE)' })); });
+      await confirmGrantPrompt(intercept);
+      await expectGranted(intercept);
+    } finally {
+      intercept.invokeSpy.mockRestore();
+      await act(async () => { useAppStore.setState({ applyMonitorSource: intercept.realApply }); });
+      await act(async () => { await intercept.realApply('DISPLAY-1', before[0]); });
+    }
+  });
+
+  it('round-32: SteamWorkshop Installed CONFIRM counterpart — granting the trust prompt applies the wallpaper', async () => {
+    await openApp();
+    await act(async () => { useFeedback.setState({ toasts: [] }); });
+    const before = sourcesNow();
+    const intercept = grantIntercept();
+    try {
+      await intercept.armLanding();
+      await goto('Workshop', /^Workshop$/);
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Installed' })); });
+      await act(async () => { fireEvent.click(await screen.findByRole('button', { name: 'Set as wallpaper: Desktop Aquarium (EXE)' }, { timeout: 5000 })); });
+      await confirmGrantPrompt(intercept);
+      await expectGranted(intercept);
+    } finally {
+      intercept.invokeSpy.mockRestore();
+      await act(async () => { useAppStore.setState({ applyMonitorSource: intercept.realApply }); });
+      await act(async () => { await intercept.realApply('DISPLAY-1', before[0]); });
     }
   });
 });
@@ -2288,6 +2453,20 @@ describe('status banner and photo timer', () => {
     expect(banner?.textContent).toContain('Saved');
     expect(banner?.textContent).not.toContain('First');
     expect(document.querySelector('.toast-stack')).toBeNull();
+    // Round-32: dismissing the successor (Saved) must NOT resurrect its
+    // batch predecessor (First) as the banner — both were pushed in ONE
+    // batch, so First was marked shown/superseded without ever being the
+    // banner. The store still holds First's entry after Saved's dismiss;
+    // a banner that fell back to the newest remaining toast would
+    // resurrect it here.
+    const savedId = useFeedback.getState().toasts.find((t) => t.message === 'Saved')!.id;
+    const closeBtn = banner!.querySelector('.status-banner-close') as HTMLButtonElement;
+    expect(closeBtn).toBeTruthy();
+    await act(async () => { fireEvent.click(closeBtn); });
+    expect(useFeedback.getState().toasts.map((t) => t.message)).toEqual(['First']); // Saved dismissed in the store
+    expect(document.querySelector('.app-sidebar .status-banner')).toBeNull(); // …but First does NOT resurrect
+    expect(document.querySelector('.app-sidebar .status-banner-slot')?.textContent ?? '').not.toContain('First');
+    expect(savedId).toBeGreaterThan(0);
   });
 
   it('sets how often photos change from Photography', async () => {

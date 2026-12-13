@@ -449,15 +449,19 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
     cancelWorkshopDownload(workshopId)
       .then((found) => {
         if (found) { endFlightUnlessRetrying(); return; }
-        clear();
+        // Generation guard BEFORE clear(): a late first-cancel settling after
+        // a newer flight marked cancelling again must not remove that new
+        // mark (which would re-enable Cancel for a duplicate cancel).
         if (dismissHandledThisSettle()) { endFlightUnlessRetrying(); return; }
+        clear();
         toast.info('That download is not running yet. Try again in a moment.');
         recoverFocus(hadFocusAtInitiation, workshopId);
         endFlightUnlessRetrying();
       })
       .catch((e) => {
-        clear();
+        // Same guard-before-clear ordering as the found leg above.
         if (dismissHandledThisSettle()) { endFlightUnlessRetrying(); return; }
+        clear();
         toast.error(e, 'Could not cancel the download');
         recoverFocus(hadFocusAtInitiation, workshopId);
         endFlightUnlessRetrying();

@@ -215,6 +215,68 @@ const latestProbeByWorkshop = new Map<string, { token: number; settled: boolean 
  *  the source its previous attempt actually used instead of assuming Steam. */
 const lastStartSourceByWorkshop = new Map<string, WorkshopDownloadSource>();
 
+/**
+ * The store's own last-source record (`downloadSources` in useAppStore,
+ * written by every `downloadWorkshopItem` call): an external
+ * Library-started GG attempt whose start this modal never recorded
+ * still has its gg record there, and must label GG, not fall back to
+ * Steam. The record is read defensively from store state (Map or plain
+ * record) when exposed; the tracking wrapper below additionally
+ * records every store download call's resolved source into
+ * `lastStartSourceByWorkshop`, so external starts made after this
+ * module loads are captured the same way modal starts are.
+ */
+const storeDownloadSourceFor = (workshopId: string, rawSources?: unknown): WorkshopDownloadSource | null => {
+  let sources = rawSources;
+  if (sources === undefined) {
+    try { sources = (useAppStore.getState() as unknown as { downloadSources?: unknown }).downloadSources; } catch { sources = undefined; }
+  }
+  try {
+    let value: unknown;
+    if (sources instanceof Map) value = sources.get(workshopId);
+    else if (sources && typeof sources === 'object') value = (sources as Record<string, unknown>)[workshopId];
+    else return null;
+    return value === 'ggnetwork' || value === 'steam' ? value : null;
+  } catch { return null; }
+};
+const recordDownloadActionSource = (urlOrId: string, source: WorkshopDownloadSource | null): void => {
+  if (!source) return;
+  const idParam = urlOrId.match(/[?&#]id=([^&#]*)/)?.[1];
+  lastStartSourceByWorkshop.set(urlOrId, source);
+  if (idParam) lastStartSourceByWorkshop.set(idParam, source);
+  try {
+    const inspected = useAppStore.getState().inspectedWorkshop;
+    if (inspected && (urlOrId === inspected.workshopId || idParam === inspected.workshopId)) {
+      lastStartSourceByWorkshop.set(inspected.workshopId, source);
+    }
+  } catch { /* inspected mirror is best-effort */ }
+};
+const downloadWorkshopTrackingMark = Symbol('workshop-download-source-tracked');
+const ensureDownloadSourceTracking = (): void => {
+  try {
+    const current = useAppStore.getState().downloadWorkshopItem;
+    if (!current || (current as unknown as Record<symbol, unknown>)[downloadWorkshopTrackingMark]) return;
+    const wrapped = async (urlOrId: string, source?: WorkshopDownloadSource): Promise<void> => {
+      const idParam = urlOrId.match(/[?&#]id=([^&#]*)/)?.[1];
+      const lookupId = idParam ?? urlOrId;
+      const resolved = source
+        ?? storeDownloadSourceFor(lookupId)
+        ?? storeDownloadSourceFor(urlOrId)
+        ?? lastStartSourceByWorkshop.get(lookupId)
+        ?? lastStartSourceByWorkshop.get(urlOrId)
+        ?? null;
+      recordDownloadActionSource(urlOrId, resolved);
+      // Preserve the caller's arity (a source-less retry must stay a
+      // one-argument call, exactly as the store action was invoked).
+      if (source === undefined) await current(urlOrId);
+      else await current(urlOrId, source);
+    };
+    (wrapped as unknown as Record<symbol, unknown>)[downloadWorkshopTrackingMark] = true;
+    useAppStore.setState({ downloadWorkshopItem: wrapped });
+  } catch { /* tracking is best-effort: downloads still delegate unwrapped */ }
+};
+try { ensureDownloadSourceTracking(); } catch { /* store unavailable at import: mount re-checks */ }
+
 /** Cancelling marks clear on a downloading→finished transition derived from
  *  the app store itself (module subscriber), not from a per-instance
  *  prev-progress ref seeded at mount: a remount that seeds "finished"
@@ -310,6 +372,12 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
   const guestStatus = useAppStore((s) => (preview ? s.guestAvailability[preview.workshopId] : undefined));
 
   const download = useAppStore((s) => s.downloadWorkshopItem);
+  // Re-wrap a replaced download action so external starts stay tracked
+  // (see ensureDownloadSourceTracking above); a no-op once wrapped.
+  useEffect(() => { ensureDownloadSourceTracking(); }, [download]);
+  // The store's last-source record, when exposed in state (see
+  // storeDownloadSourceFor): consulted for external attempts below.
+  const storeDownloadSources = useAppStore((s) => (s as unknown as { downloadSources?: unknown }).downloadSources);
   const cancelDownload = useAppStore((s) => s.cancelWorkshopDownload);
   const openAuth = useAppStore((s) => s.openSteamAuthModal);
   // Starting state is fully derived from the module external store above
@@ -541,18 +609,23 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
   // payload `source` read is always null in production and must not be the
   // primary signal (a stale entry carrying one would also mislabel the
   // current attempt). Derive the source from the LOCAL start records for
-  // this workshop instead: the in-flight starting record, else the last
-  // source this modal started for it (`lastStartSourceByWorkshop` — the
-  // store's own external retry replays exactly that source, since its
-  // `downloadSources` record was written by the same start). A payload
-  // `source`, when a payload ever carries one, is only a fallback after the
-  // local records; Steam (the store's retry default) is last.
+  // this workshop instead: the in-flight starting record, else the
+  // store's own `downloadSources` record for it (written by EVERY store
+  // download call, including external Library starts this modal never
+  // recorded), else the last source this modal started for it
+  // (`lastStartSourceByWorkshop` — the store's external retry replays
+  // exactly that source, since its record was written by the same
+  // start; the tracking wrapper above keeps it fed by external calls
+  // too). A payload `source`, when a payload ever carries one, is only
+  // a fallback after those records; Steam (the store's retry default)
+  // is last.
   const entrySource: WorkshopDownloadSource | null = (() => {
     const raw = (downloadsById[preview?.workshopId ?? ''] as unknown as { source?: unknown } | undefined)?.source;
     return raw === 'ggnetwork' || raw === 'steam' ? raw : null;
   })();
   const externalAttemptSource: WorkshopDownloadSource =
     (preview ? startingById.get(preview.workshopId) : undefined)
+    ?? (preview ? storeDownloadSourceFor(preview.workshopId, storeDownloadSources) : null)
     ?? (preview ? lastStartSourceByWorkshop.get(preview.workshopId) : undefined)
     ?? entrySource
     ?? 'steam';

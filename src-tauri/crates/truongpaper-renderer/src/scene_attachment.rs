@@ -149,13 +149,8 @@ fn parse_mdat_at(bytes: &[u8], start: usize) -> Option<Vec<PuppetAttachment>> {
     Some(out)
 }
 
-/// Bind-pose position of attachment `name` in the puppet's layer-local space.
-pub fn attachment_point(
-    bones: &[PuppetBone],
-    attachments: &[PuppetAttachment],
-    name: &str,
-) -> Option<Vec3> {
-    let a = attachments.iter().find(|a| a.name == name)?;
+/// Bind world matrices (`world[i] = world[parent] * transform[i]`).
+fn bind_worlds(bones: &[PuppetBone]) -> Vec<Mat4> {
     let mut world = vec![Mat4::IDENTITY; bones.len()];
     for (i, b) in bones.iter().enumerate() {
         let parent = b
@@ -164,6 +159,16 @@ pub fn attachment_point(
             .unwrap_or(Mat4::IDENTITY);
         world[i] = parent * b.transform;
     }
+    world
+}
+
+/// Attachment `name`'s point from per-bone world matrices (bind or posed).
+fn attachment_point_from_worlds(
+    world: &[Mat4],
+    attachments: &[PuppetAttachment],
+    name: &str,
+) -> Option<Vec3> {
+    let a = attachments.iter().find(|a| a.name == name)?;
     let bone = world.get(a.bone)?;
     let p4 = (*bone * a.local).w_axis;
     // Perspective divide: a projective bind/local matrix puts the point at w != 1, and
@@ -173,6 +178,40 @@ pub fn attachment_point(
     }
     let p = p4.truncate() / p4.w;
     p.is_finite().then_some(p)
+}
+
+/// Bind-pose position of attachment `name` in the puppet's layer-local space.
+pub fn attachment_point(
+    bones: &[PuppetBone],
+    attachments: &[PuppetAttachment],
+    name: &str,
+) -> Option<Vec3> {
+    let world = bind_worlds(bones);
+    attachment_point_from_worlds(&world, attachments, name)
+}
+
+/// Current-pose position of attachment `name`: `skinning[i]` matrices
+/// (`posed_world * bind_world^-1`, as produced by the puppet animators)
+/// recover each bone's posed world (`skinning * bind_world`), so an
+/// object hung off a puppet attachment follows the animated bone
+/// instead of staying at the bind pose. A missing/non-finite skinning
+/// entry leaves that bone at its bind world.
+pub fn attachment_point_posed(
+    bones: &[PuppetBone],
+    attachments: &[PuppetAttachment],
+    name: &str,
+    skinning: &[Mat4],
+) -> Option<Vec3> {
+    let bind = bind_worlds(bones);
+    let posed: Vec<Mat4> = bind
+        .iter()
+        .enumerate()
+        .map(|(i, b)| match skinning.get(i) {
+            Some(s) if s.is_finite() => *s * *b,
+            _ => *b,
+        })
+        .collect();
+    attachment_point_from_worlds(&posed, attachments, name)
 }
 
 #[cfg(test)]
@@ -369,5 +408,34 @@ mod tests {
             Some(Vec3::new(15.0, 120.0, 0.0))
         );
         assert_eq!(attachment_point(&bones, &a, "tail"), None);
+    }
+
+    #[test]
+    fn posed_point_follows_animated_bone() {
+        // (17) Skinning matrix `posed * bind^-1` recovers the posed
+        // world: translating the root bone by (10, 0) in the pose moves
+        // the attachment point by the same delta; identity skinning is
+        // exactly the bind pose.
+        let bones = [bone(None, 10.0, 0.0), bone(Some(0), 0.0, 100.0)];
+        let a = parse_attachments(&mdat(&[(1, "head", [5.0, 20.0])]));
+        assert_eq!(
+            attachment_point_posed(&bones, &a, "head", &[Mat4::IDENTITY, Mat4::IDENTITY]),
+            Some(Vec3::new(15.0, 120.0, 0.0))
+        );
+        // The animator's world chain gives the child the same skinning
+        // translation (posed1 = T(20,100) = skin1 * bind1).
+        let skin = [
+            Mat4::from_translation(Vec3::new(10.0, 0.0, 0.0)),
+            Mat4::from_translation(Vec3::new(10.0, 0.0, 0.0)),
+        ];
+        assert_eq!(
+            attachment_point_posed(&bones, &a, "head", &skin),
+            Some(Vec3::new(25.0, 120.0, 0.0))
+        );
+        // Missing skinning entries fall back to bind worlds.
+        assert_eq!(
+            attachment_point_posed(&bones, &a, "head", &[]),
+            Some(Vec3::new(15.0, 120.0, 0.0))
+        );
     }
 }

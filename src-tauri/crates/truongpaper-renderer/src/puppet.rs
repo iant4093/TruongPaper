@@ -401,10 +401,12 @@ fn parse_mdla(
     // range lookup for a later start could ever reuse it.
     let mut exact_resyncs: std::collections::BTreeMap<usize, usize> =
         std::collections::BTreeMap::new();
-    // Non-exact resync results (empty/unknown-mode successors found
-    // ahead of a far anchored clip) as ranges, mirroring the exact
-    // map: a scan from `from` resolving to `q` certifies that any
-    // start in `[from, q]` resolves to the same successor.
+    // Certified non-exact resync results (anchored-best successors)
+    // as ranges, mirroring the exact map: a scan from `from`
+    // resolving to `q` certifies that any start in `[from, q]`
+    // resolves to the same successor. Window-anchored results
+    // (fallback / non-anchored-before) certify no range and are not
+    // inserted here (see `range_certified` in the scan).
     let mut nonexact_resyncs: std::collections::BTreeMap<usize, usize> =
         std::collections::BTreeMap::new();
     // Certified no-anchor ranges `[start, end)` (merged, in order): a
@@ -517,7 +519,7 @@ fn parse_mdla(
                         .filter(|&&(a, b)| a <= tracks_end && tracks_end < b)
                         .map(|&(_, b)| b)
                         .unwrap_or(tracks_end);
-                    let (found, exact, certified_end) =
+                    let (found, exact, certified_end, range_certified) =
                         find_next_header_inner_skip(bytes, tracks_end, skip_until);
                     resync_memo.insert(tracks_end, found);
                     if certified_end > tracks_end {
@@ -532,8 +534,15 @@ fn parse_mdla(
                         if let Some(p) = found {
                             exact_resyncs.insert(tracks_end, p);
                         }
-                    } else if let Some(p) = found {
-                        nonexact_resyncs.insert(tracks_end, p);
+                    } else if range_certified {
+                        // Only anchored-best non-exact results certify
+                        // `[from, found]` reuse (subset-stable scores,
+                        // no earlier non-anchored header); fallback and
+                        // non-anchored-before results are window-anchored
+                        // and are memoized only by exact start above.
+                        if let Some(p) = found {
+                            nonexact_resyncs.insert(tracks_end, p);
+                        }
                     }
                     found
                 };
@@ -1155,7 +1164,14 @@ fn exact_header_excluding(bytes: &[u8], pos: usize, exclude: usize) -> bool {
 /// shifted candidate outscores it. Used as the post-trailer gate — a merely
 /// plausible shifted parse must resync instead of being trusted.
 fn exact_header(bytes: &[u8], pos: usize) -> bool {
-    let Some(score) = header_score(bytes, pos, true) else {
+    exact_header_with_score(bytes, pos, header_score(bytes, pos, true))
+}
+
+/// [`exact_header`] on a precomputed `header_score(bytes, pos, true)`:
+/// the streaming anchor scan scores each candidate once and reuses the
+/// score here instead of paying `exact_header`'s rescore per candidate.
+fn exact_header_with_score(bytes: &[u8], pos: usize, scored: Option<i32>) -> bool {
+    let Some(score) = scored else {
         return false;
     };
     if score < 60 {
@@ -1369,7 +1385,7 @@ fn find_next_header(bytes: &[u8], from: usize) -> Option<usize> {
 /// next header sits ~30 bytes ahead do not each rescan and re-sort
 /// the whole remaining window.
 fn find_next_header_inner(bytes: &[u8], from: usize) -> (Option<usize>, bool) {
-    let (found, exact, _) = find_next_header_inner_skip(bytes, from, from);
+    let (found, exact, _, _) = find_next_header_inner_skip(bytes, from, from);
     (found, exact)
 }
 
@@ -1381,17 +1397,27 @@ fn find_next_header_inner(bytes: &[u8], from: usize) -> (Option<usize>, bool) {
 /// certified no-anchor end for this call's window (`end` when the
 /// anchored pass exhausted the window meeting no anchor, else 0);
 /// `[from, certified)` is then anchor-free for the caller's memo.
+/// The fourth result certifies the `[from, found]` range-reuse
+/// claim for the caller's successor memo: true only when `found`
+/// came from the anchored pass as its winner (exact, or best-scoring
+/// anchored candidate with no earlier non-anchored header) — a later
+/// start inside `[from, found]` then resolves to the same successor
+/// (subset candidates, same scores, no non-anchored header in
+/// between). Fallback-sourced and non-anchored-before results are
+/// window-anchored (their 4096-byte search window is fixed at their
+/// first hit, which shifts with the scan start), so they certify no
+/// range and must not be range-cached.
 fn find_next_header_inner_skip(
     bytes: &[u8],
     from: usize,
     skip_until: usize,
-) -> (Option<usize>, bool, usize) {
+) -> (Option<usize>, bool, usize, bool) {
     let end = bytes
         .len()
         .saturating_sub(24)
         .min(from.saturating_add(MAX_HEADER_SCAN));
     if from >= end {
-        return (None, false, 0);
+        return (None, false, 0, false);
     }
     // Anchored scan first: a real clip header's mode string (`loop\0`/`single\0`/
     // `mirror\0`, case-insensitive) sits a name-length after the id+unk pair, so the
@@ -1443,8 +1469,19 @@ fn find_next_header_inner_skip(
         }
     };
     let mut stream_best_exact: Option<usize> = None;
+    // Streaming best anchored SCORE (the non-exact winner when no
+    // candidate is exact): tracked per batch alongside the exact
+    // check, with the same generation-horizon exit — a candidate at
+    // the provable score maximum (anchor 30 + printable name 50 +
+    // zero-unk 40 + credible-id 15 = 135) cannot be outscored, and
+    // past the horizon no future candidate can even tie it from an
+    // earlier position, so the anchored pass exits early there too
+    // instead of only on the exact path.
+    const MAX_HEADER_SCORE: i32 = 135;
+    let mut stream_best_anchored: Option<(i32, usize)> = None;
     let mut exact_seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
     let mut early_exact_exit = false;
+    let mut early_best_exit = false;
     let mut last_name_start: usize;
     'anchors: while i <= anchor_end {
         let anchor_len = match bytes[i].to_ascii_lowercase() {
@@ -1567,7 +1604,17 @@ fn find_next_header_inner_skip(
             if !exact_seen.insert(p) {
                 continue;
             }
-            if !exact_header(bytes, p) {
+            let cand_score = header_score(bytes, p, true);
+            if let Some(s) = cand_score {
+                let better = match stream_best_anchored {
+                    None => true,
+                    Some((bs, bp)) => s > bs || (s == bs && p < bp),
+                };
+                if better {
+                    stream_best_anchored = Some((s, p));
+                }
+            }
+            if !exact_header_with_score(bytes, p, cand_score) {
                 continue;
             }
             match stream_best_exact {
@@ -1602,6 +1649,20 @@ fn find_next_header_inner_skip(
                 break 'anchors;
             }
         }
+        // Streaming non-exact exit: a max-score anchored candidate
+        // past the same generation horizon cannot be beaten or tied
+        // from an earlier position by any future candidate, so the
+        // anchored pass stops here (the post-loop walks below then
+        // run over the collected prefix only).
+        if let Some((s, b)) = stream_best_anchored {
+            if s >= MAX_HEADER_SCORE
+                && i > b.saturating_add(4108)
+                && last_name_start > b.saturating_add(27)
+            {
+                early_best_exit = true;
+                break 'anchors;
+            }
+        }
         if candidates.len() >= MAX_CANDIDATES {
             break 'anchors;
         }
@@ -1613,6 +1674,7 @@ fn find_next_header_inner_skip(
     // with the caller's certified prefix that makes `[from, end)`
     // anchor-free.
     let certified_no_anchor = if !early_exact_exit
+        && !early_best_exit
         && !had_anchor
         && i > anchor_end
         && candidates.len() < MAX_CANDIDATES
@@ -1624,9 +1686,9 @@ fn find_next_header_inner_skip(
     if early_exact_exit {
         if let Some(p) = stream_best_exact {
             if let Some(q) = nonanchored_header_before(bytes, from, p) {
-                return (Some(q), false, certified_no_anchor);
+                return (Some(q), false, certified_no_anchor, false);
             }
-            return (Some(p), true, certified_no_anchor);
+            return (Some(p), true, certified_no_anchor, true);
         }
     }
     candidates.sort_unstable();
@@ -1673,9 +1735,9 @@ fn find_next_header_inner_skip(
     }
     if let Some(p) = best_exact {
         if let Some(q) = nonanchored_header_before(bytes, from, p) {
-            return (Some(q), false, certified_no_anchor);
+            return (Some(q), false, certified_no_anchor, false);
         }
-        return (Some(p), true, certified_no_anchor);
+        return (Some(p), true, certified_no_anchor, true);
     }
     let mut best: Option<(i32, usize)> = None;
     for p in candidates {
@@ -1687,9 +1749,12 @@ fn find_next_header_inner_skip(
     }
     if let Some((_, p)) = best {
         if let Some(q) = nonanchored_header_before(bytes, from, p) {
-            return (Some(q), false, certified_no_anchor);
+            return (Some(q), false, certified_no_anchor, false);
         }
-        return (Some(p), false, certified_no_anchor);
+        // Anchored-best winner: subset-stable for later starts inside
+        // `[from, p]` (same scores, no non-anchored header before p),
+        // so the range is certified for the caller's memo.
+        return (Some(p), false, certified_no_anchor, true);
     }
     // Fallback for headers with an unusual/empty mode string the anchors miss: a
     // byte scan with a cheap bounded prefilter (id > 0 and short name/mode cstrings)
@@ -1763,7 +1828,7 @@ fn find_next_header_inner_skip(
             }
         }
     }
-    (best.map(|(_, p)| p), false, certified_no_anchor)
+    (best.map(|(_, p)| p), false, certified_no_anchor, false)
 }
 
 fn sane_or(v: f32, fallback: f32) -> f32 {
@@ -2690,6 +2755,71 @@ mod resync_tests {
             .rev()
             .find_map(|(_, &found)| (500 <= found).then_some(found));
         assert_eq!(hit, Some(1000));
+    }
+
+    #[test]
+    fn round32_nonexact_streaming_exit_and_range_provenance() {
+        // (22) A max-score anchored header followed by an anchor-dense
+        // junk tail: the anchored pass exits early (streaming best)
+        // and still returns the earlier non-anchored header — the
+        // result differs from the exact winner, so it is NOT
+        // range-certified (window-anchored provenance).
+        fn header_mode(id: i32, name: &[u8], mode: &[u8]) -> Vec<u8> {
+            let mut b = Vec::new();
+            b.extend(id.to_le_bytes());
+            b.extend(0i32.to_le_bytes());
+            b.extend(name);
+            b.push(0);
+            b.extend(mode);
+            b.push(0);
+            b.extend(30.0f32.to_le_bytes());
+            b.extend(10i32.to_le_bytes());
+            b.extend(0i32.to_le_bytes());
+            b.extend(2u32.to_le_bytes());
+            b.extend(vec![0u8; 16]);
+            b
+        }
+        let mut bytes = vec![0xffu8; 9];
+        let at_mid = bytes.len();
+        bytes.extend(header_mode(2, b"mid", b""));
+        bytes.extend([0xffu8; 3]);
+        let at_anchor = bytes.len();
+        bytes.extend(header_custom(3, [0, 0, 0, 0], b"wave"));
+        assert_eq!(header_score(&bytes, at_anchor, true), Some(135));
+        for _ in 0..2000 {
+            bytes.extend(vec![b'a'; 100]);
+            bytes.extend(b"loop\0");
+        }
+        let (found, exact, _, certified) = find_next_header_inner_skip(&bytes, 0, 0);
+        assert_eq!(found, Some(at_mid), "non-anchored header must win");
+        assert!(!exact);
+        assert!(!certified, "non-anchored-before results certify no range");
+        // Exact winner certifies its range.
+        let mut bytes = vec![0u8; 32];
+        let at = bytes.len();
+        bytes.extend(header_custom(7, [0, 0, 0, 0], b"wave"));
+        let (found, exact, _, certified) = find_next_header_inner_skip(&bytes, 0, 0);
+        assert_eq!((found, exact, certified), (Some(at), true, true));
+        // Fallback-only header (no anchor anywhere): not certified.
+        let mut bytes = vec![0xffu8; 9];
+        let at = bytes.len();
+        bytes.extend(header_mode(2, b"mid", b""));
+        let (found, exact, _, certified) = find_next_header_inner_skip(&bytes, 0, 0);
+        assert_eq!((found, exact, certified), (Some(at), false, false));
+        // Anchored-best non-exact (no exact candidate, no earlier
+        // non-anchored header): range-certified for the memo. A
+        // non-printable name scores 35 (anchor 30 - 50 + unk0 40 +
+        // id 15) — anchored and plausible, but below the exact
+        // threshold, and every shift parse is implausible.
+        let mut bytes = vec![0xffu8; 9];
+        let at = bytes.len();
+        bytes.extend(header_custom(7, [0, 0, 0, 0], &[1, 2]));
+        assert_eq!(header_score(&bytes, at, true), Some(35));
+        assert!(!exact_header(&bytes, at));
+        let (found, exact, _, certified) = find_next_header_inner_skip(&bytes, 0, 0);
+        assert!(found.is_some(), "anchored candidate must be found");
+        assert!(!exact, "sub-threshold candidate is not exact");
+        assert!(certified, "anchored-best results certify [from, found]");
     }
 }
 

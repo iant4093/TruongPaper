@@ -207,6 +207,17 @@ export const DetailsDrawer: React.FC<{
   const favAwayRef = useRef(false);
   const favModalSuppressedRef = useRef(false);
   const drawerRef = useRef<HTMLElement>(null);
+  // Drawer-open tracking for the remove settle: a user close during the
+  // flight must not get a second onClose (App's closeDetails restores
+  // opener focus over wherever the user has since moved). activeRef
+  // reads the CURRENT open state at settle; the flag latches any close
+  // during the flight, even if the drawer reopened afterwards.
+  const activeRef = useRef(active);
+  activeRef.current = active;
+  const deleteClosedWhileFlightRef = useRef(false);
+  useEffect(() => {
+    if (!active) deleteClosedWhileFlightRef.current = true;
+  }, [active]);
   const modalOpenPresent = useAnyModalOpen();
   const inModal = (node: Node | null | undefined): boolean =>
     anyModalOpenInDom() || (node instanceof Element && !!node.closest?.('[aria-modal="true"], .modal-backdrop'));
@@ -430,6 +441,14 @@ export const DetailsDrawer: React.FC<{
       const s = useAppStore.getState();
       return { wallpaperId: s.selectedWallpaperId, playlistId: s.selectedPlaylistId, photo: s.selectedPhotoSource };
     })();
+    // Drawer-open gate for the success onClose: captured at remove
+    // start and rechecked at settle (still open + never closed during
+    // the flight), so a user close mid-delete is not followed by a
+    // second closeDetails restoring App's opener focus.
+    const drawerOpenAtDeleteStart = active;
+    deleteClosedWhileFlightRef.current = !active;
+    const shouldCloseAfterDelete = (stillCaptured: boolean, ownScrub: boolean): boolean =>
+      (stillCaptured || ownScrub) && drawerOpenAtDeleteStart && activeRef.current && !deleteClosedWhileFlightRef.current;
     // Shared removing registry: this card's star (and any other surface's
     // remove for the same wallpaper) must see the removal in flight.
     if (!beginWallpaperRemoving(capturedWallpaperId)) return;
@@ -468,7 +487,7 @@ export const DetailsDrawer: React.FC<{
       const stillCaptured = now.selectedWallpaperId === capturedWallpaperId && !now.selectedPhotoSource && !now.selectedPlaylistId;
       const ownScrub = !now.selectedWallpaperId && !now.selectedPhotoSource && !now.selectedPlaylistId
         && selectionAtStart.wallpaperId === capturedWallpaperId;
-      if (stillCaptured || ownScrub) onClose();
+      if (shouldCloseAfterDelete(stillCaptured, ownScrub)) onClose();
     } catch (err) {
       // Post-row backend failure ("Removed from library but deleting
       // files …" — the library row is already gone and the store already
@@ -489,7 +508,7 @@ export const DetailsDrawer: React.FC<{
         const stillCaptured = now.selectedWallpaperId === capturedWallpaperId && !now.selectedPhotoSource && !now.selectedPlaylistId;
         const ownScrub = !now.selectedWallpaperId && !now.selectedPhotoSource && !now.selectedPlaylistId
           && selectionAtStart.wallpaperId === capturedWallpaperId;
-        if (stillCaptured || ownScrub) onClose();
+        if (shouldCloseAfterDelete(stillCaptured, ownScrub)) onClose();
       } else {
         toast.error(err, 'Could not remove');
       }

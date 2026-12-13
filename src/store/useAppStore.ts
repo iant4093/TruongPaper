@@ -879,6 +879,17 @@ export const useAppStore = create<AppState>((set, get) => {
    *  order must not let an older write's read overwrite a newer write's confirmed
    *  value (only `seq >= confirmedSettingsSeq` may advance it). */
   let confirmedSettingsSeq = 0;
+  /** Writes whose `settings_update` invoke LANDED but whose verification has
+   *  not yet produced a backend-confirmed read (or a synthesis noting one):
+   *  their canonical patch is the only evidence of the backend state when
+   *  BOTH verification reads fail. A later chained write's synthesis must
+   *  merge these earlier landed patches into its base — `confirmedSettings`
+   *  can predate an earlier write's landed patch while that earlier write's
+   *  own synthesis (seq-gated out by the later write's note) never lands
+   *  its patch in the rollback target or the published settings. Entries
+   *  are pruned once a verified read / synthesis at or past their seq has
+   *  noted the backend state. */
+  let landedUnverifiedSettingsPatches: Array<{ seq: number; patch: Partial<AppSettings> }> = [];
   /** Latest settings WRITE seq whose backend re-read (`settings_get` after the
    *  update, or the rollback re-read) actually succeeded. Distinct from
    *  `confirmedSettingsSeq`, which seeding a fresh write advances before any
@@ -934,6 +945,27 @@ export const useAppStore = create<AppState>((set, get) => {
         latestConfirmedCacheLimitBytes = settings.maxPhotoCacheBytes;
       }
     }
+  };
+  /** Merge earlier LANDED-but-unverified patches (seq < `currentSeq`, beyond
+   *  the latest verified-read seq) into `base`, oldest first, canonicalized
+   *  like the synthesis path. Returns `base` itself when nothing applies.
+   *  A chained write's synthesis/rollback otherwise builds on a
+   *  `confirmedSettings` that predates an earlier write's landed patch —
+   *  and that earlier write's own synthesis, seq-gated out by this write's
+   *  note, can then never repair the rollback target or the local value. */
+  const withEarlierLandedSettingsPatches = (base: AppSettings, currentSeq: number): AppSettings => {
+    const verifiedSeq = settingsWriteConfirmedSeq;
+    let merged: AppSettings | null = null;
+    const ordered = [...landedUnverifiedSettingsPatches].sort((a, b) => a.seq - b.seq);
+    for (const landedPatch of ordered) {
+      if (landedPatch.seq >= currentSeq || landedPatch.seq <= verifiedSeq) continue;
+      merged ??= { ...base };
+      for (const [key, intended] of Object.entries(landedPatch.patch)) {
+        if (intended === undefined) continue;
+        (merged as unknown as Record<string, unknown>)[key] = canonicalizeSettingsPatchValue(key, intended);
+      }
+    }
+    return merged ?? base;
   };
   /** Merge the latest confirmed cache limit into a settings value whose read predates
    *  a cache-limit landing: the read's own `maxPhotoCacheBytes` is stale by construction
@@ -1124,17 +1156,24 @@ export const useAppStore = create<AppState>((set, get) => {
    *  migration add tell whether a user REMOVE landed during its flight —
    *  started or committed — so it can re-remove instead of resurrecting. */
   const albumRemoveSeqBySlug = new Map<string, number>();
+  /** Toggle-OFF start stamps (same seq domain): set at a `toggleAlbum(false)`
+   *  start (and again post-commit), cleared on failure like remove stamps.
+   *  Lets a migration add tell whether a user toggle-OFF landed during its
+   *  flight — the add upsert forces `is_enabled = 1`, so the migration must
+   *  re-disable afterwards instead of leaving the overwritten enabled row. */
+  const albumToggleOffSeqBySlug = new Map<string, number>();
   const albumSlugStampKeys = (albumSlug: string): string[] => {
     if (typeof albumSlug !== 'string' || !albumSlug) return [];
     const canonical = parseCanonicalAlbumSlug(albumSlug);
     return canonical && canonical !== albumSlug ? [albumSlug, canonical] : [albumSlug];
   };
-  const noteAlbumMutation = (albumSlug: string, isRemove = false): number => {
+  const noteAlbumMutation = (albumSlug: string, isRemove = false, isToggleOff = false): number => {
     if (typeof albumSlug !== 'string' || !albumSlug) return 0;
     albumMutationSeq += 1;
     for (const key of albumSlugStampKeys(albumSlug)) {
       albumMutationSeqBySlug.set(key, albumMutationSeq);
       if (isRemove) albumRemoveSeqBySlug.set(key, albumMutationSeq);
+      if (isToggleOff) albumToggleOffSeqBySlug.set(key, albumMutationSeq);
     }
     return albumMutationSeq;
   };
@@ -1145,14 +1184,16 @@ export const useAppStore = create<AppState>((set, get) => {
   };
   /** Pre-start stamp snapshot for `clearAlbumMutationStart`: the started/
    *  remove values each stamp key held before this op stamped them. */
-  const snapshotAlbumStamps = (albumSlug: string): { started: Map<string, number | undefined>; remove: Map<string, number | undefined> } => {
+  const snapshotAlbumStamps = (albumSlug: string): { started: Map<string, number | undefined>; remove: Map<string, number | undefined>; toggleOff: Map<string, number | undefined> } => {
     const started = new Map<string, number | undefined>();
     const remove = new Map<string, number | undefined>();
+    const toggleOff = new Map<string, number | undefined>();
     for (const key of albumSlugStampKeys(albumSlug)) {
       started.set(key, albumMutationSeqBySlug.get(key));
       remove.set(key, albumRemoveSeqBySlug.get(key));
+      toggleOff.set(key, albumToggleOffSeqBySlug.get(key));
     }
-    return { started, remove };
+    return { started, remove, toggleOff };
   };
   /** Undo a failed-before-commit op's START stamp: restore each key this
    *  op stamped to its pre-start value, but only while the map still holds
@@ -1160,7 +1201,7 @@ export const useAppStore = create<AppState>((set, get) => {
   const clearAlbumMutationStart = (
     albumSlug: string,
     startedSeq: number,
-    previous: { started: Map<string, number | undefined>; remove: Map<string, number | undefined> },
+    previous: { started: Map<string, number | undefined>; remove: Map<string, number | undefined>; toggleOff: Map<string, number | undefined> },
   ): void => {
     if (!startedSeq) return;
     for (const key of albumSlugStampKeys(albumSlug)) {
@@ -1171,6 +1212,10 @@ export const useAppStore = create<AppState>((set, get) => {
       if (albumRemoveSeqBySlug.get(key) === startedSeq) {
         const prevRemove = previous.remove.get(key);
         if (prevRemove === undefined) albumRemoveSeqBySlug.delete(key); else albumRemoveSeqBySlug.set(key, prevRemove);
+      }
+      if (albumToggleOffSeqBySlug.get(key) === startedSeq) {
+        const prevToggleOff = previous.toggleOff.get(key);
+        if (prevToggleOff === undefined) albumToggleOffSeqBySlug.delete(key); else albumToggleOffSeqBySlug.set(key, prevToggleOff);
       }
     }
   };
@@ -1557,6 +1602,26 @@ export const useAppStore = create<AppState>((set, get) => {
         stampKeysForSlug(slug).some(
           (k) => (albumCommittedSeqBySlug.get(k) ?? 0) > (committedSeqBySlugAtMigrationStart.get(k) ?? 0),
         );
+      // A committed user op already INSIDE the load baseline compares EQUAL
+      // to it (`> baseline` misses it): on a retry run after an earlier
+      // failed migration, a committed REMOVE from before this load would
+      // resurrect its album. The backend snapshot is the arbiter — a slug
+      // with ANY committed stamp that is absent from it was deliberately
+      // dealt with (removed), so skip it permanently too. A committed
+      // add/toggle leaves the slug PRESENT in the snapshot and is covered
+      // by the `> baseline` check / the legacy filter instead.
+      const backendAlbumSlugKeys = new Set<string>();
+      for (const backendAlbum of backendAlbums) {
+        if (!backendAlbum || typeof backendAlbum.albumSlug !== 'string') continue;
+        backendAlbumSlugKeys.add(backendAlbum.albumSlug);
+        const canonicalBackendSlug = parseCanonicalAlbumSlug(backendAlbum.albumSlug);
+        if (canonicalBackendSlug) backendAlbumSlugKeys.add(canonicalBackendSlug);
+      }
+      const albumCommittedAndAbsentFromBackend = (slug: string): boolean =>
+        stampKeysForSlug(slug).some((k) => (albumCommittedSeqBySlug.get(k) ?? 0) > 0)
+        && !stampKeysForSlug(slug).some((k) => backendAlbumSlugKeys.has(k));
+      const albumPermanentlySkippedByUserOp = (slug: string): boolean =>
+        albumCommittedDuringMigration(slug) || albumCommittedAndAbsentFromBackend(slug);
       const albumMutatedDuringMigration = (slug: string): boolean =>
         albumStartedDuringMigration(slug) || albumCommittedDuringMigration(slug);
       let failed = false;
@@ -1571,6 +1636,9 @@ export const useAppStore = create<AppState>((set, get) => {
       const migrateOneAlbum = async (album: SavedAlbum): Promise<void> => {
         const removeSeqAtAddStart = new Map(
           stampKeysForSlug(album.albumSlug).map((k) => [k, albumRemoveSeqBySlug.get(k) ?? 0] as const),
+        );
+        const toggleOffSeqAtAddStart = new Map(
+          stampKeysForSlug(album.albumSlug).map((k) => [k, albumToggleOffSeqBySlug.get(k) ?? 0] as const),
         );
         try {
           await invoke<SavedAlbum>('photo_add_album', { urlOrSlug: album.albumSlug, displayName: album.displayName });
@@ -1588,6 +1656,19 @@ export const useAppStore = create<AppState>((set, get) => {
             } catch {
               failed = true;
             }
+            return;
+          }
+          // Recheck a user toggle-OFF during THIS add too: the add upsert
+          // forces `is_enabled = 1`, overwriting a toggle-off that committed
+          // while the add was in flight — and merely skipping the migration
+          // toggle below (the mutated check) would preserve that wrong
+          // enabled row, not the user's disabled intent. Re-disable now so
+          // the user's toggle-off stands over the add's upsert.
+          const toggledOffDuringAdd = stampKeysForSlug(album.albumSlug).some(
+            (k) => (albumToggleOffSeqBySlug.get(k) ?? 0) > (toggleOffSeqAtAddStart.get(k) ?? 0),
+          );
+          if (toggledOffDuringAdd) {
+            await invoke('photo_toggle_album', { albumSlug: album.albumSlug, enabled: false });
             return;
           }
           // Recheck before the disable toggle too: a user toggle/remove
@@ -1644,8 +1725,11 @@ export const useAppStore = create<AppState>((set, get) => {
         // A user add/toggle/remove for this slug COMMITTED after the
         // snapshot baseline (e.g. while an earlier album's invoke was in
         // flight): the user's op owns the slug now — permanent skip, the
-        // legacy key may go with the rest.
-        if (albumCommittedDuringMigration(album.albumSlug)) continue;
+        // legacy key may go with the rest. The committed-and-absent arm
+        // covers a remove that committed before this load's baseline (it
+        // compares equal to the baseline, so `>` alone would resurrect it
+        // on a retry run).
+        if (albumPermanentlySkippedByUserOp(album.albumSlug)) continue;
         // STARTED but not committed: a user op is in flight for this slug.
         // Defer and recheck after the loop instead of skipping permanently.
         if (albumStartedDuringMigration(album.albumSlug)) {
@@ -1655,7 +1739,7 @@ export const useAppStore = create<AppState>((set, get) => {
         await migrateOneAlbum(album);
       }
       for (const album of deferredAlbums) {
-        if (albumCommittedDuringMigration(album.albumSlug)) continue;
+        if (albumPermanentlySkippedByUserOp(album.albumSlug)) continue;
         if (albumStartedDuringMigration(album.albumSlug)) {
           // Still in flight at the end: retry next launch with keys intact
           // rather than dropping a never-migrated album.
@@ -3058,14 +3142,14 @@ export const useAppStore = create<AppState>((set, get) => {
       // flight must already see this slug as user-owned — otherwise the
       // migration toggles it back over the user's committed op.
       const stampsBeforeStart = snapshotAlbumStamps(albumSlug);
-      const startedSeq = noteAlbumMutation(albumSlug);
+      const startedSeq = noteAlbumMutation(albumSlug, false, enabled === false);
       try {
         await invoke('photo_toggle_album', { albumSlug, enabled });
       } catch (error) {
         clearAlbumMutationStart(albumSlug, startedSeq, stampsBeforeStart);
         throw error;
       }
-      noteAlbumMutation(albumSlug);
+      noteAlbumMutation(albumSlug, false, enabled === false);
       noteAlbumCommitted(albumSlug);
       // The backend canonicalizes the slug (URL/case/whitespace spellings all
       // resolve to the canonical row), so match local rows by canonical slug
@@ -3639,6 +3723,11 @@ export const useAppStore = create<AppState>((set, get) => {
             };
           });
           emitSelectedMonitorRepairIfChanged(selectedBeforeLanding, selectedWasKnownBeforeLanding);
+          // This landing may have removed the display a parked trust prompt
+          // belongs to (or superseded its apply): promote/evict the queue
+          // like every other monitors landing, instead of stranding a
+          // prompt for a display that is gone.
+          promoteQueuedUntrustedApplication();
         }
       } catch { /* the next refresh will catch up */ }
       // The row was deleted but a display refresh failed backend-side: the local
@@ -4285,6 +4374,10 @@ export const useAppStore = create<AppState>((set, get) => {
         settingsUpdateChain = chainedUpdate.then(() => undefined, () => undefined);
         await chainedUpdate;
         updateLanded = true;
+        // Track the landed-but-unverified patch: if both verification
+        // reads fail, the synthesis below builds on it (and a later
+        // chained write's synthesis can merge it — see there).
+        landedUnverifiedSettingsPatches.push({ seq, patch: { ...partial } });
         const cacheLandedBeforeSuccessRead = settingsCacheLandedSeq;
         const landedBeforeSuccessRead = settingsLandedSeq;
         const settings = await invoke<AppSettings>('settings_get');
@@ -4304,6 +4397,9 @@ export const useAppStore = create<AppState>((set, get) => {
         // read must not overwrite that newer confirmed value.
         noteConfirmedSettings(seq, guardedSettings);
         settingsWriteConfirmedSeq = Math.max(settingsWriteConfirmedSeq, seq);
+        // This verified read is a full backend snapshot issued after every
+        // landed update up to this seq: those patches are accounted for.
+        landedUnverifiedSettingsPatches = landedUnverifiedSettingsPatches.filter((p) => p.seq > seq);
         // A newer write is still in flight and will publish the final state.
         if (seq === settingsSeq) {
           // Landed epoch bump at publish: a loadAll begun after this write started
@@ -4354,6 +4450,9 @@ export const useAppStore = create<AppState>((set, get) => {
             // after a newer write's confirmed read and must not overwrite it.
             noteConfirmedSettings(seq, guardedSettings);
             settingsWriteConfirmedSeq = Math.max(settingsWriteConfirmedSeq, seq);
+            // The rollback re-read is a full backend snapshot issued after
+            // this write's landed update: patches up to this seq are in it.
+            landedUnverifiedSettingsPatches = landedUnverifiedSettingsPatches.filter((p) => p.seq > seq);
             // The re-read carries every intended (patched) value: the update
             // landed backend-side and only the first verification read
             // failed — resolve below instead of throwing. Compared against
@@ -4445,7 +4544,15 @@ export const useAppStore = create<AppState>((set, get) => {
               rollbackShowsIntended = true;
               const intendedBase = confirmedSettings ?? before;
               if (intendedBase) {
-                const intendedSettings: AppSettings = { ...intendedBase };
+                // Include earlier chained writes' landed patches: this
+                // synthesis may run BEFORE an earlier write's own
+                // synthesis (its verification reads are still failing
+                // slower), and `confirmedSettings` predates that patch —
+                // noting this synthesis would then gate the earlier one
+                // out and lose its patch from both the published settings
+                // and the confirmed rollback target. The tracked
+                // landed-but-unverified patches are the base here.
+                const intendedSettings: AppSettings = { ...withEarlierLandedSettingsPatches(intendedBase, seq) };
                 for (const [key, intended] of Object.entries(partial)) {
                   if (intended === undefined) continue;
                   (intendedSettings as unknown as Record<string, unknown>)[key] = canonicalizeSettingsPatchValue(key, intended);
@@ -4458,6 +4565,9 @@ export const useAppStore = create<AppState>((set, get) => {
                   ? withLatestCacheLimit(intendedSettings) : intendedSettings;
                 noteConfirmedSettings(seq, guardedIntended);
                 settingsWriteConfirmedSeq = Math.max(settingsWriteConfirmedSeq, seq);
+                // This synthesis (with the earlier landed patches merged
+                // above) now accounts for every patch up to this seq.
+                landedUnverifiedSettingsPatches = landedUnverifiedSettingsPatches.filter((p) => p.seq > seq);
                 if (seq === settingsSeq) {
                   settingsLandedSeq += 1;
                   set({ settings: guardedIntended });
@@ -4466,7 +4576,11 @@ export const useAppStore = create<AppState>((set, get) => {
             } else {
               // Both calls failed: publish the last CONFIRMED settings, not this
               // write's (possibly unconfirmed) predecessor optimistic value.
-              const rollbackSettings = confirmedSettings ?? before;
+              // Earlier chained writes that DID land (both their reads
+              // failed too) belong in that rollback value even when their
+              // synthesis has not noted them into `confirmedSettings` yet.
+              const rollbackBase = confirmedSettings ?? before;
+              const rollbackSettings = rollbackBase ? withEarlierLandedSettingsPatches(rollbackBase, seq) : rollbackBase;
               if (seq === settingsSeq && rollbackSettings) { settingsLandedSeq += 1; set({ settings: rollbackSettings }); }
             }
           }

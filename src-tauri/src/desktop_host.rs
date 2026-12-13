@@ -5421,11 +5421,17 @@ impl Drop for PollOnDrop {
 /// render loop consumes each iteration (`DesktopSurfaces::take_changed`):
 /// the supervisor owns the surfaces handle between runs, and a change
 /// consumed here is honored by the fresh `run_renderer` the wake leads
-/// straight into (it re-queries geometries from scratch), so consuming it
-/// loses nothing — while sleeping through a display attach for the rest of
+/// straight into — while sleeping through a display attach for the rest of
 /// a 30 s backoff (zero-display launch) left the desktop blank long after
 /// a display appeared. Polling also drives the Windows watcher supervision
 /// inside `take_changed` during the backoff.
+///
+/// Consuming the change here must also invalidate the shared monitor-list
+/// cache: the fresh `run_renderer` re-queries geometries through
+/// `live_monitors_cached`, whose 5 s TTL would otherwise serve the
+/// pre-change list (up to a blank retry cycle past the wake) — the cache
+/// is only invalidated by the render loop's own `take_changed`, and this
+/// consume bypasses that path.
 fn sleep_unless_shutdown(
     host: &WallpaperHost,
     desktop: &mut platform::DesktopSurfaces,
@@ -5434,6 +5440,7 @@ fn sleep_unless_shutdown(
     let end = Instant::now() + total;
     while !host.is_shutting_down() {
         if desktop.take_changed() {
+            invalidate_live_monitors();
             return;
         }
         let Some(left) = end.checked_duration_since(Instant::now()) else {

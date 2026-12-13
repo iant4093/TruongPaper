@@ -1441,6 +1441,7 @@ fn is_executable_companion_name(name: &str) -> bool {
         || lower.ends_with(".vbs")
         || lower.ends_with(".vbe")
         || lower.ends_with(".js")
+        || lower.ends_with(".jsx")
         || lower.ends_with(".jse")
         || lower.ends_with(".wsf")
         || lower.ends_with(".wsh")
@@ -1478,10 +1479,12 @@ fn is_executable_companion_name(name: &str) -> bool {
         || lower.ends_with("._pth")
         // Node-family script extensions an Electron/NW.js (or Node) host
         // loads by path: CommonJS `.cjs` and ES-module `.mjs` companions
-        // (`.js` above does not subsume either spelling).
+        // (`.js` above does not subsume either spelling), plus the JSX/TSX
+        // spellings (`.jsx`/`.tsx` are not subsumed by `.js`/`.ts`).
         || lower.ends_with(".cjs")
         || lower.ends_with(".mjs")
         || lower.ends_with(".ts")
+        || lower.ends_with(".tsx")
         || lower.ends_with(".mts")
         || lower.ends_with(".cts")
         // Loose Electron/NW.js `package.json` manifests: the host resolves
@@ -2270,6 +2273,17 @@ fn application_fingerprint_for_exe_with_root(
     hash_open_exe_inner(exe, Some(install_root), true).map(|(fingerprint, _)| fingerprint)
 }
 
+/// Whether a stored wallpaper type names an Application wallpaper, under
+/// the canonical classifier's spelling rules (`WallpaperRuntimeKind::
+/// from_project_type` / `is_wallpaper_type_supported_on_this_os`: trim +
+/// case-insensitive). An exact `"application"` match let a row stored as
+/// `" Application "` classify as an Application runtime at spawn while
+/// the trust/playability checks here read it as some other type — the
+/// consent gate was skipped for exactly the rows it exists to gate.
+fn is_application_wallpaper_type(wallpaper_type: &str) -> bool {
+    wallpaper_type.trim().eq_ignore_ascii_case("application")
+}
+
 /// The executable an Application wallpaper would run, from its library row and `project.json`
 /// file entry (a fresh read), together with the row's install dir (the
 /// companion-walk root for fingerprinting).
@@ -2279,7 +2293,7 @@ fn application_exe_for_db(
 ) -> Result<(PathBuf, PathBuf), String> {
     let row = db::get_wallpaper(&db.lock(), wallpaper_id)?
         .ok_or_else(|| format!("Wallpaper '{wallpaper_id}' is not in the library"))?;
-    if row.wallpaper_type != "application" {
+    if !is_application_wallpaper_type(&row.wallpaper_type) {
         return Err(format!(
             "Wallpaper '{wallpaper_id}' is not an Application wallpaper"
         ));
@@ -2460,7 +2474,8 @@ fn workshop_playable_db(
     if row.to_item(fit).is_none() {
         return false;
     }
-    row.wallpaper_type != "application" || application_trust_current_for_db(db, wallpaper_id)
+    !is_application_wallpaper_type(&row.wallpaper_type)
+        || application_trust_current_for_db(db, wallpaper_id)
 }
 
 /// Opens `canon_dir` (a canonical, contained directory) without following a final
@@ -4397,8 +4412,12 @@ pub(crate) async fn apply_source(
             // post-scan recheck below compares the live row against this
             // (the `items_json` hash equivalent — `Playlist` has no
             // revision column), so an edit landing during the scan
-            // cannot be shown/persisted from the stale snapshot.
+            // cannot be shown/persisted from the stale snapshot. The
+            // mode is snapshotted too: it gates which items the scan
+            // may pick, so a mode-only edit during the scan changes
+            // the eligible set exactly like an items edit does.
             let scanned_items = playlist.items.clone();
+            let scanned_mode = playlist.mode;
             let index = first_playable_playlist_index_async(state, &playlist)
                 .await
                 .ok_or_else(|| {
@@ -4425,7 +4444,9 @@ pub(crate) async fn apply_source(
                 let conn = state.db.lock();
                 match db::get_playlist(&conn, playlist_id)? {
                     None => return Err(format!("Playlist '{playlist_id}' not found")),
-                    Some(current) if current.items != scanned_items => {
+                    Some(current)
+                        if current.items != scanned_items || current.mode != scanned_mode =>
+                    {
                         return Err(format!(
                             "Playlist '{playlist_id}' was edited while it was being \
                              applied; please try again"
@@ -4968,12 +4989,29 @@ mod tests {
         assert!(is_executable_companion_name("main.mjs"));
         assert!(is_executable_companion_name("MAIN.CJS"));
         assert!(is_executable_companion_name("MAIN.MJS"));
+        assert!(is_executable_companion_name("view.jsx"));
+        assert!(is_executable_companion_name("app.tsx"));
+        assert!(is_executable_companion_name("VIEW.JSX"));
+        assert!(is_executable_companion_name("APP.TSX"));
         // Loose Electron/NW.js manifests bind by exact basename only.
         assert!(is_executable_companion_name("package.json"));
         assert!(is_executable_companion_name("PACKAGE.JSON"));
         assert!(!is_executable_companion_name("other.json"));
         assert!(!is_executable_companion_name("xpackage.json"));
         assert!(!is_executable_companion_name("package.json.bak"));
+    }
+
+    #[test]
+    fn application_type_classifier_trims_and_folds_case() {
+        // The canonical classifier's spellings: a stored
+        // `" Application "` row is an Application wallpaper for the
+        // trust/playability gates too, not some other type.
+        assert!(is_application_wallpaper_type("application"));
+        assert!(is_application_wallpaper_type(" Application "));
+        assert!(is_application_wallpaper_type("APPLICATION"));
+        assert!(!is_application_wallpaper_type("web"));
+        assert!(!is_application_wallpaper_type("applications"));
+        assert!(!is_application_wallpaper_type(""));
     }
 
     #[test]

@@ -1724,20 +1724,42 @@ pub async fn library_import_local(
     // folder with an unchanged identity was never touched (pre-swap
     // failure) and stays (it may be a live row's copy, or a concurrent
     // import's destination).
-    let preexisting_local_children: HashMap<String, Option<DirSnapshotIdentity>> =
-        std::fs::read_dir(&root)
-            .map(|entries| {
-                entries
-                    .flatten()
-                    .map(|entry| {
-                        (
+    // A failed snapshot must not read as an empty pre-import folder:
+    // `swapped_in` (in the blocking closure below) treats a folder with
+    // no snapshot entry as newly swapped in, so an unreadable root would
+    // attribute every child it later error-cleans to this import and
+    // could delete a pre-existing folder it never touched. Fail closed
+    // instead: on snapshot failure the import error path deletes nothing
+    // by snapshot attribution (like the DB snapshot's `snap_failed`).
+    let (preexisting_local_children, preexisting_snapshot_failed): (
+        HashMap<String, Option<DirSnapshotIdentity>>,
+        bool,
+    ) = match std::fs::read_dir(&root) {
+        Ok(entries) => {
+            let mut children = HashMap::new();
+            let mut failed = false;
+            for entry in entries {
+                match entry {
+                    Ok(entry) => {
+                        children.insert(
                             entry.file_name().to_string_lossy().into_owned(),
                             dir_snapshot_identity(&entry.path()),
-                        )
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+                        );
+                    }
+                    Err(_) => failed = true,
+                }
+            }
+            (children, failed)
+        }
+        Err(err) => {
+            tracing::warn!(
+                "import could not snapshot the local folder {} ({err}); \
+                 the error path will not delete by snapshot attribution this pass",
+                root.display()
+            );
+            (HashMap::new(), true)
+        }
+    };
     let preexisting_for_cleanup = preexisting_local_children.clone();
     // Closure-shared aside state: published the moment the previous copy is
     // moved aside, so a panic/JoinError in the blocking closure (which
@@ -1836,10 +1858,27 @@ pub async fn library_import_local(
                         && !stranded_restorable
                         && std::fs::symlink_metadata(dest).is_ok()
                     {
-                        let _ = std::fs::remove_dir_all(entry.path());
-                        let _ = std::fs::remove_file(import_backup_marker_path(&entry.path()));
-                        let _ =
-                            std::fs::remove_file(import_backup_discard_marker_path(&entry.path()));
+                        // Only drop the aside's markers once the aside
+                        // itself is confirmed gone: deleting the markers
+                        // after a failed `remove_dir_all` (locked files)
+                        // left a markerless unmarked aside behind, which
+                        // later reads treated as a fresh restore candidate
+                        // instead of a stale leftover. Mirrors the
+                        // committed-cleanup gate in the startup sweep.
+                        if std::fs::remove_dir_all(entry.path()).is_ok()
+                            || std::fs::symlink_metadata(entry.path()).is_err()
+                        {
+                            let _ = std::fs::remove_file(import_backup_marker_path(&entry.path()));
+                            let _ = std::fs::remove_file(import_backup_discard_marker_path(
+                                &entry.path(),
+                            ));
+                        } else {
+                            tracing::warn!(
+                                "stale import aside {} could not be removed; \
+                                 retaining its markers for a later cleanup",
+                                entry.path().display()
+                            );
+                        }
                     }
                 }
             }
@@ -1883,6 +1922,12 @@ pub async fn library_import_local(
         // concurrent import's destination) and is left alone.
         let actual_cleanup_dest = if result.is_err() {
             let swapped_in = |folder: &str| -> bool {
+                if preexisting_snapshot_failed {
+                    // Unknown, not swapped: fail closed (see the snapshot
+                    // construction above) rather than treating every
+                    // folder as this call's installed copy.
+                    return false;
+                }
                 match preexisting_for_cleanup.get(folder) {
                     None => true,
                     Some(Some(before)) => {

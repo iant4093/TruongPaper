@@ -154,6 +154,8 @@ input.button { cursor: text; }
 .property-field > .button { min-width: 0; text-align: left; }
 .property-field > button { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .property-group { margin: 14px 0 8px; font-weight: 600; overflow-wrap: anywhere; }
+.property-image { display: block; max-width: 100%; height: auto; border-radius: 6px; }
+.property-image-placeholder { display: block; width: 100%; max-width: 100%; min-height: 96px; aspect-ratio: 16 / 9; background: #2a2a2a; border: 1px solid var(--border); border-radius: 6px; }
 .property-color.button { display: flex; justify-content: flex-start; align-items: center; gap: 10px; padding: 5px 8px; cursor: pointer; }
 .color-picker-swatch { flex: 0 0 32px; height: 22px; border: 1px solid #ffffff38; border-radius: 4px; }
 .color-picker { display: grid; gap: 9px; padding: 10px; background: var(--surface-card); border: 1px solid var(--border); border-radius: 8px; }

@@ -293,6 +293,12 @@ export const PhotosApiView: React.FC = () => {
   // listeners below) ends the record.
   const photosRootRef = useRef<HTMLDivElement>(null);
   const settleFocusKeyRef = useRef<string | null>(null);
+  const newPhotosDropdownRef = useRef<HTMLDivElement>(null);
+  // Set when a New-photos dropdown close-without-action clears its key:
+  // the close's own refocus of the trigger (choose/toggle) fires a focusin
+  // that would immediately re-record the just-cleared key. The next
+  // focusin for that key consumes the suppression instead of recording.
+  const newPhotosDropdownSuppressRef = useRef(false);
   const settleElForKey = (key: string): HTMLElement | null => {
     const el = photosRootRef.current?.querySelector<HTMLElement>(`[data-settle-key="${key.replace(/["\\]/g, '\\$&')}"]`) ?? null;
     if (!el) return null;
@@ -323,6 +329,47 @@ export const PhotosApiView: React.FC = () => {
   const settlePending = photoActionPending || isRefilling;
   const settlePendingRef = useRef(settlePending);
   settlePendingRef.current = settlePending;
+  // Clear the New-photos dropdown's settle key on a close/cancel that
+  // started no pending action: the away listeners only clear while an
+  // action is pending, so a key recorded by the dropdown's
+  // pointerdown/focus would otherwise survive the cancel and let a later
+  // unrelated settle steal focus to the stale trigger.
+  const clearNewPhotosDropdownKeyIfIdle = () => {
+    if (settlePendingRef.current || pendingActionsRef.current > 0) return;
+    clearSettleFocusKey('new-photos-downloads-per-day');
+  };
+  // Document-level half of the dropdown cancel clear: an outside press
+  // (including one landing outside this view's root, where the root's
+  // React capture handlers never fire) dismisses the menu, and Escape
+  // closes it from the document handler — both without an action, so
+  // the recorded key must not survive for a later settle to consume.
+  // Pending-gated like the away listeners: a close caused by a refill
+  // disabling the dropdown keeps its key for the settle recovery.
+  useEffect(() => {
+    const idle = () => !settlePendingRef.current && pendingActionsRef.current === 0;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      if (settleFocusKeyRef.current !== 'new-photos-downloads-per-day' || !idle()) return;
+      const wrapper = newPhotosDropdownRef.current;
+      if (wrapper?.querySelector('button[aria-expanded="true"]')
+        || (document.activeElement instanceof Node && !!wrapper?.contains(document.activeElement))) {
+        clearSettleFocusKey('new-photos-downloads-per-day');
+      }
+    };
+    const onPointerDown = (event: PointerEvent) => {
+      if (settleFocusKeyRef.current !== 'new-photos-downloads-per-day' || !idle()) return;
+      const target = event.target;
+      if (target instanceof Element && target.closest?.('.dropdown-menu')) return;
+      if (target instanceof Node && newPhotosDropdownRef.current?.contains(target)) return;
+      clearSettleFocusKey('new-photos-downloads-per-day');
+    };
+    document.addEventListener('keydown', onKeyDown, true);
+    document.addEventListener('pointerdown', onPointerDown, true);
+    return () => {
+      document.removeEventListener('keydown', onKeyDown, true);
+      document.removeEventListener('pointerdown', onPointerDown, true);
+    };
+  }, []);
   const prevPhotoPendingRef = useRef(settlePending);
   useEffect(() => {
     const was = prevPhotoPendingRef.current;
@@ -572,17 +619,41 @@ export const PhotosApiView: React.FC = () => {
       }
       return best;
     };
+    const isPhotoSource = (m: MonitorInfo) => m.activeSource.kind === 'playlist' || m.activeSource.kind === 'photo_api';
+    // A partner's direct photoStatus entry is a routed entry only when that
+    // partner's own source is a photo/playlist source: a workshop/none
+    // partner's direct entry is the stale leftover of a source it has since
+    // switched away from, and surfacing it would present another display's
+    // old photo as this display's current one (Hide would blacklist it).
     const partnerPhotos = (partners: MonitorInfo[]): Array<PhotoItem | null> => partners.flatMap((partner) => [
       currentWallpaperForMonitor(partner, wallpapers, photoStatus).photo ?? null,
-      photoStatus.currentPhotoByMonitor?.[partner.monitorId] ?? null,
+      isPhotoSource(partner) ? photoStatus.currentPhotoByMonitor?.[partner.monitorId] ?? null : null,
     ]);
     const others = monitors.filter((m) => m.monitorId !== activeMonitor.monitorId);
-    if (activeMonitor.activeSource.kind === 'playlist' || activeMonitor.activeSource.kind === 'photo_api') {
+    // Exact-source routing only applies in span mode: in independent mode a
+    // same-source partner's photo is that partner's own picture, not this
+    // display's, however identical the source.
+    if (settings?.multiMonitorMode === 'span' && isPhotoSource(activeMonitor)) {
       const exact = others.filter((m) => sourceKey(m.activeSource) === sourceKey(activeMonitor.activeSource));
       const routed = latestPhoto(partnerPhotos(exact));
       if (routed) return routed;
     }
     if (settings?.multiMonitorMode !== 'span') return null;
+    // Generic span fallback: this display is drawn from the span source
+    // (the primary), so only fall back when the drawn source itself is a
+    // photo/playlist-photo routed entry for that source monitor. A null/
+    // photo item type alone proves nothing — a workshop/none source also
+    // yields one — and a secondary's stale direct entry must not be
+    // presented as current after the source switched away from photos.
+    const spanSource = monitors.find((m) => m.isPrimary) ?? monitors[0] ?? activeMonitor;
+    const spanItem = currentWallpaperForMonitor(spanSource, wallpapers, photoStatus).wallpaper;
+    if (spanItem && spanItem.type !== 'photo') return null;
+    const spanRoutedPhoto = latestPhoto([
+      currentWallpaperForMonitor(spanSource, wallpapers, photoStatus).photo ?? null,
+      isPhotoSource(spanSource) ? photoStatus.currentPhotoByMonitor?.[spanSource.monitorId] ?? null : null,
+      ...partnerPhotos(others.filter((m) => m.monitorId !== spanSource.monitorId && sourceKey(m.activeSource) === sourceKey(spanSource.activeSource))),
+    ]);
+    if (!spanRoutedPhoto) return null;
     const activeItem = currentWallpaperForMonitor(activeMonitor, wallpapers, photoStatus).wallpaper;
     if (activeItem && activeItem.type !== 'photo') return null;
     const carriers = others.filter((partner) => {
@@ -955,7 +1026,28 @@ export const PhotosApiView: React.FC = () => {
         // key when focus lands on an unkeyed element (the away listeners
         // below still cancel the record on a genuine move during a flight).
         const key = (event.target as HTMLElement).closest?.('[data-settle-key]')?.getAttribute('data-settle-key') ?? null;
+        if (key === 'new-photos-downloads-per-day' && newPhotosDropdownSuppressRef.current) {
+          // The dropped record of a close-without-action's own refocus:
+          // consume the suppression instead of re-recording the stale key.
+          newPhotosDropdownSuppressRef.current = false;
+          return;
+        }
         if (key) settleFocusKeyRef.current = key;
+        else if (settleFocusKeyRef.current === 'new-photos-downloads-per-day' && !settlePendingRef.current && pendingActionsRef.current === 0) {
+          // Focus landed outside the New photos dropdown while no action
+          // is pending (the away listeners above are pending-gated): clear
+          // its stale key so a later unrelated settle cannot steal focus.
+          settleFocusKeyRef.current = null;
+        }
+      }}
+      onPointerDownCapture={(event) => {
+        if (settleFocusKeyRef.current !== 'new-photos-downloads-per-day' || settlePendingRef.current || pendingActionsRef.current > 0) return;
+        const target = event.target;
+        // Menu rows render in a portal outside the wrapper's DOM subtree:
+        // a press on one is inside the dropdown, not an outside dismiss.
+        if (target instanceof Element && target.closest?.('.dropdown-menu')) return;
+        if (target instanceof Node && newPhotosDropdownRef.current?.contains(target)) return;
+        clearSettleFocusKey('new-photos-downloads-per-day');
       }}>
       <ViewHeader
         title="Ian Truong Photography"
@@ -1433,7 +1525,52 @@ export const PhotosApiView: React.FC = () => {
               focus. Without it, a refill starting while this dropdown is
               focused disabled it, stranded focus on <body>, and no settle
               ever restored it — unlike its refill-disabled siblings. */}
-          <div data-settle-key="new-photos-downloads-per-day" onPointerDown={() => { settleFocusKeyRef.current = 'new-photos-downloads-per-day'; }}>
+          <div ref={newPhotosDropdownRef} data-settle-key="new-photos-downloads-per-day"
+            onPointerDown={() => { newPhotosDropdownSuppressRef.current = false; settleFocusKeyRef.current = 'new-photos-downloads-per-day'; }}
+            onClickCapture={(event) => {
+              // A click that closes the menu without choosing a new value
+              // (trigger toggle-close, or picking the already-selected row:
+              // Dropdown then fires no onChange and refocuses the trigger)
+              // started no action, so its recorded settle key must not
+              // survive — the away listeners only clear while pending.
+              // Suppress the refocus's re-record: choose()/the toggle call
+              // trigger.focus(), whose focusin the root capture above would
+              // otherwise re-record the key just cleared here.
+              if (settlePendingRef.current || pendingActionsRef.current > 0) return;
+              const target = event.target instanceof Element ? event.target : null;
+              if (!target) return;
+              const trigger = target.closest?.('button[aria-expanded]');
+              const row = target.closest?.('li[aria-selected]');
+              if (trigger?.getAttribute('aria-expanded') === 'true' || row?.getAttribute('aria-selected') === 'true') {
+                clearNewPhotosDropdownKeyIfIdle();
+                newPhotosDropdownSuppressRef.current = true;
+                queueMicrotask(() => { newPhotosDropdownSuppressRef.current = false; });
+              }
+            }}
+            onKeyDownCapture={(event) => {
+              // Escape/Tab close the menu without an action; Enter/Space
+              // picking the already-selected row does too (no onChange).
+              // Clear the key at capture — the close paths refocus nothing
+              // that would re-record it (Enter/Space choose() refocuses the
+              // already-focused trigger, suppressed below for safety).
+              if (settlePendingRef.current || pendingActionsRef.current > 0) return;
+              if (event.key === 'Escape' || event.key === 'Tab') {
+                clearNewPhotosDropdownKeyIfIdle();
+                return;
+              }
+              if ((event.key === 'Enter' || event.key === ' ') && event.target instanceof Element) {
+                const trigger = event.target.closest?.('button[aria-expanded]');
+                if (trigger?.getAttribute('aria-expanded') === 'true') {
+                  const desc = trigger.getAttribute('aria-activedescendant');
+                  const row = desc ? document.getElementById(desc) : null;
+                  if (row?.getAttribute('aria-selected') === 'true') {
+                    clearNewPhotosDropdownKeyIfIdle();
+                    newPhotosDropdownSuppressRef.current = true;
+                    queueMicrotask(() => { newPhotosDropdownSuppressRef.current = false; });
+                  }
+                }
+              }
+            }}>
             <Dropdown<number> label="New photos" value={settings === null ? -1 : downloadsPerDay}
               placeholder={settings === null ? 'Loading settings…' : undefined} disabled={settings === null || photoStatus?.isRefilling}
               options={downloadsOptions}

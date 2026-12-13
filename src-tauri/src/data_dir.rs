@@ -31,12 +31,57 @@ fn marker_path(new_dir: &Path) -> PathBuf {
     new_dir.join(MIGRATION_MARKER)
 }
 
-fn read_marker_old(new_dir: &Path) -> Option<PathBuf> {
-    let text = std::fs::read_to_string(marker_path(new_dir)).ok()?;
-    let line = text.lines().next()?.trim();
-    let path = PathBuf::from(line);
-    // Only absolute folder paths we wrote ourselves are meaningful as a move source.
-    path.is_absolute().then_some(path)
+/// Outcome of reading the migration marker: absent (no move pending),
+/// present (the recorded old folder), or unreadable — the marker file
+/// exists but its contents cannot be trusted (a read error other than
+/// NotFound, invalid UTF-8, or a first line that is not the absolute
+/// folder path `write_marker` records). Conflating the last with absent
+/// silently swallowed the pending rewrite/move: `choose_and_migrate`
+/// fell through to the fresh-folder decision and could return the new
+/// folder with no rewrite owed, stranding stored paths at the old root
+/// while the next marker write overwrote the only resume record.
+enum MarkerRead {
+    Absent,
+    Present(PathBuf),
+    Unreadable(std::io::Error),
+}
+
+impl PartialEq for MarkerRead {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Absent, Self::Absent) => true,
+            (Self::Present(a), Self::Present(b)) => a == b,
+            (Self::Unreadable(a), Self::Unreadable(b)) => a.kind() == b.kind(),
+            _ => false,
+        }
+    }
+}
+
+fn read_marker(new_dir: &Path) -> MarkerRead {
+    match std::fs::read_to_string(marker_path(new_dir)) {
+        Ok(text) => {
+            let Some(line) = text.lines().next().map(str::trim) else {
+                return MarkerRead::Unreadable(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "migration marker is empty",
+                ));
+            };
+            let path = PathBuf::from(line);
+            // Only absolute folder paths we wrote ourselves are meaningful
+            // as a move source; anything else is present-but-corrupt, not
+            // absent — the pending move must not be silently dropped.
+            if path.is_absolute() {
+                MarkerRead::Present(path)
+            } else {
+                MarkerRead::Unreadable(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "migration marker does not name an absolute folder",
+                ))
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => MarkerRead::Absent,
+        Err(err) => MarkerRead::Unreadable(err),
+    }
 }
 
 fn write_marker(new_dir: &Path, old_dir: &Path) -> std::io::Result<()> {
@@ -1083,19 +1128,39 @@ pub fn choose_and_migrate(
     // marker is only trusted when it names the folder this launch expects to migrate from:
     // a marker for some other move (stale, hand-edited, or from a reconfigured install) is
     // ignored and cleared rather than moving that folder's contents blindly.
-    if let Some(marker_old) = read_marker_old(new_dir).filter(|old| {
-        if marker_matches(old, old_dir) {
-            true
-        } else {
+    let marker_old = match read_marker(new_dir) {
+        MarkerRead::Present(old) if marker_matches(&old, old_dir) => Some(old),
+        MarkerRead::Present(old) => {
             tracing::warn!(
                 "ignoring app data migration marker for {} (this launch migrates from {})",
                 old.display(),
                 old_dir.display()
             );
             clear_marker(new_dir);
-            false
+            None
         }
-    }) {
+        MarkerRead::Absent => None,
+        MarkerRead::Unreadable(err) => {
+            // Present but unreadable: never fall through to the fresh-move
+            // decision below, which would return the new folder with no
+            // rewrite owed (stranding stored paths at the old root) and
+            // overwrite the only resume record. Fail loudly and keep
+            // using the old folder for this launch: stored paths still
+            // point there, and the marker stays untouched in the new
+            // folder so the next launch retries the read.
+            // (`choose_and_migrate_checked` propagates this as an error
+            // for callers that fail startup instead.)
+            tracing::error!(
+                "app data migration marker in {} is unreadable ({err}); \
+                 keeping the old folder {} for this launch and preserving \
+                 the marker for the next launch",
+                new_dir.display(),
+                old_dir.display()
+            );
+            return (old_dir.to_path_buf(), None);
+        }
+    };
+    if let Some(marker_old) = marker_old {
         // The marker's old folder is the new folder itself (same physical
         // folder under another spelling): the move it records is already
         // complete, so clear it and finish instead of moving a folder into
@@ -1231,6 +1296,24 @@ pub fn choose_and_migrate(
             (old_dir.to_path_buf(), None)
         }
     }
+}
+
+/// [`choose_and_migrate`] variant that propagates an unreadable migration
+/// marker as an error instead of falling back to the old folder: a caller
+/// that fails startup on error (rather than launching with a possibly
+/// stranded library) should use this. The same-folder shortcut needs no
+/// marker read, so it never errors here.
+pub fn choose_and_migrate_checked(
+    old_dir: &Path,
+    new_dir: &Path,
+    db_name: &str,
+) -> Result<(PathBuf, Option<PathBuf>), std::io::Error> {
+    if !same_canonical_dir(old_dir, new_dir) {
+        if let MarkerRead::Unreadable(err) = read_marker(new_dir) {
+            return Err(err);
+        }
+    }
+    Ok(choose_and_migrate(old_dir, new_dir, db_name))
 }
 
 /// How an entry of the old folder participates in the move.
@@ -2051,12 +2134,44 @@ mod tests {
             "real database stays in new"
         );
         assert!(
-            read_marker_old(&new).is_some(),
+            matches!(read_marker(&new), MarkerRead::Present(_)),
             "marker kept so the next launch retries"
         );
         assert!(
             old.join("a.txt").is_file(),
             "failed move rolled its entries back"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unreadable_marker_is_not_absent() {
+        let root = temp("unreadable-marker");
+        let (old, new) = (root.join("Roaming"), root.join("Local"));
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::create_dir_all(&new).unwrap();
+        wal_db(&old.join("truongpaper.db"));
+        wal_db(&new.join("truongpaper.db"));
+        // A directory at the marker path: present, but read_to_string
+        // fails with an error that is not NotFound.
+        std::fs::create_dir(marker_path(&new)).unwrap();
+
+        assert!(
+            matches!(read_marker(&new), MarkerRead::Unreadable(_)),
+            "a directory at the marker path is unreadable, not absent"
+        );
+        // The checked variant propagates instead of swallowing the
+        // pending rewrite by returning the new folder with no move owed.
+        assert!(choose_and_migrate_checked(&old, &new, "truongpaper.db").is_err());
+        // The plain variant fails loudly (error log) to the old folder and
+        // preserves the marker for the next launch instead of overwriting
+        // it with a fresh-move record.
+        let (dir, moved) = choose_and_migrate(&old, &new, "truongpaper.db");
+        assert_eq!(dir, old);
+        assert_eq!(moved, None);
+        assert!(
+            marker_path(&new).exists(),
+            "unreadable marker preserved for retry"
         );
         let _ = std::fs::remove_dir_all(&root);
     }

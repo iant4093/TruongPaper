@@ -30,21 +30,41 @@
   let sent = false;
   const sendReady = () => {
     if (sent) return;
-    sent = true;
+    // Latch only AFTER the assignment succeeds (round-33, item 10):
+    // setting `sent` first meant a throwing `location.href` setter
+    // consumed the one send — every retry (timer, frame, host
+    // re-signal) no-opped behind the latch and ready never fired.
     window.location.href = 'wpe://localhost/__truongpaper_ready__';
+    sent = true;
   };
   window.__truongpaper_signal_ready = () => {
     if (scheduled) return;
-    // Fallback FIRST (round-32): a covered desktop may have throttled
-    // animation callbacks, and a throwing `requestAnimationFrame`
-    // must not leave this call with no fallback armed — previously the
-    // latch was set before the rAF call, so the throw skipped the
-    // timer below and blocked every retry behind the latch.
-    setTimeout(sendReady, 200);
-    requestAnimationFrame(() => requestAnimationFrame(sendReady));
-    // Latch only AFTER both requests succeeded (mirrors reveal's
-    // latch-after-success): a throw above propagates with no latch, so
-    // the host's retry re-runs the whole handshake.
+    // Each leg attempted independently (round-33, item 9): a throwing
+    // fallback `setTimeout` must not skip the double-rAF request (and
+    // vice versa) — previously the timer ran unguarded FIRST, so its
+    // throw left the frame path unarmed (and, with no latch, every
+    // host retry re-threw at the timer and never armed a frame).
+    let firstError;
+    let hasError = false;
+    let armed = false;
+    try {
+      setTimeout(sendReady, 200);
+      armed = true;
+    } catch (err) {
+      if (!hasError) { firstError = err; hasError = true; }
+    }
+    try {
+      requestAnimationFrame(() => requestAnimationFrame(sendReady));
+      armed = true;
+    } catch (err) {
+      if (!hasError) { firstError = err; hasError = true; }
+    }
+    // Latch only after BOTH legs were attempted, and only when at
+    // least one actually armed: with a leg armed the handshake will
+    // complete without a retry; with neither armed there is nothing
+    // to latch behind, so the error propagates and the host's retry
+    // re-runs both legs.
+    if (!armed) throw firstError;
     scheduled = true;
   };
   // Once per document (like `__truongpaper_signal_ready`'s `scheduled`):
@@ -54,9 +74,15 @@
   // document resets it and reveals again even if this closure somehow
   // outlives the navigation that created it.
   let revealedFor = null;
+  // Re-entrancy guard (round-33, item 11): the latch is recorded only
+  // AFTER the `revealed` dispatch succeeds, so a listener that calls
+  // reveal synchronously from inside the dispatch must be turned away
+  // by this flag instead of recursing (double fade, double dispatch).
+  let revealInProgress = false;
   window.__truongpaper_reveal = () => {
     const root = document.documentElement;
     if (revealedFor && revealedFor.document === document && revealedFor.root === root) return;
+    if (revealInProgress) return;
     // A null root must never latch or dispatch (round-26): under
     // prefers-reduced-motion the fade is skipped, so the old null-root
     // throw never fired and `{ root: null }` latched + dispatched —
@@ -64,6 +90,7 @@
     // root, leaving it at opacity 0 forever. Treat it like every other
     // retryable throw instead, regardless of motion preference.
     if (!root) throw new TypeError('Cannot reveal wallpaper: documentElement is null');
+    revealInProgress = true;
     // Latch only AFTER the fallible sequence below succeeds: setting it
     // first meant a throw (a null root's `animate`, a throwing
     // `matchMedia`/`cover.remove`) skipped the `revealed` dispatch yet
@@ -75,7 +102,13 @@
     // `matchMedia`/`getComputedStyle`/`animate` left the page uncovered
     // at full opacity with no retry able to restore the conceal. The
     // cover removes only once the reveal can proceed.
-    const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)').matches;
+    let reducedMotion;
+    try {
+      reducedMotion = matchMedia('(prefers-reduced-motion: reduce)').matches;
+    } catch (err) {
+      revealInProgress = false;
+      throw err;
+    }
     // Live fade target: temporarily neutralize the cover and read the
     // root's current computed opacity — a conceal-time capture is stale
     // when author CSS (applied after the document-start conceal) sets
@@ -140,14 +173,24 @@
         restoreCoverDisabled();
       }
       cover.remove();
+      // Dispatch INSIDE the guarded region (round-33, item 11): the
+      // `Event` construction / `dispatchEvent` used to run after the
+      // latch was recorded and outside any guard, so a throw there
+      // left the reveal latched with no dispatch ever delivered and
+      // every retry a no-op. Inside, a throw restores the cover and
+      // propagates with no latch, so the host retry re-runs the whole
+      // reveal and dispatches exactly once.
+      window.dispatchEvent(new Event('truongpaper:revealed'));
     } catch (err) {
       if (coverStyle) {
         try { coverStyle.display = coverDisplayCaptured ? priorCoverDisplay : ''; } catch {}
       }
       restoreCoverDisabled();
+      revealInProgress = false;
       throw err;
     }
+    // Latch only after the dispatch above succeeded.
     revealedFor = { document, root };
-    window.dispatchEvent(new Event('truongpaper:revealed'));
+    revealInProgress = false;
   };
 })();

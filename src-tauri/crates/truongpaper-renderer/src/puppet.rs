@@ -593,7 +593,7 @@ fn skip_mdla_trailer(
 /// Whether a well-formed animation clip header starts at `pos` (after optional zero padding).
 fn plausible_header(bytes: &[u8], pos: usize) -> bool {
     let mut r = Reader { bytes, pos };
-    let check = |r: &mut Reader<'_>| -> Result<bool, PuppetError> {
+    let check = |mut r: &mut Reader<'_>| -> Result<bool, PuppetError> {
         // Acceptance mirrors the real parser (`parse_mdla`) exactly, field by field:
         // any positive id (zero ids are skipped by the parser's id loop, handled by
         // the caller's last-of-run shift), any name including empty/control bytes
@@ -606,11 +606,27 @@ fn plausible_header(bytes: &[u8], pos: usize) -> bool {
             return Ok(false);
         }
         let _ = r.i32("unk")?;
-        let mut name = r.cstr("name")?;
-        if name.is_empty() {
-            name = r.cstr("name")?;
+        // Name terminator scan without copying the name bytes: this
+        // check runs per candidate in the score/peer/fallback passes,
+        // and `cstr` allocated a String of unbounded length per probe.
+        // The empty-first second read mirrors the parser exactly.
+        let scan_name = |r: &mut Reader<'_>| -> Result<usize, PuppetError> {
+            let rest = &bytes[r.pos.min(bytes.len())..];
+            let len = rest
+                .iter()
+                .position(|&b| b == 0)
+                .ok_or(PuppetError::Truncated {
+                    offset: bytes.len(),
+                    what: "name",
+                })?;
+            r.pos += len + 1;
+            Ok(len)
+        };
+        let mut name_len = scan_name(&mut r)?;
+        if name_len == 0 {
+            name_len = scan_name(&mut r)?;
         }
-        let _ = name;
+        let _ = name_len;
         // Bounded mode scan: the mode cstr must terminate within 64
         // bytes (the fallback prefilter's existing cap). The unbounded
         // `cstr` scanned — and copied — to the next NUL however far
@@ -2820,6 +2836,113 @@ mod resync_tests {
         assert!(found.is_some(), "anchored candidate must be found");
         assert!(!exact, "sub-threshold candidate is not exact");
         assert!(certified, "anchored-best results certify [from, found]");
+    }
+
+    #[test]
+    fn round33_plausible_header_mode_cap_and_long_name() {
+        // (34) The mode cstr is bounded to 64 bytes: a candidate whose
+        // mode runs past the cap is rejected in O(64) instead of
+        // scanning to a distant NUL, while a long (but terminated)
+        // name still parses exactly like the parser's cstr read.
+        fn header_mode_len(id: i32, name: &[u8], mode: &[u8]) -> Vec<u8> {
+            let mut b = Vec::new();
+            b.extend(id.to_le_bytes());
+            b.extend(0i32.to_le_bytes());
+            b.extend(name);
+            b.push(0);
+            b.extend(mode);
+            b.push(0);
+            b.extend(30.0f32.to_le_bytes());
+            b.extend(10i32.to_le_bytes());
+            b.extend(0i32.to_le_bytes());
+            b.extend(2u32.to_le_bytes());
+            b.extend(vec![0u8; 16]);
+            b
+        }
+        let long_mode = header_mode_len(7, b"wave", &vec![b'a'; 100]);
+        assert!(!plausible_header(&long_mode, 0), "mode past 64-byte cap");
+        let exact64 = header_mode_len(7, b"wave", &vec![b'a'; 64]);
+        assert!(plausible_header(&exact64, 0), "mode at the 64-byte cap");
+        let long_name = header_mode_len(7, &vec![b'n'; 300], b"loop");
+        assert!(plausible_header(&long_name, 0), "long terminated name");
+        // No name terminator at all: rejected, not a hang/crash.
+        let mut unterminated = Vec::new();
+        unterminated.extend(7i32.to_le_bytes());
+        unterminated.extend(0i32.to_le_bytes());
+        unterminated.extend(vec![b'n'; 300]);
+        assert!(!plausible_header(&unterminated, 0));
+    }
+
+    #[test]
+    fn round33_crafted_trailer_resyncs_through_nonexact_best() {
+        // (38) End-to-end: three clips whose standard trailers are
+        // botched (event count = u32::MAX). Clip 1 resyncs to clip
+        // 2, an anchored-best NON-exact header (non-printable name,
+        // score 35 — range-certified for anchored-best only); clip 2
+        // resyncs again to the exact clip 3. Each resync must land
+        // on its true successor.
+        fn clip_header(id: i32, name: &[u8], bones: u32) -> Vec<u8> {
+            let mut b = Vec::new();
+            b.extend(id.to_le_bytes());
+            b.extend(0i32.to_le_bytes());
+            b.extend(name);
+            b.push(0);
+            b.extend(b"loop\0");
+            b.extend(30.0f32.to_le_bytes());
+            b.extend(10i32.to_le_bytes());
+            b.extend(0i32.to_le_bytes());
+            b.extend(bones.to_le_bytes());
+            // Track bytes: per bone unk i32 + size u32 (0 frames).
+            b.extend(vec![0u8; bones as usize * 8]);
+            b
+        }
+        let botched_trailer = |bytes: &mut Vec<u8>| {
+            bytes.extend(u32::MAX.to_le_bytes()); // bogus event count
+            bytes.extend([0xffu8; 13]);
+        };
+        let mut bytes = Vec::new();
+        bytes.extend(b"MDLA0004\0");
+        bytes.extend(0u32.to_le_bytes()); // MDLA size (ignored by parser)
+        bytes.extend(3u32.to_le_bytes()); // animation count
+        bytes.extend(clip_header(1, b"one", 0));
+        botched_trailer(&mut bytes);
+        let at2 = bytes.len();
+        bytes.extend(clip_header(7, &[1u8, 2], 2));
+        // Zero padding after the tracks absorbs the ±1 shift parse
+        // (the at-1 empty-first candidate ties the verbatim header
+        // at score 35 — the documented byte-identical ambiguity).
+        bytes.extend([0u8; 8]);
+        botched_trailer(&mut bytes);
+        let at3 = bytes.len();
+        bytes.extend(clip_header(9, &[3u8, 4], 2));
+        bytes.extend([0u8; 8]);
+        // Both successors are the round32 anchored-best shape
+        // (non-printable name, score 35, no exact candidate in the
+        // window): each resync certifies its [from, found] range and
+        // lands in the true header's ±2 shift cluster.
+        assert_eq!(header_score(&bytes, at2, true), Some(35));
+        assert!(!exact_header(&bytes, at2));
+        assert!(!exact_header(&bytes, at3));
+        let from1 = at2 - 17; // clip 1's botched-trailer start
+        let (found, exact, _, certified) = find_next_header_inner_skip(&bytes, from1, from1);
+        assert!(!exact && certified, "anchored-best certifies: {found:?}");
+        assert!(
+            found.is_some_and(|f| (at2 - 2..=at2).contains(&f)),
+            "found {found:?}, want cluster of {at2}"
+        );
+        let tracks_end2 = at2 + 48 + 8; // header+tracks+pad
+        let (found, exact, _, certified) =
+            find_next_header_inner_skip(&bytes, tracks_end2, tracks_end2);
+        assert!(!exact && certified, "anchored-best certifies: {found:?}");
+        assert!(
+            found.is_some_and(|f| (at3 - 2..=at3).contains(&f)),
+            "found {found:?}, want cluster of {at3}"
+        );
+        // End to end: both botched trailers resync to the next clip.
+        let clips = parse_mdla(&bytes, 0, 0, false).expect("three clips parse");
+        assert_eq!(clips.len(), 3, "{clips:?}");
+        assert_eq!(clips[0].id, 1);
+        assert!(clips.iter().all(|c| c.mode == PuppetAnimationMode::Loop));
     }
 }
 

@@ -52,11 +52,31 @@ where
     })
 }
 
+/// Conditional `name` accepts the same single-key `{"value": …}` wrapper
+/// as `condition` (`{"name": {"value": "weather_mode"}, …}`): unwraps
+/// repeatedly, then normalizes scalar forms to their string form. A
+/// non-scalar name is a deserialize error (the untagged enum then fails
+/// to `None`, exactly like a malformed conditional before).
+fn de_condition_name<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    use serde::de::Error as _;
+    let v = unwrap_value_wrapper(serde_json::Value::deserialize(deserializer)?);
+    match v {
+        serde_json::Value::String(s) => Ok(s),
+        serde_json::Value::Number(n) => Ok(n.to_string()),
+        serde_json::Value::Bool(b) => Ok(b.to_string()),
+        _ => Err(D::Error::custom("conditional name must be a scalar")),
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum UserConditionSpec {
     PropertyName(String),
     Conditional {
+        #[serde(deserialize_with = "de_condition_name")]
         name: String,
         #[serde(default, deserialize_with = "de_condition")]
         condition: Option<String>,
@@ -165,6 +185,12 @@ where
             if let Some(v) = int_float_fallback(value) {
                 return v;
             }
+            // Authored string/bool encodings (`"0.5"` for an `f32`,
+            // `"false"`/`0` for a `bool`) convert with the same coercion
+            // as the live resolve path instead of the field fallback.
+            if let Some(v) = string_scalar_fallback(value) {
+                return v;
+            }
             // A wrapper narrower than a full binding (`{"value": …}`)
             // still unwraps one authored layer before the fallback.
             if depth < 32 {
@@ -220,6 +246,11 @@ where
             // form (mirroring `bound_value_or_depth`), so a nested
             // binding authored `2.0` for an `i32` field still counts.
             if let Some(v) = int_float_fallback(value) {
+                return Some(v);
+            }
+            // Authored string/bool encodings count too (mirroring
+            // `bound_value_or_depth`'s authored coercion parity).
+            if let Some(v) = string_scalar_fallback(value) {
                 return Some(v);
             }
             if depth < 32 {
@@ -347,8 +378,12 @@ where
             // Plain-path tolerant fallback (mirroring the bound path's
             // `bound_value_or`): integer strings / integer-valued floats
             // (`"2"`, `2.0` for an `i32`/`f32` field) convert through the
-            // tolerant-int form instead of dropping the whole field.
-            _ => int_float_fallback::<T>(&other).map(UserBoundValue::Plain),
+            // tolerant-int form instead of dropping the whole field, and
+            // fractional numeric / bool strings (`"0.5"`, `"false"`,
+            // `"1.0"`) through the authored string coercion.
+            _ => int_float_fallback::<T>(&other)
+                .or_else(|| string_scalar_fallback::<T>(&other))
+                .map(UserBoundValue::Plain),
         },
     })
 }
@@ -588,19 +623,85 @@ fn resolve_json_binding_depth(
 }
 
 /// Shared bool coercion for bound values: booleans as-is, `"true"`/`"1"`/`"false"`/`"0"`
-/// strings, and numbers by zero/non-zero. Used by every bool resolution branch so encodings
+/// strings, float-form numeric strings (`"1.0"`/`"0.0"` — the forms
+/// `condition_matches` accepts for numeric combo values), and numbers by
+/// zero/non-zero. Used by every bool resolution branch so encodings
 /// are interpreted consistently.
 pub fn coerce_bool(value: &serde_json::Value) -> Option<bool> {
     match value {
         serde_json::Value::Bool(b) => Some(*b),
-        serde_json::Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
-            "true" | "1" => Some(true),
-            "false" | "0" => Some(false),
-            _ => None,
-        },
+        serde_json::Value::String(s) => {
+            let t = s.trim().to_ascii_lowercase();
+            match t.as_str() {
+                "true" | "1" => Some(true),
+                "false" | "0" => Some(false),
+                _ => t
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite())
+                    .map(|v| v != 0.0),
+            }
+        }
         serde_json::Value::Number(n) => n.as_f64().map(|v| v != 0.0),
         _ => None,
     }
+}
+
+/// Authored string/bool coercion parity with the LIVE resolve path
+/// (`resolve_bound_value` / `resolve_bound_bool`): an authored default
+/// encoded as a numeric string (`alpha: "0.5"`), a fractional string for
+/// an `f32` field, or a bool word/number encoding (`visible: "false"`,
+/// `visible: 0`, `visible: "1.0"`) converts exactly as the same value
+/// arriving from `project.json` would, instead of collapsing to the
+/// field fallback. Targets the scalar cannot convert to (a bool word
+/// for an `f32`, a number for a `String`, …) simply fail the retry and
+/// keep the old behavior; a conversion landing on a non-finite float
+/// (`"1e39"` into `f32`) serializes to `null` and is rejected by the
+/// same poison guard the live path applies.
+fn string_scalar_fallback<T>(value: &serde_json::Value) -> Option<T>
+where
+    T: DeserializeOwned + Serialize,
+{
+    let mut converted: Option<T> = None;
+    match value {
+        serde_json::Value::String(s) => {
+            let t = s.trim();
+            // JSON-literal parse first (mirrors `resolve_bound_value`):
+            // `"0.5"` -> f32, `"false"` -> bool.
+            converted = serde_json::from_str::<T>(t).ok();
+            if converted.is_none() {
+                // Bool words/numbers via the shared bool coercion.
+                if let Some(b) = coerce_bool(value) {
+                    converted = serde_json::from_value::<T>(serde_json::Value::Bool(b)).ok();
+                }
+            }
+            if converted.is_none() {
+                // General numeric strings (fractional forms for float
+                // targets the literal parse above already covers, kept
+                // for targets whose JSON-text parse differs).
+                if let Ok(f) = t.parse::<f64>() {
+                    if f.is_finite() {
+                        converted = serde_json::Number::from_f64(f).and_then(|n| {
+                            serde_json::from_value::<T>(serde_json::Value::Number(n)).ok()
+                        });
+                    }
+                }
+            }
+        }
+        serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {
+            // Numeric/bool encodings for a bool target (`1`, `0`, `0.0`):
+            // route through the shared coercion, then convert the bool.
+            if let Some(b) = coerce_bool(value) {
+                converted = serde_json::from_value::<T>(serde_json::Value::Bool(b)).ok();
+            }
+        }
+        _ => {}
+    }
+    let converted = converted?;
+    let poisoned = serde_json::to_value(&converted)
+        .map(|j| j.is_null())
+        .unwrap_or(false);
+    (!poisoned).then_some(converted)
 }
 
 /// Evaluates a UserBoundValue<bool> (such as layer or effect `visible`) against current project.json values
@@ -700,6 +801,12 @@ pub fn resolve_bound_value<T: Clone + DeserializeOwned + Serialize>(
             }
         }
     }
+    // Bool encodings the literal parse cannot take (`"0"`/`"1"`/`"1.0"`
+    // for a bool target, numeric `0`/`1` likewise) convert through the
+    // shared authored coercion, mirroring `resolve_bound_bool`.
+    if let Some(v) = string_scalar_fallback::<T>(actual) {
+        return v;
+    }
     value.clone()
 }
 
@@ -765,6 +872,56 @@ pub fn parse_vec4_or(raw: &str, default: Vec4) -> Vec4 {
 /// first token.
 fn strip_bom(json: &str) -> &str {
     json.trim_start_matches('\u{FEFF}')
+}
+
+/// Removes U+FEFF byte-order marks in SEPARATOR positions everywhere
+/// outside strings (nested objects/arrays included): editors that
+/// splice a BOM after a `{`/`[`/`,`/`:` at any depth leave serde_json
+/// unable to parse the document at all, and the span salvage below can
+/// only keep a member whose raw span re-parses — a FEFF inside a nested
+/// separator position (e.g. inside `camera`) survived the top-level
+/// span extractor's separator skipping and dropped the whole member.
+/// String CONTENTS are untouched (a FEFF inside a string is data).
+/// Applied only on the salvage retry path in [`parse_value_first`], so
+/// well-formed documents parse exactly as before.
+fn strip_feff_outside_strings(text: &str) -> String {
+    if !text.contains('\u{FEFF}') {
+        return text.to_string();
+    }
+    let bytes = text.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(text.len());
+    let mut i = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    while i < bytes.len() {
+        if in_string {
+            out.push(bytes[i]);
+            if escaped {
+                escaped = false;
+            } else if bytes[i] == b'\\' {
+                escaped = true;
+            } else if bytes[i] == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            in_string = true;
+            out.push(b'"');
+            i += 1;
+            continue;
+        }
+        if bytes[i..].starts_with(b"\xEF\xBB\xBF") {
+            i += 3;
+            continue;
+        }
+        // Byte-wise copy preserves UTF-8: only ASCII bytes are special
+        // above and multi-byte sequences contain none of them.
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| text.to_string())
 }
 
 /// Replaces numeric literals outside strings whose magnitude overflows f64
@@ -1068,7 +1225,13 @@ where
     match serde_json::from_str::<serde_json::Value>(text) {
         Ok(value) => serde_json::from_value(value),
         Err(_) => {
-            let clamped = sanitize_unpaired_surrogates(&clamp_out_of_range_numbers(text));
+            // Separator-position FEFFs are stripped on this salvage path
+            // (outside strings only), so nested separator BOMs neither
+            // fail the retry parse nor drop their containing member in
+            // span extraction (see `strip_feff_outside_strings`).
+            let clamped = strip_feff_outside_strings(&sanitize_unpaired_surrogates(
+                &clamp_out_of_range_numbers(text),
+            ));
             let value_err = serde_json::from_str::<serde_json::Value>(&clamped);
             match value_err {
                 Ok(value) => serde_json::from_value(value),
@@ -1274,10 +1437,13 @@ where
     // Integer strings convert through the tolerant fallback first (an
     // `f32` mintime/maxtime authored as `"2"` is `Some(2.0)`, not missing):
     // serde_json refuses a string for a numeric target, so retry through
-    // the integer form the bound paths already accept.
+    // the integer form the bound paths already accept. Fractional
+    // numeric strings (`"1.5"`) and bool encodings then convert through
+    // the authored string coercion.
     Ok(serde_json::from_value(v.clone())
         .ok()
-        .or_else(|| int_float_fallback::<T>(&v)))
+        .or_else(|| int_float_fallback::<T>(&v))
+        .or_else(|| string_scalar_fallback::<T>(&v)))
 }
 
 /// Model dimensions (`width`/`height`): like [`unbound`] (a user-property binding
@@ -1363,7 +1529,9 @@ macro_rules! f32_default_field {
             let v = unwrap_authored_value(serde_json::Value::deserialize(deserializer)?);
             Ok(match serde_json::from_value::<f32>(v.clone()) {
                 Ok(x) if !is_nonfinite_poison(&x, &v) => x,
-                _ => $def,
+                // Numeric strings (`"2560"` ortho width/height) convert
+                // through the authored string coercion.
+                _ => string_scalar_fallback::<f32>(&v).unwrap_or($def),
             })
         }
     };
@@ -1376,7 +1544,10 @@ where
     D: Deserializer<'de>,
 {
     let v = unwrap_authored_value(serde_json::Value::deserialize(deserializer)?);
-    Ok(serde_json::from_value::<bool>(v).unwrap_or(false))
+    // Shared bool coercion: `1`/`"true"`/`"1.0"` count as true, exactly
+    // like the bound bool paths (plain `from_value::<bool>` took only
+    // JSON booleans).
+    Ok(coerce_bool(&v).unwrap_or(false))
 }
 
 /// Object `effects`: null/wrong-typed → empty; malformed entries become a
@@ -1571,7 +1742,10 @@ where
     D: Deserializer<'de>,
 {
     let v = unwrap_authored_value(serde_json::Value::deserialize(deserializer)?);
-    Ok(serde_json::from_value::<bool>(v).unwrap_or(false))
+    // Shared bool coercion: `1`/`"true"`/`"1.0"` count as true, exactly
+    // like the bound bool paths (plain `from_value::<bool>` took only
+    // JSON booleans).
+    Ok(coerce_bool(&v).unwrap_or(false))
 }
 
 /// Texture slots (`Vec<Option<String>>`): per-entry placeholder `None` keeps
@@ -2965,5 +3139,72 @@ mod tests {
         assert_eq!(scene.objects[2].id, Some(7));
         assert_eq!(scene.objects[2].parent, Some(2));
         assert_eq!(scene.objects[2].color_blend_mode, Some(3));
+    }
+
+    #[test]
+    fn round33_authored_string_coercion_parity_and_name_unwrap() {
+        // Authored defaults use the same numeric-string/bool coercion as
+        // the live resolve path: fractional strings for f32 fields and
+        // bool words/numbers for bool fields no longer collapse to the
+        // field fallback.
+        assert_eq!(bound_value_or::<f32, _>(&json!("0.5"), || 1.0), 0.5);
+        assert_eq!(bound_value_or::<bool, _>(&json!("false"), || true), false);
+        assert_eq!(bound_value_or::<bool, _>(&json!(0), || true), false);
+        assert_eq!(bound_value_or::<bool, _>(&json!("1.0"), || false), true);
+        assert_eq!(bound_value_or::<bool, _>(&json!("0.0"), || true), false);
+        assert_eq!(authored_convertible::<f32>(&json!("0.25"), 0), Some(0.25));
+        assert_eq!(authored_convertible::<bool>(&json!("true"), 0), Some(true));
+        // coerce_bool accepts float-string forms like condition_matches.
+        assert_eq!(coerce_bool(&json!("1.0")), Some(true));
+        assert_eq!(coerce_bool(&json!("0.0")), Some(false));
+        assert_eq!(coerce_bool(&json!("2")), Some(true));
+        assert_eq!(coerce_bool(&json!("inf")), None);
+        // Live resolve parity: a bool bound against a "0"/"1.0" user
+        // value resolves through the shared coercion, not the default.
+        let vis: UserBoundValue<bool> =
+            serde_json::from_value(json!({ "user": "flag", "value": true })).unwrap();
+        let off = parse_user_properties(r#"{ "flag": "0" }"#).unwrap();
+        assert!(!resolve_bound_value(&vis, &off));
+        let on = parse_user_properties(r#"{ "flag": "1.0" }"#).unwrap();
+        let vis_off: UserBoundValue<bool> =
+            serde_json::from_value(json!({ "user": "flag", "value": false })).unwrap();
+        assert!(resolve_bound_value(&vis_off, &on));
+        // Conditional `name` unwraps a single-key `{"value": …}` wrapper
+        // like `condition` does.
+        let bound: UserBoundValue<bool> = serde_json::from_value(
+            json!({ "user": { "name": { "value": "weather_mode" }, "condition": { "value": "2" } }, "value": true }),
+        )
+        .unwrap();
+        assert_eq!(bound.user_property_name(), Some("weather_mode"));
+        let rain = parse_user_properties(r#"{ "weather_mode": 2 }"#).unwrap();
+        assert!(resolve_bound_bool(&bound, &rain));
+        // Unbound fractional strings (mintime/maxtime shape) and ortho
+        // numeric strings convert instead of dropping to the default.
+        let scene = parse_scene_json(
+            r#"{"objects":[{"name":"x","mintime":"1.5","maxtime":"2.25"}], "general": {"orthogonalprojection": {"width": "2560", "height": "1440", "auto": "true"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(scene.objects[0].mintime, Some(1.5));
+        assert_eq!(scene.objects[0].maxtime, Some(2.25));
+        assert_eq!(scene.general.orthogonalprojection.width, 2560.0);
+        assert_eq!(scene.general.orthogonalprojection.height, 1440.0);
+        assert!(scene.general.orthogonalprojection.auto);
+        // Bound `visible` authored as a bool string/number default.
+        let scene = parse_scene_json(
+            r#"{"objects":[{"name":"x","visible":"false"},{"name":"y","visible":0}]}"#,
+        )
+        .unwrap();
+        assert_eq!(scene.objects[0].visible.default_value(), &false);
+        assert_eq!(scene.objects[1].visible.default_value(), &false);
+        // Nested separator BOM salvage: a FEFF inside the camera object
+        // (after `{` and after a comma) keeps the member; a FEFF inside
+        // a string value is data and survives untouched.
+        let bom = '\u{FEFF}';
+        let text = format!(
+            "{{\"camera\": {{{bom}\"center\": \"7 8 9\",{bom}\"up\": \"0 1 0\"}}, \"objects\": [{{ \"name\": \"a{bom}b\" }}]}}"
+        );
+        let scene = parse_scene_json(&text).unwrap();
+        assert_eq!(scene.camera.center, "7 8 9");
+        assert_eq!(scene.objects[0].name, format!("a{bom}b"));
     }
 }

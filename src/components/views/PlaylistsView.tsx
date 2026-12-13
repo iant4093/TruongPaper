@@ -249,34 +249,42 @@ const sliceBooleanFlag = (rec: Record<string, unknown>, names: readonly string[]
  * to the general `loaded && !loadFailed` gate. The global `!loadFailed`
  * is required conjunctively either way (see below).
  */
+const ALBUMS_LOADED_FLAG_NAMES: readonly string[] = ['savedAlbumsLoaded', 'albumsLoaded', 'savedAlbumsReady', 'albumsReady', 'photoAlbumsLoaded', 'savedAlbumsLoadState', 'albumsLoadState'];
+const ALBUMS_FAILED_FLAG_NAMES: readonly string[] = ['savedAlbumsLoadFailed', 'albumsLoadFailed', 'savedAlbumsFailed', 'albumsFailed'];
+const PRESETS_LOADED_FLAG_NAMES: readonly string[] = ['presetsLoaded', 'presetsByWallpaperLoaded', 'presetsReady', 'presetsLoadState'];
+const PRESETS_FAILED_FLAG_NAMES: readonly string[] = ['presetsLoadFailed', 'presetsByWallpaperLoadFailed', 'presetsFailed'];
+const sliceLoadReady = (s: SliceStateLike, loadedNames: readonly string[], failedNames: readonly string[]): boolean => {
+  // The store's per-slice flags win conjunctively when present: a slice
+  // that loaded-with-failure (`savedAlbumsLoaded`/`presetsLoaded` true
+  // alongside its `*LoadFailed` flag) is NOT ready, so a present failed
+  // flag vetoes a present loaded flag instead of being ignored. The
+  // general `loaded && !loadFailed` gate is only the fallback for when
+  // NEITHER per-slice flag is exposed (both undefined).
+  const loadedFlag = sliceBooleanFlag(s, loadedNames);
+  const failedFlag = sliceBooleanFlag(s, failedNames);
+  if (loadedFlag === undefined && failedFlag === undefined) return s.loaded && !s.loadFailed;
+  if (failedFlag === true) return false;
+  if (loadedFlag !== undefined) return loadedFlag;
+  return !failedFlag;
+};
 const albumsPresetsLoadReady = (s: SliceStateLike): boolean => {
-  const sliceReady = (loadedNames: readonly string[], failedNames: readonly string[]): boolean => {
-    // The store's per-slice flags win conjunctively when present: a slice
-    // that loaded-with-failure (`savedAlbumsLoaded`/`presetsLoaded` true
-    // alongside its `*LoadFailed` flag) is NOT ready, so a present failed
-    // flag vetoes a present loaded flag instead of being ignored. The
-    // general `loaded && !loadFailed` gate is only the fallback for when
-    // NEITHER per-slice flag is exposed (both undefined).
-    const loadedFlag = sliceBooleanFlag(s, loadedNames);
-    const failedFlag = sliceBooleanFlag(s, failedNames);
-    if (loadedFlag === undefined && failedFlag === undefined) return s.loaded && !s.loadFailed;
-    if (failedFlag === true) return false;
-    if (loadedFlag !== undefined) return loadedFlag;
-    return !failedFlag;
-  };
   // The global loadFailed vetoes conjunctively even when per-slice flags
   // are present: after a successful load a FAILED REFRESH sets loadFailed
   // while the per-slice loaded flags stay true over the stale snapshot —
   // export/import must not present that snapshot as authoritative.
   return s.playlistsLoaded && !s.loadFailed
-    && sliceReady(
-      ['savedAlbumsLoaded', 'albumsLoaded', 'savedAlbumsReady', 'albumsReady', 'photoAlbumsLoaded', 'savedAlbumsLoadState', 'albumsLoadState'],
-      ['savedAlbumsLoadFailed', 'albumsLoadFailed', 'savedAlbumsFailed', 'albumsFailed'],
-    )
-    && sliceReady(
-      ['presetsLoaded', 'presetsByWallpaperLoaded', 'presetsReady', 'presetsLoadState'],
-      ['presetsLoadFailed', 'presetsByWallpaperLoadFailed', 'presetsFailed'],
-    );
+    && sliceLoadReady(s, ALBUMS_LOADED_FLAG_NAMES, ALBUMS_FAILED_FLAG_NAMES)
+    && sliceLoadReady(s, PRESETS_LOADED_FLAG_NAMES, PRESETS_FAILED_FLAG_NAMES);
+};
+/** Which slices are not ready, named for the soft-failure alert: a generic
+ *  "Could not load your playlists" over an albums/presets-only failure
+ *  sends the user (and Retry) after the wrong slice. */
+const softFailedSliceLabels = (s: SliceStateLike): string[] => {
+  const labels: string[] = [];
+  if (!s.playlistsLoaded) labels.push('playlists');
+  if (!sliceLoadReady(s, ALBUMS_LOADED_FLAG_NAMES, ALBUMS_FAILED_FLAG_NAMES)) labels.push('albums');
+  if (!sliceLoadReady(s, PRESETS_LOADED_FLAG_NAMES, PRESETS_FAILED_FLAG_NAMES)) labels.push('presets');
+  return labels;
 };
 
 /**
@@ -328,6 +336,7 @@ export const PlaylistsView: React.FC<{
   // (see albumsPresetsLoadReady): their soft-load failures otherwise export
   // as empty sections / miss existing-entry checks on import.
   const exportImportReady = useAppStore((s) => albumsPresetsLoadReady(s as unknown as SliceStateLike));
+  const softFailedLabels = useAppStore((s) => softFailedSliceLabels(s as unknown as SliceStateLike).join(' and '));
   const exportImportReadyNow = (): boolean => albumsPresetsLoadReady(useAppStore.getState() as unknown as SliceStateLike);
   const monitors = useAppStore((s) => s.monitors);
   const playlists = useAppStore((s) => s.playlists);
@@ -733,6 +742,26 @@ export const PlaylistsView: React.FC<{
     }
     if (exportAlbumSlugs.length > MAX_IMPORT_ALBUMS) {
       toast.error(new Error(`Too many albums to export (${exportAlbumSlugs.length}, limit ${MAX_IMPORT_ALBUMS}): this file could not be loaded back. Remove some albums first.`), 'Could not save the playlists');
+      return;
+    }
+    // The remaining import caps bind just as hard on the way out: a playlist
+    // over the per-playlist item cap, a preset over the per-preset property
+    // cap, or presets whose properties together blow the aggregate budget
+    // would each be rejected/dropped on re-import, so refuse the export
+    // instead of toasting success over an unimportable file.
+    const overItemCap = playlists.find((p) => p.items.length > MAX_PLAYLIST_ITEMS);
+    if (overItemCap) {
+      toast.error(new Error(`Playlist “${overItemCap.name}” has too many items to export (${overItemCap.items.length}, limit ${MAX_PLAYLIST_ITEMS}): this file could not be loaded back. Remove some items first.`), 'Could not save the playlists');
+      return;
+    }
+    const overPropertyCap = exportPresets.find((preset) => Object.keys(preset.properties ?? {}).length > MAX_PRESET_PROPERTIES);
+    if (overPropertyCap) {
+      toast.error(new Error(`Preset “${overPropertyCap.name}” has too many properties to export (${Object.keys(overPropertyCap.properties ?? {}).length}, limit ${MAX_PRESET_PROPERTIES}): this file could not be loaded back. Remove some preset properties first.`), 'Could not save the playlists');
+      return;
+    }
+    const totalPresetProperties = exportPresets.reduce((sum, preset) => sum + Object.keys(preset.properties ?? {}).length, 0);
+    if (totalPresetProperties > MAX_IMPORT_PRESET_PROPERTIES_TOTAL) {
+      toast.error(new Error(`The presets have too many properties in total to export (${totalPresetProperties}, limit ${MAX_IMPORT_PRESET_PROPERTIES_TOTAL}): this file could not be loaded back. Remove some presets first.`), 'Could not save the playlists');
       return;
     }
     const file: PlaylistExportFile = {
@@ -1213,6 +1242,7 @@ export const PlaylistsView: React.FC<{
       let skippedMissingKeys = 0;
       let duplicatePresetKeysTotal = 0;
       let rollbackFailedPresets = 0;
+      let rollbackFailedMissingKeys = 0;
       let presetThrew = false;
       let skippedPlaylistsImport = 0;
       let threwExceptKeys = 0;
@@ -1238,7 +1268,7 @@ export const PlaylistsView: React.FC<{
           duplicatePresetKeysTotal += result.duplicateKeys;
           if (result.outcome === 'restored') restoredPresets += 1;
           else if (result.outcome === 'restored-except') { partialPresets += 1; partialMissingKeys += result.missingKeys; }
-          else if (result.outcome === 'rollback-failed') rollbackFailedPresets += 1;
+          else if (result.outcome === 'rollback-failed') { rollbackFailedPresets += 1; rollbackFailedMissingKeys += result.missingKeys; }
           else { skippedPresets += 1; skippedMissingKeys += result.missingKeys; }
         } catch (err) {
           presetThrew = true;
@@ -1301,7 +1331,7 @@ export const PlaylistsView: React.FC<{
       if (skippedExistingAlbumsCount > 0) problems.push(`${plural(skippedExistingAlbumsCount, 'album')} skipped because already saved`);
       if (partialPresets > 0) problems.push(`${plural(partialPresets, 'preset')} restored except ${plural(partialMissingKeys, 'key')} with no default remain live on the wallpaper`);
       if (skippedPresets > 0) problems.push(`${plural(skippedPresets, 'preset')} skipped (wallpaper not installed, or already saved)`);
-      if (rollbackFailedPresets > 0) problems.push(`${plural(rollbackFailedPresets, 'preset')} saved, but the live wallpaper still shows the imported values (it could not be put back)`);
+      if (rollbackFailedPresets > 0) problems.push(`${plural(rollbackFailedPresets, 'preset')} saved, but the live wallpaper still shows the imported values (it could not be put back)${rollbackFailedMissingKeys > 0 ? `; ${plural(rollbackFailedMissingKeys, 'imported key')} with no prior value or default remain live on the wallpaper` : ''}`);
       if (skippedPlaylistsImport > 0) problems.push(`${plural(skippedPlaylistsImport, 'playlist')} skipped because it changed or was deleted while the import was waiting`);
       if (threwExceptKeys > 0) problems.push(`${plural(threwExceptKeys, 'imported key')} with no prior value or default remain live on the wallpaper (its preset was not saved)`);
       if (skippedMissingKeys > 0) problems.push(`${plural(skippedMissingKeys, 'imported key')} with no prior value or default remain live on the wallpaper (its preset was skipped)`);
@@ -1414,15 +1444,19 @@ export const PlaylistsView: React.FC<{
             sections — that needs the same visible alert + retry instead
             of silently disabled buttons. `loaded && !loadFailed` keeps
             this disjoint from the loading state and the hard-failure
-            alert above (exportImportReady already subsumes both). */}
-        {loaded && !loadFailed && !exportImportReady && !draft && (
+            alert above (exportImportReady already subsumes both). Shown
+            regardless of an open draft (the hard-failure alert above is
+            draft-independent too), and the empty state below requires
+            exportImportReady so the two never stack over the same
+            failure. The text names the failed slices. */}
+        {loaded && !loadFailed && !exportImportReady && (
           <div className="view-loading" role="alert">
-            Could not load your playlists.
+            Could not load your {softFailedLabels || 'playlists'}.
             <button type="button" className="button" style={{ marginLeft: 10 }}
               onClick={() => void refreshAll().catch(() => {})}>Retry</button>
           </div>
         )}
-        {playlists.length === 0 && !draft && loaded && !loadFailed && playlistsLoaded && (
+        {playlists.length === 0 && !draft && loaded && !loadFailed && playlistsLoaded && exportImportReady && (
           <div className="empty-state" role="status">
             No playlists yet.
             <div className="empty-actions">

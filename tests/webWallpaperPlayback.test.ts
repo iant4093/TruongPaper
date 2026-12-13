@@ -171,6 +171,18 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
       if (ns !== null) return this.nsAttrs.has(`${ns}|${key}`) ? this.nsAttrs.get(`${ns}|${key}`)! : null;
       return this.attrs.has(key) ? this.attrs.get(key)! : null;
     }
+    // Node-form presence probe (round-33): the preload's
+    // `attributeNodeRemovalChanges` prefers getAttributeNodeNS
+    // (namespace, name) != null where the engine exposes it — without
+    // this on the fakes the probe fell back to the hasAttributeNS
+    // chain and the NodeNS absent-remove legs could not pin the
+    // node-probe path (or its arg order).
+    getAttributeNodeNS(namespace: string | null, name: string) {
+      const key = String(name).toLowerCase().split(':').pop()!;
+      const ns = namespace ? String(namespace) : null;
+      if (ns !== null) return this.nsAttrNodes.get(`${ns}|${key}`) ?? null;
+      return this.attrNodes.get(key) ?? null;
+    }
     removeAttribute(name: string) {
       const key = String(name).toLowerCase();
       const prevNode = this.attrNodes.get(key);
@@ -777,6 +789,18 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
       const ns = namespace ? String(namespace) : null;
       if (ns !== null) return this.nsAttrs.has(`${ns}|${key}`) ? this.nsAttrs.get(`${ns}|${key}`)! : null;
       return this.attrs.has(key) ? this.attrs.get(key)! : null;
+    }
+    // Node-form presence probe (round-33): the preload's
+    // `attributeNodeRemovalChanges` prefers getAttributeNodeNS
+    // (namespace, name) != null where the engine exposes it — without
+    // this on the fakes the probe fell back to the hasAttributeNS
+    // chain and the NodeNS absent-remove legs could not pin the
+    // node-probe path (or its arg order).
+    getAttributeNodeNS(namespace: string | null, name: string) {
+      const key = String(name).toLowerCase().split(':').pop()!;
+      const ns = namespace ? String(namespace) : null;
+      if (ns !== null) return this.nsAttrNodes.get(`${ns}|${key}`) ?? null;
+      return this.attrNodes.get(key) ?? null;
     }
     removeAttribute(name: string) {
       const key = String(name).toLowerCase();
@@ -7062,4 +7086,274 @@ it('round-26: string-form setAttribute updates the attached Attr node WITHOUT it
   win.__truongpaper_set_paused(false);
   expect(idle.paused).toBe(true); // NOT replayed
   expect(playing.paused).toBe(false); // control replayed
+});
+
+it('round-33: stale-budget spare — prior drain naming the element → append <source> → play() BEFORE the observer callback → thaw replays (post-append intent spared by the drain baseline)', async () => {
+  const p = page();
+  const { win, idle, playing } = p;
+  const observer = p.mutationObservers[0];
+  // Phase A — the spare: a PRIOR drain names idle as a record target
+  // (a record with no <source> legs), baselining idle's intent gen at
+  // drain end. A <source> is then appended and play() is issued for
+  // the new resource BEFORE the observer callback runs — by callback
+  // entry the play is indistinguishable from a pre-append play by
+  // generation alone, so only the drain-baseline budget can spare it.
+  // (The appended node is deliberately NOT pushed into idle.children:
+  // the play-time <source> snapshot walks children/query, so leaving
+  // it out keeps the baseline as the only spare path under test.)
+  win.__truongpaper_set_paused(true);
+  await idle.play(); // deferred intent gen1 (pre-append)
+  await playing.play(); // control
+  observer.cb([{ target: idle, addedNodes: [], removedNodes: [] }] as never); // prior drain naming idle
+  const appended = new p.FakeSourceElement();
+  appended.parentNode = idle;
+  await idle.play(); // post-append play BEFORE the observer callback (gen2)
+  expect(idle.paused).toBe(true); // still suppressed while paused
+  observer.cb([{ target: idle, addedNodes: [appended], removedNodes: [] }] as never);
+  win.__truongpaper_set_paused(false);
+  expect(idle.paused).toBe(false); // SURVIVED: post-append play replayed at thaw
+  expect(playing.paused).toBe(false); // control replayed
+  // Phase B — control (no spare): same shape but NO play() between the
+  // append and the callback — the intent gen equals the drain baseline,
+  // so the append leg schedules its clear and the thaw must NOT replay.
+  win.__truongpaper_set_paused(true);
+  await idle.play(); // intent genN (the appended resource from phase A is current)
+  observer.cb([{ target: idle, addedNodes: [], removedNodes: [] }] as never); // re-baseline at genN
+  const appended2 = new p.FakeSourceElement();
+  appended2.parentNode = idle;
+  observer.cb([{ target: idle, addedNodes: [appended2], removedNodes: [] }] as never); // append leg, no intervening play
+  win.__truongpaper_set_paused(false);
+  expect(idle.paused).toBe(true); // NOT replayed: gen == baseline, no spare
+});
+
+it('round-33: removeAttributeNodeNS ABSENT legs (media + <source>) throw but the deferred intent SURVIVES; getAttributeNodeNS fake + arg-order pin', async () => {
+  const p = page();
+  const { win } = p;
+  const FOREIGN_NS = 'http://example.com/ns';
+  // Leg 1 — media ABSENT (null ns): the node probe (getAttributeNodeNS)
+  // reads null, so no pre-native clear; the native call then THROWS
+  // (not associated) and the deferred play survives to replay at thaw.
+  const absent = new p.Media();
+  absent.tagName = 'VIDEO';
+  expect(absent.getAttributeNodeNS(null, 'src')).toBeNull();
+  win.__truongpaper_set_paused(true);
+  await absent.play();
+  expect(absent.paused).toBe(true); // suppressed: intent recorded
+  expect(() => absent.removeAttributeNodeNS(null, 'src')).toThrow(/not associated/);
+  win.__truongpaper_set_paused(false);
+  expect(absent.paused).toBe(false); // SURVIVED the throwing no-op removal
+  // Leg 2 — media FOREIGN-absent: a no-namespace src node is present,
+  // but the (foreign, src) node is not — probe misses per-namespace,
+  // native throws, intent survives, and the no-namespace src is
+  // untouched.
+  const foreignAbsent = new p.Media();
+  foreignAbsent.tagName = 'VIDEO';
+  const noNsNode = { name: 'src', value: 'no-ns-node.mp4' };
+  foreignAbsent.setAttributeNodeNS(null, noNsNode);
+  expect(foreignAbsent.getAttributeNodeNS(null, 'src')).toBe(noNsNode);
+  expect(foreignAbsent.getAttributeNodeNS(FOREIGN_NS, 'src')).toBeNull();
+  win.__truongpaper_set_paused(true);
+  await foreignAbsent.play();
+  expect(() => foreignAbsent.removeAttributeNodeNS(FOREIGN_NS, 'src')).toThrow(/not associated/);
+  win.__truongpaper_set_paused(false);
+  expect(foreignAbsent.paused).toBe(false); // SURVIVED
+  expect(foreignAbsent.getAttribute('src')).toBe('no-ns-node.mp4'); // untouched
+  // Leg 3 — media foreign PRESENT (control): the (namespace, name)
+  // probe hits the seeded node, the removal discards, and the swapped
+  // probe args miss — pinning the fake's (namespace, name) order.
+  const foreignPresent = new p.Media();
+  foreignPresent.tagName = 'VIDEO';
+  const foreignNode = { name: 'src', value: 'foreign-node.mp4', namespace: FOREIGN_NS };
+  foreignPresent.setAttributeNodeNS(FOREIGN_NS, foreignNode);
+  expect(foreignPresent.getAttributeNodeNS(FOREIGN_NS, 'src')).toBe(foreignNode); // identity
+  expect(foreignPresent.getAttributeNodeNS('src', FOREIGN_NS)).toBeNull(); // swapped args miss
+  win.__truongpaper_set_paused(true);
+  await foreignPresent.play();
+  foreignPresent.removeAttributeNodeNS(FOREIGN_NS, 'src');
+  win.__truongpaper_set_paused(false);
+  expect(foreignPresent.paused).toBe(true); // NOT replayed: present removal discarded
+  expect(foreignPresent.getAttributeNodeNS(FOREIGN_NS, 'src')).toBeNull();
+  // Leg 4 — <source> ABSENT: the PARENT's deferred play survives the
+  // throwing no-op removal on the child (probe reads null on the child).
+  const parent = new p.Media();
+  parent.tagName = 'VIDEO';
+  const absentSource = new p.FakeSourceElement();
+  absentSource.parentNode = parent;
+  expect(absentSource.getAttributeNodeNS(null, 'src')).toBeNull();
+  win.__truongpaper_set_paused(true);
+  await parent.play();
+  expect(parent.paused).toBe(true);
+  expect(() => absentSource.removeAttributeNodeNS(null, 'src')).toThrow(/not associated/);
+  win.__truongpaper_set_paused(false);
+  expect(parent.paused).toBe(false); // SURVIVED
+  // Leg 5 — <source> PRESENT (control): seeded node → parent intent
+  // discarded by the child's removal.
+  const parent2 = new p.Media();
+  parent2.tagName = 'VIDEO';
+  const presentSource = new p.FakeSourceElement();
+  presentSource.parentNode = parent2;
+  const childNode = { name: 'src', value: 'child-node-ns.mp4' };
+  presentSource.setAttributeNodeNS(null, childNode);
+  expect(presentSource.getAttributeNodeNS(null, 'src')).toBe(childNode);
+  win.__truongpaper_set_paused(true);
+  await parent2.play();
+  presentSource.removeAttributeNodeNS(null, 'src');
+  win.__truongpaper_set_paused(false);
+  expect(parent2.paused).toBe(true); // NOT replayed: present child removal discarded
+});
+
+it('round-33: NamedNodeMap ABSENT remove legs throw but the deferred intent SURVIVES (media + <source> maps; remove legs clear only after a successful native remove)', async () => {
+  const p = page();
+  const { win } = p;
+  // Leg 1 — media attributes.removeNamedItem('src') ABSENT: the native
+  // map remove throws NotFoundError; the wrap clears only AFTER a
+  // successful native remove, so the deferred play survives.
+  const absent = new p.Media();
+  absent.tagName = 'VIDEO';
+  win.__truongpaper_set_paused(true);
+  await absent.play();
+  expect(absent.paused).toBe(true);
+  expect(() => absent.attributes.removeNamedItem('src')).toThrow(/not found/);
+  win.__truongpaper_set_paused(false);
+  expect(absent.paused).toBe(false); // SURVIVED the throwing no-op map removal
+  // Leg 2 — media attributes.removeNamedItemNS(null, 'src') ABSENT: same.
+  const absentNs = new p.Media();
+  absentNs.tagName = 'VIDEO';
+  win.__truongpaper_set_paused(true);
+  await absentNs.play();
+  expect(() => absentNs.attributes.removeNamedItemNS(null, 'src')).toThrow(/not found/);
+  win.__truongpaper_set_paused(false);
+  expect(absentNs.paused).toBe(false); // SURVIVED
+  // Leg 3 — <source> OWN map absent remove: the PARENT's intent
+  // survives the child's throwing map removal (the source must be a
+  // tracked child for its map wrap to exist — children.push + play()).
+  const parent = new p.Media();
+  parent.tagName = 'VIDEO';
+  const absentSource = new p.FakeSourceElement();
+  absentSource.parentNode = parent;
+  parent.children.push(absentSource);
+  win.__truongpaper_set_paused(true);
+  await parent.play(); // trackMedia wraps the child's own attributes map
+  expect(parent.paused).toBe(true);
+  expect(() => absentSource.attributes.removeNamedItem('src')).toThrow(/not found/);
+  win.__truongpaper_set_paused(false);
+  expect(parent.paused).toBe(false); // SURVIVED
+  // Leg 4 — <source> map PRESENT control: seeded node removes for real
+  // and discards the parent intent (the after-native clear lands).
+  const parent2 = new p.Media();
+  parent2.tagName = 'VIDEO';
+  const presentSource = new p.FakeSourceElement();
+  presentSource.parentNode = parent2;
+  parent2.children.push(presentSource);
+  presentSource.attributes.setNamedItem(new p.FakeAttr('src', 'map-present.mp4'));
+  win.__truongpaper_set_paused(true);
+  await parent2.play();
+  presentSource.attributes.removeNamedItem('src');
+  expect(presentSource.src).toBe('');
+  win.__truongpaper_set_paused(false);
+  expect(parent2.paused).toBe(true); // NOT replayed: present map removal discarded
+});
+
+it('round-33: drain-ordering UNPAUSED leg — QUEUED records (reinsert+swap, same batch) drained via the prune drain while unpaused do not replay the swapped element', async () => {
+  const p = page();
+  const { win, playing } = p;
+  // Park `playing` as a detached-resume (was playing, removed while
+  // paused, thawed while still detached so the park survives unpaused).
+  await playing.play();
+  expect(playing.paused).toBe(false);
+  win.__truongpaper_set_paused(true);
+  expect(playing.paused).toBe(true);
+  playing.isConnected = false;
+  p.mutationObservers[0].cb([{ target: p.root, removedNodes: [playing], addedNodes: [] }] as never);
+  win.__truongpaper_set_paused(false);
+  expect(playing.paused).toBe(true); // park kept through the detached thaw
+  // QUEUE (do not deliver) the same-batch records: reinsert FIRST,
+  // <source> swap SECOND. Then trigger the PRUNE DRAIN with an empty
+  // callback — drainRecords must run the batch's <source>-reset legs
+  // BEFORE its reattach leg, so the pending clear flushes (withdrawing
+  // the park) before the reinsertion can natively play the swapped
+  // resource while unpaused. Sequential per-record processing would
+  // reattach+play on the first record and clear only afterwards.
+  const swappedSource = new p.FakeSourceElement();
+  swappedSource.parentNode = playing;
+  playing.isConnected = true;
+  p.mutationObservers[0].queuedRecords.push(
+    { target: p.root, addedNodes: [playing], removedNodes: [] },
+    { target: playing, addedNodes: [swappedSource], removedNodes: [] },
+  );
+  p.mutationObservers[0].cb([]);
+  expect(p.mutationObservers[0].queuedRecords).toHaveLength(0); // drained, not discarded
+  expect(playing.paused).toBe(true); // NOT replayed swapped: drain source-leg won the ordering
+  // Control: the identical park flow with a QUEUED reinsert-only batch
+  // DOES resume on the drain while unpaused — so the leg above is the
+  // swap's ordering doing, not a broken queued-reinsert path.
+  await playing.play();
+  expect(playing.paused).toBe(false);
+  win.__truongpaper_set_paused(true);
+  expect(playing.paused).toBe(true);
+  playing.isConnected = false;
+  p.mutationObservers[0].cb([{ target: p.root, removedNodes: [playing], addedNodes: [] }] as never);
+  win.__truongpaper_set_paused(false);
+  expect(playing.paused).toBe(true);
+  playing.isConnected = true;
+  p.mutationObservers[0].queuedRecords.push({ target: p.root, addedNodes: [playing], removedNodes: [] });
+  p.mutationObservers[0].cb([]);
+  expect(p.mutationObservers[0].queuedRecords).toHaveLength(0);
+  expect(playing.paused).toBe(false); // replayed on the queued reinsert drain
+});
+
+it('round-33: pause-sweep THROW legs — a throwing document query / getAnimations does not abort the rest of the sweep', async () => {
+  // Leg 1 — document.querySelectorAll('video, audio') THROWS during the
+  // pause sweep: activeMedia media are paused before the query, and
+  // the guarded query must not skip pauseAnimations after it — the
+  // document animation is still frozen, and the sweep does not throw.
+  const p1 = page();
+  await p1.playing.play();
+  await p1.idle.play();
+  expect(p1.animation.playState).toBe('running');
+  const realQuery = p1.document.querySelectorAll;
+  p1.document.querySelectorAll = (selector?: string) => {
+    if (selector === 'video, audio') throw new Error('querySelectorAll unavailable');
+    return realQuery(selector);
+  };
+  expect(() => p1.win.__truongpaper_set_paused(true)).not.toThrow();
+  expect(p1.playing.paused).toBe(true); // activeMedia sweep (pre-query) landed
+  expect(p1.idle.paused).toBe(true);
+  expect(p1.animation.playState).toBe('paused'); // CONTINUED past the throwing query
+  p1.document.querySelectorAll = realQuery;
+  p1.win.__truongpaper_set_paused(false);
+  expect(p1.animation.playState).toBe('running'); // thaw replays normally
+  expect(p1.playing.paused).toBe(false);
+  // Leg 2 — document.getAnimations() THROWS during collection: the
+  // shadow-root leg of collectAnimations still runs (its animations
+  // are frozen), the doc-only animation is honestly unreachable while
+  // its source throws, and the sweep does not throw.
+  const p2 = page(true, { withPreExistingShadow: true });
+  const shadowAnim = {
+    id: 'shadow-throw-leg',
+    playState: 'running',
+    playbackRate: 1,
+    pause() { this.playState = 'paused'; },
+    play() { this.playState = 'running'; },
+  };
+  p2.preShadow!.animations.push(shadowAnim);
+  const realGetAnimations = p2.document.getAnimations;
+  p2.document.getAnimations = () => { throw new Error('getAnimations unavailable'); };
+  expect(() => p2.win.__truongpaper_set_paused(true)).not.toThrow();
+  expect(shadowAnim.playState).toBe('paused'); // CONTINUED into the shadow leg
+  expect(p2.animation.playState).toBe('running'); // doc source threw: honestly unreached
+  p2.document.getAnimations = realGetAnimations;
+  p2.win.__truongpaper_set_paused(false);
+  expect(shadowAnim.playState).toBe('running'); // thaw replays the shadow leg
+  // Leg 3 — a wired shadow root's getAnimations() THROWS: collection
+  // continues to the detached/document legs — the document animation
+  // is still frozen and the sweep does not throw.
+  const p3 = page(true, { withPreExistingShadow: true });
+  const throwingRoot = p3.preShadow!;
+  throwingRoot.getAnimations = () => { throw new Error('shadow getAnimations unavailable'); };
+  expect(p3.animation.playState).toBe('running');
+  expect(() => p3.win.__truongpaper_set_paused(true)).not.toThrow();
+  expect(p3.animation.playState).toBe('paused'); // CONTINUED past the throwing shadow root
+  p3.win.__truongpaper_set_paused(false);
+  expect(p3.animation.playState).toBe('running');
 });

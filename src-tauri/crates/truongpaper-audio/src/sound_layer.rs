@@ -299,6 +299,7 @@ fn wav_any_fmt_zero_rate(bytes: &[u8]) -> bool {
                         // count is malformed — fail closed pre-probe.
                         let channels = bytes.get(pos + 8 + 2..pos + 8 + 4).map(le16);
                         let block_align = bytes.get(pos + 8 + 12..pos + 8 + 14).map(le16);
+                        let bits_per_sample = bytes.get(pos + 8 + 14..pos + 8 + 16).map(le16);
                         let min_block_align = match (le16(tag_bytes), channels) {
                             (0x0002, Some(ch)) => Some(u32::from(ch) * 7),
                             (0x0011, Some(ch)) => Some(u32::from(ch) * 4),
@@ -307,6 +308,34 @@ fn wav_any_fmt_zero_rate(bytes: &[u8]) -> bool {
                         match (min_block_align, block_align) {
                             (Some(min), Some(align)) if u32::from(align) >= min => {}
                             _ => return true,
+                        }
+                        // Symphonia computes frames-per-block in u16
+                        // arithmetic: `((block_align - k*ch) * 8) /
+                        // (bits * ch) + {2,1}`. Every intermediate must
+                        // fit u16 (and the divisor must be non-zero):
+                        // a wrapping product/divisor or a zero divisor
+                        // panics or yields a bogus block size — fail
+                        // closed pre-probe. (The subtraction itself is
+                        // already floored by the `>= min` check above.)
+                        let u16_fit = match (channels, block_align, bits_per_sample) {
+                            (Some(ch), Some(align), Some(bits)) if ch > 0 && bits > 0 => {
+                                let header = match le16(tag_bytes) {
+                                    0x0002 => 7 * u32::from(ch),
+                                    _ => 4 * u32::from(ch),
+                                };
+                                let data_bytes = u32::from(align) - header;
+                                let scaled = data_bytes * 8;
+                                let divisor = u32::from(bits) * u32::from(ch);
+                                let quotient = scaled / divisor;
+                                let bump = if le16(tag_bytes) == 0x0002 { 2 } else { 1 };
+                                scaled <= u32::from(u16::MAX)
+                                    && divisor <= u32::from(u16::MAX)
+                                    && quotient + bump <= u32::from(u16::MAX)
+                            }
+                            _ => false,
+                        };
+                        if !u16_fit {
+                            return true;
                         }
                     }
                     // WAVE_FORMAT_EXTENSIBLE: symphonia consumes
@@ -1239,6 +1268,29 @@ fn flac_metadata_blocks_dangerous(data: &[u8], file_remaining: usize) -> bool {
         let dangerous = match block_type {
             4 => vorbis_comment_lengths_dangerous(block_data, remaining_at_block),
             6 => flac_picture_lengths_dangerous(block_data, remaining_at_block),
+            // SEEKTABLE (type 3): 18-byte seek points (sample number
+            // u64 BE first). Decreasing sample numbers make symphonia's
+            // seek-point searches degrade (its lookup scans assume
+            // sorted points; a decreasing table turns seeks quadratic
+            // and can ping-pong the probe) — reject a decreasing table
+            // pre-probe. Equal neighbours are tolerated (non-decreasing
+            // is the FLAC requirement for seek points by sample).
+            3 => {
+                let mut prev: Option<u64> = None;
+                let mut decreasing = false;
+                for point in block_data.chunks_exact(18) {
+                    let sample = u64::from_be_bytes([
+                        point[0], point[1], point[2], point[3], point[4], point[5], point[6],
+                        point[7],
+                    ]);
+                    if prev.is_some_and(|p| sample < p) {
+                        decreasing = true;
+                        break;
+                    }
+                    prev = Some(sample);
+                }
+                decreasing
+            }
             _ => false,
         };
         if dangerous {
@@ -2090,6 +2142,10 @@ fn ogg_any_setup_packet_dangerous(bytes: &[u8], max_alloc: u64) -> bool {
     let mut scan_budget = OggScanBudget::new(bytes.len());
     // Per-serial partial packets (see `ogg_metadata_lengths_dangerous`).
     let mut partials: std::collections::HashMap<u32, Vec<u8>> = std::collections::HashMap::new();
+    // Per-serial symphonia-valid ident `(n_channels, bs1_exp)` from the
+    // `\x01vorbis` packet preceding each setup packet (see below).
+    let mut ident_by_serial: std::collections::HashMap<u32, Option<(u32, u32)>> =
+        std::collections::HashMap::new();
     let mut setup_packets = 0usize;
     while let Some(page) = ogg_next_valid_page_budgeted(bytes, &mut pos, &mut scan_budget) {
         let serial = page.serial;
@@ -2103,10 +2159,33 @@ fn ogg_any_setup_packet_dangerous(bytes: &[u8], max_alloc: u64) -> bool {
             packet.extend_from_slice(&bytes[p..p + seg]);
             p += seg;
             if seg < 255 {
+                // Track the ident header (`\x01vorbis`) per serial: the
+                // setup tail walk needs its channel count (mapping
+                // couplings/multiplex widths) and long-block exponent
+                // (floor1 rangebits bound). Only a symphonia-valid
+                // ident (1..=32 channels, blocksize exps 6..=13,
+                // bs0 <= bs1) is recorded; anything else leaves the
+                // setup checks that need it skipped (symphonia rejects
+                // such an ident gracefully before ever reading setup).
+                if packet.starts_with(b"\x01vorbis") && packet.len() >= 29 {
+                    let channels = u32::from(packet[11]);
+                    let bs0_exp = u32::from(packet[28] & 0x0F);
+                    let bs1_exp = u32::from((packet[28] >> 4) & 0x0F);
+                    if (1..=32).contains(&channels)
+                        && (6..=13).contains(&bs0_exp)
+                        && (6..=13).contains(&bs1_exp)
+                        && bs0_exp <= bs1_exp
+                    {
+                        ident_by_serial.insert(serial, Some((channels, bs1_exp)));
+                    } else {
+                        ident_by_serial.insert(serial, None);
+                    }
+                }
                 if packet.starts_with(b"\x05vorbis") {
                     setup_packets += 1;
+                    let ident = ident_by_serial.get(&serial).copied().flatten();
                     if setup_packets > MAX_SETUP_PACKETS
-                        || vorbis_setup_packet_codebooks_dangerous(&packet, max_alloc)
+                        || vorbis_setup_packet_codebooks_dangerous(&packet, max_alloc, ident)
                     {
                         return true;
                     }
@@ -2164,7 +2243,11 @@ fn vorbis_setup_codebooks_dangerous(bytes: &[u8], max_alloc: u64) -> bool {
 /// Whether ONE Vorbis setup packet's codebooks are dangerous (see
 /// [`vorbis_setup_codebooks_dangerous`]): checks every codebook's
 /// lookup-1 root and the summed allocation estimate.
-fn vorbis_setup_packet_codebooks_dangerous(packet: &[u8], max_alloc: u64) -> bool {
+fn vorbis_setup_packet_codebooks_dangerous(
+    packet: &[u8],
+    max_alloc: u64,
+    ident: Option<(u32, u32)>,
+) -> bool {
     let mut br = LsbBitReader {
         data: &packet[7..],
         pos: 0,
@@ -2212,11 +2295,17 @@ fn vorbis_setup_packet_codebooks_dangerous(packet: &[u8], max_alloc: u64) -> boo
                 return false;
             }
         } else {
-            // Length-ordered: first length (irrelevant to skipping),
-            // then per-length entry counts until `entries` is covered.
-            if br.read_bits(5).is_none() {
+            // Length-ordered: first length, then per-length entry counts
+            // until `entries` is covered. Track the CURRENT length:
+            // symphonia starts at first+1 and increments it every round,
+            // assigning that length to the round's entries — an assigned
+            // length >= 33 indexes its fixed `[u32; 33]` codeword table
+            // out of bounds (panic), so reject it as dangerous here.
+            // (Rounds assigning zero entries assign no length and cannot
+            // panic in symphonia; only an actual assignment is checked.)
+            let Some(mut cur_len) = br.read_bits(5).map(|v| v + 1) else {
                 return false;
-            }
+            };
             let mut cur_entry = 0u32;
             let mut rounds = 0usize;
             loop {
@@ -2232,6 +2321,10 @@ fn vorbis_setup_packet_codebooks_dangerous(packet: &[u8], max_alloc: u64) -> boo
                 let Some(num) = br.read_bits(num_bits) else {
                     return false;
                 };
+                if num > 0 && cur_len >= 33 {
+                    return true;
+                }
+                cur_len = cur_len.saturating_add(1);
                 cur_entry += num;
                 if cur_entry > entries {
                     return false;
@@ -2323,7 +2416,7 @@ fn vorbis_setup_packet_codebooks_dangerous(packet: &[u8], max_alloc: u64) -> boo
     // Codebooks parsed within budget: continue into the time-domain
     // transforms, floors and residues to bounds-check the residue
     // codebook indices symphonia indexes unchecked at decode time.
-    vorbis_setup_tail_dangerous(&mut br, count)
+    vorbis_setup_tail_dangerous(&mut br, count, ident)
 }
 
 /// Parses the setup sections after the codebooks (time-domain
@@ -2337,7 +2430,11 @@ fn vorbis_setup_packet_codebooks_dangerous(packet: &[u8], max_alloc: u64) -> boo
 /// symphonia rejects gracefully at setup (invalid floor/residue
 /// types) simply stop the walk (not dangerous): symphonia errors
 /// before any indexing in those cases.
-fn vorbis_setup_tail_dangerous(br: &mut LsbBitReader<'_>, codebook_count: u32) -> bool {
+fn vorbis_setup_tail_dangerous(
+    br: &mut LsbBitReader<'_>,
+    codebook_count: u32,
+    ident: Option<(u32, u32)>,
+) -> bool {
     // Time-domain transforms: 6-bit count + 1, 16 bits each.
     let Some(count) = br.read_bits(6).map(|v| v + 1) else {
         return false;
@@ -2351,6 +2448,7 @@ fn vorbis_setup_tail_dangerous(br: &mut LsbBitReader<'_>, codebook_count: u32) -
     let Some(count) = br.read_bits(6).map(|v| v + 1) else {
         return false;
     };
+    let floor_count = count;
     for _ in 0..count {
         let Some(floor_type) = br.read_bits(16) else {
             return false;
@@ -2420,12 +2518,36 @@ fn vorbis_setup_tail_dangerous(br: &mut LsbBitReader<'_>, codebook_count: u32) -
                 let Some(rangebits) = br.read_bits(4) else {
                     return false;
                 };
+                // Rangebits vs the long-block floor buffer: symphonia
+                // allocates each channel's floor buffer at
+                // `(1 << bs1_exp) >> 1` entries and its floor1 synthesis
+                // indexes it by x-list values, so the endpoint
+                // `1 << rangebits` must fit that buffer — i.e.
+                // `rangebits < bs1_exp` — or synthesis panics indexing
+                // past the buffer. (Ident-validated bs1_exp only; with
+                // no valid ident symphonia rejects the stream before
+                // setup, so there is nothing to bound against.)
+                if let Some((_, bs1_exp)) = ident {
+                    if rangebits >= bs1_exp {
+                        return true;
+                    }
+                }
+                // Read the x values and reject duplicates INCLUDING the
+                // implicit endpoints 0 and 1<<rangebits: symphonia's own
+                // uniqueness set starts empty (endpoints unchecked), and
+                // a duplicated endpoint makes its line renderer divide
+                // by a zero x-delta (adjacent equal-x segments) — a
+                // panic. The Vorbis x list is unique by construction.
+                let mut seen_x: Vec<u32> = vec![0, 1u32 << rangebits];
                 for &class in &partition_classes[..partitions as usize] {
-                    if br
-                        .skip_bits(u64::from(class_dims[class as usize]) * u64::from(rangebits))
-                        .is_none()
-                    {
-                        return false;
+                    for _ in 0..class_dims[class as usize] {
+                        let Some(x) = br.read_bits(rangebits) else {
+                            return false;
+                        };
+                        if seen_x.contains(&x) {
+                            return true;
+                        }
+                        seen_x.push(x);
                     }
                 }
             }
@@ -2436,6 +2558,7 @@ fn vorbis_setup_tail_dangerous(br: &mut LsbBitReader<'_>, codebook_count: u32) -
     let Some(count) = br.read_bits(6).map(|v| v + 1) else {
         return false;
     };
+    let residue_count = count;
     for _ in 0..count {
         let Some(residue_type) = br.read_bits(16) else {
             return false;
@@ -2489,6 +2612,125 @@ fn vorbis_setup_tail_dangerous(br: &mut LsbBitReader<'_>, codebook_count: u32) -
                     }
                 }
             }
+        }
+    }
+    // Mappings + modes (mirroring symphonia's setup walk bit-for-bit):
+    // these need the ident channel count (coupling/multiplex bit
+    // widths are channel-derived), so without a valid ident the walk
+    // stops here exactly as before. Index bounds symphonia enforces
+    // at setup are re-checked fail-closed: submap multiplex values,
+    // per-submap floor/residue indices, coupling channel pairs, and
+    // mode mapping numbers must all be in range — a setup violating
+    // them never reaches decode in symphonia either, and rejecting it
+    // pre-probe keeps every downstream index provably in bounds.
+    // Shapes symphonia rejects gracefully for non-index reasons
+    // (mapping type, reserved bits, window/transform types) simply
+    // stop the walk, like every other graceful shape above.
+    let Some((audio_channels, _bs1_exp)) = ident else {
+        return false;
+    };
+    if audio_channels == 0 {
+        return false;
+    }
+    let Some(mapping_count) = br.read_bits(6).map(|v| v + 1) else {
+        return false;
+    };
+    for _ in 0..mapping_count {
+        let Some(mapping_type) = br.read_bits(16) else {
+            return false;
+        };
+        if mapping_type != 0 {
+            return false;
+        }
+        let Some(submaps_flag) = br.read_bits(1) else {
+            return false;
+        };
+        let num_submaps = if submaps_flag == 1 {
+            let Some(s) = br.read_bits(4) else {
+                return false;
+            };
+            s + 1
+        } else {
+            1
+        };
+        let Some(couplings_flag) = br.read_bits(1) else {
+            return false;
+        };
+        if couplings_flag == 1 {
+            let Some(steps) = br.read_bits(8).map(|v| v + 1) else {
+                return false;
+            };
+            let max_ch = audio_channels - 1;
+            let coupling_bits = vorbis_ilog(max_ch);
+            for _ in 0..steps {
+                let Some(magnitude_ch) = br.read_bits(coupling_bits) else {
+                    return false;
+                };
+                let Some(angle_ch) = br.read_bits(coupling_bits) else {
+                    return false;
+                };
+                if magnitude_ch == angle_ch || magnitude_ch > max_ch || angle_ch > max_ch {
+                    return true;
+                }
+            }
+        }
+        let Some(reserved) = br.read_bits(2) else {
+            return false;
+        };
+        if reserved != 0 {
+            return false;
+        }
+        if num_submaps > 1 {
+            for _ in 0..audio_channels {
+                let Some(mux) = br.read_bits(4) else {
+                    return false;
+                };
+                if mux >= num_submaps {
+                    return true;
+                }
+            }
+        }
+        for _ in 0..num_submaps {
+            if br.skip_bits(8).is_none() {
+                return false;
+            }
+            let Some(floor) = br.read_bits(8) else {
+                return false;
+            };
+            if floor >= floor_count {
+                return true;
+            }
+            let Some(residue) = br.read_bits(8) else {
+                return false;
+            };
+            if residue >= residue_count {
+                return true;
+            }
+        }
+    }
+    // Modes: 6-bit count + 1; per mode blockflag(1), window(16),
+    // transform(16), mapping(8).
+    let Some(mode_count) = br.read_bits(6).map(|v| v + 1) else {
+        return false;
+    };
+    for _ in 0..mode_count {
+        if br.read_bits(1).is_none() {
+            return false;
+        }
+        let Some(window_type) = br.read_bits(16) else {
+            return false;
+        };
+        let Some(transform_type) = br.read_bits(16) else {
+            return false;
+        };
+        let Some(mapping) = br.read_bits(8) else {
+            return false;
+        };
+        if window_type != 0 || transform_type != 0 {
+            return false;
+        }
+        if mapping >= mapping_count {
+            return true;
         }
     }
     false
@@ -2669,8 +2911,10 @@ fn ogg_decoded_bound(bytes: &[u8]) -> Option<u64> {
 /// per-packet charge rejects. Frame-length formulas per layer:
 /// Layer I: `(12*bitrate/samplerate + padding) * 4` bytes (4-byte
 /// slots), Layer II/III: `coef*bitrate/samplerate + padding` with
-/// coef 144 (MPEG1) or 72 (MPEG2/2.5). Samples per frame: Layer I
-/// 384 always; Layer II/III 1152 (MPEG1) or 576 (MPEG2/2.5).
+/// coef 144 for Layer II (ALL versions) and Layer III MPEG1, 72 for
+/// Layer III MPEG2/2.5. Samples per frame: Layer I 384 always;
+/// Layer II 1152 always (all versions); Layer III 1152 (MPEG1) or
+/// 576 (MPEG2/2.5).
 fn mp3_frame_header(bytes: &[u8], pos: usize) -> Option<(usize, u64)> {
     let h = bytes.get(pos..pos + 4)?;
     if h[0] != 0xFF || (h[1] & 0xE0) != 0xE0 {
@@ -2717,13 +2961,10 @@ fn mp3_frame_header(bytes: &[u8], pos: usize) -> Option<(usize, u64)> {
     };
     let samples: u64 = match layer {
         3 => 384,
-        2 => {
-            if version == 3 {
-                1152
-            } else {
-                576
-            }
-        }
+        // Layer II is 1152 samples in every MPEG version (only Layer
+        // III drops to 576 in MPEG2/2.5); counting 576 for MPEG2/2.5
+        // Layer II halved the decoded bound for such streams.
+        2 => 1152,
         _ => {
             if version == 3 {
                 1152
@@ -2739,7 +2980,9 @@ fn mp3_frame_header(bytes: &[u8], pos: usize) -> Option<(usize, u64)> {
         // Layer I: 4-byte slots, padding adds a whole slot.
         ((12 * bitrate_kbps * 1000) / sample_rate + padding) * 4
     } else {
-        let coef = if version == 3 { 144 } else { 72 };
+        // Layer II factor is 144 in all versions (1152 samples/frame);
+        // 72 applies only to Layer III MPEG2/2.5 (576 samples).
+        let coef = if layer == 2 || version == 3 { 144 } else { 72 };
         (coef * bitrate_kbps * 1000) / sample_rate + padding
     };
     (frame_len >= 4).then_some((frame_len, samples))
@@ -5240,6 +5483,283 @@ mod tests {
             &wav_bytes(16),
             MAX_DECODED_SOUND_BYTES
         ));
+    }
+
+    #[test]
+    fn round33_vorbis_tail_seektable_adpcm_and_mp2_bounds() {
+        struct BitWriter {
+            bytes: Vec<u8>,
+            pos: usize,
+        }
+        impl BitWriter {
+            fn write(&mut self, value: u32, n: u32) {
+                for i in 0..n {
+                    // Zero-fill writes wider than 32 bits are all-zero
+                    // in these builders; never shift by >= 32.
+                    let bit = if i >= 32 { 0 } else { ((value >> i) & 1) as u8 };
+                    let idx = self.pos / 8;
+                    if idx == self.bytes.len() {
+                        self.bytes.push(0);
+                    }
+                    self.bytes[idx] |= bit << (self.pos % 8);
+                    self.pos += 1;
+                }
+            }
+        }
+        fn ogg_page(payload: &[u8]) -> Vec<u8> {
+            let mut p = b"OggS".to_vec();
+            p.push(0);
+            p.push(2);
+            p.extend_from_slice(&0i64.to_le_bytes());
+            p.extend_from_slice(&1234u32.to_le_bytes());
+            p.extend_from_slice(&0u32.to_le_bytes());
+            p.extend_from_slice(&0u32.to_le_bytes());
+            let mut segs = Vec::new();
+            let mut rem = payload.len();
+            while rem >= 255 {
+                segs.push(255u8);
+                rem -= 255;
+            }
+            segs.push(rem as u8);
+            p.push(segs.len() as u8);
+            p.extend_from_slice(&segs);
+            p.extend_from_slice(payload);
+            let crc = ogg_page_crc(&p, 0, p.len());
+            p[22..26].copy_from_slice(&crc.to_be_bytes());
+            p
+        }
+        fn ident_packet(channels: u8, bs1_exp: u8) -> Vec<u8> {
+            let mut pkt = b"\x01vorbis".to_vec();
+            pkt.extend_from_slice(&0u32.to_le_bytes()); // version
+            pkt.push(channels);
+            pkt.extend_from_slice(&44100u32.to_le_bytes()); // sample rate
+            pkt.extend_from_slice(&[0u8; 12]); // bitrates
+            pkt.push((bs1_exp << 4) | 6); // bs0_exp=6, bs1_exp
+            ogg_page(&pkt)
+        }
+        // One lookup-0 codebook (dims 2, entries 4), then the tail.
+        // `floor1` selects the floor shape; `x_values` are written at
+        // `rangebits` each. Mapping indices are parameterised so each
+        // out-of-range case differs from the clean case by one field.
+        #[allow(clippy::too_many_arguments)]
+        fn stream_with_tail(
+            floor1: bool,
+            rangebits: u32,
+            x_values: &[u32],
+            num_submaps: u32,
+            mux: &[u32],
+            submap_floor: u32,
+            submap_residue: u32,
+            couplings: &[(u32, u32)],
+            mode_mapping: u32,
+        ) -> Vec<u8> {
+            let mut bw = BitWriter {
+                bytes: Vec::new(),
+                pos: 0,
+            };
+            bw.write(0, 8); // one codebook
+            bw.write(0x564342, 24);
+            bw.write(2, 16); // dimensions
+            bw.write(4, 24); // entries
+            bw.write(0, 1); // unordered lengths
+            bw.write(0, 1); // dense
+            for _ in 0..4 {
+                bw.write(0, 5); // codeword lengths
+            }
+            bw.write(0, 4); // lookup type 0
+            bw.write(0, 6); // time transforms: 1
+            bw.write(0, 16);
+            bw.write(0, 6); // floors: 1
+            if floor1 {
+                bw.write(1, 16); // floor type 1
+                bw.write(1, 5); // partitions
+                bw.write(0, 4); // partition class 0
+                bw.write(0, 3); // class dimensions - 1 (1)
+                bw.write(0, 2); // subclass bits
+                bw.write(0, 8); // the single subbook slot
+                bw.write(0, 2); // multiplier
+                bw.write(rangebits, 4);
+                for &x in x_values {
+                    bw.write(x, rangebits);
+                }
+            } else {
+                bw.write(0, 16); // floor type 0
+                bw.write(0, 8 + 16 + 16 + 6 + 8);
+                bw.write(0, 4); // number_of_books - 1 (1)
+                bw.write(0, 8); // book 0
+            }
+            bw.write(0, 6); // residues: 1
+            bw.write(0, 16); // residue type 0
+            bw.write(0, 24 + 24 + 24);
+            bw.write(0, 6); // classifications - 1 (1)
+            bw.write(0, 8); // classbook 0
+            bw.write(0, 3); // mask low
+            bw.write(0, 1); // mask flag: no high bits
+            bw.write(0, 6); // mappings: 1
+            bw.write(0, 16); // mapping type 0
+            bw.write(u32::from(num_submaps > 1), 1);
+            if num_submaps > 1 {
+                bw.write(num_submaps - 1, 4);
+            }
+            bw.write(u32::from(!couplings.is_empty()), 1);
+            if !couplings.is_empty() {
+                bw.write((couplings.len() - 1) as u32, 8);
+                // 2 channels: coupling fields are ilog(1) = 1 bit.
+                for &(mag, ang) in couplings {
+                    bw.write(mag, 1);
+                    bw.write(ang, 1);
+                }
+            }
+            bw.write(0, 2); // reserved
+            for &m in mux {
+                bw.write(m, 4);
+            }
+            for _ in 0..num_submaps {
+                bw.write(0, 8); // unused
+                bw.write(submap_floor, 8);
+                bw.write(submap_residue, 8);
+            }
+            bw.write(0, 6); // modes: 1
+            bw.write(0, 1); // blockflag
+            bw.write(0, 16); // window type
+            bw.write(0, 16); // transform type
+            bw.write(mode_mapping, 8);
+            bw.write(1, 1); // framing bit
+            let mut pkt = b"\x05vorbis".to_vec();
+            pkt.extend_from_slice(&bw.bytes);
+            let mut stream = ident_packet(2, 8);
+            stream.extend_from_slice(&ogg_page(&pkt));
+            stream
+        }
+        let clean = stream_with_tail(false, 0, &[], 1, &[], 0, 0, &[], 0);
+        assert!(
+            !vorbis_setup_codebooks_dangerous(&clean, MAX_DECODED_SOUND_BYTES),
+            "clean ident+setup must pass"
+        );
+        // Floor1: duplicate endpoint x (1<<rangebits) and duplicate 0
+        // are dangerous; a clean unique x passes; rangebits reaching
+        // the long-block exponent overflows the floor buffer.
+        for (rangebits, xs, dangerous, label) in [
+            (4u32, &[16u32][..], true, "duplicate endpoint"),
+            (4, &[0][..], true, "duplicate zero endpoint"),
+            (4, &[5][..], false, "clean floor1"),
+            (8, &[5][..], true, "rangebits >= bs1_exp"),
+        ] {
+            let stream = stream_with_tail(true, rangebits, xs, 1, &[], 0, 0, &[], 0);
+            assert_eq!(
+                vorbis_setup_codebooks_dangerous(&stream, MAX_DECODED_SOUND_BYTES),
+                dangerous,
+                "floor1 {label}"
+            );
+        }
+        // Mapping/mode index bounds (each differs from clean by one field).
+        for (stream, label) in [
+            (
+                stream_with_tail(false, 0, &[], 1, &[], 0, 1, &[], 0),
+                "submap residue >= residue count",
+            ),
+            (
+                stream_with_tail(false, 0, &[], 1, &[], 1, 0, &[], 0),
+                "submap floor >= floor count",
+            ),
+            (
+                stream_with_tail(false, 0, &[], 2, &[2, 0], 0, 0, &[], 0),
+                "mux >= num_submaps",
+            ),
+            (
+                stream_with_tail(false, 0, &[], 2, &[1, 0], 0, 0, &[], 0),
+                "clean 2-submap mux",
+            ),
+            (
+                stream_with_tail(false, 0, &[], 1, &[], 0, 0, &[(1, 1)], 0),
+                "coupling channels equal",
+            ),
+            (
+                stream_with_tail(false, 0, &[], 1, &[], 0, 0, &[], 1),
+                "mode mapping >= mapping count",
+            ),
+        ] {
+            let expected = !label.starts_with("clean");
+            assert_eq!(
+                vorbis_setup_codebooks_dangerous(&stream, MAX_DECODED_SOUND_BYTES),
+                expected,
+                "mapping case {label}"
+            );
+        }
+        // Ordered codeword lengths: a zero round pushes the assigned
+        // length to 33 for the covering round — dangerous.
+        {
+            let mut bw = BitWriter {
+                bytes: Vec::new(),
+                pos: 0,
+            };
+            bw.write(0, 8);
+            bw.write(0x564342, 24);
+            bw.write(2, 16);
+            bw.write(4, 24); // entries
+            bw.write(1, 1); // ordered
+            bw.write(31, 5); // first length 32
+            bw.write(0, vorbis_ilog(4)); // round 1: assigns nothing (len 32)
+            bw.write(4, vorbis_ilog(4)); // round 2: assigns at len 33
+            let mut pkt = b"\x05vorbis".to_vec();
+            pkt.extend_from_slice(&bw.bytes);
+            assert!(vorbis_setup_codebooks_dangerous(
+                &ogg_page(&pkt),
+                MAX_DECODED_SOUND_BYTES
+            ));
+        }
+        // FLAC SEEKTABLE: decreasing sample numbers are dangerous,
+        // non-decreasing (equal neighbours included) are not.
+        let seek_block = |samples: &[u64]| {
+            let mut data = vec![0x03u8];
+            data.extend_from_slice(&((samples.len() * 18) as u32).to_be_bytes()[1..]);
+            for &s in samples {
+                data.extend_from_slice(&s.to_be_bytes());
+                data.extend_from_slice(&[0u8; 10]);
+            }
+            data
+        };
+        assert!(flac_metadata_blocks_dangerous(
+            &seek_block(&[100, 50]),
+            1024
+        ));
+        assert!(!flac_metadata_blocks_dangerous(
+            &seek_block(&[100, 100, 200]),
+            1024
+        ));
+        // ADPCM u16-fit: a block_align whose scaled sample count
+        // overflows u16, and a zero bits-per-sample divisor, are
+        // refused pre-probe by the fmt gate.
+        fn wav_adpcm(bits: u16, block_align: u16) -> Vec<u8> {
+            let mut f = vec![0u8; 50];
+            f[0..2].copy_from_slice(&0x0002u16.to_le_bytes()); // MS ADPCM
+            f[2..4].copy_from_slice(&1u16.to_le_bytes()); // channels
+            f[4..8].copy_from_slice(&8000u32.to_le_bytes());
+            f[8..12].copy_from_slice(&8000u32.to_le_bytes());
+            f[12..14].copy_from_slice(&block_align.to_le_bytes());
+            f[14..16].copy_from_slice(&bits.to_le_bytes());
+            f[16..18].copy_from_slice(&32u16.to_le_bytes()); // cbSize: consumed = 18 + 32
+            let mut b = b"RIFF".to_vec();
+            b.extend_from_slice(&((4 + 8 + f.len() + 8) as u32).to_le_bytes());
+            b.extend_from_slice(b"WAVEfmt ");
+            b.extend_from_slice(&(f.len() as u32).to_le_bytes());
+            b.extend_from_slice(&f);
+            b.extend_from_slice(b"data");
+            b.extend_from_slice(&0u32.to_le_bytes());
+            b
+        }
+        assert!(!declared_zero_sample_rate(&wav_adpcm(4, 256)));
+        assert!(declared_zero_sample_rate(&wav_adpcm(4, u16::MAX)));
+        assert!(declared_zero_sample_rate(&wav_adpcm(0, 256)));
+        // MPEG2 Layer II: factor 144 and 1152 samples in all versions.
+        let mp2_mpeg2 = [0xFFu8, 0xF5, 0x94, 0x00]; // MPEG2 L2, 80 kbps @ 24000
+        assert_eq!(mp3_frame_header(&mp2_mpeg2, 0), Some((480, 1152)));
+        // MPEG1 Layer III unchanged: 144 / 1152. (128 kbps @48000: 144*128000/48000=384)
+        let mp3_mpeg1 = [0xFFu8, 0xFB, 0x94, 0x00];
+        assert_eq!(mp3_frame_header(&mp3_mpeg1, 0), Some((384, 1152)));
+        // MPEG2 Layer III unchanged: 72 / 576. (128 kbps idx 12 @24000: 72*128000/24000=384)
+        let mp3_mpeg2 = [0xFFu8, 0xF3, 0xC4, 0x00];
+        assert_eq!(mp3_frame_header(&mp3_mpeg2, 0), Some((384, 576)));
     }
 
     #[test]

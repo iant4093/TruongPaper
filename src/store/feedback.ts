@@ -824,16 +824,28 @@ export const useFeedback = create<FeedbackState>((set, get) => {
     // Each attempt allocates its id at the publish moment (inside the
     // updater, against that snapshot's occupied ids) and builds its own
     // entry object, so a retry never reuses an id a nested seed now occupies.
-    // Committed flag: once an attempt's updater returns the publish
-    // (`{ toasts }`, not the aborted `{}`), this push has LANDED — even if
-    // a subscriber synchronously dismisses/evicts it during the publish
-    // notification, or replaces the entry with a clone (identity check
-    // then fails). Retrying from the still-present check alone would
-    // re-push a duplicate toast the user already saw disappear. Retry
-    // only while nothing has committed.
+    // Committed is verified AFTER the set attempt, never flagged inside
+    // the updater: zustand runs the updater BEFORE merging its partial
+    // into state (an `Object.assign` copy), so a throwing enumerable
+    // getter on the live state throws during that merge — `safeSet`
+    // swallows it, the state is left untouched, and a pre-merge flag
+    // would return a phantom id for a toast that never landed. The
+    // post-attempt verify below counts the push landed only when the
+    // merge actually applied: our entry is present in the post-state, or
+    // the intended toasts array was applied and then superseded by a
+    // nested publish during its notification (a subscriber synchronously
+    // dismissing/evicting/cloning it — retrying then would re-push a
+    // duplicate toast the user already saw disappear). State/toasts
+    // references unchanged after the attempt means the merge never
+    // applied: retry, and ultimately return 0 rather than a phantom id.
+    const TOASTS_READ_FAILED = { toastsReadFailed: true };
     let committedToastId: number | null = null;
     for (let attempt = 0; attempt < 10 && committedToastId === null; attempt += 1) {
-      const attemptEntryHolder: { entry: Toast | null; committed: boolean } = { entry: null, committed: false };
+      const attemptEntryHolder: { entry: Toast | null; intendedToasts: Toast[] | null } = { entry: null, intendedToasts: null };
+      const stateBeforeAttempt = safeGetState();
+      let toastsBeforeAttempt: unknown;
+      try { toastsBeforeAttempt = stateBeforeAttempt ? stateBeforeAttempt.toasts : undefined; }
+      catch { toastsBeforeAttempt = TOASTS_READ_FAILED; }
       safeSet(() => set((state) => {
         const versionAtUpdater = confirmStateVersion;
         const existing: Toast[] = [];
@@ -855,8 +867,8 @@ export const useFeedback = create<FeedbackState>((set, get) => {
           if (snap.shapeValid) { existing.push(snap.toast); existingUndo.push(snap.undo); }
         }
         while (occupiedIds.has(nextId)) nextId += 1;
-        attemptEntryHolder.entry = { ...snapshot, tone, id: nextId++ };
-        const toasts = [...existing, attemptEntryHolder.entry];
+        const attemptEntry: Toast = { ...snapshot, tone, id: nextId++ };
+        const toasts = [...existing, attemptEntry];
         const undoFlags = [...existingUndo, typeof snapshot.undo === 'function'];
         // Evict the oldest plain toasts first, but never the toast just pushed: it is the
         // newest entry and evicting it would return a phantom id the caller cannot dismiss.
@@ -871,17 +883,38 @@ export const useFeedback = create<FeedbackState>((set, get) => {
         }
         while (toasts.length > HARD_MAX_TOASTS) { toasts.splice(0, 1); undoFlags.splice(0, 1); }
         if (confirmStateVersion !== versionAtUpdater) return {};
-        attemptEntryHolder.committed = true;
-        committedToastId = attemptEntryHolder.entry.id;
+        // Record the intended publish only; committed is decided by the
+        // post-merge verification below, not by the updater returning it.
+        attemptEntryHolder.entry = attemptEntry;
+        attemptEntryHolder.intendedToasts = toasts;
         return { toasts };
       }));
-      // The id is returned only when THIS attempt's entry actually landed.
-      // Committed wins over the still-present check: a toast landed and
-      // then synchronously dismissed/evicted/cloned during the publish
-      // notification is gone (or re-objected) by this read, but it DID
-      // land — return its id instead of retrying into a duplicate.
+      // The id is returned only when THIS attempt's entry actually landed
+      // (merge applied, verified against the post-set state). A toast that
+      // landed and was then synchronously dismissed/evicted/cloned during
+      // the publish notification is gone (or re-objected) by this read, but
+      // its intended array was superseded by that nested publish — the
+      // state/toasts references moved past both the pre-attempt snapshot
+      // and the intended array, which can only happen if our merge applied
+      // and notified. Unchanged references mean the merge threw before
+      // applying: retry instead of returning a phantom id.
       const landedEntry = attemptEntryHolder.entry;
-      if (landedEntry && (attemptEntryHolder.committed || entryLanded(landedEntry))) return landedEntry.id;
+      if (landedEntry && entryLanded(landedEntry)) {
+        committedToastId = landedEntry.id;
+        return landedEntry.id;
+      }
+      if (landedEntry && attemptEntryHolder.intendedToasts) {
+        const afterState = safeGetState();
+        if (afterState && afterState !== stateBeforeAttempt) {
+          let toastsAfterAttempt: unknown;
+          try { toastsAfterAttempt = afterState.toasts; } catch { toastsAfterAttempt = TOASTS_READ_FAILED; }
+          if (toastsAfterAttempt !== attemptEntryHolder.intendedToasts
+            && toastsAfterAttempt !== toastsBeforeAttempt) {
+            committedToastId = landedEntry.id;
+            return landedEntry.id;
+          }
+        }
+      }
     }
     return committedToastId ?? 0;
   },
@@ -893,6 +926,21 @@ export const useFeedback = create<FeedbackState>((set, get) => {
     // updater filters must not be overwritten by the list computed from the
     // pre-nested snapshot. Abort (`{}`) on a moved version and recompute; the
     // still-present verify after each attempt decides completion.
+    // The verify must also confirm the merge actually APPLIED (post-state
+    // check): the updater runs before zustand merges its partial, so a
+    // throwing enumerable getter on the live state throws during the merge
+    // and `safeSet` swallows it with the state untouched — recording the
+    // kept ids pre-merge and returning on them would leave the toast on
+    // screen despite the dismiss. Unchanged state/toasts references after
+    // an attempt therefore retry instead of returning.
+    const TOASTS_READ_FAILED = { toastsReadFailed: true };
+    const toastStillPresent = (rawToasts: unknown): boolean => {
+      for (const candidate of safeArraySnapshot(rawToasts)) {
+        const kept = safeToastWithId(candidate);
+        if (kept && kept.id === id) return true;
+      }
+      return false;
+    };
     for (let attempt = 0; attempt < 10; attempt += 1) {
       // The kept entries' ids from THIS attempt's single-read snapshots,
       // threaded out of the updater: the still-present verify must judge by
@@ -901,19 +949,25 @@ export const useFeedback = create<FeedbackState>((set, get) => {
       // read with the filter's first read — a per-read-varying `id` getter
       // could keep reporting the target present (exhausting every retry
       // while the entry the filter kept rides along) or report it gone.
-      const keptIdsHolder: { ids: number[] | null } = { ids: null };
+      const keptIdsHolder: { ids: number[] | null; intendedToasts: Toast[] | null } = { ids: null, intendedToasts: null };
+      const stateBeforeAttempt = safeGetState();
+      let toastsBeforeAttempt: unknown;
+      try { toastsBeforeAttempt = stateBeforeAttempt ? stateBeforeAttempt.toasts : undefined; }
+      catch { toastsBeforeAttempt = TOASTS_READ_FAILED; }
       safeSet(() => set((state) => {
         const versionAtUpdater = confirmStateVersion;
         let raw: unknown;
         try { raw = state.toasts; } catch {
           if (confirmStateVersion !== versionAtUpdater) return {};
           keptIdsHolder.ids = [];
-          return { toasts: [] };
+          keptIdsHolder.intendedToasts = [];
+          return { toasts: keptIdsHolder.intendedToasts };
         }
         if (!Array.isArray(raw)) {
           if (confirmStateVersion !== versionAtUpdater) return {};
           keptIdsHolder.ids = [];
-          return { toasts: [] };
+          keptIdsHolder.intendedToasts = [];
+          return { toasts: keptIdsHolder.intendedToasts };
         }
         const toasts: Toast[] = [];
         const keptIds: number[] = [];
@@ -923,32 +977,96 @@ export const useFeedback = create<FeedbackState>((set, get) => {
         }
         if (confirmStateVersion !== versionAtUpdater) return {};
         keptIdsHolder.ids = keptIds;
+        keptIdsHolder.intendedToasts = toasts;
         return { toasts };
       }));
-      // A committed attempt published exactly `keptIdsHolder.ids` (the target
-      // was filtered out by its snapshot read), so it is gone by construction.
-      if (keptIdsHolder.ids !== null) return;
-      const after = safeGetState();
-      if (!after) return;
-      // Aborted attempt (version moved mid-updater, nothing published):
-      // recompute from the then-current state instead of verifying.
+      if (keptIdsHolder.ids !== null) {
+        // Verify the merge actually applied before returning: the intended
+        // array in the post-state is exactly the filtered list (target gone
+        // by construction, judged by the snapshot reads that built it), and
+        // a different post-array means our publish landed and was then
+        // superseded during its notification — still gone unless that
+        // superseding publish re-seeded the target, which the presence
+        // check catches for a retry. Unchanged references mean the merge
+        // threw (state untouched): fall through to retry, and ultimately
+        // to the force-filter fallback below.
+        const after = safeGetState();
+        if (!after) return;
+        let toastsAfterAttempt: unknown;
+        try { toastsAfterAttempt = after.toasts; } catch { toastsAfterAttempt = TOASTS_READ_FAILED; }
+        if (toastsAfterAttempt === keptIdsHolder.intendedToasts) return;
+        if (after !== stateBeforeAttempt && toastsAfterAttempt !== toastsBeforeAttempt) {
+          if (!toastStillPresent(toastsAfterAttempt)) return;
+        }
+        // Merge never applied (or the target was re-seeded): retry.
+      } else {
+        const after = safeGetState();
+        if (!after) return;
+      }
+      // Aborted/non-applied attempt: recompute from the then-current state.
     }
     // Retry exhaustion: every guarded attempt aborted, which must not leave
     // the toast on screen silently forever. Force-filter the target out
     // UNCONDITIONALLY (no version recheck), keeping every other readable
     // toast exactly as the guarded attempts would have.
     try {
+      const forceHolder: { intendedToasts: Toast[] | null } = { intendedToasts: null };
+      const stateBeforeForce = safeGetState();
+      let toastsBeforeForce: unknown;
+      try { toastsBeforeForce = stateBeforeForce ? stateBeforeForce.toasts : undefined; }
+      catch { toastsBeforeForce = TOASTS_READ_FAILED; }
       safeSet(() => set((state) => {
         let raw: unknown;
-        try { raw = state.toasts; } catch { return { toasts: [] }; }
-        if (!Array.isArray(raw)) return { toasts: [] };
+        try { raw = state.toasts; } catch { forceHolder.intendedToasts = []; return { toasts: forceHolder.intendedToasts }; }
+        if (!Array.isArray(raw)) { forceHolder.intendedToasts = []; return { toasts: forceHolder.intendedToasts }; }
         const toasts: Toast[] = [];
         for (const candidate of safeArraySnapshot(raw)) {
           const kept = safeToastWithId(candidate);
           if (kept && kept.id !== id) toasts.push(kept.toast);
         }
+        forceHolder.intendedToasts = toasts;
         return { toasts };
       }));
+      // Verify the force merge applied; a throwing enumerable getter on the
+      // live state makes EVERY merge (the retries above and this one) throw
+      // before applying, leaving the toast in place. Last resort: a
+      // replace-mode set, which installs the new state directly without
+      // copying the poisoned one — built field-by-field from individually
+      // read known keys so no enumerable getter on the old state is read.
+      const afterForce = safeGetState();
+      if (afterForce) {
+        let toastsAfterForce: unknown;
+        try { toastsAfterForce = afterForce.toasts; } catch { toastsAfterForce = TOASTS_READ_FAILED; }
+        const forceApplied = toastsAfterForce === forceHolder.intendedToasts
+          || (afterForce !== stateBeforeForce && toastsAfterForce !== toastsBeforeForce);
+        if (forceApplied && !toastStillPresent(toastsAfterForce)) return;
+        if (forceApplied && toastsAfterForce === forceHolder.intendedToasts) return;
+        safeSet(() => set((state) => {
+          let raw: unknown;
+          try { raw = state.toasts; } catch { raw = undefined; }
+          const toasts: Toast[] = [];
+          if (Array.isArray(raw)) {
+            for (const candidate of safeArraySnapshot(raw)) {
+              const kept = safeToastWithId(candidate);
+              if (kept && kept.id !== id) toasts.push(kept.toast);
+            }
+          }
+          const field = (key: keyof FeedbackState): unknown => {
+            try { return state[key]; } catch { return undefined; }
+          };
+          const confirmField = field('confirm');
+          const queueField = field('confirmQueue');
+          return {
+            toasts,
+            confirm: confirmField ?? null,
+            confirmQueue: queueField ?? [],
+            push: field('push'),
+            dismiss: field('dismiss'),
+            ask: field('ask'),
+            answer: field('answer'),
+          } as FeedbackState;
+        }, true));
+      }
     } catch { /* a dismiss never throws to its caller */ }
   },
   ask: (request) => new Promise<boolean>((rawResolve) => {

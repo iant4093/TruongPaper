@@ -325,6 +325,12 @@ export const AllWallpapersView: React.FC<{
   const downloadAwayByIdRef = useRef(new Map<string, boolean>());
   const downloadInFlightRef = useRef(new Set<string>());
   const downloadCardElRef = useRef(new Map<string, Element | null>());
+  // Per-download flight generation (mirroring SteamWorkshopView): a
+  // dismiss that handles a still-pending cancel/retry bumps it, so the
+  // late settle can tell its flight was already handled and suppress its
+  // duplicate toast/recovery and its clear of a NEWER flight's mark.
+  const downloadFlightGenRef = useRef(new Map<string, number>());
+  const downloadDismissHandledGenRef = useRef(new Map<string, number>());
   useEffect(() => {
     const insideDownloadCard = (target: EventTarget | null) =>
       target instanceof Element && !!target.closest?.('.wallpaper-card.is-downloading');
@@ -401,12 +407,30 @@ export const AllWallpapersView: React.FC<{
       }
       return !!cardEl?.isConnected && cardEl.contains(target);
     };
+    // Reveal-scroll for THIS flight's card: tabbing to a below-fold
+    // Cancel/Retry makes the browser scroll its scroller (the event
+    // target, never inside the card) to reveal the button while focus
+    // sits in the card. Like clearIfOutside's exemption above, such a
+    // scroll is not an away move for that flight.
+    const isRevealScrollFor = (id: string, target: EventTarget | null): boolean => {
+      if (!(target instanceof Node)) return false;
+      const activeEl = document.activeElement;
+      const activeCard = activeEl instanceof Element ? activeEl.closest('.wallpaper-card.is-downloading') : null;
+      if (activeCard && (activeCard.getAttribute('data-workshop-id') === id || activeCard.getAttribute('data-workshop-id') === null)) return true;
+      let cardEl = downloadCardElRef.current.get(id) ?? null;
+      if (!cardEl || !cardEl.isConnected) {
+        const escaped = id.replace(/["\\]/g, '\\$&');
+        cardEl = document.querySelector(`.wallpaper-card.is-downloading[data-workshop-id="${escaped}"]`);
+      }
+      return !!cardEl && target.contains(cardEl);
+    };
     const awayIfOutside = (event: Event) => {
       for (const id of downloadInFlightRef.current) {
         // An event INSIDE this flight's live card is a return, not an
         // away: clear any stale away record from a prior flight instead
         // of only ever setting it.
         if (insideCardFor(id, event.target)) downloadAwayByIdRef.current.delete(id);
+        else if (event.type === 'scroll' && isRevealScrollFor(id, event.target)) downloadAwayByIdRef.current.delete(id);
         else downloadAwayByIdRef.current.set(id, true);
       }
     };
@@ -576,6 +600,8 @@ export const AllWallpapersView: React.FC<{
   // its card element (the focused element's download card, if initiation
   // had card focus).
   const beginDownloadFlight = useCallback((workshopId: string) => {
+    downloadFlightGenRef.current.set(workshopId, (downloadFlightGenRef.current.get(workshopId) ?? 0) + 1);
+    downloadDismissHandledGenRef.current.delete(workshopId);
     const activeAtStart = document.activeElement;
     const derived = activeAtStart instanceof Element ? activeAtStart.closest('.wallpaper-card.is-downloading') : null;
     // Prefer the card the pointerdown tracker already captured for this id:
@@ -596,11 +622,40 @@ export const AllWallpapersView: React.FC<{
     // The away entry intentionally survives until the next initiation for
     // this id resets it: the deferred rAF recovery reads it after cleanup.
   }, []);
+  // Had-focus at activation, ground-truthed like dismissDownloadCard
+  // below: the global downloadCardHadFocusRef alone is cleared by the
+  // away tracker on a wheel/touch outside even while keyboard focus
+  // stayed in the card, so initiating Cancel/Retry from it alone reads
+  // false and recoverDownloadFocus early-returns, stranding focus on
+  // <body>. The active element inside a download card at click time is
+  // proof regardless of that record (the dismiss twin's any-card
+  // check); the pointerdown/focus record for THIS card covers
+  // WKWebView clicks that never focus. Establishing the record here
+  // also lets the away tracker cancel recovery on any genuine move
+  // away during the flight.
+  const hadFocusInDownloadCardAtActivation = useCallback((workshopId: string): boolean => {
+    const activeEl = document.activeElement;
+    const activeCard = activeEl instanceof Element ? activeEl.closest('.wallpaper-card.is-downloading') : null;
+    const activeCardId = activeCard?.getAttribute('data-workshop-id') ?? null;
+    const recordedForThisCard = downloadCardHadFocusRef.current && focusedDownloadIdRef.current === workshopId;
+    if (activeCard || recordedForThisCard) {
+      downloadCardHadFocusRef.current = true;
+      focusedDownloadIdRef.current = workshopId;
+      // Only this card's own element may replace the captured card:
+      // focus sitting in ANOTHER card (a dispatched click) must not
+      // point this flight's inside-card resolution at that other card.
+      if (activeCard && (activeCardId === workshopId || activeCardId === null)) {
+        downloadCardElRef.current.set(workshopId, activeCard);
+      }
+      return true;
+    }
+    return false;
+  }, []);
   const cancelDownload = useCallback((workshopId: string) => {
     // Shared registry: a cancel already in flight (from either surface, or
     // before a remount) disables the duplicate instead of re-cancelling.
     if (isDownloadCancelling(workshopId)) return;
-    const hadFocusAtInitiation = downloadCardHadFocusRef.current;
+    const hadFocusAtInitiation = hadFocusInDownloadCardAtActivation(workshopId);
     // A retry flight for this download may already be tracked in this view:
     // the cancel shares that flight record, so beginning a fresh one here
     // must not erase its recorded away state.
@@ -610,49 +665,70 @@ export const AllWallpapersView: React.FC<{
     // The cancel ack must not end a flight a still-pending retry owns: away
     // moves after the ack would stop being recorded, and the retry settle
     // would then steal focus back. The retry's own settle ends the flight.
+    // A dismiss that handled this settle while the cancel was pending
+    // bumps the flight generation: suppress the late toast/recovery and
+    // never clear a NEWER flight's cancelling mark from this settle.
+    const flightGen = downloadFlightGenRef.current.get(workshopId) ?? 0;
+    const dismissHandledThisSettle = () => downloadFlightGenRef.current.get(workshopId) !== flightGen;
     const endFlightUnlessRetrying = () => {
-      if (!isDownloadRetrying(workshopId)) endDownloadFlight(workshopId);
+      if (isDownloadRetrying(workshopId)) return;
+      // End only the flight this settle owns: its own generation, or the
+      // generation a dismiss bumped to when it handled this settle. A
+      // newer flight begun after that dismissal owns the record now.
+      const genNow = downloadFlightGenRef.current.get(workshopId) ?? 0;
+      if (genNow === flightGen || genNow === downloadDismissHandledGenRef.current.get(workshopId)) {
+        endDownloadFlight(workshopId);
+      }
     };
     cancelWorkshopDownload(workshopId)
       .then((found) => {
         if (found) { endFlightUnlessRetrying(); return; }
+        if (dismissHandledThisSettle()) { endFlightUnlessRetrying(); return; }
         clearDownloadCancelling(workshopId);
         toast.info('That download is not running yet. Try again in a moment.');
         recoverDownloadFocus(hadFocusAtInitiation, workshopId);
         endFlightUnlessRetrying();
       })
       .catch((e) => {
+        if (dismissHandledThisSettle()) { endFlightUnlessRetrying(); return; }
         clearDownloadCancelling(workshopId);
         toast.error(e, 'Could not cancel the download');
         recoverDownloadFocus(hadFocusAtInitiation, workshopId);
         endFlightUnlessRetrying();
       });
-  }, [cancelWorkshopDownload, recoverDownloadFocus, beginDownloadFlight, endDownloadFlight]);
+  }, [cancelWorkshopDownload, recoverDownloadFocus, beginDownloadFlight, endDownloadFlight, hadFocusInDownloadCardAtActivation]);
   // Shared with the Workshop view's Downloads list (one registry keyed by
   // workshop id): a retry started on either surface disables both, and a
   // remount mid-retry still sees (and later clears) the mark.
   const retryingDownloads = useRetryingDownloads();
   const retryDownload = useCallback((workshopId: string) => {
     if (isDownloadRetrying(workshopId)) return;
-    const hadFocusAtInitiation = downloadCardHadFocusRef.current;
+    const hadFocusAtInitiation = hadFocusInDownloadCardAtActivation(workshopId);
     // Symmetric with cancelDownload above: a still-tracked cancelling
     // flight for this download owns the away record — beginning a fresh
     // flight here must not erase it.
     const cancelFlightShared = downloadInFlightRef.current.has(workshopId) && isDownloadCancelling(workshopId);
     if (!cancelFlightShared) beginDownloadFlight(workshopId);
     markDownloadRetrying(workshopId);
+    // Same generation guard as cancel: a dismiss that handled this
+    // settle already recovered focus — don't re-mint it, and don't clear
+    // a newer flight's retrying mark from this late settle.
+    const flightGen = downloadFlightGenRef.current.get(workshopId) ?? 0;
     downloadWorkshopItem(workshopId)
       .catch((e) => { if (!isCancelMessage(e)) toast.error(e, 'Download failed'); })
       .finally(() => {
-        clearDownloadRetrying(workshopId);
-        recoverDownloadFocus(hadFocusAtInitiation, workshopId);
+        const genNow = downloadFlightGenRef.current.get(workshopId) ?? 0;
+        const ownsFlight = genNow === flightGen
+          || genNow === downloadDismissHandledGenRef.current.get(workshopId);
+        if (ownsFlight) clearDownloadRetrying(workshopId);
+        if (genNow === flightGen) recoverDownloadFocus(hadFocusAtInitiation, workshopId);
         // The retry settle must not end a flight a still-pending cancel
         // owns: away moves after this settle would stop being recorded,
         // and the cancel settle would then steal focus back. The cancel's
         // own settle ends the flight.
-        if (!isDownloadCancelling(workshopId)) endDownloadFlight(workshopId);
+        if (!isDownloadCancelling(workshopId) && ownsFlight) endDownloadFlight(workshopId);
       });
-  }, [downloadWorkshopItem, recoverDownloadFocus, beginDownloadFlight, endDownloadFlight]);
+  }, [downloadWorkshopItem, recoverDownloadFocus, beginDownloadFlight, endDownloadFlight, hadFocusInDownloadCardAtActivation]);
 
   const applySeq = useRef(0);
   const apply = useCallback(async (id: string) => {
@@ -785,6 +861,18 @@ export const AllWallpapersView: React.FC<{
       downloadCardHadFocusRef.current = true;
       focusedDownloadIdRef.current = workshopId;
     }
+    // A flight tracked for this id is owned by a still-pending settle (a
+    // cancel whose download failed underneath it, or a retry): don't
+    // begin a fresh flight over it (that would erase its away record)
+    // and don't end it from here — its settle ends it. Bump the flight
+    // generation instead, so that late settle knows this dismiss already
+    // handled it and suppresses its toast/recovery and its clear of a
+    // newer flight's mark.
+    const sharedFlight = downloadInFlightRef.current.has(workshopId);
+    const handledGen = (downloadFlightGenRef.current.get(workshopId) ?? 0) + 1;
+    downloadFlightGenRef.current.set(workshopId, handledGen);
+    downloadDismissHandledGenRef.current.set(workshopId, handledGen);
+    if (!sharedFlight) beginDownloadFlight(workshopId);
     dismissDownload(workshopId);
     if (insideCard) requestAnimationFrame(() => {
       if (document.activeElement !== document.body) return;
@@ -819,7 +907,8 @@ export const AllWallpapersView: React.FC<{
       }
       searchRef.current?.focus();
     });
-  }, [dismissDownload]);
+    if (!sharedFlight) endDownloadFlight(workshopId);
+  }, [dismissDownload, beginDownloadFlight, endDownloadFlight]);
   // Live card-element refresh from the event target: a virtualized remount
   // replaces the tile DOM node mid-flight, so a captured card element goes
   // stale (detached). Root focus/pointer capture resolves the event's own
@@ -933,10 +1022,30 @@ export const AllWallpapersView: React.FC<{
   const emptyHadFocusRef = useRef(false);
   const loadFailedHadFocusRef = useRef(false);
   const softFailedHadFocusRef = useRef(false);
+  // Initiation snapshots for the load-retry buttons: captured at the
+  // Retry click from ground truth (activeElement === the clicked
+  // button), because the live records above are cleared by the tracker
+  // below on wheel/scroll outside the block — including the reveal
+  // scroll tabbing to Retry fires before Enter — which must not strand
+  // a successful retry's unmount on <body>. Genuine away moves still
+  // clear the snapshots in the tracker; focusin does not (a
+  // focusin+blur is how a disable/unmount drop is experienced).
+  const loadFailedInitiationHadFocusRef = useRef(false);
+  const softFailedInitiationHadFocusRef = useRef(false);
   useEffect(() => {
     const blockOf = (target: EventTarget | null): string | null =>
       target instanceof Element ? (target.closest?.('[data-focus-block]')?.getAttribute('data-focus-block') ?? null) : null;
     const clearExcept = (event: Event) => {
+      // Reveal-scroll exemption: tabbing to a below-fold Retry makes
+      // the browser scroll its scroller (the event target, outside the
+      // block) while focus sits on the button inside the block.
+      // Treating it as an away move wiped the had-focus refs before
+      // Enter could read them. Only a scroll while focus is outside
+      // every focus block clears.
+      if (event.type === 'scroll') {
+        const activeEl = document.activeElement;
+        if (activeEl instanceof Element && activeEl.closest?.('[data-focus-block]')) return;
+      }
       const block = blockOf(event.target);
       // A pointer PRESS inside a block counts as that block holding focus
       // (WKWebView clicks never focus, so onFocusCapture alone would miss
@@ -949,6 +1058,13 @@ export const AllWallpapersView: React.FC<{
       if (block !== 'empty') emptyHadFocusRef.current = false;
       if (block !== 'load-failed') loadFailedHadFocusRef.current = false;
       if (block !== 'soft-failed') softFailedHadFocusRef.current = false;
+      // Initiation snapshots: genuine away moves clear them, focusin
+      // does not (the disable-drop is a focusin+blur and must not
+      // self-cancel the recovery the settle exists to perform).
+      if (event.type !== 'focusin') {
+        if (block !== 'load-failed') loadFailedInitiationHadFocusRef.current = false;
+        if (block !== 'soft-failed') softFailedInitiationHadFocusRef.current = false;
+      }
     };
     // Keyboard scroll away (focus left on <body>) fires neither pointerdown
     // nor focusin, so without this the had-focus records stay set and the
@@ -961,6 +1077,8 @@ export const AllWallpapersView: React.FC<{
       emptyHadFocusRef.current = false;
       loadFailedHadFocusRef.current = false;
       softFailedHadFocusRef.current = false;
+      loadFailedInitiationHadFocusRef.current = false;
+      softFailedInitiationHadFocusRef.current = false;
     };
     document.addEventListener('pointerdown', clearExcept, true);
     document.addEventListener('wheel', clearExcept, true);
@@ -993,8 +1111,9 @@ export const AllWallpapersView: React.FC<{
   const wasLoadFailed = useRef(false);
   useEffect(() => {
     if (wasLoadFailed.current && !loadFailed) {
-      if (loadFailedHadFocusRef.current && document.activeElement === document.body) searchRef.current?.focus();
+      if ((loadFailedInitiationHadFocusRef.current || loadFailedHadFocusRef.current) && document.activeElement === document.body) searchRef.current?.focus();
       loadFailedHadFocusRef.current = false;
+      loadFailedInitiationHadFocusRef.current = false;
     }
     wasLoadFailed.current = loadFailed;
   }, [loadFailed]);
@@ -1008,8 +1127,9 @@ export const AllWallpapersView: React.FC<{
   const wasSoftPlaylistsFailed = useRef(false);
   useEffect(() => {
     if (wasSoftPlaylistsFailed.current && !softPlaylistsFailed) {
-      if (softFailedHadFocusRef.current && document.activeElement === document.body) searchRef.current?.focus();
+      if ((softFailedInitiationHadFocusRef.current || softFailedHadFocusRef.current) && document.activeElement === document.body) searchRef.current?.focus();
       softFailedHadFocusRef.current = false;
+      softFailedInitiationHadFocusRef.current = false;
     }
     wasSoftPlaylistsFailed.current = softPlaylistsFailed;
   }, [softPlaylistsFailed]);
@@ -1146,14 +1266,14 @@ export const AllWallpapersView: React.FC<{
         <div className="view-loading" role="alert" data-focus-block="load-failed" onFocusCapture={() => { loadFailedHadFocusRef.current = true; }}>
           {loaded ? 'Could not refresh your library.' : 'Could not load your library.'}
           <button type="button" className="button" style={{ marginLeft: 10 }}
-            onClick={() => void refreshAll().catch(() => {})}>Retry</button>
+            onClick={(event) => { const hadFocusAtInitiation = document.activeElement === event.currentTarget || loadFailedHadFocusRef.current; loadFailedHadFocusRef.current = hadFocusAtInitiation; loadFailedInitiationHadFocusRef.current = hadFocusAtInitiation; void refreshAll().catch(() => {}); }}>Retry</button>
         </div>
       )}
       {showSoftPlaylistsFailed && (
         <div className="view-loading" role="alert" data-focus-block="soft-failed" onFocusCapture={() => { softFailedHadFocusRef.current = true; }}>
           Could not load your playlists.
           <button type="button" className="button" style={{ marginLeft: 10 }}
-            onClick={() => void refreshAll().catch(() => {})}>Retry</button>
+            onClick={(event) => { const hadFocusAtInitiation = document.activeElement === event.currentTarget || softFailedHadFocusRef.current; softFailedHadFocusRef.current = hadFocusAtInitiation; softFailedInitiationHadFocusRef.current = hadFocusAtInitiation; void refreshAll().catch(() => {}); }}>Retry</button>
         </div>
       )}
       {!loaded && !loadFailed && <div className="view-loading" role="status">Loading…</div>}

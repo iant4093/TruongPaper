@@ -512,6 +512,22 @@ export function createMockBackend(
     [current1, current2, ...queue].map((p) => [p.id, p] as const),
   ).values()].reduce((sum, p) => sum + p.bytes, 0);
   let downloadsToday = 0;
+  /** Local-day bucket for `downloadsToday` (backend daily budget resets at
+   *  local midnight): the stamp is recomputed from the current local date
+   *  on every read/increment and the counter resets when the day changes,
+   *  instead of accumulating forever for the backend's lifetime. */
+  const localDayStamp = (): string => {
+    const now = new Date(Date.now());
+    return `${now.getFullYear()}-${now.getMonth() + 1}-${now.getDate()}`;
+  };
+  let downloadsTodayDay = localDayStamp();
+  const rollDownloadsToday = (): void => {
+    const today = localDayStamp();
+    if (today !== downloadsTodayDay) {
+      downloadsTodayDay = today;
+      downloadsToday = 0;
+    }
+  };
 
   const catalog: PublicCatalogAlbum[] = [
     ['bald-mountain-11-1', 'Bald Mountain 11/1', 'Landscape', 41, '#f97316', '#7c3aed'],
@@ -777,6 +793,30 @@ export function createMockBackend(
     if (!source || source.monitorId === monitorId) return monitorId;
     return isNativePinnedMonitor(source) ? monitorId : source.monitorId;
   };
+  /** Displays that PRESENT the runtime installed on `landedId`: every spanned
+   *  secondary draws the span source's generation, so a GPU (Photo/Scene)
+   *  install on the source announces `wallpaper://loaded` once PER presenting
+   *  display (source + spanned secondaries), like the Rust render loop
+   *  (`desktop_host.rs` presented-per-display emission) — a single loaded for
+   *  the landed/requested id alone leaves the other presenting displays'
+   *  error cards uncleared. A just-installed Photo/Scene makes a span source
+   *  eligible even when its prior entry was `none`, so non-pinned displays
+   *  routed to the source on apply present it too. Falls back to the landed
+   *  id alone for an unconnected explicit target (not a live display). */
+  const presentingMonitorIdsFor = (landedId: string): string[] => {
+    const source = spanSourceMonitor();
+    const presenting = monitors
+      .filter((m) => routedDrawId(m.monitorId) === landedId
+        || (source !== null && landedId === source.monitorId && !isNativePinnedMonitor(m)
+          && routedApplyId(m.monitorId, true) === landedId))
+      .map((m) => m.monitorId);
+    return presenting.length > 0 ? presenting : [landedId];
+  };
+  const emitLoadedForPresenting = (landedId: string, wallpaperId: string | null): void => {
+    for (const monitorId of presentingMonitorIdsFor(landedId)) {
+      emitEvent('wallpaper://loaded', { monitorId, wallpaperId });
+    }
+  };
   // Clobbered span-source stash (Rust `clobbered_span_source`, drained by
   // `set_span_source`): a routed apply overwrites the span-source ENTRY's
   // source fields, and without a stash that overwrite is permanent — on
@@ -953,7 +993,9 @@ export function createMockBackend(
     || ((b.downloadedAt ?? 0) - (a.downloadedAt ?? 0))
     || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
 
-  const photoStatus = (): PhotoStatus => ({
+  const photoStatus = (): PhotoStatus => {
+    rollDownloadsToday();
+    return {
     filterMode,
     featuredOnly: filterMode === 'featured' || (filterMode === 'albums' && featuredOnly),
     // Raw persisted preference, un-derived from the filter mode (both spellings:
@@ -978,7 +1020,8 @@ export function createMockBackend(
       ...Object.fromEntries(catalog.map((c) => [c.slug, c.title])),
       ...Object.fromEntries(savedAlbums.map((a) => [a.albumSlug, a.displayName])),
     },
-  });
+    };
+  };
 
   const updatePhoto = (id: string, patch: Partial<PhotoItem>) => {
     // Keep the favorites copy in sync with every other pool: a second copy
@@ -1008,6 +1051,7 @@ export function createMockBackend(
    *  favorited + previously-shown pools. Defaults to the active filter; a
    *  caller-supplied predicate (per-monitor rotation filter) counts its own. */
   const downloadBudget = (matches: (photo: PhotoItem) => boolean = matchesActivePhotoFilter): number => {
+    rollDownloadsToday();
     const perDay = settings.photoDownloadsPerDay ?? 48;
     if (perDay === 0) return Number.POSITIVE_INFINITY;
     const cachedById = new Map<string, PhotoItem>();
@@ -1154,6 +1198,7 @@ export function createMockBackend(
       const p = makePhoto(overrides);
       queue = [...queue, p];
       cachedBytes += p.bytes;
+      rollDownloadsToday();
       downloadsToday += 1;
       rateLimitRemaining = Math.max(0, rateLimitRemaining - 1);
       // Backend download commit evicts over-budget oldest-shown photos
@@ -1446,7 +1491,7 @@ export function createMockBackend(
     // Installed transition (`transition_for(source)` / Rust `show_prepared`):
     // a playlist source reports its OWN transition, not the global setting.
     emitEvent('wallpaper://changed', { monitorId, source, currentItem: shown, transitionUsed: transitionForSource(source) });
-    emitEvent('wallpaper://loaded', { monitorId, wallpaperId: null });
+    emitLoadedForPresenting(landedId, null);
     // Background refill, backend `needs_deck_refill` + `trigger_refill`
     // shape: per-orientation when orientation skipping is on — the check is
     // each PRESENT orientation's filtered unused count (<= 2 = threshold),
@@ -1673,8 +1718,10 @@ export function createMockBackend(
    *  Scene/pinned runtime and no current fallback it persists the rollback
    *  source for the requested monitor and the ERROR surfaces; only with no
    *  previous runtime does an empty Photo{None} change succeed. Always emits
-   *  `wallpaper://changed` + `wallpaper://loaded` like the apply paths do
-   *  (except on the rollback-and-throw path, which emits nothing). */
+   *  `wallpaper://changed` like the apply paths do, plus
+   *  `wallpaper://loaded` only when a photo actually presents (the empty
+   *  Photo{None} change emits changed only, like Rust — nothing loaded),
+   *  except on the rollback-and-throw path, which emits nothing. */
   const drawPhotoForMonitor = (monitorId: string, previousBeforeRewrite?: MonitorInfo | null): PhotoItem | null => {
     const source = monitors.find((m) => m.monitorId === monitorId)?.activeSource ?? ({ kind: 'photo_api' } as WallpaperSource);
     // The current-photo assignment keys on the REQUESTED monitor (Rust
@@ -1685,7 +1732,7 @@ export function createMockBackend(
     const transitionUsed = transitionForSource(source);
     if (photoMatchesMonitorOrientation(current, monitorId)) {
       emitEvent('wallpaper://changed', { monitorId, source, currentItem: current, transitionUsed });
-      emitEvent('wallpaper://loaded', { monitorId, wallpaperId: null });
+      emitLoadedForPresenting(landedId, null);
       return current;
     }
     // Captured BEFORE the rotate attempt (a failed rotate rewrites host
@@ -1705,7 +1752,7 @@ export function createMockBackend(
         // `current_any` fallback: re-show the previous assigned photo (any
         // orientation) and succeed.
         emitEvent('wallpaper://changed', { monitorId, source, currentItem: current, transitionUsed });
-        emitEvent('wallpaper://loaded', { monitorId, wallpaperId: null });
+        emitLoadedForPresenting(landedId, null);
         return current;
       }
       if (previous) {
@@ -1717,8 +1764,8 @@ export function createMockBackend(
           ? { ...m, activeSource: previous.activeSource, activeWallpaperId: previous.activeWallpaperId } : m));
         throw error;
       }
+      // Empty Photo{None}: changed only — nothing presented, so no loaded.
       emitEvent('wallpaper://changed', { monitorId, source, currentItem: null, transitionUsed });
-      emitEvent('wallpaper://loaded', { monitorId, wallpaperId: null });
       return null;
     }
   };
@@ -1777,7 +1824,7 @@ export function createMockBackend(
       // The changed payload carries the LOGICAL monitor id (the apply
       // target), never the routed source entry it installed on.
       emitEvent('wallpaper://changed', { monitorId, source, currentItem: resolveWallpaperForRead(wallpaper), transitionUsed: playlist.transition?.type ?? settings.transitionType });
-      emitEvent('wallpaper://loaded', { monitorId: landedId, wallpaperId: item.wallpaperId });
+      emitLoadedForPresenting(landedId, item.wallpaperId);
       noteSpanUnsupportedInstall(monitorId, item.wallpaperId);
       return wallpaper;
     }
@@ -1823,7 +1870,9 @@ export function createMockBackend(
         // advance, emit the prev/empty fallback change.
         const prev = currentByMonitor[monitorId] ?? null;
         emitEvent('wallpaper://changed', { monitorId, source, currentItem: prev, transitionUsed: playlist.transition?.type ?? settings.transitionType });
-        emitEvent('wallpaper://loaded', { monitorId, wallpaperId: null });
+        // Loaded only when a photo actually presents; the empty
+        // Photo{None} fallback is a changed-only change.
+        if (prev) emitLoadedForPresenting(landedId, null);
         return prev;
       }
     }
@@ -2116,13 +2165,21 @@ export function createMockBackend(
     photo_get_status: () => photoStatus(),
     photo_fetch_public_catalog: () => catalog,
     photo_rotate_next: (args) => {
-      ensureNotUpdaterShutdown();
       // `monitor_id: Option<String>`: a function/symbol value JSON-drops to
       // absent (None = rotate every live Photos-API monitor), never a
       // wrong-typed rejection. A present string then goes through the
       // backend `validate_monitor_id` (Rust-trim blank-check / ≤256 bytes)
       // before the raw-id lookup in `rotate`.
       const monitorId = optionArgValue(args.monitorId);
+      // Serde type check BEFORE the updater gate (Rust deserializes the
+      // typed argument before the command body — gate included — runs): a
+      // wrong-typed monitorId rejects as a type error even after shutdown
+      // was requested, never as the shutdown error. The gate still precedes
+      // the body's `validate_monitor_id`, like Rust.
+      if (monitorId !== undefined && monitorId !== null && typeof monitorId !== 'string') {
+        throw new Error('photo_rotate_next: monitorId must be a string');
+      }
+      ensureNotUpdaterShutdown();
       if (monitorId === undefined || monitorId === null) {
         const targets = monitors.filter((m) => m.activeSource.kind === 'photo_api');
         if (targets.length === 0) throw new Error('No monitor is showing the Photos API source');
@@ -2288,9 +2345,11 @@ export function createMockBackend(
       return null;
     },
     photo_apply_favorite: (args) => {
-      ensureNotUpdaterShutdown();
+      // Serde type checks before the updater gate (Rust deserializes both
+      // typed arguments before the command body, gate included, runs).
       if (typeof args.photoId !== 'string') throw new Error('photo_apply_favorite: photoId must be a string');
       if (typeof args.monitorId !== 'string') throw new Error('photo_apply_favorite: monitorId must be a string');
+      ensureNotUpdaterShutdown();
       const monitorId = args.monitorId;
       // Backend `validate_monitor_id` first (blank/>256 still reject), then
       // the favorite lookup — a format-valid UNCONNECTED id is accepted
@@ -2355,13 +2414,15 @@ export function createMockBackend(
       // Shown first, recorded second (history rule): a successful apply enters history.
       recordShownInHistory(shown);
       emitEvent('wallpaper://changed', { monitorId, source, currentItem: shown, transitionUsed: settings.transitionType });
-      emitEvent('wallpaper://loaded', { monitorId, wallpaperId: null });
+      emitLoadedForPresenting(effectiveMonitorId, null);
       emitEvent('photo-queue://updated', photoStatus());
       return null;
     },
     photo_blacklist_and_skip: (args) => {
-      ensureNotUpdaterShutdown();
+      // Serde type check before the updater gate (Rust deserializes the
+      // typed argument before the command body, gate included, runs).
       if (typeof args.photoId !== 'string') throw new Error('photo_blacklist_and_skip: photoId must be a string');
+      ensureNotUpdaterShutdown();
       const id = args.photoId;
       // The backend deletes the cached file (`file_present = 0`), so its bytes leave
       // `cached_bytes` (SUM over present rows, distinct photos). Capture the photo
@@ -2626,7 +2687,14 @@ export function createMockBackend(
     },
     steam_inspect_url: (args) => previewFor(parseWorkshopId(args.urlOrId)),
     steam_download_workshop_item: (args) => {
-      const workshopId = parseWorkshopId(args.urlOrId);
+      // Rust order: serde deserializes BOTH typed arguments (`url_or_id:
+      // String`, then `source: Option<WorkshopDownloadSource>`) before the
+      // body runs `parse_workshop_url_or_id` — so the url TYPE check and the
+      // source-enum check precede the semantic id parse (an invalid source
+      // beats an unparseable id string, never the other way round).
+      if (typeof args.urlOrId !== 'string') {
+        throw new Error(`Invalid Steam Workshop URL or ID: ${String(args.urlOrId ?? '')}`);
+      }
       // Serde parity: `source: Option<WorkshopDownloadSource>` — a present value
       // must be the unit enum in string form ('steam'/'ggnetwork') or the
       // externally-tagged map form (`{"steam": null}`); anything else (incl.
@@ -2638,6 +2706,7 @@ export function createMockBackend(
         && !unitEnumVariant(downloadSource, ['steam', 'ggnetwork'])) {
         throw new Error(`Unknown download source: expected 'steam' or 'ggnetwork'`);
       }
+      const workshopId = parseWorkshopId(args.urlOrId);
       // Updater gate: no new download may register inside the install window.
       ensureNotUpdaterShutdown();
       // Backend `track_download`: a second download of the same id is rejected and the
@@ -3053,7 +3122,9 @@ export function createMockBackend(
     // --- Monitor, Playback & Property Customization ---
     monitors_list: () => monitorsForRead(),
     monitor_apply_wallpaper: (args) => {
-      ensureNotUpdaterShutdown();
+      // Serde type/shape checks (monitorId type + source enum below) run
+      // BEFORE the updater gate, like Rust deserialization precedes the
+      // command body; the gate itself still precedes `validate_monitor_id`.
       if (typeof args.monitorId !== 'string') throw new Error('monitor_apply_wallpaper: monitorId must be a string');
       const monitorId = args.monitorId;
       // Validate everything before mutating any monitor, like the backend.
@@ -3095,6 +3166,7 @@ export function createMockBackend(
       } else {
         throw new Error('Invalid wallpaper source');
       }
+      ensureNotUpdaterShutdown();
       // Rust `monitor_apply_wallpaper` runs `validate_monitor_id` BEFORE the
       // liveness check: a blank/>256-byte id is `Invalid monitor id`, never
       // "not connected" (the liveness lookup would miss it either way).
@@ -3147,7 +3219,7 @@ export function createMockBackend(
         playlistIndexByMonitor.delete(effectiveMonitorId);
         playlistIndexByMonitor.delete(monitorId);
         emitEvent('wallpaper://changed', { monitorId, source, currentItem: resolveWallpaperForRead(target), transitionUsed: settings.transitionType });
-        emitEvent('wallpaper://loaded', { monitorId: effectiveMonitorId, wallpaperId: source.wallpaperId });
+        emitLoadedForPresenting(effectiveMonitorId, source.wallpaperId);
         noteSpanUnsupportedInstall(monitorId, source.wallpaperId);
         return null;
       }
@@ -3228,7 +3300,7 @@ export function createMockBackend(
             // `current_any` fallback: re-show the assigned photo (any
             // orientation) and succeed.
             emitEvent('wallpaper://changed', { monitorId, source, currentItem: currentAny, transitionUsed: settings.transitionType });
-            emitEvent('wallpaper://loaded', { monitorId, wallpaperId: null });
+            emitLoadedForPresenting(effectiveMonitorId, null);
             return null;
           }
           if (previous) {
@@ -3246,8 +3318,8 @@ export function createMockBackend(
             throw error;
           }
           // No fallback and no previous runtime: empty Photo{None} change, Ok.
+          // Changed only — nothing presented, so no loaded.
           emitEvent('wallpaper://changed', { monitorId, source, currentItem: null, transitionUsed: settings.transitionType });
-          emitEvent('wallpaper://loaded', { monitorId, wallpaperId: null });
           return null;
         }
       }
@@ -3257,7 +3329,10 @@ export function createMockBackend(
       // photo_api fall-through uses the global setting. The changed payload
       // carries the apply TARGET id, never the routed source entry.
       emitEvent('wallpaper://changed', { monitorId, source, currentItem: item, transitionUsed: source.kind === 'none' ? 'crossfade' : settings.transitionType });
-      emitEvent('wallpaper://loaded', { monitorId: effectiveMonitorId, wallpaperId: null });
+      // Loaded only when something actually presents: a `none` apply (and an
+      // empty Photo{None}) hands the display back to the system wallpaper —
+      // changed only, no loaded, like Rust.
+      if (item) emitLoadedForPresenting(effectiveMonitorId, null);
       return null;
     },
     wallpaper_set_lock_screen: (args) => {
@@ -3405,8 +3480,10 @@ export function createMockBackend(
       return null;
     },
     playback_next: (args) => {
-      ensureNotUpdaterShutdown();
+      // Serde type check before the updater gate (Rust deserializes the
+      // typed argument before the command body, gate included, runs).
       if (typeof args.monitorId !== 'string') throw new Error('playback_next: monitorId must be a string');
+      ensureNotUpdaterShutdown();
       const monitor = monitors.find((m) => m.monitorId === args.monitorId);
       if (!monitor) throw new Error(`Monitor '${args.monitorId}' is not connected`);
       // Rust `next_on_monitor` reads the REQUESTED monitor's own persisted
@@ -3766,10 +3843,15 @@ export function createMockBackend(
               // elements) reject like the serde type error would. JSON semantics:
               // an explicit undefined/hole WITHIN the array length serializes as
               // null and rejects (Array.from materializes holes as undefined).
-              if (parts.length > 3 || Array.from(parts).some((part) => typeof part !== 'boolean')) {
+              // Read the elements ONCE into a local snapshot and validate +
+              // store that same snapshot: re-reading `parts[i]` for the
+              // construction would pair a per-read-varying element getter's
+              // second read with the first read's validation verdict.
+              const partValues = Array.from(parts);
+              if (parts.length > 3 || partValues.some((part) => typeof part !== 'boolean')) {
                 throw new Error('Invalid settings: photoCaptionByMonitor values need boolean time/album/exif');
               }
-              normalizedParts = { time: parts[0] === true, album: parts[1] === true, exif: parts[2] === true };
+              normalizedParts = { time: partValues[0] === true, album: partValues[1] === true, exif: partValues[2] === true };
             } else {
               if (!parts || typeof parts !== 'object') {
                 throw new Error('Invalid settings: photoCaptionByMonitor values must be objects');
@@ -3784,13 +3866,20 @@ export function createMockBackend(
                 const value = p[part];
                 return typeof value === 'function' || typeof value === 'symbol' ? undefined : value;
               };
-              for (const part of ['time', 'album', 'exif'] as const) {
-                const partValue = ownPart(part);
+              // Read each part ONCE into locals and validate + store those
+              // same values: calling `ownPart` again for the construction
+              // would re-read each getter and could store a different value
+              // than the one validation approved.
+              const timeValue = ownPart('time');
+              const albumValue = ownPart('album');
+              const exifValue = ownPart('exif');
+              const partValues = { time: timeValue, album: albumValue, exif: exifValue };
+              for (const partValue of Object.values(partValues)) {
                 if (partValue !== undefined && typeof partValue !== 'boolean') {
                   throw new Error('Invalid settings: photoCaptionByMonitor values need boolean time/album/exif');
                 }
               }
-              normalizedParts = { time: ownPart('time') === true, album: ownPart('album') === true, exif: ownPart('exif') === true };
+              normalizedParts = { time: timeValue === true, album: albumValue === true, exif: exifValue === true };
             }
             // defineProperty, not assignment: a `__proto__` monitor id must land as an
             // OWN entry, not mutate the normalized object's prototype and vanish.
@@ -4037,7 +4126,9 @@ export function createMockBackend(
           // that change like `drawPhotoForMonitor`'s failure path does.
           const source = monitors.find((m) => m.monitorId === monitorId)?.activeSource ?? ({ kind: 'photo_api' } as WallpaperSource);
           emitEvent('wallpaper://changed', { monitorId, source, currentItem: current, transitionUsed: settings.transitionType });
-          emitEvent('wallpaper://loaded', { monitorId, wallpaperId: null });
+          // Loaded only when a photo presents; an empty Photo{None}
+          // fallback is changed-only.
+          if (current) emitLoadedForPresenting(monitorId, null);
         }
       }
       if (firstError) throw new Error(`Playlist deleted, but ${firstError}`);

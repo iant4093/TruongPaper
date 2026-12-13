@@ -259,6 +259,15 @@ struct MonitorSchedule {
     playlist_index: usize,
     wake_pending: bool,
     restore_pending: bool,
+    /// A playlist show for this monitor was dropped pause-superseded before
+    /// it executed (see `discard_superseded_advance`): the item it would
+    /// have shown has not been shown yet, so the pending wake must re-emit
+    /// it (a restore) instead of letting `rotation_action` swallow the wake
+    /// as an unchanged sole Workshop item. Bookkeeping only — an emitted
+    /// show counts as shown until a pause-superseded discard marks it, and
+    /// the mark clears when a show for this monitor is next emitted (or a
+    /// manual/source change shows one).
+    unshown_show: bool,
     /// A manual apply restarted this monitor's playlist at its first item while
     /// the monitor was absent from a tick, so the restart could not be applied
     /// then; the next tick that sees it resets `playlist_index` to the first
@@ -523,6 +532,9 @@ impl RotationScheduler {
             return;
         }
         self.failures.remove(&plan.monitor_id);
+        if let Some(s) = self.monitors.get_mut(&plan.monitor_id) {
+            s.unshown_show = false;
+        }
         // The advance that produced the current position has been shown; it is no longer
         // eligible for rollback on a later, unrelated failure.
         self.position_prev.remove(&plan.monitor_id);
@@ -638,8 +650,25 @@ impl RotationScheduler {
             // safety tick; while still paused it simply stays pending.
             if let Some(s) = self.monitors.get_mut(monitor_id) {
                 s.wake_pending = true;
+                // The dropped show never reached the display. When it
+                // targeted the (reverted) current item — a sole Workshop
+                // item at launch is the sharp case — the wake's
+                // `rotation_action` would return `None` (unchanged) and
+                // swallow the wake with nothing shown, so mark the item
+                // not-yet-shown: the wake branch re-emits it as a restore
+                // instead of consuming the wake for nothing.
+                if matches!(plan.action, RotationAction::ShowPlaylistItem { .. })
+                    || (plan.action == RotationAction::Restore
+                        && matches!(plan.source, WallpaperSource::Playlist { .. }))
+                {
+                    s.unshown_show = true;
+                }
             }
             request_replan();
+        } else if let Some(s) = self.monitors.get_mut(monitor_id) {
+            // A manual/source supersede showed its own item in place of the
+            // dropped plan, so no show is owed for the dropped slot.
+            s.unshown_show = false;
         }
     }
 
@@ -1360,6 +1389,7 @@ impl RotationScheduler {
                     },
                     wake_pending: false,
                     restore_pending: false,
+                    unshown_show: false,
                     restart_playlist_pending: false,
                 });
             if s.source != m.source {
@@ -1369,6 +1399,7 @@ impl RotationScheduler {
                 s.last_rotation = now;
                 s.playlist_index = first_index;
                 s.wake_pending = false;
+                s.unshown_show = false;
                 s.restart_playlist_pending = false;
                 if !s.restore_pending {
                     // Forced presses were already taken for this tick; requeue them
@@ -1382,6 +1413,7 @@ impl RotationScheduler {
             if !notes.is_empty() || sibling_manual {
                 s.last_rotation = now;
                 s.wake_pending = false;
+                s.unshown_show = false;
                 if notes.iter().any(|n| n.restart_playlist) || s.restart_playlist_pending {
                     s.playlist_index = first_index;
                     s.restart_playlist_pending = false;
@@ -1477,6 +1509,7 @@ impl RotationScheduler {
                 };
                 s.last_rotation = now;
                 s.wake_pending = false;
+                s.unshown_show = false;
                 out.push(PlannedRotation {
                     monitor_id: m.monitor_id.clone(),
                     source: m.source.clone(),
@@ -1578,6 +1611,7 @@ impl RotationScheduler {
                         } => Some((playlist_id.clone(), *index)),
                         _ => None,
                     };
+                    s.unshown_show = false;
                     out.push(PlannedRotation {
                         monitor_id: m.monitor_id.clone(),
                         source: m.source.clone(),
@@ -1664,8 +1698,6 @@ impl RotationScheduler {
             } else {
                 continue;
             };
-            s.last_rotation = now;
-            s.wake_pending = false;
             // A prior advance that is still running detached (or one that
             // exhausted its retries with no rollback base standing) owns a
             // deferred entry tagged with its seq; this fresh timer/wake
@@ -1683,7 +1715,30 @@ impl RotationScheduler {
                     superseded_seqs.push(*seq);
                 }
             }
-            if let Some(action) = rotation_action(s, m, false, playable_ids) {
+            // Decide the action before consuming the wake/timer.
+            // `rotation_action` returns `None` for an unchanged sole
+            // Workshop item, which is only correct when that item was
+            // actually shown: a show dropped pause-superseded before it
+            // executed (`unshown_show`, e.g. the launch rotation of a
+            // single-item playlist) was never shown, so consuming the
+            // wake there lost the item for good. Re-emit the current item
+            // as a restore instead; when nothing displayable can be
+            // restored yet, leave the wake (and the mark) unconsumed for
+            // the next recheck rather than swallowing them.
+            let mut action = rotation_action(s, m, false, playable_ids);
+            if action.is_none() && s.unshown_show {
+                match restored_playlist_action(s, m, playable_ids) {
+                    Some(restored) => action = Some(restored),
+                    None => {
+                        s.wake_pending = true;
+                        continue;
+                    }
+                }
+            }
+            s.last_rotation = now;
+            s.wake_pending = false;
+            if let Some(action) = action {
+                s.unshown_show = false;
                 let keep_slot = match &action {
                     RotationAction::ShowPlaylistItem {
                         playlist_id, index, ..
@@ -1854,6 +1909,7 @@ impl RotationScheduler {
                         // so a short interval does not fire again immediately after it.
                         s.last_rotation = now;
                         s.wake_pending = false;
+                        s.unshown_show = false;
                     }
                     out.push(plan);
                 } else {
@@ -2809,7 +2865,28 @@ fn manual_generation_current(plan: &PlannedRotation) -> bool {
 /// span source was replaced/pinned by a manual apply) is superseded even if
 /// no stamped generation happens to differ. The stamped routed-group
 /// generations are always checked (see [`PlannedRotation::manual_routed_generations`]).
+/// This form knows only the current routed *entry*, not the current group
+/// membership; production rechecks use
+/// [`manual_generation_current_for_host`], which also compares every
+/// current group member (a sibling that joined the group after the stamp
+/// has no stamped generation to compare against here).
 fn manual_generation_current_routed(plan: &PlannedRotation, current_routed: Option<&str>) -> bool {
+    manual_generation_current_routed_group(plan, current_routed, &[])
+}
+
+/// [`manual_generation_current_routed`] additionally rechecked against the
+/// plan monitor's *current* routed group: every current member's live
+/// generation must still equal its stamped generation. A member absent
+/// from the stamped set joined the group after the snapshot (it has no
+/// stamped generation — treated as `0`, except the plan monitor itself,
+/// whose stamp is `manual_generation`): a manual bump on such a late
+/// joiner (its generation is now nonzero) supersedes the plan, where
+/// comparing only the stamped set missed it entirely.
+fn manual_generation_current_routed_group(
+    plan: &PlannedRotation,
+    current_routed: Option<&str>,
+    current_group: &[String],
+) -> bool {
     let generations = MANUAL_GENERATIONS.lock();
     if generations
         .per_monitor
@@ -2843,8 +2920,49 @@ fn manual_generation_current_routed(plan: &PlannedRotation, current_routed: Opti
                 return false;
             }
         }
+        // Current-group recheck (see the doc comment): a member that
+        // joined after the snapshot is absent from the stamped set, so
+        // compare its live generation against the `0` a never-bumped
+        // member would have — any manual bump on it (nonzero now)
+        // supersedes this plan through the shared routed entry.
+        for id in current_group {
+            let stamped_generation = plan
+                .manual_routed_generations
+                .iter()
+                .find(|(stamped_id, _)| stamped_id == id)
+                .map(|(_, generation)| *generation)
+                .unwrap_or(if id == &plan.monitor_id {
+                    plan.manual_generation
+                } else {
+                    0
+                });
+            if generations.per_monitor.get(id).copied().unwrap_or(0) != stamped_generation {
+                return false;
+            }
+        }
     }
     true
+}
+
+/// [`manual_generation_current_routed_group`] against the plan monitor's
+/// group as it stands *now* in `host` (one atomic routed snapshot over the
+/// host entries plus the stamped ids, via [`routed_group_for`]): the
+/// production execute-time rechecks (`execute_plan`, the cloned draw, the
+/// outcome confirmations in `run_tick`) use this so a sibling joining the
+/// routed group after the stamp — and bumping its manual generation — is
+/// seen as superseding, not missed because it was never stamped.
+fn manual_generation_current_for_host(
+    plan: &PlannedRotation,
+    host: &crate::host::WallpaperHost,
+) -> bool {
+    let current_routed = host.routed_entry_id(&plan.monitor_id);
+    let stamped_ids: Vec<String> = plan
+        .manual_routed_generations
+        .iter()
+        .map(|(id, _)| id.clone())
+        .collect();
+    let current_group = routed_group_for(host, &plan.monitor_id, &stamped_ids);
+    manual_generation_current_routed_group(plan, Some(&current_routed), &current_group)
 }
 
 /// `(path, size, mtime)` fingerprint-input identity of an Application executable.
@@ -3696,13 +3814,13 @@ async fn run_tick(
         // manual/source takeover in that tick's `plan` then discards the
         // queued change wholesale, losing the confirmed advance from the
         // database while its item is on screen.
-        // Confirmation checks the plan's *current* routed membership (like
+        // Confirmation checks the plan's *current* routed group (like
         // `execute_plan`'s post-install check), not only the stamped group
-        // generations: a routed move outside the stamped group after the
-        // post-install check must not confirm (clear `position_prev`, persist
-        // the deferred advance) a plan whose span entry has moved.
-        let current_routed = state.host.routed_entry_id(&plan.monitor_id);
-        let manual_current = manual_generation_current_routed(&plan, Some(&current_routed));
+        // generations: a routed move outside the stamped group (or a late
+        // joiner bumping its generation) after the post-install check must
+        // not confirm (clear `position_prev`, persist the deferred advance)
+        // a plan whose span entry has moved.
+        let manual_current = manual_generation_current_for_host(&plan, &state.host);
         let release_key = (
             plan.monitor_id.clone(),
             plan.seq,
@@ -3769,11 +3887,11 @@ async fn run_tick(
         return;
     }
     for (plan, outcome) in execute(app, plans, clone_photos).await {
-        // Current routed membership, as in the detached-outcome confirmation
-        // above (and `execute_plan`'s post-install check): `None` would miss
-        // a routed move outside the stamped group landing after that check.
-        let current_routed = state.host.routed_entry_id(&plan.monitor_id);
-        let manual_current = manual_generation_current_routed(&plan, Some(&current_routed));
+        // Current routed group, as in the detached-outcome confirmation
+        // above (and `execute_plan`'s post-install check): a routed move
+        // outside the stamped group (or a late joiner bumping its
+        // generation) landing after that check must count superseded.
+        let manual_current = manual_generation_current_for_host(&plan, &state.host);
         let release_key = (
             plan.monitor_id.clone(),
             plan.seq,
@@ -4144,14 +4262,14 @@ async fn execute(
             }
             // Fail closed when no state is reachable: passing `None` would
             // skip the routed-membership check entirely.
-            let Some(current_routed) = app
+            let Some(manual_current) = app
                 .try_state::<AppState>()
-                .map(|s| s.host.routed_entry_id(&plan.monitor_id))
+                .map(|s| manual_generation_current_for_host(plan, &s.host))
             else {
                 *outcome = PLAN_SUPERSEDED;
                 continue;
             };
-            if !manual_generation_current_routed(plan, Some(&current_routed)) {
+            if !manual_current {
                 tracing::debug!(
                     "rotation scheduler: manual rotation superseded the planned cloned photo draw for {}; draw skipped for this monitor",
                     plan.monitor_id
@@ -4194,13 +4312,13 @@ async fn execute(
                     );
                     return Ok(ClonedDrawOutcome::Superseded);
                 };
-                let Some(current_routed) = app2
+                let Some(manual_current) = app2
                     .try_state::<AppState>()
-                    .map(|s| s.host.routed_entry_id(&draw_plan.monitor_id))
+                    .map(|s| manual_generation_current_for_host(&draw_plan, &s.host))
                 else {
                     return Ok(ClonedDrawOutcome::Superseded);
                 };
-                if !manual_generation_current_routed(&draw_plan, Some(&current_routed)) {
+                if !manual_current {
                     tracing::debug!(
                         "rotation scheduler: manual rotation superseded the planned cloned photo draw for {}; draw skipped for this monitor",
                         draw_plan.monitor_id
@@ -4260,13 +4378,13 @@ async fn execute(
                 // be unwound from here (see `execute_plan`).
                 match rotate_photo_for_locked_monitor(&app2, &photo, &monitor_id, false).await {
                     Ok(_item) => {
-                        let Some(current_routed) = app2
+                        let Some(manual_current) = app2
                             .try_state::<AppState>()
-                            .map(|s| s.host.routed_entry_id(&draw_plan.monitor_id))
+                            .map(|s| manual_generation_current_for_host(&draw_plan, &s.host))
                         else {
                             return Ok(ClonedDrawOutcome::Superseded);
                         };
-                        if !manual_generation_current_routed(&draw_plan, Some(&current_routed)) {
+                        if !manual_current {
                             tracing::debug!(
                                 "rotation scheduler: manual rotation superseded the planned cloned photo draw for {} while it was drawing; draw reported superseded, not success",
                                 draw_plan.monitor_id
@@ -4590,8 +4708,7 @@ async fn execute_plan(app: &AppHandle, p: PlannedRotation, clone_photos: bool) -
     // The routed-entry comparison also catches a manual bump on the span
     // source/sibling this plan would show through, whose own generation the
     // plan monitor's stamp cannot see.
-    let current_routed = state.host.routed_entry_id(id);
-    if !manual_generation_current_routed(&p, Some(&current_routed)) {
+    if !manual_generation_current_for_host(&p, &state.host) {
         tracing::debug!(
             "rotation scheduler: {id} was manually rotated since this rotation was planned; rotation dropped"
         );
@@ -4684,7 +4801,7 @@ async fn execute_plan(app: &AppHandle, p: PlannedRotation, clone_photos: bool) -
     // note is for this monitor, its routed source, or a sibling. (The
     // brief stale show itself cannot be unwound from here; the retry /
     // manual state immediately replaces it.)
-    if !failed && !manual_generation_current_routed(&p, Some(&state.host.routed_entry_id(id))) {
+    if !failed && !manual_generation_current_for_host(&p, &state.host) {
         tracing::debug!(
             "rotation scheduler: manual rotation superseded {id}'s rotation while it was installing; reported revision-dropped for replan"
         );
@@ -7023,6 +7140,59 @@ mod tests {
     }
 
     #[test]
+    fn late_joining_routed_sibling_generation_supersedes_a_stamped_plan() {
+        let _guard = MANUAL_NOTES_TEST_LOCK.lock();
+        let _ = take_manual_notes();
+        // Snapshot group is {plan monitor, span source}; the sibling is
+        // absent from the stamped generations.
+        let mut plan = photo_plan("LATE6-PLAN");
+        let (gen, global) = manual_generations_for("LATE6-PLAN");
+        plan.manual_generation = gen;
+        plan.manual_global_generation = global;
+        plan.manual_routed_generations = vec![
+            ("LATE6-PLAN".to_string(), gen),
+            (
+                "LATE6-SRC".to_string(),
+                manual_generations_for("LATE6-SRC").0,
+            ),
+        ];
+        let host = crate::host::WallpaperHost::new();
+        host.set_span_source(Some("LATE6-SRC".into()));
+        assert!(
+            manual_generation_current_for_host(&plan, &host),
+            "no late joiner yet: stamped group still current"
+        );
+        // The sibling joins the routed group after the snapshot and a
+        // manual action bumps its generation: it is absent from the
+        // stamped set, so only the current-group recheck can see it.
+        host.set_runtime(
+            "LATE6-SIB",
+            crate::host::ActiveRuntime::Webview {
+                kind: crate::host::WebviewKind::Web,
+                label: "LATE6-SIB".into(),
+                preview_path: None,
+            },
+            crate::models::UniversalAdjustments::default(),
+            false,
+        );
+        note_manual_rotation(Some("LATE6-SIB"), false);
+        assert!(
+            !manual_generation_current_for_host(&plan, &host),
+            "a late-joining sibling's manual bump supersedes through the \
+             shared routed entry"
+        );
+        // A current-group member that never bumped (generation still the
+        // `0` sentinel) does not supersede on its own.
+        let never_bumped = vec!["LATE6-PLAN".to_string(), "LATE6-SRC".to_string()];
+        assert!(manual_generation_current_routed_group(
+            &plan,
+            Some("LATE6-PLAN"),
+            &never_bumped,
+        ));
+        let _ = take_manual_notes();
+    }
+
+    #[test]
     fn playlist_revision_stamps_item_plans_and_invalidate_stales_them() {
         // Serializes against the other revision test: both bump the global
         // playlist revision, which would stale the other's fresh plans.
@@ -7465,6 +7635,58 @@ mod tests {
             "fires on unpause instead of waiting until t0+60"
         );
         assert!(s.plan(secs(t0, 33), &monitors, 0, false).is_empty());
+    }
+
+    #[test]
+    fn pause_superseded_launch_sole_workshop_item_is_shown_on_wake() {
+        let _guard = MANUAL_NOTES_TEST_LOCK.lock();
+        let t0 = Instant::now();
+        let single = playlist(PlaylistMode::Mixed, vec![ws("only")]);
+        let mut monitors = vec![playlist_tick("A", &single)];
+        let mut s = RotationScheduler::new(0);
+        let launch = s.plan(t0, &monitors, 0, false);
+        assert_eq!(
+            summary(&launch),
+            vec![(
+                "A".into(),
+                RotationTrigger::AppLaunch,
+                RotationAction::ShowPlaylistItem {
+                    playlist_id: "p1".into(),
+                    index: 0,
+                    item: ws("only"),
+                }
+            )]
+        );
+
+        // Paused between launch emission and execution: the sole item's
+        // show never reached the display. The discard re-marks the wake,
+        // but the wake's `rotation_action` sees an unchanged Workshop item
+        // and returns `None` — consuming the wake there lost the item.
+        note_outcome(&mut s, launch[0].clone(), PLAN_PAUSE_SUPERSEDED, t0, true);
+        monitors[0].renderable = false;
+        assert!(
+            s.plan(secs(t0, 1), &monitors, 0, false).is_empty(),
+            "still paused: wake and unshown mark preserved"
+        );
+        monitors[0].renderable = true;
+        let plans = s.plan(secs(t0, 2), &monitors, 0, false);
+        assert_eq!(
+            summary(&plans),
+            vec![(
+                "A".into(),
+                RotationTrigger::DisplayWake,
+                RotationAction::ShowPlaylistItem {
+                    playlist_id: "p1".into(),
+                    index: 0,
+                    item: ws("only"),
+                }
+            )],
+            "the wake re-emits the not-yet-shown sole item instead of \
+             swallowing it as unchanged"
+        );
+        // Once shown, the unchanged sole Workshop item rotates to nothing.
+        assert!(s.plan(secs(t0, 3), &monitors, 0, false).is_empty());
+        assert!(s.plan(secs(t0, 62), &monitors, 0, false).is_empty());
     }
 
     #[test]

@@ -588,6 +588,7 @@ export const DetailsDrawer: React.FC<{
           <PropertyInspector key={`properties:${selected.wallpaperId}`} active={active} wallpaperId={selected.wallpaperId}
             project={selected.projectJson} installDir={selected.installDir} values={selected.userProperties} adjustments={selected.adjustments}
             onWriteError={(error) => void recoverFromWriteError(error, selected.wallpaperId)}
+            onDialogError={(error) => toast.error(error, 'Could not open file picker')}
             onPropertyChange={(k, v) => setLocalWallpaperProperty(selected.wallpaperId, k, v)}
             onAdjustmentChange={(next) => setLocalWallpaperAdjustments(selected.wallpaperId, next)} />
           <div className="inspector-danger">

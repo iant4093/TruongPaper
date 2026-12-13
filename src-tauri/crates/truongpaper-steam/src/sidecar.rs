@@ -1096,6 +1096,68 @@ fn windows_cim_csv() -> Option<String> {
     }
 }
 
+/// Runs a command to completion bounded by the shared kill `deadline`:
+/// polls `try_wait` instead of an unbounded `status()` wait, and on
+/// timeout kills the child best-effort (then reaps with a short bounded
+/// poll) and returns `TimedOut`. A hung `taskkill` must not wedge the
+/// blocking kill past its budget — the caller checks the deadline
+/// before spawning, but only a bounded wait keeps the whole tree kill
+/// inside it. Compiled on every platform (dead off-Windows) so the
+/// timeout logic is testable with a stand-in program.
+#[allow(dead_code)]
+fn run_bounded_command(
+    program: &str,
+    args: &[&str],
+    deadline: Instant,
+) -> std::io::Result<std::process::ExitStatus> {
+    if Instant::now() >= deadline {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "kill budget deadline exceeded before spawn",
+        ));
+    }
+    let mut child = std::process::Command::new(program).args(args).spawn()?;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    // Bounded reap: a killed child exits promptly; never
+                    // let the reap itself hang past a short grace.
+                    let reap_deadline = Instant::now() + Duration::from_millis(500);
+                    loop {
+                        match child.try_wait() {
+                            Ok(Some(_)) => break,
+                            Ok(None) if Instant::now() < reap_deadline => {
+                                std::thread::sleep(Duration::from_millis(10));
+                            }
+                            _ => break,
+                        }
+                    }
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "command exceeded kill budget deadline; child killed",
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// `taskkill` bounded by the shared kill deadline (see
+/// [`run_bounded_command`]): every taskkill wait in the Windows tree
+/// kill goes through here so no single invocation can hang unbounded.
+#[cfg(windows)]
+fn run_taskkill_bounded(
+    args: &[&str],
+    deadline: Instant,
+) -> std::io::Result<std::process::ExitStatus> {
+    run_bounded_command("taskkill", args, deadline)
+}
+
 /// One fresh CIM process listing as `(pid, parent, creation 'o'-format)` rows.
 #[cfg(windows)]
 fn windows_process_rows() -> Vec<(u32, u32, String)> {
@@ -1962,6 +2024,28 @@ fn kill_process_group(
                         !stamp.is_empty() && fresh_stamps.get(&t).map(|s| s.as_str()) == Some(stamp)
                     })
             });
+            // Recycled-root evidence from THIS entry listing: the root
+            // pid was PRESENT but carries a different creation stamp
+            // than the spawn stamp — positively proving the pid had
+            // already been recycled to an unrelated process before the
+            // kill started. The post-kill root-absent proof below must
+            // NOT be trusted in that case: if the recycled owner exits
+            // before the post-kill listing, its children (parent == the
+            // old root pid, created at/after the recycled stamp — hence
+            // also at/after the spawn stamp, so they pass the
+            // creation-bound and per-pid stamp re-verification checks)
+            // are indistinguishable in CIM from the dead leader's
+            // orphans, and taskkilling them would kill an unrelated
+            // tree. Only the pre-reap accumulated descendants (already
+            // stamp-verified above) remain trustworthy then.
+            let recycled_root_stamp: Option<String> =
+                match (target, leader_stamp.filter(|s| !s.is_empty())) {
+                    (Some(t), Some(spawn_stamp)) => fresh_stamps
+                        .get(&t)
+                        .filter(|created| !created.is_empty() && created.as_str() != spawn_stamp)
+                        .cloned(),
+                    _ => None,
+                };
             if fresh_stamps.is_empty() {
                 tracing::warn!("sidecar Windows tree kill skipped: empty CIM listing (unverified)");
             } else {
@@ -2013,9 +2097,8 @@ fn kill_process_group(
                     );
                     break;
                 }
-                if let Err(err) = std::process::Command::new("taskkill")
-                    .args(["/PID", &descendant.to_string(), "/F"])
-                    .status()
+                if let Err(err) =
+                    run_taskkill_bounded(&["/PID", &descendant.to_string(), "/F"], deadline)
                 {
                     tracing::warn!("could not run taskkill for sidecar descendant: {err}");
                 }
@@ -2037,10 +2120,10 @@ fn kill_process_group(
                             "sidecar tree kill exceeded its budget; skipping root taskkill /T"
                         );
                     } else {
-                        match std::process::Command::new("taskkill")
-                            .args(["/PID", &target.to_string(), "/T", "/F"])
-                            .status()
-                        {
+                        match run_taskkill_bounded(
+                            &["/PID", &target.to_string(), "/T", "/F"],
+                            deadline,
+                        ) {
                             Ok(status) if status.success() => {}
                             Ok(status) => {
                                 tracing::warn!("sidecar taskkill exited with {status}");
@@ -2071,10 +2154,7 @@ fn kill_process_group(
                             "sidecar tree kill exceeded its budget; skipping single-pid leader taskkill for {target}"
                         );
                     } else {
-                        match std::process::Command::new("taskkill")
-                            .args(["/PID", &target.to_string(), "/F"])
-                            .status()
-                        {
+                        match run_taskkill_bounded(&["/PID", &target.to_string(), "/F"], deadline) {
                             Ok(status) if status.success() => {}
                             Ok(status) => {
                                 tracing::warn!(
@@ -2124,8 +2204,20 @@ fn kill_process_group(
                         // gone entirely; a recycled pid would be present as
                         // the new process) — the entry-time requirement is
                         // dropped when the absent proof comes from the same
-                        // listing the candidates are taken from.
-                        if (root_present_match && root_trusted) || root_absent_proof {
+                        // listing the candidates are taken from. EXCEPT:
+                        // when the entry-time `fresh_stamps` listing
+                        // positively showed the root pid present with a
+                        // MISMATCHED stamp (`recycled_root_stamp`), the
+                        // pid had already recycled before this kill, so a
+                        // root absent NOW may simply be the recycled owner
+                        // exiting — its children (parent == root pid,
+                        // created at/after the spawn stamp) would pass
+                        // every check below and be taskkilled as if they
+                        // were the leader's orphans. Root-absent is then
+                        // no proof at all: no post-kill candidates merge.
+                        if (root_present_match && root_trusted)
+                            || (root_absent_proof && recycled_root_stamp.is_none())
+                        {
                             windows_descendants_from_rows(t, &rows, Some(stamp))
                         } else {
                             Vec::new()
@@ -2163,9 +2255,8 @@ fn kill_process_group(
                     );
                     break;
                 }
-                if let Err(err) = std::process::Command::new("taskkill")
-                    .args(["/PID", &descendant.to_string(), "/F"])
-                    .status()
+                if let Err(err) =
+                    run_taskkill_bounded(&["/PID", &descendant.to_string(), "/F"], deadline)
                 {
                     tracing::warn!("could not run taskkill for sidecar descendant: {err}");
                 }
@@ -3038,6 +3129,30 @@ pub async fn run_depot_downloader_sidecar(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_command_times_out_and_kills_child() {
+        // A child that outlives the deadline is killed best-effort and
+        // reported TimedOut promptly (never an unbounded wait) — the
+        // taskkill hang guard.
+        let started = Instant::now();
+        let err = run_bounded_command("sleep", &["5"], started + Duration::from_millis(50))
+            .expect_err("sleep past the deadline must time out");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "timeout took {:?}",
+            started.elapsed()
+        );
+        // A fast command still succeeds within the deadline.
+        let ok = run_bounded_command("true", &[], Instant::now() + Duration::from_secs(5))
+            .expect("true must succeed");
+        assert!(ok.success());
+        // An already-passed deadline spawns nothing.
+        let err = run_bounded_command("true", &[], Instant::now()).expect_err("past deadline");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+    }
 
     fn sink() -> Mutex<Option<tokio::io::Sink>> {
         Mutex::new(Some(tokio::io::sink()))

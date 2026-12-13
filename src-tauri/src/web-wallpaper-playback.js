@@ -211,6 +211,16 @@
         // drain has named this element yet.
         lastObserverDrainGen: -1,
         lastObserverDrainSyncEpisode: -1,
+        // Play-time `<source>` snapshot (round-33, item 2): the direct
+        // `<source>` children present when the CURRENT intent was
+        // recorded by the wrapped `play()` (`lastPlayGen` == that
+        // recording's generation), or null when the current recording
+        // did not capture one. A pure-append leg for a node in this
+        // snapshot was appended BEFORE that play, so the play is
+        // post-append intent the stale budget spares — covering the
+        // never-drained element the drain baseline cannot reach.
+        lastPlayGen: -1,
+        lastPlaySources: null,
       };
       mediaIntentStates.set(element, state);
     }
@@ -222,8 +232,54 @@
     } catch {}
     try { Promise.resolve().then(fn); } catch {}
   }
-  function recordDeferredPlay(element) {
-    mediaIntentState(element).gen += 1;
+  // Direct `<source>` children of a media element right now, for the
+  // play-time snapshot above: the child list plus the 'source' query,
+  // filtered to direct parentage wherever the node exposes a parent
+  // (a parentless fake node found via the child list still counts).
+  function collectPlaySourceNodes(element) {
+    const nodes = new Set();
+    const consider = (node) => {
+      try {
+        if (!node || (typeof node !== 'object' && typeof node !== 'function')) return;
+        const isSource = (typeof HTMLSourceElement !== 'undefined' && node instanceof HTMLSourceElement)
+          || node.tagName === 'SOURCE' || node.localName === 'source' || node.nodeName === 'SOURCE';
+        if (!isSource) return;
+        let parent = null;
+        try { parent = node.parentNode ?? node.parentElement ?? null; } catch {}
+        if (parent && parent !== element) return;
+        nodes.add(node);
+      } catch {}
+    };
+    try {
+      const kids = element.children ?? element.childNodes;
+      if (kids) for (const kid of kids) consider(kid);
+    } catch {}
+    try {
+      const found = element.querySelectorAll?.('source');
+      if (found) for (const node of found) consider(node);
+    } catch {}
+    return nodes;
+  }
+  // `captureSources` (round-33, item 2): only the wrapped `play()`
+  // deferred branch captures the play-time `<source>` snapshot; every
+  // other recording (reattach, host pause) clears it, so the
+  // fingerprint spare can never fire for intent recorded without a
+  // play (the drain baseline remains the fallback for those).
+  function recordDeferredPlay(element, captureSources = false) {
+    const state = mediaIntentState(element);
+    state.gen += 1;
+    if (captureSources) {
+      try {
+        state.lastPlaySources = collectPlaySourceNodes(element);
+        state.lastPlayGen = state.gen;
+      } catch {
+        state.lastPlaySources = null;
+        state.lastPlayGen = -1;
+      }
+    } else {
+      state.lastPlaySources = null;
+      state.lastPlayGen = -1;
+    }
     playingMedia.add(element);
   }
   function clearDeferredPlay(element) {
@@ -296,8 +352,11 @@
   // post-append). A legit pre-append intent recorded before the last
   // drain has `gen == lastObserverDrainGen` and is cleared as before;
   // an element no drain has named yet (`-1`) keeps the pre-round-32
-  // detection-generation behavior. Existing intent states only — a
-  // drain must not mint state (and a baseline) for never-played media.
+  // detection-generation behavior from THIS spare — round-33 item 2
+  // adds the play-time fingerprint spare for that case (a wrapped
+  // `play()` that already saw the appended node as a child). Existing
+  // intent states only — a drain must not mint state (and a baseline)
+  // for never-played media.
   function noteObserverDrain(records) {
     try {
       for (const record of records ?? []) {
@@ -319,31 +378,34 @@
   function processSourceResetRecords(records, detectionGens) {
     if (typeof HTMLSourceElement === 'undefined') return;
     for (const record of records ?? []) {
-      if (record && (typeof record === 'object' || typeof record === 'function')) {
-        if (sourceResetProcessedRecords.has(record)) continue;
-        sourceResetProcessedRecords.add(record);
-      }
-      if (!(record.target instanceof HTMLMediaElement)) continue;
-      // Added-node legs may take the pure-append stale budget
-      // (round-32, item 2); removal legs never do — a removal
-      // discards the intent keyed at detection, as before.
-      for (const node of record.addedNodes ?? []) {
-        if (node instanceof HTMLSourceElement) {
-          scheduleAsyncResetClear(record.target, true, detectionGens?.get(record.target), true);
-          // Map-form resets on this (possibly newly inserted) source
-          // child must clear its parent media too (see wrapSourceAttrMap).
-          wrapSourceAttrMap(node, record.target);
+      const trackable = record && (typeof record === 'object' || typeof record === 'function');
+      if (trackable && sourceResetProcessedRecords.has(record)) continue;
+      if (record.target instanceof HTMLMediaElement) {
+        // Added-node legs may take the pure-append stale budget
+        // (round-32, item 2); removal legs never do — a removal
+        // discards the intent keyed at detection, as before.
+        for (const node of record.addedNodes ?? []) {
+          if (node instanceof HTMLSourceElement) {
+            scheduleAsyncResetClear(record.target, true, detectionGens?.get(record.target), true, node);
+            // Map-form resets on this (possibly newly inserted) source
+            // child must clear its parent media too (see wrapSourceAttrMap).
+            wrapSourceAttrMap(node, record.target);
+          }
+        }
+        for (const node of record.removedNodes ?? []) {
+          if (node instanceof HTMLSourceElement) {
+            scheduleAsyncResetClear(record.target, true, detectionGens?.get(record.target), false);
+            wrapSourceAttrMap(node, record.target);
+          }
         }
       }
-      for (const node of record.removedNodes ?? []) {
-        if (node instanceof HTMLSourceElement) {
-          scheduleAsyncResetClear(record.target, true, detectionGens?.get(record.target), false);
-          wrapSourceAttrMap(node, record.target);
-        }
-      }
+      // Mark AFTER the legs complete (round-33, item 7): a leg that
+      // throws midway leaves the record unmarked, so a drain retry
+      // reprocesses it instead of skipping a half-run reset forever.
+      if (trackable) sourceResetProcessedRecords.add(record);
     }
   }
-  function scheduleAsyncResetClear(element, observerDetected, detectionGen, staleBudgetSpare) {
+  function scheduleAsyncResetClear(element, observerDetected, detectionGen, staleBudgetSpare, appendedSourceNode) {
     if (!element) return;
     const state = mediaIntentState(element);
     // Episode captured at detection time (this call runs in the
@@ -399,6 +461,24 @@
           && state.lastObserverDrainGen >= 0
           && state.gen > state.lastObserverDrainGen
           && state.syncResetEpisode === state.lastObserverDrainSyncEpisode) return;
+      // Play-time fingerprint spare (round-33, item 2): the current
+      // intent was recorded by a wrapped `play()` that already saw
+      // THIS appended source as a child, so the play is post-append
+      // even when no drain baseline exists yet (`lastObserverDrainGen`
+      // -1: the baseline check above cannot spare the first-ever
+      // append+play). A play recorded before the append cannot have
+      // the node in its snapshot. Cancel a pending clear an earlier
+      // leg of this batch keyed on the same generation: the spare
+      // decision covers the intent, whichever leg scheduled it.
+      if (staleBudgetSpare && appendedSourceNode
+          && state.lastPlayGen === state.gen
+          && state.lastPlaySources?.has(appendedSourceNode)) {
+        if (state.pending && state.pending.gen === state.gen) {
+          state.pending = null;
+          pendingAsyncResetMedia.delete(element);
+        }
+        return;
+      }
     } else if (liveEpisode) {
       // Dedupe by element+episode: only the first async leg of this
       // reset acts (spare or schedule the single clear below);
@@ -1409,9 +1489,11 @@
       // Deferred page-intent play: track the element first so its
       // resource resets (`emptied` from load/src/srcObject/attribute
       // changes, wired in `trackMedia`) clear this intent instead of
-      // the thaw replaying the new resource.
+      // the thaw replaying the new resource. Captures the play-time
+      // `<source>` snapshot (round-33, item 2) so a pure append that
+      // preceded this play is spared by its observer leg.
       trackMedia(this);
-      recordDeferredPlay(this);
+      recordDeferredPlay(this, true);
       return Promise.resolve();
     }
     trackMedia(this);
@@ -2708,21 +2790,33 @@
       // withdrawn by a reset while detached too.
       const detectionGens = observerDetectionGens(records);
       try { processSourceResetRecords(records, detectionGens); } catch {}
-      pruneDisconnectedShadowRoots();
-      try { pruneDetachedMedia(); } catch {}
-      // The media element itself removed (or inside a removed subtree):
-      // drop it from the resume/volume sets so the thaw cannot replay a
-      // detached ghost element.
+      // Per-record drop -> restore, interleaved in record order like
+      // the prune drain's `drainRecords` (round-33, items 1+8): the
+      // media element itself removed (or inside a removed subtree)
+      // drops from the resume/volume sets so the thaw cannot replay a
+      // detached ghost, and media reinserted in the same record
+      // restores the intent that removal parked. Interleaving (not
+      // all-drops-then-all-restores) keeps a stale earlier insertion
+      // record from unparking the park a LATER removal record in this
+      // batch creates — the final removal must be the last word
+      // (it re-parks was-playing), exactly as in the drain.
       for (const record of records) {
         try { dropRemovedMediaNodes(record.removedNodes); } catch {}
-      }
-      // Media reinserted in this batch (moved while paused): restore the
-      // resume intent parked by the removal leg above. Runs after the
-      // removal/source legs so a same-batch move nets out to tracked +
-      // deferred instead of a lost intent or a detached ghost.
-      for (const record of records) {
         try { restoreDetachedMediaNodes(record.addedNodes); } catch {}
       }
+      // Shadow-root prune AFTER the batch's source + drop/restore legs
+      // (round-33, item 1): the prune drains records queued behind
+      // this batch and ends in the `pruneDetachedMedia` backstop,
+      // whose reattach/prune legs must not run before this batch's
+      // own drop/restore — a backstop reattach could play (or park)
+      // on pre-batch state that a removal in this batch is about to
+      // supersede, and the batch's restore would then unpark a park
+      // the backstop just created. Source legs already ran first, so
+      // a drain/backstop reattach flushed by THIS prune still lands
+      // its pending `<source>`-reset clear before any play. The
+      // prune's trailing backstop (`pruneDetachedMedia` inside it)
+      // replaces the explicit call that used to sit here.
+      pruneDisconnectedShadowRoots();
       const batchQueued = new Set();
       const batchSeen = new Set();
       for (const record of records) {

@@ -151,6 +151,13 @@ mod imp {
         *LAST_PRIMARY_MONITORS.lock() = Some((std::time::Instant::now(), primary));
     }
 
+    /// Drops the TTL-cached primary snapshot so the next resolution
+    /// re-enumerates (through the shared cached monitor list, which the
+    /// desktop host invalidates on a monitors-changed notification).
+    fn invalidate_primary_snapshot() {
+        *LAST_PRIMARY_MONITORS.lock() = None;
+    }
+
     /// The current primary display's id, if one is enumerated. Within the
     /// snapshot TTL this is a map-lookup-grade cache hit; only on expiry does
     /// it re-resolve, through the shared cached monitor list rather than a
@@ -743,6 +750,17 @@ mod imp {
     /// unchanged primary is a no-op (the refresh also records the identity,
     /// so a change already driven by an apply/refresh does not re-fire).
     pub fn topology_changed(app: &AppHandle) {
+        // This entry point is the `monitors://changed` listener's handler
+        // (and the render loop's per-pass poll): invalidate the TTL
+        // snapshot first, or a primary redesignation landing inside the
+        // TTL window resolves to the stale cached identity, compares
+        // equal in `note_primary`, and never re-drives the accent from
+        // the new primary. Re-resolution goes through the shared cached
+        // monitor list (invalidated by the desktop host on the same
+        // notification), so this stays a cache lookup, not a fresh OS
+        // enumeration. Idle render passes skip this call entirely, so
+        // the event-driven call is what makes the invalidation timely.
+        invalidate_primary_snapshot();
         if note_primary(current_primary_id(app)) {
             refresh(app);
         }

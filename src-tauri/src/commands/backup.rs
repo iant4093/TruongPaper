@@ -294,6 +294,19 @@ pub(crate) fn apply_pending_wallpaper_customizations_with_sources(
         }
         pending.monitor_sources.remove(&monitor_id);
         changed = true;
+        // Idempotent retry: a previous pass may have persisted this
+        // source (`set_monitor_source`, below) and then failed to save
+        // the pending record, so on retry the persisted source already
+        // *is* the entry's source while the pending record (still
+        // present, just removed above) carried it here again. That is
+        // materialized, not superseded: report it for live-apply
+        // instead of dropping it against the import-time snapshot,
+        // which the persisted source no longer matches.
+        if sources_before.get(&monitor_id) == Some(&entry.source) {
+            materialized_sources.push((monitor_id.clone(), entry.source.clone()));
+            applied += 1;
+            continue;
+        }
         // Superseded check against the import-time snapshot: only apply
         // while the monitor still shows exactly what it showed then.
         if sources_before.get(&monitor_id) != entry.expected_current.as_ref() {
@@ -2744,6 +2757,50 @@ mod tests {
             Some(&WallpaperSource::PhotoApi),
             "superseded deferred source must not overwrite the newer choice"
         );
+    }
+
+    #[test]
+    fn reapply_treats_an_already_persisted_source_as_materialized_on_retry() {
+        // A previous reapply pass persisted the deferred source but its
+        // pending-record save failed, so the retry finds the persisted
+        // source already equal to the entry's source (and the pending
+        // record still present). That must materialize idempotently for
+        // live-apply, not drop as superseded against the import-time
+        // snapshot.
+        let dst = test_db();
+        let mut b = parse_backup(r#"{"format":"truongpaper-backup","version":1}"#).unwrap();
+        b.monitor_sources.insert(
+            "M1".into(),
+            WallpaperSource::Workshop {
+                wallpaper_id: "workshop:9".into(),
+            },
+        );
+        apply_backup(&dst, &b).unwrap();
+        // Simulate the interrupted previous pass: source persisted, the
+        // pending record survives (its save never landed).
+        db::set_monitor_source(
+            &dst,
+            "M1",
+            &WallpaperSource::Workshop {
+                wallpaper_id: "workshop:9".into(),
+            },
+        )
+        .unwrap();
+        add_wallpaper(&dst, "workshop:9", Some("9"));
+        let (_applied, materialized) =
+            apply_pending_wallpaper_customizations_with_sources(&dst).unwrap();
+        assert_eq!(
+            materialized,
+            vec![(
+                "M1".to_string(),
+                WallpaperSource::Workshop {
+                    wallpaper_id: "workshop:9".into()
+                }
+            )],
+            "retry must report the already-persisted source as materialized"
+        );
+        // And the pending record is consumed: a further pass is a no-op.
+        assert_eq!(apply_pending_wallpaper_customizations(&dst).unwrap(), 0);
     }
 
     #[test]

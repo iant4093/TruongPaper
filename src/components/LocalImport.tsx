@@ -348,6 +348,17 @@ export const LocalImport: React.FC<{
     };
     const pointerCancel = (event: Event) => {
       const pid = typeof (event as PointerEvent).pointerId === 'number' ? (event as PointerEvent).pointerId : null;
+      // Untracked cancel (no press recorded — e.g. the menu just opened by
+      // keyboard and a stray/foreign pointercancel arrives): there is no
+      // press to cancel, so it must not close the just-opened menu. A
+      // tracked press always leaves a trace (pointer id and/or the pressed
+      // item/inside element — engines/test doubles that drop pointerId
+      // still record the item), so "untracked" is all of them empty.
+      const noTrackedPress = pressedPointerIdRef.current === null
+        && pressedItemRef.current === null
+        && pressedInsideRef.current === null
+        && !menuItemPressRef.current;
+      if (noTrackedPress) return;
       if (pressedPointerIdRef.current !== null && pid !== null && pid !== pressedPointerIdRef.current) return;
       clearItemPress();
       setChoosing(false);

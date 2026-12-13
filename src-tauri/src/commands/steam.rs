@@ -2408,8 +2408,16 @@ async fn bootstrap_core_assets_if_needed(session: Arc<SteamSession>, root: PathB
     // trust the marker immediately instead of re-scanning file
     // completeness (and re-running the bootstrap whenever the
     // completeness heuristic — nonzero-byte sampling — disagrees).
-    // Only mark when the assets actually verify complete.
-    if core_assets_bootstrapped(&root) {
+    // Only mark when the assets actually verify complete. The
+    // completeness check scans the assets tree, so it runs on a
+    // blocking worker like `core_assets_needed`'s — never inline on
+    // this async task.
+    let root_for_check = root.clone();
+    let verified_complete =
+        tokio::task::spawn_blocking(move || core_assets_bootstrapped(&root_for_check))
+            .await
+            .unwrap_or(false);
+    if verified_complete {
         if let Err(err) = mark_core_assets_bootstrapped(&root) {
             tracing::warn!("core assets bootstrap finished but its completion marker could not be written: {err}");
         }
@@ -2844,59 +2852,31 @@ pub async fn steam_download_workshop_item(
             // (first install) may put monitors back on this wallpaper.
             let mut rollback_verified = true;
             if rollback_if_cancelled(&installed) {
-                let (rollback_dir, rollback_backup) = (out_dir.clone(), backup_dir.clone());
-                let (had_backup, target_left, backup_left) =
-                    tokio::task::spawn_blocking(move || {
-                        // Explicit backup tracking, captured before the
-                        // rollback: "both gone" only verifies a first
-                        // install (no backup ever existed); with a backup
-                        // it means the previous copy vanished unverified.
-                        let had_backup =
-                            std::fs::symlink_metadata(&rollback_backup).is_ok();
-                        if let Err(err) =
-                            rollback_installed_target(&rollback_dir, &rollback_backup)
-                        {
-                            tracing::warn!("download rollback failed: {err}");
-                        }
-                        (
-                            had_backup,
-                            std::fs::symlink_metadata(&rollback_dir).is_ok(),
-                            std::fs::symlink_metadata(&rollback_backup).is_ok(),
-                        )
-                    })
-                    .await
-                    .unwrap_or((true, true, true));
-                rollback_verified = if had_backup {
-                    target_left && !backup_left
-                } else {
-                    !target_left && !backup_left
-                };
-                if !target_left && !backup_left {
-                    // The commit already upserted this item's row and cleared
-                    // its pending-delete tombstone; with both folders gone
-                    // (first install, rollback removed the new copy) that
-                    // row would orphan onto a missing folder and a later
-                    // rediscovery of any leftover would resurrect unchecked.
-                    // Undo both: delete the row and re-assert the tombstone
-                    // (the sweep clears it once the folder is confirmed
-                    // gone, and a legit re-download clears it again at its
-                    // commit). When a backup remains, recovery can still
-                    // restore the previous copy, so neither is undone.
-                    let conn = state.db.lock();
-                    if let Err(err) = db::delete_wallpaper(&conn, &wallpaper_id) {
-                        tracing::warn!(
-                            "cancelled download for {workshop_id} rolled back but its \
-                             synced row could not be removed: {err}"
-                        );
-                    }
-                    if let Err(err) =
-                        db::add_pending_delete_dir(&conn, &out_dir.to_string_lossy())
-                    {
-                        tracing::warn!(
-                            "cancelled download for {workshop_id} rolled back but its \
-                             pending-delete record could not be restored: {err}"
-                        );
-                    }
+                // Retrying verified rollback, like the earlier cancel
+                // checkpoint above: a single-shot rollback attempt left
+                // a momentarily locked folder in place while the
+                // monitors were reapplied onto the cancelled copy.
+                rollback_verified = rollback_and_verify(&out_dir, &backup_dir).await;
+                // The commit already upserted this item's row and cleared
+                // its pending-delete tombstone; if the rollback removed
+                // a first-installed folder entirely (both gone), undo
+                // both so the row cannot orphan onto a missing folder
+                // (the helper rechecks that state itself and no-ops
+                // whenever a copy remains for recovery).
+                undo_commit_if_first_install_rolled_back(
+                    &state,
+                    &wallpaper_id,
+                    &workshop_id,
+                    &out_dir,
+                    &backup_dir,
+                )
+                .await;
+                if !rollback_verified {
+                    tracing::warn!(
+                        "download for {workshop_id} was cancelled and rolling back its \
+                         swap could not be verified; leaving the released monitors \
+                         on photos instead of reapplying onto the wrong folder"
+                    );
                 }
             } else if installed.is_err() && existed {
                 // Failed install (same treatment as the earlier cancel

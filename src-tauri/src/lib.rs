@@ -77,7 +77,11 @@ fn data_dir(
         return Ok((roaming, None));
     }
     let local = app.path().app_local_data_dir()?;
-    Ok(data_dir::choose_and_migrate(&roaming, &local, DB_FILE_NAME))
+    Ok(data_dir::choose_and_migrate_checked(
+        &roaming,
+        &local,
+        DB_FILE_NAME,
+    )?)
 }
 
 /// Argument the login item starts TruongPaper with: wallpapers start, Studio stays hidden.

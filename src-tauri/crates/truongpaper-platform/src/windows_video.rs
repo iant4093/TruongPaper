@@ -785,6 +785,18 @@ impl Engine {
                 // SAFETY: engine recreation on its own thread.
                 match unsafe { self.recreate_after_resource_lost(path) } {
                     Ok(()) => {
+                        // Drain events the DEAD engine queued behind the
+                        // RESOURCELOST that stopped the drain above
+                        // (round-33, item 12): recreation succeeded, so
+                        // clearing `resource_lost_pending` now would let
+                        // the next tick process those stale events as if
+                        // the fresh engine had produced them — a queued
+                        // ERROR would false-`Failed` the new engine.
+                        // Events the fresh engine raises from here on
+                        // stay queued and process normally. A queued
+                        // RESOURCELOST is likewise stale (the device was
+                        // just recreated); a fresh one re-queues.
+                        while events.try_recv().is_ok() {}
                         resource_lost_pending = false;
                         resource_lost_attempts = 0;
                         resource_lost_retry_at = None;

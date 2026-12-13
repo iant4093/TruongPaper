@@ -432,7 +432,7 @@ globalThis.__WEColor = {
     // Captured String.prototype methods: the BigInt pre-checks measure and
     // trim digit strings through these references, never through a method a
     // script replaced on String.prototype after bootstrap.
-    const __strProtoTrim = String.prototype.trim, __strProtoStartsWith = String.prototype.startsWith, __strProtoSlice = String.prototype.slice, __strProtoValueOf = String.prototype.valueOf;
+    const __strProtoTrim = String.prototype.trim, __strProtoStartsWith = String.prototype.startsWith, __strProtoSlice = String.prototype.slice;
     const __symToPrimitive = Symbol.toPrimitive;
     const __arrIsArray = Array.isArray;
     const __fnCall = Function.prototype.call, __fnApply = Function.prototype.apply;
@@ -847,14 +847,23 @@ globalThis.__WEColor = {
     }
     {
         const __ArrayBufferCtor = globalThis.ArrayBuffer;
-        if (__ArrayBufferCtor && __ArrayBufferCtor.prototype && typeof __ArrayBufferCtor.prototype.transfer === 'function') {
-            const origTransfer = __ArrayBufferCtor.prototype.transfer;
-            const wrappedTransfer = function (...args) {
+        if (__ArrayBufferCtor && __ArrayBufferCtor.prototype) {
+            // Both detach paths are attributed at transfer time
+            // (round-33: `transferToFixedLength` detaches exactly like
+            // `transfer`; leaving it unwrapped blamed the innocent
+            // obtainer recorded at registerAudioBuffers time instead of
+            // the transferring slot).
+            const wrapTransfer = (origTransfer) => function (...args) {
                 const result = __callVia(origTransfer, this, args);
                 try { if (isAudioBuffer(this)) noteAudioTransfer(this); } catch {}
                 return result;
             };
-            try { __objDefineProperty(__ArrayBufferCtor.prototype, 'transfer', { value: wrappedTransfer, writable: true, configurable: true, enumerable: false }); } catch {}
+            if (typeof __ArrayBufferCtor.prototype.transfer === 'function') {
+                try { __objDefineProperty(__ArrayBufferCtor.prototype, 'transfer', { value: wrapTransfer(__ArrayBufferCtor.prototype.transfer), writable: true, configurable: true, enumerable: false }); } catch {}
+            }
+            if (typeof __ArrayBufferCtor.prototype.transferToFixedLength === 'function') {
+                try { __objDefineProperty(__ArrayBufferCtor.prototype, 'transferToFixedLength', { value: wrapTransfer(__ArrayBufferCtor.prototype.transferToFixedLength), writable: true, configurable: true, enumerable: false }); } catch {}
+            }
         }
     }
     __objDefineProperty(globalThis, '__audioDetachOwner', {
@@ -1933,14 +1942,9 @@ globalThis.__WEColor = {
             }
         }
     };
-    // Captured at prelude time (before any script can replace the bare
-    // globals) for the @@split/@@matchAll species guard below: the
-    // intrinsic Object/RegExp constructors, `Symbol.species`, and a holder
-    // for the wrapper constructor defined further down (assigned there,
-    // before any script runs).
-    const __reObjectCtorCap = Object;
-    const __reOrigCtorCap = RegExp;
-    const __reSymSpeciesCap = Symbol.species;
+    // Holder for the wrapper constructor defined further down
+    // (assigned there, before any script runs), read by the
+    // @@split/@@matchAll species guard below.
     const __reWrapperHolder = { ctor: undefined };
     const __reGuard = (self, subject) => {
         // Descriptor-safe proto-source read via the captured getter:
@@ -2016,26 +2020,33 @@ globalThis.__WEColor = {
         }
         return subj;
     };
-    // Round-32 #2: @@split/@@matchAll on a fake `this` re-read `source`
-    // when native constructs the splitter/matcher via species — long
-    // after `__reGuard` measured the FIRST read above. For a plain-object
-    // fake (`constructor === Object`, no `@@species`) QuickJS falls back
-    // to the intrinsic RegExp constructor there, bypassing the wrapper's
-    // 2048-char cap entirely, so a flipping source getter (small on the
-    // guard read, huge on the species read) fed an unmeasured pattern to
-    // native compile on every call. Returns `[subject, nativeThis]`:
-    // genuine RegExps (stable internal source, already checked by
-    // `__reGuard`) and fakes whose species already resolves to the
-    // wrapper (or a script custom constructor, whose construction is
-    // ordinary interruptible JS) pass through untouched. When species
-    // resolves to the intrinsic RegExp (including the `constructor ===
-    // undefined` default) or to Object, the SECOND source read is
-    // cap/catastrophic-checked here and the wrapper is forced as the
-    // fake's `constructor`, so native species construction — whenever
-    // it re-reads — goes through the wrapped constructor's cap. If the
-    // fake cannot be pinned (frozen/non-configurable), a genuine RegExp
-    // built from the second-read source/flags is substituted as `this`
-    // so native never re-reads the fake at all.
+    // Round-32 #2 + round-33 #2: @@split/@@matchAll on a fake `this`
+    // re-read `constructor`/`source`/`flags` when native constructs
+    // the splitter/matcher via species — long after `__reGuard`
+    // measured the FIRST read above. The round-32 guard resolved
+    // species by reading `constructor` and `@@species` once and only
+    // pinned when that read landed on the intrinsic RegExp/Object:
+    // a flipping constructor getter (wrapper on our read, Object on
+    // the native re-read), a throwing-then-Object constructor getter,
+    // or a flipping @@species getter (wrapper, then undefined ->
+    // intrinsic default) all passed through untouched and fed an
+    // unmeasured pattern to the intrinsic constructor. Returns
+    // `[subject, nativeThis]`; genuine RegExps (stable internal
+    // source, already checked by `__reGuard`) pass through untouched.
+    // Every fake is instead handled with NO constructor/species reads
+    // at all: the second `source`/`flags` reads are measured here
+    // (cap + catastrophic check; a throwing read FAILS CLOSED by
+    // propagating — leaving it to a native re-read is exactly the
+    // bypass), then the wrapper is pinned as the fake's own
+    // `constructor`, so native species construction — whenever it
+    // re-reads — goes through the wrapped constructor's cap. If the
+    // fake cannot be pinned (frozen/non-configurable), a genuine
+    // RegExp built from the measured source/flags is substituted as
+    // `this` so native never re-reads the fake at all. Residual: a
+    // source getter counter-tuned to flip on the native re-read to a
+    // DIFFERENT within-cap catastrophic pattern is bounded by the
+    // wrapped constructor's length cap and the subject cap, not by
+    // the catastrophic check applied to the measured read.
     const __reGuardSpecies = (self, subject) => {
         const subj = __reGuard(self, subject);
         if (self === null || (typeof self !== 'object' && typeof self !== 'function')) return [subj, self];
@@ -2044,44 +2055,23 @@ globalThis.__WEColor = {
         }
         const wrapperCtor = __reWrapperHolder.ctor;
         if (!wrapperCtor) return [subj, self];
-        let ctor;
-        try { ctor = self.constructor; } catch { return [subj, self]; }
-        let effective;
-        if (ctor === undefined) {
-            effective = __reOrigCtorCap;
-        } else {
-            if (ctor === null || (typeof ctor !== 'object' && typeof ctor !== 'function')) return [subj, self];
-            let species;
-            try { species = ctor[__reSymSpeciesCap]; } catch { return [subj, self]; }
-            effective = species === undefined ? ctor : species;
-        }
-        if (effective === wrapperCtor) return [subj, self];
-        if (effective !== __reOrigCtorCap && effective !== __reObjectCtorCap) return [subj, self];
-        let secondSrc;
-        try { secondSrc = __reToStringOnce(self.source); } catch { return [subj, self]; }
-        if (typeof secondSrc !== 'string') return [subj, self];
+        const secondSrc = __reToStringOnce(self.source);
         if (secondSrc.length > MAX_REGEXP_PATTERN_CHARS) throw new RangeError('RegExp pattern too large');
         if (typeof subj === 'string' && subj.length > MAX_REGEXP_INPUT_CHARS) throw new RangeError('RegExp input too large');
         let secondFlags = undefined;
-        let flagsOk = true;
         let sUnicode = false, sIcase = false, sDotAll = false;
-        try {
-            const rawFlags = self.flags;
-            if (rawFlags !== undefined && rawFlags !== null) {
-                secondFlags = __reToStringOnce(rawFlags);
-                if (typeof secondFlags === 'string') {
-                    if (secondFlags.indexOf('u') !== -1 || secondFlags.indexOf('v') !== -1) sUnicode = true;
-                    if (secondFlags.indexOf('i') !== -1) sIcase = true;
-                    if (secondFlags.indexOf('s') !== -1) sDotAll = true;
-                }
-            }
-        } catch { flagsOk = false; }
+        const rawFlags = self.flags;
+        if (rawFlags !== undefined && rawFlags !== null) {
+            secondFlags = __reToStringOnce(rawFlags);
+            if (secondFlags.indexOf('u') !== -1 || secondFlags.indexOf('v') !== -1) sUnicode = true;
+            if (secondFlags.indexOf('i') !== -1) sIcase = true;
+            if (secondFlags.indexOf('s') !== -1) sDotAll = true;
+        }
         __reCheckCatastrophic(secondSrc, sUnicode, sIcase, sDotAll);
         try {
             __objDefineProperty(self, 'constructor', { value: wrapperCtor, writable: true, configurable: true, enumerable: false });
             return [subj, self];
         } catch {}
-        if (!flagsOk) return [subj, self];
         const genuine = __reflectConstruct(wrapperCtor, [secondSrc, secondFlags], wrapperCtor);
         return [subj, genuine];
     };
@@ -2321,15 +2311,20 @@ globalThis.__WEColor = {
             if (digits.length > cap) throw new RangeError('BigInt too large');
         };
         // Coerce an input to the primitive the native parse would use,
-        // measuring BEFORE the parse: String objects yield their primitive
-        // through the captured String.prototype.valueOf (descriptor-safe:
-        // an own `length` shadow cannot spoof it, since valueOf reads the
-        // internal string data); any other object/function goes through
-        // the number-hint ToPrimitive the native BigInt conversion uses
-        // (Symbol.toPrimitive('number'), else valueOf then toString) —
-        // its result string's length is digit-checked here, and the
-        // resulting primitive (never the original object) is what the
-        // native call parses, so a custom toString runs exactly once.
+        // measuring BEFORE the parse: spec number-hint ToPrimitive —
+        // `Symbol.toPrimitive('number')` first (a String object's own
+        // @@toPrimitive shadow is honoured, mirroring the round-32
+        // `__reToStringOnce` fix; the previous unconditional captured
+        // String.prototype.valueOf fast path ran BEFORE @@toPrimitive
+        // and silently measured the internal string instead), then
+        // OrdinaryToPrimitive with the number hint (`valueOf`, then
+        // `toString`; a plain String object reaches its primitive via
+        // String.prototype.valueOf through this ordinary step). The
+        // resulting primitive's digit length is checked here (a spoofed
+        // own `length` shadow cannot lie about a primitive string's
+        // length), and the primitive (never the original object) is
+        // what the native call parses, so a custom conversion runs
+        // exactly once.
         // Non-object inputs pass through untouched (the result post-check
         // enforces the bit cap for bigint/number/boolean forms).
         const __bigintPreMeasure = (v) => {
@@ -2337,15 +2332,6 @@ globalThis.__WEColor = {
             if (tv === 'string') { __bigintCheckDigitString(v); return v; }
             if (v === null || (tv !== 'object' && tv !== 'function')) return v;
             let prim;
-            try { prim = __callVia(__strProtoValueOf, v, []); }
-            catch { prim = undefined; }
-            if (typeof prim === 'string') {
-                // String object: `prim.length` is the descriptor-safe own
-                // length of the internal string data (a spoofed own
-                // `length` accessor/data shadow never gets read).
-                __bigintCheckDigitString(prim);
-                return prim;
-            }
             const exotic = v[__symToPrimitive];
             if (exotic !== undefined && exotic !== null) {
                 if (typeof exotic !== 'function') throw new TypeError('Cannot convert object to primitive value');
@@ -5400,7 +5386,9 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
     // may clear before an interrupt-aborted restore completes) so the
     // Rust raw cleanup after `guarded` can always roll a failed
     // attempt back exactly via `__rollbackRegistration`. Cleared only
-    // by a successful finish or by the rollback itself.
+    // by the Rust-side commit after the guarded call (incl. its
+    // post-call drain) succeeds, or by the rollback itself
+    // (round-33 #6: the JS finishers install before that drain runs).
     let registrationRollback = undefined;
     // Holder/ghost attribution snapshot for registration-failure noting
     // (round-23 slice-79 #1): captured at `__beginRegistration`, diffed
@@ -5676,7 +5664,7 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
     // (purging timers armed by the failed attempt), clears pending
     // state, and clears the failed slot's attribution ghost. A no-op
     // beyond attribution clearing when no snapshot exists (the attempt
-    // never began, or its finish already succeeded and cleared it).
+    // never began, or Rust already committed it after success).
     g.__rollbackRegistration = function (tk, slotKey) {
         if (tk !== __tk) return;
         const rb = registrationRollback;
@@ -5728,6 +5716,18 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
                 else g.__setCurSlot(__tk, undefined);
             } else g.__setCurSlot(__tk, undefined);
         } catch {}
+    };
+    // Rust-side registration commit (round-33 #6): called RAW by the
+    // Rust caller only after the whole guarded registration call —
+    // including `guarded`'s post-call job drain — returned Ok. This
+    // is the ONLY success-path clear of `registrationRollback` (the
+    // JS finishers install first and leave the snapshot alive); on
+    // any guarded Err the snapshot is consumed by
+    // `__rollbackRegistration` instead. Keyed to the slot so a stale
+    // commit can never clear a newer attempt's snapshot.
+    g.__commitRegistration = function (tk, slotKey) {
+        if (tk !== __tk) return;
+        if (registrationRollback && registrationRollback.slotKey === slotKey) registrationRollback = undefined;
     };
     // Shared slot-install step for `__finishRegistration` and the
     // async-init finisher below (round-23 slice-79 #3): builds the
@@ -5806,7 +5806,16 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
             __mapDelete(PENDING_INIT, slotKey);
             pendingRegistration = undefined;
             pendingSlotKey = undefined;
-            registrationRollback = undefined;
+            // Round-33 #6: `registrationRollback` is deliberately NOT
+            // cleared here — the JS install just completed, but the
+            // Rust caller has not yet drained the post-call jobs
+            // (`guarded` converts a drain overrun into Err AFTER this
+            // returns). Clearing now left a zombie install (JS slot
+            // present, Rust registration refused) that a later failed
+            // re-registration would resurrect as its previous slot.
+            // The rollback snapshot stays alive until the Rust-side
+            // `__commitRegistration` clears it on guarded success;
+            // on drain Err the raw `__rollbackRegistration` runs it.
             if (stillPending) {
                 // Attach under this slot's attribution (the install
                 // helper cleared the current slot): the captured
@@ -5923,7 +5932,10 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
             installed = prevRec.installed === true;
             pendingRegistration = undefined;
             pendingSlotKey = undefined;
-            registrationRollback = undefined;
+            // Round-33 #6: `registrationRollback` stays alive past
+            // this install (see `__finishAsyncInit`); Rust clears it
+            // via `__commitRegistration` only once the whole guarded
+            // call — including its post-call job drain — succeeded.
             succeeded = true;
             return strVal;
         } finally {
@@ -6107,7 +6119,7 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         '__getCurSlot', '__getLastSlot', '__getDrainStamp', '__getDrainRunStamp', '__clearDrainRunStamp', '__noteGhostsAfterDrain', '__tpSafeStr',
         '__setHierarchy', '__registerOneLayer', '__layerStateOne', '__layerStatesJson',
         '__setInputState', '__localTimeOfDay', '__beginRegistration',
-        '__peekPendingRegistration', '__clearPendingRegistration', '__rollbackRegistration', '__finishRegistration', '__finishAsyncInit', '__initPendingState',
+        '__peekPendingRegistration', '__clearPendingRegistration', '__rollbackRegistration', '__commitRegistration', '__finishRegistration', '__finishAsyncInit', '__initPendingState',
         '__writeSlotValue', '__updateScriptProps', '__dispatchMediaIdle', '__dispatchMediaOne', '__applyUserPropsHost',
         '__commitCollected', '__discardCollected',
         '__audioDetachOwner', '__clearAudioDetachOwners']);
@@ -6121,7 +6133,7 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         '__getCurSlot', '__getLastSlot', '__getDrainStamp', '__getDrainRunStamp', '__clearDrainRunStamp', '__noteGhostsAfterDrain', '__tpSafeStr',
         '__setHierarchy', '__registerOneLayer', '__layerStateOne', '__layerStatesJson',
         '__setInputState', '__localTimeOfDay', '__beginRegistration',
-        '__peekPendingRegistration', '__clearPendingRegistration', '__rollbackRegistration', '__finishRegistration', '__finishAsyncInit', '__initPendingState',
+        '__peekPendingRegistration', '__clearPendingRegistration', '__rollbackRegistration', '__commitRegistration', '__finishRegistration', '__finishAsyncInit', '__initPendingState',
         '__writeSlotValue', '__updateScriptProps', '__dispatchMediaIdle', '__dispatchMediaOne', '__applyUserPropsHost',
         '__commitCollected', '__discardCollected',
         '__localMatrix', '__WEMath', '__WEColor', '__layers', '__scripts', '__parents', '__audioBuffers',
@@ -6151,6 +6163,114 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         'escape', 'unescape']) {
         const d = __objGetOwnPropertyDescriptor(g, n);
         if (d) __objDefineProperty(g, n, { value: d.value, writable: false, configurable: false, enumerable: sensitive.has(n) ? false : d.enumerable });
+    }
+    // Length-capped Array.prototype iteration (round-33 #5): the
+    // intrinsic indexOf/includes/join/forEach/every/some/find/
+    // filter/map/reduce/flat/copyWithin were frozen UNWRAPPED by the
+    // lockdown below, so a sparse/array-like `this` with length
+    // 2^32-1 (arrays) or up to 2^53-1 (generic array-likes) made them
+    // loop natively for an unbounded time with no callback — or only
+    // a trivial callback — for the interrupt handler to poll: a
+    // permanent freeze. Each listed method is replaced BEFORE the
+    // freeze with a wrapper that reads `length` ONCE (ToLength
+    // semantics), rejects > MAX_ARRAY_METHOD_LEN with RangeError, and
+    // otherwise delegates to the captured original unchanged (legit
+    // arrays at/under the cap are unaffected: holes, callback
+    // `this`/arguments, from-index and string-conversion semantics
+    // all stay native). A flipping length GETTER (small on our read,
+    // huge on the native re-read) is pinned to the measured integer
+    // as an own data property for the duration of the call (restored
+    // afterwards); when that pin is impossible the native call runs
+    // on a length-pinned Proxy surrogate instead, so the native
+    // re-read can never observe a different length. Genuine arrays
+    // (stable own data length) and typed-array views (stable
+    // intrinsic length) delegate directly. The freeze below locks
+    // the wrappers like every other intrinsic method; host paths use
+    // captured originals and are unaffected. Residual: a Proxy `this`
+    // whose descriptor traps lie about `length` being stable data.
+    const MAX_ARRAY_METHOD_LEN = 1 << 20;
+    const __arrayIsView = g.ArrayBuffer && typeof g.ArrayBuffer.isView === 'function' ? g.ArrayBuffer.isView : undefined;
+    const __ProxyCtorCap = g.Proxy;
+    const __ReflectGetCap = g.Reflect && typeof g.Reflect.get === 'function' ? g.Reflect.get : undefined;
+    const __arrayCheckedLen = (self) => {
+        const raw = self.length;
+        if (typeof raw === 'bigint') return -1; // native ToLength throws TypeError before looping
+        const n = __NumberFn(raw);
+        if (!(n > 0)) return 0;
+        if (n > MAX_ARRAY_METHOD_LEN) throw new RangeError('Array length too large');
+        return n | 0;
+    };
+    const __arrayLengthDescriptor = (self) => {
+        try {
+            let o = self;
+            while (o !== null && o !== undefined) {
+                const d = __objGetOwnPropertyDescriptor(o, 'length');
+                if (d !== undefined) return d;
+                o = __objGetPrototypeOf(o);
+            }
+        } catch {}
+        return undefined;
+    };
+    const __wrapArrayMethod = (orig) => {
+        const wrapped = function (...args) {
+            const self = this;
+            if (self === null || self === undefined) return __applyVia(orig, self, args);
+            const len = __arrayCheckedLen(self);
+            if (len < 0) return __applyVia(orig, self, args);
+            let target = self;
+            let restoreLen = null;
+            if (typeof self === 'object' || typeof self === 'function') {
+                let isView = false;
+                try { isView = __arrayIsView ? __arrayIsView(self) : false; } catch {}
+                if (!isView) {
+                    let ownDesc;
+                    try { ownDesc = __objGetOwnPropertyDescriptor(self, 'length'); } catch { ownDesc = undefined; }
+                    const found = ownDesc !== undefined ? ownDesc : __arrayLengthDescriptor(self);
+                    // Pin when the native re-read could observe a
+                    // different length: an accessor descriptor (getter
+                    // flips), or a data descriptor whose VALUE is an
+                    // object/function (its ToNumber conversion flips on
+                    // the native re-read). Primitive data lengths
+                    // (genuine arrays included) are deterministic.
+                    const needsPin = found !== undefined && (!('value' in found) || (found.value !== null && (typeof found.value === 'object' || typeof found.value === 'function')));
+                    if (needsPin) {
+                        let pinned = false;
+                        try {
+                            __objDefineProperty(self, 'length', { value: len, writable: true, enumerable: ownDesc !== undefined ? ownDesc.enumerable : true, configurable: true });
+                            pinned = true;
+                        } catch {}
+                        if (pinned) {
+                            restoreLen = () => {
+                                try {
+                                    if (ownDesc !== undefined) __objDefineProperty(self, 'length', ownDesc);
+                                    else delete self.length;
+                                } catch {}
+                            };
+                        } else if (typeof __ProxyCtorCap === 'function' && __ReflectGetCap) {
+                            target = new __ProxyCtorCap(self, {
+                                get(t, p, r) { return p === 'length' ? len : __ReflectGetCap(t, p, r); },
+                            });
+                        }
+                    }
+                }
+            }
+            try {
+                return __applyVia(orig, target, args);
+            } finally {
+                if (restoreLen !== null) restoreLen();
+            }
+        };
+        try { __objDefineProperty(wrapped, 'name', { value: orig.name }); } catch {}
+        try { __objDefineProperty(wrapped, 'length', { value: orig.length }); } catch {}
+        return wrapped;
+    };
+    for (const __arrMethodName of ['indexOf', 'includes', 'join', 'forEach', 'every', 'some', 'find', 'filter', 'map', 'reduce', 'flat', 'copyWithin']) {
+        try {
+            const __arrMethodDesc = __objGetOwnPropertyDescriptor(__arrayProto, __arrMethodName);
+            const __arrOrigMethod = __arrMethodDesc ? __arrMethodDesc.value : undefined;
+            if (typeof __arrOrigMethod !== 'function') continue;
+            __objDefineProperty(__arrayProto, __arrMethodName, { value: __wrapArrayMethod(__arrOrigMethod), writable: true, configurable: true, enumerable: false });
+        } catch {}
     }
     // Freeze the intrinsic prototypes (captured at runtime start, before
     // any script ran): their methods — `Object.prototype.*`,
@@ -8332,6 +8452,19 @@ impl SceneScriptEngine {
             });
         }
         if res.is_ok() {
+            // Registration commit (round-33 #6): the JS finishers
+            // install the slot BEFORE `guarded`'s post-call drain runs
+            // and deliberately leave `registrationRollback` alive; a
+            // drain overrun above would have returned Err and consumed
+            // it via the raw rollback. Only now — the whole guarded
+            // call succeeded — clear it (raw, no drain: the commit
+            // touches only closure-private plain state).
+            let token = host_token.clone();
+            self.with_deadline_raw(|ctx| {
+                let _ = host_fn(ctx, "__commitRegistration")
+                    .ok()
+                    .and_then(|f| f.call::<_, ()>((token, slot_key.to_string())).ok());
+            });
             let mut regs = self.registrations.borrow_mut();
             if let Some(old) = regs.insert(
                 slot_key.to_string(),
@@ -11505,6 +11638,12 @@ export function update(v) { return v; }",
                   t('.*(?:a{0}).*b', 'aaa!'),
                   t('.*\\b.*b', 'aaa!'),
                   t('(a)*(?:)*(b)*$', 'aaa!'),
+                  t('.*(?:a*).*b', 'aaa!'),
+                  t('.*(?:a?).*b', 'aaa!'),
+                  t('(a)*(?:b?)(a)*$', 'aaa!'),
+                  t('.*(?:|).*b', 'aaa!'),
+                  t('.*$.*b', 'aaa!'),
+                  t('(?:a)*(?:a)*$', 'aaa!'),
                   lit(),
                   t('(ab?)+$', 'abab'),
                   t('(a)*b', 'aaab'),
@@ -11521,7 +11660,7 @@ export function update(v) { return v; }",
         );
         assert_eq!(
             out,
-            "XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|T|T|T|T|T|F|T|T|T|T|T"
+            "XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|T|T|T|T|T|F|T|T|T|T|T"
         );
     }
 
@@ -14557,5 +14696,306 @@ export function update(v) { return v; }",
                 .expect("shim subclass checks");
             assert_eq!(ok, "OK");
         });
+    }
+
+    #[test]
+    fn regexp_split_fake_species_flipping_constructor_is_pinned() {
+        // Round-33 #2: the round-32 species guard read `constructor`/
+        // `@@species` once and passed the fake through when that read
+        // resolved to the wrapper (or threw, or resolved to a custom
+        // constructor) — a flipping constructor getter (wrapper then
+        // Object), a throwing-then-Object getter, or a flipping
+        // @@species getter (wrapper then undefined) therefore reached
+        // the intrinsic RegExp via the native re-read with an
+        // unmeasured (huge) pattern. Fakes are now pinned to the
+        // wrapper with no constructor/species reads at all, and a
+        // throwing second source read fails closed.
+        let e = engine();
+        let out = run(
+            &e,
+            "r",
+            "L",
+            r#"export function update(v) {
+                 const parts = [];
+                 const att = (f) => { try { return f(); } catch (err) { return 'X' + err.name; } };
+                 {
+                   let sc = 0, cc = 0;
+                   const fake = { [Symbol.match]: true, flags: '' };
+                   Object.defineProperty(fake, 'source', { get() { sc++; return sc <= 2 ? 'a+' : 'b'.repeat(3000); }, configurable: true });
+                   Object.defineProperty(fake, 'constructor', { get() { cc++; return cc === 1 ? RegExp : Object; }, configurable: true });
+                   parts.push(att(() => JSON.stringify(RegExp.prototype[Symbol.split].call(fake, 'aaa'))));
+                 }
+                 {
+                   let sc = 0, cc = 0;
+                   const fake = { [Symbol.match]: true, flags: '' };
+                   Object.defineProperty(fake, 'source', { get() { sc++; return sc <= 2 ? 'a+' : 'b'.repeat(3000); }, configurable: true });
+                   Object.defineProperty(fake, 'constructor', { get() { cc++; if (cc === 1) throw new Error('ctorboom'); return Object; }, configurable: true });
+                   parts.push(att(() => JSON.stringify(RegExp.prototype[Symbol.split].call(fake, 'aaa'))));
+                 }
+                 {
+                   let sc = 0, sp = 0;
+                   const ctor = {};
+                   Object.defineProperty(ctor, Symbol.species, { get() { sp++; return sp <= 1 ? RegExp : undefined; }, configurable: true });
+                   const fake = { [Symbol.match]: true, flags: '', constructor: ctor };
+                   Object.defineProperty(fake, 'source', { get() { sc++; return sc <= 2 ? 'a+' : 'b'.repeat(3000); }, configurable: true });
+                   parts.push(att(() => JSON.stringify(RegExp.prototype[Symbol.split].call(fake, 'aaa'))));
+                 }
+                 {
+                   let sc = 0;
+                   const fake = { [Symbol.match]: true, flags: '', get source() { sc++; if (sc === 1) return 'a+'; if (sc === 2) throw new Error('srcboom'); return 'b'.repeat(3000); } };
+                   parts.push(att(() => JSON.stringify(RegExp.prototype[Symbol.split].call(fake, 'aaa'))));
+                 }
+                 parts.push(att(() => JSON.stringify(RegExp.prototype[Symbol.split].call({ [Symbol.match]: true, source: 'a+', flags: '' }, 'aaa'))));
+                 return parts.join('|');
+               }"#,
+        );
+        assert_eq!(
+            out,
+            "XRangeError|XRangeError|XRangeError|XError|[\"\",\"\"]"
+        );
+    }
+
+    #[test]
+    fn array_prototype_methods_cap_huge_lengths_and_preserve_legit_semantics() {
+        // Round-33 #5: the intrinsic Array.prototype iteration methods
+        // were frozen unwrapped, so a sparse length-2^32-1 array (or a
+        // generic array-like up to 2^53-1) looped natively forever with
+        // no callback for the interrupt handler to poll. The listed
+        // methods are now length-capped wrappers (1<<20) installed
+        // before the prototype freeze: huge lengths throw RangeError
+        // immediately, legit arrays keep exact native semantics
+        // (holes, callback this/args, generic array-likes, typed
+        // arrays), a flipping length getter is pinned for the call,
+        // and a non-configurable length accessor falls back to a
+        // length-pinned surrogate.
+        let e = engine();
+        let out = run(
+            &e,
+            "r",
+            "L",
+            r#"export function update(v) {
+                 const parts = [];
+                 const att = (f) => { try { return f(); } catch (err) { return 'X' + err.name; } };
+                 const huge = []; huge.length = 4294967295;
+                 parts.push(att(() => String(huge.indexOf(1))));
+                 parts.push(att(() => String(huge.includes(1))));
+                 parts.push(att(() => huge.join(',')));
+                 parts.push(att(() => String(huge.forEach(() => {}))));
+                 parts.push(att(() => String(huge.every(() => true))));
+                 parts.push(att(() => String(huge.some(() => true))));
+                 parts.push(att(() => String(huge.find(() => true))));
+                 parts.push(att(() => String(huge.filter(() => true).length)));
+                 parts.push(att(() => String(huge.map((x) => x).length)));
+                 parts.push(att(() => String(huge.reduce((a, b) => a, 0))));
+                 parts.push(att(() => String(huge.flat().length)));
+                 parts.push(att(() => String(huge.copyWithin(0))));
+                 const like = { length: 9007199254740991 };
+                 parts.push(att(() => String(Array.prototype.indexOf.call(like, 1))));
+                 parts.push(att(() => String(Array.prototype.includes.call(like, 1))));
+                 parts.push(att(() => Array.prototype.join.call(like, ',')));
+                 parts.push(att(() => String(Array.prototype.map.call(like, (x) => x).length)));
+                 parts.push(att(() => String(Array.prototype.copyWithin.call(like, 0))));
+                 const sparse = [1, , 3];
+                 let seen = '';
+                 sparse.forEach((x, i) => { seen += i; });
+                 parts.push(seen);
+                 parts.push(String(sparse.includes(undefined)));
+                 parts.push(String(sparse.indexOf(undefined)));
+                 parts.push(sparse.join('-'));
+                 parts.push([1, 2, 3, 4].map((x) => x * 2).join(','));
+                 parts.push([1, 2, 3, 4].filter((x) => x % 2 === 0).join(','));
+                 parts.push(String([1, 2, 3].every((x) => x > 0)));
+                 parts.push(String([1, 2, 3].some((x) => x > 2)));
+                 parts.push(String([5, 6, 7].find((x) => x > 5)));
+                 parts.push(String([1, 2, 3, 4].reduce((a, b) => a + b, 0)));
+                 parts.push([1, [2, [3]]].flat(1).join(','));
+                 parts.push([1, 2, 3, 4].copyWithin(0, 2).join(','));
+                 const ctx = { n: 0 };
+                 [1, 2].forEach(function () { this.n++; }, ctx);
+                 parts.push(String(ctx.n));
+                 let gen = '';
+                 Array.prototype.forEach.call({ 0: 'x', 1: 'y', length: 2 }, (x) => { gen += x; });
+                 parts.push(gen);
+                 parts.push(String(Array.prototype.indexOf.call(new Uint8Array([5, 6]), 6)));
+                 parts.push(Array.prototype.join.call('ab', '-'));
+                 const edge = []; edge.length = 1048576;
+                 parts.push(att(() => String(edge.includes(1, 1048576))));
+                 const over = []; over.length = 1048577;
+                 parts.push(att(() => String(over.includes(1))));
+                 let lc = 0;
+                 const flip = { 0: 'a', 1: 'b', get length() { lc++; return lc === 1 ? 2 : 4294967295; } };
+                 parts.push(att(() => String(Array.prototype.includes.call(flip, 'b'))));
+                 parts.push(att(() => String(Array.prototype.includes.call(flip, 'b'))));
+                 parts.push(String(lc >= 2));
+                 const nc = { 0: 'a', 1: 'b', 2: 'c' };
+                 Object.defineProperty(nc, 'length', { get() { return 3; } });
+                 parts.push(att(() => String(Array.prototype.includes.call(nc, 'c'))));
+                 parts.push(att(() => { Array.prototype.copyWithin.call(nc, 0, 1, 3); return nc[0] + '/' + nc[1] + '/' + nc[2]; }));
+                 let vc = 0;
+                 const flipVal = { 0: 'a', 1: 'b', length: { valueOf() { vc++; return vc === 1 ? 2 : 4294967295; } } };
+                 parts.push(att(() => String(Array.prototype.includes.call(flipVal, 'b'))));
+                 parts.push(att(() => String(Array.prototype.includes.call(flipVal, 'b'))));
+                 parts.push(Array.prototype.map.name + ':' + Array.prototype.map.length + ':' + Array.prototype.copyWithin.length);
+                 parts.push(att(() => { Array.prototype.indexOf = () => 1; return 'assigned'; }));
+                 parts.push(att(() => String(huge.indexOf(1))));
+                 return parts.join('|');
+               }"#,
+        );
+        assert_eq!(
+            out,
+            "XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|02|true|-1|1--3|2,4,6,8|2,4|true|true|6|10|1,2,3|3,4,3,4|2|xy|1|a-b|false|XRangeError|true|XRangeError|true|true|b/c/c|true|XRangeError|map:1:2|XTypeError|XRangeError"
+        );
+    }
+
+    #[test]
+    fn registration_drain_overrun_rolls_back_the_js_install() {
+        // Round-33 #6: `__finishRegistration`/`__finishAsyncInit`
+        // cleared `registrationRollback` at JS-install time, before
+        // `guarded`'s post-call drain ran. A hanging microtask queued
+        // by init therefore converted the Rust call to Err with the
+        // rollback snapshot already gone: the JS slot stayed installed
+        // (zombie over the previous good slot) while Rust refused the
+        // registration, and a later failed re-registration captured
+        // the zombie as its previous slot. The snapshot now survives
+        // until the Rust-side commit after guarded success.
+        let e = engine();
+        e.register_property_script(
+            "z",
+            "L",
+            "export function update(v) { return 'good'; }",
+            "0",
+        )
+        .unwrap();
+        assert_eq!(step(&e)["z"], "good");
+        e.begin_load(Duration::from_millis(250));
+        let bad = e.register_property_script(
+            "z",
+            "L",
+            "export function init(v) { const loop = () => { queueMicrotask(loop); while (true) {} }; queueMicrotask(loop); return 'badval'; }\n\
+             export function update(v) { return 'bad'; }",
+            "0",
+        );
+        e.end_load();
+        assert!(
+            bad.is_err(),
+            "hanging drain must fail registration: {bad:?}"
+        );
+        assert_eq!(
+            step(&e)["z"],
+            "good",
+            "drain overrun must roll the JS install back to the previous slot"
+        );
+        let throwing = e.register_property_script(
+            "z",
+            "L",
+            "export function init(v) { throw new Error('no'); }\n\
+             export function update(v) { return 'bad2'; }",
+            "0",
+        );
+        assert!(throwing.is_err());
+        assert_eq!(
+            step(&e)["z"],
+            "good",
+            "a failed re-registration must not resurrect the rolled-back install"
+        );
+    }
+
+    #[test]
+    fn audio_detach_blames_transfer_to_fixed_length_slot_not_obtainer() {
+        // Round-33 #7: `transferToFixedLength` detaches exactly like
+        // `transfer` but was unwrapped, so the detach was attributed
+        // to the slot that OBTAINED the buffer (recorded at
+        // registerAudioBuffers time) instead of the transferring slot.
+        let e = engine();
+        e.register_property_script(
+            "obtainer",
+            "L",
+            r#"let done = false;
+               export function update(v) {
+                 if (!done) { done = true; shared.buf = engine.registerAudioBuffers(64).left.buffer; }
+                 return v;
+               }"#,
+            "0",
+        )
+        .unwrap();
+        e.register_property_script(
+            "transferrer",
+            "L",
+            r#"let done = false;
+               export function update(v) {
+                 if (!done && shared.buf) {
+                   done = true;
+                   const n = shared.buf.byteLength;
+                   shared.buf.transferToFixedLength(n);
+                 }
+                 return v;
+               }"#,
+            "0",
+        )
+        .unwrap();
+        e.register_property_script(
+            "innocent",
+            "L",
+            "export function update(v) { return v; }",
+            "0",
+        )
+        .unwrap();
+        step(&e); // obtainer obtains; transferrer transfers via transferToFixedLength
+        step(&e); // detach detected here
+        assert_eq!(
+            e.breaker.borrow().slow_strikes.get("transferrer"),
+            Some(&1),
+            "transferring slot must absorb the detach strike"
+        );
+        assert!(
+            !e.breaker.borrow().slow_strikes.contains_key("obtainer"),
+            "obtainer must not be struck for a transfer it never made"
+        );
+        assert!(
+            !e.breaker.borrow().slow_strikes.contains_key("innocent"),
+            "innocent late runner must not be struck for the detach"
+        );
+    }
+
+    #[test]
+    fn bigint_pre_measure_uses_number_hint_to_primitive_order() {
+        // Round-33 #8: `__bigintPreMeasure` tried the captured
+        // String.prototype.valueOf before @@toPrimitive, so a String
+        // object's own @@toPrimitive('number') shadow (and its own
+        // valueOf) was bypassed and the internal string measured
+        // instead. The order is now spec number-hint ToPrimitive:
+        // @@toPrimitive('number'), then valueOf, then toString —
+        // mirroring the round-32 `__reToStringOnce` fix.
+        let e = engine();
+        let out = run(
+            &e,
+            "r",
+            "L",
+            r#"export function update(v) {
+                 const parts = [];
+                 const att = (f) => { try { return f(); } catch (err) { return 'X' + err.name; } };
+                 const so = new String('9');
+                 so[Symbol.toPrimitive] = (h) => h === 'number' ? '7' : '8';
+                 parts.push(att(() => String(BigInt(so))));
+                 const soHuge = new String('9');
+                 soHuge[Symbol.toPrimitive] = (h) => h === 'number' ? '9'.repeat(400000) : '9';
+                 parts.push(att(() => String(BigInt(soHuge))));
+                 const soVal = new String('9');
+                 Object.defineProperty(soVal, 'valueOf', { value: () => '8', configurable: true });
+                 parts.push(att(() => String(BigInt(soVal))));
+                 let hint = '';
+                 const exotic = { [Symbol.toPrimitive](h) { hint = h; return '6'; }, valueOf() { return '9'; } };
+                 parts.push(att(() => String(BigInt(exotic))) + '/' + hint);
+                 parts.push(att(() => String(BigInt({ valueOf() { return '42'; }, toString() { return '9'; } }))));
+                 const soMask = new String('9');
+                 soMask[Symbol.toPrimitive] = (h) => h === 'number' ? '300' : '9';
+                 parts.push(att(() => String(BigInt.asUintN(8, soMask))));
+                 const bitsExotic = { [Symbol.toPrimitive](h) { return h === 'number' ? 8 : 0; } };
+                 parts.push(att(() => String(BigInt.asUintN(bitsExotic, 300n))));
+                 parts.push(att(() => String(BigInt(new Date(0)))));
+                 return parts.join('|');
+               }"#,
+        );
+        assert_eq!(out, "7|XRangeError|8|6/number|42|44|44|0");
     }
 }

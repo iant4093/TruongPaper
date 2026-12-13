@@ -557,15 +557,45 @@ fn exif_settings_from_jpeg<R: Read + Seek>(reader: &mut R) -> Option<CameraSetti
                 return None;
             }
             loop {
-                let mut code = [0u8; 1];
-                reader.read_exact(&mut code).ok()?;
-                scanned += 1;
+                // Chunked fill scan: a long run of 0xFF padding read one
+                // byte at a time costs a syscall per byte. Read up to
+                // 8 KiB (bounded by the remaining scan budget), scan
+                // for the first non-FF byte, and seek back over the
+                // chunk tail past the marker code so the reader sits
+                // exactly after it — the length bytes that follow are
+                // re-read by the segment parse below and counted there,
+                // not here. An all-FF chunk is consumed whole and
+                // counted whole against the same 16 MiB budget.
+                let remaining = MAX_EXIF_HEADER_SCAN.saturating_sub(scanned);
+                if remaining == 0 {
+                    return None;
+                }
+                let mut chunk = [0u8; 8192];
+                let want = (remaining as usize).min(chunk.len());
+                let read = match reader.read(&mut chunk[..want]) {
+                    Ok(read) => read,
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => return None,
+                };
+                if read == 0 {
+                    return None;
+                }
+                let Some(offset) = chunk[..read].iter().position(|&b| b != 0xFF) else {
+                    scanned += read as u64;
+                    if scanned > MAX_EXIF_HEADER_SCAN {
+                        return None;
+                    }
+                    continue;
+                };
+                scanned += (offset + 1) as u64;
                 if scanned > MAX_EXIF_HEADER_SCAN {
                     return None;
                 }
-                if code[0] != 0xFF {
-                    break code[0];
+                let leftover = read - (offset + 1);
+                if leftover > 0 {
+                    reader.seek(SeekFrom::Current(-(leftover as i64))).ok()?;
                 }
+                break chunk[offset];
             }
         };
         if marker == 0xD8 || (0xD0..=0xD7).contains(&marker) || marker == 0x01 {
@@ -1002,7 +1032,9 @@ pub(crate) mod tests {
         // EXIF-less). One and three extra FFs (2- and 4-FF runs total,
         // counting APP1's own FF prefix in the sample) both work.
         let sample = sample_exif();
-        for extra in [1usize, 3] {
+        // Includes fill runs spanning the 8 KiB chunked-scan reads and
+        // their seek-back over the chunk tail past the marker code.
+        for extra in [1usize, 3, 8191, 8192, 20_000] {
             let mut filled = vec![0xFF, 0xD8];
             filled.resize(2 + extra, 0xFF);
             filled.extend_from_slice(&sample[2..]);

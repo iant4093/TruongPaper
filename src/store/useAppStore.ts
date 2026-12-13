@@ -944,6 +944,14 @@ export const useAppStore = create<AppState>((set, get) => {
       if (typeof settings.maxPhotoCacheBytes === 'number') {
         latestConfirmedCacheLimitBytes = settings.maxPhotoCacheBytes;
       }
+      // Prune landed-but-unverified patches this confirmed value supersedes:
+      // a patch at or before this seq is already accounted for by the
+      // confirmed snapshot (every field it touched is <= the confirmed seq),
+      // so retaining it would let a later synthesis merge its stale value
+      // over a fresher external one — the double-fail-no-base case, whose
+      // synthesis never noted/pruned anything, left exactly such a patch
+      // behind for a later external read/event to be overwritten by.
+      landedUnverifiedSettingsPatches = landedUnverifiedSettingsPatches.filter((p) => p.seq > seq);
     }
   };
   /** Merge earlier LANDED-but-unverified patches (seq < `currentSeq`, beyond
@@ -1653,8 +1661,21 @@ export const useAppStore = create<AppState>((set, get) => {
           if (removedDuringAdd) {
             try {
               await get().removeAlbum(album.albumSlug);
-            } catch {
-              failed = true;
+            } catch (error) {
+              // A user remove that COMMITTED first (after this add landed,
+              // before this re-remove) already removed the row, so the
+              // re-remove rejects with the exact permanent shape
+              // "Album '<slug>' is not saved": the user's removal stands and
+              // this slug is permanently migrated-away — do not set
+              // `failed`, or the flag/legacy keys are retained and the
+              // album resurrects on the next launch. Any other error is a
+              // genuine retryable failure.
+              const message = errorMessage(error);
+              const canonicalSlug = parseCanonicalAlbumSlug(album.albumSlug);
+              const albumNotSaved = canonicalSlug !== null
+                ? message === `Album '${canonicalSlug}' is not saved`
+                : /^Album '[^']+' is not saved$/.test(message);
+              if (!albumNotSaved) failed = true;
             }
             return;
           }
@@ -3225,6 +3246,13 @@ export const useAppStore = create<AppState>((set, get) => {
       // earlier mirror can never land after a later one. The chain tail never
       // rejects, so a failed predecessor does not block this call.
       const run = cacheLimitChain.then(async () => {
+        // Settings epochs at invoke start: a settings write that lands (or
+        // even starts) while this invoke is in flight may commit its cache
+        // field backend-side AFTER this call's commit (the eviction step is
+        // what makes the invoke slow), so the mirror below must not blindly
+        // patch `maxPhotoCacheBytes` over it.
+        const settingsSeqAtInvokeStart = settingsSeq;
+        const settingsLandedAtInvokeStart = settingsLandedSeq;
         try {
           await invoke('photo_set_cache_limit', { maxBytes });
         } catch (error) {
@@ -3250,7 +3278,18 @@ export const useAppStore = create<AppState>((set, get) => {
         // call (serialized behind this one) lands the final value, or its
         // error-path converge re-reads the backend value this call committed.
         if (seq === cacheLimitSeq) {
-          landPhotoCacheLimitMirror(maxBytes);
+          if (settingsSeq === settingsSeqAtInvokeStart
+            && settingsLandedSeq === settingsLandedAtInvokeStart) {
+            landPhotoCacheLimitMirror(maxBytes);
+          } else {
+            // A settings write landed/started during the eviction flight:
+            // its cache field may be the backend-final one, so skip the
+            // stale mirror and converge via a fresh `settings_get` instead
+            // (deferred/requeued by the converge path while that write is
+            // still in flight, landing the backend-final value after it
+            // settles rather than overwriting it with this call's value).
+            await convergeSettingsAfterCacheLimitError();
+          }
         }
         await refreshPhotoStatusBestEffort();
       });
@@ -4564,7 +4603,12 @@ export const useAppStore = create<AppState>((set, get) => {
                   && settingsCacheLandedSeq !== cacheLandedAtWriteStart
                   ? withLatestCacheLimit(intendedSettings) : intendedSettings;
                 noteConfirmedSettings(seq, guardedIntended);
-                settingsWriteConfirmedSeq = Math.max(settingsWriteConfirmedSeq, seq);
+                // Synthesis-only knowledge must NOT advance
+                // `settingsWriteConfirmedSeq`: no backend re-read succeeded,
+                // so a queued external `settings://changed` arrival is not
+                // superseded by this write — the settle-time consumption
+                // fallback consults that seq to decide whether the queued
+                // payload may still publish when its own re-read fails.
                 // This synthesis (with the earlier landed patches merged
                 // above) now accounts for every patch up to this seq.
                 landedUnverifiedSettingsPatches = landedUnverifiedSettingsPatches.filter((p) => p.seq > seq);

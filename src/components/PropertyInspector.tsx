@@ -7,6 +7,7 @@ import { open as openExternal } from '@tauri-apps/plugin-shell';
 import { ColorPicker, normalizeHex } from './ColorPicker';
 import { anyModalOpenInDom, useAnyModalOpen } from './WallpaperCard';
 import { FIT_MODE_LABEL } from '../lib/format';
+import { toast } from '../store/feedback';
 import { adjustmentWriteKey, propertyWriteKey, wallpaperWrites } from '../lib/writeQueue';
 import type {
   FitMode,
@@ -111,6 +112,37 @@ let asBoolStringCache: Map<string, boolean | null> | null = null;
 let conditionNumberStringCache: Map<string, number> | null = null;
 let conditionNumberArrayCache: WeakMap<object, number> | null = null;
 
+/** Per-evaluation charging for the remaining SCALAR string scans, installed
+ *  alongside the asBool cache by `evaluatePropertyCondition`:
+ *  conditionTruthy's trim, conditionEquals' String() compare and
+ *  conditionRelational's lexicographic compare each scan their string
+ *  operands in full, and none of that work was charged — a chain over
+ *  distinct megabyte operands rescanned unbounded under MAX_STEPS (the
+ *  array paths already charge their join length at the parse sites).
+ *  The charger is the evaluator's length-scaled chargeScan; charging is
+ *  PER DISTINCT OPERAND per evaluation (the shared seen-set below), so
+ *  repeats of one operand — whose asBool/conditionNumber scans the memos
+ *  above already collapse — are charged once, exactly like the memoized
+ *  scans they price. A rejected charge latches
+ *  `conditionScanBudgetExceeded`; the parse sites check it (and the
+ *  relational path returns null) to fail open via PARSE_FAILURE. */
+let conditionTruthyStringCache: Map<string, boolean> | null = null;
+let conditionScanCharger: ((inputLength: number) => boolean) | null = null;
+let conditionChargedStringOperands: Set<string> | null = null;
+let conditionScanBudgetExceeded = false;
+const chargeDistinctConditionString = (value: string): boolean => {
+  const charger = conditionScanCharger;
+  if (!charger) return true;
+  const seen = conditionChargedStringOperands;
+  if (seen) {
+    if (seen.has(value)) return !conditionScanBudgetExceeded;
+    seen.add(value);
+  }
+  if (charger(value.length)) return true;
+  conditionScanBudgetExceeded = true;
+  return false;
+};
+
 /** Bool encodings Wallpaper Engine mixes freely: true, 1, '1', 'true' (and their falses),
  *  with strings compared trimmed and case-folded (' True ', 'FALSE'). */
 function asBool(value: ConditionValue): boolean | null {
@@ -153,12 +185,27 @@ function asBool(value: ConditionValue): boolean | null {
 }
 
 function conditionTruthy(value: ConditionValue): boolean {
+  if (typeof value === 'string') {
+    // Memoized per distinct operand (like asBool above): the trim scan
+    // runs once per distinct string per evaluation, and that one scan is
+    // charged once (chargeDistinctConditionString). Outside an evaluation
+    // both caches/charger are null and this computes directly, as before.
+    const cache = conditionTruthyStringCache;
+    if (cache) {
+      const hit = cache.get(value);
+      if (hit !== undefined) return hit;
+    }
+    if (!chargeDistinctConditionString(value)) return false;
+    const bool = asBool(value);
+    const result = bool !== null ? bool : value.trim() !== '';
+    if (cache && cache.size < 1024) cache.set(value, result);
+    return result;
+  }
   const bool = asBool(value);
   if (bool !== null) return bool;
   // JS truthiness for numbers: ±Infinity is nonzero (truthy); only 0/-0 and NaN
   // are falsy. (Number.isFinite would wrongly make Infinity falsy.)
   if (typeof value === 'number') return value !== 0 && !Number.isNaN(value);
-  if (typeof value === 'string') return value.trim() !== '';
   if (Array.isArray(value)) return true;
   return false;
 }
@@ -170,6 +217,12 @@ function conditionEquals(a: ConditionValue, b: ConditionValue): boolean {
   // a null prop == the literal 'null').
   if (a === undefined || b === undefined) return a === undefined && b === undefined;
   if ((a as unknown) === null || (b as unknown) === null) return (a as unknown) === null && (b as unknown) === null;
+  // Length-scaled scan charge per distinct scalar string operand (array
+  // operands are charged their join length at the parse sites): the
+  // String()/asBool scans below read these operands in full. A rejected
+  // charge fails the parse open at the equality site (flag checked there).
+  if (typeof a === 'string' && !chargeDistinctConditionString(a)) return false;
+  if (typeof b === 'string' && !chargeDistinctConditionString(b)) return false;
   // Array (ToPrimitive) equality: array==array is REFERENCE equality in JS
   // (distinct split results are never equal — String() comparison here
   // wrongly equated them by their joined text); array vs a scalar goes
@@ -224,6 +277,13 @@ function conditionEquals(a: ConditionValue, b: ConditionValue): boolean {
  *  (not numerically, which would make '10' > '2' false-by-accident via NaN);
  *  everything else compares numerically with bool encodings normalized. */
 function conditionRelational(op: string, lhs: ConditionValue, rhs: ConditionValue): boolean | null {
+  // Length-scaled scan charge per distinct scalar string operand (array
+  // operands are charged their join length at the parse site): the
+  // lexicographic/asBool scans below read these operands in full. A
+  // rejected charge returns null, which the parse site already maps to
+  // PARSE_FAILURE (fail open).
+  if (typeof lhs === 'string' && !chargeDistinctConditionString(lhs)) return null;
+  if (typeof rhs === 'string' && !chargeDistinctConditionString(rhs)) return null;
   // ToPrimitive first: an array operand compares as its join(',') string
   // (array vs string is then lexicographic; array vs number numeric on
   // Number(join)) — Number(array) on the raw array skipped the string path.
@@ -835,7 +895,9 @@ export function evaluatePropertyCondition(
       const inner = parseOperand(depth + 1);
       if (inner === PARSE_FAILURE) return PARSE_FAILURE;
       operandWasUnary = true;
-      return !conditionTruthy(inner);
+      const innerTruthy = conditionTruthy(inner);
+      if (conditionScanBudgetExceeded) return PARSE_FAILURE;
+      return !innerTruthy;
     }
     if (tok.kind === 'arith' && (tok.op === '-' || tok.op === '+' || tok.op === '~')) {
       pos += 1;
@@ -979,6 +1041,7 @@ export function evaluatePropertyCondition(
         : op === '!=' ? !conditionEquals(lhs, rhs)
         : op === '===' ? lhs === rhs
         : lhs !== rhs;
+      if (conditionScanBudgetExceeded) return PARSE_FAILURE;
     }
     return lhs;
   };
@@ -1005,7 +1068,10 @@ export function evaluatePropertyCondition(
     // the operand value itself (so `(a ? n.value : 0) == 3` compares 3).
     // A comparison/bitwise result booleanizes identically, so no
     // separate compared-flag is needed.
-    return asValue ? result : conditionTruthy(result);
+    if (asValue) return result;
+    const truthy = conditionTruthy(result);
+    if (conditionScanBudgetExceeded) return PARSE_FAILURE;
+    return truthy;
   };
   const parsePrimary = (depth = 0): boolean | typeof PARSE_FAILURE => parsePrimaryInternal(depth) as boolean;
   const parseUnary = (depth = 0): boolean | typeof PARSE_FAILURE => parsePrimary(depth);
@@ -1098,7 +1164,9 @@ export function evaluatePropertyCondition(
     if (result === PARSE_FAILURE) return PARSE_FAILURE;
     while (peek()?.kind === 'and') {
       pos += 1;
-      if (!conditionTruthy(result)) { if (!skipLogicalOperand()) return PARSE_FAILURE; continue; }
+      const resultTruthy = conditionTruthy(result);
+      if (conditionScanBudgetExceeded) return PARSE_FAILURE;
+      if (!resultTruthy) { if (!skipLogicalOperand()) return PARSE_FAILURE; continue; }
       const rhs = parsePrimaryInternal(depth, true);
       if (rhs === PARSE_FAILURE) return PARSE_FAILURE;
       result = rhs;
@@ -1110,7 +1178,9 @@ export function evaluatePropertyCondition(
     if (result === PARSE_FAILURE) return PARSE_FAILURE;
     while (peek()?.kind === 'or') {
       pos += 1;
-      if (conditionTruthy(result)) { if (!skipLogicalOperand(true)) return PARSE_FAILURE; continue; }
+      const resultTruthy = conditionTruthy(result);
+      if (conditionScanBudgetExceeded) return PARSE_FAILURE;
+      if (resultTruthy) { if (!skipLogicalOperand(true)) return PARSE_FAILURE; continue; }
       const rhs = parseAndValue(depth);
       if (rhs === PARSE_FAILURE) return PARSE_FAILURE;
       result = rhs;
@@ -1126,6 +1196,7 @@ export function evaluatePropertyCondition(
     // Lazy branches: the untaken branch is skipped, not parsed, so a parse
     // failure there cannot fail the whole condition open.
     const taken = conditionTruthy(cond);
+    if (conditionScanBudgetExceeded) return PARSE_FAILURE;
     let consequent: ConditionValue = undefined;
     if (taken) {
       const parsed = parseConditionalValue(depth + 1);
@@ -1168,19 +1239,33 @@ export function evaluatePropertyCondition(
   const prevAsBoolCache = asBoolStringCache;
   const prevNumberStringCache = conditionNumberStringCache;
   const prevNumberArrayCache = conditionNumberArrayCache;
+  const prevTruthyStringCache = conditionTruthyStringCache;
+  const prevScanCharger = conditionScanCharger;
+  const prevChargedOperands = conditionChargedStringOperands;
+  const prevScanExceeded = conditionScanBudgetExceeded;
   asBoolStringCache = new Map();
   conditionNumberStringCache = new Map();
   conditionNumberArrayCache = new WeakMap();
+  conditionTruthyStringCache = new Map();
+  conditionScanCharger = chargeScan;
+  conditionChargedStringOperands = new Set();
+  conditionScanBudgetExceeded = false;
   try {
     const result = parseConditional();
     if (result === PARSE_FAILURE || pos !== tokens.length) return true;
-    return conditionTruthy(result);
+    if (conditionScanBudgetExceeded) return true;
+    const finalTruthy = conditionTruthy(result);
+    return conditionScanBudgetExceeded ? true : finalTruthy;
   } catch {
     return true;
   } finally {
     asBoolStringCache = prevAsBoolCache;
     conditionNumberStringCache = prevNumberStringCache;
     conditionNumberArrayCache = prevNumberArrayCache;
+    conditionTruthyStringCache = prevTruthyStringCache;
+    conditionScanCharger = prevScanCharger;
+    conditionChargedStringOperands = prevChargedOperands;
+    conditionScanBudgetExceeded = prevScanExceeded;
   }
 }
 
@@ -1639,6 +1724,12 @@ interface PropertyInspectorProps {
   onAdjustmentChange: (next: UniversalAdjustments) => void;
   /** Called when a debounced save fails; the owner should re-sync from the backend. */
   onWriteError?: (error: unknown) => void;
+  /** Called when the file picker itself fails to open. Separate from
+   *  onWriteError: a dialog failure wrote nothing, so it must not trigger
+   *  the save-failure recovery re-list. Defaults to a toast. */
+  onDialogError?: (error: unknown) => void;
+  /** Alias for onDialogError (file-picker-specific spelling). */
+  onFilePickerError?: (error: unknown) => void;
   /** False while the hosting drawer is closed (inert but mounted): the
    *  usershortcut key capture must disarm instead of listening globally. */
   active?: boolean;
@@ -1653,6 +1744,8 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
   onPropertyChange,
   onAdjustmentChange,
   onWriteError,
+  onDialogError,
+  onFilePickerError,
   active = true,
 }) => {
   const sortedProperties = useMemo(() => {
@@ -1725,6 +1818,19 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
 
   const onWriteErrorRef = useRef(onWriteError);
   onWriteErrorRef.current = onWriteError;
+  const onDialogErrorRef = useRef(onDialogError);
+  onDialogErrorRef.current = onDialogError;
+  const onFilePickerErrorRef = useRef(onFilePickerError);
+  onFilePickerErrorRef.current = onFilePickerError;
+  // File-picker failures report on the dialog channel (callback, else a
+  // "Could not open file picker" toast) — never onWriteError, whose
+  // recovery re-list would re-sync the library over a dialog that simply
+  // never opened (and nothing was written).
+  const reportDialogError = (err: unknown): void => {
+    const callback = onDialogErrorRef.current ?? onFilePickerErrorRef.current;
+    if (callback) { try { callback(err); } catch { /* parent callback threw: swallowed */ } }
+    else toast.error(err, 'Could not open file picker');
+  };
   // Coalesced-write error reporting, deduped per rejection batch: every
   // slider/text tick attaches to its own schedule() promise, but the queue
   // coalesces them into ONE final write whose failure rejects all their
@@ -1857,8 +1963,33 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
       handleChange(capturingShortcutKey, shortcut);
       setCapturingShortcutKey(null);
     };
+    // Pointer focus change + window blur disarm (in addition to the
+    // drawer-close/modal/keydown paths): a pointer press or focus move
+    // away from the capture button ends the capture — the next keydown
+    // belongs to whatever now has focus, not to this assignment. A press
+    // ON the button itself is excluded (its click toggles capture) and
+    // focus landing on the button is the armed state, not a move away.
+    const onCaptureButton = (target: EventTarget | null): boolean => {
+      try {
+        return target instanceof Element
+          && [...document.querySelectorAll<HTMLElement>('[data-usershortcut-key]')]
+            .some((el) => el.dataset.usershortcutKey === capturingShortcutKey && (el === target || el.contains(target as Node)));
+      } catch { return false; }
+    };
+    const disarmOnAway = (event: Event) => {
+      if (!onCaptureButton(event.target)) setCapturingShortcutKey(null);
+    };
+    const onWindowBlur = () => setCapturingShortcutKey(null);
     document.addEventListener('keydown', onKeyDown, true);
-    return () => document.removeEventListener('keydown', onKeyDown, true);
+    document.addEventListener('pointerdown', disarmOnAway, true);
+    document.addEventListener('focusin', disarmOnAway, true);
+    window.addEventListener('blur', onWindowBlur);
+    return () => {
+      document.removeEventListener('keydown', onKeyDown, true);
+      document.removeEventListener('pointerdown', disarmOnAway, true);
+      document.removeEventListener('focusin', disarmOnAway, true);
+      window.removeEventListener('blur', onWindowBlur);
+    };
     // handleChange is recreated per render; the effect re-subscribes on capture changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [capturingShortcutKey, active]);
@@ -2094,7 +2225,27 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
           if (prop.type === 'combo') {
             // Malformed project.json can put anything in `options`: a
             // non-array degrades to no options instead of throwing on .filter.
-            const comboOptions = (Array.isArray(prop.options) ? prop.options : []).filter((option) => option && typeof option === 'object' && option.value !== undefined && option.value !== null);
+            const comboOptions = (Array.isArray(prop.options) ? prop.options : []).filter((option) => {
+              if (!option || typeof option !== 'object') return false;
+              const value: unknown = option.value;
+              // Only backend-legal scalar property values may reach the
+              // picker/backend write: object/array (and function/symbol/
+              // bigint) values, strings past the 4096-char backend cap, and
+              // numbers outside finite f32 range are dropped instead of
+              // being String()-ified into an option that can never save.
+              if (typeof value === 'string') {
+                let chars = 0;
+                for (let i = 0; i < value.length;) {
+                  i += (value.codePointAt(i) ?? 0) > 0xffff ? 2 : 1;
+                  chars += 1;
+                  if (chars > 4096) return false;
+                }
+                return true;
+              }
+              if (typeof value === 'boolean') return true;
+              if (typeof value === 'number') return Number.isFinite(value) && Math.abs(value) <= 3.4028234663852886e38;
+              return false;
+            });
             return (
               <div key={prop.key} className="property-field">
                 <span>{renderMarkdownLite(label)}</span>
@@ -2140,13 +2291,21 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
                       const extensions = fileType === 'video'
                         ? ['webm', 'ogg', 'ogv']
                         : ['jpg', 'jpeg', 'jfif', 'png', 'bmp', 'gif', 'svg', 'webp'];
-                      const selected = await open({
-                        directory: prop.type === 'directory',
-                        multiple: false,
-                        ...(prop.type !== 'directory' && extensions.length > 0
-                          ? { filters: [{ name: fileType === 'video' ? 'Video' : 'Image', extensions }] }
-                          : {}),
-                      });
+                      let selected: string | string[] | null;
+                      try {
+                        selected = await open({
+                          directory: prop.type === 'directory',
+                          multiple: false,
+                          ...(prop.type !== 'directory' && extensions.length > 0
+                            ? { filters: [{ name: fileType === 'video' ? 'Video' : 'Image', extensions }] }
+                            : {}),
+                        });
+                      } catch (err) {
+                        // The picker itself failed to open: dialog channel,
+                        // no recovery re-list (nothing was written).
+                        reportDialogError(err);
+                        return;
+                      }
                       if (typeof selected === 'string') {
                         const value = prop.type === 'scenetexture' || prop.type === 'directory'
                           ? relativizeToInstallDir(selected, installDir)
@@ -2154,7 +2313,7 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
                         handleChange(prop.key, value);
                       }
                     } catch (err) {
-                      onWriteErrorRef.current?.(err);
+                      reportDialogError(err);
                     }
                   }}
                 >

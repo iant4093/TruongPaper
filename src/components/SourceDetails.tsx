@@ -143,6 +143,18 @@ const ensurePhotoFilterWriteTracking = (): void => {
   } catch { /* tracking is best-effort: writes still delegate unwrapped */ }
 };
 try { ensurePhotoFilterWriteTracking(); } catch { /* store unavailable at import: drawer mount re-checks */ }
+// Re-wrap immediately whenever the store's setPhotoFilter action is
+// replaced (never wait for a drawer mount): the Photos view's toggle /
+// mode writes must bump this registry from the moment they are sent, and
+// a replacement action sent before the next drawer mount would otherwise
+// race untracked — the drawer gate would read "no write in flight" over
+// the view's stale-prefixed send. (The drawer-mount re-check above stays
+// as a belt-and-braces path.)
+try {
+  useAppStore.subscribe((state, prevState) => {
+    if (state.setPhotoFilter !== prevState.setPhotoFilter) ensurePhotoFilterWriteTracking();
+  });
+} catch { /* store subscribe unavailable: import-time wrap + mount re-check stand */ }
 
 /**
  * Shared playback-Next pending registry, keyed by monitor id (like the

@@ -276,6 +276,18 @@ const ensureDownloadSourceTracking = (): void => {
   } catch { /* tracking is best-effort: downloads still delegate unwrapped */ }
 };
 try { ensureDownloadSourceTracking(); } catch { /* store unavailable at import: mount re-checks */ }
+// Re-wrap IMMEDIATELY whenever the store's download action is replaced
+// (a mock/test double, a recreated store action): the import-time wrap
+// above only covers the function current at import, and the modal-mount
+// re-check is too late — a Library-card start through the replacement
+// happens BEFORE any preview mounts, so without this it was never
+// recorded and the modal mislabelled the external GG attempt as Steam.
+// Unconditional at module import time, and kept wrapped thereafter.
+try {
+  useAppStore.subscribe((state, prevState) => {
+    if (state.downloadWorkshopItem !== prevState.downloadWorkshopItem) ensureDownloadSourceTracking();
+  });
+} catch { /* store subscribe unavailable: import-time wrap + mount re-check stand */ }
 
 /** Cancelling marks clear on a downloading→finished transition derived from
  *  the app store itself (module subscriber), not from a per-instance

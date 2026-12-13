@@ -25,7 +25,7 @@ import { compareSavedAlbums, legacyAlbumsToMigrate, mergeNewWallpapers, useAppSt
 import { useFeedback } from '../src/store/feedback';
 import { IPC_COMMANDS } from '../src/types/ipc';
 
-const status = { filterMode: 'all', featuredOnly: false, unusedQueue: [], favoritePhotos: [], currentPhotoByMonitor: {}, cachedBytes: 0, maxCacheBytes: 1, historyCount: 0, blacklistCount: 0, isRefilling: false, rateLimitRemaining: 100 };
+const status = { filterMode: 'all' as const, featuredOnly: false, unusedQueue: [], favoritePhotos: [], currentPhotoByMonitor: {}, cachedBytes: 0, maxCacheBytes: 1, historyCount: 0, blacklistCount: 0, isRefilling: false, rateLimitRemaining: 100, offline: false, showingCachedOnly: false };
 const initial = useAppStore.getState();
 const initialFeedback = useFeedback.getState();
 
@@ -97,8 +97,16 @@ describe('store → invoke() contract', () => {
     // returning a DISTINCT non-null login — asserting the landed value
     // below then proves the steam_account slice really landed (from the
     // initial null, a missing landing would also read null).
+    // Round-33: same sentinel treatment for photoStatus — seed a stale
+    // status whose identifying fields differ from the backend's landed
+    // status in BOTH directions, so a dropped photo_get_status landing
+    // (leaving the seed in place) fails the landed asserts below.
     useAppStore.setState({ selectedWallpaperId: 'workshop:does-not-exist', steamAccount: 'stale-account-before-refresh' });
     responses.steam_account = 'refreshed-user';
+    const stalePhotoStatus = { ...status, cachedBytes: 999001, historyCount: 888001 };
+    const landedPhotoStatus = { ...status, cachedBytes: 424242, historyCount: 777002 };
+    responses.photo_get_status = landedPhotoStatus;
+    useAppStore.setState({ photoStatus: stalePhotoStatus });
     await useAppStore.getState().refreshAll();
     expect(calls().map((c) => c[0]).sort()).toEqual(
       ['library_list_wallpapers', 'monitors_list', 'photo_get_status', 'photo_list_albums', 'playlist_list', 'settings_get', 'steam_account', 'wallpaper_list_presets'].sort()
@@ -110,6 +118,13 @@ describe('store → invoke() contract', () => {
     // false after a successful read would block that normalization forever).
     expect(useAppStore.getState().playlistsLoaded).toBe(true);
     expect(useAppStore.getState().steamAccount).toBe('refreshed-user'); // seeded stale non-null replaced by the landing
+    // photoStatus sentinel landed: the stale seed is gone, replaced by
+    // the backend's distinct status (asserted against the landed object,
+    // not merely "non-null" — the seed was non-null too).
+    expect(useAppStore.getState().photoStatus).toEqual(landedPhotoStatus);
+    expect(useAppStore.getState().photoStatus?.cachedBytes).toBe(424242);
+    expect(useAppStore.getState().photoStatus?.cachedBytes).not.toBe(stalePhotoStatus.cachedBytes);
+    expect(useAppStore.getState().photoStatus?.historyCount).toBe(777002);
     delete responses.steam_account;
   });
 
@@ -443,8 +458,14 @@ describe('store → invoke() contract', () => {
     expect(calls().some(([cmd]) => cmd === 'monitor_apply_wallpaper')).toBe(false);
     // Retry the restored prompt with the backend now accepting: trust is
     // recorded and the parked source replays onto its monitor.
+    // Round-33: mockClear between the failure and the retry so the
+    // set_trusted assert after the retry pins the RETRY's write — without
+    // the clear, the first (failed) attempt's call alone would satisfy it
+    // even if the retry never reached the backend.
+    invokeMock.mockClear();
     failTrust = false;
     await useAppStore.getState().confirmApplicationTrust(appId);
+    expect(calls()).toContainEqual(['application_set_trusted', { wallpaperId: appId, expectedFingerprint: 'fp-generic-92e' }]);
     expect(useAppStore.getState().pendingUntrustedApplication).toBeNull();
     expect(calls()).toContainEqual(['monitor_apply_wallpaper', { monitorId: 'M1', source: { kind: 'workshop', wallpaperId: appId } }]);
   });
@@ -497,6 +518,10 @@ describe('store → invoke() contract', () => {
     expect(calls().some(([cmd]) => cmd === 'monitor_apply_wallpaper')).toBe(false);
     // Retry the restored prompt with the backend now accepting: trust is
     // recorded bound to the SAME fingerprint and the parked apply replays.
+    // Round-33: mockClear between the failure and the retry so the
+    // set_trusted assert below pins the RETRY's write specifically (the
+    // failed first attempt also recorded one under the hood).
+    invokeMock.mockClear();
     failTrust = false;
     await useAppStore.getState().confirmApplicationTrust(appId);
     expect(useAppStore.getState().pendingUntrustedApplication).toBeNull();
@@ -667,6 +692,263 @@ describe('store → invoke() contract', () => {
     // must never bind to bytes re-read at click time.
     expect(useAppStore.getState().pendingUntrustedApplication).toBeNull();
     expect(calls()).toEqual([['application_is_trusted', { wallpaperId: appId }]]);
+  });
+
+  it('round-33: an is_trusted REJECTION parks a KNOWN Application (reject reads as untrusted, fingerprint still captured)', async () => {
+    const appId = 'workshop:trust-isreject-known-33';
+    const monitorId = 'M-isreject-known-33';
+    useAppStore.setState({
+      monitors: [{ monitorId, userPaused: false, activeSource: { kind: 'photo_api' } } as never],
+      wallpapers: [{ wallpaperId: appId, title: 'Reject Known App', type: 'application', userProperties: {}, adjustments: {} } as never],
+    });
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'application_is_trusted') throw new Error('is_trusted backend down');
+      if (cmd === 'application_fingerprint') return 'fp-isreject-known-33';
+      return responses[cmd] ?? null;
+    });
+    // The reject is caught as trusted=false (fail-closed): the apply must
+    // park bound to the captured fingerprint — never fall through to a
+    // blind backend apply, and never surface the IPC error as the outcome.
+    await expect(useAppStore.getState().applyMonitorSource(monitorId, { kind: 'workshop', wallpaperId: appId }))
+      .rejects.toMatchObject({ name: 'CancelledError' });
+    expect(calls()).toEqual([
+      ['application_is_trusted', { wallpaperId: appId }],
+      ['application_fingerprint', { wallpaperId: appId }],
+    ]);
+    expect(useAppStore.getState().pendingUntrustedApplication).toMatchObject({
+      wallpaperId: appId, monitorId, fingerprint: 'fp-isreject-known-33', expectedFingerprint: 'fp-isreject-known-33',
+      source: { kind: 'workshop', wallpaperId: appId },
+    });
+    expect(useAppStore.getState().pendingUntrustedApplication?.probeParked).toBeUndefined(); // known-app park, not probe
+    expect(calls().some(([cmd]) => cmd === 'monitor_apply_wallpaper')).toBe(false);
+  });
+
+  it('round-33: an is_trusted REJECTION probe-parks a locally-unknown Application (reject reads as untrusted)', async () => {
+    const appId = 'workshop:trust-isreject-probe-33';
+    const monitorId = 'M-isreject-probe-33';
+    useAppStore.setState({
+      monitors: [{ monitorId, userPaused: false, activeSource: { kind: 'photo_api' } } as never],
+      wallpapers: [], // locally unknown: probe path
+    });
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'library_list_wallpapers') return [];
+      if (cmd === 'application_fingerprint') return 'fp-isreject-probe-33';
+      if (cmd === 'application_is_trusted') throw new Error('is_trusted backend down');
+      return responses[cmd] ?? null;
+    });
+    // Probe twin of the known-app leg: list miss → readable fingerprint →
+    // is_trusted REJECTS → treated untrusted → probe-park, no blind apply.
+    await expect(useAppStore.getState().applyMonitorSource(monitorId, { kind: 'workshop', wallpaperId: appId }))
+      .rejects.toMatchObject({ name: 'CancelledError' });
+    expect(calls()).toEqual([
+      ['library_list_wallpapers', undefined],
+      ['application_fingerprint', { wallpaperId: appId }],
+      ['application_is_trusted', { wallpaperId: appId }],
+    ]);
+    expect(useAppStore.getState().pendingUntrustedApplication).toMatchObject({
+      wallpaperId: appId, monitorId, fingerprint: 'fp-isreject-probe-33', expectedFingerprint: 'fp-isreject-probe-33',
+      source: { kind: 'workshop', wallpaperId: appId }, probeParked: true,
+    });
+    expect(calls().some(([cmd]) => cmd === 'monitor_apply_wallpaper')).toBe(false);
+  });
+
+  it('round-33: a confirm-recheck is_trusted REJECTION fails CLOSED (no shortcut — the set_trusted write still runs)', async () => {
+    const appId = 'workshop:trust-isreject-confirm-33';
+    const monitorId = 'M-isreject-confirm-33';
+    useAppStore.setState({
+      monitors: [{ monitorId, userPaused: false, activeSource: { kind: 'photo_api' } } as never],
+      wallpapers: [{ wallpaperId: appId, title: 'Reject Confirm App', type: 'application', userProperties: {}, adjustments: {} } as never],
+      pendingUntrustedApplication: {
+        wallpaperId: appId, monitorId, source: { kind: 'workshop', wallpaperId: appId },
+        fingerprint: 'fp-recheck-reject-33', expectedFingerprint: 'fp-recheck-reject-33',
+      } as never,
+    });
+    let trusted = false;
+    let recheckRejected = false;
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'application_is_trusted') {
+        // Only the FIRST read (confirm's recheck) rejects; reads after a
+        // recorded trust succeed, so the replay's own gate can pass.
+        if (!recheckRejected) { recheckRejected = true; throw new Error('is_trusted backend down'); }
+        return trusted;
+      }
+      if (cmd === 'application_fingerprint') return 'fp-recheck-reject-33';
+      if (cmd === 'application_set_trusted') { trusted = true; return null; }
+      if (cmd === 'monitors_list') return [{ monitorId, userPaused: false, activeSource: { kind: 'workshop', wallpaperId: appId }, activeWallpaperId: appId }];
+      return responses[cmd] ?? null;
+    });
+    await useAppStore.getState().confirmApplicationTrust(appId);
+    // Fail-closed pin: the reject read as NOT trusted, so confirm could
+    // not take the already-trusted shortcut — it recorded trust bound to
+    // the parked fingerprint first, then replayed. A fail-open catch
+    // (trusted=true on reject) would shortcut on the matching
+    // fingerprint and never write.
+    expect(calls()).toContainEqual(['application_set_trusted', { wallpaperId: appId, expectedFingerprint: 'fp-recheck-reject-33' }]);
+    expect(calls().filter(([cmd]) => cmd === 'application_set_trusted')).toHaveLength(1);
+    expect(calls()).toContainEqual(['monitor_apply_wallpaper', { monitorId, source: { kind: 'workshop', wallpaperId: appId } }]);
+    expect(useAppStore.getState().pendingUntrustedApplication).toBeNull();
+    expect(useAppStore.getState().monitors[0].activeSource).toEqual({ kind: 'workshop', wallpaperId: appId });
+  });
+
+  it('round-33: a set_trusted ATOMIC changed-since refusal takes the REFRESH path (refreshed fingerprint, not the stale generic restore)', async () => {
+    const appId = 'workshop:trust-atomic-changed-33';
+    const monitorId = 'M-atomic-changed-33';
+    useAppStore.setState({
+      monitors: [{ monitorId, userPaused: false, activeSource: { kind: 'photo_api' } } as never],
+      pendingUntrustedApplication: {
+        wallpaperId: appId, monitorId, source: { kind: 'workshop', wallpaperId: appId },
+        fingerprint: 'fp-old-atomic-33', expectedFingerprint: 'fp-old-atomic-33',
+      } as never,
+    });
+    invokeMock.mockImplementation(async (cmd: string) => {
+      // Not trusted (no shortcut leg): the bytes swap lands right at the
+      // write, so the BACKEND's atomic refusal is what throws changed-
+      // since — distinct from the shortcut-mismatch legs above where
+      // set_trusted is never reached.
+      if (cmd === 'application_is_trusted') return false;
+      if (cmd === 'application_fingerprint') return 'fp-new-atomic-33';
+      if (cmd === 'application_set_trusted') throw new Error('The Application executable changed since it was reviewed; refusing to trust it');
+      return responses[cmd] ?? null;
+    });
+    await expect(useAppStore.getState().confirmApplicationTrust(appId)).rejects.toThrow(/changed since it was reviewed/);
+    // The refused write went out bound to the OLD reviewed fingerprint…
+    expect(calls()).toContainEqual(['application_set_trusted', { wallpaperId: appId, expectedFingerprint: 'fp-old-atomic-33' }]);
+    // …and the restore REFRESHED both fingerprint fields to the current
+    // bytes (the changed-since branch), NOT the generic restore that
+    // would re-surface the stale fp-old a retry could only mismatch on.
+    expect(useAppStore.getState().pendingUntrustedApplication).toMatchObject({
+      wallpaperId: appId, monitorId, fingerprint: 'fp-new-atomic-33', expectedFingerprint: 'fp-new-atomic-33',
+    });
+    expect(useAppStore.getState().pendingUntrustedApplication?.fingerprint).not.toBe('fp-old-atomic-33');
+    expect(useAppStore.getState().pendingUntrustedApplication?.source).toEqual({ kind: 'workshop', wallpaperId: appId });
+    // Exactly one fingerprint read: the refresh re-read (trusted=false
+    // meant no shortcut compare read preceded it).
+    expect(calls().filter(([cmd]) => cmd === 'application_fingerprint')).toHaveLength(1);
+    expect(calls().some(([cmd]) => cmd === 'monitor_apply_wallpaper')).toBe(false);
+  });
+
+  it('round-33: concurrent confirmApplicationTrust for the SAME pending shares one run (one write, one replay)', async () => {
+    const appId = 'workshop:trust-conc-same-33';
+    const monitorId = 'M-conc-same-33';
+    useAppStore.setState({
+      monitors: [{ monitorId, userPaused: false, activeSource: { kind: 'photo_api' } } as never],
+      wallpapers: [{ wallpaperId: appId, title: 'Concurrent Same App', type: 'application', userProperties: {}, adjustments: {} } as never],
+      pendingUntrustedApplication: {
+        wallpaperId: appId, monitorId, source: { kind: 'workshop', wallpaperId: appId },
+        fingerprint: 'fp-conc-same-33', expectedFingerprint: 'fp-conc-same-33',
+      } as never,
+    });
+    let trusted = false;
+    let releaseRecheck!: () => void;
+    const recheckGate = new Promise<void>((resolve) => { releaseRecheck = resolve; });
+    let gateArmed = true;
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'application_is_trusted') {
+        if (gateArmed) { gateArmed = false; await recheckGate; }
+        return trusted;
+      }
+      if (cmd === 'application_fingerprint') return 'fp-conc-same-33';
+      if (cmd === 'application_set_trusted') { trusted = true; return null; }
+      if (cmd === 'monitors_list') return [{ monitorId, userPaused: false, activeSource: { kind: 'workshop', wallpaperId: appId }, activeWallpaperId: appId }];
+      return responses[cmd] ?? null;
+    });
+    const first = useAppStore.getState().confirmApplicationTrust(appId);
+    await vi.waitFor(() => expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'application_is_trusted')).toBe(true));
+    expect(useAppStore.getState().pendingUntrustedApplication).toBeNull(); // first run owns (and cleared) the slot
+    // Second concurrent call for the same pending: the slot is already
+    // cleared, so it must join the in-flight run, not start a second
+    // confirm (which would double-write trust / double-replay).
+    const second = useAppStore.getState().confirmApplicationTrust(appId);
+    releaseRecheck();
+    await expect(first).resolves.toBeUndefined();
+    await expect(second).resolves.toBeUndefined();
+    expect(calls().filter(([cmd]) => cmd === 'application_set_trusted')).toEqual([
+      ['application_set_trusted', { wallpaperId: appId, expectedFingerprint: 'fp-conc-same-33' }],
+    ]);
+    expect(calls().filter(([cmd]) => cmd === 'monitor_apply_wallpaper')).toHaveLength(1);
+    expect(calls().filter(([cmd]) => cmd === 'application_is_trusted')).toHaveLength(2); // recheck + replay gate
+    expect(useAppStore.getState().pendingUntrustedApplication).toBeNull();
+    expect(useAppStore.getState().monitors[0].activeSource).toEqual({ kind: 'workshop', wallpaperId: appId });
+  });
+
+  it('round-33: concurrent confirmApplicationTrust for DIFFERENT ids serializes (B waits for A, then runs its own confirm)', async () => {
+    const appA = 'workshop:trust-conc-a-33';
+    const appB = 'workshop:trust-conc-b-33';
+    const monA = 'M-conc-a-33';
+    const monB = 'M-conc-b-33';
+    useAppStore.setState({
+      monitors: [
+        { monitorId: monA, userPaused: false, activeSource: { kind: 'photo_api' } } as never,
+        { monitorId: monB, userPaused: false, activeSource: { kind: 'photo_api' } } as never,
+      ],
+      wallpapers: [
+        { wallpaperId: appA, title: 'Concurrent A', type: 'application', userProperties: {}, adjustments: {} } as never,
+        { wallpaperId: appB, title: 'Concurrent B', type: 'application', userProperties: {}, adjustments: {} } as never,
+      ],
+      pendingUntrustedApplication: {
+        wallpaperId: appA, monitorId: monA, source: { kind: 'workshop', wallpaperId: appA },
+        fingerprint: 'fp-conc-a-33', expectedFingerprint: 'fp-conc-a-33',
+      } as never,
+    });
+    const trustedIds = new Set<string>();
+    const orderLog: string[] = [];
+    let releaseA!: () => void;
+    const gateA = new Promise<void>((resolve) => { releaseA = resolve; });
+    let gateArmed = true;
+    invokeMock.mockImplementation(async (cmd: string, args?: unknown) => {
+      const id = (args as { wallpaperId?: string } | undefined)?.wallpaperId ?? '';
+      if (cmd === 'application_is_trusted') {
+        if (id === appA && gateArmed) { gateArmed = false; await gateA; }
+        return trustedIds.has(id);
+      }
+      if (cmd === 'application_fingerprint') return id === appA ? 'fp-conc-a-33' : 'fp-conc-b-33';
+      if (cmd === 'application_set_trusted') { trustedIds.add(id); orderLog.push(`set:${id}`); return null; }
+      if (cmd === 'monitor_apply_wallpaper') {
+        const sourceId = (args as { source?: { wallpaperId?: string } } | undefined)?.source?.wallpaperId ?? '';
+        orderLog.push(`apply:${sourceId}`);
+        return null;
+      }
+      if (cmd === 'monitors_list') return [
+        { monitorId: monA, userPaused: false, activeSource: { kind: 'workshop', wallpaperId: appA }, activeWallpaperId: appA },
+        { monitorId: monB, userPaused: false, activeSource: { kind: 'workshop', wallpaperId: appB }, activeWallpaperId: appB },
+      ];
+      return responses[cmd] ?? null;
+    });
+    const confirmA = useAppStore.getState().confirmApplicationTrust(appA);
+    await vi.waitFor(() => expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'application_is_trusted')).toBe(true));
+    // A second pending surfaces while A is mid-confirm (slot was cleared).
+    useAppStore.setState({
+      pendingUntrustedApplication: {
+        wallpaperId: appB, monitorId: monB, source: { kind: 'workshop', wallpaperId: appB },
+        fingerprint: 'fp-conc-b-33', expectedFingerprint: 'fp-conc-b-33',
+      } as never,
+    });
+    let bSettled = false;
+    const confirmB = useAppStore.getState().confirmApplicationTrust(appB);
+    void confirmB.then(() => { bSettled = true; }, () => { bSettled = true; });
+    // B must WAIT for the running confirm: no B trust read/write and no
+    // settle while A is gated — a parallel-runs mutant would race B's
+    // write ahead of A's replay.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await Promise.resolve();
+    expect(bSettled).toBe(false);
+    expect(orderLog).toEqual([]);
+    expect(calls().filter(([, args]) => (args as { wallpaperId?: string } | undefined)?.wallpaperId === appB)).toEqual([]);
+    releaseA();
+    await expect(confirmA).resolves.toBeUndefined();
+    await expect(confirmB).resolves.toBeUndefined();
+    expect(bSettled).toBe(true);
+    // Serialized, not parallel and not shared: A's write+replay land
+    // strictly before B's own write+replay, each bound to its own
+    // parked fingerprint.
+    expect(orderLog).toEqual([`set:${appA}`, `apply:${appA}`, `set:${appB}`, `apply:${appB}`]);
+    expect(calls().filter(([cmd]) => cmd === 'application_set_trusted')).toEqual([
+      ['application_set_trusted', { wallpaperId: appA, expectedFingerprint: 'fp-conc-a-33' }],
+      ['application_set_trusted', { wallpaperId: appB, expectedFingerprint: 'fp-conc-b-33' }],
+    ]);
+    expect(useAppStore.getState().pendingUntrustedApplication).toBeNull();
+    expect(useAppStore.getState().monitors.find((m) => m.monitorId === monA)?.activeSource).toEqual({ kind: 'workshop', wallpaperId: appA });
+    expect(useAppStore.getState().monitors.find((m) => m.monitorId === monB)?.activeSource).toEqual({ kind: 'workshop', wallpaperId: appB });
   });
 
   it.each([

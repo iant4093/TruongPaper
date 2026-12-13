@@ -4,7 +4,7 @@ import { expect, it, vi } from 'vitest';
 
 const stage = readFileSync(new URL('../src-tauri/src/wallpaper-stage.js', import.meta.url), 'utf8');
 
-function page(opts: { nullRootAtLoad?: boolean; reducedMotion?: boolean; computedOpacity?: string; computedOpacityThrows?: boolean; throwingStyleGetter?: boolean } = {}) {
+function page(opts: { nullRootAtLoad?: boolean; reducedMotion?: boolean; computedOpacity?: string; computedOpacityThrows?: boolean; throwingStyleGetter?: boolean; throwingDisplaySetter?: boolean; throwingDisabledSetter?: boolean; rafThrowsOnce?: boolean; timerThrows?: boolean } = {}) {
   // Stateful cover presence (round-28 #3): the conceal CSS zeroes the
   // root's opacity while the cover is appended AND ACTIVE, so a
   // faithful getComputedStyle fake must return 0 in exactly that
@@ -29,6 +29,32 @@ function page(opts: { nullRootAtLoad?: boolean; reducedMotion?: boolean; compute
       get: () => { throw new Error('style getter exploded'); },
     });
   }
+  // Round-33: a cover whose style DISPLAY SETTER throws (reads still
+  // work): the reveal's independently-guarded neutralization legs must
+  // not let the display refusal block the load-bearing `disabled` leg.
+  if (opts.throwingDisplaySetter) {
+    let displayLevel = '';
+    Object.defineProperty(cover.style, 'display', {
+      configurable: true,
+      get: () => displayLevel,
+      set: () => { throw new Error('display setter exploded'); },
+    });
+  }
+  // Round-33 twin: a cover whose `disabled` SETTER throws: the display
+  // leg (and the reveal as a whole) must still proceed — each
+  // neutralization leg is guarded independently (round-30).
+  if (opts.throwingDisabledSetter) {
+    let disabledLevel = false;
+    Object.defineProperty(cover, 'disabled', {
+      configurable: true,
+      get: () => disabledLevel,
+      set: () => { throw new Error('disabled setter exploded'); },
+    });
+  }
+  // Round-33: mutable clock-fault toggles for the ready handshake —
+  // `rafThrowsRemaining` consumes one fault per throwing rAF request;
+  // `timerThrows` refuses every fallback arm until flipped off by a test.
+  const clockFaults = { rafThrowsRemaining: opts.rafThrowsOnce ? 1 : 0, timerThrows: opts.timerThrows ?? false };
   const root = {
     append: vi.fn((el: unknown) => { if (el === cover) coverAppended = true; }),
     animate: vi.fn(() => ({})),
@@ -106,14 +132,20 @@ function page(opts: { nullRootAtLoad?: boolean; reducedMotion?: boolean; compute
     Event: class {
       constructor(readonly type: string) {}
     },
-    requestAnimationFrame: (cb: (time: number) => void) => { rafQueue.push(cb); return rafQueue.length; },
-    setTimeout: (cb: () => void, delay?: number) => { timers.push({ cb, delay }); return timers.length; },
+    requestAnimationFrame: (cb: (time: number) => void) => {
+      if (clockFaults.rafThrowsRemaining > 0) { clockFaults.rafThrowsRemaining -= 1; throw new Error('requestAnimationFrame unavailable'); }
+      rafQueue.push(cb); return rafQueue.length;
+    },
+    setTimeout: (cb: () => void, delay?: number) => {
+      if (clockFaults.timerThrows) throw new Error('setTimeout unavailable');
+      timers.push({ cb, delay }); return timers.length;
+    },
   });
   const reveal = win.__truongpaper_reveal as () => void;
   const signalReady = win.__truongpaper_signal_ready as (() => void) | undefined;
   const stepRaf = () => { const cb = rafQueue.shift(); if (cb) cb(0); };
   const fireTimers = () => { for (const timer of timers.splice(0)) timer.cb(); };
-  return { cover, root, win, document, matchMedia, getComputedStyle, dispatched, reveal, observers, rafQueue, timers, signalReady, stepRaf, fireTimers, createdTags, disabledDuringReads, displayDuringReads, readyHrefSets: () => hrefSets };
+  return { cover, root, win, document, matchMedia, getComputedStyle, dispatched, reveal, observers, rafQueue, timers, signalReady, stepRaf, fireTimers, createdTags, disabledDuringReads, displayDuringReads, clockFaults, readyHrefSets: () => hrefSets };
 }
 
 it('round-26: normal load conceals IMMEDIATELY (cover appended before any reveal) as a <style> carrying the opacity CSS', () => {
@@ -452,4 +484,123 @@ it('round-31 #26: a THROWING cover.style getter does not abort reveal — the di
   expect(p.cover.disabled).toBe(false); // restored after the read
   expect(p.cover.remove).toHaveBeenCalledTimes(1);
   expect(p.dispatched).toEqual(['truongpaper:revealed']);
+});
+
+it('round-33: ready handshake — a THROWING requestAnimationFrame does not sink the handshake: the fallback timer still arms and sends (exactly once)', () => {
+  const p = page({ rafThrowsOnce: true });
+  expect(p.signalReady).toBeTypeOf('function');
+  // Each leg is attempted independently: the timer leg arms, the rAF
+  // leg's throw is caught, and with one leg armed the call neither
+  // throws nor needs a retry — the fallback alone carries the send.
+  expect(() => p.signalReady!()).not.toThrow();
+  expect(p.timers).toEqual([expect.objectContaining({ delay: 200 })]);
+  expect(p.rafQueue).toHaveLength(0); // the throwing rAF queued nothing
+  expect(p.readyHrefSets()).toBe(0); // send is scheduled, not synchronous
+  // The armed fallback sends; a host re-signal afterwards is a latched
+  // no-op (no second timer, no re-send).
+  p.fireTimers();
+  expect((p.win.location as { href: string }).href).toBe('wpe://localhost/__truongpaper_ready__');
+  expect(p.readyHrefSets()).toBe(1);
+  p.signalReady!();
+  expect(p.timers).toHaveLength(0);
+  p.stepRaf();
+  expect(p.readyHrefSets()).toBe(1);
+  // Both legs refusing: neither arms, so the FIRST error propagates and
+  // NO latch is set — once the clocks heal, the retry arms and sends.
+  const q = page({ rafThrowsOnce: true, timerThrows: true });
+  expect(() => q.signalReady!()).toThrow(/setTimeout unavailable/);
+  expect(q.timers).toHaveLength(0);
+  expect(q.rafQueue).toHaveLength(0);
+  expect(q.readyHrefSets()).toBe(0);
+  q.clockFaults.timerThrows = false;
+  q.signalReady!();
+  expect(q.timers).toEqual([expect.objectContaining({ delay: 200 })]);
+  q.fireTimers();
+  expect(q.readyHrefSets()).toBe(1);
+});
+
+it('round-33: ready handshake — a THROWING setTimeout fallback does not sink the handshake: rAF still arms and sends (exactly once)', () => {
+  const p = page({ timerThrows: true });
+  // The fallback leg throws and is caught; the double-rAF leg still
+  // runs and arms, so the call does not throw and needs no retry — a
+  // sequential-unguarded handshake would throw at the timer and never
+  // queue a frame (every host retry re-throwing at the same timer).
+  expect(() => p.signalReady!()).not.toThrow();
+  expect(p.timers).toHaveLength(0); // the throwing fallback armed nothing
+  expect(p.rafQueue).toHaveLength(1); // …but the frame leg armed
+  expect(p.readyHrefSets()).toBe(0);
+  p.stepRaf();
+  expect(p.readyHrefSets()).toBe(0); // double-rAF: one frame is not enough
+  p.stepRaf();
+  expect((p.win.location as { href: string }).href).toBe('wpe://localhost/__truongpaper_ready__');
+  expect(p.readyHrefSets()).toBe(1);
+  // Latched: a re-signal queues nothing further (and the still-throwing
+  // timer leg is never re-attempted behind the latch).
+  p.signalReady!();
+  expect(p.rafQueue).toHaveLength(0);
+  p.stepRaf();
+  p.fireTimers();
+  expect(p.readyHrefSets()).toBe(1);
+});
+
+it('round-33: a THROWING cover.style display SETTER does not abort reveal — the disabled leg still neutralizes and the reveal completes', () => {
+  const p = page({ throwingDisplaySetter: true });
+  // Precondition: writing display really throws on this fake (reads work).
+  expect(() => { p.cover.style.display = 'none'; }).toThrow(/display setter exploded/);
+  // The guarded display write is refused, but the load-bearing sheet
+  // `disabled` leg lands, the live read runs under it, and the reveal
+  // completes (fade + remove + dispatch) — an unguarded display write
+  // would abort the whole reveal before any of those.
+  p.reveal();
+  expect(p.disabledDuringReads).toEqual([true]); // sheet disabled during the live read
+  expect(p.displayDuringReads).toEqual(['']); // display stayed at the prior (setter refused)
+  expect(p.root.animate).toHaveBeenCalledTimes(1);
+  expect(p.root.animate).toHaveBeenCalledWith(
+    [{ opacity: 0 }, { opacity: '1' }],
+    { id: 'truongpaper-reveal', duration: 180, easing: 'ease-out' },
+  );
+  expect(p.cover.disabled).toBe(false); // restored after the read
+  expect(p.cover.remove).toHaveBeenCalledTimes(1);
+  expect(p.dispatched).toEqual(['truongpaper:revealed']);
+});
+
+it('round-33: a THROWING cover disabled SETTER does not abort reveal — the display leg carries and the reveal completes', () => {
+  const p = page({ throwingDisabledSetter: true });
+  // Precondition: writing disabled really throws on this fake (reads work).
+  expect(() => { p.cover.disabled = true; }).toThrow(/disabled setter exploded/);
+  expect(p.cover.disabled).toBe(false); // the refused write never landed
+  // The load-bearing leg is refused, but each leg is guarded
+  // independently: display:none still neutralizes on this fake, the
+  // live read + fade + remove + dispatch all run, and the restore's
+  // own refused write is swallowed too.
+  p.reveal();
+  expect(p.disabledDuringReads).toEqual([false]); // setter refused: sheet stayed enabled during the read
+  expect(p.displayDuringReads).toEqual(['none']); // the display leg landed
+  expect(p.root.animate).toHaveBeenCalledTimes(1);
+  expect(p.root.animate).toHaveBeenCalledWith(
+    [{ opacity: 0 }, { opacity: '1' }],
+    { id: 'truongpaper-reveal', duration: 180, easing: 'ease-out' },
+  );
+  expect(p.cover.remove).toHaveBeenCalledTimes(1);
+  expect(p.dispatched).toEqual(['truongpaper:revealed']);
+  expect(p.cover.disabled).toBe(false); // still false: every refused write stayed refused, none leaked
+});
+
+it('round-33: reduced-motion reveal NEVER reads getComputedStyle — a throwing read cannot abort it', () => {
+  const p = page({ reducedMotion: true, computedOpacityThrows: true });
+  // Precondition: the computed-style read really throws on this fake.
+  expect(() => p.getComputedStyle(p.root)).toThrow(/getComputedStyle unavailable/);
+  p.getComputedStyle.mockClear();
+  // The reduced-motion branch skips neutralization + live read + fade
+  // entirely: reveal removes the cover and dispatches without touching
+  // the throwing read (a mutant reading unconditionally would abort
+  // here and leave the page concealed, undispatched).
+  p.reveal();
+  expect(p.matchMedia).toHaveBeenCalledWith('(prefers-reduced-motion: reduce)');
+  expect(p.getComputedStyle).not.toHaveBeenCalled();
+  expect(p.root.animate).not.toHaveBeenCalled();
+  expect(p.cover.remove).toHaveBeenCalledTimes(1);
+  expect(p.dispatched).toEqual(['truongpaper:revealed']);
+  p.reveal();
+  expect(p.cover.remove).toHaveBeenCalledTimes(1); // latched
 });

@@ -317,14 +317,15 @@ function explicitReadingOrderOf(el: Element | null): number | null {
   }
   const parsed = computedIntegerValue(el, 'readingOrder');
   if (parsed !== null) {
-    // A computed "0" in a supporting engine is the DEFAULT for every
-    // element, indistinguishable from an explicit stylesheet 0: treat
-    // it as UNSET and keep walking ancestors (a wrapper's non-zero
-    // reading-order must position its descendants). Only an INLINE
-    // 0 (handled above) is authoritative here. If the whole chain
-    // is computed-zero, effectiveReadingOrderOf falls back to the
-    // element's own readingOrderOf — 0 either way.
-    return parsed !== 0 ? parsed : null;
+    // A VALID computed value is present — including a cascaded 0 (a
+    // stylesheet !important 0 overriding an inline declaration the
+    // engine dropped/notionally carries, exactly the parity case the
+    // non-explicit readingOrderOf returns). Returning null for it kept
+    // walking ancestors and let a wrapper's reading-order misposition
+    // this element. Engines report no valid value (null) when no rule
+    // applies, so only a truly absent computed value keeps the walk
+    // going (a wrapper's non-zero still positions descendants then).
+    return parsed;
   }
   return null;
 }
@@ -359,10 +360,9 @@ function cssOrderOf(el: Element | null): number {
 }
 
 /** Explicit CSS `order` of ONE element: inline declaration, else the
- *  COMPUTED value when the engine reports a non-zero integer (a stylesheet
- *  rule on a wrapper counts; a computed "0" is the default for every
- *  element and is indistinguishable from an explicit stylesheet 0, so it
- *  keeps the ancestor walk going — mirroring explicitReadingOrderOf). */
+ *  COMPUTED value when the engine reports a valid integer — INCLUDING a
+ *  cascaded 0 (parity with cssOrderOf; see explicitReadingOrderOf). Only a
+ *  truly absent computed value (null) keeps the ancestor walk going. */
 function explicitCssOrderOf(el: Element | null): number | null {
   if (!el) return null;
   const inline = parseInlineIntegerDeclaration(el, 'order');
@@ -377,7 +377,7 @@ function explicitCssOrderOf(el: Element | null): number | null {
     return inline.value;
   }
   const parsed = computedIntegerValue(el, 'order');
-  return parsed !== null && parsed !== 0 ? parsed : null;
+  return parsed;
 }
 
 /** Effective CSS `order` for reading-flow tie-breaks: the nearest
@@ -400,6 +400,28 @@ function effectiveCssOrderOf(el: Element | null, scopeEl: Element | null): numbe
 
 function isPopoverElement(node: Element): boolean {
   try { return (node as HTMLElement).hasAttribute?.('popover') ?? false; } catch { return false; }
+}
+
+/** Whether these mutations ADD an iframe, a popover, or a popover trigger
+ *  anywhere in an added subtree (flat-tree walk of the added node only).
+ *  The iframe/popover observers below gate their full scans on this: a
+ *  text/attribute churn mutation previously ran `scanIframes` — full
+ *  flat-tree walks plus a `tabbableIn` — on EVERY mutation record batch. */
+function mutationAddsIframeOrPopover(mutations: ReadonlyArray<MutationRecord>): boolean {
+  for (const record of mutations) {
+    for (const node of record.addedNodes) {
+      if (!node || node.nodeType !== 1) continue;
+      for (const el of flatElements(node as Element)) {
+        try {
+          if (el.tagName === 'IFRAME') return true;
+          if (isPopoverElement(el)) return true;
+          if ((el as HTMLElement).getAttribute?.('popovertarget')) return true;
+          if (popoverTargetElementOf(el)) return true;
+        } catch { /* keep scanning the added subtree */ }
+      }
+    }
+  }
+  return false;
 }
 
 /** The element a popover declares as its target — the native
@@ -506,10 +528,31 @@ function elementByIdInTreeRoot(el: Element, id: string): Element | null {
       const hit = (root.getElementById as (id: string) => unknown)(id);
       return hit && typeof hit === 'object' ? hit as Element : null;
     }
-    const searchRoot: Element = root && typeof root === 'object' && 'tagName' in (root as object)
-      ? root as unknown as Element : el;
-    for (const candidate of allTreeElements(searchRoot)) {
-      if ((candidate as HTMLElement).id === id) return candidate;
+    // No getElementById on the tree root (a Document/Fragment/ShadowRoot
+    // fixture without it): search the ROOT's whole subtree by walking its
+    // childNodes recursively — never just the candidate element's own
+    // subtree, which missed every popover outside `el` (the Document case
+    // has no tagName, so the old fallback rooted the walk at `el` itself).
+    // Shadow content is walked too (a host's shadowRoot childNodes ride
+    // along), keeping the old flat-tree coverage.
+    const start: Node = (root && typeof root === 'object') ? root : el;
+    const stack: Node[] = [start];
+    const seen = new Set<Node>();
+    while (stack.length > 0) {
+      const node = stack.pop() as Node;
+      if (seen.has(node)) continue;
+      seen.add(node);
+      try {
+        if (node.nodeType === 1 && (node as HTMLElement).id === id) return node as Element;
+      } catch { /* keep walking */ }
+      try {
+        const shadow = node.nodeType === 1 ? (node as HTMLElement).shadowRoot : null;
+        if (shadow) stack.push(shadow as unknown as Node);
+      } catch { /* no shadow access */ }
+      try {
+        const kids = node.childNodes;
+        for (let i = kids.length - 1; i >= 0; i -= 1) stack.push(kids[i]);
+      } catch { /* leaf */ }
     }
     return null;
   } catch { return null; }
@@ -538,26 +581,38 @@ function cachedInvokerStillTargets(cached: Element, popover: Element): boolean {
   } catch { return false; }
 }
 
-/** The actual invoker for `popover`, in authority order: its own
+/** ALL invokers that target `popover`, in authority order: its own
  *  `popoverTargetElement`, a still-valid toggle-time cached invoker, then
- *  (preferred candidates first, then the whole document) an element whose
- *  `popoverTargetElement` is this popover, then a `popovertarget` match
- *  resolved in the CANDIDATE's tree root (duplicate ids across shadow
- *  roots never misresolve to this popover). */
-function findPopoverTrigger(popover: Element, preferredCandidates: Iterable<Element> = []): HTMLElement | null {
+ *  (preferred candidates first, then the whole document, then its own
+ *  tree) every element whose `popoverTargetElement` is this popover and
+ *  every `popovertarget` match resolved in the CANDIDATE's tree root
+ *  (duplicate ids across shadow roots never misresolve to this popover),
+ *  then unresolved `popovertarget` matches (attribute names the id but
+ *  resolves nowhere — cross-tree/portaled). Several buttons may declare
+ *  the same popover id: gathering must consider EVERY trigger (an
+ *  in-dialog trigger qualifies its popover even when an earlier
+ *  out-of-dialog button names the same id), while single-trigger
+ *  consumers take the first, exactly as before. */
+function findAllPopoverTriggers(popover: Element, preferredCandidates: Iterable<Element> = []): HTMLElement[] {
   try {
+    const triggers: HTMLElement[] = [];
+    const seenTriggers = new Set<Element>();
+    const addTrigger = (candidate: Element): void => {
+      if (seenTriggers.has(candidate)) return;
+      seenTriggers.add(candidate);
+      triggers.push(candidate as HTMLElement);
+    };
     const direct = popoverTargetElementOf(popover);
-    if (direct) return direct as HTMLElement;
+    if (direct) addTrigger(direct);
     const cached = popoverInvokerCache.get(popover);
     if (cached) {
-      if (cachedInvokerStillTargets(cached, popover)) return cached as HTMLElement;
-      try { popoverInvokerCache.delete(popover); } catch { /* gone */ }
+      if (cachedInvokerStillTargets(cached, popover)) addTrigger(cached);
+      else { try { popoverInvokerCache.delete(popover); } catch { /* gone */ } }
     }
     const id = (popover as HTMLElement).id;
     const seen = new Set<Element>();
     // Candidate lists in authority order (preferred, document, own tree),
-    // deduped across lists. Lists are taken lazily, in order, so an early
-    // exact hit still short-circuits the wider scans.
+    // deduped across lists.
     const lists: Element[][] = [];
     const takeList = (candidates: Iterable<Element>): Element[] => {
       const list = [...candidates].filter((c) => {
@@ -568,11 +623,10 @@ function findPopoverTrigger(popover: Element, preferredCandidates: Iterable<Elem
       lists.push(list);
       return list;
     };
-    const scanNative = (list: Element[]): HTMLElement | null => {
+    const collectNative = (list: Element[]): void => {
       for (const candidate of list) {
-        try { if (popoverTargetElementOf(candidate) === popover) return candidate as HTMLElement; } catch { /* keep scanning */ }
+        try { if (popoverTargetElementOf(candidate) === popover) addTrigger(candidate); } catch { /* keep scanning */ }
       }
-      return null;
     };
     // `exact` pass: the candidate's `popovertarget` resolves (in the
     // CANDIDATE's tree root) to THIS popover. Unresolved pass (below): no
@@ -581,38 +635,38 @@ function findPopoverTrigger(popover: Element, preferredCandidates: Iterable<Elem
     // win over unresolved ones wherever they sit in the lists — an
     // unresolved match earlier in tree order previously preempted a later
     // exact same-tree candidate.
-    const scanAttr = (list: Element[], exact: boolean): HTMLElement | null => {
-      if (!id) return null;
+    const collectAttr = (list: Element[], exact: boolean): void => {
+      if (!id) return;
       for (const candidate of list) {
         try {
           if ((candidate as HTMLElement).getAttribute?.('popovertarget') !== id) continue;
           const resolved = elementByIdInTreeRoot(candidate, id);
-          if (exact ? resolved === popover : !resolved) return candidate as HTMLElement;
+          if (exact ? resolved === popover : !resolved) addTrigger(candidate);
         } catch { /* keep scanning */ }
       }
-      return null;
     };
-    const scanExact = (list: Element[]): HTMLElement | null =>
-      scanNative(list) ?? scanAttr(list, true);
-    const fromPreferred = scanExact(takeList(preferredCandidates));
-    if (fromPreferred) return fromPreferred;
+    const collectExact = (list: Element[]): void => { collectNative(list); collectAttr(list, true); };
+    collectExact(takeList(preferredCandidates));
     const docRoot = popover.ownerDocument?.documentElement;
-    if (docRoot) {
-      const fromDoc = scanExact(takeList(allTreeElements(docRoot)));
-      if (fromDoc) return fromDoc;
-    }
+    if (docRoot) collectExact(takeList(allTreeElements(docRoot)));
     try {
-      const fromTree = scanExact(takeList(allTreeElements(topmostComposedAncestor(popover))));
-      if (fromTree) return fromTree;
+      collectExact(takeList(allTreeElements(topmostComposedAncestor(popover))));
     } catch { /* no detached-tree candidates */ }
-    // No exact candidate anywhere: fall back to unresolved matches, in the
-    // same list order.
-    for (const list of lists) {
-      const fromUnresolved = scanAttr(list, false);
-      if (fromUnresolved) return fromUnresolved;
-    }
-    return null;
-  } catch { return null; }
+    // No exact candidate anywhere for a given trigger: unresolved matches
+    // follow, in the same list order.
+    for (const list of lists) collectAttr(list, false);
+    return triggers;
+  } catch { return []; }
+}
+
+/** The actual invoker for `popover`, in authority order (see
+ *  findAllPopoverTriggers): its own `popoverTargetElement`, a still-valid
+ *  toggle-time cached invoker, then (preferred candidates first, then the
+ *  whole document) an element whose `popoverTargetElement` is this
+ *  popover, then a `popovertarget` match resolved in the candidate's tree
+ *  root. */
+function findPopoverTrigger(popover: Element, preferredCandidates: Iterable<Element> = []): HTMLElement | null {
+  return findAllPopoverTriggers(popover, preferredCandidates)[0] ?? null;
 }
 
 /** Focus-navigation scope owner: the innermost scope boundary met walking the
@@ -1276,8 +1330,12 @@ function tabbableIn(root: HTMLElement, includeForOrder?: HTMLElement | null): HT
               || includedPopovers.some((p) => composedContains(p, popoverEl))) include = true;
           } catch { /* fall through to the trigger check */ }
           if (!include) {
-            const trigger = findPopoverTrigger(popoverEl, preferredTriggers);
-            if (trigger && inScope(trigger)) include = true;
+            // EVERY trigger naming this popover qualifies (an in-dialog
+            // trigger counts even when an earlier out-of-dialog button
+            // declares the same popover id and wins the single-trigger
+            // lookup).
+            const triggers = findAllPopoverTriggers(popoverEl, preferredTriggers);
+            if (triggers.some((trigger) => inScope(trigger))) include = true;
           }
           if (include) { includedPopovers.push(popoverEl); progressed = true; }
         }
@@ -2074,16 +2132,56 @@ export function useModalFocus(
     const initial = initialFocusRef?.current;
     // The initial-focus path applies the same grouping/visibility rules as Tab
     // navigation (a non-representative radio, for instance, is not a stop):
-    // only an element that survives `tabbableIn` may be the initial target.
+    // a SEQUENTIAL tabbable survives `tabbableIn`. A programmatically
+    // focusable (tabindex=-1) target inside the dialog is accepted too —
+    // callers point initialFocusRef at headings/containers that are
+    // focus()-able but never Tab stops, and requiring sequential
+    // tabbability silently dropped them for the first tabbable instead.
     const initialItems = focusable();
-    const initialTarget = initial && initialItems.includes(initial) ? initial : undefined;
+    const dialogNowForInitial = dialogRef.current;
+    const initialTarget = (() => {
+      if (!initial) return undefined;
+      if (initialItems.includes(initial)) return initial;
+      try {
+        if (dialogNowForInitial && initial.isConnected
+          && (initial === dialogNowForInitial || composedContains(dialogNowForInitial, initial))
+          && isProgrammaticallyFocusable(initial)) return initial;
+      } catch { /* fall through */ }
+      return undefined;
+    })();
     // Only the TOP layer initial-focuses: passive effects run
     // child-before-parent in a same-commit nested mount, so an ungated
     // parent effect would focus its first item AFTER the child focused
     // its own, stealing focus (and Enter/Space) to the underlying dialog.
     // Non-top layers defer (their opener-restore on the top layer's close
     // lands focus back inside them).
-    if (isTopEscapeLayer(layer)) (initialTarget ?? initialItems[0])?.focus();
+    if (isTopEscapeLayer(layer)) {
+      const candidates: HTMLElement[] = [];
+      if (initialTarget) candidates.push(initialTarget);
+      if (initialItems[0]) candidates.push(initialItems[0]);
+      // No tabbables at mount: focus the dialog container itself when it
+      // is programmatically focusable (the tabindex=-1 dialog root), else
+      // the first programmatically-focusable (-1) descendant — anything
+      // focusable inside beats leaving the opener focused under the modal.
+      if (dialogNowForInitial) {
+        try { if (isProgrammaticallyFocusable(dialogNowForInitial)) candidates.push(dialogNowForInitial); } catch { /* not focusable */ }
+        try {
+          for (const el of flatElements(dialogNowForInitial)) {
+            if (el === dialogNowForInitial) continue;
+            const hel = el as HTMLElement;
+            if (parsedTabIndex(hel) === -1 && isProgrammaticallyFocusable(hel)) { candidates.push(hel); break; }
+          }
+        } catch { /* no -1 descendant */ }
+      }
+      // Verify each candidate actually took focus (a focus() that silently
+      // no-ops must fall through, like the close-restore path below).
+      for (const candidate of candidates) {
+        try { candidate.focus(); } catch { continue; }
+        try {
+          if (deepActiveElement(document) === candidate || document.activeElement === candidate) break;
+        } catch { /* keep trying */ }
+      }
+    }
     const onKey = (event: KeyboardEvent, iframeElement?: HTMLIFrameElement) => {
       // Capture phase + stopImmediatePropagation: one Escape closes only the top layer.
       if (event.key === 'Escape') {
@@ -2381,7 +2479,8 @@ export function useModalFocus(
       // any iframe that appears later.
       try {
         if (typeof MutationObserver !== 'undefined') {
-          const frameObserver = new MutationObserver(() => {
+          const frameObserver = new MutationObserver((mutations) => {
+            if (!mutationAddsIframeOrPopover(mutations)) return;
             try {
               const subRoot = doc.documentElement;
               if (!subRoot) return;
@@ -2421,7 +2520,9 @@ export function useModalFocus(
     const observeShadowRoot = (shadowRoot: ShadowRoot) => {
       if (observedShadowRoots.has(shadowRoot) || typeof MutationObserver === 'undefined') return;
       observedShadowRoots.add(shadowRoot);
-      const observer = new MutationObserver(() => scanIframes());
+      const observer = new MutationObserver((mutations) => {
+        if (mutationAddsIframeOrPopover(mutations)) scanIframes();
+      });
       observer.observe(shadowRoot, { childList: true, subtree: true });
       iframeCleanups.push(() => {
         observer.disconnect();
@@ -2469,8 +2570,11 @@ export function useModalFocus(
                 try { include = includedScopes.some((s) => composedContains(s, pop)); } catch { include = false; }
                 if (!include) {
                   try {
-                    const trig = findPopoverTrigger(pop);
-                    if (trig && includedScopes.some((s) => s === trig || composedContains(s, trig))) include = true;
+                    // Any trigger in scope qualifies (see the gathering
+                    // site in tabbableIn): a later in-dialog invoker must
+                    // not lose to an earlier out-of-dialog one.
+                    const trigs = findAllPopoverTriggers(pop);
+                    if (trigs.some((trig) => includedScopes.some((s) => s === trig || composedContains(s, trig)))) include = true;
                   } catch { include = false; }
                 }
                 if (include) {
@@ -2493,7 +2597,9 @@ export function useModalFocus(
     scanIframes();
     let iframeObserver: MutationObserver | null = null;
     if (typeof MutationObserver !== 'undefined' && dialogRef.current) {
-      iframeObserver = new MutationObserver(() => scanIframes());
+      iframeObserver = new MutationObserver((mutations) => {
+        if (mutationAddsIframeOrPopover(mutations)) scanIframes();
+      });
       iframeObserver.observe(dialogRef.current, { childList: true, subtree: true });
     }
     // Focus-boundary guard for frames we cannot listen into: once focus has

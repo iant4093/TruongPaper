@@ -1307,9 +1307,12 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
         // early (which would expose a spelled-out script tag inside the
         // identifier as real markup).
         let mut bogus_is_doctype = false;
-        // A `<?…` processing instruction ends only at `?>` (the spec's
-        // processing-instruction questionable state), not at a bare `>`.
-        let mut bogus_is_pi = false;
+        // A `<?…` construct ends at the first `>` like every other bogus
+        // comment: the bogus-comment state ends there, and the processing-
+        // instruction data/questionable states emit the token at the
+        // first `>` too (a `?` immediately before it is the questionable
+        // state, still ending at that same `>`), so requiring `?>` would
+        // swallow a following real script tag as PI data.
         let mut bogus_doctype_quote: Option<u8> = None;
         let mut bogus_doctype_phase: u8 = 0;
         // Foreign-content (SVG/MathML) element stack: inside it, HTML
@@ -1788,6 +1791,17 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                 "dd",
             ];
             if tag == "br" {
+                return false;
+            }
+            // `</body>`/`</html>` never pop the stack (in-body they only
+            // switch the insertion mode), so they are excluded from this
+            // segment handler's any-other pop-through as well (mirroring
+            // `pop_through_html_ancestor` below): an HTML body/html
+            // element inside the segment is left open and the token is
+            // ignored here. A FOREIGN element of the same name is not
+            // affected (it lives in the foreign-element stack, handled
+            // by the caller's foreign pop fallback).
+            if matches!(tag, "body" | "html") {
                 return false;
             }
             let is_heading = matches!(tag, "h1" | "h2" | "h3" | "h4" | "h5" | "h6");
@@ -2317,6 +2331,18 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                 "dd",
             ];
             if tag == "br" || tag == "template" {
+                return false;
+            }
+            // `</body>`/`</html>` never pop the stack (in-body they only
+            // switch the insertion mode), so they are excluded from the
+            // any-other pop-through below as well (mirroring
+            // `pop_through_html_ancestor`): a body/html ancestor on the
+            // ordinary stack stays open. A stale `<head>` is likewise
+            // not a pop-through target below a foreign root (handled in
+            // `pop_through_html_ancestor`); here, on an HTML current
+            // node, `</head>` keeps the any-other walk (it is the token
+            // that legitimately pops a current head element).
+            if matches!(tag, "body" | "html") {
                 return false;
             }
             let is_heading = matches!(tag, "h1" | "h2" | "h3" | "h4" | "h5" | "h6");
@@ -2894,7 +2920,6 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
         let mut template_in_comment = false;
         let mut template_in_bogus_comment = false;
         let mut template_bogus_is_doctype = false;
-        let mut template_bogus_is_pi = false;
         let mut template_bogus_doctype_quote: Option<u8> = None;
         let mut template_bogus_doctype_phase: u8 = 0;
         let mut template_script_escape = 0u8;
@@ -3066,13 +3091,12 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                 // closes at the `>` with the extra bracket as data; a single
                 // `]` or a `]` run followed by data does not).
                 // Character data here clears frameset-ok like ordinary
-                // foreign text (non-whitespace sets it "not ok"); BOM and
-                // NUL data are ignored for the flag, as in ordinary text.
-                if window.starts_with(&[0xEF, 0xBB, 0xBF]) {
-                    cdata_brackets = 0;
-                    i += 3;
-                    continue;
-                }
+                // foreign text (non-whitespace sets it "not ok"). A
+                // mid-document U+FEFF is an ordinary character token here
+                // (only a LEADING BOM is skipped by the decoder, stripped
+                // in `parse_browse_page`), so its bytes clear the flag via
+                // the default arm below; NUL data is ignored for the
+                // flag, as in ordinary text.
                 match lower_bytes[i] {
                     b']' => {
                         cdata_brackets = (cdata_brackets + 1).min(2);
@@ -3098,18 +3122,14 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                 // Bogus comment (`<!…`, `<?…`, HTML-namespace `<![CDATA[`):
                 // consumed up to and including the first `>` — except in
                 // a DOCTYPE declaration, where quoted identifiers are
-                // consumed first and a `>` inside quotes is data, and in
-                // a processing instruction, which ends only at `?>`.
+                // consumed first and a `>` inside quotes is data. A `<?…`
+                // construct ends at that first `>` as well (bogus-comment
+                // and PI data states alike), never only at `?>`.
                 let b = lower_bytes[i];
                 if bogus_is_doctype {
                     if doctype_scan_byte(&mut bogus_doctype_phase, &mut bogus_doctype_quote, b) {
                         in_bogus_comment = false;
                         bogus_is_doctype = false;
-                    }
-                } else if bogus_is_pi {
-                    if b == b'>' && i > 0 && lower_bytes[i - 1] == b'?' {
-                        in_bogus_comment = false;
-                        bogus_is_pi = false;
                     }
                 } else if b == b'>' {
                     in_bogus_comment = false;
@@ -3150,12 +3170,9 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                 template_in_bogus_comment = false;
                                 template_bogus_is_doctype = false;
                             }
-                        } else if template_bogus_is_pi {
-                            if b == b'>' && i > 0 && lower_bytes[i - 1] == b'?' {
-                                template_in_bogus_comment = false;
-                                template_bogus_is_pi = false;
-                            }
                         } else if b == b'>' {
+                            // First `>` ends it — `<?…` included (see the
+                            // main scanner's bogus-comment note).
                             template_in_bogus_comment = false;
                         }
                         i += 1;
@@ -3299,8 +3316,8 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                         // (no whitespace/`>` required after the keyword);
                         // `<!` + a letter that is not this keyword is a
                         // bogus comment regardless of what follows. A
-                        // `<?…` processing instruction ends only at `?>`.
-                        template_bogus_is_pi = window.starts_with(b"<?");
+                        // `<?…` construct ends at the first `>` like any
+                        // other bogus comment (never only at `?>`).
                         template_bogus_is_doctype = window.starts_with(b"<!doctype");
                         template_bogus_doctype_quote = None;
                         template_bogus_doctype_phase = 0;
@@ -3314,7 +3331,6 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                     {
                         template_in_bogus_comment = true;
                         template_bogus_is_doctype = false;
-                        template_bogus_is_pi = false;
                         template_bogus_doctype_quote = None;
                         i += 2;
                         continue;
@@ -4675,8 +4691,8 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
             }
             if window.starts_with(b"<!") || window.starts_with(b"<?") {
                 in_bogus_comment = true;
-                // A `<?…` processing instruction ends only at `?>`.
-                bogus_is_pi = window.starts_with(b"<?");
+                // A `<?…` construct ends at the first `>` like any other
+                // bogus comment (bogus-comment and PI data states alike).
                 // `<!doctype` in any following char is a DOCTYPE (no
                 // whitespace/`>` required after the keyword); `<!` + a
                 // letter that is not this keyword is a bogus comment
@@ -4710,7 +4726,6 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                 {
                     in_bogus_comment = true;
                     bogus_is_doctype = false;
-                    bogus_is_pi = false;
                     bogus_doctype_quote = None;
                     i = j;
                     continue;
@@ -4757,9 +4772,13 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
             // one token, so a decoded `<` never reopens markup).
             if lower_bytes[i] == b'&' {
                 if let Some((ch, next)) = decode_char_ref_at(html.as_bytes(), i) {
-                    // A decoded BOM is skipped like whitespace (it never
-                    // sets frameset-ok "not ok").
-                    if matches!(ch, ' ' | '\t' | '\n' | '\x0C' | '\r' | '\u{FEFF}') {
+                    // ASCII whitespace decodes to whitespace text and
+                    // never clears frameset-ok. A decoded U+FEFF is NOT
+                    // the decoder-skipped leading BOM (that byte sequence
+                    // is stripped up front in `parse_browse_page`): it is
+                    // an ordinary non-whitespace character token and
+                    // clears the flag below like any other.
+                    if matches!(ch, ' ' | '\t' | '\n' | '\x0C' | '\r') {
                         i = next;
                         continue;
                     }
@@ -4774,12 +4793,13 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
             // Body/foreign text rule: ASCII-whitespace characters do not
             // touch frameset-ok; any other character token sets it "not
             // ok" (in-body and foreign-content rules alike). U+0000 is
-            // ignored by the in-body character rule, and a BOM is
-            // skipped by the decoder — neither clears frameset-ok.
-            if window.starts_with(&[0xEF, 0xBB, 0xBF]) {
-                i += 3;
-                continue;
-            }
+            // ignored by the in-body character rule (the token is
+            // dropped, so it never clears the flag). A mid-document
+            // U+FEFF is an ordinary any-other character token and DOES
+            // clear it: only a leading BOM is skipped by the decoder,
+            // and that one is stripped up front in `parse_browse_page`
+            // before this scan starts — every EF BB BF sequence reaching
+            // here is mid-document data, so no special case applies.
             if !matches!(lower_bytes[i], b' ' | b'\t' | b'\n' | 0x0C | b'\r' | 0x00) {
                 // Implicit-body reset, immediately superseded by this
                 // character token's own not-ok setting.
@@ -5413,6 +5433,77 @@ mod tests {
         assert_eq!(page.items[0].preview.title, "Ocean");
         let decoded = format!("&Tab;<frameset>{real}");
         assert!(parse_browse_page(&decoded).is_err());
+    }
+
+    #[test]
+    fn processing_instruction_ends_at_first_gt_not_only_question_gt() {
+        // `<?…` ends at the first `>` (bogus-comment / PI-data states),
+        // never only at `?>`: a bare `>` right after the PI must expose
+        // the following real marker script. (Requiring `?>` swallowed
+        // the real tag as PI data.)
+        let real = fixture(json!([
+            {"publishedfileid":"1234567890","consumer_appid":431960,"title":"Ocean"}
+        ]));
+        let page = parse_browse_page(&format!("<?processing instruction>{real}")).unwrap();
+        assert_eq!(page.items[0].preview.title, "Ocean");
+        // A decoy script spelled inside the PI (before its first `>`)
+        // stays inert text; the real marker after the PI still counts.
+        let decoy = format!("<?foo <script id=\"valve-ssr-data\">{{}}</script> ?>{real}");
+        let page = parse_browse_page(&decoy).unwrap();
+        assert_eq!(page.items[0].preview.title, "Ocean");
+        // Same inside template contents (the template bogus-comment twin).
+        let templated = format!("<template><?foo bar>{real}</template>");
+        assert!(parse_browse_page(&templated).is_err());
+    }
+
+    #[test]
+    fn mid_document_feff_clears_frameset_ok_but_nul_does_not() {
+        // Only a LEADING BOM is skipped by the decoder (stripped up
+        // front): a mid-document U+FEFF (literal bytes or a character
+        // reference) is an ordinary non-whitespace character token and
+        // clears frameset-ok, so the frameset is ignored and the marker
+        // counts. A literal NUL is ignored by the in-body character
+        // rule and does NOT clear the flag, so the frameset latches.
+        let real = fixture(json!([
+            {"publishedfileid":"1234567890","consumer_appid":431960,"title":"Ocean"}
+        ]));
+        for clearing in [" \u{FEFF}", "&#xFEFF;", "&#65279;"] {
+            let page = parse_browse_page(&format!("{clearing}<frameset>{real}</frameset>"))
+                .unwrap_or_else(|e| {
+                    panic!("mid-doc FEFF {clearing:?} must clear frameset-ok: {e}")
+                });
+            assert_eq!(page.items[0].preview.title, "Ocean");
+        }
+        let nul_framed = format!(" \0<frameset>{real}</frameset>");
+        assert!(
+            parse_browse_page(&nul_framed).is_err(),
+            "literal NUL must not clear frameset-ok"
+        );
+        // A leading BOM is still decoder-skipped: the frameset latches.
+        let leading = format!("\u{FEFF}<frameset>{real}</frameset>");
+        assert!(
+            parse_browse_page(&leading).is_err(),
+            "leading BOM must be skipped, letting the frameset latch"
+        );
+    }
+
+    #[test]
+    fn body_html_head_end_tags_do_not_pop_through_foreign_root() {
+        // `</body>`/`</html>` never pop the stack, and a stale `<head>`
+        // is not a pop-through target: none of them closes the svg
+        // root from inside, so the marker script after it stays inside
+        // foreign content (inert). Ordinary `<div>` DOES pop through
+        // (asserted in the positive cases below).
+        let real = fixture(json!([
+            {"publishedfileid":"1234567890","consumer_appid":431960,"title":"Ocean"}
+        ]));
+        for tag in ["body", "html", "head"] {
+            let page = format!("<{tag}><svg><g></{tag}>{real}");
+            assert!(
+                parse_browse_page(&page).is_err(),
+                "</{tag}> must not pop through the foreign root"
+            );
+        }
     }
 
     #[test]

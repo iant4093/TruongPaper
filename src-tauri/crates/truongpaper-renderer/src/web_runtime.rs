@@ -468,8 +468,9 @@ impl WebCursorEventKind {
 ///
 /// Iframe descent converts through the iframe's own computed
 /// transform as an affine map (`matrix`/`matrix3d` plus the individual
-/// `translate`/`rotate`/`scale` properties composed over it; rect
-/// corners vs the content box: origin at
+/// `translate`/`rotate`/`scale` properties composed over it; the
+/// inverse map subtracts the transform origin and the composed
+/// translation (`x - rect.left - ox - m[4]`), then origin at
 /// `rect.left + clientLeft + paddingLeft`-equivalent local coords,
 /// scale `innerWidth/(clientWidth - padding)` so the subframe
 /// scrollbar gutter is accounted for). Ancestor transforms above the iframe are not
@@ -522,16 +523,13 @@ if(tr&&tr!=='none'){{var mm3=tr.match(/matrix3d\\(([^)]+)\\)/);if(mm3){{var mv3=
 if(tr&&tr!=='none'){{var mm=tr.match(/matrix\\(([^)]+)\\)/);if(mm){{var mv=mm[1].split(',');if(mv.length>=6)m=mv.map(function(v){{return parseFloat(v);}});}}}}\
 if(st){{var itp=null;if(st.translate&&st.translate!=='none'){{var tt=st.translate.trim().split(/\\s+/);var txv=parseFloat(tt[0])||0;if(tt[0]&&tt[0].indexOf('%')>=0)txv=txv/100*W;var tyv=tt.length>1?parseFloat(tt[1])||0:0;if(tt.length>1&&tt[1].indexOf('%')>=0)tyv=tyv/100*H;itp=[1,0,0,1,txv,tyv];}}var iang=0,hasang=false;if(st.rotate&&st.rotate!=='none'){{var rt=st.rotate.trim().split(/\\s+/);if(rt.length===1){{var rv=parseFloat(rt[0]);if(isFinite(rv)){{hasang=true;var ru=rt[0].toLowerCase();if(ru.indexOf('grad')>=0)iang=rv*Math.PI/200;else if(ru.indexOf('rad')>=0)iang=rv;else if(ru.indexOf('turn')>=0)iang=rv*2*Math.PI;else iang=rv*Math.PI/180;}}}}}}var isx=1,isy=1,hassc=false;if(st.scale&&st.scale!=='none'){{var sc=st.scale.trim().split(/\\s+/);var sv=parseFloat(sc[0]);if(isFinite(sv)){{hassc=true;isx=sc[0].indexOf('%')>=0?sv/100:sv;var sv2=sc.length>1?parseFloat(sc[1]):NaN;isy=isFinite(sv2)?(sc[1].indexOf('%')>=0?sv2/100:sv2):isx;}}}}if(itp||hasang||hassc){{var ia=[1,0,0,1,0,0];if(hassc)ia=[isx,0,0,isy,0,0];if(hasang){{var cs=Math.cos(iang),sn=Math.sin(iang);ia=[cs*ia[0]-sn*ia[1],sn*ia[0]+cs*ia[1],cs*ia[2]-sn*ia[3],sn*ia[2]+cs*ia[3],cs*ia[4]-sn*ia[5],sn*ia[4]+cs*ia[5]];}}if(itp){{ia[4]+=itp[4];ia[5]+=itp[5];}}m=[ia[0]*m[0]+ia[2]*m[1],ia[1]*m[0]+ia[3]*m[1],ia[0]*m[2]+ia[2]*m[3],ia[1]*m[2]+ia[3]*m[3],ia[0]*m[4]+ia[2]*m[5]+ia[4],ia[1]*m[4]+ia[3]*m[5]+ia[5]];}}}}\
 var to=st&&st.transformOrigin?st.transformOrigin.split(/\\s+/):null;\
-if(to&&to.length>=2){{var pxo=parseFloat(to[0]),pyo=parseFloat(to[1]);if(isFinite(pxo))ox=/%%$/.test(to[0])?W*pxo/100:pxo;if(isFinite(pyo))oy=/%%$/.test(to[1])?H*pyo/100:pyo;}}}}catch(e){{}}\
+if(to&&to.length>=2){{var pxo=parseFloat(to[0]),pyo=parseFloat(to[1]);if(isFinite(pxo))ox=/%$/.test(to[0])?W*pxo/100:pxo;if(isFinite(pyo))oy=/%$/.test(to[1])?H*pyo/100:pyo;}}}}catch(e){{}}\
 var innerW=contentW-pl-pr,innerH=contentH-pt-pb;\
 if(!(innerW>0)){{innerW=contentW;pl=0;pr=0;}}\
 if(!(innerH>0)){{innerH=contentH;pt=0;pb=0;}}\
 var det=m[0]*m[3]-m[1]*m[2];\
-function off(cx,cy){{return[ox+m[0]*(cx-ox)+m[2]*(cy-oy),oy+m[1]*(cx-ox)+m[3]*(cy-oy)];}}\
-var o00=off(0,0),o10=off(W,0),o01=off(0,H),o11=off(W,H);\
-var minX=Math.min(o00[0],o10[0],o01[0],o11[0]),minY=Math.min(o00[1],o10[1],o01[1],o11[1]);\
 var lx2=0,ly2=0;\
-if(Math.abs(det)>1e-12){{var dx=x-r.left+minX-ox,dy=y-r.top+minY-oy;lx2=ox+(m[3]*dx-m[2]*dy)/det;ly2=oy+(-m[1]*dx+m[0]*dy)/det;}}\
+if(Math.abs(det)>1e-12){{var dx=x-r.left-ox-m[4],dy=y-r.top-oy-m[5];lx2=ox+(m[3]*dx-m[2]*dy)/det;ly2=oy+(-m[1]*dx+m[0]*dy)/det;}}\
 else{{var rsx=(W>0)?r.width/W:1,rsy=(H>0)?r.height/H:1;lx2=(x-r.left)/rsx;ly2=(y-r.top)/rsy;}}\
 var nx=(lx2-bl-pl)*((innerW>0&&iw>0)?iw/innerW:1),ny=(ly2-bt-pt)*((innerH>0&&ih>0)?ih/innerH:1);\
 var inn=null;try{{inn=fd.elementFromPoint(nx,ny);}}catch(e){{inn=null;}}if(!inn)break;\

@@ -97,6 +97,38 @@ fn remove_cached_photo_files_retry(path: &Path) -> bool {
     }
 }
 
+/// Lexical (no filesystem access) path equality with `.`/`..` resolved
+/// textually: `..` pops only a normal component, drops at an absolute
+/// root, and stacks on a relative path (`../b` never equals `b`).
+fn lexically_same_path(a: &Path, b: &Path) -> bool {
+    fn normalized(path: &Path) -> Vec<(std::ffi::OsString, bool)> {
+        use std::path::Component;
+        let mut out: Vec<(std::ffi::OsString, bool)> = Vec::new();
+        for component in path.components() {
+            match component {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    let top_is_dotdot = out
+                        .last()
+                        .is_some_and(|(part, _)| part == std::ffi::OsStr::new(".."));
+                    if out.last().is_some_and(|(_, normal)| *normal) {
+                        out.pop();
+                    } else if out.is_empty() || top_is_dotdot {
+                        out.push((std::ffi::OsString::from(".."), false));
+                    }
+                    // Otherwise the top is a root/prefix: drop the `..`.
+                }
+                other => out.push((
+                    other.as_os_str().to_os_string(),
+                    matches!(other, Component::Normal(_)),
+                )),
+            }
+        }
+        out
+    }
+    normalized(a) == normalized(b)
+}
+
 /// Whether `path` may be deleted as a cached photo: it must be a direct
 /// child of the no-follow-walked cache root (the same confinement the
 /// camera-settings sweep applies before its deletes). A stored path that
@@ -115,6 +147,12 @@ fn remove_cached_photo_files_retry(path: &Path) -> bool {
 /// names derived from that filename) are confined to the cache root even
 /// though the final file itself is gone — deleting them then reports
 /// success truthfully.
+///
+/// When the photos root itself is missing, the canonical root cannot be
+/// built at all; a missing final whose parent is exactly the (lexical)
+/// photos root is then confined-empty (nothing exists to delete, so the
+/// delete reports success instead of looping on a restore), while an
+/// escaping parent is still refused.
 fn confined_photo_delete(path: &Path, app_data_dir: &Path) -> bool {
     let root = crate::data_dir::photos_root(app_data_dir);
     if crate::photo_caption::is_confined_cache_path(path, &root) {
@@ -139,19 +177,50 @@ fn confined_photo_delete(path: &Path, app_data_dir: &Path) -> bool {
     // component below the app-data anchor redefine it (mirrors the core
     // evictor's `canonical_photos_root`): anchor canonicalized, then
     // each remaining component must be a real directory, not a link.
-    let Some(mut canonical_root) = std::fs::canonicalize(app_data_dir).ok() else {
+    let mut missing_root = false;
+    let mut canonical_root: Option<PathBuf> = match std::fs::canonicalize(app_data_dir) {
+        Ok(canon) => Some(canon),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            missing_root = true;
+            None
+        }
+        Err(_) => return false,
+    };
+    if let Some(mut current) = canonical_root.clone() {
+        for component in ["wallpapers", "photos"] {
+            let next = current.join(component);
+            match std::fs::symlink_metadata(&next) {
+                Ok(metadata) => {
+                    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                        return false;
+                    }
+                    current = next;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    missing_root = true;
+                    break;
+                }
+                Err(_) => return false,
+            }
+        }
+        if !missing_root {
+            canonical_root = Some(current);
+        }
+    }
+    if missing_root {
+        // The photos root itself is gone, so a confined final (and its
+        // derived siblings) cannot exist either: deleting them is a
+        // truthful no-op success instead of an endless restore loop.
+        // Only a path whose parent *is* the (lexical) photos root gets
+        // that treatment — an escaping path is still refused, exactly
+        // as when the root exists (a `..`-escaping parent normalizes
+        // away from the root here just as canonicalization refuses it
+        // there).
+        return lexically_same_path(parent, &root);
+    }
+    let Some(canonical_root) = canonical_root else {
         return false;
     };
-    for component in ["wallpapers", "photos"] {
-        let next = canonical_root.join(component);
-        let Ok(metadata) = std::fs::symlink_metadata(&next) else {
-            return false;
-        };
-        if metadata.file_type().is_symlink() || !metadata.is_dir() {
-            return false;
-        }
-        canonical_root = next;
-    }
     std::fs::canonicalize(parent).is_ok_and(|canon| canon == canonical_root)
 }
 
@@ -1100,6 +1169,12 @@ async fn drop_undecodable_photo(state: &PhotoServiceState, item: &PhotoItem) {
                     "UPDATE photos_cache SET file_present = 1 WHERE id = ?1 AND file_present = 0",
                     rusqlite::params![item.id],
                 ) {
+                    Ok(0) => tracing::warn!(
+                        "could not remove undecodable photo file {} (removal task failed: {}); \
+                         its cache row was not in the evicted state, so nothing was restored",
+                        check_path.display(),
+                        removed.is_err()
+                    ),
                     Ok(_) => tracing::warn!(
                         "could not remove undecodable photo file {} (removal task failed: {}); \
                          restored its cache row",
@@ -1219,6 +1294,11 @@ pub(crate) fn drop_cached_photos_without_camera_settings(
                     "UPDATE photos_cache SET file_present = 1 WHERE id = ?1 AND file_present = 0",
                     rusqlite::params![id],
                 ) {
+                    Ok(0) => tracing::warn!(
+                        "could not remove stale photo file {} and its cache row was not \
+                         in the evicted state, so nothing was restored; will retry next launch",
+                        path.display()
+                    ),
                     Ok(_) => tracing::warn!(
                         "could not remove stale photo file {}; will retry next launch",
                         path.display()
@@ -1542,7 +1622,13 @@ pub(crate) async fn rotate_photo_next(
                 && photo_rotation_allowed(&source, monitor_id.is_some(), photo_runtime)
         })
         .collect();
-    let (result, applied_ids) = rotate_photo_targets(app, state, targets, false).await;
+    // The entry-time live list (`live`, captured before the apply-lock
+    // wait) travels with the targets: the post-decode recheck derives
+    // `was_live` from it, so a display that disconnected while this
+    // rotation waited on its locks still counts as having been live
+    // (and is then refused by the recheck), instead of reading as
+    // never-live from a post-wait capture.
+    let (result, applied_ids) = rotate_photo_targets(app, state, targets, false, live).await;
     // Manual bump under the still-held apply locks (see `note_manual_rotation`):
     // a scheduler cloned draw waiting on these locks rechecks the generation
     // only after acquiring them, so it observes this bump and stands down. The
@@ -1589,6 +1675,15 @@ pub(crate) async fn rotate_photo_for_locked_monitor(
     // scheduler) create no guard of their own, so without this the drain
     // could see quiescence and begin teardown while this draw is queued.
     let _photo_guard = PhotoApplyGuard::new();
+    // Entry-time live snapshot, captured BEFORE the routed-entry lock
+    // wait below (which can park for up to ~120s across attempts): the
+    // post-decode liveness recheck in `rotate_photo_targets` derives
+    // `was_live` from this (like `rotate_photo_next`'s entry snapshot),
+    // so a display that disconnects during the lock wait counts as
+    // was-live-then-disconnected and is refused there — capturing the
+    // list only after the wait would read it as never-live and show
+    // the photo on a ghost entry.
+    let entry_live = live_monitor_orientations(app);
     let host = app.try_state::<AppState>().map(|s| Arc::clone(&s.host));
     let mut _routed_apply: Option<tokio::sync::OwnedMutexGuard<()>> = None;
     let mut settled_routed: Option<String> = None;
@@ -1651,7 +1746,8 @@ pub(crate) async fn rotate_photo_for_locked_monitor(
     }
     let live = live_monitor_orientations(app);
     let targets = select_rotation_targets(&live, &HashMap::new(), Some(monitor_id));
-    let (result, _applied_ids) = rotate_photo_targets(app, state, targets, mix_favorites).await;
+    let (result, _applied_ids) =
+        rotate_photo_targets(app, state, targets, mix_favorites, entry_live).await;
     result
 }
 
@@ -1704,6 +1800,7 @@ async fn rotate_photo_targets(
     state: &PhotoServiceState,
     target_monitors: Vec<(String, bool)>,
     mix_favorites: bool,
+    entry_live: Vec<(String, bool)>,
 ) -> (Result<PhotoItem, String>, Vec<String>) {
     if target_monitors.is_empty() {
         return (
@@ -1711,15 +1808,17 @@ async fn rotate_photo_targets(
             Vec::new(),
         );
     }
-    // Entry-time live list, captured before any refill/decode await: the
-    // post-decode liveness recheck below derives `was_live` from this
-    // (like `rotate_photo_next`'s entry-time fallback), NOT from
-    // `target_monitors` membership — every carrier is a target by
-    // construction, so membership there is always true and a target
-    // that was never live at entry (explicit-id / no-live fallback rows)
-    // would wrongly count as disconnected when it is simply absent
-    // from the post-decode live list too.
-    let entry_live = live_monitor_orientations(app);
+    // Entry-time live list, supplied by the caller and captured at its
+    // entry — before any lock wait, refill or decode await the caller
+    // already went through: the post-decode liveness recheck below
+    // derives `was_live` from this (like `rotate_photo_next`'s
+    // entry-time fallback), NOT from `target_monitors` membership —
+    // every carrier is a target by construction, so membership there
+    // is always true and a target that was never live at entry
+    // (explicit-id / no-live fallback rows) would wrongly count as
+    // disconnected when it is simply absent from the post-decode live
+    // list too. Capturing it here instead would miss a disconnect
+    // that landed during the caller's routed-lock wait.
     let (_, mut base_filter, max_cache_bytes, mut displayed_ids) =
         match state.load_active_filter(None) {
             Ok(loaded) => loaded,
@@ -2401,27 +2500,37 @@ pub(crate) async fn trigger_refill(
     state.emit_status(app);
 
     let res = async {
-        let (_, mut filter, max_cache_bytes, displayed_ids) = state.load_active_filter(None)?;
-        filter.image_width = Some(photo_width_for_displays(app, state));
-        let orientations = if state.settings.lock().skip_mismatched_orientation {
-            let live = live_monitor_orientations(app);
-            [false, true]
-                .into_iter()
-                .filter(|portrait| {
-                    live.is_empty() && !portrait || live.iter().any(|(_, p)| p == portrait)
-                })
-                .map(|portrait| Some(display_orientation(portrait).as_str().to_string()))
-                .collect::<Vec<_>>()
-        } else {
-            vec![None]
-        };
+        // Reload the filter, cache limit, displayed set and orientation
+        // need on *every* pass: a pass downloads for a while, and a
+        // filter/limit edit (or a monitor rotation/reconnect, or the
+        // skip-mismatched setting flipped) landing during the first
+        // pass must govern the next one instead of the stale values
+        // captured before the loop. The deck refresh still happens at
+        // most once, on the first pass that actually refills.
         let mut first = true;
-        for orientation in orientations {
+        for portrait in [false, true] {
             // Per-iteration gate: the updater window can open during an earlier
             // orientation's refill (or the refill-mutex wait above), and later
             // passes must not keep downloading into it.
             crate::commands::updater::ensure_not_updater_shutdown()?;
-            filter.required_orientation = orientation;
+            let (_, mut filter, max_cache_bytes, displayed_ids) = state.load_active_filter(None)?;
+            filter.image_width = Some(photo_width_for_displays(app, state));
+            if state.settings.lock().skip_mismatched_orientation {
+                let live = live_monitor_orientations(app);
+                let needed =
+                    live.is_empty() && !portrait || live.iter().any(|(_, p)| *p == portrait);
+                if !needed {
+                    continue;
+                }
+                filter.required_orientation =
+                    Some(display_orientation(portrait).as_str().to_string());
+            } else {
+                // No orientation filtering: a single unfiltered pass.
+                filter.required_orientation = None;
+                if portrait {
+                    break;
+                }
+            }
             // Refresh the shared filter deck at most once across portrait/landscape passes.
             state
                 .refill(
@@ -3414,6 +3523,13 @@ pub async fn photo_blacklist_and_skip(
                 "UPDATE photos_cache SET file_present = 1 WHERE id = ?1 AND file_present = 0",
                 rusqlite::params![photo_id],
             ) {
+                Ok(0) => tracing::warn!(
+                    "photo_blacklist_and_skip: could not remove {} (removal task failed: {}); \
+                     its cache row was not in the evicted state, so nothing was restored \
+                     (blacklist still applies)",
+                    check_path.display(),
+                    removed.is_err()
+                ),
                 Ok(_) => tracing::warn!(
                     "photo_blacklist_and_skip: could not remove {} (removal task failed: {}); \
                      restored its cache row (blacklist still applies)",
@@ -3707,6 +3823,10 @@ pub async fn photo_set_cache_limit(
                         "UPDATE photos_cache SET file_present = 1 WHERE id = ?1 AND file_present = 0",
                         rusqlite::params![id],
                     ) {
+                        Ok(0) => tracing::warn!(
+                            "photo_set_cache_limit: could not remove evicted photo file {rel}; \
+                             its cache row was not in the evicted state, so nothing was restored"
+                        ),
                         Ok(_) => tracing::warn!(
                             "photo_set_cache_limit: could not remove evicted photo file {rel}; restored its cache row"
                         ),
@@ -3795,6 +3915,11 @@ pub async fn photo_clear_cache(
                 "UPDATE photos_cache SET file_present = 1 WHERE id = ?1 AND file_present = 0",
                 rusqlite::params![id],
             ) {
+                Ok(0) => tracing::warn!(
+                    "photo_clear_cache: could not remove {}; its cache row was not in the \
+                     evicted state, so nothing was restored",
+                    full_path.display()
+                ),
                 Ok(_) => tracing::warn!(
                     "photo_clear_cache: could not remove {}; restored its cache row",
                     full_path.display()
@@ -3903,6 +4028,26 @@ mod tests {
             unconfined_evictable_photo_ids(&db, &dir),
             vec!["outside".to_string()]
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn confined_delete_treats_a_missing_photos_root_as_confined_empty() {
+        let dir = std::env::temp_dir().join(format!(
+            "truongpaper-photo-missing-root-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // No wallpapers/photos root at all: a missing final directly
+        // under the (lexical) root is confined-empty (delete = no-op
+        // success), while an escaping parent stays refused.
+        let confined_missing = dir.join("wallpapers/photos/gone.jpg");
+        assert!(confined_photo_delete(&confined_missing, &dir));
+        let escaping = dir.join("wallpapers/photos/../../outside-gone.jpg");
+        assert!(!confined_photo_delete(&escaping, &dir));
+        let elsewhere = dir.join("elsewhere/gone.jpg");
+        assert!(!confined_photo_delete(&elsewhere, &dir));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -518,10 +518,14 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
                   downloadWorkshopItem(d.workshopId)
                     .catch((e) => { if (!isCancelMessage(e)) toast.error(e, 'Download failed'); })
                     .finally(() => {
-                      clearDownloadRetrying(d.workshopId);
                       const genNow = downloadFlightGenRef.current.get(d.workshopId) ?? 0;
                       const ownsFlight = genNow === flightGen
                         || genNow === downloadDismissHandledGenRef.current.get(d.workshopId);
+                      // Generation guard BEFORE clear (like the cancel
+                      // legs above): a late retry settling after a dismiss
+                      // + a newer flight must not remove the new flight's
+                      // retrying mark.
+                      if (ownsFlight) clearDownloadRetrying(d.workshopId);
                       if (genNow === flightGen) {
                         recoverFocus(hadFocusAtInitiation, d.workshopId);
                       }

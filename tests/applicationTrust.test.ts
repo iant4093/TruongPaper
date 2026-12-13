@@ -28,16 +28,22 @@ type Script = {
   // Round-32: when true, the application_is_trusted READ itself rejects
   // (backend down) — for the initial-read propagation leg.
   isTrustedRejects?: boolean;
+  // Round-33: 1-based indices of individual is_trusted reads that reject
+  // (without consuming a scripted trusted value) — for the post-confirm
+  // RECHECK-rejection leg, where only the second read fails.
+  rejectTrustedReads?: number[];
 };
 
-function scriptBackend({ trusted, fingerprints, setTrustedRejects, isTrustedRejects }: Script) {
+function scriptBackend({ trusted, fingerprints, setTrustedRejects, isTrustedRejects, rejectTrustedReads }: Script) {
   let trustedIdx = 0;
+  let trustedReadCount = 0;
   let fpIdx = 0;
   const calls: Array<[string, unknown]> = [];
   invokeMock.mockImplementation(async (cmd: string, args?: unknown) => {
     calls.push([cmd, args]);
     if (cmd === 'application_is_trusted') {
-      if (isTrustedRejects) throw new Error('is_trusted backend down');
+      trustedReadCount += 1;
+      if (isTrustedRejects || rejectTrustedReads?.includes(trustedReadCount)) throw new Error('is_trusted backend down');
       const v = trusted[Math.min(trustedIdx, trusted.length - 1)];
       trustedIdx += 1;
       return v;
@@ -350,6 +356,65 @@ describe('applicationTrust (round-27 #20)', () => {
     // Exactly one write, bound to A's id + A's own fingerprint.
     const writes = calls.filter(([c]) => c === 'application_set_trusted');
     expect(writes).toEqual([['application_set_trusted', { wallpaperId: 'workshop:app-sametitle-a', expectedFingerprint: 'fp-same-a' }]]);
+  });
+
+  it('round-33: a post-confirm RECHECK is_trusted rejection propagates (no shortcut, no write — fail-closed)', async () => {
+    // Only the SECOND read rejects: the initial read returns false (the
+    // prompt runs, fingerprint captured), the user confirms, and then
+    // the recheck read itself fails. The helper must reject with the
+    // backend error — a catch-and-treat-as-trusted mutant would take
+    // the shortcut (matching fingerprint) and resolve true with no
+    // write; a catch-and-treat-as-untrusted mutant would fall through
+    // to set_trusted. Both are pinned out below.
+    const calls = scriptBackend({
+      trusted: [false, true],
+      fingerprints: ['fp-recheck-reject'],
+      rejectTrustedReads: [2],
+    });
+    confirmMock.mockResolvedValue(true);
+    await expect(ensureApplicationTrusted(app('workshop:app-recheck-reject'))).rejects.toThrow('is_trusted backend down');
+    expect(confirmMock).toHaveBeenCalledTimes(1);
+    expect(countCmd(calls, 'application_is_trusted')).toBe(2); // initial + rejecting recheck
+    expect(countCmd(calls, 'application_fingerprint')).toBe(1); // prompt-time capture only (recheck abort precedes the shortcut read)
+    expect(countCmd(calls, 'application_set_trusted')).toBe(0);
+  });
+
+  it('round-33 settled-dedup leak: re-calling the SAME id after a DECLINED prompt starts a FRESH flight (settled entry cleared)', async () => {
+    // Phase 1: prompt declined → resolves false. If the in-flight map
+    // entry leaked past settle, phase 2 would return that settled false
+    // promise: no new prompt, no re-reads.
+    scriptBackend({ trusted: [false], fingerprints: ['fp-settled-declined'] });
+    confirmMock.mockResolvedValue(false);
+    await expect(ensureApplicationTrusted(app('workshop:app-settled-declined'))).resolves.toBe(false);
+    expect(confirmMock).toHaveBeenCalledTimes(1);
+    // Phase 2 (same id): a fresh flight re-reads trust (false), prompts
+    // AGAIN (second confirm), and the post-confirm shortcut (true +
+    // unchanged fingerprint) resolves true with no write.
+    const calls2 = scriptBackend({ trusted: [false, true], fingerprints: ['fp-settled-declined'] });
+    confirmMock.mockResolvedValue(true);
+    await expect(ensureApplicationTrusted(app('workshop:app-settled-declined'))).resolves.toBe(true);
+    expect(confirmMock).toHaveBeenCalledTimes(2); // fresh prompt, not the settled decline
+    expect(countCmd(calls2, 'application_is_trusted')).toBe(2);
+    expect(countCmd(calls2, 'application_fingerprint')).toBe(2); // prompt capture + shortcut compare
+    expect(countCmd(calls2, 'application_set_trusted')).toBe(0);
+  });
+
+  it('round-33 settled-dedup leak: re-calling the SAME id after a PRE-TRUSTED resolve starts a FRESH flight (new prompt when trust lapses)', async () => {
+    // Phase 1: already trusted before any prompt → resolves true with
+    // no prompt/read of fingerprint. A leaked settled entry would make
+    // phase 2 (trust now lapsed) resolve stale-true with no prompt.
+    scriptBackend({ trusted: [true], fingerprints: ['fp-settled-pretrusted'] });
+    confirmMock.mockResolvedValue(true);
+    await expect(ensureApplicationTrusted(app('workshop:app-settled-pretrusted'))).resolves.toBe(true);
+    expect(confirmMock).not.toHaveBeenCalled();
+    // Phase 2 (same id): trust reads false now, so a fresh flight must
+    // prompt and take the write path (false → false → true verdict).
+    const calls2 = scriptBackend({ trusted: [false, false, true], fingerprints: ['fp-settled-pretrusted'] });
+    await expect(ensureApplicationTrusted(app('workshop:app-settled-pretrusted'))).resolves.toBe(true);
+    expect(confirmMock).toHaveBeenCalledTimes(1); // fresh prompt on the re-call
+    expect(calls2.find(([c]) => c === 'application_set_trusted')?.[1]).toEqual({
+      wallpaperId: 'workshop:app-settled-pretrusted', expectedFingerprint: 'fp-settled-pretrusted',
+    });
   });
 
   it('declined prompt returns false and records nothing', async () => {

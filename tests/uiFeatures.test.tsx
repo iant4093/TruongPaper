@@ -634,6 +634,11 @@ describe('Application trust declines (round-27 #18)', () => {
   const grantIntercept = () => {
     const internals = (window as unknown as { __TAURI_INTERNALS__: { invoke: (cmd: string, args?: unknown) => Promise<unknown> } }).__TAURI_INTERNALS__;
     const realInvoke = internals.invoke;
+    // Round-33: capture the EXACT reviewed fingerprint from the backend
+    // BEFORE the spy and before any trigger click, so expectGranted can
+    // pin the write to these bytes — a typeof-string check would pass a
+    // write bound to any other (wrong/stale) fingerprint.
+    const reviewedFingerprint = realInvoke('application_fingerprint', { wallpaperId: APP_ID }) as Promise<string>;
     const setTrustedCalls: unknown[] = [];
     const orderLog: string[] = [];
     let writeRecorded = false;
@@ -654,7 +659,7 @@ describe('Application trust declines (round-27 #18)', () => {
       return realApply(monitorId, source);
     });
     return {
-      invokeSpy, setTrustedCalls, orderLog, realApply,
+      invokeSpy, setTrustedCalls, orderLog, realApply, reviewedFingerprint,
       armLanding: async () => { await act(async () => { useAppStore.setState({ applyMonitorSource: landingApply }); }); },
     };
   };
@@ -665,8 +670,13 @@ describe('Application trust declines (round-27 #18)', () => {
   };
   const expectGranted = async (intercept: GrantIntercept) => {
     await vi.waitFor(() => expect(intercept.setTrustedCalls).toHaveLength(1));
-    expect(intercept.setTrustedCalls[0]).toMatchObject({ wallpaperId: APP_ID });
-    expect(typeof (intercept.setTrustedCalls[0] as { expectedFingerprint?: unknown }).expectedFingerprint).toBe('string');
+    // Round-33: EXACT fingerprint equality — the write must bind to the
+    // fingerprint reviewed from the backend before the click, not just
+    // carry some string.
+    const reviewedFingerprint = await intercept.reviewedFingerprint;
+    expect(typeof reviewedFingerprint).toBe('string');
+    expect(reviewedFingerprint.length).toBeGreaterThan(0);
+    expect(intercept.setTrustedCalls[0]).toEqual({ wallpaperId: APP_ID, expectedFingerprint: reviewedFingerprint });
     // Grant → applies: the parked source lands on DISPLAY-1, the prompt
     // clears, and the success toast names the wallpaper.
     await vi.waitFor(() => expect(useAppStore.getState().monitors[0].activeSource).toEqual({ kind: 'workshop', wallpaperId: APP_ID }));
@@ -747,6 +757,9 @@ describe('Application trust declines (round-27 #18)', () => {
     // command delegates to the real mock.
     const internals = (window as unknown as { __TAURI_INTERNALS__: { invoke: (cmd: string, args?: unknown) => Promise<unknown> } }).__TAURI_INTERNALS__;
     const realInvoke = internals.invoke;
+    // Round-33: the exact reviewed fingerprint, read from the backend
+    // BEFORE the click/spy — the write assert below binds to THIS value.
+    const reviewedFingerprint = await invoke<string>('application_fingerprint', { wallpaperId: APP_ID });
     const setTrustedCalls: unknown[] = [];
     // Round-30 #11: shared invocation-order log — the trust write must
     // land BEFORE the apply/landing (consent first, then run the bytes).
@@ -779,10 +792,13 @@ describe('Application trust declines (round-27 #18)', () => {
       await act(async () => { fireEvent.click(option); });
       const prompt = await screen.findByRole('alertdialog', { name: /Run “Desktop Aquarium \(EXE\)”\?/ });
       await act(async () => { fireEvent.click(within(prompt).getByRole('button', { name: 'Trust and run' })); });
-      // The trust write really went out, bound to APP_ID.
+      // The trust write really went out, bound to APP_ID and to the
+      // EXACT fingerprint reviewed pre-click (round-33: equality, not
+      // just typeof-string).
       await vi.waitFor(() => expect(setTrustedCalls).toHaveLength(1));
-      expect(setTrustedCalls[0]).toMatchObject({ wallpaperId: APP_ID });
-      expect(typeof (setTrustedCalls[0] as { expectedFingerprint?: unknown }).expectedFingerprint).toBe('string');
+      expect(typeof reviewedFingerprint).toBe('string');
+      expect(reviewedFingerprint.length).toBeGreaterThan(0);
+      expect(setTrustedCalls[0]).toEqual({ wallpaperId: APP_ID, expectedFingerprint: reviewedFingerprint });
       // Success toast: label WITHOUT the not-trusted suffix (the strip at
       // MonitorsView's grant path) — the pre-trust option label carries it.
       const success = await screen.findByText(/now shows Desktop Aquarium \(EXE\)$/);

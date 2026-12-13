@@ -2295,8 +2295,9 @@ impl SceneGraph {
     /// animated bone pose for `seconds` (the same layered clips the
     /// renderer poses with, resolved against current user properties).
     /// Returns whether any stored point moved. Skinning matrices are
-    /// cached per rig within the call (several objects may hang off one
-    /// puppet).
+    /// cached per (rig, parent puppet) within the call (several objects
+    /// may hang off one puppet; duplicate instances of one rig use
+    /// their own parent's animation layers).
     fn refresh_attachment_points(&mut self, seconds: f32) -> bool {
         if self.attachment_rigs.is_empty() {
             return false;
@@ -2306,7 +2307,11 @@ impl SceneGraph {
         } else {
             self.last_animation_seconds
         };
-        let mut skin_by_rig: HashMap<usize, Vec<Mat4>> = HashMap::new();
+        // Keyed by (rig, parent node): duplicate puppet instances share
+        // the rig file but carry different animation layers on their
+        // parent objects, so keying by rig alone served the first
+        // instance's clips to every later instance.
+        let mut skin_by_key: HashMap<(usize, usize), Vec<Mat4>> = HashMap::new();
         let mut changed = false;
         for i in 0..self.nodes.len() {
             let (Some(rig_idx), Some(name)) = (
@@ -2318,7 +2323,7 @@ impl SceneGraph {
             let Some(parent) = self.nodes[i].parent else {
                 continue;
             };
-            if !skin_by_rig.contains_key(&rig_idx) {
+            if !skin_by_key.contains_key(&(rig_idx, parent)) {
                 let rig = &self.attachment_rigs[rig_idx];
                 let configured = self
                     .scene
@@ -2347,7 +2352,7 @@ impl SceneGraph {
                     }
                 }
                 let skin = crate::puppet::layered_bone_matrices(&rig.skeleton, &clips, seconds);
-                skin_by_rig.insert(rig_idx, skin);
+                skin_by_key.insert((rig_idx, parent), skin);
             }
             let point = {
                 let rig = &self.attachment_rigs[rig_idx];
@@ -2355,7 +2360,7 @@ impl SceneGraph {
                     &rig.skeleton.bones,
                     &rig.attachments,
                     &name,
-                    &skin_by_rig[&rig_idx],
+                    &skin_by_key[&(rig_idx, parent)],
                 )
             };
             if let Some(point) = point {
@@ -4214,5 +4219,106 @@ mod round2_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn round33_skin_cache_keyed_by_rig_and_parent() {
+        // (32) Duplicate puppet instances share one rig file but their
+        // parent objects carry different animation layers: the skin
+        // cache keyed by rig alone served instance A's clips to
+        // instance B's attached child. Keyed by (rig, parent), each
+        // child follows its own puppet's pose.
+        use crate::puppet::{
+            PuppetAnimation, PuppetAnimationMode, PuppetBone, PuppetFrame, PuppetSkeleton,
+        };
+        let frame = |x: f32| PuppetFrame {
+            position: Vec3::new(x, 0.0, 0.0),
+            angle: Vec3::ZERO,
+            scale: Vec3::ONE,
+        };
+        let anim = |id: i32, x: f32| PuppetAnimation {
+            id,
+            name: String::new(),
+            mode: PuppetAnimationMode::Loop,
+            fps: 1.0,
+            length: 1,
+            bone_frames: vec![vec![frame(x)]],
+        };
+        let skeleton = PuppetSkeleton {
+            version: 4,
+            bones: vec![PuppetBone {
+                name: String::new(),
+                parent: None,
+                transform: Mat4::IDENTITY,
+            }],
+            animations: vec![anim(1, 10.0), anim(2, 20.0)],
+            offsets: vec![Mat4::IDENTITY],
+        };
+        let scene: SceneFile = serde_json::from_str(
+            r#"{"objects":[
+                {"animationlayers":[{"animation":1}]},
+                {"animationlayers":[{"animation":2}]},
+                {},
+                {}
+            ]}"#,
+        )
+        .unwrap();
+        let node = |parent: Option<usize>| SceneNode {
+            transform: crate::scene_math::LayerTransform::default(),
+            parent,
+            world: Mat4::IDENTITY,
+            layer: None,
+            script_visible: None,
+            script_driven: false,
+            fallback_size: Vec2::ZERO,
+            attachment: Vec3::ZERO,
+            has_attachment: false,
+            attachment_name: None,
+            attachment_rig: None,
+        };
+        let mut nodes: Vec<SceneNode> = (0..4).map(|_| node(None)).collect();
+        nodes[2].parent = Some(0);
+        nodes[3].parent = Some(1);
+        for child in nodes[2..].iter_mut() {
+            child.attachment_name = Some("head".to_string());
+            child.attachment_rig = Some(0);
+        }
+        let mut graph = SceneGraph {
+            scene_path: String::new(),
+            scene,
+            general_raw: Value::Null,
+            user_props: UserPropertyMap::new(),
+            monitor_size: Vec2::ZERO,
+            scene_size: Vec2::new(100.0, 100.0),
+            camera: CameraRuntime::default(),
+            clear_color: Vec3::ZERO,
+            clear_enabled: true,
+            layers: Vec::new(),
+            warnings: Vec::new(),
+            diagnostics: DiagnosticsLog::default(),
+            nodes,
+            particles: Vec::new(),
+            render_bound_keys: HashSet::new(),
+            render_epoch: 0,
+            animations: Vec::new(),
+            zoom_timeline: None,
+            effect_overrides: HashMap::new(),
+            camera_objects: Vec::new(),
+            animated_objects: HashSet::new(),
+            raw_object_bounds: HashMap::new(),
+            any_object_has_script: false,
+            attachment_rigs: vec![PuppetAttachmentRig {
+                skeleton,
+                attachments: vec![crate::scene_attachment::PuppetAttachment {
+                    name: "head".to_string(),
+                    bone: 0,
+                    local: Mat4::IDENTITY,
+                }],
+            }],
+            last_animation_seconds: 0.0,
+        };
+        assert!(graph.refresh_attachment_points(0.0));
+        assert_eq!(graph.nodes[2].attachment, Vec3::new(10.0, 0.0, 0.0));
+        assert_eq!(graph.nodes[3].attachment, Vec3::new(20.0, 0.0, 0.0));
     }
 }

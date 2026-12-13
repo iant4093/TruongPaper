@@ -1692,6 +1692,21 @@ fn glyph_expansion_exceeds_cap_in_face(
         return cff_exceeds;
     };
     if num_glyphs == 0 || glyph_id >= num_glyphs as u32 {
+        // Past the maxp glyph count the outline walk has no glyph
+        // record — but a glyph inside the `gvar` glyph range still
+        // pays phantom-point tuple work in `h_advance` (the gate
+        // estimates by the gvar count, not maxp). Charge its tuples
+        // (0 outline points) like the missing-glyph arm below instead
+        // of returning uncharged.
+        if let Some((go, ge)) = table(b"gvar") {
+            if let Some(info) = gvar_parse(&data[go..ge]) {
+                let w = gvar_work_for_glyph(&data[go..ge], &info, gvar_coords_len, glyph_id, 0);
+                *work = work.saturating_add(w);
+                if w > MAX_GVAR_WORK {
+                    return true;
+                }
+            }
+        }
         return cff_exceeds;
     }
     let loc_format = sfnt_be_u16(data, head_off + 50).map(|v| v as i16);
@@ -6246,6 +6261,80 @@ mod tests {
         // One tuple stays bounded in both shapes.
         assert!(!glyph_expansion_exceeds_cap(&build(1, 1, 0, false), 0));
         assert!(!glyph_expansion_exceeds_cap(&build(1, 100, 0, true), 0));
+    }
+
+    #[test]
+    fn round33_gvar_charge_when_glyph_past_maxp_count() {
+        // (39) A glyph at/past the maxp glyph count but inside the
+        // gvar glyph range still pays phantom tuple work: the charge
+        // keys off the gvar count, not maxp. Same face shape as the
+        // round32 empty-glyph bomb, with maxp numGlyphs patched to 0
+        // (and a calm 1-tuple control).
+        let build = |tuples: u16, num_glyphs: u16| -> Vec<u8> {
+            let mut var = Vec::new();
+            var.extend((0x8000u16 | tuples).to_be_bytes());
+            var.extend(((4 + 4 * tuples as usize) as u16).to_be_bytes());
+            for _ in 0..tuples {
+                var.extend(2u16.to_be_bytes());
+                var.extend(0u16.to_be_bytes());
+            }
+            var.extend([0xffu8, 0xff]);
+            var.extend(vec![0u8; 2 * 32767]);
+            var.extend(vec![0u8; 2 * tuples as usize]);
+            if var.len() % 2 == 1 {
+                var.push(0);
+            }
+            let mut gvar = Vec::new();
+            gvar.extend(0x0001_0000u32.to_be_bytes());
+            gvar.extend(1u16.to_be_bytes());
+            gvar.extend(1u16.to_be_bytes());
+            gvar.extend(24u32.to_be_bytes());
+            gvar.extend(1u16.to_be_bytes()); // gvar glyphCount = 1
+            gvar.extend(0u16.to_be_bytes());
+            gvar.extend(26u32.to_be_bytes());
+            gvar.extend(0u16.to_be_bytes());
+            gvar.extend(((var.len() / 2) as u16).to_be_bytes());
+            gvar.extend(0i16.to_be_bytes());
+            gvar.extend(&var);
+            let mut fvar = Vec::new();
+            fvar.extend(0x0001_0000u32.to_be_bytes());
+            fvar.extend(16u16.to_be_bytes());
+            fvar.extend(0u16.to_be_bytes());
+            fvar.extend(1u16.to_be_bytes());
+            fvar.extend(20u16.to_be_bytes());
+            fvar.extend(0u16.to_be_bytes());
+            fvar.extend(0u16.to_be_bytes());
+            fvar.extend([0u8; 20]);
+            let mut head = vec![0u8; 54];
+            head[50..52].copy_from_slice(&0i16.to_be_bytes());
+            let mut maxp = vec![0u8; 6];
+            maxp[4..6].copy_from_slice(&num_glyphs.to_be_bytes());
+            let mut glyf = Vec::new();
+            glyf.extend(0i16.to_be_bytes()); // contours == 0
+            glyf.extend([0u8; 8]);
+            glyf.extend(0u16.to_be_bytes());
+            let mut loca = Vec::new();
+            loca.extend(0u16.to_be_bytes());
+            loca.extend(((glyf.len() / 2) as u16).to_be_bytes());
+            build_sfnt(&[
+                (b"glyf", glyf),
+                (b"loca", loca),
+                (b"head", head),
+                (b"maxp", maxp),
+                (b"gvar", gvar),
+                (b"fvar", fvar),
+            ])
+        };
+        // maxp says 0 glyphs; gvar says glyph 0 carries 300 tuples
+        // over 32767 shared points. The early return must charge it.
+        let bomb = build(300, 0);
+        assert!(glyph_expansion_exceeds_cap(&bomb, 0));
+        let (_, work) = glyph_expansion_exceeds_cap_charged(&bomb, 0);
+        assert!(work > MAX_GVAR_WORK, "past-maxp gvar work: {work}");
+        // One tuple stays bounded even past maxp.
+        assert!(!glyph_expansion_exceeds_cap(&build(1, 0), 0));
+        // A glyph past BOTH counts charges nothing.
+        assert!(!glyph_expansion_exceeds_cap(&bomb, 7));
     }
 
     #[test]

@@ -1216,25 +1216,35 @@ pub fn scan_local_root(local_root: &Path) -> Vec<DiscoveredWorkshopWallpaper> {
             // order let an invalid `.previous` enumerated first rename
             // onto dest and clear the marker while a valid
             // `.previous.new` sibling was still orphaned unscanned.
-            // Also enumerate the `.previous.new` temp slot: a crash (or
-            // failed cleanup) mid-swap can strand a copy there, invisible
-            // to the `.previous`-only recovery below. It gets stranded
-            // aside handling, with a validity gate on adoption.
+            // Also enumerate the temp slots (`.previous.new`, and the
+            // overflow slots `.previous.tmp`/`.previous.tmp2` that
+            // `install` preserves valid copies in): a crash (or failed
+            // cleanup) mid-swap can strand a copy in any of them,
+            // invisible to a `.previous`-only recovery below. Temp-slot
+            // copies get the same stranded-aside handling, with a
+            // validity gate on adoption (a valid temp copy is adopted
+            // validity-first; with a validated dest every enumerated
+            // slot is swept).
             let mut by_folder: Vec<(String, Vec<(bool, PathBuf)>)> = Vec::new();
             for entry in entries.flatten() {
                 let name = entry.file_name().to_string_lossy().into_owned();
-                let (folder, is_new) = match name
-                    .strip_prefix('.')
-                    .and_then(|n| n.strip_suffix(".previous.new"))
+                // `is_new` marks a TEMP slot (`.previous.new`/`.tmp`/
+                // `.tmp2`): adoption requires validity, unlike the
+                // canonical `.previous` copy (legacy-eligible).
+                let bare = match name.strip_prefix('.') {
+                    Some(n) => n,
+                    None => continue,
+                };
+                let (folder, is_new) = if let Some(f) = bare
+                    .strip_suffix(".previous.new")
+                    .or_else(|| bare.strip_suffix(".previous.tmp2"))
+                    .or_else(|| bare.strip_suffix(".previous.tmp"))
                 {
-                    Some(f) => (f, true),
-                    None => match name
-                        .strip_prefix('.')
-                        .and_then(|n| n.strip_suffix(".previous"))
-                    {
-                        Some(f) => (f, false),
-                        None => continue,
-                    },
+                    (f, true)
+                } else if let Some(f) = bare.strip_suffix(".previous") {
+                    (f, false)
+                } else {
+                    continue;
                 };
                 let aside = entry.path();
                 match by_folder.iter_mut().find(|(f, _)| f == folder) {
@@ -1270,10 +1280,11 @@ pub fn scan_local_root(local_root: &Path) -> Vec<DiscoveredWorkshopWallpaper> {
                 let marker_present = fs::symlink_metadata(&marker).is_ok();
                 let dest_valid = dest.exists() && finish(&dest, &folder).is_ok();
                 // Validity-first ordering (mirrors `rollback_candidates`):
-                // validating candidates come first (`.previous.new` — the
-                // most recent dest copy — wins among valid ones), then
-                // unvalidated `.previous` copies (legacy-eligible), then
-                // invalid `.previous.new` copies (never adopted).
+                // validating candidates come first (temp-slot copies —
+                // `.previous.new`/`.tmp`/`.tmp2`, the most recent dest
+                // copies — win among valid ones), then unvalidated
+                // `.previous` copies (legacy-eligible), then invalid
+                // temp-slot copies (never adopted).
                 let validities: Vec<bool> = candidates
                     .iter()
                     .map(|(_, aside)| finish(aside, &folder).is_ok())
@@ -1305,9 +1316,10 @@ pub fn scan_local_root(local_root: &Path) -> Vec<DiscoveredWorkshopWallpaper> {
                     // eligible aside copy. Any failure keeps the aside
                     // copies AND the marker so the next scan retries the
                     // restore instead of discarding the only surviving
-                    // copy. A `.previous.new` copy is adopted only when
-                    // it validates — the broken dest is not removed for
-                    // an invalid temp copy.
+                    // copy. A temp-slot copy (`.previous.new`/`.tmp`/
+                    // `.tmp2`) is adopted only when it validates — the
+                    // broken dest is not removed for an invalid temp
+                    // copy.
                     let chosen = candidates
                         .iter()
                         .position(|(is_new, _, valid)| !is_new || *valid);
@@ -1315,7 +1327,7 @@ pub fn scan_local_root(local_root: &Path) -> Vec<DiscoveredWorkshopWallpaper> {
                         None => {
                             for (_, aside, _) in &candidates {
                                 tracing::warn!(
-                                    "keeping stranded previous.new import {} because it is not a valid import and destination {} is broken",
+                                    "keeping stranded previous temp import {} because it is not a valid import and destination {} is broken",
                                     aside.display(),
                                     dest.display()
                                 );
@@ -1367,9 +1379,9 @@ pub fn scan_local_root(local_root: &Path) -> Vec<DiscoveredWorkshopWallpaper> {
                     }
                 } else if marker_present {
                     // Adopt the validity-first eligible candidate (a
-                    // `.previous.new` copy only when it validates; an
-                    // invalid temp copy is retained with its marker
-                    // rather than renamed onto dest).
+                    // temp-slot copy only when it validates; an invalid
+                    // temp copy is retained with its marker rather than
+                    // renamed onto dest).
                     let chosen = candidates
                         .iter()
                         .position(|(is_new, _, valid)| !is_new || *valid);
@@ -1377,7 +1389,7 @@ pub fn scan_local_root(local_root: &Path) -> Vec<DiscoveredWorkshopWallpaper> {
                         None => {
                             for (_, aside, _) in &candidates {
                                 tracing::warn!(
-                                    "keeping stranded previous.new import {} because it is not a valid import",
+                                    "keeping stranded previous temp import {} because it is not a valid import",
                                     aside.display()
                                 );
                             }
@@ -1448,13 +1460,21 @@ pub fn scan_local_root(local_root: &Path) -> Vec<DiscoveredWorkshopWallpaper> {
                     };
                     let dest_present = fs::symlink_metadata(&dest_path)
                         .is_ok_and(|m| !(m.file_type().is_symlink() && !dest_path.exists()));
-                    let aside_present =
-                        fs::symlink_metadata(local_root.join(format!(".{folder}.previous")))
-                            .is_ok()
-                            || fs::symlink_metadata(
-                                local_root.join(format!(".{folder}.previous.new")),
-                            )
-                            .is_ok();
+                    // Every aside slot the recovery pass enumerates
+                    // counts here (canonical + temp slots): clearing the
+                    // marker over a surviving `.previous.tmp`/`.tmp2`
+                    // copy would strand it as an unmarked aside that
+                    // later scans discard instead of restoring.
+                    let aside_present = [
+                        ".previous",
+                        ".previous.new",
+                        ".previous.tmp",
+                        ".previous.tmp2",
+                    ]
+                    .iter()
+                    .any(|suffix| {
+                        fs::symlink_metadata(local_root.join(format!(".{folder}{suffix}"))).is_ok()
+                    });
                     // Clear only when the recovery classification says the
                     // marker is truly orphaned: no aside copy to restore,
                     // or a dest that is present AND valid (`finish` ok).
@@ -1616,6 +1636,57 @@ mod tests {
         assert!(aside_root.is_dir(), "invalid aside left untouched");
         assert!(root.join("...installing").exists(), "marker left untouched");
         assert!(root.join("..installing").exists(), "marker left untouched");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn scan_recovers_and_sweeps_stranded_tmp_slot_copies() {
+        // A crash mid-swap can strand the only good copy in an overflow
+        // temp slot (`.previous.tmp`/`.previous.tmp2` — `install`
+        // preserves valid copies there). The scan must enumerate those
+        // slots: with the crash marker and no dest, a VALID temp copy
+        // is adopted back onto dest; with a valid dest, a stranded
+        // temp copy is swept.
+        let base = tmp("tmpslot");
+        let src = base.join("Temp Scene");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(
+            src.join("project.json"),
+            r#"{"title":"Temp","type":"scene"}"#,
+        )
+        .unwrap();
+        let root = base.join("local");
+        let imported = import_local(&src, &root).unwrap();
+        let folder = Path::new(&imported.install_dir)
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let dest = root.join(&folder);
+        let tmp_slot = root.join(format!(".{folder}.previous.tmp"));
+        let tmp2_slot = root.join(format!(".{folder}.previous.tmp2"));
+        // Crash shape: dest moved into the tmp slot, marker left behind.
+        fs::rename(&dest, &tmp_slot).unwrap();
+        fs::write(root.join(format!(".{folder}.installing")), b"installing").unwrap();
+        let found = scan_local_root(&root);
+        assert_eq!(found.len(), 1, "valid tmp copy must be adopted");
+        assert_eq!(found[0].wallpaper_id, imported.wallpaper_id);
+        assert!(dest.is_dir(), "tmp copy restored onto dest");
+        assert!(!tmp_slot.exists(), "tmp slot consumed by the restore");
+        // Valid dest + stranded valid tmp2 copy: swept, dest kept.
+        let copy_tree = |from: &Path, to: &Path| {
+            fs::create_dir_all(to).unwrap();
+            for entry in fs::read_dir(from).unwrap().flatten() {
+                fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
+            }
+        };
+        copy_tree(&dest, &tmp2_slot);
+        let found = scan_local_root(&root);
+        assert_eq!(found.len(), 1);
+        assert!(
+            !tmp2_slot.exists(),
+            "stranded tmp2 copy swept over valid dest"
+        );
         let _ = fs::remove_dir_all(&base);
     }
 

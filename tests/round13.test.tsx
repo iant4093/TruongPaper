@@ -45,23 +45,28 @@ describe('useModalFocus', () => {
     expect(document.activeElement).toBe(middle);
     // Focus dropped to <body>: Tab pulls it back to the only enabled control,
     // skipping the disabled first/last buttons (focus would stay on <body> if
-    // the handler were gone).
+    // the handler were gone). Round-33: the pull-in CLAIMs the key
+    // (preventDefault → fireEvent false) in both directions — a
+    // pull-in that forgot preventDefault would leak the Tab to the
+    // browser's own order after yanking focus.
     (document.activeElement as HTMLElement).blur();
-    fireEvent.keyDown(document, { key: 'Tab' });
+    expect(fireEvent.keyDown(document, { key: 'Tab' })).toBe(false);
     expect(document.activeElement).toBe(middle);
   });
 
   it('pulls focus back in when it was dropped to the body (Tab → first, Shift+Tab → last: direction-aware)', () => {
     const { getByText } = render(<Dialog onClose={() => {}} />);
     (document.activeElement as HTMLElement).blur();
-    fireEvent.keyDown(document, { key: 'Tab' });
+    // Round-33: the pull-in claims the Tab in EACH direction
+    // (preventDefault → fireEvent returns false).
+    expect(fireEvent.keyDown(document, { key: 'Tab' })).toBe(false);
     expect(document.activeElement).toBe(getByText('first'));
     // DIRECTION pin: Shift+Tab dropped to <body> pulls back to the LAST
     // tabbable control, not the first — a direction-blind pull-in (always
     // items[0]) would land on 'first' here. Focus would stay on <body>
     // if the handler were gone at all.
     (document.activeElement as HTMLElement).blur();
-    fireEvent.keyDown(document, { key: 'Tab', shiftKey: true });
+    expect(fireEvent.keyDown(document, { key: 'Tab', shiftKey: true })).toBe(false);
     expect(document.activeElement).toBe(getByText('last'));
   });
 

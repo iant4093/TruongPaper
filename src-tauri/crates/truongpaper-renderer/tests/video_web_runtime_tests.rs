@@ -583,6 +583,15 @@ fn cursor_events_dispatch_on_element_under_point() {
     assert!(js.contains("st.translate"), "{js}");
     assert!(js.contains("st.rotate"), "{js}");
     assert!(js.contains("st.scale"), "{js}");
+    // Round 33: the inverse map subtracts origin AND the composed
+    // translation (the old corner-min form dropped m[4]/m[5], shifting
+    // every translated/rotated descent), and the transform-origin
+    // percent test is a single-% regex (Rust format! does not escape
+    // `%`, so `/%%$/` never matched `50%`).
+    assert!(js.contains("x-r.left-ox-m[4]"), "{js}");
+    assert!(js.contains("y-r.top-oy-m[5]"), "{js}");
+    assert!(js.contains("/%$/"), "{js}");
+    assert!(!js.contains("/%%$/"), "{js}");
 
     for (kind, ty) in [
         (WebCursorEventKind::Down, "mousedown"),

@@ -190,12 +190,42 @@ pub fn attachment_point(
     attachment_point_from_worlds(&world, attachments, name)
 }
 
+/// Whether a bind world matrix is degenerate in the same sense the
+/// puppet animators' `safe_inverse` falls back to identity: singular
+/// (determinant tiny relative to the Hadamard bound, computed in f64),
+/// non-finite, or with a non-finite inverse. Skinning matrices built
+/// against such a bind are `posed * I` (the identity fallback), so
+/// recovering `skinning * bind` would collapse the pose through the
+/// degenerate bind (`posed * bind * local`) instead of preserving the
+/// finite posed world.
+fn bind_is_degenerate(m: &Mat4) -> bool {
+    if !m.is_finite() {
+        return true;
+    }
+    let col = |c: glam::Vec4| (c.x as f64, c.y as f64, c.z as f64);
+    let (ax, ay, az) = (col(m.x_axis), col(m.y_axis), col(m.z_axis));
+    let det = ax.0 * (ay.1 * az.2 - ay.2 * az.1) - ax.1 * (ay.0 * az.2 - ay.2 * az.0)
+        + ax.2 * (ay.0 * az.1 - ay.1 * az.0);
+    let len = |c: (f64, f64, f64)| (c.0 * c.0 + c.1 * c.1 + c.2 * c.2).sqrt();
+    let bound = len(ax) * len(ay) * len(az);
+    if !det.is_finite() || !bound.is_finite() || bound <= 0.0 || det.abs() < bound * 1e-6 {
+        return true;
+    }
+    // Entries whose true inverse overflows f32 also took the identity
+    // fallback in the animators.
+    !m.inverse().is_finite()
+}
+
 /// Current-pose position of attachment `name`: `skinning[i]` matrices
 /// (`posed_world * bind_world^-1`, as produced by the puppet animators)
 /// recover each bone's posed world (`skinning * bind_world`), so an
 /// object hung off a puppet attachment follows the animated bone
 /// instead of staying at the bind pose. A missing/non-finite skinning
-/// entry leaves that bone at its bind world.
+/// entry leaves that bone at its bind world. For a degenerate bind
+/// (singular/non-finite — the animators' inverse fell back to
+/// identity, so the skinning matrix already IS the posed world) the
+/// finite skinning matrix is used as the posed world directly
+/// instead of collapsing it through the degenerate bind.
 pub fn attachment_point_posed(
     bones: &[PuppetBone],
     attachments: &[PuppetAttachment],
@@ -207,7 +237,13 @@ pub fn attachment_point_posed(
         .iter()
         .enumerate()
         .map(|(i, b)| match skinning.get(i) {
-            Some(s) if s.is_finite() => *s * *b,
+            Some(s) if s.is_finite() => {
+                if bind_is_degenerate(b) {
+                    *s
+                } else {
+                    *s * *b
+                }
+            }
             _ => *b,
         })
         .collect();
@@ -437,5 +473,49 @@ mod tests {
             attachment_point_posed(&bones, &a, "head", &[]),
             Some(Vec3::new(15.0, 120.0, 0.0))
         );
+    }
+
+    #[test]
+    fn round33_posed_degenerate_bind_preserves_posed_fallback() {
+        // (33) A singular bind world (zero X scale here) took the
+        // animators' identity inverse fallback, so the skinning
+        // matrix already IS the posed world: recovering
+        // `posed * bind * local` would collapse through the
+        // degenerate bind (x = 110 below) instead of preserving the
+        // finite posed fallback (`posed * local`, x = 105).
+        let degenerate = PuppetBone {
+            name: String::new(),
+            parent: None,
+            transform: Mat4::from_scale_rotation_translation(
+                Vec3::new(0.0, 1.0, 1.0),
+                glam::Quat::IDENTITY,
+                Vec3::new(10.0, 0.0, 0.0),
+            ),
+        };
+        let a = parse_attachments(&mdat(&[(0, "head", [5.0, 20.0])]));
+        let skin = [Mat4::from_translation(Vec3::new(100.0, 100.0, 0.0))];
+        assert_eq!(
+            attachment_point_posed(&[degenerate], &a, "head", &skin),
+            Some(Vec3::new(105.0, 120.0, 0.0))
+        );
+        // A non-finite bind takes the same fallback.
+        let nan_bone = PuppetBone {
+            name: String::new(),
+            parent: None,
+            transform: Mat4::from_scale(Vec3::splat(f32::NAN)),
+        };
+        assert_eq!(
+            attachment_point_posed(&[nan_bone], &a, "head", &skin),
+            Some(Vec3::new(105.0, 120.0, 0.0))
+        );
+        // A healthy bind still recovers posed = skinning * bind.
+        assert_eq!(
+            attachment_point_posed(&bones_for_round33(), &a, "head", &skin),
+            Some(Vec3::new(115.0, 120.0, 0.0))
+        );
+    }
+
+    fn bones_for_round33() -> Vec<PuppetBone> {
+        vec![bone(None, 10.0, 0.0)]
     }
 }

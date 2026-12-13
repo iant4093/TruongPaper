@@ -131,6 +131,17 @@ mod sync {
                         retry_wait = std::time::Duration::from_secs(2);
                     }
                     Ok(None) => {
+                        // Nothing was (verifiably) applied this pass. Clear
+                        // the recorded signature so the next loop re-runs
+                        // `update` instead of skipping on equality: a pass
+                        // dropped because the route changed *during* the
+                        // OS call already published a stale still, and if
+                        // the route then flips back to the previously
+                        // applied tuple the equality check would skip
+                        // forever with that stale still on the lock
+                        // screen. (`update` clearing `last` in that case
+                        // is what makes the re-run actually re-apply.)
+                        last_signature = None;
                         retry_wait = (retry_wait * 2).min(std::time::Duration::from_secs(60));
                     }
                     Err(error) => {
@@ -196,8 +207,13 @@ mod sync {
         }
         // Changed again while the OS call ran: the wallpaper-changed event queues another
         // pass that applies the correct still, so do not record this stale generation as
-        // done (and leave its file for that pass to replace/prune).
+        // done (and leave its file for that pass to replace/prune). The OS call above
+        // already published this stale still, so the previously applied still is no
+        // longer the one on the lock screen: clear `last` too, or the re-run pass would
+        // hit the `last == key` early return for the flip-back tuple and never
+        // re-apply it (the caller also clears its signature on this `Ok(None)`).
         if !still_current_route(state, &monitor.id, &key.0, key.1, &key.2, &key.3) {
+            *last = None;
             return Ok(None);
         }
         *last = Some(key.clone());

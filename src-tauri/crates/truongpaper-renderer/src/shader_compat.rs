@@ -3214,6 +3214,15 @@ fn resolve_member_target_conv(
     };
     for (idx, member) in members.iter().enumerate() {
         let Some(raw) = struct_fields.get(cur).and_then(|f| f.get(*member)) else {
+            // A swizzle on a builtin-typed field (`s.pos.x` on a `vec3`
+            // field, `s.n.y` on an `ivec2` field): the component type
+            // family decides, not "unknown field". Without this the
+            // bool RHS stayed unconverted (`s.pos.x = flag`).
+            if is_swizzle_ident(member) {
+                if let Some(fam) = struct_field_conv(cur) {
+                    return Some(Some(fam));
+                }
+            }
             return Some(None);
         };
         if idx + 1 == members.len() {
@@ -3859,6 +3868,10 @@ fn convert_bool_rvalue_typed(
     if re!(r"<|>|==|!=|&&|\|\||\?").is_match(&out) {
         out = wrap_compound_rhs(&out, bools, conv);
     }
+    // Comparison/logical arguments of a known numeric constructor
+    // (`vec3(a > b, …)`) convert through the constructor family;
+    // bare bool arguments are handled by the call-frame logic below.
+    out = wrap_numeric_ctor_comparison_args(&out, 0);
     out = wrap_bool_producing_bracket_indices(&out);
     wrap_bare_bool_operands_typed(&out, bools, conv, struct_fields, var_structs)
 }
@@ -3995,6 +4008,120 @@ fn wrap_bool_chain_indices_conv_depth(
     out
 }
 
+/// Conversion family of a known numeric constructor name: `vecN`/
+/// `floatN`/`matN` components are floats, `ivecN`/`intN` are ints,
+/// `uvecN`/`uintN` are uints (the scalar spellings map to themselves).
+/// `None` for anything else (user calls, `bvecN`/`boolN` whose
+/// components stay bool, texture/sample calls).
+fn numeric_ctor_conv(word: &str) -> Option<&'static str> {
+    Some(match word {
+        "vec2" | "vec3" | "vec4" | "float" | "float2" | "float3" | "float4" | "mat2" | "mat3"
+        | "mat4" => "float",
+        "ivec2" | "ivec3" | "ivec4" | "int" | "int2" | "int3" | "int4" => "int",
+        "uvec2" | "uvec3" | "uvec4" | "uint" | "uint2" | "uint3" | "uint4" => "uint",
+        _ => return None,
+    })
+}
+
+/// Wraps a comparison/logical argument of a known numeric constructor
+/// (`vec3(a > b, 0.0, 1.0)` -> `vec3(float(a > b), …)`, `ivec2(a && b, …)`
+/// through `int(…)`): constructor components are typed by the
+/// constructor family, so a bool-producing comparison argument needs
+/// the family cast. Bare bool operands are left to
+/// `wrap_bare_bool_operands_typed_depth`'s call-frame handling (which
+/// knows the direct-argument shape); an argument already wrapped in
+/// the family cast whole is left alone. Nested constructors process
+/// innermost-out through the recursion (depth-capped fail-soft).
+fn wrap_numeric_ctor_comparison_args(s: &str, depth: usize) -> String {
+    if depth >= 64 {
+        return s.to_string();
+    }
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len() + 8);
+    let mut last = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let word = &s[start..i];
+            let prev_sig = s[..start].trim_end().chars().next_back();
+            // A member call (`s.vec2(`) is not a constructor.
+            if prev_sig == Some('.') {
+                continue;
+            }
+            let Some(fam) = numeric_ctor_conv(word) else {
+                continue;
+            };
+            let mut j = i;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j >= bytes.len() || bytes[j] != b'(' {
+                continue;
+            }
+            let Some(close) = matching_close_paren(s, j) else {
+                continue;
+            };
+            let inner = &s[j + 1..close];
+            let processed = wrap_numeric_ctor_comparison_args(inner, depth + 1);
+            let mut args: Vec<String> = Vec::new();
+            for arg in split_top_level(&processed) {
+                let trimmed = arg.trim();
+                // Strip whole parens / negation runs to expose a
+                // comparison core (`(a > b)`, `!(a < b)`).
+                let mut core = trimmed;
+                loop {
+                    let before_len = core.len();
+                    while core.starts_with('(')
+                        && matching_close_paren(core, 0).is_some_and(|c| c == core.len() - 1)
+                    {
+                        core = core[1..core.len() - 1].trim();
+                    }
+                    while let Some(rest) = core.strip_prefix('!') {
+                        if rest.starts_with('=') {
+                            break;
+                        }
+                        core = rest.trim_start();
+                    }
+                    if core.len() == before_len {
+                        break;
+                    }
+                }
+                // The scalar cast itself (`float(a < b)` from an
+                // earlier pass) is already the conversion: wrapping
+                // its argument again double-wraps.
+                let already = word == fam
+                    || (trimmed.starts_with(&format!("{fam}("))
+                        && call_spans_whole_expression(trimmed));
+                if !already && has_top_level_comparison(core) {
+                    let lead = arg.len() - arg.trim_start().len();
+                    let trail = arg.len() - arg.trim_end().len();
+                    args.push(format!(
+                        "{}{fam}({trimmed}){}",
+                        &arg[..lead],
+                        &arg[arg.len() - trail.min(arg.len() - lead)..]
+                    ));
+                } else {
+                    args.push(arg.to_string());
+                }
+            }
+            out.push_str(&s[last..j + 1]);
+            out.push_str(&args.join(","));
+            out.push(')');
+            last = close + 1;
+            i = close + 1;
+            continue;
+        }
+        i += 1;
+    }
+    out.push_str(&s[last..]);
+    out
+}
+
 /// Wraps a bare known-bool operand that sits in arithmetic position
 /// (`flag * 2.0`, `2.0 + flag`, a whole-rvalue `flag`/`(flag)`) in
 /// `float(...)` (or the caller's target conversion). Inside a call only
@@ -4034,9 +4161,18 @@ fn wrap_bare_bool_operands_typed_depth(
     }
     #[derive(Clone, Copy, PartialEq)]
     enum Frame {
-        Call,
+        /// Call frame: `Some((conversion, is_scalar_cast))` for a known
+        /// numeric constructor (`vec2`/`ivec3`/`float`/… — its argument
+        /// components are typed by the constructor family), `None` for
+        /// a user/builtin call whose parameter types are unknown.
+        Call(Option<(&'static str, bool)>),
         Group,
         Bracket,
+        /// A brace initializer (`{flag, 1.0}` after `=`, `,`, `{`, …):
+        /// its elements convert like a numeric context of their own.
+        BraceInit,
+        /// Any other brace (function body, struct definition, …).
+        Brace,
     }
     let bytes = s.as_bytes();
     let mut stack: Vec<Frame> = Vec::new();
@@ -4046,9 +4182,24 @@ fn wrap_bare_bool_operands_typed_depth(
     while i < bytes.len() {
         match bytes[i] {
             b'(' => {
-                let prev = s[..i].trim_end().chars().next_back();
-                let is_call = prev.is_some_and(|p| p.is_ascii_alphanumeric() || p == '_');
-                stack.push(if is_call { Frame::Call } else { Frame::Group });
+                let prev_end = s[..i].trim_end().len();
+                let mut cs = prev_end;
+                while cs > 0 && (bytes[cs - 1].is_ascii_alphanumeric() || bytes[cs - 1] == b'_') {
+                    cs -= 1;
+                }
+                let callee = &s[cs..prev_end];
+                let is_call = !callee.is_empty();
+                let info = numeric_ctor_conv(callee).map(|conv| {
+                    (
+                        conv,
+                        matches!(callee, "float" | "int" | "uint" | "bool") && conv == callee,
+                    )
+                });
+                stack.push(if is_call {
+                    Frame::Call(info)
+                } else {
+                    Frame::Group
+                });
                 i += 1;
                 continue;
             }
@@ -4057,8 +4208,33 @@ fn wrap_bare_bool_operands_typed_depth(
                 i += 1;
                 continue;
             }
+            b'{' => {
+                // Initializer brace: preceded by `=`, `,`, `{`, `[`,
+                // `(`, `:` or the `return` keyword. A function-body /
+                // struct-definition brace is a plain Brace frame.
+                let before = s[..i].trim_end();
+                let prev_ch = before.chars().next_back();
+                let prev_word: String = before
+                    .chars()
+                    .rev()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect::<String>()
+                    .chars()
+                    .rev()
+                    .collect();
+                let is_init = prev_ch.is_none()
+                    || matches!(prev_ch, Some('=' | ',' | '{' | '[' | '(' | ':'))
+                    || prev_word == "return";
+                stack.push(if is_init {
+                    Frame::BraceInit
+                } else {
+                    Frame::Brace
+                });
+                i += 1;
+                continue;
+            }
             b')' => {
-                if matches!(stack.last(), Some(Frame::Call | Frame::Group)) {
+                if matches!(stack.last(), Some(Frame::Call(_) | Frame::Group)) {
                     stack.pop();
                 }
                 i += 1;
@@ -4066,6 +4242,13 @@ fn wrap_bare_bool_operands_typed_depth(
             }
             b']' => {
                 if matches!(stack.last(), Some(Frame::Bracket)) {
+                    stack.pop();
+                }
+                i += 1;
+                continue;
+            }
+            b'}' => {
+                if matches!(stack.last(), Some(Frame::BraceInit | Frame::Brace)) {
                     stack.pop();
                 }
                 i += 1;
@@ -4141,23 +4324,30 @@ fn wrap_bare_bool_operands_typed_depth(
                 // an arithmetic subexpression inside the arguments still
                 // converts (`f(flag * 2.0)` -> `f(float(flag) * 2.0)`),
                 // decided by the neighbour checks below.
-                let (in_call, bracket_index) = {
+                let (in_call, bracket_index, ctor_info, brace_init) = {
                     let mut in_call = false;
                     let mut bracket_index = false;
+                    let mut ctor_info: Option<(&'static str, bool)> = None;
+                    let mut brace_init = false;
                     for f in stack.iter().rev() {
                         match f {
                             Frame::Bracket => {
                                 bracket_index = true;
                                 break;
                             }
-                            Frame::Call => {
+                            Frame::Call(info) => {
                                 in_call = true;
+                                ctor_info = *info;
                                 break;
                             }
-                            Frame::Group => continue,
+                            Frame::BraceInit => {
+                                brace_init = true;
+                                break;
+                            }
+                            Frame::Group | Frame::Brace => continue,
                         }
                     }
-                    (in_call, bracket_index)
+                    (in_call, bracket_index, ctor_info, brace_init)
                 };
                 // A bare bool operand is a known-bool base (`flag`,
                 // `flags[i]`) or a member chain whose final struct field
@@ -4355,6 +4545,24 @@ fn wrap_bare_bool_operands_typed_depth(
                 // on the other side rescues a prev-side guard (never a
                 // next-side comparison: `flag < x` has no arithmetic
                 // neighbour on the `<` side itself).
+                // Direct bare argument of a known numeric constructor
+                // (`vec2(flag, 1.0)`): the constructor family types the
+                // argument, so a bare bool converts through it even
+                // though a user-call bare argument stays bool. A scalar
+                // cast (`float(flag)`) is already the conversion. A
+                // direct element of a brace initializer (`{flag, 1.0}`)
+                // converts through the caller's family likewise.
+                let prev_sig_direct = s[..start].trim_end().chars().next_back();
+                let next_sig_direct = s[chain_end..].trim_start().chars().next();
+                let direct_ctor_arg = in_call
+                    && ctor_info.is_some_and(|(_, is_cast)| !is_cast)
+                    && matches!(prev_sig_direct, Some('(' | ','))
+                    && matches!(next_sig_direct, Some(',' | ')'));
+                let direct_brace_element = brace_init
+                    && !bracket_index
+                    && conv != "bool"
+                    && matches!(prev_sig_direct, Some('{' | ','))
+                    && matches!(next_sig_direct, Some(',' | '}'));
                 let next_guarded =
                     matches!(next_ch, Some('<' | '>' | '=' | '?' | '!')) && !next_integral;
                 let prev_guarded = matches!(
@@ -4377,7 +4585,10 @@ fn wrap_bare_bool_operands_typed_depth(
                     || s[..p].ends_with(">=")
                     || matches!(prev_ch, Some('<' | '>'));
                 let comparison_operand_guarded = prev_is_comparison && next_closed_parens > 0;
-                if next_guarded || prev_guarded || comparison_operand_guarded {
+                if !direct_ctor_arg
+                    && !direct_brace_element
+                    && (next_guarded || prev_guarded || comparison_operand_guarded)
+                {
                     if let Some(rescanned) = &extended_rescan {
                         out.push_str(&s[last..start]);
                         out.push_str(rescanned);
@@ -4394,6 +4605,8 @@ fn wrap_bare_bool_operands_typed_depth(
                 // argument itself stays bool.
                 let convertible = if bracket_index {
                     true
+                } else if direct_ctor_arg || direct_brace_element {
+                    true
                 } else if in_call {
                     prev_arith || next_arith || integral
                 } else {
@@ -4409,7 +4622,13 @@ fn wrap_bare_bool_operands_typed_depth(
                     continue;
                 }
                 out.push_str(&s[last..start]);
-                out.push_str(if bracket_index || (integral && conv != "uint") {
+                out.push_str(if bracket_index {
+                    "int"
+                } else if direct_ctor_arg {
+                    ctor_info.map(|(c, _)| c).unwrap_or(conv)
+                } else if direct_brace_element {
+                    conv
+                } else if integral && conv != "uint" {
                     "int"
                 } else {
                     conv
@@ -5173,6 +5392,22 @@ fn for_loop_int_bounds_typed(
     line: &str,
     decl_types: &std::collections::HashMap<String, &'static str>,
 ) -> String {
+    for_loop_int_bounds_typed_depth(line, decl_types, 0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn for_loop_int_bounds_typed_depth(
+    line: &str,
+    decl_types: &std::collections::HashMap<String, &'static str>,
+    depth: usize,
+) -> String {
+    // Fail-soft per-segment recursion cap (64): the per-`for` recursion
+    // is one frame per segment on the line, so a crafted line with
+    // thousands of loop segments overflowed the stack. Past the cap
+    // the rest of the line stays verbatim.
+    if depth >= 64 {
+        return line.to_string();
+    }
     // Capture the whole condition (not just `var op bound`): a parenthesised
     // (`(i <= r)`, `((i <= r))`) or flipped (`r >= i`) first comparison never
     // matched the old `var op bound` shape and escaped conversion entirely.
@@ -5192,7 +5427,7 @@ fn for_loop_int_bounds_typed(
         return format!(
             "{}{}",
             &line[..fm.end()],
-            for_loop_int_bounds_typed(&line[fm.end()..], decl_types)
+            for_loop_int_bounds_typed_depth(&line[fm.end()..], decl_types, depth + 1)
         );
     };
     let header = &line[open + 1..close];
@@ -5222,7 +5457,7 @@ fn for_loop_int_bounds_typed(
         return format!(
             "{}{}",
             &line[..close + 1],
-            for_loop_int_bounds_typed(&line[close + 1..], decl_types)
+            for_loop_int_bounds_typed_depth(&line[close + 1..], decl_types, depth + 1)
         );
     }
     let (init_clause, condition_clause, incr_clause) = (clauses[0], clauses[1], clauses[2]);
@@ -5293,7 +5528,7 @@ fn for_loop_int_bounds_typed(
             return format!(
                 "{}{}",
                 &line[..close + 1],
-                for_loop_int_bounds_typed(&line[close + 1..], decl_types)
+                for_loop_int_bounds_typed_depth(&line[close + 1..], decl_types, depth + 1)
             );
         };
         let rest = rest.trim_start();
@@ -5313,7 +5548,7 @@ fn for_loop_int_bounds_typed(
             return format!(
                 "{}{}",
                 &line[..close + 1],
-                for_loop_int_bounds_typed(&line[close + 1..], decl_types)
+                for_loop_int_bounds_typed_depth(&line[close + 1..], decl_types, depth + 1)
             );
         }
     } else if let Some((var, rest)) = leading_ident(init_t) {
@@ -5326,7 +5561,7 @@ fn for_loop_int_bounds_typed(
             return format!(
                 "{}{}",
                 &line[..close + 1],
-                for_loop_int_bounds_typed(&line[close + 1..], decl_types)
+                for_loop_int_bounds_typed_depth(&line[close + 1..], decl_types, depth + 1)
             );
         };
         conv = c;
@@ -5345,14 +5580,14 @@ fn for_loop_int_bounds_typed(
             return format!(
                 "{}{}",
                 &line[..close + 1],
-                for_loop_int_bounds_typed(&line[close + 1..], decl_types)
+                for_loop_int_bounds_typed_depth(&line[close + 1..], decl_types, depth + 1)
             );
         }
     } else {
         return format!(
             "{}{}",
             &line[..close + 1],
-            for_loop_int_bounds_typed(&line[close + 1..], decl_types)
+            for_loop_int_bounds_typed_depth(&line[close + 1..], decl_types, depth + 1)
         );
     }
     let conv_prefix = format!("{conv}(");
@@ -5433,7 +5668,7 @@ fn for_loop_int_bounds_typed(
         init_rebuilt,
         condition,
         incr_clause,
-        for_loop_int_bounds_typed(&line[close + 1..], decl_types)
+        for_loop_int_bounds_typed_depth(&line[close + 1..], decl_types, depth + 1)
     )
 }
 
@@ -6524,6 +6759,51 @@ fn is_scalar_typed_expr_depth(expr: &str, widths: &HashMap<String, usize>, depth
     {
         return true;
     }
+    // A trailing single-component swizzle or index postfix on a call
+    // result is scalar whatever the callee returns (`texture(s, uv).r`,
+    // `getPos().y`, `make().x`): strip the postfix run and judge the
+    // call that spans what remains. A wider swizzle (`.xy`) or a
+    // postfix on a non-call base keeps the old verdict.
+    {
+        let mut postfix_core = core;
+        loop {
+            let b = postfix_core.as_bytes();
+            if b.len() >= 2
+                && b[b.len() - 2] == b'.'
+                && "xyzwrgba".contains(b[b.len() - 1] as char)
+                && postfix_core[..b.len() - 2].ends_with(')')
+            {
+                postfix_core = postfix_core[..b.len() - 2].trim_end();
+                continue;
+            }
+            if b.last() == Some(&b']') {
+                // Balanced open for the trailing index.
+                let mut depth = 0i32;
+                let mut open = None;
+                for (idx, &ch) in b.iter().enumerate().rev() {
+                    match ch {
+                        b']' => depth += 1,
+                        b'[' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                open = Some(idx);
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(open) = open.filter(|&o| o > 0 && b[o - 1] == b')') {
+                    postfix_core = postfix_core[..open].trim_end();
+                    continue;
+                }
+            }
+            break;
+        }
+        if postfix_core.len() != core.len() && call_spans_whole_expression(postfix_core) {
+            return true;
+        }
+    }
     if is_scalar_wrapped_source(core, widths) {
         return true;
     }
@@ -6898,6 +7178,31 @@ fn member_target_width(
     }
 }
 
+/// Raw type of a swizzle on a builtin-typed field: a single-component
+/// swizzle yields the component scalar (`vec3` `.x` -> `float`, `ivec2`
+/// `.y` -> `int`, `bvec2` `.x` -> `bool`); a wider swizzle yields the
+/// same family's vector type at the swizzle width (`vec3` `.xy` ->
+/// `vec2`). `None` for a non-builtin `raw`.
+fn swizzle_component_raw_type(raw: &str, n: usize) -> Option<String> {
+    if type_width(raw) == 0 || !(1..=4).contains(&n) {
+        return None;
+    }
+    let (scalar, family) = if raw.starts_with("ivec") || (raw.starts_with("int") && raw.len() > 3) {
+        ("int", "ivec")
+    } else if raw.starts_with("uvec") || (raw.starts_with("uint") && raw.len() > 4) {
+        ("uint", "uvec")
+    } else if raw.starts_with("bvec") || (raw.starts_with("bool") && raw.len() > 4) {
+        ("bool", "bvec")
+    } else {
+        ("float", "vec")
+    };
+    if n == 1 {
+        Some(scalar.to_string())
+    } else {
+        Some(format!("{family}{n}"))
+    }
+}
+
 /// Raw declared type of a struct-field assignment target's final
 /// field, when the whole chain resolves through the struct maps.
 fn member_target_raw_type(
@@ -6913,9 +7218,14 @@ fn member_target_raw_type(
     let mut cur: String = var_structs.get(base)?.clone();
     for (idx, member) in idents[1..].iter().enumerate() {
         let last = idx + 2 == idents.len();
-        let raw = struct_fields
-            .get(cur.as_str())
-            .and_then(|f| f.get(*member))?;
+        let Some(raw) = struct_fields.get(cur.as_str()).and_then(|f| f.get(*member)) else {
+            // A swizzle on a builtin-typed field (`s.pos.x`, `s.flags.xy`):
+            // resolve to the component type instead of giving up.
+            if last && is_swizzle_ident(member) {
+                return swizzle_component_raw_type(&cur, member.len());
+            }
+            return None;
+        };
         if last {
             return Some(raw.clone());
         }
@@ -7111,9 +7421,21 @@ fn convert_vector_statement_typed_depth(
             let ty_end = c.get(2).map(|m| m.end()).unwrap_or(0);
             if let Some(rel) = line[ty_end..].find('{') {
                 let brace = ty_end + rel;
+                // Recurse into the matched prefix like the decl
+                // branches: a convertible statement riding in the
+                // prefix before this header must not stay verbatim.
+                let prefix_end = c.get(1).map(|m| m.end()).unwrap_or(0);
                 return format!(
-                    "{}{}",
-                    &line[..=brace],
+                    "{}{}{}",
+                    convert_vector_statement_typed_depth(
+                        &c[1],
+                        widths,
+                        decl_types,
+                        struct_fields,
+                        var_structs,
+                        depth + 1
+                    ),
+                    &line[prefix_end..=brace],
                     convert_vector_statement_typed_depth(
                         &line[brace + 1..],
                         widths,
@@ -7222,9 +7544,24 @@ fn convert_vector_statement_typed_depth(
     if let Some(c) = decl.captures(line) {
         if !c[4].contains('=') {
             let cut = line.len() - c[5].len();
+            // Recurse into the matched prefix (`c[1]`): the greedy
+            // optional prefix can match a LATER bare declarator with
+            // an earlier convertible statement riding in the prefix
+            // (`vec2 e = palette[i].xyzw; vec2 g; …` matches `g`), and
+            // emitting the head verbatim left that statement
+            // unconverted. The matched statement itself stays verbatim.
+            let prefix_end = c.get(1).map(|m| m.end()).unwrap_or(0);
             return format!(
-                "{}{}",
-                &line[..cut],
+                "{}{}{}",
+                convert_vector_statement_typed_depth(
+                    &c[1],
+                    widths,
+                    decl_types,
+                    struct_fields,
+                    var_structs,
+                    depth + 1
+                ),
+                &line[prefix_end..cut],
                 convert_vector_statement_typed_depth(
                     &c[5],
                     widths,
@@ -7243,9 +7580,24 @@ fn convert_vector_statement_typed_depth(
             .is_some_and(|d| re!(r"^\w+\s*\(").is_match(d.trim()))
         {
             let cut = line.len() - c[5].len();
+            // Recurse into the matched prefix (`c[1]`): the greedy
+            // optional prefix can match a LATER bare declarator with
+            // an earlier convertible statement riding in the prefix
+            // (`vec2 e = palette[i].xyzw; vec2 g; …` matches `g`), and
+            // emitting the head verbatim left that statement
+            // unconverted. The matched statement itself stays verbatim.
+            let prefix_end = c.get(1).map(|m| m.end()).unwrap_or(0);
             return format!(
-                "{}{}",
-                &line[..cut],
+                "{}{}{}",
+                convert_vector_statement_typed_depth(
+                    &c[1],
+                    widths,
+                    decl_types,
+                    struct_fields,
+                    var_structs,
+                    depth + 1
+                ),
+                &line[prefix_end..cut],
                 convert_vector_statement_typed_depth(
                     &c[5],
                     widths,
@@ -7312,7 +7664,11 @@ fn convert_vector_statement_typed_depth(
                         // width first (call interiors stay verbatim), then
                         // wider bare operands outside calls.
                         let init = truncate_texture_calls(init, n);
-                        format!("{} = {}", name.trim(), truncate_operands(&init, n, widths))
+                        format!(
+                            "{} = {}",
+                            name.trim(),
+                            truncate_operands_typed(&init, n, widths, struct_fields, var_structs)
+                        )
                     }
                 }
                 _ => d.trim().to_string(),
@@ -7343,9 +7699,23 @@ fn convert_vector_statement_typed_depth(
     if let Some(c) = assign.captures(line) {
         let tail = |line: &str, tail: &str| -> String {
             let cut = line.len() - tail.len();
+            // Recurse into the matched prefix (`c[1]`) like the decl
+            // branches: an unchanged assignment matched after a
+            // convertible statement riding in its prefix must not
+            // emit that statement verbatim. The matched assignment
+            // itself stays verbatim.
+            let prefix_end = c.get(1).map(|m| m.end()).unwrap_or(0);
             format!(
-                "{}{}",
-                &line[..cut],
+                "{}{}{}",
+                convert_vector_statement_typed_depth(
+                    &c[1],
+                    widths,
+                    decl_types,
+                    struct_fields,
+                    var_structs,
+                    depth + 1
+                ),
+                &line[prefix_end..cut],
                 convert_vector_statement_typed_depth(
                     tail,
                     widths,
@@ -7362,7 +7732,7 @@ fn convert_vector_statement_typed_depth(
         let n = n_opt.unwrap_or(1);
         let rhs = if n_opt.is_some() {
             let rhs = truncate_texture_calls(&c[4], n);
-            truncate_operands(&rhs, n, widths)
+            truncate_operands_typed(&rhs, n, widths, struct_fields, var_structs)
         } else {
             c[4].to_string()
         };
@@ -7557,7 +7927,18 @@ fn split_top_level(s: &str) -> Vec<&str> {
 /// the RESULTS of wider constructor/texture calls at the expression
 /// top level (`vec4(…)` into a float target becomes `vec4(…).x`, like
 /// the texture-call truncation): call interiors stay verbatim.
+#[allow(dead_code)] // test/entry compat wrapper
 fn truncate_operands(expr: &str, width: usize, widths: &HashMap<String, usize>) -> String {
+    truncate_operands_typed(expr, width, widths, &HashMap::new(), &HashMap::new())
+}
+
+fn truncate_operands_typed(
+    expr: &str,
+    width: usize,
+    widths: &HashMap<String, usize>,
+    struct_fields: &StructFieldTypes,
+    var_structs: &StructVarTypes,
+) -> String {
     // Width 1 (a `.x` swizzle assignment or a scalar target) truncates wider
     // operands to `.x` exactly like the vector widths truncate to their swizzle;
     // returning early left `da.x = v4;` assigning a vec4 to a component.
@@ -7602,8 +7983,29 @@ fn truncate_operands(expr: &str, width: usize, widths: &HashMap<String, usize>) 
     let mut call_depth = 0usize;
     let mut bracket_depth = 0i32;
     let mut stack: Vec<(bool, Option<usize>)> = Vec::new();
+    // Chain-end actions registered at a chain's base word (indexed /
+    // struct-field operands): insert a swizzle at the chain end, or
+    // shorten a trailing swizzle run (insert at its dot, skip the run).
+    let mut pending_insert: HashMap<usize, String> = HashMap::new();
+    let mut pending_skip: HashMap<usize, usize> = HashMap::new();
+    macro_rules! reg_shorten {
+        ($seg:expr, $run:expr) => {{
+            pending_insert.insert($seg.dot, format!(".{}", &$run[..width]));
+            pending_skip.insert($seg.dot, $seg.name_end);
+        }};
+    }
     let mut i = 0;
     while i < bytes.len() {
+        if let Some(&skip_to) = pending_skip.get(&i) {
+            if let Some(ins) = pending_insert.remove(&i) {
+                out.push_str(&ins);
+            }
+            i = skip_to;
+            continue;
+        }
+        if let Some(ins) = pending_insert.remove(&i) {
+            out.push_str(&ins);
+        }
         let ch = bytes[i] as char;
         let mut close_width: Option<usize> = None;
         if ch == '(' {
@@ -7683,6 +8085,161 @@ fn truncate_operands(expr: &str, width: usize, widths: &HashMap<String, usize>) 
             let before = expr[..start].trim_end().chars().last();
             let after = expr[i..].trim_start().chars().next();
             let bare = before != Some('.') && !matches!(after, Some('(' | '.' | '['));
+            // Chain-aware truncation for operands the bare/swizzle
+            // checks below cannot see: indexed operands (`palette[i]`
+            // into a narrower target appends at the `]`) and
+            // struct-field operands (`s.color`, `arr[i].color` — the
+            // field width comes from the struct maps, not `widths`).
+            // The action is registered here and fires when the scan
+            // reaches the chain end / trailing swizzle dot.
+            if before != Some('.') && call_depth == 0 && bracket_depth == 0 {
+                #[derive(Clone, Copy, PartialEq)]
+                enum SegKind {
+                    Index,
+                    Member,
+                }
+                #[derive(Clone, Copy)]
+                struct Seg {
+                    kind: SegKind,
+                    dot: usize,
+                    name_start: usize,
+                    name_end: usize,
+                    end: usize,
+                }
+                let mut segs: Vec<Seg> = Vec::new();
+                let mut seg_pos = i;
+                loop {
+                    let mut j = seg_pos;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j < bytes.len() && bytes[j] == b'[' {
+                        match matching_close_bracket(expr, j) {
+                            Some(close) => {
+                                segs.push(Seg {
+                                    kind: SegKind::Index,
+                                    dot: j,
+                                    name_start: j,
+                                    name_end: close + 1,
+                                    end: close + 1,
+                                });
+                                seg_pos = close + 1;
+                            }
+                            None => break,
+                        }
+                    } else if j < bytes.len() && bytes[j] == b'.' {
+                        let mut k = j + 1;
+                        while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                            k += 1;
+                        }
+                        let ns = k;
+                        while k < bytes.len()
+                            && (bytes[k].is_ascii_alphanumeric() || bytes[k] == b'_')
+                        {
+                            k += 1;
+                        }
+                        if k == ns {
+                            break;
+                        }
+                        segs.push(Seg {
+                            kind: SegKind::Member,
+                            dot: j,
+                            name_start: ns,
+                            name_end: k,
+                            end: k,
+                        });
+                        seg_pos = k;
+                    } else {
+                        break;
+                    }
+                }
+                if !segs.is_empty() {
+                    let chain_end = segs.last().map(|s| s.end).unwrap_or(i);
+                    let swz = &"xyzw"[..width];
+                    let mut handled = false;
+                    // Struct resolution: walk the chain through the
+                    // struct maps to the final field's builtin width
+                    // (index segments keep the element state).
+                    if let Some(start_struct) = var_structs.get(word) {
+                        #[derive(PartialEq)]
+                        enum St {
+                            Struct(String),
+                            Builtin(String),
+                            Unknown,
+                        }
+                        let mut st = St::Struct(start_struct.clone());
+                        let mut trail_swizzle: Option<Seg> = None;
+                        for seg in &segs {
+                            match (&st, seg.kind) {
+                                (St::Unknown, _) => break,
+                                (_, SegKind::Index) => {
+                                    trail_swizzle = None;
+                                }
+                                (St::Struct(sname), SegKind::Member) => {
+                                    let m = &expr[seg.name_start..seg.name_end];
+                                    match struct_fields.get(sname).and_then(|f| f.get(m)) {
+                                        Some(raw)
+                                            if type_width(raw) > 0
+                                                || struct_field_conv(raw).is_some() =>
+                                        {
+                                            st = St::Builtin(raw.clone());
+                                        }
+                                        Some(raw) => {
+                                            st = St::Struct(raw.clone());
+                                        }
+                                        None => {
+                                            st = St::Unknown;
+                                        }
+                                    }
+                                    trail_swizzle = None;
+                                }
+                                (St::Builtin(_), SegKind::Member) => {
+                                    let m = &expr[seg.name_start..seg.name_end];
+                                    if is_swizzle_ident(m) {
+                                        trail_swizzle = Some(*seg);
+                                    } else {
+                                        st = St::Unknown;
+                                    }
+                                }
+                            }
+                        }
+                        if let St::Builtin(raw) = &st {
+                            if let Some(seg) = trail_swizzle {
+                                let run = &expr[seg.name_start..seg.name_end];
+                                if run.len() > width {
+                                    reg_shorten!(seg, run);
+                                }
+                                handled = true;
+                            } else if type_width(raw) > width {
+                                pending_insert.insert(chain_end, format!(".{swz}"));
+                                handled = true;
+                            }
+                        }
+                    }
+                    // Widths resolution: an indexed operand of a known
+                    // vector array (`palette[i]`, recorded at its
+                    // element width) appends at the chain end; a
+                    // trailing swizzle after the index shortens.
+                    if !handled {
+                        if let Some(&base_w) = widths.get(word) {
+                            if base_w > width {
+                                let last = segs.last().copied().unwrap();
+                                match last.kind {
+                                    SegKind::Index => {
+                                        pending_insert.insert(chain_end, format!(".{swz}"));
+                                    }
+                                    SegKind::Member => {
+                                        let run = &expr[last.name_start..last.name_end];
+                                        if is_swizzle_ident(run) && run.len() > width {
+                                            reg_shorten!(last, run);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if let Some(&w) = widths.get(word) {
                 if bare && call_depth == 0 && w > width {
                     out.push('.');
@@ -7731,6 +8288,18 @@ fn truncate_operands(expr: &str, width: usize, widths: &HashMap<String, usize>) 
         }
         out.push(ch);
         i += 1;
+    }
+    // Flush chain-end inserts registered at the very end of the
+    // expression (the scan loop exits at `len` before reaching them):
+    // only inserts at/after the final scan position belong to the
+    // tail; inserts behind it were superseded by an inline shortening.
+    let mut tail: Vec<(usize, String)> = pending_insert
+        .into_iter()
+        .filter(|(pos, _)| *pos >= i)
+        .collect();
+    tail.sort_by_key(|(pos, _)| *pos);
+    for (_, ins) in tail {
+        out.push_str(&ins);
     }
     out
 }
@@ -11106,5 +11675,131 @@ mod tests {
         let names =
             scalar_returning_fn_names("#define X 1\n#endif\nfloat getS() { return 1.0; }\n");
         assert!(names.contains("getS"), "{names:?}");
+    }
+
+    #[test]
+    fn round33_for_loop_recursion_cap() {
+        let line = "for (int i = lo; i <= hi; i++) {} ".repeat(200);
+        let out = for_loop_int_bounds(&line);
+        let converted = out.matches("int i = int(lo); i <= int(hi); i++").count();
+        assert!(
+            (1..200).contains(&converted),
+            "converted {converted}: {out}"
+        );
+        assert!(
+            out.contains("int i = lo; i <= hi; i++"),
+            "tail verbatim: {out}"
+        );
+    }
+
+    #[test]
+    fn round33_struct_swizzle_target_bool() {
+        let out = fixup_hlsl_source(
+            "struct S { vec3 pos; ivec2 n; bvec2 flags; };\nvoid main() { bool flag; S s; s.pos.x = flag; s.n.y = flag; s.flags.x = flag; s.pos.xy = flag; }\n",
+        );
+        assert!(out.contains("s.pos.x = float(flag)"), "{out}");
+        assert!(out.contains("s.n.y = int(flag)"), "{out}");
+        assert!(out.contains("s.flags.x = flag;"), "{out}");
+        assert!(!out.contains("s.flags.x = float(flag)"), "{out}");
+    }
+
+    #[test]
+    fn round33_ctor_bool_args() {
+        let out = fixup_hlsl_source(
+            "void take(bool b);\nvoid main() { bool flag; vec2 d = vec2(flag, 1.0); ivec2 e = ivec2(flag, 2); vec3 f = vec3(a > b, 0.0, 1.0); take(flag); }\n",
+        );
+        assert!(out.contains("vec2(float(flag), 1.0)"), "{out}");
+        assert!(out.contains("ivec2(int(flag), 2)"), "{out}");
+        assert!(out.contains("vec3(float(a > b), 0.0, 1.0)"), "{out}");
+        assert!(out.contains("take(flag)"), "{out}");
+        assert!(!out.contains("take(float(flag))"), "{out}");
+    }
+
+    #[test]
+    fn round33_brace_initializer_bool_elements() {
+        let out = fixup_hlsl_source(
+            "void main() { bool flag; float w[3] = {flag, 1.0, flag}; vec2 d[2] = {vec2(flag, 0.0), vec2(0.0)}; }\n",
+        );
+        assert!(out.contains("{float(flag), 1.0, float(flag)}"), "{out}");
+        assert!(out.contains("vec2(float(flag), 0.0)"), "{out}");
+    }
+
+    #[test]
+    fn round33_struct_and_array_operand_truncation() {
+        let out = fixup_hlsl_source(
+            "struct S { vec4 color; };\nvoid main() { S s; vec4 palette[4]; vec2 d = s.color; float x = palette[i]; vec2 e = palette[i].xyzw; vec2 g; g = s.color; }\n",
+        );
+        assert!(out.contains("vec2 d = s.color.xy;"), "{out}");
+        assert!(out.contains("float x = palette[i].x;"), "{out}");
+        assert!(out.contains("vec2 e = palette[i].xy;"), "{out}");
+        assert!(out.contains("g = s.color.xy;"), "{out}");
+    }
+
+    #[test]
+    fn round33_scalar_from_call_postfix_splat() {
+        let out = fixup_hlsl_source(
+            "vec4 getPos() { return vec4(1.0); }\nvoid main() { vec2 d = texture(s, uv).r; vec2 e = getPos().y; }\n",
+        );
+        assert!(out.contains("vec2 d = vec2(texture(s, uv).r);"), "{out}");
+        assert!(out.contains("vec2 e = vec2(getPos().y);"), "{out}");
+    }
+
+    #[test]
+    fn round33_brace_and_truncate_direct() {
+        let bools: HashSet<String> = ["flag".to_string()].into_iter().collect();
+        let out = wrap_bare_bool_operands_typed(
+            "{flag, 1.0, flag}",
+            &bools,
+            "float",
+            &HashMap::new(),
+            &HashMap::new(),
+        );
+        assert!(out.contains("float(flag)"), "{out}");
+        let out2 = wrap_bare_bool_operands_typed(
+            "vec2(flag, 1.0)",
+            &bools,
+            "float",
+            &HashMap::new(),
+            &HashMap::new(),
+        );
+        assert!(out2.contains("vec2(float(flag), 1.0)"), "{out2}");
+        // truncate_operands_typed direct
+        let mut widths: HashMap<String, usize> = HashMap::new();
+        widths.insert("palette".to_string(), 4);
+        let mut fields: HashMap<String, String> = HashMap::new();
+        fields.insert("color".to_string(), "vec4".to_string());
+        let mut sf: StructFieldTypes = HashMap::new();
+        sf.insert("S".to_string(), fields);
+        let mut vs: StructVarTypes = HashMap::new();
+        vs.insert("s".to_string(), "S".to_string());
+        let t1 = truncate_operands_typed("s.color", 2, &widths, &sf, &vs);
+        assert_eq!(t1, "s.color.xy", "{t1}");
+        let t2 = truncate_operands_typed("palette[i]", 1, &widths, &sf, &vs);
+        assert_eq!(t2, "palette[i].x", "{t2}");
+        let t3 = truncate_operands_typed("palette[i].xyzw", 2, &widths, &sf, &vs);
+        assert_eq!(t3, "palette[i].xy", "{t3}");
+        // Prefix-riding statements convert too: a later bare
+        // declarator match must not strand the earlier indexed
+        // operand unconverted (`e` before `vec2 g; g = s.color;`).
+        let both2 = fixup_hlsl_source("struct S { vec4 color; };\nvoid main() { S s; vec4 palette[4]; vec2 d = s.color; float x = palette[i]; vec2 e = palette[i].xyzw; vec2 g; g = s.color; }\n");
+        assert!(both2.contains("palette[i].xy;"), "{both2}");
+        assert!(both2.contains("s.color.xy;"), "{both2}");
+    }
+
+    #[test]
+    fn round33_grouped_for_init_call_initializer() {
+        let out =
+            for_loop_int_bounds("for (int i = lo, j = step(a, b); i <= hi && j <= hj; i++) {}");
+        assert!(
+            out.contains("int i = int(lo), j = int(step(a, b))"),
+            "{out}"
+        );
+        assert!(out.contains("j <= int(hj)"), "{out}");
+        // Predeclared grouped form (`for (i = lo, j = step(a, b); …)`).
+        let out = for_loop_int_bounds(
+            "int i, j; for (i = lo, j = step(a, b); i <= hi && j <= hj; i++) {}",
+        );
+        assert!(out.contains("i = int(lo), j = int(step(a, b))"), "{out}");
+        assert!(out.contains("j <= int(hj)"), "{out}");
     }
 }

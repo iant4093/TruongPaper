@@ -1,0 +1,144 @@
+// @vitest-environment jsdom
+// tests/updatesUi.test.tsx — SettingsView Updates section CLICK legs against a
+// controllable services/updates double (round-37 #14): a stale check landing
+// after an install started must be discarded wholesale, and a backup hold
+// must disable both Check and Install. The store-level updater service itself
+// is pinned in updates.test.ts; here only the VIEW wiring (click handlers,
+// seq token, busy gates, message state) is under test.
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+
+const appVersionMock = vi.fn(async () => '1.0.0');
+const availableMock = vi.fn(() => null as unknown);
+const checkMock = vi.fn(async (..._a: unknown[]) => null as unknown);
+const installMock = vi.fn(async (..._a: unknown[]): Promise<void> => undefined);
+const onUpdateChangeMock = vi.fn((..._a: unknown[]) => () => {});
+
+vi.mock('../src/services/updates', () => ({
+  appVersion: () => appVersionMock(),
+  availableUpdate: () => availableMock(),
+  checkForUpdate: (...a: unknown[]) => checkMock(...a),
+  installUpdate: (...a: unknown[]) => installMock(...a),
+  onUpdateChange: (...a: unknown[]) => onUpdateChangeMock(...a),
+}));
+
+import { installBrowserPreviewMocksIfNeeded } from '../src/dev/mockTauri';
+import { SettingsView } from '../src/components/views/SettingsView';
+import { useAppStore } from '../src/store/useAppStore';
+import { useFeedback } from '../src/store/feedback';
+import { getSettingsBusyState, setSettingsBusy } from '../src/components/settingsBusy';
+
+const initial = useAppStore.getState();
+const initialBusy = getSettingsBusyState();
+const FAKE_UPDATE = { version: '9.9.9', currentVersion: '1.0.0', date: null, notes: null };
+
+beforeAll(() => {
+  installBrowserPreviewMocksIfNeeded();
+});
+
+beforeEach(async () => {
+  appVersionMock.mockReset();
+  appVersionMock.mockResolvedValue('1.0.0');
+  availableMock.mockReset();
+  availableMock.mockReturnValue(null);
+  checkMock.mockReset();
+  installMock.mockReset();
+  installMock.mockResolvedValue(undefined);
+  onUpdateChangeMock.mockReset();
+  onUpdateChangeMock.mockReturnValue(() => {});
+  // Load real settings through the mock backend so SettingsView renders its
+  // body (not the Loading… gate), exactly as App's init would.
+  await useAppStore.getState().refreshAll();
+  expect(useAppStore.getState().settings).toBeTruthy();
+});
+
+afterEach(() => {
+  cleanup();
+  localStorage.clear();
+  setSettingsBusy({ ...initialBusy });
+  useFeedback.setState({ toasts: [], confirm: null, confirmQueue: [] });
+  useAppStore.setState(initial, true);
+});
+
+const renderSettings = async () => {
+  await act(async () => { render(<SettingsView />); });
+};
+const checkBtn = () => screen.getByRole('button', { name: /Check for Updates|Checking…/ });
+// The Updates card's own status span (other role=status nodes exist elsewhere
+// in Settings): scope to the Check button's row.
+const statusText = () => checkBtn().parentElement?.querySelector('[role="status"]')?.textContent ?? null;
+
+describe('SettingsView updates (round-37 #14)', () => {
+  it('positive leg: clicking Check shows Checking…, then publishes the check result message and clears checking', async () => {
+    checkMock.mockResolvedValue(null);
+    await renderSettings();
+    await act(async () => { fireEvent.click(checkBtn()); });
+    expect(checkMock).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(statusText()).toBe('You are on the latest version'));
+    // Checking cleared: the button is live again with its resting label.
+    expect((checkBtn() as HTMLButtonElement).disabled).toBe(false);
+    expect(checkBtn().textContent).toContain('Check for Updates');
+  });
+
+  it('stale check discarded after install starts: a check resolving mid-install must not overwrite the install message or flip checking', async () => {
+    availableMock.mockReturnValue(FAKE_UPDATE);
+    let releaseCheck!: (found: unknown) => void;
+    const checkGate = new Promise<unknown>((resolve) => { releaseCheck = resolve; });
+    checkMock.mockImplementation(() => checkGate);
+    let releaseInstall!: () => void;
+    const installGate = new Promise<void>((resolve) => { releaseInstall = resolve; });
+    installMock.mockImplementation(() => installGate);
+    await renderSettings();
+    const installBtn = () => screen.getByRole('button', { name: /Install 9\.9\.9/ });
+    expect(installBtn().textContent).toContain('Install 9.9.9');
+    // Start the check AND the install in the SAME batch, check first.
+    // This is the same-tick race the seq token exists for: the check
+    // handler runs (seq=1, promise pending), then the install handler
+    // runs (bumps seq to 2, clears checking) — all before the checking
+    // render disables Install, which is the only window in which an
+    // install can start over an in-flight check.
+    await act(async () => {
+      fireEvent.click(checkBtn());
+      fireEvent.click(installBtn());
+    });
+    expect(checkMock).toHaveBeenCalledTimes(1);
+    expect(installMock).toHaveBeenCalledTimes(1);
+    expect(statusText()).toBe('Downloading update…');
+    expect((checkBtn() as HTMLButtonElement).disabled).toBe(true); // installing gate
+    // The stale check now resolves with a DISTINCT result: discarded
+    // entirely — message/progress/checking untouched by it.
+    await act(async () => { releaseCheck({ version: '8.8.8', currentVersion: '1.0.0', date: null, notes: null }); });
+    await act(async () => {});
+    expect(statusText()).toBe('Downloading update…');
+    expect(statusText()).not.toContain('8.8.8');
+    expect(statusText()).not.toContain('latest version');
+    // Settle the install: installing clears (its own finally), the stale
+    // check's finally must not have flipped anything either.
+    await act(async () => { releaseInstall(); });
+    await vi.waitFor(() => expect((checkBtn() as HTMLButtonElement).disabled).toBe(false));
+    expect(checkBtn().textContent).toContain('Check for Updates');
+    expect(statusText()).toBe('Downloading update…');
+  });
+
+  it('backup-busy disables Check + Install (import and export holds): clicks refused, no check/install calls, re-enabled on clear', async () => {
+    availableMock.mockReturnValue(FAKE_UPDATE);
+    checkMock.mockResolvedValue(null);
+    await renderSettings();
+    const installBtn = () => screen.getByRole('button', { name: /Install 9\.9\.9/ }) as HTMLButtonElement;
+    expect((checkBtn() as HTMLButtonElement).disabled).toBe(false);
+    expect(installBtn().disabled).toBe(false);
+    for (const hold of ['import', 'export'] as const) {
+      await act(async () => { setSettingsBusy({ backupAction: hold }); });
+      expect((checkBtn() as HTMLButtonElement).disabled, `${hold}: check disabled`).toBe(true);
+      expect(installBtn().disabled, `${hold}: install disabled`).toBe(true);
+      await act(async () => { fireEvent.click(checkBtn()); });
+      await act(async () => { fireEvent.click(installBtn()); });
+      await act(async () => {});
+      expect(checkMock).not.toHaveBeenCalled();
+      expect(installMock).not.toHaveBeenCalled();
+      await act(async () => { setSettingsBusy({ backupAction: null }); });
+      expect((checkBtn() as HTMLButtonElement).disabled).toBe(false);
+      expect(installBtn().disabled).toBe(false);
+    }
+  });
+});

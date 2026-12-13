@@ -146,6 +146,126 @@ describe('store → invoke() contract', () => {
     expect(useAppStore.getState().selectedPlaylistId).toBe('keep');
   });
 
+  it('round-37 #1: refreshAll soft-fails photo_list_albums alone — albums flag settles failed, prior albums survive, every other slice lands', async () => {
+    const priorAlbums = [{ albumSlug: 'keep-album', displayName: 'Keep Album', albumUrl: '', isEnabled: true, addedAt: 1 } as never];
+    const landedPreset = { presetId: 'p-landed-albums-leg', wallpaperId: 'workshop:1', name: 'Landed', properties: {}, adjustments: {} };
+    responses.photo_get_status = { ...status, cachedBytes: 31337 };
+    responses.settings_get = { transitionType: 'blur_dissolve', fpsCap: 120 };
+    responses.photo_list_albums = [{ albumSlug: 'should-not-land', displayName: 'Nope', albumUrl: '', isEnabled: true, addedAt: 2 }];
+    responses.wallpaper_list_presets = { 'workshop:1': [landedPreset] };
+    responses.steam_account = 'albums-leg-user';
+    responses.playlist_list = [{ playlistId: 'pl-landed', name: 'Landed PL', mode: 'mixed', intervalSeconds: 60, items: [] }];
+    useAppStore.setState({
+      savedAlbums: priorAlbums, savedAlbumsLoaded: false, albumsLoadFailed: false,
+      presetsByWallpaper: {}, presetsLoaded: false, presetsLoadFailed: false,
+      steamAccount: 'prior-account', playlistsLoaded: false,
+    });
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'photo_list_albums') throw new Error('albums backend down');
+      return responses[cmd] ?? null;
+    });
+    await expect(useAppStore.getState().refreshAll()).resolves.toBeUndefined();
+    const s = useAppStore.getState();
+    expect(s.loaded).toBe(true);
+    expect(s.loadFailed).toBe(false);
+    // Albums slice: settled (loaded) but failed; the prior list is NOT wiped
+    // to [] and the failed read's would-be rows never land.
+    expect(s.savedAlbumsLoaded).toBe(true);
+    expect(s.albumsLoadFailed).toBe(true);
+    expect(s.savedAlbums).toEqual(priorAlbums);
+    // Every other slice lands its DISTINCT backend value.
+    expect(s.presetsLoaded).toBe(true);
+    expect(s.presetsLoadFailed).toBe(false);
+    expect(s.presetsByWallpaper['workshop:1']).toEqual([landedPreset]);
+    expect(s.steamAccount).toBe('albums-leg-user');
+    expect(s.settings).toMatchObject({ transitionType: 'blur_dissolve', fpsCap: 120 });
+    expect(s.photoStatus?.cachedBytes).toBe(31337);
+    expect(s.playlistsLoaded).toBe(true);
+    expect(s.playlists.map((p) => p.playlistId)).toEqual(['pl-landed']);
+    delete responses.photo_list_albums;
+    delete responses.wallpaper_list_presets;
+    delete responses.steam_account;
+    delete responses.playlist_list;
+  });
+
+  it('round-37 #1: refreshAll soft-fails wallpaper_list_presets alone — presets flag settles failed, prior presets survive, every other slice lands', async () => {
+    const priorPreset = { presetId: 'keep-preset', wallpaperId: 'workshop:1', name: 'Keep', properties: { a: 1 }, adjustments: {} };
+    const landedAlbum = { albumSlug: 'landed-album', displayName: 'Landed Album', albumUrl: '', isEnabled: true, addedAt: 3 };
+    responses.photo_get_status = { ...status, cachedBytes: 4242 };
+    responses.settings_get = { transitionType: 'liquid_glass', fpsCap: 30 };
+    responses.photo_list_albums = [landedAlbum];
+    responses.wallpaper_list_presets = { 'workshop:1': [{ presetId: 'should-not-land', wallpaperId: 'workshop:1', name: 'Nope', properties: {}, adjustments: {} }] };
+    responses.steam_account = 'presets-leg-user';
+    useAppStore.setState({
+      presetsByWallpaper: { 'workshop:1': [priorPreset as never] }, presetsLoaded: false, presetsLoadFailed: false,
+      savedAlbums: [], savedAlbumsLoaded: false, albumsLoadFailed: false,
+      steamAccount: 'prior-account', playlistsLoaded: false,
+    });
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'wallpaper_list_presets') throw new Error('presets backend down');
+      return responses[cmd] ?? null;
+    });
+    await expect(useAppStore.getState().refreshAll()).resolves.toBeUndefined();
+    const s = useAppStore.getState();
+    expect(s.loaded).toBe(true);
+    expect(s.loadFailed).toBe(false);
+    expect(s.presetsLoaded).toBe(true); // settled despite the soft failure…
+    expect(s.presetsLoadFailed).toBe(true); // …and marked failed
+    expect(s.presetsByWallpaper['workshop:1']).toEqual([priorPreset]); // prior survives, stale rows never land
+    // Other slices land.
+    expect(s.savedAlbumsLoaded).toBe(true);
+    expect(s.albumsLoadFailed).toBe(false);
+    expect(s.savedAlbums).toEqual([landedAlbum]);
+    expect(s.steamAccount).toBe('presets-leg-user');
+    expect(s.settings).toMatchObject({ transitionType: 'liquid_glass' });
+    expect(s.photoStatus?.cachedBytes).toBe(4242);
+    expect(s.playlistsLoaded).toBe(true);
+    delete responses.photo_list_albums;
+    delete responses.wallpaper_list_presets;
+    delete responses.steam_account;
+  });
+
+  it('round-37 #1: refreshAll soft-fails steam_account alone — prior account survives (caught undefined), every other slice lands', async () => {
+    const landedAlbum = { albumSlug: 'steam-leg-album', displayName: 'Steam Leg Album', albumUrl: '', isEnabled: false, addedAt: 4 };
+    const landedPreset = { presetId: 'p-landed-steam-leg', wallpaperId: 'workshop:1', name: 'Landed', properties: {}, adjustments: {} };
+    responses.photo_get_status = { ...status, cachedBytes: 5151 };
+    responses.settings_get = { transitionType: 'crossfade', fpsCap: 60 };
+    responses.photo_list_albums = [landedAlbum];
+    responses.wallpaper_list_presets = { 'workshop:1': [landedPreset] };
+    responses.steam_account = 'should-not-land-user';
+    useAppStore.setState({
+      steamAccount: 'prior-account',
+      savedAlbums: [], savedAlbumsLoaded: false, albumsLoadFailed: false,
+      presetsByWallpaper: {}, presetsLoaded: false, presetsLoadFailed: false,
+      playlistsLoaded: false,
+    });
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'steam_account') throw new Error('steam account backend down');
+      return responses[cmd] ?? null;
+    });
+    await expect(useAppStore.getState().refreshAll()).resolves.toBeUndefined();
+    const s = useAppStore.getState();
+    expect(s.loaded).toBe(true);
+    expect(s.loadFailed).toBe(false);
+    // steam_account has no loaded/failed flag pair: the caught-undefined
+    // must leave the PRIOR account standing (never null-wiped, never the
+    // failed read's value).
+    expect(s.steamAccount).toBe('prior-account');
+    // Other slices land their distinct values + flags.
+    expect(s.savedAlbumsLoaded).toBe(true);
+    expect(s.albumsLoadFailed).toBe(false);
+    expect(s.savedAlbums).toEqual([landedAlbum]);
+    expect(s.presetsLoaded).toBe(true);
+    expect(s.presetsLoadFailed).toBe(false);
+    expect(s.presetsByWallpaper['workshop:1']).toEqual([landedPreset]);
+    expect(s.settings).toMatchObject({ fpsCap: 60 });
+    expect(s.photoStatus?.cachedBytes).toBe(5151);
+    expect(s.playlistsLoaded).toBe(true);
+    delete responses.photo_list_albums;
+    delete responses.wallpaper_list_presets;
+    delete responses.steam_account;
+  });
+
   it.each([
     ['rotateNextPhoto', ['M1'], 'photo_rotate_next', { monitorId: 'M1' }],
     ['triggerPhotoRefill', [], 'photo_trigger_refill', undefined],
@@ -319,6 +439,108 @@ describe('store → invoke() contract', () => {
     // type-only check would pass a wrong-monitor/wrong-seq promotion.
     expect(useAppStore.getState().pendingUntrustedApplication?.source).toEqual({ kind: 'workshop', wallpaperId: appB });
     expect(useAppStore.getState().pendingUntrustedApplication?.applySeq).toBe(1);
+  });
+
+  it('round-37 #3: trust promotion SKIPS a seq-stale queued head and promotes the valid prompt behind it (superseded during the queue wait)', async () => {
+    const appA = 'workshop:trust-skip-seq37-a';
+    const appB = 'workshop:trust-skip-seq37-b';
+    const appC = 'workshop:trust-skip-seq37-c';
+    const monA = 'MSQ1-37';
+    const monB = 'MSQ2-37';
+    const monC = 'MSQ3-37';
+    useAppStore.setState({
+      monitors: [
+        { monitorId: monA, userPaused: false, activeSource: { kind: 'photo_api' } } as never,
+        { monitorId: monB, userPaused: false, activeSource: { kind: 'photo_api' } } as never,
+        { monitorId: monC, userPaused: false, activeSource: { kind: 'photo_api' } } as never,
+      ],
+      wallpapers: [
+        { wallpaperId: appA, title: 'SkipSeq App A', type: 'application', userProperties: {}, adjustments: {} } as never,
+        { wallpaperId: appB, title: 'SkipSeq App B', type: 'application', userProperties: {}, adjustments: {} } as never,
+        { wallpaperId: appC, title: 'SkipSeq App C', type: 'application', userProperties: {}, adjustments: {} } as never,
+      ],
+    });
+    invokeMock.mockImplementation(async (cmd: string, args?: never) => {
+      const a = (args ?? {}) as { wallpaperId?: string };
+      if (cmd === 'application_is_trusted') return false;
+      if (cmd === 'application_fingerprint') return `fp-${a.wallpaperId}`;
+      if (cmd === 'monitors_list') return [
+        { monitorId: monA, userPaused: false, activeSource: { kind: 'photo_api' } },
+        { monitorId: monB, userPaused: false, activeSource: { kind: 'photo_api' } },
+        { monitorId: monC, userPaused: false, activeSource: { kind: 'photo_api' } },
+      ];
+      return responses[cmd] ?? null;
+    });
+    // A occupies; B queues head; C queues behind B.
+    await expect(useAppStore.getState().applyMonitorSource(monA, { kind: 'workshop', wallpaperId: appA }))
+      .rejects.toMatchObject({ name: 'CancelledError' });
+    await expect(useAppStore.getState().applyMonitorSource(monB, { kind: 'workshop', wallpaperId: appB }))
+      .rejects.toMatchObject({ name: 'CancelledError' });
+    await expect(useAppStore.getState().applyMonitorSource(monC, { kind: 'workshop', wallpaperId: appC }))
+      .rejects.toMatchObject({ name: 'CancelledError' });
+    expect(useAppStore.getState().pendingUntrustedApplication).toMatchObject({ wallpaperId: appA, monitorId: monA });
+    // Supersede monB with a NEWER apply (photo_api lands): B's queued seq is
+    // now stale for its monitor. The occupant A still owns the slot (its
+    // monitor/seq are untouched) — B must NOT surface at this landing either.
+    await useAppStore.getState().applyMonitorSource(monB, { kind: 'photo_api' });
+    expect(useAppStore.getState().pendingUntrustedApplication).toMatchObject({ wallpaperId: appA, monitorId: monA });
+    // Freeing the slot must SKIP the seq-stale head B and promote C (the
+    // valid prompt behind it) — a promotion that blindly takes the head
+    // would surface the dead B prompt here.
+    useAppStore.getState().dismissUntrustedApplication();
+    expect(useAppStore.getState().pendingUntrustedApplication).toMatchObject({
+      wallpaperId: appC,
+      monitorId: monC,
+      fingerprint: `fp-${appC}`,
+      expectedFingerprint: `fp-${appC}`,
+    });
+    expect(useAppStore.getState().pendingUntrustedApplication?.source).toEqual({ kind: 'workshop', wallpaperId: appC });
+    expect(useAppStore.getState().pendingUntrustedApplication?.applySeq).toBe(1); // monC's first apply
+    expect(useAppStore.getState().pendingUntrustedApplication?.wallpaperId).not.toBe(appB);
+  });
+
+  it('round-37 #3: tombstoned OCCUPANT does not block promotion — deleting the occupant wallpaper promotes the valid queued prompt behind it', async () => {
+    const appA = 'workshop:trust-skip-tomb37-a';
+    const appB = 'workshop:trust-skip-tomb37-b';
+    const monA = 'MTB1-37';
+    const monB = 'MTB2-37';
+    useAppStore.setState({
+      monitors: [
+        { monitorId: monA, userPaused: false, activeSource: { kind: 'photo_api' } } as never,
+        { monitorId: monB, userPaused: false, activeSource: { kind: 'photo_api' } } as never,
+      ],
+      wallpapers: [
+        { wallpaperId: appA, title: 'Tomb App A', type: 'application', userProperties: {}, adjustments: {} } as never,
+        { wallpaperId: appB, title: 'Tomb App B', type: 'application', userProperties: {}, adjustments: {} } as never,
+      ],
+    });
+    invokeMock.mockImplementation(async (cmd: string, args?: never) => {
+      const a = (args ?? {}) as { wallpaperId?: string };
+      if (cmd === 'application_is_trusted') return false;
+      if (cmd === 'application_fingerprint') return `fp-${a.wallpaperId}`;
+      return responses[cmd] ?? null;
+    });
+    await expect(useAppStore.getState().applyMonitorSource(monA, { kind: 'workshop', wallpaperId: appA }))
+      .rejects.toMatchObject({ name: 'CancelledError' });
+    await expect(useAppStore.getState().applyMonitorSource(monB, { kind: 'workshop', wallpaperId: appB }))
+      .rejects.toMatchObject({ name: 'CancelledError' });
+    expect(useAppStore.getState().pendingUntrustedApplication).toMatchObject({ wallpaperId: appA, monitorId: monA });
+    // Deleting the OCCUPANT's wallpaper tombstones it: the dead occupant must
+    // be evicted and the valid queued B promoted (not stranded behind null,
+    // and never resurfaced as A).
+    await useAppStore.getState().deleteWallpaper(appA);
+    expect(useAppStore.getState().wallpapers.map((w) => w.wallpaperId)).not.toContain(appA);
+    expect(useAppStore.getState().pendingUntrustedApplication).toMatchObject({
+      wallpaperId: appB,
+      monitorId: monB,
+      fingerprint: `fp-${appB}`,
+      expectedFingerprint: `fp-${appB}`,
+    });
+    expect(useAppStore.getState().pendingUntrustedApplication?.source).toEqual({ kind: 'workshop', wallpaperId: appB });
+    expect(useAppStore.getState().pendingUntrustedApplication?.applySeq).toBe(1);
+    // Settling B clears the slot — the tombstoned A never resurfaces.
+    useAppStore.getState().dismissUntrustedApplication();
+    expect(useAppStore.getState().pendingUntrustedApplication).toBeNull();
   });
 
   it('round-36 #8: dismissUntrustedApplication PROMOTES the queued prompt (occupant dismissed → queued surfaces; second dismiss clears)', async () => {
@@ -4266,7 +4488,7 @@ describe('round-9 landing/tombstone race pins', () => {
     expect(useAppStore.getState().wallpapers.map((w) => w.wallpaperId).sort()).toEqual(['workshop:1', 'workshop:2', 'workshop:3']);
   });
 
-  it('applyPreset re-list landing is skipped when a favorite landed during the re-list (epoch moved)', async () => {
+  it('applyPreset re-list landing targeted-replaces (preset values land) while preserving a favorite settled during the re-list', async () => {
     useAppStore.setState({
       wallpapers: [{ wallpaperId: 'workshop:1', isFavorite: false, userProperties: { rain_speed: 0.1 }, adjustments: { volume: 1 } } as never],
       presetsByWallpaper: { 'workshop:1': [] },
@@ -4279,18 +4501,19 @@ describe('round-9 landing/tombstone race pins', () => {
     });
     const applying = useAppStore.getState().applyPreset('workshop:1', 'unknown');
     await vi.waitFor(() => expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'library_list_wallpapers')).toBe(true));
-    // A favorite mark LANDS during the re-list: it bumps the wallpapers
-    // landed-epoch, so the in-flight snapshot is stale and must be skipped
-    // wholesale (neither its favorite=false nor its listed props land).
+    // A favorite mark LANDS during the re-list: bumps the landed-epoch;
+    // the landing now targeted-replaces the preset values while preserving
+    // the settled favorite (round-37).
     await useAppStore.getState().setWallpaperFavorite('workshop:1', true);
     releaseList([{ wallpaperId: 'workshop:1', isFavorite: false, userProperties: { rain_speed: 2.5 }, adjustments: { volume: 0.5 } }]);
     await applying;
     const wallpaper = useAppStore.getState().wallpapers.find((w) => w.wallpaperId === 'workshop:1')!;
+    // Targeted replace (round-37): the backend preset values DO land, but the
+    // favorite settled during the re-list flight is preserved over the
+    // snapshot's pre-toggle isFavorite.
     expect(wallpaper.isFavorite).toBe(true);
-    expect(wallpaper.userProperties).toEqual({ rain_speed: 0.1 });
-    // The skip is wholesale: the stale snapshot's adjustments ({volume: 0.5})
-    // must not land either — the pre-list local adjustments stand untouched.
-    expect(wallpaper.adjustments).toEqual({ volume: 1 });
+    expect(wallpaper.userProperties).toEqual({ rain_speed: 2.5 });
+    expect(wallpaper.adjustments).toEqual({ volume: 0.5 });
   });
 
   it('applyPreset re-list landing does not resurrect a wallpaper deleted during the re-list', async () => {
@@ -4341,6 +4564,136 @@ describe('round-9 landing/tombstone race pins', () => {
     await loading;
     expect(useAppStore.getState().playlistsLoaded).toBe(false);
     expect(useAppStore.getState().playlists.map((p) => p.playlistId)).toEqual(['pl-new']);
+  });
+
+  for (const light of [false, true]) {
+    it(`round-37 #2: refreshAll ${light ? 'light' : 'full'} settings stale guard — a fresher settings write landing during the flight is not overwritten by the load snapshot`, async () => {
+      useAppStore.setState({ settings: { fpsCap: 30, transitionType: 'crossfade' } as never });
+      let releaseSettings!: (settings: unknown) => void;
+      const settingsGate = new Promise<unknown>((resolve) => { releaseSettings = resolve; });
+      let settingsReads = 0;
+      invokeMock.mockImplementation(async (cmd: string) => {
+        if (cmd === 'settings_update') return null; // the fresher write below lands
+        if (cmd === 'settings_get') {
+          settingsReads += 1;
+          if (settingsReads === 1) return settingsGate; // the load flight's read (call 1)
+          // The fresher write's verify read (call 2): distinct canonical value.
+          return { fpsCap: 99, transitionType: 'liquid_glass' };
+        }
+        return responses[cmd] ?? null;
+      });
+      const loading = useAppStore.getState().refreshAll(light ? { light: true } : undefined);
+      await vi.waitFor(() => expect(settingsReads).toBe(1));
+      // The fresher write lands DURING the flight (settingsSeq + landedSeq move).
+      await useAppStore.getState().updateSettings({ fpsCap: 99 } as never);
+      expect(useAppStore.getState().settings).toMatchObject({ fpsCap: 99, transitionType: 'liquid_glass' });
+      // The load's pre-write snapshot (fpsCap 30 / crossfade) must be discarded.
+      releaseSettings({ fpsCap: 30, transitionType: 'crossfade' });
+      await loading;
+      expect(useAppStore.getState().settings).toMatchObject({ fpsCap: 99, transitionType: 'liquid_glass' });
+      expect(useAppStore.getState().settings?.fpsCap).not.toBe(30);
+    });
+
+    it(`round-37 #2: refreshAll ${light ? 'light' : 'full'} photoStatus stale guard — a fresher live status landing during the flight is not overwritten by the load snapshot`, async () => {
+      const fresherStatus = { ...status, cachedBytes: 777001, historyCount: 555001 };
+      const staleStatus = { ...status, cachedBytes: 111001, historyCount: 222001 };
+      useAppStore.setState({ photoStatus: { ...status, cachedBytes: 999001 } });
+      let releaseStatus!: (next: unknown) => void;
+      const statusGate = new Promise<unknown>((resolve) => { releaseStatus = resolve; });
+      let statusReads = 0;
+      invokeMock.mockImplementation(async (cmd: string) => {
+        if (cmd === 'photo_get_status') {
+          statusReads += 1;
+          if (statusReads === 1) return statusGate; // the load flight's read
+          return fresherStatus; // refreshLive's fresher landing (call 2)
+        }
+        if (cmd === 'monitors_list') return [{ monitorId: 'M1', userPaused: false }];
+        return responses[cmd] ?? null;
+      });
+      const loading = useAppStore.getState().refreshAll(light ? { light: true } : undefined);
+      await vi.waitFor(() => expect(statusReads).toBe(1));
+      // refreshLive lands the fresher status DURING the flight
+      // (livePhotoLandedSeq moves), owning the photoStatus slice.
+      await useAppStore.getState().refreshLive();
+      expect(useAppStore.getState().photoStatus).toEqual(fresherStatus);
+      releaseStatus(staleStatus);
+      await loading;
+      expect(useAppStore.getState().photoStatus).toEqual(fresherStatus);
+      expect(useAppStore.getState().photoStatus?.cachedBytes).not.toBe(staleStatus.cachedBytes);
+    });
+  }
+
+  it('round-37 #2: refreshAll albums stale guard — an album added during the flight survives the load snapshot (flags keep prior values)', async () => {
+    const freshAlbum = { albumSlug: 'fresh-album-37', displayName: 'Fresh Album', albumUrl: '', isEnabled: true, addedAt: 37 };
+    useAppStore.setState({ savedAlbums: [], savedAlbumsLoaded: false, albumsLoadFailed: false });
+    let releaseAlbums!: (albums: unknown) => void;
+    const albumsGate = new Promise<unknown>((resolve) => { releaseAlbums = resolve; });
+    let albumReads = 0;
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'photo_list_albums') { albumReads += 1; return albumsGate; }
+      if (cmd === 'photo_add_album') return freshAlbum;
+      return responses[cmd] ?? null;
+    });
+    const loading = useAppStore.getState().refreshAll();
+    await vi.waitFor(() => expect(albumReads).toBe(1));
+    // The add LANDS during the flight (albumsSeq bumps via setSavedAlbums).
+    await useAppStore.getState().addAlbum('fresh-album-37', 'Fresh Album');
+    expect(useAppStore.getState().savedAlbums).toEqual([freshAlbum]);
+    // The stale snapshot (a different album entirely) must be discarded,
+    // including its would-be loaded=true normalization.
+    releaseAlbums([{ albumSlug: 'stale-album-37', displayName: 'Stale', albumUrl: '', isEnabled: true, addedAt: 1 }]);
+    await loading;
+    expect(useAppStore.getState().savedAlbums).toEqual([freshAlbum]);
+    expect(useAppStore.getState().savedAlbumsLoaded).toBe(false);
+    expect(useAppStore.getState().albumsLoadFailed).toBe(false);
+  });
+
+  it('round-37 #2: refreshAll presets stale guard — a preset saved during the flight survives the load snapshot (flags keep prior values)', async () => {
+    const freshPreset = { presetId: 'p-fresh-37', wallpaperId: 'workshop:1', name: 'Fresh37', properties: { a: 37 }, adjustments: {} };
+    useAppStore.setState({
+      wallpapers: [{ wallpaperId: 'workshop:1', userProperties: {}, adjustments: {} } as never],
+      presetsByWallpaper: { 'workshop:1': [] },
+      presetsLoaded: false, presetsLoadFailed: false,
+    });
+    let releasePresets!: (presets: unknown) => void;
+    const presetsGate = new Promise<unknown>((resolve) => { releasePresets = resolve; });
+    let presetReads = 0;
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'wallpaper_list_presets') { presetReads += 1; return presetsGate; }
+      if (cmd === 'wallpaper_save_preset') return freshPreset;
+      return responses[cmd] ?? null;
+    });
+    const loading = useAppStore.getState().refreshAll();
+    await vi.waitFor(() => expect(presetReads).toBe(1));
+    // The preset save LANDS during the flight (presetsSeq bumps).
+    await useAppStore.getState().savePreset('workshop:1', 'Fresh37');
+    expect(useAppStore.getState().presetsByWallpaper['workshop:1']).toEqual([freshPreset]);
+    releasePresets({ 'workshop:1': [{ presetId: 'p-stale-37', wallpaperId: 'workshop:1', name: 'Stale', properties: {}, adjustments: {} }] });
+    await loading;
+    expect(useAppStore.getState().presetsByWallpaper['workshop:1']).toEqual([freshPreset]);
+    expect(useAppStore.getState().presetsLoaded).toBe(false);
+    expect(useAppStore.getState().presetsLoadFailed).toBe(false);
+  });
+
+  it('round-37 #2: refreshAll steamAccount stale guard — a sign-in landing during the flight is not overwritten by the load snapshot', async () => {
+    useAppStore.setState({ steamAccount: 'prior-account-37' });
+    let releaseSteam!: (account: unknown) => void;
+    const steamGate = new Promise<unknown>((resolve) => { releaseSteam = resolve; });
+    let steamReads = 0;
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'steam_account') { steamReads += 1; return steamGate; }
+      if (cmd === 'steam_login_credentials') return 'fresher-user-37';
+      return responses[cmd] ?? null;
+    });
+    const loading = useAppStore.getState().refreshAll();
+    await vi.waitFor(() => expect(steamReads).toBe(1));
+    // The sign-in LANDS during the flight (steamAccountLandedSeq bumps).
+    await useAppStore.getState().submitSteamCredentials('fresher-user-37', 'pw');
+    expect(useAppStore.getState().steamAccount).toBe('fresher-user-37');
+    releaseSteam('stale-load-user-37');
+    await loading;
+    expect(useAppStore.getState().steamAccount).toBe('fresher-user-37');
+    expect(useAppStore.getState().steamAccount).not.toBe('stale-load-user-37');
   });
 
   for (const light of [false, true]) {
@@ -5062,6 +5415,64 @@ describe('round-9 landing/tombstone race pins', () => {
     } as never)).resolves.toBeUndefined();
     expect(reads).toBe(2);
     expect(useAppStore.getState().settings).toMatchObject(canonical);
+  });
+
+  it('round-37 #4: rollback canonical nextHotkey/pauseHotkey/renderGpu/photoCaptionByMonitor — landed update + failing verify read showing canonical backend values resolves (not rejects)', async () => {
+    useAppStore.setState({
+      settings: {
+        fpsCap: 30,
+        nextHotkey: 'CmdOrCtrl+Alt+Right',
+        pauseHotkey: 'CmdOrCtrl+Alt+P',
+        renderGpu: 'dedicated',
+        photoCaptionByMonitor: { M1: { time: true, album: false, exif: false } },
+      } as never,
+    });
+    // Canonical backend forms, each DIFFERING verbatim from the patch:
+    // - hotkeys: Rust-trimmed (NBSP/tab/ideographic-space padding gone)
+    // - renderGpu: invalid value → 'auto'
+    // - photoCaptionByMonitor: whitespace-only + control-char + overlong
+    //   (>256) keys dropped, missing parts default false, extra part keys
+    //   dropped — only M1/M2 survive, canonicalized.
+    const canonicalCaptions = {
+      M1: { time: false, album: true, exif: true },
+      M2: { time: true, album: false, exif: false },
+    };
+    const canonical = {
+      fpsCap: 30,
+      nextHotkey: 'CmdOrCtrl+Alt+N',
+      pauseHotkey: 'CmdOrCtrl+Alt+U',
+      renderGpu: 'auto',
+      photoCaptionByMonitor: canonicalCaptions,
+    };
+    let reads = 0;
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'settings_update') return null; // the write LANDS backend-side
+      if (cmd === 'settings_get') {
+        reads += 1;
+        if (reads === 1) throw new Error('verify read transiently down');
+        return { ...canonical };
+      }
+      return null;
+    });
+    await expect(useAppStore.getState().updateSettings({
+      nextHotkey: '\u00a0CmdOrCtrl+Alt+N\t',
+      pauseHotkey: 'CmdOrCtrl+Alt+U\u3000',
+      renderGpu: 'bogus-gpu-value',
+      photoCaptionByMonitor: {
+        M2: { time: true },
+        '   ': { time: true, album: true, exif: true },
+        'bad\u0001key': { time: true, album: true, exif: true },
+        ['x'.repeat(257)]: { time: true, album: true, exif: true },
+        M1: { time: false, album: true, exif: true, bogusPart: true },
+      },
+    } as never)).resolves.toBeUndefined();
+    expect(reads).toBe(2);
+    expect(useAppStore.getState().settings).toMatchObject({
+      nextHotkey: 'CmdOrCtrl+Alt+N',
+      pauseHotkey: 'CmdOrCtrl+Alt+U',
+      renderGpu: 'auto',
+    });
+    expect(useAppStore.getState().settings?.photoCaptionByMonitor).toEqual(canonicalCaptions);
   });
 
   it('migration invalid-slug skip + "Invalid album" wording: flag written, legacy keys removed, no retry next launch', async () => {

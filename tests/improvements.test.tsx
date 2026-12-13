@@ -471,6 +471,99 @@ describe('settings and displays additions', () => {
     expect(saved.pauseHotkey).toBe(pauseBefore);
   });
 
+  it('round-37 #13: Save shortcuts during a BACKUP IMPORT is refused (disabled, zero settings_update, values untouched)', async () => {
+    await open('Settings');
+    const before = useAppStore.getState().settings!;
+    const internals = (window as unknown as { __TAURI_INTERNALS__: { invoke: (cmd: string, args?: unknown) => Promise<unknown> } }).__TAURI_INTERNALS__;
+    const invokeSpy = vi.spyOn(internals, 'invoke');
+    const updates = () => invokeSpy.mock.calls.filter(([c]) => c === 'settings_update').length;
+    const updatesBefore = updates();
+    try {
+      await act(async () => { setSettingsBusy({ backupAction: 'import' }); });
+      const next = await screen.findByPlaceholderText('CmdOrCtrl+Alt+Right') as HTMLInputElement;
+      const pause = screen.getByPlaceholderText('CmdOrCtrl+Alt+P') as HTMLInputElement;
+      const saveBtn = screen.getByRole('button', { name: 'Save shortcuts' }) as HTMLButtonElement;
+      // The whole shortcuts form is gated by the backup-import hold.
+      expect(next.disabled).toBe(true);
+      expect(pause.disabled).toBe(true);
+      expect(saveBtn.disabled).toBe(true);
+      // Type a would-be new shortcut and attempt the save anyway (the
+      // handler gate + disabled both refuse): nothing may reach the backend.
+      fireEvent.change(next, { target: { value: 'CmdOrCtrl+Alt+N' } });
+      await act(async () => { fireEvent.click(saveBtn); });
+      await act(async () => {});
+      expect(updates()).toBe(updatesBefore);
+      expect(useAppStore.getState().settings!.nextHotkey).toBe(before.nextHotkey);
+      expect(useAppStore.getState().settings!.pauseHotkey).toBe(before.pauseHotkey);
+      const { invoke } = await import('@tauri-apps/api/core');
+      const saved = await invoke<{ nextHotkey: string; pauseHotkey: string }>('settings_get');
+      expect(saved.nextHotkey).toBe(before.nextHotkey);
+      expect(saved.pauseHotkey).toBe(before.pauseHotkey);
+      expect(screen.queryByText('Shortcuts saved')).toBeNull();
+    } finally {
+      invokeSpy.mockRestore();
+      await act(async () => { setSettingsBusy({ backupAction: null }); });
+    }
+    // Hold cleared: the form re-enables (the hold was the only block).
+    await vi.waitFor(() => expect((screen.getByPlaceholderText('CmdOrCtrl+Alt+Right') as HTMLInputElement).disabled).toBe(false));
+  });
+
+  it('round-37 #13: savingCount MID-SAVE disables the other controls (hotkey form + backup buttons) until the in-flight save settles', async () => {
+    await open('Settings');
+    const before = useAppStore.getState().settings!.pauseOnFullscreen;
+    // Make the hotkey form dirty FIRST, so its Save button would be enabled
+    // but for the mid-save gate below.
+    const next = await screen.findByPlaceholderText('CmdOrCtrl+Alt+Right') as HTMLInputElement;
+    fireEvent.change(next, { target: { value: 'CmdOrCtrl+Alt+N' } });
+    const saveBtn = () => screen.getByRole('button', { name: 'Save shortcuts' }) as HTMLButtonElement;
+    expect(saveBtn().disabled).toBe(false);
+    const internals = (window as unknown as { __TAURI_INTERNALS__: { invoke: (cmd: string, args?: unknown) => Promise<unknown> } }).__TAURI_INTERNALS__;
+    const realInvoke = internals.invoke;
+    let releaseUpdate!: () => void;
+    const updateGate = new Promise<void>((resolve) => { releaseUpdate = resolve; });
+    let updateEntered = false;
+    const invokeSpy = vi.spyOn(internals, 'invoke').mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === 'settings_update' && !updateEntered) {
+        updateEntered = true;
+        await updateGate; // hold the toggle's save IN FLIGHT…
+        return realInvoke(cmd, args); // …then land it for real on release
+      }
+      return realInvoke(cmd, args);
+    });
+    const updates = () => invokeSpy.mock.calls.filter(([c]) => c === 'settings_update').length;
+    try {
+      // Start an ordinary settings save (the fullscreen toggle) and hold it.
+      const toggle = screen.getByRole('checkbox', { name: 'Pause when a fullscreen app or game is active' }) as HTMLInputElement;
+      await act(async () => { fireEvent.click(toggle); });
+      await vi.waitFor(() => expect(updateEntered).toBe(true));
+      await vi.waitFor(() => expect(getSettingsBusyState().savingCount).toBe(1));
+      // OTHERWISE-CONTROLS are gated by savingCount>0 while the save flies:
+      // the (dirty) hotkey form, another toggle, and the backup buttons.
+      expect(next.disabled).toBe(true);
+      expect(saveBtn().disabled).toBe(true);
+      const loginToggle = screen.getByRole('checkbox', { name: 'Launch TruongPaper at login' }) as HTMLInputElement;
+      expect(loginToggle.disabled).toBe(true);
+      expect((screen.getByRole('button', { name: /Save backup/ }) as HTMLButtonElement).disabled).toBe(true);
+      // A hotkey-save attempt mid-flight is refused: no second settings_update.
+      const updatesMidSave = updates();
+      await act(async () => { fireEvent.click(saveBtn()); });
+      await act(async () => {});
+      expect(updates()).toBe(updatesMidSave);
+      expect(useAppStore.getState().settings!.nextHotkey).not.toBe('CmdOrCtrl+Alt+N'); // typed draft not saved
+      // Settle the gated save: counter drains and the controls re-enable.
+      await act(async () => { releaseUpdate(); });
+      await vi.waitFor(() => expect(getSettingsBusyState().savingCount).toBe(0));
+      await vi.waitFor(() => expect(useAppStore.getState().settings!.pauseOnFullscreen).toBe(!before));
+      await vi.waitFor(() => expect(next.disabled).toBe(false));
+      expect(saveBtn().disabled).toBe(false); // dirty again → enabled (draft survived)
+      expect(loginToggle.disabled).toBe(false);
+    } finally {
+      invokeSpy.mockRestore();
+      // Never leave the gate held / the toggle flipped if an assert failed.
+      try { releaseUpdate(); } catch { /* already released */ }
+    }
+  });
+
   it('round-27 #16: editing the PAUSE shortcut persists locally + backend and leaves Next unchanged', async () => {
     await open('Settings');
     const nextBefore = useAppStore.getState().settings!.nextHotkey;
@@ -670,6 +763,40 @@ describe('settings and displays additions', () => {
         const saved = await invoke<{ batteryPolicy: string }>('settings_get');
         expect(saved.batteryPolicy).toBe('pause_animations');
       });
+    } finally {
+      await act(async () => { await useAppStore.getState().updateSettings({ batteryPolicy: before }); });
+    }
+  });
+
+  it('round-37 #15: legacy batteryPolicy \'continue\' DISPLAYS as Keep playing (pressed), with no eager backend write', async () => {
+    await open('Settings');
+    const { invoke } = await import('@tauri-apps/api/core');
+    const before = useAppStore.getState().settings!.batteryPolicy;
+    try {
+      // Seed the BACKEND with the OPPOSITE effective value (pause_animations):
+      // any eager mount-write normalizing the local legacy seed to its
+      // effective continue_playing would flip this backend read — caught
+      // below. (The switch_to_photo twin above seeds continue_playing
+      // because ITS effective value is the opposite.)
+      await invoke('settings_update', { settings: { batteryPolicy: 'pause_animations' } });
+      await act(async () => {
+        useAppStore.setState((s) => ({ settings: { ...s.settings!, batteryPolicy: 'continue' as never } }));
+      });
+      await act(async () => {}); // flush mount/effect writes, if any
+      const freeze = screen.getByRole('button', { name: 'Freeze the picture' });
+      const keep = screen.getByRole('button', { name: 'Keep playing' });
+      // Legacy 'continue' is the old keep-playing spelling: Keep pressed,
+      // Freeze not — an effective-policy mapping that dropped 'continue'
+      // would present Freeze here instead.
+      expect(keep.getAttribute('aria-pressed')).toBe('true');
+      expect(freeze.getAttribute('aria-pressed')).toBe('false');
+      // No eager normalization: the backend still holds the distinct seed.
+      const backend = await invoke<{ batteryPolicy: string }>('settings_get');
+      expect(backend.batteryPolicy).toBe('pause_animations');
+      // Driving Freeze from the legacy display persists pause_animations
+      // locally (the effective mapping is only for DISPLAY of the seed).
+      await act(async () => { fireEvent.click(freeze); });
+      await vi.waitFor(() => expect(useAppStore.getState().settings!.batteryPolicy).toBe('pause_animations'));
     } finally {
       await act(async () => { await useAppStore.getState().updateSettings({ batteryPolicy: before }); });
     }

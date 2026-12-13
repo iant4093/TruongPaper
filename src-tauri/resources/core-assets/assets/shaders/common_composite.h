@@ -17,9 +17,9 @@
 // Composite-pass uniforms (WE `common_composite.h` interface): the combine
 // pass's material sets them per pass (alpha multiplier, pixel offset of the
 // processed texture, colour tint).
-uniform float g_CompositeAlpha;
-uniform vec2 g_CompositeOffset;
-uniform vec3 g_CompositeColor;
+uniform float g_CompositeAlpha; // {"default":1.0}
+uniform vec2 g_CompositeOffset; // {"default":"0 0"}
+uniform vec3 g_CompositeColor; // {"default":"1 1 1","type":"color"}
 
 // Sampling offset for the processed texture: `g_CompositeOffset` is authored
 // in pixels, so converting by the texture resolution moves the sample by

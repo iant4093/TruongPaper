@@ -719,7 +719,10 @@ struct ForeignHtmlStack {
     depth_totals: HashMap<usize, usize>,
     depths_sorted: bool,
     /// The segment's TOPMOST SPECIAL element (the any-other end-tag
-    /// blocker), cached PER SEGMENT DEPTH — the blocker position is
+    /// blocker), cached PER SEGMENT DEPTH and SPECIAL-total
+    /// (key `(depth, special_total)`, several totals per depth cached
+    /// side by side so alternating totals cannot evict each other) —
+    /// the blocker position is
     /// independent of the end-tag name (the any-other walk stops at
     /// the first SPECIAL above its match whatever the tag), so every
     /// distinct tag at a depth reuses this one entry instead of
@@ -733,7 +736,7 @@ struct ForeignHtmlStack {
     /// `<i></i>` between repeats — which cannot unblock the verdict) do
     /// NOT invalidate it, while popping/rebuilding the blocker or
     /// pushing/popping any SPECIAL element does.
-    segment_special_top: HashMap<usize, (Option<(usize, u64, String)>, usize)>,
+    segment_special_top: HashMap<(usize, usize), (Option<(usize, u64, String)>, usize)>,
 }
 
 impl ForeignHtmlStack {
@@ -1016,14 +1019,21 @@ impl ForeignHtmlStack {
     /// and the blocker slot still holds the same entry (stamp + name +
     /// depth — a pop/rebuild of that slot changes the stamp);
     /// push/pop of non-SPECIAL entries above the blocker leaves both
-    /// untouched and keeps hitting.
+    /// untouched and keeps hitting. The memo is keyed by
+    /// `(depth, special_total)` — MULTIPLE entries per depth — so the
+    /// alternation between two totals (a transient SPECIAL pushed
+    /// above the segment between repeats, then popped: `<div></x>`
+    /// … `</div>` … `</x>` …) cannot alternately evict a single
+    /// per-depth slot and rescan the whole segment on every other
+    /// repeat (quadratic): each total keeps its own stamp-validated
+    /// entry and hits.
     fn segment_top_special(&mut self, depth: usize, special: &[&str]) -> Option<usize> {
         let start = self.segment_start(depth);
         if start >= self.open.len() {
             return None;
         }
         let special_total: usize = special.iter().map(|name| self.seg_count(depth, name)).sum();
-        if let Some((cached, total)) = self.segment_special_top.get(&depth) {
+        if let Some((cached, total)) = self.segment_special_top.get(&(depth, special_total)) {
             if *total == special_total {
                 match cached {
                     None => return None,
@@ -1051,7 +1061,7 @@ impl ForeignHtmlStack {
         }
         let result = found.as_ref().map(|(idx, _, _)| *idx);
         self.segment_special_top
-            .insert(depth, (found, special_total));
+            .insert((depth, special_total), (found, special_total));
         result
     }
 

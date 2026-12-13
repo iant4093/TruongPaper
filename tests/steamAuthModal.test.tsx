@@ -2,6 +2,7 @@
 // tests/steamAuthModal.test.tsx — QR matrix rendering & 2FA flow
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import type React from 'react';
 
 // Real sign-ins wait for the phone or a Steam Guard code, so keep them pending.
 const defaultInvoke = async (cmd: string, _args?: unknown): Promise<unknown> =>
@@ -34,6 +35,7 @@ async function initStoreListeners() {
 }
 
 import { SteamAuthModal } from '../src/components/SteamAuthModal';
+import { ModalErrorBoundary } from '../src/App';
 import { useAppStore } from '../src/store/useAppStore';
 import { buildDemoQrMatrix } from '../src/dev/mockTauri';
 
@@ -741,6 +743,51 @@ describe('<SteamAuthModal />', () => {
     expect(screen.queryByPlaceholderText('Steam Username')).toBeNull();
     fireEvent.click(screen.getByText('Username and code'));
     expect(screen.getByPlaceholderText('Steam Username')).toBeTruthy();
+  });
+
+  it('round-37 #20: reopen via the APP boundary key rotation (steam:open/closed) — not a manual remount', async () => {
+    // App.tsx mounts the steam modal as
+    //   <ModalErrorBoundary key={`steam:${steamModalOpen ? 'open' : 'closed'}`}>
+    //     {authOpen && <SteamAuthModal/>}
+    // so EVERY open/close toggle rotates the boundary key and remounts the
+    // modal subtree fresh. Drive THAT structure (same key expression, real
+    // boundary) instead of the manual unmount/remount the leg above uses:
+    // a boundary that stopped rotating (stable key) would keep the old
+    // modal instance — and its local tab state — alive across reopen.
+    const Harness: React.FC = () => {
+      const open = useAppStore((s) => s.authModalOpen);
+      return (
+        <ModalErrorBoundary key={`steam:${open ? 'open' : 'closed'}`}>
+          <SteamAuthModal />
+        </ModalErrorBoundary>
+      );
+    };
+    await act(async () => {
+      useAppStore.setState({
+        authModalOpen: true,
+        qrMatrix: [[true]],
+        need2Fa: { kind: 'email', prompt: 'Check your email' },
+      });
+      render(<Harness />);
+    });
+    fireEvent.click(screen.getByText('Username and code'));
+    expect(screen.getByText('Check your email')).toBeTruthy(); // local tab = credentials, prompt showing
+    // Close through the modal itself: authModalOpen flips false → the
+    // boundary key rotates to steam:closed → subtree remounts empty.
+    fireEvent.click(screen.getByText('Close'));
+    expect(useAppStore.getState().authModalOpen).toBe(false);
+    expect(screen.queryByRole('dialog', { name: 'Sign in to Steam' })).toBeNull();
+    // Reopen through the store only (no manual unmount/render): the key
+    // rotates back to steam:open, remounting FRESH local state — default
+    // QR tab, no stale 2FA prompt carried over.
+    await act(async () => { useAppStore.setState({ authModalOpen: true }); });
+    expect(screen.getByRole('dialog', { name: 'Sign in to Steam' })).toBeTruthy();
+    expect(screen.queryByText('Check your email')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Show QR code' })).toBeTruthy();
+    expect(screen.queryByPlaceholderText('Steam Username')).toBeNull();
+    fireEvent.click(screen.getByText('Username and code'));
+    expect(screen.getByPlaceholderText('Steam Username')).toBeTruthy();
+    expect(screen.queryByText('Check your email')).toBeNull();
   });
 
   it('Close stops a running QR sign-in', async () => {

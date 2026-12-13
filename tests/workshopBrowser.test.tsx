@@ -1317,6 +1317,37 @@ it('goes straight to a typed page number, kept within the page count', async () 
   expect(box.value).toBe('3');
 });
 
+it('round-37 #19: PageJump INPUT blur with relatedTarget ON A STEPPER does not blur-commit (Tab input→Next/Prev guard; the stepper flushes on click)', async () => {
+  render(<WorkshopBrowser />);
+  await screen.findByRole('button', { name: 'Preview Test mountain' });
+  const box = screen.getByRole('textbox', { name: 'Workshop page number' }) as HTMLInputElement;
+  const searchInput = screen.getByLabelText('Search Steam Workshop');
+  const nextBtn = () => screen.getByLabelText('Next Workshop page') as HTMLButtonElement;
+  const browseCount = () => invokeMock.mock.calls.filter(([cmd]) => cmd === 'steam_browse_workshop').length;
+  expect(box.value).toBe('1');
+  expect(browseCount()).toBe(1);
+  // Keyboard Tab from the jump box onto the Next stepper: the input blur
+  // carries relatedTarget = the stepper INSIDE .workshop-pagination, so
+  // PageJump must skip its blur-commit (a commit here would flip loading
+  // and disable the very stepper being focused, dropping focus to <body>;
+  // the stepper's own click flushes the draft via paginationBasePage).
+  // (Draft '2', not '3': typing the LAST page disables Next by the
+  // pagination-boundary rule, which would muddy the loading assert below.)
+  fireEvent.change(box, { target: { value: '2' } });
+  await act(async () => { box.focus(); });
+  fireEvent.blur(box, { relatedTarget: nextBtn() });
+  await act(async () => { nextBtn().focus(); });
+  expect(browseCount()).toBe(1); // NO commit/navigation from the input blur
+  expect(box.value).toBe('2'); // draft untouched, still flushable by the stepper
+  expect(nextBtn().disabled).toBe(false); // focus landing not clobbered by a loading commit
+  expect(screen.queryByText(/Loading Steam Workshop/)).toBeNull();
+  // Control: blur to OUTSIDE the pager (the search box) DOES commit to 2.
+  fireEvent.blur(box, { relatedTarget: searchInput });
+  expect(await screen.findByText(/Page 2/)).toBeTruthy();
+  expectLastBrowse({ query: expect.objectContaining({ page: 2 }) });
+  expect(browseCount()).toBe(2);
+});
+
 it('Next/Prev step from the FLUSHED typed page draft, not the stale displayed page (paginationBasePage)', async () => {
   render(<WorkshopBrowser />);
   await screen.findByRole('button', { name: 'Preview Test mountain' });

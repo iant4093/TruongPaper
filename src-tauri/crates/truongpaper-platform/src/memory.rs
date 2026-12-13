@@ -239,7 +239,13 @@ fn system_filetime_100ns() -> u64 {
 ///    creation time no later than the pass-1 snapshot: without it, a pid
 ///    recycled between the passes by an unrelated process (whose pass-2
 ///    parent is not a descendant) would be admitted on the strength of
-///    the dead descendant's pass-1 membership alone. Every admission
+///    the dead descendant's pass-1 membership alone. Union-only
+///    admissions must additionally verify the pass-1 link order
+///    (`pass1_link_order_ok`: every pass-1 ancestor's pass-1-era
+///    creation no later than its descendant's), else a recycled
+///    ancestor's false descendant — old pid, wrong chain — is admitted;
+///    an ancestor that exited with no pass-1-era capture excludes the
+///    candidate fail-closed. Every admission
 ///    (union-only or pass-2-linked) must also satisfy the parent lower
 ///    bound (`creation >= parent creation`, the parent looked up in the
 ///    snapshot map) when the claimed parent's incarnation is known in
@@ -370,6 +376,27 @@ fn process_snapshot(root: u32) -> anyhow::Result<Vec<ProcessSnapshotEntry>> {
             created
         }
     };
+    // Pass-1-era creation evidence for the union-only link-order check
+    // below (round-37): only in-loop captures no later than the pass-1
+    // snapshot describe the incarnations pass 1 actually saw — a
+    // capture after it is a recycled pid, not pass-1 evidence, and is
+    // excluded. Root's creation is captured once (guarded like the
+    // ancestor evidence above); ancestors that have exited by pass 2
+    // have no capture at all, so their pass-1 link order is unprovable
+    // and union-only candidates under them are excluded (fail closed).
+    let mut pass1_created_by_pid: std::collections::HashMap<u32, u64> =
+        std::collections::HashMap::new();
+    if pass1_snapshot_100ns != 0 {
+        for (&pid, &created) in &captured {
+            if created != 0 && created <= pass1_snapshot_100ns {
+                pass1_created_by_pid.insert(pid, created);
+            }
+        }
+        let root_created = capture_created_guarded(root);
+        if root_created != 0 && root_created <= pass1_snapshot_100ns {
+            pass1_created_by_pid.insert(root, root_created);
+        }
+    }
     for &(pid, parent_pid) in &parents2 {
         if !descendants.contains(&pid) {
             continue;
@@ -453,18 +480,33 @@ fn process_snapshot(root: u32) -> anyhow::Result<Vec<ProcessSnapshotEntry>> {
                 continue;
             }
         }
-        if !descendants2.contains(&pid)
-            && !(created_100ns != 0
-                && pass1_snapshot_100ns != 0
-                && created_100ns <= pass1_snapshot_100ns)
-        {
+        if !descendants2.contains(&pid) {
             // Union-only admission: this pid was a descendant in pass 1 but
             // is no longer descendant-linked in pass 2. Only a process that
             // already existed at the pass-1 snapshot can be that pass-1
             // descendant (e.g. orphaned by its parent's exit); a pid first
             // created after pass 1 is a recycled pid whose pass-2 parent is
             // unrelated, and must not inherit the dead descendant's place.
-            continue;
+            if !(created_100ns != 0
+                && pass1_snapshot_100ns != 0
+                && created_100ns <= pass1_snapshot_100ns)
+            {
+                continue;
+            }
+            // Pass-1 link order must also verify (round-37): membership +
+            // `created <= pass1 snapshot` alone still admits a recycled
+            // *ancestor's* false descendant — the pid existed at pass 1,
+            // but the pass-1 ancestor chain it claims is not its own
+            // (the ancestor pid was recycled: its pass-1-era creation
+            // is either missing, filtered out above as post-pass-1, or
+            // is not before the candidate). Walk the pass-1 chain
+            // requiring every link's ancestor creation (pass-1-era
+            // evidence only) to be no later than the descendant's; an
+            // exited/unprovable ancestor excludes the candidate
+            // fail-closed.
+            if !pass1_link_order_ok(&parents1, &pass1_created_by_pid, root, pid) {
+                continue;
+            }
         }
         if snapshot_100ns != 0 && created_100ns != 0 && created_100ns > snapshot_100ns {
             continue;
@@ -584,6 +626,60 @@ fn ancestor_chain_bound_ok(
     cur == root || !parents.iter().any(|&(p, _)| p == cur)
 }
 
+/// Pass-1 link-order verification for union-only admissions (round-37):
+/// walk `pid`'s ancestor chain in the pass-1 parent list up to `root`,
+/// requiring every link's ancestor creation — taken only from
+/// pass-1-era evidence (`created_by_pid`, creations no later than the
+/// pass-1 snapshot) — to be no later than the descendant's
+/// (`creation_parent_bound_ok`, so an ancestor created after the
+/// process claiming descent from it fails). Unlike the pass-2
+/// `ancestor_chain_bound_ok` there is no capture-on-demand here: a
+/// pass-1 ancestor that has exited by pass 2 has no pass-1-era
+/// creation to prove the link with, so the order is *unproven* and the
+/// walk fails closed (`false`) — the candidate's pass-1 membership +
+/// `created <= pass1 snapshot` alone must not admit it (a recycled
+/// ancestor pid would otherwise vouch for an unrelated false
+/// descendant). The walk is capped at 64 links and cycles are
+/// rejected — neither can prove an order ending at `root`. Reaching
+/// `root` with every link verified (root's own creation included in
+/// the evidence map by the caller) returns `true`.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn pass1_link_order_ok(
+    parents1: &[(u32, u32)],
+    created_by_pid: &std::collections::HashMap<u32, u64>,
+    root: u32,
+    pid: u32,
+) -> bool {
+    let created_of = |p: u32| created_by_pid.get(&p).copied().filter(|&c| c != 0);
+    let mut cur = pid;
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..64 {
+        if cur == root {
+            return true;
+        }
+        if !seen.insert(cur) {
+            return false;
+        }
+        let Some(&(_, parent)) = parents1.iter().find(|&&(p, _)| p == cur) else {
+            // Chain does not reach root in pass-1 data: unproven.
+            return false;
+        };
+        let (Some(cur_created), Some(parent_created)) = (created_of(cur), created_of(parent))
+        else {
+            // Missing/recycled ancestor or descendant incarnation in
+            // pass-1-era evidence: order unproven, fail closed.
+            return false;
+        };
+        if !creation_parent_bound_ok(cur_created, parent_created) {
+            return false;
+        }
+        cur = parent;
+    }
+    // 64 links walked: admit exactly the reach-root-on-the-64th-link
+    // case (mirrors `ancestor_chain_bound_ok`'s cap boundary).
+    cur == root
+}
+
 /// Every pid below `root` in the `(pid, parent)` tree. Windows reuses pids, so a parent that
 /// exited could look like the parent of an unrelated new process; the walk stops at cycles.
 pub fn descendant_pids(parents: &[(u32, u32)], root: u32) -> Vec<u32> {
@@ -638,6 +734,57 @@ mod tree_tests {
         assert!(super::creation_parent_bound_ok(0, 10));
         assert!(super::creation_parent_bound_ok(9, 0));
         assert!(super::creation_parent_bound_ok(0, 0));
+    }
+
+    #[test]
+    fn pass1_link_order_verifies_each_link_and_fails_closed() {
+        // root=1 <- 2 <- 3: every ancestor predates its descendant in
+        // pass-1-era evidence, so the union-only candidate verifies.
+        let parents1 = [(3, 2), (2, 1), (1, 0)];
+        let created: std::collections::HashMap<u32, u64> =
+            [(1, 50), (2, 100), (3, 200)].into_iter().collect();
+        assert!(super::pass1_link_order_ok(&parents1, &created, 1, 3));
+        // Recycled ancestor: the intermediate's pass-1-era creation is
+        // *after* the candidate (or absent from the evidence entirely
+        // because it was filtered as post-pass-1) — order unproven,
+        // excluded even though the candidate itself is old enough.
+        let recycled: std::collections::HashMap<u32, u64> =
+            [(1, 50), (2, 300), (3, 200)].into_iter().collect();
+        assert!(!super::pass1_link_order_ok(&parents1, &recycled, 1, 3));
+        let missing_ancestor: std::collections::HashMap<u32, u64> =
+            [(1, 50), (3, 200)].into_iter().collect();
+        assert!(!super::pass1_link_order_ok(
+            &parents1,
+            &missing_ancestor,
+            1,
+            3
+        ));
+        // A `0` (unreadable) creation is unproven, not a pass.
+        let unreadable: std::collections::HashMap<u32, u64> =
+            [(1, 50), (2, 0), (3, 200)].into_iter().collect();
+        assert!(!super::pass1_link_order_ok(&parents1, &unreadable, 1, 3));
+        // Direct child of root: the root link itself is verified too.
+        assert!(super::pass1_link_order_ok(
+            &[(3, 1), (1, 0)],
+            &[(1, 50), (3, 200)].into_iter().collect(),
+            1,
+            3
+        ));
+        let root_newer: std::collections::HashMap<u32, u64> =
+            [(1, 500), (3, 200)].into_iter().collect();
+        assert!(!super::pass1_link_order_ok(
+            &[(3, 1), (1, 0)],
+            &root_newer,
+            1,
+            3
+        ));
+        // A chain that never reaches root in pass-1 data is unproven.
+        assert!(!super::pass1_link_order_ok(
+            &[(3, 2), (2, 77)],
+            &[(2, 100), (3, 200), (77, 50)].into_iter().collect(),
+            1,
+            3
+        ));
     }
 
     #[test]

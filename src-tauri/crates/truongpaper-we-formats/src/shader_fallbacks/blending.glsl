@@ -17,6 +17,15 @@ vec3 TpBlendSetSat(vec3 c, float s) {
     float x = max(max(c.r, c.g), c.b);
     return x > n ? (c - n) * s / (x - n) : vec3(0.0);
 }
+// Per-mode vec3 helpers are defined below (the common_blending.h
+// interface); declare the ones ApplyBlending dispatches to up front.
+vec3 BlendVividLight(vec3 base, vec3 layer);
+vec3 BlendLinearLight(vec3 base, vec3 layer);
+vec3 BlendPinLight(vec3 base, vec3 layer);
+vec3 BlendHardMix(vec3 base, vec3 layer);
+vec3 BlendReflect(vec3 base, vec3 layer);
+vec3 BlendGlow(vec3 base, vec3 layer);
+vec3 BlendPhoenix(vec3 base, vec3 layer);
 vec3 ApplyBlending(int mode, vec3 base, vec3 layer, float amount) {
     vec3 result = layer;
     if (mode == 1 || mode == 5) result = min(base, layer);
@@ -30,9 +39,16 @@ vec3 ApplyBlending(int mode, vec3 base, vec3 layer, float amount) {
     else if (mode == 11) result = mix(2.0 * base * layer, 1.0 - 2.0 * (1.0 - base) * (1.0 - layer), step(vec3(0.5), base));
     else if (mode == 12) result = mix(base - (1.0 - 2.0 * layer) * base * (1.0 - base), base + (2.0 * layer - 1.0) * (sqrt(max(base, vec3(0.0))) - base), step(vec3(0.5), layer));
     else if (mode == 13) result = mix(2.0 * base * layer, 1.0 - 2.0 * (1.0 - base) * (1.0 - layer), step(vec3(0.5), layer));
+    else if (mode == 14) result = BlendVividLight(base, layer);
+    else if (mode == 15) result = BlendLinearLight(base, layer);
+    else if (mode == 16) result = BlendPinLight(base, layer);
+    else if (mode == 17) result = BlendHardMix(base, layer);
     else if (mode == 18) result = abs(base - layer);
     else if (mode == 19) result = base + layer - 2.0 * base * layer;
     else if (mode == 20) result = max(base - layer, vec3(0.0));
+    else if (mode == 21) result = BlendReflect(base, layer);
+    else if (mode == 22) result = BlendGlow(base, layer);
+    else if (mode == 23) result = BlendPhoenix(base, layer);
     else if (mode == 24) result = (base + layer) * 0.5;
     else if (mode == 25) result = 1.0 - abs(1.0 - base - layer);
     else if (mode == 26) result = TpBlendSetLum(TpBlendSetSat(layer, TpBlendSat(base)), TpBlendLum(base));

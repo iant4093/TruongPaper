@@ -334,6 +334,106 @@ fn cmap_scan_cost(data: &[u8]) -> u64 {
     64 + subtables.saturating_mul(16)
 }
 
+/// Delta-set evaluation work for `glyph_id`'s advance on a variable
+/// font: regions × axes (one tuple-variation region per glyph tuple,
+/// each evaluated over every axis), plus the delta-set identity
+/// `(gvar table offset, glyph-variation range start)` glyphs sharing
+/// an evaluated set charge against. `(0, None)` for static faces /
+/// tuple-free glyphs (the flat charge applies then).
+fn glyph_delta_set_work(data: &[u8], glyph_id: u32) -> (u64, Option<(usize, usize)>) {
+    for &(off, len) in gvar_table_ranges(data).iter() {
+        let Some(gvar) = data.get(off..off + len) else {
+            continue;
+        };
+        let Some(info) = gvar_parse(gvar) else {
+            continue;
+        };
+        let Some((ds, de)) = gvar_glyph_range(gvar, &info, glyph_id) else {
+            continue;
+        };
+        if ds >= de {
+            continue;
+        }
+        let Some(raw) = sfnt_be_u16(gvar, ds) else {
+            continue;
+        };
+        let tuples = (raw & 0x0fff) as u64;
+        if tuples == 0 {
+            continue;
+        }
+        // Axes are capped at the crate's variation-coord cap (64):
+        // a crafted gvar header claiming more axes than the parsed
+        // fvar coordinate count can never drive that many evaluations.
+        let axes = (info.axis_count.min(64)).max(1) as u64;
+        return (tuples.saturating_mul(axes), Some((off, ds)));
+    }
+    (0, None)
+}
+
+/// Number of GPOS pair-adjustment (type 2) subtables plus legacy `kern`
+/// subtables in the primary face: the per-pair `kern` scan work scales
+/// with the subtable count actually walked, not a flat charge. All
+/// offsets are bounds-checked through `sfnt_be_u16/u32` (`None` breaks
+/// the walk), so a crafted directory cannot inflate the count past
+/// what the buffer can describe.
+fn kern_subtable_count(data: &[u8]) -> u64 {
+    let mut total: u64 = 0;
+    for base in font_face_bases(data) {
+        let Some(num_tables) = sfnt_be_u16(data, base + 4) else {
+            continue;
+        };
+        // Last record wins per tag, mirroring ttf-parser's table lookup.
+        let (mut gpos_off, mut kern_off) = (None, None);
+        for rec in 0..num_tables as usize {
+            let at = base + 12 + rec * 16;
+            match data.get(at..at + 4) {
+                Some(b"GPOS") => {
+                    gpos_off = sfnt_be_u32(data, at + 8).map(|o| o as usize);
+                }
+                Some(b"kern") => {
+                    kern_off = sfnt_be_u32(data, at + 8).map(|o| o as usize);
+                }
+                _ => {}
+            }
+        }
+        if let Some(off) = kern_off {
+            // kern header: version u16, nTables u16.
+            total = total.saturating_add(u64::from(sfnt_be_u16(data, off + 2).unwrap_or(0)));
+        }
+        if let Some(off) = gpos_off {
+            // GPOS header: major u16, minor u16, scriptListOffset u16,
+            // featureListOffset u16, lookupListOffset u16 at byte +8.
+            // Walk its type-2 (pair adjustment) lookups.
+            if let Some(list_rel) = sfnt_be_u16(data, off + 8).filter(|v| *v > 0) {
+                let list = off + list_rel as usize;
+                if let Some(count) = sfnt_be_u16(data, list) {
+                    for i in 0..count as usize {
+                        let Some(lrel) = sfnt_be_u16(data, list + 2 + i * 2) else {
+                            break;
+                        };
+                        if lrel == 0 {
+                            continue;
+                        }
+                        let lookup = list + lrel as usize;
+                        let Some(ty) = sfnt_be_u16(data, lookup) else {
+                            break;
+                        };
+                        if ty == 2 {
+                            // Lookup table: type u16, flag u16,
+                            // subTableCount u16 at +4.
+                            total = total.saturating_add(u64::from(
+                                sfnt_be_u16(data, lookup + 4).unwrap_or(0),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        break;
+    }
+    total
+}
+
 /// [`TextMetrics`] for an `ab_glyph` font at a Wallpaper Engine `pointsize`.
 pub struct FontMetrics<'a> {
     font: &'a FontVec,
@@ -381,6 +481,21 @@ pub struct FontMetrics<'a> {
     /// charged to this instance's `scan_work` rather than going
     /// uncounted.
     gvar_contents_hashes: std::cell::RefCell<HashMap<(usize, usize), u64>>,
+    /// Delta-set identities whose regions×axes evaluation work this
+    /// instance has already charged (keyed by buffer pointer + length +
+    /// gvar table offset + glyph-variation range start): `h_advance`
+    /// on a variable font re-evaluates the glyph's delta set, and
+    /// glyphs sharing a delta set are charged once per instance.
+    delta_set_charged: std::cell::RefCell<std::collections::HashSet<(usize, usize, usize, usize)>>,
+    /// Shared CFF INDEX memo across this instance's gvar-gate verdicts:
+    /// a fresh memo per glyph re-parsed the CharStrings directory for
+    /// every miss; the shared memo parses it once per instance and its
+    /// directory-parse work is charged to `scan_work`.
+    cff_memo: std::cell::RefCell<CffIndexMemo>,
+    /// GPOS/kern subtable count for this face, parsed once per instance
+    /// (`None` until the first kern lookup): the per-pair kern charge
+    /// scales with the subtable count actually scanned.
+    kern_subtable_cache: std::cell::Cell<Option<u64>>,
 }
 
 impl<'a> FontMetrics<'a> {
@@ -399,6 +514,9 @@ impl<'a> FontMetrics<'a> {
             scan_work: std::cell::Cell::new(0),
             scan_cost: cmap_scan_cost(font.font_data()),
             gvar_contents_hashes: std::cell::RefCell::new(HashMap::new()),
+            delta_set_charged: std::cell::RefCell::new(std::collections::HashSet::new()),
+            cff_memo: std::cell::RefCell::new(CffIndexMemo::default()),
+            kern_subtable_cache: std::cell::Cell::new(None),
         }
     }
 
@@ -427,6 +545,9 @@ impl<'a> FontMetrics<'a> {
             scan_work: std::cell::Cell::new(0),
             scan_cost: cmap_scan_cost(font.font_data()),
             gvar_contents_hashes: std::cell::RefCell::new(HashMap::new()),
+            delta_set_charged: std::cell::RefCell::new(std::collections::HashSet::new()),
+            cff_memo: std::cell::RefCell::new(CffIndexMemo::default()),
+            kern_subtable_cache: std::cell::Cell::new(None),
         }
     }
 
@@ -465,13 +586,70 @@ impl<'a> FontMetrics<'a> {
             None => {
                 let h = font_contents_hash_memoized(data);
                 // The one-time hashing for this face identity, charged
-                // to this instance's scan-work budget.
-                self.charge_scan(data.len() as u64);
+                // to this instance's scan-work budget (whole-buffer
+                // contents hash plus the directory-record scan the
+                // memoised dir hash computes on its miss).
+                self.charge_scan((data.len() as u64).saturating_add(font_dir_records_bytes(data)));
                 self.gvar_contents_hashes.borrow_mut().insert(id, h);
                 h
             }
         };
-        glyph_gvar_work_over_budget_with_hash(font, glyph_id, contents_hash)
+        // Shared per-instance CFF memo (directory parses shared across
+        // verdicts, not re-parsed per glyph); the expansion/directory
+        // work estimate is charged to this instance's scan budget.
+        let (verdict, work) = {
+            let mut memo = self.cff_memo.borrow_mut();
+            glyph_gvar_work_estimate_with_hash_memo(font, glyph_id, contents_hash, &mut memo)
+        };
+        if work > 0 {
+            self.charge_scan(work);
+        }
+        verdict
+    }
+
+    /// Charges the delta-set evaluation work `h_advance` is about to
+    /// pay for `glyph_id` (regions × axes, cached per delta-set id so
+    /// glyphs sharing a set charge once per instance; static faces
+    /// charge the flat advance cost). Returns nothing: the caller
+    /// re-checks `scan_exhausted` and fails soft to the nominal
+    /// advance instead of paying the evaluation past the cap.
+    fn charge_delta_set_work<F: Font>(&self, font: &F, glyph_id: u32) {
+        let data = font.font_data();
+        if data.is_empty() {
+            self.charge_scan(64);
+            return;
+        }
+        let (work, set_id) = glyph_delta_set_work(data, glyph_id);
+        let Some((table_off, range_start)) = set_id.filter(|_| work > 0) else {
+            self.charge_scan(64);
+            return;
+        };
+        let key = (data.as_ptr() as usize, data.len(), table_off, range_start);
+        let already = self.delta_set_charged.borrow().contains(&key);
+        if already {
+            self.charge_scan(64);
+            return;
+        }
+        {
+            let mut charged = self.delta_set_charged.borrow_mut();
+            if charged.len() >= MAX_METRICS_GLYPH_CACHE {
+                charged.clear();
+            }
+            charged.insert(key);
+        }
+        self.charge_scan(work.max(64));
+    }
+
+    /// Per-pair scan charge for `kern`: a flat base plus a per-subtable
+    /// term from this face's GPOS/kern subtable count (parsed once per
+    /// instance), instead of a flat charge regardless of subtables.
+    fn kern_scan_charge(&self) -> u64 {
+        if let Some(subs) = self.kern_subtable_cache.get() {
+            return 64 + subs.saturating_mul(16);
+        }
+        let subs = kern_subtable_count(self.font.font_data());
+        self.kern_subtable_cache.set(Some(subs));
+        64 + subs.saturating_mul(16)
     }
 
     /// Cached `(primary glyph id, fallback face + its glyph id)` for `c`:
@@ -582,7 +760,7 @@ thread_local! {
     /// every directory record (up to 65535 tables on a crafted face)
     /// on every contents/tables cache miss; the memoised form pays
     /// that scan once per face buffer.
-    static FACE_DIR_HASH_CACHE: std::cell::RefCell<HashMap<(usize, usize, u64), u64>> =
+    static FACE_DIR_HASH_CACHE: std::cell::RefCell<HashMap<(usize, usize, u64), (u64, u64)>> =
         std::cell::RefCell::new(HashMap::new());
     /// Directory ranges of the tables the contents-hash memo key
     /// samples (`fvar`/`glyf`/`loca`/`head`/`maxp`, plus `gvar`):
@@ -591,6 +769,42 @@ thread_local! {
     static FACE_KEY_TABLES_CACHE: std::cell::RefCell<
         HashMap<(usize, usize, u64), Rc<Vec<([u8; 4], usize, usize)>>>,
     > = std::cell::RefCell::new(HashMap::new());
+    /// Aggregate retained bytes across the two Rc range caches above
+    /// (their per-cache entry cap bounds counts, not the size of each
+    /// ranges vec — a crafted 65535-record directory makes one entry
+    /// ~1 MiB): inserts past the aggregate budget clear both caches.
+    static RANGE_CACHE_AGGREGATE_BYTES: std::cell::Cell<usize> = std::cell::Cell::new(0);
+}
+
+/// Aggregate byte budget for the thread-local range caches.
+const MAX_RANGE_CACHE_AGGREGATE_BYTES: usize = 16 << 20;
+
+/// Inserts a ranges vec into a thread-local range cache under the
+/// aggregate byte budget: when the estimated retained bytes would
+/// exceed the budget, both range caches are cleared first (fail-soft:
+/// the next lookup simply recomputes its ranges).
+fn insert_range_cache<K, T>(
+    cache: &'static std::thread::LocalKey<std::cell::RefCell<HashMap<K, Rc<Vec<T>>>>>,
+    key: K,
+    value: Rc<Vec<T>>,
+) where
+    K: Eq + std::hash::Hash + Clone,
+{
+    let bytes = std::mem::size_of_val(value.as_slice()).saturating_add(128);
+    let over = RANGE_CACHE_AGGREGATE_BYTES
+        .with(|c| c.get().saturating_add(bytes) > MAX_RANGE_CACHE_AGGREGATE_BYTES);
+    if over {
+        FACE_GVAR_TABLES_CACHE.with(|c| c.borrow_mut().clear());
+        FACE_KEY_TABLES_CACHE.with(|c| c.borrow_mut().clear());
+        RANGE_CACHE_AGGREGATE_BYTES.with(|c| c.set(0));
+    }
+    let already_present = cache.with(|c| c.borrow().contains_key(&key));
+    if !already_present {
+        RANGE_CACHE_AGGREGATE_BYTES.with(|c| c.set(c.get().saturating_add(bytes)));
+    }
+    cache.with(|c| {
+        cache_insert_bounded(&mut c.borrow_mut(), key, value);
+    });
 }
 
 /// FNV-1a update over 8-byte chunks (the whole-face contents hash is
@@ -656,7 +870,7 @@ fn font_contents_hash_memoized(data: &[u8]) -> u64 {
 // the whole `gvar` region on every call even though the ranges and
 // directory were already memoised.
 thread_local! {
-    static FACE_GVAR_BYTES_HASH_CACHE: std::cell::RefCell<HashMap<(usize, usize, u64), u64>> =
+    static FACE_GVAR_BYTES_HASH_CACHE: std::cell::RefCell<HashMap<(usize, usize, u64, u64), u64>> =
         std::cell::RefCell::new(HashMap::new());
 }
 
@@ -675,19 +889,42 @@ fn font_gvar_bytes_hash(data: &[u8]) -> u64 {
     const HEAD_SAMPLE_BYTES: usize = 4096;
     const BLOCK_SAMPLE_BYTES: usize = 1024;
     const STRIDE_BLOCKS: usize = 64;
-    let key = (
-        data.as_ptr() as usize,
-        data.len(),
-        font_dir_hash_memoized(data),
-    );
-    if let Some(hit) = FACE_GVAR_BYTES_HASH_CACHE.with(|c| c.borrow().get(&key).copied()) {
-        return hit;
-    }
     // Dedup identical ranges before hashing (sort + dedup keeps the
     // result order-stable regardless of directory record order).
     let mut ranges: Vec<(usize, usize)> = gvar_table_ranges(data).iter().copied().collect();
     ranges.sort_unstable();
     ranges.dedup();
+    // The memo key must incorporate the gvar CONTENTS, not just the
+    // directory hash: a different font at a reused address with the
+    // same directory records (same ranges) but different gvar bytes
+    // otherwise hit this memo and inherited the stale hash. The cheap
+    // fingerprint (first 4 KiB + tail of each range, bounded) is
+    // recomputed per call; the full capped hash below runs only on a
+    // fingerprint miss.
+    let mut fingerprint: u64 = 0xcbf2_9ce4_8422_2325;
+    fnv1a_update(&mut fingerprint, &(ranges.len() as u64).to_le_bytes());
+    for &(off, len) in &ranges {
+        fnv1a_update(&mut fingerprint, &(off as u64).to_le_bytes());
+        fnv1a_update(&mut fingerprint, &(len as u64).to_le_bytes());
+        let table = &data[off..off + len];
+        let head = HEAD_SAMPLE_BYTES.min(len);
+        fnv1a_update(&mut fingerprint, &table[..head]);
+        if len > head {
+            let tail_len = HEAD_SAMPLE_BYTES.min(len);
+            let tail_at = len - tail_len;
+            fnv1a_update(&mut fingerprint, &(tail_at as u64).to_le_bytes());
+            fnv1a_update(&mut fingerprint, &table[tail_at..]);
+        }
+    }
+    let key = (
+        data.as_ptr() as usize,
+        data.len(),
+        font_dir_hash_memoized(data),
+        fingerprint,
+    );
+    if let Some(hit) = FACE_GVAR_BYTES_HASH_CACHE.with(|c| c.borrow().get(&key).copied()) {
+        return hit;
+    }
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mut budget = MAX_GVAR_HASH_BYTES;
     for &(off, len) in &ranges {
@@ -779,9 +1016,7 @@ fn font_key_table_ranges(data: &[u8]) -> Rc<Vec<([u8; 4], usize, usize)>> {
         }
     }
     let ranges = Rc::new(ranges);
-    FACE_KEY_TABLES_CACHE.with(|c| {
-        cache_insert_bounded(&mut c.borrow_mut(), key, ranges.clone());
-    });
+    insert_range_cache(&FACE_KEY_TABLES_CACHE, key, ranges.clone());
     ranges
 }
 
@@ -854,7 +1089,62 @@ fn font_key_tables_hash(data: &[u8]) -> u64 {
 /// first-2048-bytes fingerprint missed records past 2048 bytes (more
 /// than ~127 tables), so a different same-length font at a reused
 /// address with a longer directory inherited the stale memo.
+/// Bounded directory sample for the dir-hash memo key: buffer length,
+/// each face's base + table count + first and last directory records
+/// (16 bytes each). Verifying this sample is O(faces), so a memo hit
+/// never rehashes every record (the old full fingerprint ran before
+/// the lookup, up to ~1 MiB of records ×4 calls per contents-hash key
+/// computation). A stored entry is trusted only while its sample is
+/// unchanged; the full fingerprint + dir hash computed on a miss are
+/// stored under the sample key.
+fn font_dir_sample_hash(data: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    fnv1a_update(&mut h, &(data.len() as u64).to_le_bytes());
+    for &base in &font_face_bases(data) {
+        fnv1a_update(&mut h, &(base as u64).to_le_bytes());
+        match sfnt_be_u16(data, base + 4) {
+            Some(num_tables) => {
+                fnv1a_update(&mut h, &u64::from(num_tables).to_le_bytes());
+                let first = base + 12;
+                if let Some(rec) = data.get(first..first + 16) {
+                    fnv1a_update(&mut h, rec);
+                }
+                if num_tables > 1 {
+                    let last = first + (num_tables as usize - 1) * 16;
+                    if let Some(rec) = data.get(last..last + 16) {
+                        fnv1a_update(&mut h, rec);
+                    }
+                }
+            }
+            None => fnv1a_update(&mut h, &[0xfe]),
+        }
+    }
+    h
+}
+
+/// Total directory-record bytes across faces (the work the full
+/// fingerprint/dir-hash scans read), for scan-work charging when the
+/// memoised hash is actually computed.
+fn font_dir_records_bytes(data: &[u8]) -> u64 {
+    let mut total = 0u64;
+    for &base in &font_face_bases(data) {
+        if let Some(num_tables) = sfnt_be_u16(data, base + 4) {
+            total = total.saturating_add(num_tables as u64 * 16);
+        }
+    }
+    total
+}
+
 fn font_dir_hash_memoized(data: &[u8]) -> u64 {
+    // Cheap sample first: a hit verified by the bounded sample never
+    // rehashes all directory records.
+    let sample = font_dir_sample_hash(data);
+    let key = (data.as_ptr() as usize, data.len(), sample);
+    if let Some((_, h)) = FACE_DIR_HASH_CACHE.with(|c| c.borrow().get(&key).copied()) {
+        return h;
+    }
+    // Miss: compute the full fingerprint + dir hash once and store
+    // them under the sample key.
     let mut fp: u64 = 0xcbf2_9ce4_8422_2325;
     fnv1a_update(&mut fp, &(data.len() as u64).to_le_bytes());
     for &base in &font_face_bases(data) {
@@ -873,13 +1163,9 @@ fn font_dir_hash_memoized(data: &[u8]) -> u64 {
             None => fnv1a_update(&mut fp, &[0xfe]),
         }
     }
-    let key = (data.as_ptr() as usize, data.len(), fp);
-    if let Some(h) = FACE_DIR_HASH_CACHE.with(|c| c.borrow().get(&key).copied()) {
-        return h;
-    }
     let h = font_dir_hash(data);
     FACE_DIR_HASH_CACHE.with(|c| {
-        cache_insert_bounded(&mut c.borrow_mut(), key, h);
+        cache_insert_bounded(&mut c.borrow_mut(), key, (fp, h));
     });
     h
 }
@@ -968,9 +1254,7 @@ fn gvar_table_ranges(data: &[u8]) -> Rc<Vec<(usize, usize)>> {
         }
     }
     let ranges = Rc::new(ranges);
-    FACE_GVAR_TABLES_CACHE.with(|c| {
-        cache_insert_bounded(&mut c.borrow_mut(), key, ranges.clone());
-    });
+    insert_range_cache(&FACE_GVAR_TABLES_CACHE, key, ranges.clone());
     ranges
 }
 
@@ -1018,28 +1302,50 @@ fn glyph_gvar_work_over_budget_with_hash<F: Font>(
     glyph_id: u32,
     contents_hash: u64,
 ) -> bool {
+    glyph_gvar_work_estimate_with_hash_memo(
+        font,
+        glyph_id,
+        contents_hash,
+        &mut CffIndexMemo::default(),
+    )
+    .0
+}
+
+/// [`glyph_gvar_work_over_budget_with_hash`] returning the expansion
+/// work estimate alongside the verdict, with the CFF INDEX memo shared
+/// by the caller: a fresh memo per glyph re-parsed the CharStrings
+/// directory on every miss (uncharged); sharing it per `FontMetrics`
+/// instance parses once, and the returned work (directory parse on a
+/// memo miss, simulation estimate) is charged to that instance's
+/// `scan_work`. Work is `0` on a memoised-verdict hit (already charged
+/// by whichever instance computed it) and when the gate declines.
+fn glyph_gvar_work_estimate_with_hash_memo<F: Font>(
+    font: &F,
+    glyph_id: u32,
+    contents_hash: u64,
+    memo: &mut CffIndexMemo,
+) -> (bool, u64) {
     let data = font.font_data();
     if data.is_empty() {
-        return false;
+        return (false, 0);
     }
     let key = (data.as_ptr() as usize, data.len(), contents_hash, glyph_id);
     if let Some(verdict) = FACE_GVAR_PRECHECK_CACHE.with(|c| c.borrow().get(&key).copied()) {
-        return verdict;
+        return (verdict, 0);
     }
     // Gate first: no `gvar` tuples for this glyph means `h_advance`
     // cannot pay the phantom work, so the charged expansion (CFF
     // INDEX parse, charset map, charstring simulation) never runs.
-    let verdict = if !data_has_gvar_tuples_for_glyph(data, glyph_id) {
-        false
+    let (verdict, work) = if !data_has_gvar_tuples_for_glyph(data, glyph_id) {
+        (false, 0)
     } else {
-        let (exceeds, work) =
-            glyph_expansion_exceeds_cap_charged_memo(data, glyph_id, &mut CffIndexMemo::default());
-        exceeds && work > MAX_GVAR_WORK
+        let (exceeds, work) = glyph_expansion_exceeds_cap_charged_memo(data, glyph_id, memo);
+        (exceeds && work > MAX_GVAR_WORK, work)
     };
     FACE_GVAR_PRECHECK_CACHE.with(|c| {
         cache_insert_bounded(&mut c.borrow_mut(), key, verdict);
     });
-    verdict
+    (verdict, work)
 }
 
 impl TextMetrics for FontMetrics<'_> {
@@ -1067,15 +1373,27 @@ impl TextMetrics for FontMetrics<'_> {
                 // placeholder width instead of paying the phantom work.
                 fscale.x
             } else {
-                self.charge_scan(64);
-                let fs = fb.as_scaled(fscale);
-                fs.h_advance(fb_id)
+                // Charge the delta-set evaluation `h_advance` pays on
+                // a variable font (regions × axes, cached per delta
+                // set) instead of a flat 64; past the cap, fail soft
+                // to the nominal advance rather than evaluating it.
+                self.charge_delta_set_work(fb, u32::from(fb_id.0));
+                if self.scan_exhausted() {
+                    fscale.x
+                } else {
+                    let fs = fb.as_scaled(fscale);
+                    fs.h_advance(fb_id)
+                }
             }
         } else if self.gvar_over_budget_charged(self.font, u32::from(gid.0)) {
             self.scale.x
         } else {
-            self.charge_scan(64);
-            f.h_advance(gid)
+            self.charge_delta_set_work(self.font, u32::from(gid.0));
+            if self.scan_exhausted() {
+                self.scale.x
+            } else {
+                f.h_advance(gid)
+            }
         };
         let mut cache = self.advance_cache.borrow_mut();
         cache_insert_bounded(&mut cache, c, adv);
@@ -1121,9 +1439,10 @@ impl TextMetrics for FontMetrics<'_> {
         let k = if left_fb.is_some() || right_fb.is_some() {
             0.0
         } else {
-            // The GPOS kern lookup itself is scan work (charged flat;
-            // the cmap walks above are charged per glyph resolution).
-            self.charge_scan(64);
+            // The GPOS kern lookup itself is scan work, charged per
+            // subtable scanned (the cmap walks above are charged per
+            // glyph resolution).
+            self.charge_scan(self.kern_scan_charge());
             let f = self.font.as_scaled(self.scale);
             f.kern(left_id, right_id)
         };

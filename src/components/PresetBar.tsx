@@ -67,6 +67,17 @@ export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) =>
   // The last preset that actually applied (not merely the last one selected):
   // in an A→B→C queue B may be seq-skipped, so C's failure must roll back to A.
   const appliedIdRef = useRef('');
+  // Set at rollback (see rollbackSelection) when the nonce remount must
+  // explicitly refocus the remounted Dropdown trigger.
+  const presetRollbackRefocusRef = useRef(false);
+  // Whether the Dropdown trigger (inside presetWrapRef) was the focused
+  // control — mirrors focusedControlRef==='preset' for the rollback path
+  // (declared here so rollbackSelection can read it).
+  const presetTriggerFocusedRef = useRef(false);
+  // A pick queued behind an in-flight apply (chosen via the portaled menu
+  // while this bar was disabled) is also a preset origin for the rollback
+  // refocus, even if focus was explicitly moved elsewhere afterwards.
+  const presetQueuedPickRef = useRef(false);
   const [applyPending, setApplyPending] = useState(0);
   const setName = (value: string) => { nameRef.current = value; setNameState(value); };
   const setSelected = (value: string) => { selectedRef.current = value; setSelectedState(value); };
@@ -80,9 +91,24 @@ export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) =>
   const rollbackSelection = (failingId: string) => {
     const target = appliedIdRef.current;
     if (target === failingId) {
+      // The nonce remount unmounts the (possibly focused) trigger, dropping
+      // focus to <body> — and the generic settle refocus below may then
+      // refuse to reclaim it (away tracking, e.g. a queued pick chosen via
+      // the portaled menu OUTSIDE this bar while an earlier apply was in
+      // flight counts as "away"). Record the preset-origin reclaim NOW,
+      // while the focused/queued-origin state is still readable: the
+      // trigger (or a queued dropdown pick, whose choose() refocused it)
+      // held focus. The nonce effect below then refocuses the REMOUNTED
+      // trigger explicitly instead of stranding focus on <body>.
+      const activeNow = typeof document !== 'undefined' ? document.activeElement : null;
+      const triggerFocused = presetTriggerFocusedRef.current || presetQueuedPickRef.current
+        || !!(activeNow instanceof Node && (activeNow as HTMLElement).closest?.('.dropdown-trigger'));
+      if (triggerFocused) presetRollbackRefocusRef.current = true;
+      presetQueuedPickRef.current = false;
       setSelected('');
       setDropdownNonce((n) => n + 1);
     } else {
+      presetQueuedPickRef.current = false;
       setSelected(target);
     }
   };
@@ -147,7 +173,7 @@ export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) =>
     };
     const onFocusIn = (event: Event) => {
       if (!disablingRenderRef.current) return;
-      if (outside(event)) focusedControlRef.current = null;
+      if (outside(event)) { focusedControlRef.current = null; presetTriggerFocusedRef.current = false; }
     };
     document.addEventListener('pointerdown', onAway, true);
     document.addEventListener('wheel', onAway, true);
@@ -183,6 +209,23 @@ export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) =>
       !el || (el as HTMLButtonElement).disabled;
     (isDisabledEl(primary) ? fallback : primary)?.focus();
   }, [controlsDisabled]);
+  // Rollback nonce-remount refocus: the remount (same commit as the settle
+  // transition above, whose away check may have refused the reclaim) drops
+  // focus to <body>. When the rollback was preset-origin (trigger focused /
+  // a queued dropdown pick), explicitly focus the REMOUNTED trigger so
+  // focus is not stranded on <body> — only from that stranded state, never
+  // stealing focus the settle path (or the user) already placed.
+  useEffect(() => {
+    if (!presetRollbackRefocusRef.current) return;
+    presetRollbackRefocusRef.current = false;
+    if (typeof document === 'undefined' || document.activeElement !== document.body) return;
+    const trigger = presetWrapRef.current?.querySelector<HTMLButtonElement>('.dropdown-trigger') ?? null;
+    if (trigger && !trigger.disabled) {
+      focusedControlRef.current = 'preset';
+      presetTriggerFocusedRef.current = true;
+      trigger.focus();
+    }
+  }, [dropdownNonce]);
   const controlBlur = (event: React.FocusEvent) => {
     if (disablingRenderRef.current) return;
     if (!(event.relatedTarget instanceof Node && nameInputRef.current?.parentElement?.contains(event.relatedTarget))) {
@@ -238,6 +281,9 @@ export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) =>
     // from the previous apply cannot roll the selection back over the newer choice.
     const seq = ++applySeq.current;
     if (!presetId) return;
+    // Queued behind an in-flight apply: remember the preset origin for a
+    // possible rollback-remount refocus (see rollbackSelection).
+    if (applyPending > 0) presetQueuedPickRef.current = true;
     // Register synchronously at choice time (the guard above saw the
     // registry free): a view write started while this apply queues in the
     // chain must wait it out, not land between queue and execution.
@@ -279,13 +325,17 @@ export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) =>
     <div className="preset-bar" ref={barRef}>
       <div ref={presetWrapRef}
         onFocusCapture={(event) => {
-          if ((event.target as HTMLElement).closest?.('.dropdown-trigger')) focusedControlRef.current = 'preset';
+          if ((event.target as HTMLElement).closest?.('.dropdown-trigger')) {
+            focusedControlRef.current = 'preset';
+            presetTriggerFocusedRef.current = true;
+          }
         }}
         onBlurCapture={(event) => {
           if (disablingRenderRef.current) return;
           const next = event.relatedTarget as Node | null;
           if (!(next instanceof Node && presetWrapRef.current?.contains(next)) && focusedControlRef.current === 'preset') {
             focusedControlRef.current = null;
+            presetTriggerFocusedRef.current = false;
           }
         }}>
         <Dropdown key={dropdownNonce} label="Preset" value={selected} disabled={saving || sharedBusy}
@@ -299,7 +349,7 @@ export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) =>
           ref={nameInputRef}
           value={name}
           disabled={controlsDisabled}
-          onFocus={() => { focusedControlRef.current = 'name'; }}
+          onFocus={() => { focusedControlRef.current = 'name'; presetTriggerFocusedRef.current = false; }}
           onBlur={controlBlur}
           // Raw typed text preserved (spaces included); trimming happens
           // only for validation/save, the cap applies to trimmed length.
@@ -309,7 +359,7 @@ export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) =>
           className="button"
         />
         <button type="submit" ref={saveBtnRef} className="button" aria-label="Save preset" disabled={!rustTrim(name) || controlsDisabled}
-          onFocus={() => { focusedControlRef.current = 'save'; }}
+          onFocus={() => { focusedControlRef.current = 'save'; presetTriggerFocusedRef.current = false; }}
           onBlur={controlBlur}>
           <Save size={12} />
         </button>

@@ -46,9 +46,13 @@ const snapshotToast = (entry: unknown): Toast | null => {
     if (typeof message !== 'string') return null;
     const tone = t.tone;
     if (tone !== 'info' && tone !== 'success' && tone !== 'error') return null;
-    const undo = t.undo;
+    // Undo is OPTIONAL: read it in its own guarded pass so a throwing undo
+    // getter degrades to a plain toast without Undo instead of nulling the
+    // whole (otherwise valid) toast via the outer catch.
+    let undo: unknown;
+    try { undo = t.undo; } catch { undo = undefined; }
     if (undo !== undefined && typeof undo !== 'function') return null;
-    return undo !== undefined ? { id, message, tone, undo } : { id, message, tone };
+    return undo !== undefined ? { id, message, tone, undo: undo as NonNullable<Toast['undo']> } : { id, message, tone };
   } catch { return null; }
 };
 const isValidToast = (entry: unknown): entry is Toast => snapshotToast(entry) !== null;
@@ -418,12 +422,37 @@ const ToastItem: React.FC<{ toast: Toast; onDismiss: (id: number) => void; stack
  *  `false` via the store's reset subscription. Original entry objects are
  *  promoted (identity/token preserved), malformed entries dropped. */
 const confirmPromotionFromQueue = (queue: unknown): { confirm: ConfirmRequest; confirmQueue: ConfirmRequest[] } | null => {
+  // Per-index guarded reads (never a whole-array filter): a throwing index
+  // read AFTER a valid head must not discard the head (the filter throw
+  // returned null and stranded the whole queue). The head is promoted as
+  // soon as it is found; the tail is the valid entries after it
+  // (`valid.slice(1)` semantics), collected index-by-index so a throwing
+  // later entry cannot discard the valid prefix/tail already read.
+  let len: number;
   try {
     if (!Array.isArray(queue)) return null;
-    const valid = queue.filter((entry) => snapshotConfirmEntry(entry).snapshot !== null) as ConfirmRequest[];
-    if (valid.length === 0) return null;
-    return { confirm: valid[0], confirmQueue: valid.slice(1) };
+    len = queue.length;
   } catch { return null; }
+  if (!Number.isFinite(len) || len <= 0) return null;
+  let head: unknown;
+  let headIndex = -1;
+  for (let i = 0; i < len; i += 1) {
+    let entry: unknown;
+    try { entry = queue[i]; } catch { continue; }
+    let snap: ReturnType<typeof snapshotConfirmEntry> | null = null;
+    try { snap = snapshotConfirmEntry(entry); } catch { snap = null; }
+    if (snap?.snapshot) { head = entry; headIndex = i; break; }
+  }
+  if (headIndex < 0) return null;
+  const rest: ConfirmRequest[] = [];
+  for (let i = headIndex + 1; i < len; i += 1) {
+    let entry: unknown;
+    try { entry = queue[i]; } catch { continue; }
+    let snap: ReturnType<typeof snapshotConfirmEntry> | null = null;
+    try { snap = snapshotConfirmEntry(entry); } catch { snap = null; }
+    if (snap?.snapshot) rest.push(entry as ConfirmRequest);
+  }
+  return { confirm: head as ConfirmRequest, confirmQueue: rest };
 };
 /** Queue/occupant snapshots captured BEFORE a setState attempt, guarded:
  *  a fallback catch inside the zustand updater must never re-read the
@@ -686,23 +715,37 @@ const trustCoreIdentity = (p: PendingUntrustedApplication): string => {
  *  and is spliced out of the queue. Never throws — a foreign/throwing
  *  queue degrades to null so the caller clears the slot instead. */
 const trustPromotionFromQueue = (rawQueue: unknown, excludeIdentity: string | null): { pendingUntrustedApplication: PendingUntrustedApplication; queuedUntrustedApplications: unknown[] } | null => {
+  // Per-index guarded reads (never a whole-array filter for the post-head
+  // splice): a throwing index read after the found head must not discard
+  // the head (the filter throw returned null and the caller cleared the
+  // slot to null, stranding the promoted item). The rest queue is built
+  // index-by-index excluding the head — a guarded splice preserving the
+  // entries before and after it — so later throwing entries cannot lose it.
+  let len: number;
   try {
     if (!Array.isArray(rawQueue)) return null;
-    for (let qi = 0; qi < rawQueue.length; qi += 1) {
-      let head: PendingUntrustedApplication | null = null;
-      try {
-        const entry = rawQueue[qi] as { pending?: unknown } | null;
-        head = snapshotPending(entry && typeof entry === 'object' && 'pending' in entry ? entry.pending : entry);
-      } catch { continue; }
-      if (!head) continue;
-      if (excludeIdentity !== null && trustIdentity(head) === excludeIdentity) continue;
-      return {
-        pendingUntrustedApplication: head,
-        queuedUntrustedApplications: rawQueue.filter((_, i) => i !== qi),
-      };
-    }
-    return null;
+    len = rawQueue.length;
   } catch { return null; }
+  if (!Number.isFinite(len) || len <= 0) return null;
+  for (let qi = 0; qi < len; qi += 1) {
+    let head: PendingUntrustedApplication | null = null;
+    try {
+      const entry = rawQueue[qi] as { pending?: unknown } | null;
+      head = snapshotPending(entry && typeof entry === 'object' && 'pending' in entry ? entry.pending : entry);
+    } catch { continue; }
+    if (!head) continue;
+    if (excludeIdentity !== null && trustIdentity(head) === excludeIdentity) continue;
+    const rest: unknown[] = [];
+    for (let i = 0; i < len; i += 1) {
+      if (i === qi) continue;
+      try { rest.push(rawQueue[i]); } catch { continue; }
+    }
+    return {
+      pendingUntrustedApplication: head,
+      queuedUntrustedApplications: rest,
+    };
+  }
+  return null;
 };
 /** Guarded queue/occupant snapshots captured BEFORE a setState attempt, so
  *  a fallback catch never re-reads the throwing state and never clears a
@@ -1335,7 +1378,23 @@ export const StatusBanner: React.FC = () => {
   // still sits above it in the store list.
   const shownIdsRef = useRef<Set<number>>(new Set(toasts.filter((t) => !t.undo).map((t) => t.id)));
   const [shownId, setShownId] = useState<number | null>(latest?.id ?? null);
+  // Set while renders are unreadable (throwing getter → EMPTY fallback):
+  // the selection effect below keeps `shownId` through those renders
+  // instead of clearing it, and the first readable render after them is a
+  // RECOVERY, where a plain latest is reselected (see the fallback below).
+  const bannerUnreadableRef = useRef(false);
   useEffect(() => {
+    // Unreadable list: keep shownId. Clearing it here (latest missing on
+    // the EMPTY fallback) lost the selection, and on recovery the
+    // already-shown plain latest fell into the undo-only fallback below —
+    // setShownId(null) — so the banner never reselected it and no timer
+    // ever re-armed.
+    if (toastsReadFailedRef.current || toastsRaw === EMPTY_TOASTS) {
+      bannerUnreadableRef.current = true;
+      return;
+    }
+    const recovering = bannerUnreadableRef.current;
+    bannerUnreadableRef.current = false;
     if (!latest) { setShownId(null); return; }
     // Was this latest already shown BEFORE this list arrived? Captured
     // BEFORE the batch marking below: a batch (or a pre-present list) of
@@ -1364,7 +1423,13 @@ export const StatusBanner: React.FC = () => {
       setShownId(latest.id);
     } else if (shownId === null || !toasts.some((t) => t.id === shownId)) {
       const undo = [...toasts].reverse().find((t) => t.undo);
-      setShownId(undo ? undo.id : null);
+      // On RECOVERY from an unreadable stretch the latest plain toast is
+      // reselected (it is the toast that was on screen when the getter
+      // failed, not a superseded predecessor resurrecting): without this
+      // the undo-only fallback left shownId null and no timer re-armed.
+      // Outside recovery the undo-only fallback stands (a dismissed
+      // successor's plain predecessor must not resurrect).
+      setShownId(undo ? undo.id : recovering ? latest.id : null);
     }
   }, [toasts, latest, shownId]);
   const shown = shownId !== null ? (toasts.find((t) => t.id === shownId) ?? null) : null;

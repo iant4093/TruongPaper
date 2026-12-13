@@ -217,7 +217,14 @@ pub fn serve(
     // front of the NUL still gets the built-in page; any other NUL-bearing path is
     // refused outright rather than handed to a truncating layer.
     let decoded_twice = percent_decode(&decoded_path);
-    let up_to_nul = decoded_twice.split('\0').next().unwrap_or("");
+    // A third decode level too: the reserved-name predicate below
+    // decodes its input again, so a *triple*-encoded NUL
+    // (`%252500` → `%2500` → `%00` literal here) becomes a real NUL for
+    // the predicate and for any layer decoding after us. Judging only
+    // the twice-decoded string let it through as a literal `%00` while
+    // the predicate/layers saw the truncation.
+    let decoded_thrice = percent_decode(&decoded_twice);
+    let up_to_nul = decoded_thrice.split('\0').next().unwrap_or("");
     // Mirror the renderer's Unicode folding locally as well: a dotless `ı` folds to
     // `i` the way case-insensitive filesystems compare it, so it must not slip a
     // differently-spelled reserved name past this check even if the predicate's own
@@ -226,7 +233,14 @@ pub fn serve(
     if truongpaper_renderer::is_reserved_video_host_path(&folded) {
         return serve_video_host_builtin(&request);
     }
-    if decoded_twice.contains('\0') {
+    // NUL at *every* decode level is refused: a real NUL in any of
+    // once/twice/thrice-decoded strings, or a still-literal `%00` in
+    // any of them (the next decode by the predicate or a downstream
+    // layer yields the real NUL — quadruple-encoded inputs included).
+    let has_nul_at_any_level = [&decoded_path, &decoded_twice, &decoded_thrice]
+        .iter()
+        .any(|level| level.contains('\0') || level.contains("%00"));
+    if has_nul_at_any_level {
         return plain_response(StatusCode::BAD_REQUEST, b"Bad Request", include_body);
     }
     // No `Access-Control-Allow-Origin: *` here (the platform handler only echoes our own
@@ -349,6 +363,7 @@ mod tests {
             "__video_host__%2ehtml",
             "__video_host__.html%00.png",
             "__video_host__.html%2500.png",
+            "__video_host__.html%252500.png",
             "__v\u{0131}deo_host__.html",
         ] {
             let res = serve(Some(&host), "main", req(encoded, None));
@@ -361,6 +376,13 @@ mod tests {
         // A NUL inside any other path is refused, never truncated into a loose file.
         let res = serve(Some(&host), "main", req("clip.mp4%00.png", None));
         assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        // Doubly- and triply-encoded NULs are refused at every decode
+        // level too (the predicate/platform decode beyond our twice
+        // check would otherwise see the real NUL).
+        for encoded in ["clip.mp4%2500.png", "clip.mp4%252500.png"] {
+            let res = serve(Some(&host), "main", req(encoded, None));
+            assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{encoded}");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

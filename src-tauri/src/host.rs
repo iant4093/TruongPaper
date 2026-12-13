@@ -259,8 +259,12 @@ pub(crate) fn scene_content_revision(roots: &[PathBuf]) -> std::io::Result<u64> 
                             continue;
                         }
                     };
-                    // Embedded MP4 extraction creates this runtime cache during the first load.
-                    if entry.file_name() != ".cache" {
+                    // Embedded MP4 extraction creates this runtime cache at the
+                    // install root during the first load, so only a root-level
+                    // `.cache` (entries enumerated from the root's own depth-0
+                    // directory) is skipped. A nested `.cache` is scene content
+                    // like any other directory and must be hashed.
+                    if depth != 0 || entry.file_name() != ".cache" {
                         // Bound the pending queue *during* enumeration: a flat
                         // directory with more children than the cap must not push
                         // every child onto `pending` before the pop-side cap check
@@ -1531,7 +1535,12 @@ impl WallpaperHost {
     /// later restore reverted the just-applied update) and matched unrelated
     /// `None`-id pending-photo snapshots instead. A snapshot is matched by
     /// the `wallpaper_id` it installs; an affected monitor with no landed id
-    /// (a `None`-id window) is skipped.
+    /// (a `None`-id window) is skipped — with one exception: a first apply
+    /// still in flight (`active` still `None`, no landed stamp) has no landed
+    /// identity at all, and its pending `wallpaper_id` is the identity the
+    /// live mutators matched on (`shows_wallpaper_live`), so pending
+    /// first-apply snapshots referencing that id refresh here too instead of
+    /// being skipped and leaving stale predecessor snapshots behind.
     ///
     /// `update_adjustments` selects which fields moved: the adjustments mutator
     /// sets both `adjustments` and `uniforms`; the uniforms mutator sets only
@@ -1551,9 +1560,19 @@ impl WallpaperHost {
             // wallpaper (or `None` for a pending photo) while the landed
             // runtime is still the live one. No landed id (`None`-id
             // window): skip — matching on `None` refreshed unrelated
-            // pending-photo snapshots.
-            let Some(landed_id) = pre.runtime_wallpaper_id.clone() else {
-                continue;
+            // pending-photo snapshots. The one no-stamp case that still
+            // refreshes is a first apply in flight (`active` `None`): there
+            // is no landed runtime to key on, so the pending
+            // `wallpaper_id` the live mutators matched on is the reference
+            // (guarded by `active` `None`, so a pending overwrite of a
+            // landed photo — stamp `None`, `active` Photo — still skips).
+            let landed_id = match &pre.runtime_wallpaper_id {
+                Some(landed) => landed.clone(),
+                None if matches!(pre.active, ActiveRuntime::None) => match &pre.wallpaper_id {
+                    Some(pending) => pending.clone(),
+                    None => continue,
+                },
+                None => continue,
             };
             // Every snapshot referencing the updated wallpaper, on *any*
             // source — not only entries keyed by an affected (still-showing)
@@ -2455,14 +2474,18 @@ impl WallpaperHost {
 
     /// Monitors currently showing `wallpaper_id`.
     pub fn monitors_showing(&self, wallpaper_id: &str) -> Vec<(String, MonitorRuntime)> {
-        // Key on the landed stamp, not the pending `wallpaper_id`: a paired
-        // `set_source` overwrites `wallpaper_id` before its runtime lands, so
-        // during that window the monitor still shows the old runtime (and
-        // must be enumerated for it — forwarding / delete-switch otherwise
-        // skip the live old scene and misreport the incoming one as shown).
+        // `shows_wallpaper_live` semantics (landed stamp, with the
+        // first-apply exception): a paired `set_source` overwrites
+        // `wallpaper_id` before its runtime lands, so during that window the
+        // monitor still shows the old runtime (and must be enumerated for
+        // it — forwarding / delete-switch otherwise skip the live old scene
+        // and misreport the incoming one as shown). A first apply still in
+        // flight (`active` `None`, pending id set, no stamp yet) has no
+        // landed identity, so the pending id counts as showing — keying on
+        // the stamp alone missed exactly those monitors.
         self.monitors_snapshot()
             .into_iter()
-            .filter(|(_, rt)| rt.runtime_wallpaper_id.as_deref() == Some(wallpaper_id))
+            .filter(|(_, rt)| rt.shows_wallpaper_live(wallpaper_id))
             .collect()
     }
 
@@ -4154,6 +4177,14 @@ mod tests {
         assert_ne!(updated, revision());
         std::fs::remove_file(dir.join("texture.tex")).unwrap();
         assert_eq!(updated, revision());
+        // Only the root-level extraction cache is skipped: a nested
+        // `.cache` is scene content and its edits must bump the revision.
+        std::fs::create_dir_all(dir.join("sub/.cache")).unwrap();
+        std::fs::write(dir.join("sub/.cache/clip.mp4"), b"nested").unwrap();
+        let nested = revision();
+        assert_ne!(updated, nested, "a nested .cache is hashed, not skipped");
+        std::fs::write(dir.join("sub/.cache/clip.mp4"), b"nested-changed").unwrap();
+        assert_ne!(nested, revision());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -5210,6 +5241,129 @@ mod tests {
         assert_eq!(rt.uniforms.zoom, 1.5);
         assert_eq!(host.monitors_showing("w").len(), 1);
         assert!(host.monitors_showing("x").is_empty());
+    }
+
+    #[test]
+    fn monitors_showing_counts_a_first_apply_still_in_flight() {
+        let host = WallpaperHost::new();
+        // First apply in flight: `set_source` landed the pending id, no
+        // runtime has landed yet (`active` `None`, no stamp). The pending
+        // id must count as showing.
+        host.set_source(
+            "A",
+            WallpaperSource::Workshop {
+                wallpaper_id: "w".into(),
+            },
+            Some("w".into()),
+            CompositorUniforms::default(),
+        );
+        assert_eq!(host.monitors_showing("w").len(), 1);
+        assert!(host.monitors_showing("x").is_empty());
+        // Once a runtime lands and a paired `set_source` for "x" overwrites
+        // the pending id, the monitor shows the landed "w" again, not "x".
+        host.set_runtime("A", scene(), UniversalAdjustments::default(), false);
+        host.set_source(
+            "A",
+            WallpaperSource::Workshop {
+                wallpaper_id: "x".into(),
+            },
+            Some("x".into()),
+            CompositorUniforms::default(),
+        );
+        assert_eq!(host.monitors_showing("w").len(), 1);
+        assert!(host.monitors_showing("x").is_empty());
+    }
+
+    #[test]
+    fn uniform_update_refreshes_first_apply_pending_stash_snapshots() {
+        // A first apply still in flight has no landed stamp, so the chain
+        // refresh used to skip its affected entry entirely and leave
+        // predecessor snapshots stale. Pending snapshots referencing the
+        // pending id must refresh like landed ones.
+        let host = WallpaperHost::new();
+        host.set_source(
+            "A",
+            WallpaperSource::Workshop {
+                wallpaper_id: "w".into(),
+            },
+            Some("w".into()),
+            CompositorUniforms::default(),
+        );
+        let pre = SpanSourceSnapshot::of(&host.monitor("A").unwrap());
+        assert_eq!(pre.runtime_wallpaper_id, None);
+        let mut written = pre.clone();
+        written.uniforms.zoom = 9.0;
+        let mut previous = pre.clone();
+        previous.uniforms.zoom = 8.0;
+        let mut other_written = pre.clone();
+        other_written.wallpaper_id = Some("other".to_string());
+        other_written.uniforms.zoom = 9.0;
+        {
+            let mut stash = host.clobbered_span_source.lock();
+            stash.insert(
+                ("A".to_string(), "T1".to_string()),
+                ClobberedSpanSource {
+                    previous: Some(previous.clone()),
+                    written: written.clone(),
+                    paired_uniforms: Some(written.uniforms),
+                    landed: false,
+                    seq: 2,
+                },
+            );
+            stash.insert(
+                ("A".to_string(), "T2".to_string()),
+                ClobberedSpanSource {
+                    previous: Some(previous),
+                    written: written.clone(),
+                    paired_uniforms: None,
+                    landed: true,
+                    seq: 1,
+                },
+            );
+            stash.insert(
+                ("A".to_string(), "T3".to_string()),
+                ClobberedSpanSource {
+                    previous: None,
+                    written: other_written,
+                    paired_uniforms: None,
+                    landed: false,
+                    seq: 3,
+                },
+            );
+        }
+        let u = CompositorUniforms {
+            zoom: 2.0,
+            ..Default::default()
+        };
+        host.update_uniforms_for_wallpaper("w", u);
+        let stash = host.clobbered_span_source.lock();
+        for target in ["T1", "T2"] {
+            let entry = &stash[&("A".to_string(), target.to_string())];
+            assert_eq!(
+                entry.written.uniforms.zoom, 2.0,
+                "first-apply pending entry {target} written must take the live uniform update"
+            );
+            assert_eq!(
+                entry.previous.as_ref().unwrap().uniforms.zoom,
+                2.0,
+                "first-apply pending entry {target} previous must take the live uniform update"
+            );
+        }
+        assert_eq!(
+            stash[&("A".to_string(), "T1".to_string())]
+                .paired_uniforms
+                .map(|u| u.zoom),
+            Some(2.0),
+            "a same-wallpaper paired write takes the update too"
+        );
+        assert_eq!(
+            stash[&("A".to_string(), "T3".to_string())]
+                .written
+                .uniforms
+                .zoom,
+            9.0,
+            "a different wallpaper's snapshot keeps its own fields"
+        );
     }
 
     #[test]

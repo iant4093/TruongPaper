@@ -12,14 +12,18 @@ function showBootError(error: unknown): void {
   const box = document.createElement('div');
   box.setAttribute('role', 'alert');
   box.style.cssText =
-    'max-width:480px;margin:12vh auto;padding:24px;font-family:system-ui,sans-serif;text-align:center';
+    'max-width:480px;margin:12vh auto;padding:24px;font-family:system-ui,sans-serif;text-align:center;background-color:#111827;color:#f9fafb;border-radius:8px';
   const title = document.createElement('h1');
   title.style.fontSize = '20px';
+  title.style.color = '#f9fafb';
   title.textContent = 'TruongPaper could not start';
   const body = document.createElement('p');
+  body.style.color = '#f9fafb';
   body.textContent = `Something went wrong while starting: ${message}`;
   const button = document.createElement('button');
   button.type = 'button';
+  button.style.cssText =
+    'background-color:#f9fafb;color:#111827;border:0;border-radius:4px;padding:8px 16px;font-family:system-ui,sans-serif;cursor:pointer';
   button.textContent = 'Reload TruongPaper';
   button.addEventListener('click', () => window.location.reload());
   box.append(title, body, button);

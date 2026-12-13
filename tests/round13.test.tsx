@@ -52,6 +52,16 @@ describe('useModalFocus', () => {
     (document.activeElement as HTMLElement).blur();
     expect(fireEvent.keyDown(document, { key: 'Tab' })).toBe(false);
     expect(document.activeElement).toBe(middle);
+    // Round-37 #16 — REVERSE pull-in: Shift+Tab dropped to <body> with the
+    // first AND last controls disabled must claim the key and land on the
+    // only enabled control (middle), skipping the disabled LAST button a
+    // direction-aware reverse pull-in would otherwise target. A
+    // direction-blind or disabled-blind reverse pull-in lands on <body>
+    // (disabled last.focus() no-ops) or leaks the Tab.
+    (document.activeElement as HTMLElement).blur();
+    expect(document.activeElement).toBe(document.body);
+    expect(fireEvent.keyDown(document, { key: 'Tab', shiftKey: true })).toBe(false);
+    expect(document.activeElement).toBe(middle);
   });
 
   it('pulls focus back in when it was dropped to the body (Tab → first, Shift+Tab → last: direction-aware)', () => {
@@ -75,6 +85,12 @@ describe('useModalFocus', () => {
     const view = render(<><Dialog onClose={onClose} /><FeedbackHost /></>);
     let answer: Promise<boolean> | undefined;
     act(() => { answer = confirmAction('Sure?', 'Yes'); });
+    // Round-37 #17 precondition: the confirm itself holds focus (on its
+    // Cancel button — the safe default) BEFORE Escape. Without this pin
+    // the Escape leg below could pass while focus actually sat in the
+    // modal underneath (the modal's own Escape handler would then be the
+    // thing closing the confirm layer, not the confirm's).
+    expect(document.activeElement).toBe(view.getByRole('button', { name: 'Cancel' }));
     fireEvent.keyDown(document, { key: 'Escape' });
     await expect(answer).resolves.toBe(false);
     expect(onClose).not.toHaveBeenCalled();
@@ -120,9 +136,33 @@ describe('useModalFocus', () => {
 describe('store', () => {
   it('rolls the optimistic setting back when the write and the re-read both fail', async () => {
     useAppStore.setState({ settings: { fpsCap: 30 } as never });
-    invokeMock.mockImplementation(async (cmd: string) => { if (String(cmd).startsWith('settings_')) throw new Error('down'); return null; });
-    await expect(useAppStore.getState().updateSettings({ fpsCap: 99 } as never)).rejects.toThrow('down');
+    // Round-37 #18: gate the UPDATE so the optimistic publish is observable
+    // mid-flight (before any backend settle), and pin the exact invoke
+    // sequence — update first (with the patch), then ONE rollback re-read.
+    let rejectUpdate!: (err: Error) => void;
+    const updateGate = new Promise<unknown>((_resolve, reject) => { rejectUpdate = reject; });
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'settings_update') return updateGate;
+      if (cmd === 'settings_get') throw new Error('down');
+      return null;
+    });
+    const write = useAppStore.getState().updateSettings({ fpsCap: 99 } as never);
+    const writeAssert = expect(write).rejects.toThrow('down');
+    await vi.waitFor(() => expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'settings_update')).toBe(true));
+    // Optimistic publish: the new value is visible BEFORE the backend
+    // settles (only the update invoke has fired — no verify read yet)…
+    expect(useAppStore.getState().settings).toMatchObject({ fpsCap: 99 });
+    expect(invokeMock.mock.calls).toEqual([
+      ['settings_update', { settings: { fpsCap: 99 } }],
+    ]);
+    // …the write + re-read both fail → rollback to the pre-write value.
+    rejectUpdate(new Error('down'));
+    await writeAssert;
     expect(useAppStore.getState().settings).toMatchObject({ fpsCap: 30 });
+    expect(invokeMock.mock.calls).toEqual([
+      ['settings_update', { settings: { fpsCap: 99 } }],
+      ['settings_get', undefined],
+    ]);
   });
 
   it('cancelWorkshopDownload reports whether a download was found', async () => {

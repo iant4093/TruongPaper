@@ -579,10 +579,16 @@ fn look_at_rh_sane_dir(eye: Vec3, center: Vec3, up: Vec3, forward_dir: Option<Ve
             d.clamp(f32::MIN as f64, f32::MAX as f64) as f32
         }
     };
+    // glam's `look_at_rh` column assembly: the view rotation's ROWS are
+    // right / true_up / -forward, so column j holds the j-th component of
+    // each basis vector. (Basis vectors as columns transposes the
+    // rotation — invisible for axis-aligned cameras, wrong for angled
+    // ones: the eye no longer mapped to the origin and forward did not
+    // map to -Z.)
     Mat4::from_cols(
-        Vec4::new(right.x, right.y, right.z, 0.0),
-        Vec4::new(true_up.x, true_up.y, true_up.z, 0.0),
-        Vec4::new(-forward.x, -forward.y, -forward.z, 0.0),
+        Vec4::new(right.x, true_up.x, -forward.x, 0.0),
+        Vec4::new(right.y, true_up.y, -forward.y, 0.0),
+        Vec4::new(right.z, true_up.z, -forward.z, 0.0),
         Vec4::new(-dot_eye(right), -dot_eye(true_up), dot_eye(forward), 1.0),
     )
 }
@@ -1248,8 +1254,8 @@ fn build_object_bounds(
 ) -> (Option<UserBoundValue<String>>, Option<UserBoundValue<i32>>) {
     match raw.get(&i) {
         Some((p, c)) => (
-            raw_bound::<String>(p.as_ref(), value_to_string, props),
-            raw_bound::<i32>(c.as_ref(), value_to_i32, props),
+            raw_bound::<String>(p.as_ref(), value_to_string, props, String::new()),
+            raw_bound::<i32>(c.as_ref(), value_to_i32, props, 0),
         ),
         None => (None, None),
     }
@@ -1296,6 +1302,7 @@ fn raw_bound<T>(
     v: Option<&Value>,
     conv: fn(&Value) -> Option<T>,
     props: &UserPropertyMap,
+    fallback: T,
 ) -> Option<UserBoundValue<T>>
 where
     T: Clone,
@@ -1305,6 +1312,7 @@ where
         conv: fn(&Value) -> Option<T>,
         depth: usize,
         props: &UserPropertyMap,
+        fallback: &T,
     ) -> Option<UserBoundValue<T>>
     where
         T: Clone,
@@ -1315,8 +1323,15 @@ where
         if let Some(plain) = conv(v) {
             return Some(UserBoundValue::Plain(plain));
         }
-        let inner = v.get("value")?;
-        let inner_bound = raw_bound_depth(inner, conv, depth + 1, props);
+        // No `value` key (user-only binding) or an unconvertible one must
+        // not drop the binding when a `user` spec is present: the user
+        // spec is read below first, and a user-carrying binding is
+        // retained with the caller's fallback default (live property
+        // wins at resolve time). `None` is returned only when there is
+        // no user spec and no convertible inner value.
+        let inner_opt = v.get("value");
+        let inner_bound =
+            inner_opt.and_then(|inner| raw_bound_depth(inner, conv, depth + 1, props, fallback));
         // Unwrap a sole-`value`-wrapped user spec first (`{"user":
         // {"value": "x"}}`, `{"user": {"value": {"name": …, "condition":
         // …}}}`): both spellings carry the same spec as their bare forms
@@ -1428,12 +1443,16 @@ where
         // the old raw `props.get` + plain converter ignored all three
         // and collapsed to the inner default. Any non-convertible
         // resolution carries the inner authored default.
+        // No convertible inner value (user-only binding, or a `value`
+        // the converter rejects): retain the binding with the caller's
+        // fallback default; a live user property still wins over it at
+        // resolve time through the bound resolver.
         let inner_default = match &inner_bound {
             Some(b) => b.default_value().clone(),
-            None => return None,
+            None => fallback.clone(),
         };
         let inner_serde: Option<serde_json::Value> =
-            serde_json::from_str(&inner.to_json_string()).ok();
+            inner_opt.and_then(|inner| serde_json::from_str(&inner.to_json_string()).ok());
         let value = inner_serde
             .and_then(|raw| {
                 resolve_bound_with(&raw, props, |sv| {
@@ -1450,7 +1469,7 @@ where
         })
     }
     let v = v?;
-    raw_bound_depth(v, conv, 0, props)
+    raw_bound_depth(v, conv, 0, props, &fallback)
 }
 
 fn opt_bool(b: &Option<UserBoundValue<bool>>, props: &UserPropertyMap, default: bool) -> bool {
@@ -1997,11 +2016,26 @@ impl SceneGraph {
             }
         };
 
-        let shake = raw_bound(raw.get("camerashake"), value_to_bool, props);
-        let shake_amp = raw_bound(raw.get("camerashakeamplitude"), value_to_f32, props);
-        let shake_rough = raw_bound(raw.get("camerashakeroughness"), value_to_f32, props);
-        let shake_speed = raw_bound(raw.get("camerashakespeed"), value_to_f32, props);
-        let zoom = raw_bound(raw.get("zoom"), value_to_f32, props);
+        let shake = raw_bound(raw.get("camerashake"), value_to_bool, props, false);
+        let shake_amp = raw_bound(
+            raw.get("camerashakeamplitude"),
+            value_to_f32,
+            props,
+            DEFAULT_SHAKE_AMPLITUDE,
+        );
+        let shake_rough = raw_bound(
+            raw.get("camerashakeroughness"),
+            value_to_f32,
+            props,
+            DEFAULT_SHAKE_ROUGHNESS,
+        );
+        let shake_speed = raw_bound(
+            raw.get("camerashakespeed"),
+            value_to_f32,
+            props,
+            DEFAULT_SHAKE_SPEED,
+        );
+        let zoom = raw_bound(raw.get("zoom"), value_to_f32, props, 1.0);
 
         let zoom = opt_f32(&zoom, props, 1.0);
         self.camera = CameraRuntime {
@@ -2035,6 +2069,7 @@ impl SceneGraph {
             raw.get("clearenabled").or_else(|| raw.get("clearEnabled")),
             value_to_bool,
             props,
+            general.clearenabled.unwrap_or(true),
         ) {
             Some(bound) => resolve_bound_bool(&bound, props),
             None => general.clearenabled.unwrap_or(true),
@@ -3875,11 +3910,33 @@ fn collect_raw_bound_user_names(v: &Value, keys: &mut HashSet<String>, depth: us
                     // otherwise never bumped the render epoch.
                     if let Some(name) = condition_name_string(val) {
                         keys.insert(name);
-                    } else if let Value::Object(user_entries) = val {
-                        for (uk, uv) in user_entries {
-                            if uk == "name" {
-                                if let Some(name) = condition_name_string(uv) {
-                                    keys.insert(name);
+                    } else if let Value::Object(_) = val {
+                        // Conditional spec, possibly sole-`value`-wrapped
+                        // (`{"user": {"value": {"name": …, …}}}`): unwrap
+                        // repeated all-`value` wrappers first, then read
+                        // the conditional's `name` (itself in any
+                        // `condition_name_string` form).
+                        let mut unwrapped = val;
+                        loop {
+                            match unwrapped {
+                                Value::Object(wrap_entries)
+                                    if !wrap_entries.is_empty()
+                                        && wrap_entries.iter().all(|(k, _)| k == "value") =>
+                                {
+                                    match wrap_entries.last() {
+                                        Some((_, inner)) => unwrapped = inner,
+                                        None => break,
+                                    }
+                                }
+                                _ => break,
+                            }
+                        }
+                        if let Value::Object(user_entries) = unwrapped {
+                            for (uk, uv) in user_entries {
+                                if uk == "name" {
+                                    if let Some(name) = condition_name_string(uv) {
+                                        keys.insert(name);
+                                    }
                                 }
                             }
                         }
@@ -3992,6 +4049,53 @@ mod round2_tests {
     }
 
     #[test]
+    fn round37_angled_look_at_maps_eye_to_origin_and_forward_to_neg_z() {
+        // Angled camera (the axis-aligned case cannot distinguish the
+        // transposed column assembly): view(eye) == origin and the view
+        // direction maps to -Z, matching glam's `look_at_rh`.
+        let eye = Vec3::new(5.0, 3.0, 5.0);
+        let center = Vec3::new(1.0, 0.5, -2.0);
+        let view = look_at_rh_sane(eye, center, Vec3::Y);
+        let eye_view = view.transform_point3(eye);
+        assert!(eye_view.length() < 1e-4, "eye maps to origin: {eye_view:?}");
+        let forward = (center - eye).normalize();
+        let fwd_view = view.transform_vector3(forward);
+        assert!(
+            (fwd_view - Vec3::NEG_Z).length() < 1e-4,
+            "forward maps to -Z: {fwd_view:?}"
+        );
+        // Cross-check against glam on the same angled triple.
+        let glam_view = Mat4::look_at_rh(eye, center, Vec3::Y);
+        let delta = view.to_cols_array();
+        let glam_delta = glam_view.to_cols_array();
+        for (a, b) in delta.iter().zip(glam_delta.iter()) {
+            assert!((a - b).abs() < 1e-5, "columns differ: {a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn round37_user_only_binding_is_retained_with_caller_fallback() {
+        // No `value` key at all: the binding must survive with the
+        // caller's fallback default, and a live property wins over it.
+        let v = Value::parse(r#"{"user":"zoomprop"}"#).unwrap();
+        let bound = raw_bound(Some(&v), value_to_f32, &UserPropertyMap::new(), 1.0);
+        assert!(bound.is_some(), "user-only binding retained");
+        assert_eq!(opt_f32(&bound, &UserPropertyMap::new(), 9.0), 1.0);
+        let mut props = UserPropertyMap::new();
+        props.insert("zoomprop".into(), serde_json::json!(2.5));
+        assert_eq!(opt_f32(&bound, &props, 9.0), 2.5);
+        // Unconvertible authored `value` likewise retains the binding.
+        let v = Value::parse(r#"{"user":"zoomprop","value":"junk"}"#).unwrap();
+        let bound = raw_bound(Some(&v), value_to_f32, &props, 1.0);
+        assert!(bound.is_some(), "unconvertible-value binding retained");
+        assert_eq!(opt_f32(&bound, &props, 9.0), 2.5);
+        assert_eq!(opt_f32(&bound, &UserPropertyMap::new(), 9.0), 1.0);
+        // No user spec and no convertible value: still `None`.
+        let v = Value::parse(r#"{"value":"junk"}"#).unwrap();
+        assert!(raw_bound(Some(&v), value_to_f32, &props, 1.0).is_none());
+    }
+
+    #[test]
     fn round18_raw_number_carries_authored_default_through_nesting() {
         // Nested binding whose outer live property is wrong-typed
         // (Bool): the inner binding's default (33) must survive,
@@ -4018,7 +4122,7 @@ mod round2_tests {
         // authored default (2.5) is carried as the outer default
         // instead of dropping the field to the hard-coded 1.0.
         let v = Value::parse(r#"{"user":"zprop","value":{"user":"inner","value":2.5}}"#).unwrap();
-        let bound = raw_bound(Some(&v), value_to_f32, &UserPropertyMap::new());
+        let bound = raw_bound(Some(&v), value_to_f32, &UserPropertyMap::new(), 0.0);
         assert!(bound.is_some(), "nested bound must not drop to None");
         let props = UserPropertyMap::new();
         assert_eq!(opt_f32(&bound, &props, 1.0), 2.5);
@@ -4028,12 +4132,12 @@ mod round2_tests {
         assert_eq!(opt_f32(&bound, &props, 1.0), 3.0);
         // User-less wrapper passes the inner binding through intact.
         let v = Value::parse(r#"{"value":{"user":"inner","value":4.5}}"#).unwrap();
-        let bound = raw_bound(Some(&v), value_to_f32, &UserPropertyMap::new());
+        let bound = raw_bound(Some(&v), value_to_f32, &UserPropertyMap::new(), 0.0);
         let props = UserPropertyMap::new();
         assert_eq!(opt_f32(&bound, &props, 1.0), 4.5);
         // Nested bool (shake/clearEnabled shape) carries its default.
         let v = Value::parse(r#"{"user":"sprop","value":{"user":"inner","value":true}}"#).unwrap();
-        let bound = raw_bound(Some(&v), value_to_bool, &UserPropertyMap::new());
+        let bound = raw_bound(Some(&v), value_to_bool, &UserPropertyMap::new(), false);
         assert!(opt_bool(&bound, &UserPropertyMap::new(), false));
         // (37) The inner binding resolves against user values at build
         // time: a live inner property becomes the outer default when
@@ -4042,18 +4146,18 @@ mod round2_tests {
         let v = Value::parse(r#"{"user":"zprop","value":{"user":"inner","value":2.5}}"#).unwrap();
         let mut props = UserPropertyMap::new();
         props.insert("inner".into(), serde_json::json!(7.0));
-        let bound = raw_bound(Some(&v), value_to_f32, &props);
+        let bound = raw_bound(Some(&v), value_to_f32, &props, 0.0);
         assert_eq!(opt_f32(&bound, &props, 1.0), 7.0);
         let mut props = UserPropertyMap::new();
         props.insert("inner".into(), serde_json::json!("junk"));
-        let bound = raw_bound(Some(&v), value_to_f32, &props);
+        let bound = raw_bound(Some(&v), value_to_f32, &props, 0.0);
         assert_eq!(opt_f32(&bound, &props, 1.0), 2.5);
         // Plain and single-level shapes are unchanged.
         let v = Value::parse(r#"{"user":"z","value":9.0}"#).unwrap();
-        let bound = raw_bound(Some(&v), value_to_f32, &UserPropertyMap::new());
+        let bound = raw_bound(Some(&v), value_to_f32, &UserPropertyMap::new(), 0.0);
         assert_eq!(opt_f32(&bound, &UserPropertyMap::new(), 1.0), 9.0);
         let v = Value::parse("7.0").unwrap();
-        let bound = raw_bound(Some(&v), value_to_f32, &UserPropertyMap::new());
+        let bound = raw_bound(Some(&v), value_to_f32, &UserPropertyMap::new(), 0.0);
         assert_eq!(opt_f32(&bound, &UserPropertyMap::new(), 1.0), 7.0);
     }
 
@@ -4067,13 +4171,13 @@ mod round2_tests {
             "inner".into(),
             serde_json::json!({"value": 8.0, "type": "slider"}),
         );
-        let bound = raw_bound(Some(&v), value_to_f32, &props);
+        let bound = raw_bound(Some(&v), value_to_f32, &props, 0.0);
         assert_eq!(opt_f32(&bound, &props, 1.0), 8.0);
         // Nested bool with a live `"true"` string coerces (typed resolver).
         let v = Value::parse(r#"{"user":"sprop","value":{"user":"inner","value":false}}"#).unwrap();
         let mut props = UserPropertyMap::new();
         props.insert("inner".into(), serde_json::json!("true"));
-        let bound = raw_bound(Some(&v), value_to_bool, &props);
+        let bound = raw_bound(Some(&v), value_to_bool, &props, false);
         assert!(opt_bool(&bound, &props, false));
         // Conditional inner binding evaluates its condition.
         let v = Value::parse(
@@ -4082,7 +4186,7 @@ mod round2_tests {
         .unwrap();
         let mut props = UserPropertyMap::new();
         props.insert("mode".into(), serde_json::json!(2));
-        let bound = raw_bound(Some(&v), value_to_bool, &props);
+        let bound = raw_bound(Some(&v), value_to_bool, &props, false);
         assert!(opt_bool(&bound, &props, false));
         // (46) Fractional i32 rejects instead of truncating.
         assert_eq!(value_to_i32(&Value::parse("1.9").unwrap()), None);
@@ -4176,7 +4280,7 @@ mod round2_tests {
                 format!(r#"{{"user":{{"name":"mode","condition":{cond_json}}},"value":"x"}}"#);
             let v = Value::parse(&src).unwrap();
             let props = UserPropertyMap::new();
-            let bound = raw_bound(Some(&v), value_to_string, &props).unwrap();
+            let bound = raw_bound(Some(&v), value_to_string, &props, String::new()).unwrap();
             match bound {
                 UserBoundValue::Bound {
                     user: Some(UserConditionSpec::Conditional { condition, .. }),
@@ -4261,7 +4365,13 @@ mod round2_tests {
             let src =
                 format!(r#"{{"user":{{"name":"mode","condition":{cond_json}}},"value":true}}"#);
             let props = UserPropertyMap::new();
-            let raw = raw_bound(Some(&Value::parse(&src).unwrap()), value_to_bool, &props).unwrap();
+            let raw = raw_bound(
+                Some(&Value::parse(&src).unwrap()),
+                value_to_bool,
+                &props,
+                false,
+            )
+            .unwrap();
             let schema: UserBoundValue<bool> = serde_json::from_str(&src).unwrap();
             assert_eq!(
                 condition_of(&raw),
@@ -4272,7 +4382,8 @@ mod round2_tests {
                 let mut p = UserPropertyMap::new();
                 p.insert("mode".into(), serde_json::json!(mode));
                 let raw_bound =
-                    raw_bound(Some(&Value::parse(&src).unwrap()), value_to_bool, &p).unwrap();
+                    raw_bound(Some(&Value::parse(&src).unwrap()), value_to_bool, &p, false)
+                        .unwrap();
                 assert_eq!(
                     resolve_bound_bool(&raw_bound, &p),
                     resolve_bound_bool(&schema, &p),

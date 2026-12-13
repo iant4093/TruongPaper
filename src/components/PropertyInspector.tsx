@@ -739,6 +739,16 @@ export function evaluatePropertyCondition(
     steps += Math.max(1, Math.ceil((Number.isFinite(inputLength) && inputLength > 0 ? inputLength : 0) / 1024));
     return steps <= MAX_STEPS;
   };
+  // Per-evaluation memo for the RAW Number() conversions in numArg below
+  // (startsWith/endsWith/indexOf/includes 2nd argument, split limit): a
+  // megabyte numeric-string operand reparsed hundreds of times by the
+  // paren backtracking rescanned Number() uncharged under MAX_STEPS and
+  // froze render. Keyed by the operand string itself (bounded ring, like
+  // the other per-evaluation string caches), charged length-scaled on
+  // each miss via chargeScan — the R34 string-scan path. RAW Number()
+  // semantics are preserved (NOT conditionNumber's bool normalization:
+  // Number('true') is NaN, which the native methods then treat per JS).
+  const numArgStringCache = new Map<string, number>();
   const arrayJoinLength = (arr: readonly unknown[], sepLen = 1): number =>
     arr.reduce<number>((sum, v) => sum + String(v).length, 0) + sepLen * Math.max(0, arr.length - 1);
   // Replacement chars actually examined by the last expandReplaceLength
@@ -881,7 +891,35 @@ export function evaluatePropertyCondition(
       // coerces to "undefined"/"null" (String(undefined)), NOT to ''. A
       // missing argument altogether (startsWith()) likewise passes undefined.
       const jsArg = (i: number): string => String(args[i]);
-      const numArg = (i: number): number | undefined => (i >= args.length || args[i] === undefined ? undefined : Number(args[i]));
+      // Charged + memoized raw Number() for the numeric-position argument:
+      // PARSE_FAILURE when the length-scaled scan charge exhausts the step
+      // budget (callers fail open) instead of rescanning for free.
+      const numArg = (i: number): number | undefined | typeof PARSE_FAILURE => {
+        if (i >= args.length || args[i] === undefined) return undefined;
+        const arg = args[i];
+        if (typeof arg === 'number') return arg;
+        if (typeof arg === 'boolean') return Number(arg);
+        if (typeof arg === 'string') {
+          const hit = numArgStringCache.get(arg);
+          if (hit !== undefined || numArgStringCache.has(arg)) return hit as number;
+          if (!chargeScan(arg.length)) return PARSE_FAILURE;
+          const numeric = Number(arg);
+          setBoundedStringCache(numArgStringCache, arg, numeric);
+          return numeric;
+        }
+        if (Array.isArray(arg)) {
+          // Number(array) is Number(array.join(',')): memoize/charge by the
+          // joined operand string, exactly like the scalar string case.
+          const joined = arg.join(',');
+          const hit = numArgStringCache.get(joined);
+          if (hit !== undefined || numArgStringCache.has(joined)) return hit as number;
+          if (!chargeScan(joined.length)) return PARSE_FAILURE;
+          const numeric = Number(joined);
+          setBoundedStringCache(numArgStringCache, joined, numeric);
+          return numeric;
+        }
+        return Number(arg);
+      };
       if (member === 'join') {
         if (!Array.isArray(value)) return PARSE_FAILURE;
         const sep = args[0] === undefined ? ',' : jsArg(0);
@@ -891,9 +929,11 @@ export function evaluatePropertyCondition(
       }
       if (Array.isArray(value) && (member === 'indexOf' || member === 'includes')) {
         if (!chargeScan(value.length)) return PARSE_FAILURE;
+        const fromIndex = numArg(1);
+        if (fromIndex === PARSE_FAILURE) return PARSE_FAILURE;
         value = member === 'indexOf'
-          ? value.indexOf(args[0] as unknown as string, numArg(1))
-          : value.includes(args[0] as unknown as string, numArg(1));
+          ? value.indexOf(args[0] as unknown as string, fromIndex)
+          : value.includes(args[0] as unknown as string, fromIndex);
         continue;
       }
       // Remaining members are string-only: on an array they do not exist
@@ -907,6 +947,7 @@ export function evaluatePropertyCondition(
       // unbounded. Each charge approximates ~1KB of copying actually done.
       if (member === 'split') {
         const limit = numArg(1);
+        if (limit === PARSE_FAILURE) return PARSE_FAILURE;
         const estParts = limit !== undefined && Number.isFinite(limit) && limit >= 0
           ? Math.min(Math.floor(limit), haystack.length + 1) : haystack.length + 1;
         if (!chargeProduced(haystack.length + estParts)) return PARSE_FAILURE;
@@ -927,10 +968,12 @@ export function evaluatePropertyCondition(
       // startsWith/endsWith/includes/indexOf produce no string, but the scan
       // reads the whole input: charge it against the step budget.
       if (!chargeScan(haystack.length + jsArg(0).length)) return PARSE_FAILURE;
-      value = member === 'startsWith' ? haystack.startsWith(jsArg(0), numArg(1))
-        : member === 'endsWith' ? haystack.endsWith(jsArg(0), numArg(1))
-          : member === 'indexOf' ? haystack.indexOf(jsArg(0), numArg(1))
-            : haystack.includes(jsArg(0), numArg(1));
+      const position = numArg(1);
+      if (position === PARSE_FAILURE) return PARSE_FAILURE;
+      value = member === 'startsWith' ? haystack.startsWith(jsArg(0), position)
+        : member === 'endsWith' ? haystack.endsWith(jsArg(0), position)
+          : member === 'indexOf' ? haystack.indexOf(jsArg(0), position)
+            : haystack.includes(jsArg(0), position);
     }
     return value;
   };

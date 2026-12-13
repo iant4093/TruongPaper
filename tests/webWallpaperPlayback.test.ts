@@ -188,7 +188,11 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
     // chain and the NodeNS absent-remove legs could not pin the
     // node-probe path (or its arg order).
     getAttributeNodeNS(namespace: string | null, name: string) {
-      const key = String(name).toLowerCase().split(':').pop()!;
+      // Round-37 #21: LOCAL name VERBATIM (no prefix strip) — a prefixed
+      // probe ('xlink:src') MISSES an attribute stored as local 'src',
+      // exactly like get/hasAttributeNS (round-36 #20). Stripping here
+      // made prefixed node probes falsely hit.
+      const key = String(name).toLowerCase();
       const ns = namespace ? String(namespace) : null;
       if (ns !== null) return this.nsAttrNodes.get(`${ns}|${key}`) ?? null;
       return this.attrNodes.get(key) ?? null;
@@ -308,9 +312,14 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
       return this._namedSetItem(attr);
     }
     _namedRemoveItemNS(namespace: string | null, name: string) {
+      // Round-37 #21: LOCAL name VERBATIM in BOTH branches — a prefixed
+      // removal ('xlink:src') misses the stored local 'src' and throws
+      // not-found. The null branch is implemented natively here (own
+      // verbatim key) instead of delegating to _namedRemoveItem, whose
+      // qualified-name strip would falsely hit.
       const ns = namespace ? String(namespace) : null;
+      const key = String(name).toLowerCase();
       if (ns !== null) {
-        const key = String(name).toLowerCase().split(':').pop()!;
         const nsKey = `${ns}|${key}`;
         const node = this.nsAttrNodes.get(nsKey);
         if (!node) throw new Error(`Failed to execute 'removeNamedItemNS' on 'Element': attribute '${key}' is not found`);
@@ -319,7 +328,13 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
         this.nsAttrs.delete(nsKey);
         return node;
       }
-      return this._namedRemoveItem(name);
+      const node = this.attrNodes.get(key) as FakeAttrLike | undefined;
+      if (!node) throw new Error(`Failed to execute 'removeNamedItemNS' on 'Element': attribute '${key}' is not found`);
+      this.attrNodes.delete(key);
+      try { node.ownerElement = null; } catch {}
+      this.attrs.delete(key);
+      if (key === 'src') this.srcLevel = '';
+      return node;
     }
     _namedGetItem(name: string) {
       return this.attrNodes.get(String(name).toLowerCase().split(':').pop()!) ?? null;
@@ -425,7 +440,10 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
       return prevNode ?? null;
     }
     removeAttributeNodeNS(namespace: string | null, localName: string) {
-      const key = String(localName).toLowerCase().split(':').pop()!;
+      // Round-37 #21: LOCAL name VERBATIM — removing 'xlink:src' misses
+      // the stored local 'src' and THROWS (not associated), never a
+      // prefix-stripped hit on 'src'.
+      const key = String(localName).toLowerCase();
       const ns = namespace ? String(namespace) : null;
       if (ns !== null) {
         const nsKey = `${ns}|${key}`;
@@ -866,7 +884,11 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
     // chain and the NodeNS absent-remove legs could not pin the
     // node-probe path (or its arg order).
     getAttributeNodeNS(namespace: string | null, name: string) {
-      const key = String(name).toLowerCase().split(':').pop()!;
+      // Round-37 #21: LOCAL name VERBATIM (no prefix strip) — a prefixed
+      // probe ('xlink:src') MISSES an attribute stored as local 'src',
+      // exactly like get/hasAttributeNS (round-36 #20). Stripping here
+      // made prefixed node probes falsely hit.
+      const key = String(name).toLowerCase();
       const ns = namespace ? String(namespace) : null;
       if (ns !== null) return this.nsAttrNodes.get(`${ns}|${key}`) ?? null;
       return this.attrNodes.get(key) ?? null;
@@ -977,9 +999,14 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
       return this._namedSetItem(attr);
     }
     _namedRemoveItemNS(namespace: string | null, name: string) {
+      // Round-37 #21: LOCAL name VERBATIM in BOTH branches — a prefixed
+      // removal ('xlink:src') misses the stored local 'src' and throws
+      // not-found. The null branch is implemented natively here (own
+      // verbatim key) instead of delegating to _namedRemoveItem, whose
+      // qualified-name strip would falsely hit.
       const ns = namespace ? String(namespace) : null;
+      const key = String(name).toLowerCase();
       if (ns !== null) {
-        const key = String(name).toLowerCase().split(':').pop()!;
         const nsKey = `${ns}|${key}`;
         const node = this.nsAttrNodes.get(nsKey);
         if (!node) throw new Error(`Failed to execute 'removeNamedItemNS' on 'Element': attribute '${key}' is not found`);
@@ -988,7 +1015,13 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
         this.nsAttrs.delete(nsKey);
         return node;
       }
-      return this._namedRemoveItem(name);
+      const node = this.attrNodes.get(key) as FakeAttrLike | undefined;
+      if (!node) throw new Error(`Failed to execute 'removeNamedItemNS' on 'Element': attribute '${key}' is not found`);
+      this.attrNodes.delete(key);
+      try { node.ownerElement = null; } catch {}
+      this.attrs.delete(key);
+      if (key === 'src') this.srcLevel = '';
+      return node;
     }
     _namedGetItem(name: string) {
       return this.attrNodes.get(String(name).toLowerCase().split(':').pop()!) ?? null;
@@ -1089,7 +1122,10 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
       return prevNode ?? null;
     }
     removeAttributeNodeNS(namespace: string | null, localName: string) {
-      const key = String(localName).toLowerCase().split(':').pop()!;
+      // Round-37 #21: LOCAL name VERBATIM — removing 'xlink:src' misses
+      // the stored local 'src' and THROWS (not associated), never a
+      // prefix-stripped hit on 'src'.
+      const key = String(localName).toLowerCase();
       const ns = namespace ? String(namespace) : null;
       if (ns !== null) {
         const nsKey = `${ns}|${key}`;
@@ -5928,7 +5964,13 @@ it('round-36 #22: iframe propagation guards — THROWING contentWindow getter be
     expect(good3.loadHandlerCount()).toBe(1);
     expect(good3.state?.paused).toBe(true);
     expect(good3.state?.volume).toBe(0.6);
+    // Round-37 #24: the throwing-getter frame's insertion sync registered
+    // exactly ONE load handler (guarded registration landed before the
+    // contentWindow throw) — a duplicate registration would double-apply
+    // on fireLoad, a missing one would strand the frame unsynced.
+    expect(bad2.loadHandlerCount()).toBe(1);
     expect(() => bad2.fireLoad()).not.toThrow();
+    expect(bad2.loadHandlerCount()).toBe(1); // firing does not re-register
     win.__truongpaper_set_paused(false);
     expect(good1.state?.paused).toBe(false);
     expect(good2.state?.paused).toBe(false);
@@ -7875,6 +7917,104 @@ it('round-33: removeAttributeNodeNS ABSENT legs (media + <source>) throw but the
   expect(parent3.paused).toBe(true); // NOT replayed: string-seeded present child removal discarded
 });
 
+it('round-37 #21: PREFIXED local names are VERBATIM for get/removeAttributeNodeNS + map removeNamedItemNS — prefixed removal misses/throws and the deferred intent SURVIVES (media + <source>)', async () => {
+  const p = page();
+  const { win } = p;
+  const FOREIGN_NS = 'http://example.com/ns';
+  // Leg 1 — media FOREIGN prefixed: the stored local name is 'src'; a
+  // prefixed probe/removal ('xlink:src') MISSES it (verbatim), the native
+  // removal THROWS, and the deferred play survives to thaw. (The old
+  // prefix-stripping fake hit 'src', discarded intent, and removed.)
+  const foreign = new p.Media();
+  foreign.tagName = 'VIDEO';
+  const foreignNode = { name: 'src', value: 'foreign-verbatim.mp4', namespace: FOREIGN_NS };
+  foreign.setAttributeNodeNS(FOREIGN_NS, foreignNode);
+  expect(foreign.getAttributeNodeNS(FOREIGN_NS, 'src')).toBe(foreignNode); // verbatim hit (control)
+  expect(foreign.getAttributeNodeNS(FOREIGN_NS, 'xlink:src')).toBeNull(); // prefixed MISS
+  win.__truongpaper_set_paused(true);
+  await foreign.play();
+  expect(foreign.paused).toBe(true);
+  expect(() => foreign.removeAttributeNodeNS(FOREIGN_NS, 'xlink:src')).toThrow(/not associated/);
+  win.__truongpaper_set_paused(false);
+  expect(foreign.paused).toBe(false); // SURVIVED the prefixed throwing removal
+  expect(foreign.getAttributeNodeNS(FOREIGN_NS, 'src')).toBe(foreignNode); // untouched
+  // Control: the VERBATIM local removal discards as usual.
+  win.__truongpaper_set_paused(true);
+  await foreign.play();
+  expect(foreign.paused).toBe(true);
+  foreign.removeAttributeNodeNS(FOREIGN_NS, 'src');
+  win.__truongpaper_set_paused(false);
+  expect(foreign.paused).toBe(true); // NOT replayed: verbatim present removal discarded
+  // Leg 2 — media NULL-ns prefixed: string-seeded 'src' is missed by the
+  // prefixed node probe/removal (throws), intent survives, src intact.
+  const plain = new p.Media();
+  plain.tagName = 'VIDEO';
+  plain.setAttribute('src', 'plain-verbatim.mp4');
+  expect(plain.getAttributeNodeNS(null, 'src')).not.toBeNull();
+  expect(plain.getAttributeNodeNS(null, 'xlink:src')).toBeNull();
+  win.__truongpaper_set_paused(true);
+  await plain.play();
+  expect(() => plain.removeAttributeNodeNS(null, 'xlink:src')).toThrow(/not associated/);
+  win.__truongpaper_set_paused(false);
+  expect(plain.paused).toBe(false); // SURVIVED
+  expect(plain.src).toBe('plain-verbatim.mp4');
+  // Leg 3 — <source> prefixed (null ns): the PARENT's deferred play
+  // survives the child's prefixed throwing removal; verbatim src intact.
+  const parent = new p.Media();
+  parent.tagName = 'VIDEO';
+  const child = new p.FakeSourceElement();
+  child.parentNode = parent;
+  parent.children.push(child);
+  child.setAttribute('src', 'child-verbatim.mp4');
+  expect(child.getAttributeNodeNS(null, 'xlink:src')).toBeNull();
+  win.__truongpaper_set_paused(true);
+  await parent.play();
+  expect(parent.paused).toBe(true);
+  expect(() => child.removeAttributeNodeNS(null, 'xlink:src')).toThrow(/not associated/);
+  win.__truongpaper_set_paused(false);
+  expect(parent.paused).toBe(false); // SURVIVED
+  expect(child.src).toBe('child-verbatim.mp4');
+  // Leg 4 — MAP removeNamedItemNS prefixed (foreign + null): both miss
+  // verbatim, throw not-found, and the deferred intent survives (the map
+  // wrap clears only after a SUCCESSFUL native remove).
+  const mapped = new p.Media();
+  mapped.tagName = 'VIDEO';
+  const mapForeignNode = new p.FakeAttr('src', 'map-foreign-verbatim.mp4', FOREIGN_NS);
+  mapped.attributes.setNamedItemNS(FOREIGN_NS, mapForeignNode);
+  win.__truongpaper_set_paused(true);
+  await mapped.play();
+  expect(mapped.paused).toBe(true);
+  expect(() => mapped.attributes.removeNamedItemNS(FOREIGN_NS, 'xlink:src')).toThrow(/not found/);
+  win.__truongpaper_set_paused(false);
+  expect(mapped.paused).toBe(false); // SURVIVED
+  expect(mapped.attributes.getNamedItemNS(FOREIGN_NS, 'src')).toBe(mapForeignNode);
+  // Null-ns map prefixed twin.
+  const mappedNull = new p.Media();
+  mappedNull.tagName = 'VIDEO';
+  mappedNull.setAttribute('src', 'map-null-verbatim.mp4');
+  win.__truongpaper_set_paused(true);
+  await mappedNull.play();
+  expect(() => mappedNull.attributes.removeNamedItemNS(null, 'xlink:src')).toThrow(/not found/);
+  win.__truongpaper_set_paused(false);
+  expect(mappedNull.paused).toBe(false); // SURVIVED
+  expect(mappedNull.src).toBe('map-null-verbatim.mp4');
+  // Leg 5 — <source> MAP prefixed: parent intent survives the child's
+  // prefixed map removal throw.
+  const parent2 = new p.Media();
+  parent2.tagName = 'VIDEO';
+  const child2 = new p.FakeSourceElement();
+  child2.parentNode = parent2;
+  parent2.children.push(child2);
+  child2.attributes.setNamedItem(new p.FakeAttr('src', 'child-map-verbatim.mp4'));
+  win.__truongpaper_set_paused(true);
+  await parent2.play();
+  expect(parent2.paused).toBe(true);
+  expect(() => child2.attributes.removeNamedItemNS(null, 'xlink:src')).toThrow(/not found/);
+  win.__truongpaper_set_paused(false);
+  expect(parent2.paused).toBe(false); // SURVIVED
+  expect(child2.src).toBe('child-map-verbatim.mp4');
+});
+
 it('round-33: NamedNodeMap ABSENT remove legs throw but the deferred intent SURVIVES (media + <source> maps; remove legs clear only after a successful native remove)', async () => {
   const p = page();
   const { win } = p;
@@ -8161,6 +8301,162 @@ it('round-33: pause-sweep THROW legs — a throwing document query / getAnimatio
   expect(firstQAnim.playState).toBe('paused'); // control: collected via its getAnimations before the throw
   expect(secondQAnim.playState).toBe('paused'); // CONTINUED into the later parked element
   expect(secondQ.paused).toBe(true);
+});
+
+it('round-37 #22: set_volume + rate-change querySelectorAll THROW legs — guarded sweeps continue (active media, master nodes, subframes, animations, style)', async () => {
+  const p = page();
+  const { win, playing, idle, animation, reveal, AudioNode } = p;
+  // Master-node fixture (gain leg after the media sweeps).
+  const master = { gain: { value: 1 } };
+  const context = {
+    destination: {},
+    state: 'running',
+    createGain: () => master,
+    addEventListener: vi.fn(),
+    suspend: vi.fn(async () => {}),
+    resume: vi.fn(async () => {}),
+  };
+  new AudioNode(context).connect(context.destination);
+  // Subframe fixture (propagation leg after the media sweeps).
+  const frame = p.makeIframe();
+  p.documentIframes.push(frame);
+  await playing.play(); // tracked (activeMedia) control
+  idle.paused = false; // untracked autoplay: reached ONLY via the document query
+  const realQuery = p.document.querySelectorAll;
+  p.document.querySelectorAll = (selector?: string) => {
+    if (selector === 'video, audio') throw new Error('document media query unavailable');
+    return realQuery(selector);
+  };
+  // Leg 1 — set_volume: the throwing query must not abort the handler.
+  expect(() => win.__truongpaper_set_volume(0.5)).not.toThrow();
+  expect(playing.outputLevel()).toBeCloseTo(0.5); // activeMedia sweep (pre-query) landed
+  expect(idle.outputLevel()).toBe(1); // query-only element honestly unreached while the query throws
+  expect(master.gain.value).toBe(0.5); // CONTINUED: master-node sync after the query
+  expect(frame.state?.volume).toBe(0.5); // CONTINUED: subframe propagation after the query
+  // Leg 2 — rate change: same guarded sweep in the adjustments handler.
+  expect(() => win.__truongpaper_apply_web_adjustments({ playbackSpeed: 2, zoom: 2 })).not.toThrow();
+  expect(playing.playbackRate).toBe(2); // activeMedia rate sweep continued past the query
+  expect(idle.playbackRate).toBe(1); // query-only element honestly unreached
+  expect(animation.playbackRate).toBe(2); // CONTINUED: animation rate sweep
+  expect(reveal.playbackRate).toBe(1); // reveal exemption intact
+  expect(String((p.root as unknown as { style: { transform: string } }).style.transform)).toContain('scale(2)'); // CONTINUED: style legs
+  p.document.querySelectorAll = realQuery;
+  // Healthy again: the query-only element syncs on the next sweep.
+  win.__truongpaper_set_volume(0.25);
+  expect(idle.outputLevel()).toBeCloseTo(0.25);
+});
+
+it('round-37 #25: throwing animation.id getter between good animations — pause + rate sweeps continue past it', () => {
+  const p = page();
+  const { win, animation, reveal } = p;
+  const otherAnim = {
+    id: 'id-throw-other-37',
+    playState: 'running',
+    playbackRate: 1,
+    pause() { this.playState = 'paused'; },
+    play() { this.playState = 'running'; },
+  };
+  const badAnim: { playState: string; playbackRate: number; pause(): void; play(): void } = {
+    playState: 'running',
+    playbackRate: 1,
+    pause() { this.playState = 'paused'; },
+    play() { this.playState = 'running'; },
+  };
+  Object.defineProperty(badAnim, 'id', {
+    configurable: true,
+    get: () => { throw new Error('animation id getter exploded'); },
+  });
+  // Order: [animation, BAD, reveal, otherAnim] — bad sits BETWEEN goods.
+  const live = p.document.getAnimations() as unknown[];
+  live.splice(1, 0, badAnim);
+  live.push(otherAnim);
+  // Pause sweep: the id read must not abort the loop (or escape set_paused).
+  expect(() => win.__truongpaper_set_paused(true)).not.toThrow();
+  expect(animation.playState).toBe('paused'); // before the bad entry
+  expect(badAnim.playState).toBe('paused'); // treated as not-reveal, handled normally
+  expect(reveal.playState).toBe('running'); // reveal exemption intact
+  expect(otherAnim.playState).toBe('paused'); // CONTINUED past the bad entry
+  win.__truongpaper_set_paused(false);
+  expect(animation.playState).toBe('running');
+  expect(otherAnim.playState).toBe('running'); // thaw replayed past the bad entry too
+  // Rate sweep: same continuation under a rate change.
+  expect(() => win.__truongpaper_apply_web_adjustments({ playbackSpeed: 2 })).not.toThrow();
+  expect(animation.playbackRate).toBe(2);
+  expect(badAnim.playbackRate).toBe(2); // synced normally (id read guarded)
+  expect(otherAnim.playbackRate).toBe(2); // CONTINUED past the bad entry
+  expect(reveal.playbackRate).toBe(1);
+});
+
+it('round-37 #26a: throwing context.state BETWEEN good contexts — pause + thaw sweeps continue past it', async () => {
+  const p = page();
+  const { win, AudioNode, playing, animation } = p;
+  const makeContext = (suspendImpl?: () => Promise<void>) => {
+    const ctx = {
+      destination: {},
+      state: 'running' as string,
+      createGain: vi.fn(() => ({ gain: { value: 1 } })),
+      addEventListener: vi.fn(),
+      suspend: vi.fn(suspendImpl ?? (async () => { ctx.state = 'suspended'; })),
+      resume: vi.fn(async () => { ctx.state = 'running'; }),
+    };
+    new AudioNode(ctx).connect(ctx.destination); // track + master
+    return ctx;
+  };
+  win.__truongpaper_set_volume(0.5);
+  await playing.play();
+  // Leg 1 — state GETTER throws (between good1 and good2). All connects
+  // happen FIRST (track-time also reads sibling states); the throwing
+  // getter is installed only once every context is tracked, so the pause
+  // sweep is the first throwing read.
+  const good1 = makeContext();
+  const badState = makeContext();
+  const good2 = makeContext();
+  Object.defineProperty(badState, 'state', {
+    configurable: true,
+    get: () => { throw new Error('context state getter exploded'); },
+  });
+  expect(() => win.__truongpaper_set_paused(true)).not.toThrow();
+  expect(good1.suspend).toHaveBeenCalledTimes(1);
+  expect(good2.suspend).toHaveBeenCalledTimes(1); // CONTINUED past the throwing-state context
+  expect(playing.paused).toBe(true); // media sweep after the contexts still ran
+  expect(animation.playState).toBe('paused'); // animation sweep still ran
+  // Heal the getter, then thaw: the goods resume (bad was never suspended).
+  Object.defineProperty(badState, 'state', { configurable: true, writable: true, value: 'running' });
+  win.__truongpaper_set_paused(false);
+  expect(good1.resume).toHaveBeenCalledTimes(1);
+  expect(good2.resume).toHaveBeenCalledTimes(1);
+  expect(badState.resume).toHaveBeenCalledTimes(0);
+});
+
+it('round-37 #26b: SYNCHRONOUSLY throwing suspend between good contexts — pause + thaw continue past it', async () => {
+  const p = page();
+  const { win, AudioNode, playing, animation } = p;
+  const makeContext = (suspendImpl?: () => Promise<void>) => {
+    const ctx = {
+      destination: {},
+      state: 'running' as string,
+      createGain: vi.fn(() => ({ gain: { value: 1 } })),
+      addEventListener: vi.fn(),
+      suspend: vi.fn(suspendImpl ?? (async () => { ctx.state = 'suspended'; })),
+      resume: vi.fn(async () => { ctx.state = 'running'; }),
+    };
+    new AudioNode(ctx).connect(ctx.destination);
+    return ctx;
+  };
+  win.__truongpaper_set_volume(0.5);
+  await playing.play();
+  const good3 = makeContext();
+  const badSuspend = makeContext(() => { throw new Error('suspend exploded synchronously'); });
+  const good4 = makeContext();
+  expect(() => win.__truongpaper_set_paused(true)).not.toThrow();
+  expect(good3.suspend).toHaveBeenCalledTimes(1);
+  expect(badSuspend.suspend).toHaveBeenCalledTimes(1); // attempted, threw sync — isolated
+  expect(good4.suspend).toHaveBeenCalledTimes(1); // CONTINUED past the sync throw
+  expect(animation.playState).toBe('paused');
+  win.__truongpaper_set_paused(false);
+  expect(good3.resume).toHaveBeenCalledTimes(1);
+  expect(good4.resume).toHaveBeenCalledTimes(1); // thaw continued past the bad context
+  expect(animation.playState).toBe('running');
 });
 
 it('round-36 #25a: tracked pauseMedia THROW in activeMedia loop — throwing paused getter does not abort the sweep', async () => {

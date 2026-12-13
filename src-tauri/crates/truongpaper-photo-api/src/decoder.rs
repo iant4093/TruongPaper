@@ -1566,6 +1566,18 @@ fn webp_prescan<R: BufRead + Seek>(reader: &mut R) -> WebpPrescan {
             // while `sub` keeps advancing by the assumed offsets.
             let mut first_payload_start: Option<u64> = None;
             loop {
+                // Stop once the REGISTERED subchunks are consumed: only
+                // the first ANMF's first two subchunks can register (see
+                // the candidate recording below), so later subchunks of
+                // this frame and every subchunk of later ANMFs are
+                // candidates for nothing. Walking them anyway burned
+                // `iter_budget` on dead frames and could exhaust it —
+                // failing the whole prescan closed — on files whose
+                // verdict was already determined by the registered
+                // subchunks.
+                if !is_first_anmf || seen >= 2 {
+                    break;
+                }
                 if iter_budget == 0 {
                     // Budget exhausted inside ANMF subchunks: fail closed
                     // (an oversized EXIF subchunk may sit beyond the scan).
@@ -1663,7 +1675,20 @@ fn webp_prescan<R: BufRead + Seek>(reader: &mut R) -> WebpPrescan {
     // first top-level EXIF anywhere in the scan wins; only when there
     // is none does the first ANMF's first EXIF subchunk register. An
     // oversized unregistered EXIF never reaches `orientation()`.
-    if let Some(registered_size) = first_top_exif_size.or(first_anmf_exif_size) {
+    // VP8X gate: the chunk map (and with it any EXIF registration) is
+    // built only on the extended path — a simple file whose first
+    // chunk is VP8/VP8L never materializes a top-level EXIF chunk for
+    // `orientation()`, so an oversized EXIF there must not convict.
+    // Any other first chunk keeps the fail-closed verdict (the
+    // extended scan is the only path that registers EXIF, and a
+    // non-VP8X/non-image first chunk is never a decodable simple file).
+    let simple_first = seen_first_chunk && (&first_chunk == b"VP8 " || &first_chunk == b"VP8L");
+    let registered_size = if simple_first {
+        None
+    } else {
+        first_top_exif_size.or(first_anmf_exif_size)
+    };
+    if let Some(registered_size) = registered_size {
         if registered_size > MAX_WEBP_EXIF_BYTES {
             out.over_exif_limit = true;
         }
@@ -1860,6 +1885,14 @@ struct JpegPrescanInfo {
     /// recorded): the colour type's bytes-per-pixel basis for the
     /// inspect precheck (1 = grayscale L8, anything else = RGB8).
     num_components: usize,
+    /// A valid Adobe APP14 segment seen AFTER the recorded SOF and
+    /// before the first SOS: zune's SOF arm resets a 1-component frame
+    /// to Luma, but a post-SOF APP14 then overwrites the input
+    /// colorspace (CMYK/YCbCr/YCCK by transform), which the image
+    /// crate maps to Rgb8 — so such a frame decodes at 3 B/px, not the
+    /// 1 B/px a bare 1-component SOF implies. The >64 MiB inspect
+    /// shortcut's retained model must charge 3 B/px for it.
+    app14_after_sof: bool,
     coeff_bytes: u64,
     /// zune per-component scratch buffers (see `jpeg_scratch_bytes` on
     /// `WebpPrescan`): 0 when no valid SOF was recorded.
@@ -2426,6 +2459,19 @@ fn jpeg_prescan<R: BufRead + Seek>(reader: &mut R, start: u64) -> JpegPrescanInf
             {
                 acc.header_rejected = true;
             }
+            if marker == 0xEE
+                && peek.starts_with(b"Adobe")
+                && seg_len >= 14
+                && !acc.saw_sos
+                && acc.sof_marker.is_some()
+            {
+                // Post-SOF, pre-SOS Adobe APP14 (see `app14_after_sof`):
+                // zune's header loop stops at SOS, so only an APP14
+                // before the first SOS can overwrite the colorspace the
+                // SOF recorded, and only one after that SOF overwrites
+                // the 1-component Luma reset.
+                acc.info.app14_after_sof = true;
+            }
             if matches!(marker, 0xC4 | 0xDB) {
                 // Segment payloads are u16-length bounded (<= 65533 B),
                 // so reading the payload to validate its tables is a
@@ -2707,6 +2753,7 @@ fn jpeg_prescan<R: BufRead + Seek>(reader: &mut R, start: u64) -> JpegPrescanInf
     if acc.sof_rejected || acc.header_rejected || (!acc.finished && !acc.saw_sos) {
         info.dims = None;
         info.num_components = 0;
+        info.app14_after_sof = false;
     } else {
         info.num_components = acc.sof_num_components;
     }
@@ -3137,9 +3184,14 @@ pub fn inspect_display_dimensions_from_reader<R: BufRead + Seek>(
         // (3 B/px), NOT 2 or 4 B/px. A flat x4 precheck rejected valid
         // 16384x16384 grayscale JPEGs whose real peak (~320 MiB) fits
         // the budget; `check_decoder_limits` still models the exact
-        // retained total after construction.
+        // retained total after construction. One exception: a
+        // 1-component frame with a post-SOF Adobe APP14 (see
+        // `JpegPrescanInfo::app14_after_sof`) has its Luma colorspace
+        // overwritten by zune's APP14 arm and decodes to Rgb8 via the
+        // image crate's unsupported-colorspace mapping — charge those
+        // 3 B/px here too, or the shortcut undercounts by 3x.
         let bytes_per_pixel: u64 = match jpeg_info.num_components {
-            1 => 1,
+            1 if !jpeg_info.app14_after_sof => 1,
             _ => 3,
         };
         let over = w == 0
@@ -4184,6 +4236,56 @@ mod tests {
     }
 
     #[test]
+    fn jpeg_prescan_records_only_post_sof_app14() {
+        fn seg(marker: u8, payload: &[u8]) -> Vec<u8> {
+            let mut out = vec![0xFF, marker];
+            out.extend_from_slice(&((payload.len() + 2) as u16).to_be_bytes());
+            out.extend_from_slice(payload);
+            out
+        }
+        // 1-component SOF0 (800x800), SOS with the single component.
+        fn gray_sof() -> Vec<u8> {
+            seg(0xC0, &[8u8, 0x03, 0x20, 0x03, 0x20, 1, 1, 0x11, 0])
+        }
+        fn app14(transform: u8) -> Vec<u8> {
+            let mut p = b"Adobe\0".to_vec();
+            p.extend_from_slice(&[0u8; 5]);
+            p.push(transform);
+            p.push(0);
+            seg(0xEE, &p)
+        }
+        fn build(order: &[Vec<u8>]) -> Vec<u8> {
+            let mut jpeg = vec![0xFF, 0xD8];
+            for part in order {
+                jpeg.extend_from_slice(part);
+            }
+            jpeg.extend(seg(0xDA, &[1u8, 1, 0, 0, 0, 0]));
+            jpeg.extend_from_slice(&[0x11, 0xFF, 0xD9]);
+            jpeg
+        }
+        // APP14 after the SOF: zune's APP14 arm overwrites the
+        // 1-component Luma reset (CMYK for transform 0), so the frame
+        // decodes to Rgb8 — flagged for the shortcut's 3 B/px model.
+        let post = build(&[gray_sof(), app14(0)]);
+        let info = jpeg_prescan(&mut Cursor::new(&post), 0);
+        assert_eq!(info.dims, Some((800, 800)));
+        assert_eq!(info.num_components, 1);
+        assert!(info.app14_after_sof, "post-SOF APP14 recorded");
+        // APP14 before the SOF: the SOF arm's Luma reset wins — no flag.
+        let pre = build(&[app14(0), gray_sof()]);
+        let info = jpeg_prescan(&mut Cursor::new(&pre), 0);
+        assert_eq!(info.dims, Some((800, 800)));
+        assert!(
+            !info.app14_after_sof,
+            "pre-SOF APP14 does not overwrite the Luma reset"
+        );
+        // No APP14 at all: plain grayscale.
+        let plain = build(&[gray_sof()]);
+        let info = jpeg_prescan(&mut Cursor::new(&plain), 0);
+        assert!(!info.app14_after_sof);
+    }
+
+    #[test]
     fn gif_prescan_charges_converter_staging_and_xmp_icc_extensions() {
         fn gif_with(left: u16, packed: u8) -> Vec<u8> {
             let mut gif = b"GIF89a".to_vec();
@@ -4359,6 +4461,38 @@ mod tests {
             inspect_display_dimensions_from_bytes(&webp_with_exif(9 * 1024 * 1024)),
             None
         );
+    }
+
+    #[test]
+    fn webp_simple_path_top_level_exif_never_convicts() {
+        // VP8L-first (simple) file: the decoder never builds the chunk
+        // map, so a top-level EXIF chunk is never materialized by
+        // `orientation()` — an oversized one must not convict.
+        let mut v = Vec::new();
+        v.extend_from_slice(b"RIFF");
+        v.extend_from_slice(&u32::MAX.to_le_bytes());
+        v.extend_from_slice(b"WEBP");
+        v.extend_from_slice(b"VP8L");
+        v.extend_from_slice(&5u32.to_le_bytes());
+        v.extend_from_slice(&[0x2f, 0, 0, 0, 0]);
+        v.push(0); // pad to even
+        v.extend_from_slice(b"EXIF");
+        v.extend_from_slice(&(9 * 1024 * 1024u32).to_le_bytes());
+        let mut cursor = Cursor::new(v);
+        assert!(!webp_exif_chunk_over_limit(&mut cursor));
+        assert_eq!(cursor.position(), 0);
+        // VP8-first (simple lossy) is gated the same way.
+        let mut v = Vec::new();
+        v.extend_from_slice(b"RIFF");
+        v.extend_from_slice(&u32::MAX.to_le_bytes());
+        v.extend_from_slice(b"WEBP");
+        v.extend_from_slice(b"VP8 ");
+        v.extend_from_slice(&4u32.to_le_bytes());
+        v.extend_from_slice(&[0u8; 4]);
+        v.extend_from_slice(b"EXIF");
+        v.extend_from_slice(&(9 * 1024 * 1024u32).to_le_bytes());
+        let mut cursor = Cursor::new(v);
+        assert!(!webp_exif_chunk_over_limit(&mut cursor));
     }
 
     #[test]

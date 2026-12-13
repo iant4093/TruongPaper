@@ -28,6 +28,7 @@ import { ColorPicker, normalizeHex } from '../ColorPicker';
 import { isWindowsPlatform } from '../WindowControls';
 import { PhotoTransitionControls, albumsFeaturedOnlyAtSend, isAlbumsFeaturedWritePending, persistedAlbumsFeaturedOnly, rememberAlbumsFeaturedOnly, storedAlbumsFeaturedOnly, useAlbumsFeaturedWritePending } from '../SourceDetails';
 import { bumpSavingCount, isBackupImporting } from '../settingsBusy';
+import { isSpanEligibleMonitor } from './MonitorsView';
 
 const MIN_CACHE = 100 * MB;
 const MAX_CACHE = 10 * GB;
@@ -969,7 +970,14 @@ export const PhotosApiView: React.FC = () => {
         ? currentWallpaperForMonitor(landed, landedState.wallpapers, landedState.photoStatus).wallpaper
         : undefined;
       const pinnedNative = !!landedItem && (landedItem.type === 'video' || landedItem.type === 'web' || landedItem.type === 'application');
+      // Span-eligibility gate (MonitorsView's landed check): only a span-
+      // eligible primary's source is what a spanned secondary draws. When
+      // the primary is not span-eligible (e.g. pinned to a video/web/
+      // application runtime), the apply landed on this display's own
+      // entry, so verify this display's own source instead of the
+      // primary's unrelated kind.
       const landedKind = spanSourceLanded && spanSourceLanded.monitorId !== monitorId && !pinnedNative
+        && isSpanEligibleMonitor(spanSourceLanded, landedState.monitors, landedState.wallpapers, landedState.photoStatus)
         ? spanSourceLanded.activeSource.kind
         : landed?.activeSource.kind;
       if (landedKind === 'photo_api') toast.success(`Photos are now on ${displayName}`);

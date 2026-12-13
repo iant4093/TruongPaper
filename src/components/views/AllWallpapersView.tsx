@@ -101,6 +101,14 @@ const sharedDownloadDismissHandledGen = new Map<string, number>();
  *  instance must still clear the shared "Retrying…" mark when no newer
  *  retry owns it, instead of stranding it for the session. */
 const sharedDownloadRetryOwnerGen = new Map<string, number>();
+/** In-flight download flights (shared across mounts, like the generation
+ *  maps above): a retry begun before a tab-switch remount is still in
+ *  flight in the fresh instance, and its settle (running on the dead
+ *  instance's closure) must remove the flight record the fresh instance
+ *  consults — a per-instance set stranded the fresh instance's record
+ *  forever (the cancel-after-remount deferral), blocking its focus
+ *  recovery. The component ref below aliases this set. */
+const sharedDownloadInFlight = new Set<string>();
 
 type Entry = { id: string; kind: 'photos' } | { id: string; kind: 'wallpaper'; item: WallpaperItem } | { id: string; kind: 'playlist'; playlist: Playlist }
   | { id: string; kind: 'download'; download: SteamDownloadProgress };
@@ -426,7 +434,7 @@ export const AllWallpapersView: React.FC<{
   // until the next initiation for that id resets them, because the
   // deferred rAF recovery reads them after the flight cleanup.
   const downloadAwayByIdRef = useRef(new Map<string, boolean>());
-  const downloadInFlightRef = useRef(new Set<string>());
+  const downloadInFlightRef = useRef(sharedDownloadInFlight);
   const downloadCardElRef = useRef(new Map<string, Element | null>());
   // Per-download flight generation (mirroring SteamWorkshopView): a
   // dismiss that handles a still-pending cancel/retry bumps it, so the

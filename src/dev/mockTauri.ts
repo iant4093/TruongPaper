@@ -503,7 +503,25 @@ export function createMockBackend(
     }
   };
   let isRefilling = false;
-  let rateLimitRemaining = 98;
+  /** Backend `SlidingRateLimiter` ceiling/window parity: at most 90
+   *  requests per 300-second window (the Rust safe ceiling under the
+   *  100-request hard cap) — never seed above it. The window REPLENISHES:
+   *  like `rollDownloadsToday` below, the window stamp is recomputed from
+   *  the current (virtual) clock on every read/increment and the budget
+   *  resets to the ceiling when the 300s window rolls over, instead of
+   *  decrementing monotonically to zero for the mock's lifetime. Refill
+   *  stops consuming at zero, like the Rust `can_make_request` gate. */
+  const RATE_LIMIT_MAX_REQUESTS = 90;
+  const RATE_LIMIT_WINDOW_MS = 300_000;
+  let rateLimitRemaining = RATE_LIMIT_MAX_REQUESTS;
+  let rateLimitWindow = Math.floor(Date.now() / RATE_LIMIT_WINDOW_MS);
+  const rollRateLimitWindow = (): void => {
+    const window = Math.floor(Date.now() / RATE_LIMIT_WINDOW_MS);
+    if (window !== rateLimitWindow) {
+      rateLimitWindow = window;
+      rateLimitRemaining = RATE_LIMIT_MAX_REQUESTS;
+    }
+  };
   // Seeded cached bytes are exactly the bytes of the photos present at
   // seed (distinct ids across the on-screen, queued, favorited and
   // previously-shown pools — ~113.4 MB for the seven seeded photos), so
@@ -603,6 +621,10 @@ export function createMockBackend(
     const bb = b.replace(/[A-Z]/g, (c) => c.toLowerCase());
     return compareUtf8Bytes(aa, bb);
   };
+  /** Rust `eq_ignore_ascii_case`: ASCII A–Z folding ONLY (never JS
+   *  `toLowerCase()`, which also folds non-ASCII code points). */
+  const eqIgnoreAsciiCase = (a: string, b: string): boolean =>
+    a.replace(/[A-Z]/g, (c) => c.toLowerCase()) === b.replace(/[A-Z]/g, (c) => c.toLowerCase());
   const compareIds = (a: string, b: string): number => compareUtf8Bytes(a, b);
   const compareWallpapersForRead = (a: WallpaperItem, b: WallpaperItem): number =>
     compareNoCase(a.title ?? '', b.title ?? '') || compareIds(a.wallpaperId ?? '', b.wallpaperId ?? '');
@@ -1000,6 +1022,7 @@ export function createMockBackend(
 
   const photoStatus = (): PhotoStatus => {
     rollDownloadsToday();
+    rollRateLimitWindow();
     return {
     filterMode,
     featuredOnly: filterMode === 'featured' || (filterMode === 'albums' && featuredOnly),
@@ -1200,11 +1223,17 @@ export function createMockBackend(
       // album enabled): the backend refill downloads nothing in that case either.
       const overrides = overridesFor ? overridesFor() : {};
       if (!overrides) break;
+      // Rate-limit gate (Rust `can_make_request`): at zero remaining in
+      // the current 300s window the refill stops consuming entirely —
+      // no photo is made — until the window rolls over and replenishes.
+      rollRateLimitWindow();
+      if (rateLimitRemaining <= 0) break;
       const p = makePhoto(overrides);
       queue = [...queue, p];
       cachedBytes += p.bytes;
       rollDownloadsToday();
       downloadsToday += 1;
+      rollRateLimitWindow();
       rateLimitRemaining = Math.max(0, rateLimitRemaining - 1);
       // Backend download commit evicts over-budget oldest-shown photos
       // (`evict_old_cached_files_preserving_history` after the insert):
@@ -1373,7 +1402,11 @@ export function createMockBackend(
     // itself — no span, or the source is pinned/ineligible — the draw
     // replaces its own runtime and proceeds.)
     if (landedId !== monitorId && monitor && isNativePinnedMonitor(monitor)) {
-      throw new Error(`display ${monitorId} is showing a Web, video or application wallpaper; photo rotation would land on the span source instead`);
+      // Rust FILTERS pinned targets out of `rotate_photo_targets`, so a
+      // span-pinned playlist secondary has no eligible rotation target at
+      // all and surfaces the same empty-target error as every other
+      // ineligible display — not a pinned-specific message.
+      throw new Error('No monitor is showing the Photos API source');
     }
     if (monitor && monitor.activeSource.kind === 'playlist' && !fromPlaylistAdvance) {
       // Backend `photo_rotation_allowed`: explicit + Photo runtime (path Some
@@ -2930,14 +2963,43 @@ export function createMockBackend(
       // GGNetwork guest alike — emitting each one's terminal 0% `cancelled`
       // progress and clearing the registry, so no scheduled step can
       // complete or add its wallpaper under the account being replaced.
-      cancelActiveDownloads(false);
+      // SAME-ACCOUNT SKIP (Rust `signed_in`): re-logging in as the account
+      // already signed in (ASCII-case-insensitive) is not a switch — the
+      // in-flight downloads are authenticated as that very account, so
+      // they keep running instead of being quiesced.
+      const signedInSameAccount = steamAccount !== null && eqIgnoreAsciiCase(steamAccount, username);
+      if (!signedInSameAccount) cancelActiveDownloads(false);
       const generation = ++steamLoginGeneration;
+      let loginFinished = false;
       const promise = new Promise<string>((resolve, reject) => {
-        finishSteamLogin = () => {
+        const finishLogin = (): void => {
+          if (loginFinished) return;
+          loginFinished = true;
+          // Unregister the 2FA sender at FINISH (not at the first submit):
+          // a second valid submit inside the scheduled window is accepted
+          // (buffered) like the Rust channel sender, and this idempotent
+          // finish makes its scheduled callback a no-op.
+          if (finishSteamLogin === finishLogin) finishSteamLogin = null;
+          // Quiesce at FINISH when switching accounts (backend
+          // `save_signed_in_account` parity): downloads STARTED during
+          // this pending attempt were authenticated as the PREVIOUS
+          // account, so switching to a different one quiesces them now,
+          // before the account assignment below. Re-logging in as the
+          // same account (or a first sign-in with no previous account)
+          // is not a switch and does not quiesce.
+          const previousAccount = steamAccount;
+          if (previousAccount !== null && !eqIgnoreAsciiCase(previousAccount, username)) {
+            cancelActiveDownloads(false);
+          }
+          // Superseded/cancelled by a reentrant call during the quiesce
+          // emits above: the pending promise was already rejected through
+          // `cancelCredentialsLogin`, so never resurrect the account.
+          if (generation !== steamLoginGeneration) return;
           cancelCredentialsLogin = null;
           steamAccount = username;
           resolve(steamAccount);
         };
+        finishSteamLogin = finishLogin;
         cancelCredentialsLogin = reject;
       });
       promise.catch(() => {}); // callers that discard the promise must not leak an unhandled rejection
@@ -2957,8 +3019,14 @@ export function createMockBackend(
       // credentials sign-in in flight is an error, not a silent success.
       if (!finishSteamLogin) throw new Error('No Steam sign-in is waiting for a code');
       const finish = finishSteamLogin;
-      finishSteamLogin = null;
-      // `cancelCredentialsLogin` intentionally stays set until `finish` runs: a
+      // The sender STAYS registered until `finish` actually runs (which
+      // unregisters it) or a supersede/cancel unregisters it: a second
+      // valid submit inside the scheduled window is accepted (its code is
+      // buffered, like the Rust `two_fa_sender` channel) instead of
+      // throwing "no sign-in waiting" after the first submit cleared it.
+      // The finish closure is idempotent, so the second submit's scheduled
+      // callback cannot double-finish the login.
+      // `cancelCredentialsLogin` likewise stays set until `finish` runs: a
       // cancel/logout landing in the scheduled window must still reject the promise
       // (the generation guard below then stops the account being resurrected).
       const generation = steamLoginGeneration;
@@ -3593,6 +3661,11 @@ export function createMockBackend(
       return sortedByWallpaper;
     },
     wallpaper_apply_preset: (args) => {
+      // The wallpaper is required FIRST (backend `apply_preset` loads the
+      // wallpaper row before the preset): an unknown wallpaper surfaces
+      // the library error, not a preset-not-found error for a wallpaper
+      // that does not exist.
+      findWallpaper(args.wallpaperId);
       const preset = presets.find((p) => p.presetId === args.presetId && p.wallpaperId === args.wallpaperId);
       if (!preset) throw new Error(`Preset '${String(args.presetId)}' not found for '${String(args.wallpaperId)}'`);
       wallpapers = wallpapers.map((x) =>

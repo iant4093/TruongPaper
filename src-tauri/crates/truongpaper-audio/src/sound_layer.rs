@@ -657,6 +657,16 @@ fn decoded_size_bound(bytes: &[u8]) -> u64 {
 
 fn wav_decoded_bound(bytes: &[u8]) -> Option<u64> {
     let mut block_align: u64 = 0;
+    // Spec-derived frame size (channels * bits-per-sample/8 from the
+    // fmt chunk): symphonia's packetizer groups bytes by `block_align`,
+    // but its PCM decoder emits one frame per `channels * coded-width`
+    // bytes of packet payload, so the EMITTED frame count is governed
+    // by the spec frame size — a lying `block_align` (larger than the
+    // spec frame) undercounted the decoded bound by that ratio.
+    let mut spec_frame_size: u64 = 0;
+    let mut audio_format: u16 = 0;
+    let mut channels: u64 = 0;
+    let mut bits_per_sample: u64 = 0;
     let mut pos = 12usize;
     while pos + 8 <= bytes.len() {
         let chunk_len = le32(&bytes[pos + 4..pos + 8]) as usize;
@@ -669,13 +679,50 @@ fn wav_decoded_bound(bytes: &[u8]) -> Option<u64> {
                         block_align = u64::from(raw);
                     }
                 }
+                if data.len() >= 16 && chunk_len >= 16 {
+                    audio_format = le16(&data[0..2]);
+                    channels = u64::from(le16(&data[2..4]));
+                    bits_per_sample = u64::from(le16(&data[14..16]));
+                    if channels > 0 && bits_per_sample > 0 {
+                        // Coded sample width in whole bytes (a multiple
+                        // of 8 for every PCM/float format symphonia
+                        // accepts; ceil keeps sub-byte ADPCM honest
+                        // below via its block formula instead).
+                        spec_frame_size = channels.saturating_mul(bits_per_sample.div_ceil(8));
+                    }
+                }
             }
             b"data" => {
-                if block_align == 0 {
+                if block_align == 0 && spec_frame_size == 0 {
                     return None;
                 }
                 let avail = (chunk_len.min(data.len())) as u64;
-                let frames = avail / block_align;
+                // ADPCM (MS tag 2 / IMA tag 17): packets are whole
+                // `block_align` blocks, each emitting symphonia's
+                // frames-per-block frames (block header bytes are not
+                // samples). PCM/float/etc.: emitted frames are the
+                // data bytes divided by the spec frame size.
+                let frames = if matches!(audio_format, 0x0002 | 0x0011)
+                    && block_align > 0
+                    && channels > 0
+                    && bits_per_sample > 0
+                {
+                    let header = if audio_format == 0x0011 {
+                        4 * channels
+                    } else {
+                        7 * channels
+                    };
+                    let per_block = if audio_format == 0x0011 {
+                        (block_align.saturating_sub(header)) * 8 / (bits_per_sample * channels) + 1
+                    } else {
+                        (block_align.saturating_sub(header)) * 8 / (bits_per_sample * channels) + 2
+                    };
+                    (avail / block_align).saturating_mul(per_block)
+                } else if spec_frame_size > 0 {
+                    avail / spec_frame_size
+                } else {
+                    avail / block_align
+                };
                 return Some(frames.saturating_mul(DECODED_FRAME_BYTES));
             }
             _ => {}
@@ -2237,9 +2284,34 @@ fn ogg_any_setup_packet_dangerous(bytes: &[u8], max_alloc: u64) -> bool {
     // serial are ignored even when the first was invalid (the ident
     // then stays `None` for the serial).
     let mut seen_ident_by_serial: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    // Serials whose previous stream ended with EOS, and serials whose
+    // in-flight packet STARTED on a BOS page: a chained stream reusing
+    // a serial resets the ident verdict/seen latch (see the BOS arm
+    // below), so its setup packet is judged against ITS ident, not the
+    // previous stream's. Mirrors `ogg_metadata_lengths_dangerous`,
+    // which resets its per-serial identification state at BOS pages.
+    let mut eos_by_serial: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut packet_on_bos_by_serial: std::collections::HashMap<u32, bool> =
+        std::collections::HashMap::new();
     let mut setup_packets = 0usize;
     while let Some(page) = ogg_next_valid_page_budgeted(bytes, &mut pos, &mut scan_budget) {
         let serial = page.serial;
+        let page_is_bos = page.flags & 0x02 != 0;
+        if page_is_bos {
+            // BOS: a new (chained) stream starts here. Drop any partial
+            // packet (mirroring the metadata walker); when the previous
+            // stream on this serial actually ended (EOS seen), reset
+            // the ident verdict and seen latch too, before any packet
+            // of the new stream is judged.
+            partials.remove(&serial);
+            if eos_by_serial.remove(&serial) {
+                ident_by_serial.remove(&serial);
+                seen_ident_by_serial.remove(&serial);
+            }
+        }
+        if page.flags & 0x04 != 0 {
+            eos_by_serial.insert(serial);
+        }
         if !page.continued {
             partials.insert(serial, Vec::new());
         }
@@ -2247,6 +2319,9 @@ fn ogg_any_setup_packet_dangerous(bytes: &[u8], max_alloc: u64) -> bool {
         let mut p = page.body_start;
         for &seg in &bytes[page.seg_start..page.body_start] {
             let seg = seg as usize;
+            if packet.is_empty() && page_is_bos {
+                packet_on_bos_by_serial.insert(serial, true);
+            }
             packet.extend_from_slice(&bytes[p..p + seg]);
             p += seg;
             if seg < 255 {
@@ -2260,6 +2335,20 @@ fn ogg_any_setup_packet_dangerous(bytes: &[u8], max_alloc: u64) -> bool {
                 // walk in the setup tail knows); anything else leaves the
                 // setup checks that need it skipped (symphonia rejects
                 // such an ident gracefully before ever reading setup).
+                if packet.starts_with(b"\x01vorbis")
+                    && packet_on_bos_by_serial
+                        .get(&serial)
+                        .copied()
+                        .unwrap_or(false)
+                {
+                    // This ident STARTED on a BOS page: it opens a new
+                    // (chained) stream on this serial, so the previous
+                    // stream's ident verdict and seen latch are reset
+                    // before recording it — its setup packet must be
+                    // judged against THIS ident.
+                    ident_by_serial.remove(&serial);
+                    seen_ident_by_serial.remove(&serial);
+                }
                 if packet.starts_with(b"\x01vorbis") && seen_ident_by_serial.insert(serial) {
                     // First ident packet for this serial only (see
                     // `seen_ident_by_serial`): a later `\x01vorbis`
@@ -2290,6 +2379,7 @@ fn ogg_any_setup_packet_dangerous(bytes: &[u8], max_alloc: u64) -> bool {
                         return true;
                     }
                 }
+                packet_on_bos_by_serial.remove(&serial);
                 packet.clear();
             }
         }
@@ -4972,6 +5062,42 @@ mod tests {
     }
 
     #[test]
+    fn wav_bound_uses_spec_frame_size_not_lying_block_align() {
+        // Stereo 16-bit PCM: spec frame = 2ch * 2B = 4B. A lying
+        // block_align of 1024 must not shrink the bound to
+        // frames=avail/1024 — symphonia's decoder emits avail/4 frames.
+        fn wav_with_block_align(block_align: u16, data_len: usize) -> Vec<u8> {
+            let mut b = Vec::new();
+            b.extend_from_slice(b"RIFF");
+            b.extend((36 + data_len as u32).to_le_bytes());
+            b.extend_from_slice(b"WAVEfmt ");
+            b.extend(16u32.to_le_bytes());
+            b.extend(1u16.to_le_bytes()); // PCM
+            b.extend(2u16.to_le_bytes()); // stereo
+            b.extend(8000u32.to_le_bytes());
+            b.extend(32000u32.to_le_bytes());
+            b.extend(block_align.to_le_bytes());
+            b.extend(16u16.to_le_bytes());
+            b.extend_from_slice(b"data");
+            b.extend((data_len as u32).to_le_bytes());
+            b.extend(vec![0u8; data_len]);
+            b
+        }
+        // 4000 data bytes: 1000 spec frames * 8, whatever block_align lies.
+        assert_eq!(
+            decoded_size_bound(&wav_with_block_align(1024, 4000)),
+            1000 * 8,
+            "oversized block_align must not undercount emitted frames"
+        );
+        assert_eq!(
+            decoded_size_bound(&wav_with_block_align(1, 4000)),
+            1000 * 8,
+            "undersized block_align must not overcount emitted frames"
+        );
+        assert_eq!(decoded_size_bound(&wav_with_block_align(4, 4000)), 1000 * 8);
+    }
+
+    #[test]
     fn decoded_bound_estimates_wav_mp3_and_flac_before_decode() {
         // WAV: exact frames (8000) * 8 B/frame.
         assert_eq!(decoded_size_bound(&wav_bytes(8000)), 8000 * 8);
@@ -5824,6 +5950,45 @@ mod tests {
                 vorbis_setup_codebooks_dangerous(&stream, MAX_DECODED_SOUND_BYTES),
                 dangerous,
                 "floor1 {label}"
+            );
+        }
+        // Chained stream on the SAME serial: the second stream's setup
+        // packet must be judged against ITS ident (bs0_exp=6), not the
+        // first stream's (bs0_exp=8). rangebits=6 short-mode setup is
+        // dangerous under bs0=6 but clean under bs0=8; without the BOS
+        // ident reset the seen-latch keeps bs0=8 and it passes.
+        {
+            let setup_page = |rangebits: u32, xs: &[u32]| {
+                let full = stream_with_tail(true, rangebits, xs, 1, &[], 0, 0, &[], 0, 0);
+                let start = full.windows(4).skip(1).position(|w| w == b"OggS").unwrap() + 1;
+                full[start..].to_vec()
+            };
+            let ident_bs0 = |bs0: u8, bs1: u8| {
+                let mut pkt = b"\x01vorbis".to_vec();
+                pkt.extend_from_slice(&0u32.to_le_bytes());
+                pkt.push(2);
+                pkt.extend_from_slice(&44100u32.to_le_bytes());
+                pkt.extend_from_slice(&[0u8; 12]);
+                pkt.push((bs1 << 4) | bs0);
+                ogg_page(&pkt)
+            };
+            // Control: bs0=8 ident + rangebits=6 setup is clean.
+            let mut control = ident_bs0(8, 8);
+            control.extend_from_slice(&setup_page(6, &[5]));
+            assert!(
+                !vorbis_setup_codebooks_dangerous(&control, MAX_DECODED_SOUND_BYTES),
+                "rangebits 6 clean under bs0=8"
+            );
+            // Chained: bs0=8 stream (clean rangebits=5 setup), then a
+            // BOS stream on the same serial with bs0=6 ident whose
+            // rangebits=6 setup must be judged dangerous.
+            let mut chained = ident_bs0(8, 8);
+            chained.extend_from_slice(&setup_page(5, &[5]));
+            chained.extend_from_slice(&ident_bs0(6, 8));
+            chained.extend_from_slice(&setup_page(6, &[5]));
+            assert!(
+                vorbis_setup_codebooks_dangerous(&chained, MAX_DECODED_SOUND_BYTES),
+                "chained setup judged against reset ident (bs0=6)"
             );
         }
         // Mapping/mode index bounds (each differs from clean by one field).

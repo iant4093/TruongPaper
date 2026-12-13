@@ -95,43 +95,99 @@ describe('toasts and confirmations', () => {
     const visibleTexts = () => Array.from(document.querySelectorAll('.toast .toast-text')).map((el) => el.textContent);
     expect(visibleTexts()).toEqual(['Slice toast 1', 'Slice toast 2', 'Slice toast 3']);
     expect(screen.queryByText('Slice toast 4')).toBeNull(); // 4th held in the host queue, not rendered
+    // Round-37 #11: pin the STORE-eviction premise this leg relies on —
+    // MAX_TOASTS is 3, so pushing the 4th plain toast EVICTED toast 1 from
+    // the store (store holds [2,3,4]) even though the HOST queue retains
+    // all four (hence 1 still renders above). Without this assert the
+    // visible-slice expectations could pass under a store that never
+    // evicts (or evicts differently).
+    expect(useFeedback.getState().toasts.map((t) => t.message)).toEqual([
+      'Slice toast 2', 'Slice toast 3', 'Slice toast 4',
+    ]);
     // Dismiss the first VISIBLE toast via its close button: the held 4th
     // must promote into the freed slot (visible order preserved).
     const firstToast = document.querySelector('.toast')!;
     await act(async () => { fireEvent.click(within(firstToast as HTMLElement).getByRole('button', { name: 'Dismiss message' })); });
     expect(visibleTexts()).toEqual(['Slice toast 2', 'Slice toast 3', 'Slice toast 4']);
+    // The dismiss targeted toast 1, which the store had ALREADY evicted:
+    // the store contents are unchanged ([2,3,4]) — the promotion above is
+    // purely the host queue dropping 1, not a store removal.
+    expect(useFeedback.getState().toasts.map((t) => t.message)).toEqual([
+      'Slice toast 2', 'Slice toast 3', 'Slice toast 4',
+    ]);
   });
 
   it('round-36 #14: hover / focus PAUSE auto-dismiss — expiry while hovered (then focused) re-arms instead of dismissing; leave/blur lets the re-armed timer fire', async () => {
     vi.useFakeTimers();
     render(<FeedbackHost />);
-    // Hover leg.
+    // Hover leg. Round-37 #8 — GRACE-distinct timing: the old leg left at
+    // t=7999, where the grace chain (4000 + 500k) and a FULL 4000 re-arm
+    // (deadline 8000) coincide, so both behaviours passed. Redesigned:
+    // expiry at t=4000 while hovered re-arms a 500ms GRACE re-check
+    // (t=4500 -> t=5000 ...). Leave at t=4600 (just AFTER the t=4500
+    // re-check re-armed to t=5000): the toast must linger until the
+    // t=5000 grace deadline — NOT instantly on leave, and NOT until a
+    // full-rearm deadline of t=8000. Dismissal at t=5001 (≪8000) is only
+    // possible under the grace re-arm.
     act(() => { toast.success('Hover held36'); });
     const hoverEl = screen.getByText('Hover held36').closest('.toast') as HTMLElement;
     expect(hoverEl).toBeTruthy();
     await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
     fireEvent.mouseEnter(hoverEl);
-    // t=4000 expiry lands while hovered → re-arm (visible past the boundary).
+    // t=4000 expiry lands while hovered → GRACE re-arm (visible past it).
     await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
     expect(screen.getByText('Hover held36')).toBeTruthy();
-    await act(async () => { await vi.advanceTimersByTimeAsync(3999); }); // t=7999, re-armed deadline 8000
+    await act(async () => { await vi.advanceTimersByTimeAsync(500); }); // t=4500 grace re-check (hovered) → re-arm t=5000
     expect(screen.getByText('Hover held36')).toBeTruthy();
+    await act(async () => { await vi.advanceTimersByTimeAsync(100); }); // t=4600
     fireEvent.mouseLeave(hoverEl);
-    await act(async () => { await vi.advanceTimersByTimeAsync(2); }); // t=8001: re-armed timer fires (hover now false)
+    await act(async () => { await vi.advanceTimersByTimeAsync(399); }); // t=4999: still lingering to the grace deadline
+    expect(screen.getByText('Hover held36')).toBeTruthy();
+    await act(async () => { await vi.advanceTimersByTimeAsync(2); }); // t=5001: grace deadline fires — BEFORE any full-rearm (8000) deadline
     expect(screen.queryByText('Hover held36')).toBeNull();
-    // Focus leg (fresh toast; focus inside pauses independently of hover).
+    // Focus leg (fresh toast; focus inside pauses independently of hover),
+    // same grace-distinct timing: blur at t=+4600 after the +4500 re-check.
     act(() => { toast.success('Focus held36'); });
     const closeBtn = screen.getByRole('button', { name: 'Dismiss message' });
     await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
     await act(async () => { closeBtn.focus(); });
     expect(document.activeElement).toBe(closeBtn);
-    await act(async () => { await vi.advanceTimersByTimeAsync(1000); }); // expiry while focused → re-arm
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); }); // expiry while focused → grace re-arm
     expect(screen.getByText('Focus held36')).toBeTruthy();
-    await act(async () => { await vi.advanceTimersByTimeAsync(3999); }); // re-armed deadline lands 1ms later
+    await act(async () => { await vi.advanceTimersByTimeAsync(500); }); // +4500 grace re-check (focused) → re-arm +5000
     expect(screen.getByText('Focus held36')).toBeTruthy();
+    await act(async () => { await vi.advanceTimersByTimeAsync(100); }); // +4600
     await act(async () => { closeBtn.blur(); });
-    await act(async () => { await vi.advanceTimersByTimeAsync(2); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(399); }); // +4999: lingering to the grace deadline
+    expect(screen.getByText('Focus held36')).toBeTruthy();
+    await act(async () => { await vi.advanceTimersByTimeAsync(2); }); // +5001: grace fires, ≪ full-rearm +8000
     expect(screen.queryByText('Focus held36')).toBeNull();
+    // Round-37 #9 — OVERLAPPED hover+focus independence: BOTH pause the
+    // toast; mouseLeave while FOCUSED must leave it paused (the t=+5000
+    // grace re-check fires with only focus held → re-arm, still visible);
+    // only the subsequent BLUR releases it (dismissed at the next grace
+    // re-check). A single shared pause flag (cleared by mouseLeave)
+    // would dismiss at +5000 despite the focus.
+    act(() => { toast.success('Overlap held37'); });
+    const overlapEl = screen.getByText('Overlap held37').closest('.toast') as HTMLElement;
+    const overlapClose = screen.getByRole('button', { name: 'Dismiss message' });
+    await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+    fireEvent.mouseEnter(overlapEl);
+    await act(async () => { overlapClose.focus(); });
+    expect(document.activeElement).toBe(overlapClose);
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); }); // +4000 expiry, both held → grace re-arm
+    expect(screen.getByText('Overlap held37')).toBeTruthy();
+    await act(async () => { await vi.advanceTimersByTimeAsync(500); }); // +4500 re-check (both) → re-arm +5000
+    await act(async () => { await vi.advanceTimersByTimeAsync(100); }); // +4600
+    fireEvent.mouseLeave(overlapEl); // hover OFF, focus still ON
+    await act(async () => { await vi.advanceTimersByTimeAsync(401); }); // +5001: +5000 re-check fired FOCUS-ONLY → still paused
+    expect(screen.getByText('Overlap held37')).toBeTruthy();
+    await act(async () => { await vi.advanceTimersByTimeAsync(99); }); // +5100
+    await act(async () => { overlapClose.blur(); }); // focus OFF too — now both released
+    await act(async () => { await vi.advanceTimersByTimeAsync(399); }); // +5499: lingering to the +5500 re-check
+    expect(screen.getByText('Overlap held37')).toBeTruthy();
+    await act(async () => { await vi.advanceTimersByTimeAsync(2); }); // +5501: re-check fires unheld → dismissed
+    expect(screen.queryByText('Overlap held37')).toBeNull();
   });
 
   it('round-36 #15: Dismiss-message close button removes THIS toast from host AND store (by id)', async () => {
@@ -1876,6 +1932,64 @@ describe('Settings: backup & restore', () => {
     expect((screen.getByRole('button', { name: /Restore from backup/ }) as HTMLButtonElement).disabled).toBe(false);
   });
 
+  it('round-37 #12: REVERSE busy gate — a backup hold (importingPlaylists) refuses playlist save/import/delete/edit; deletingPlaylist disjunct blocks the same', async () => {
+    await openApp();
+    await goto('Playlists', /^Playlists$/);
+    const internals = (window as unknown as { __TAURI_INTERNALS__: { invoke: (cmd: string, args?: unknown) => Promise<unknown> } }).__TAURI_INTERNALS__;
+    const invokeSpy = vi.spyOn(internals, 'invoke');
+    const cmdCalls = (cmd: string) => invokeSpy.mock.calls.filter(([c]) => c === cmd).length;
+    // Open a VALID draft first (name typed), so the Save button's only
+    // block below can be the busy hold — not draft invalidity.
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'New playlist' })); });
+    fireEvent.change(screen.getByRole('textbox', { name: 'Playlist name' }), { target: { value: 'HeldDraft37' } });
+    const playlistsBefore = useAppStore.getState().playlists.map((p) => p.playlistId);
+    const saveBtn = () => screen.getByRole('button', { name: 'Save playlist' }) as HTMLButtonElement;
+    const deleteBtn = () => screen.getByRole('button', { name: 'Delete Evening Mix' }) as HTMLButtonElement;
+    const editBtn = () => screen.getByRole('button', { name: 'Edit Evening Mix' }) as HTMLButtonElement;
+    // Under the importing hold the button's label flips to 'Loading…'.
+    const loadBtn = () => screen.getByRole('button', { name: /Load playlists from a file|Loading…/ }) as HTMLButtonElement;
+    expect(saveBtn().disabled).toBe(false); // control: valid draft, no hold → enabled
+    const assertRefused = async (label: string) => {
+      const savesBefore = cmdCalls('playlist_save');
+      const deletesBefore = cmdCalls('playlist_delete');
+      expect(saveBtn().disabled, `${label}: save disabled`).toBe(true);
+      expect(deleteBtn().disabled, `${label}: delete disabled`).toBe(true);
+      expect(editBtn().disabled, `${label}: edit disabled`).toBe(true);
+      expect(loadBtn().disabled, `${label}: import disabled`).toBe(true);
+      await act(async () => { fireEvent.click(saveBtn()); });
+      await act(async () => { fireEvent.click(deleteBtn()); });
+      await act(async () => { fireEvent.click(editBtn()); });
+      await act(async () => { fireEvent.click(loadBtn()); });
+      await act(async () => {});
+      // Refused BEFORE any backend write or confirm dialog (the handlers'
+      // registry recheck returns first), and nothing was saved/deleted.
+      expect(cmdCalls('playlist_save'), `${label}: no playlist_save`).toBe(savesBefore);
+      expect(cmdCalls('playlist_delete'), `${label}: no playlist_delete`).toBe(deletesBefore);
+      expect(screen.queryByRole('alertdialog')).toBeNull();
+      expect(useAppStore.getState().playlists.map((p) => p.playlistId)).toEqual(playlistsBefore);
+    };
+    try {
+      // LEG A — the backup export/restore hold: SettingsView sets
+      // importingPlaylists for the WHOLE backup flight. Simulate that hold
+      // (the in-flight dialog/import itself is already pinned by the
+      // backup legs above; here the REVERSE direction is under test).
+      await act(async () => { setPlaylistsBusy({ importingPlaylists: true }); });
+      await assertRefused('importingPlaylists hold');
+      // LEG B — deletingPlaylist disjunct alone (no import hold): the same
+      // refusals must hold, proving the gate is the disjunction, not just
+      // the importing flag.
+      await act(async () => { setPlaylistsBusy({ importingPlaylists: false, deletingPlaylist: true }); });
+      await assertRefused('deletingPlaylist disjunct');
+    } finally {
+      invokeSpy.mockRestore();
+      await act(async () => { setPlaylistsBusy({ importingPlaylists: false, deletingPlaylist: false, savingDraft: false }); });
+    }
+    // Holds cleared: the valid draft's Save (and the row actions) live again.
+    expect(saveBtn().disabled).toBe(false);
+    expect(deleteBtn().disabled).toBe(false);
+    expect(loadBtn().disabled).toBe(false);
+  });
+
   it('confirms before signing out of Steam and says when a setting was saved', async () => {
     await openApp();
     useAppStore.setState({ steamAccount: 'ian' });
@@ -2991,6 +3105,47 @@ describe('status banner and photo timer', () => {
     expect(bannerText()).toBeNull();
     expect(useFeedback.getState().toasts).toEqual([]);
     expect(undo).not.toHaveBeenCalled();
+  });
+
+  it('round-37 #10: StatusBanner hover/focus PAUSE + grace — banner-only surface (expiry while hovered/focused re-checks after the 500ms grace, not a full STATUS_MS re-arm)', async () => {
+    vi.useFakeTimers();
+    render(<StatusBanner />);
+    const bannerEl = () => document.querySelector('.status-banner') as HTMLElement | null;
+    // Hover leg (plain banner, STATUS_MS 2500, grace 500 — grace-distinct
+    // timing as in the toast leg: leave just after a grace re-check
+    // re-arms, dismissal lands at the next grace deadline ≪ the
+    // full-rearm deadline of 5000).
+    act(() => { toast.success('Banner hover37'); });
+    expect(bannerEl()?.textContent).toContain('Banner hover37');
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    fireEvent.mouseEnter(bannerEl()!);
+    await act(async () => { await vi.advanceTimersByTimeAsync(1500); }); // 2500 expiry while hovered → grace re-arm (3000)
+    expect(bannerEl()?.textContent).toContain('Banner hover37');
+    await act(async () => { await vi.advanceTimersByTimeAsync(500); }); // 3000 grace re-check (hovered) → re-arm 3500
+    await act(async () => { await vi.advanceTimersByTimeAsync(100); }); // 3100
+    fireEvent.mouseLeave(bannerEl()!);
+    await act(async () => { await vi.advanceTimersByTimeAsync(399); }); // 3499: lingering to the grace deadline
+    expect(bannerEl()?.textContent).toContain('Banner hover37');
+    await act(async () => { await vi.advanceTimersByTimeAsync(2); }); // 3501: grace fires — BEFORE a full 2500 re-arm (5000)
+    expect(bannerEl()).toBeNull();
+    expect(useFeedback.getState().toasts).toEqual([]);
+    // Focus leg (fresh banner; focus inside pauses independently).
+    act(() => { toast.success('Banner focus37'); });
+    const closeBtn = document.querySelector('.status-banner-close') as HTMLButtonElement;
+    expect(closeBtn).toBeTruthy();
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    await act(async () => { closeBtn.focus(); });
+    expect(document.activeElement).toBe(closeBtn);
+    await act(async () => { await vi.advanceTimersByTimeAsync(1500); }); // expiry while focused → grace re-arm
+    expect(bannerEl()?.textContent).toContain('Banner focus37');
+    await act(async () => { await vi.advanceTimersByTimeAsync(500); }); // grace re-check (focused) → re-arm
+    await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+    await act(async () => { closeBtn.blur(); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(399); }); // lingering to the grace deadline
+    expect(bannerEl()?.textContent).toContain('Banner focus37');
+    await act(async () => { await vi.advanceTimersByTimeAsync(2); }); // grace fires ≪ full re-arm
+    expect(bannerEl()).toBeNull();
+    expect(useFeedback.getState().toasts).toEqual([]);
   });
 
   it('sets how often photos change from Photography', async () => {

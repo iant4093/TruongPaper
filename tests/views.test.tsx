@@ -219,19 +219,37 @@ describe('Main studio window', () => {
     const realSettings = useAppStore.getState().updateSettings;
     try {
       // Seed a DISTINCT photo default + scene fit, so both restores are
-      // observable changes (not vacuous same-value writes).
-      await act(async () => { await realSettings({ defaultFitMode: 'fill' }); });
-      await act(async () => { await realAdjustments(scene.wallpaperId, { ...scene.adjustments, fitMode: 'fit_black' }); });
+      // observable changes (not vacuous same-value writes). Round-37 #5:
+      // the seeded defaultFitMode must differ from the ATTEMPT (restore)
+      // value photoFitOriginal — seeding a fixed 'fill' was vacuous when
+      // the backend default already WAS 'fill' (the post-restore backend
+      // assert then passed even if the restore never landed). Same for
+      // the seeded scene fit vs the scene's original fit. Both seeds are
+      // verified BACKEND-side before the attempt, so the post-restore
+      // backend asserts below prove a real change landed.
+      const seededFit = photoFitOriginal === 'fit_black' ? 'fill' : 'fit_black';
+      const seededSceneFit = scene.adjustments.fitMode === 'fit_black' ? 'fill' : 'fit_black';
+      expect(seededFit).not.toBe(photoFitOriginal);
+      expect(seededSceneFit).not.toBe(scene.adjustments.fitMode);
+      await act(async () => { await realSettings({ defaultFitMode: seededFit }); });
+      await act(async () => { await realAdjustments(scene.wallpaperId, { ...scene.adjustments, fitMode: seededSceneFit }); });
       await vi.waitFor(async () => {
+        const savedSettingsSeed = await invoke<{ defaultFitMode: string }>('settings_get');
+        expect(savedSettingsSeed.defaultFitMode).toBe(seededFit);
         const saved = await invoke<Array<{ wallpaperId: string; adjustments: { fitMode?: string } }>>('library_list_wallpapers');
-        expect(saved.find((w) => w.wallpaperId === scene.wallpaperId)?.adjustments.fitMode).toBe('fit_black');
+        expect(saved.find((w) => w.wallpaperId === scene.wallpaperId)?.adjustments.fitMode).toBe(seededSceneFit);
       });
       const settingsRestoreArgs: unknown[] = [];
       // Stub ONLY the adjustments restore to reject; settings restore is a
-      // recording wrapper over the real action.
-      useAppStore.setState({
-        updateWallpaperAdjustments: async () => { throw new Error('adjustments restore exploded'); },
-        updateSettings: async (partial) => { settingsRestoreArgs.push(partial); return realSettings(partial); },
+      // recording wrapper over the real action. Round-37 #7: the bare
+      // setState (with the App mounted) goes through act() — a naked
+      // store write outside act triggers React's not-wrapped warning and
+      // can interleave with the mounted tree's updates.
+      await act(async () => {
+        useAppStore.setState({
+          updateWallpaperAdjustments: async () => { throw new Error('adjustments restore exploded'); },
+          updateSettings: async (partial) => { settingsRestoreArgs.push(partial); return realSettings(partial); },
+        });
       });
       // Original failure inside try; finally restores via the SAME helper
       // production test cleanup uses.
@@ -253,11 +271,14 @@ describe('Main studio window', () => {
       expect(settingsRestoreArgs).toEqual([{ defaultFitMode: photoFitOriginal }]);
       const savedSettings = await invoke<{ defaultFitMode: string }>('settings_get');
       expect(savedSettings.defaultFitMode).toBe(photoFitOriginal);
-      // The stubbed adjustments restore itself indeed never landed.
+      // The stubbed adjustments restore itself indeed never landed (the
+      // scene still holds the DISTINCT seeded fit, not the original).
       const savedScene = await invoke<Array<{ wallpaperId: string; adjustments: { fitMode?: string } }>>('library_list_wallpapers');
-      expect(savedScene.find((w) => w.wallpaperId === scene.wallpaperId)?.adjustments.fitMode).toBe('fit_black');
+      expect(savedScene.find((w) => w.wallpaperId === scene.wallpaperId)?.adjustments.fitMode).toBe(seededSceneFit);
     } finally {
-      useAppStore.setState({ updateWallpaperAdjustments: realAdjustments, updateSettings: realSettings });
+      await act(async () => {
+        useAppStore.setState({ updateWallpaperAdjustments: realAdjustments, updateSettings: realSettings });
+      });
       await restoreEachInOwnTry([
         async () => { await realAdjustments(scene.wallpaperId, scene.adjustments); },
         async () => { await realSettings({ defaultFitMode: photoFitOriginal }); },
@@ -405,6 +426,18 @@ describe('Main studio window', () => {
     await vi.waitFor(() => expect(visibleTypes().length).toBeGreaterThan(0));
     expect(visibleTypes().every((type) => type === 'scene')).toBe(true);
     expect(screen.getByRole('button', { name: 'Details for Neon Rain City' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Details for Lo-fi Train Window' })).toBeNull();
+    // Round-37 #6: the Web chip POSITIVE leg — Web was only asserted ABSENT
+    // above (pre-filtered video-only store). In the FULL library the mock
+    // carries a web wallpaper (Audio Orb Visualizer), so the Web button
+    // must EXIST and DRIVING it must filter the grid to web tiles only.
+    expect(wallpapers.some((w) => w.type === 'web')).toBe(true);
+    expect(screen.getByRole('button', { name: 'Web' })).toBeTruthy();
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Web' })); });
+    await vi.waitFor(() => expect(visibleTypes().length).toBeGreaterThan(0));
+    expect(visibleTypes().every((type) => type === 'web')).toBe(true);
+    expect(screen.getByRole('button', { name: 'Details for Audio Orb Visualizer' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Details for Neon Rain City' })).toBeNull();
     expect(screen.queryByRole('button', { name: 'Details for Lo-fi Train Window' })).toBeNull();
     // Back to All so the Photography offline leg below starts unfiltered.
     // Round-27 #5: Lo-fi alone only proves we LEFT Scenes (Lo-fi is also

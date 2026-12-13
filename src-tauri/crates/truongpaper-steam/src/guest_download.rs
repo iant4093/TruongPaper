@@ -628,6 +628,105 @@ fn read_span(file: &mut File, offset: u64, n: usize) -> Option<Vec<u8>> {
     Some(buf)
 }
 
+/// One position-independent read on Windows via overlapped I/O: a fresh
+/// auto-reset event plus an `OVERLAPPED` carrying the EXPLICIT byte
+/// offset are created per call and handed to `ReadFile` on a cloned
+/// handle, so the read starts at `offset` without ever moving the
+/// (shared) file position — `try_clone`/`DuplicateHandle` handles share
+/// the kernel file object and its cursor exactly like the original, so
+/// a seek+read on the clone would corrupt a sequential scan running on
+/// the same file, and only the per-call overlapped offset makes the
+/// read position-independent. The cloned handle is closed when it
+/// drops. `ERROR_IO_PENDING` (only possible when the handle carries
+/// `FILE_FLAG_OVERLAPPED`, which a plain `File` does not, but handled
+/// anyway) is completed through `GetOverlappedResult`. Returns the
+/// number of bytes read (0 at EOF); `None` on any failure.
+#[cfg(windows)]
+fn seek_read_at_overlapped(file: &File, buf: &mut [u8], offset: u64) -> Option<usize> {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle as _;
+    #[repr(C)]
+    struct Overlapped {
+        internal: usize,
+        internal_high: usize,
+        offset: u32,
+        offset_high: u32,
+        h_event: *mut c_void,
+    }
+    extern "system" {
+        fn CreateEventW(
+            lp_event_attributes: *const c_void,
+            b_manual_reset: i32,
+            b_initial_state: i32,
+            lp_name: *const u16,
+        ) -> *mut c_void;
+        fn ReadFile(
+            h_file: *mut c_void,
+            lp_buffer: *mut c_void,
+            n_number_of_bytes_to_read: u32,
+            lp_number_of_bytes_read: *mut u32,
+            lp_overlapped: *mut Overlapped,
+        ) -> i32;
+        fn GetOverlappedResult(
+            h_file: *mut c_void,
+            lp_overlapped: *mut Overlapped,
+            lp_number_of_bytes_transferred: *mut u32,
+            b_wait: i32,
+        ) -> i32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+    const INVALID_HANDLE_VALUE: isize = -1;
+    const ERROR_IO_PENDING: i32 = 997;
+    if buf.len() > u32::MAX as usize {
+        return None;
+    }
+    let clone = file.try_clone().ok()?;
+    let handle = clone.as_raw_handle();
+    let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
+    if event.is_null() || event as isize == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let mut overlapped = Overlapped {
+        internal: 0,
+        internal_high: 0,
+        offset: offset as u32,
+        offset_high: (offset >> 32) as u32,
+        h_event: event,
+    };
+    let mut bytes_read: u32 = 0;
+    // SAFETY: the clone owns its duplicated handle until this call
+    // returns; `ReadFile` writes at most `buf.len()` bytes into `buf`
+    // and reports the count through `bytes_read`.
+    let ok = unsafe {
+        ReadFile(
+            handle,
+            buf.as_mut_ptr() as *mut c_void,
+            buf.len() as u32,
+            &mut bytes_read,
+            &mut overlapped,
+        )
+    };
+    let result = if ok != 0 {
+        Some(bytes_read as usize)
+    } else if std::io::Error::last_os_error().raw_os_error() == Some(ERROR_IO_PENDING) {
+        // SAFETY: `overlapped` still describes the pending transfer on
+        // `event`; waiting completion reports the transferred count.
+        let waited = unsafe { GetOverlappedResult(handle, &mut overlapped, &mut bytes_read, 1) };
+        if waited != 0 {
+            Some(bytes_read as usize)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    // SAFETY: `event` was created above and is closed exactly once here.
+    unsafe {
+        CloseHandle(event);
+    }
+    result
+}
+
 /// Offset reads (`pread`) that never move the shared file position:
 /// candidate ZIP64 record reads run INSIDE a sig scan over the same file,
 /// and a cloned handle shares the file offset on Unix/Windows, so a
@@ -651,13 +750,13 @@ fn read_span_at(file: &File, offset: u64, n: usize) -> Option<Vec<u8>> {
     }
     #[cfg(windows)]
     {
-        use std::os::windows::fs::FileExt as _;
-        // `seek_read(buf, offset)` may short-read; loop to pread semantics.
+        // Position-independent overlapped reads (see
+        // `seek_read_at_overlapped`): a shared-cursor seek+read — on the
+        // original handle or a clone, which shares the kernel cursor —
+        // would corrupt the enclosing sig scan's sequential position.
         let mut filled = 0usize;
         while filled < n {
-            let read = file
-                .seek_read(&mut buf[filled..], offset + filled as u64)
-                .ok()?;
+            let read = seek_read_at_overlapped(file, &mut buf[filled..], offset + filled as u64)?;
             if read == 0 {
                 return None;
             }

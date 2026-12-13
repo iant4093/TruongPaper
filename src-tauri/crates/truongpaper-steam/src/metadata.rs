@@ -14,6 +14,41 @@ pub const PUBLISHED_FILE_DETAILS_URL: &str =
 /// Largest metadata response that is read (1 MiB).
 const MAX_RESPONSE_BYTES: u64 = 1024 * 1024;
 
+/// Largest plausible Workshop file size kept from a response (2 GiB,
+/// the guest-download archive cap in this crate): larger declared
+/// sizes are absurd (they render as exabyte-scale "GB" in the UI) and
+/// drop to the 0 default instead of passing through unchecked.
+const MAX_PLAUSIBLE_FILE_SIZE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Clock-skew allowance for `time_updated`: a Steam timestamp modestly
+/// ahead of the local clock is kept, anything further out is not a
+/// plausible update time.
+const MAX_TIME_UPDATED_SKEW_SECS: u64 = 24 * 60 * 60;
+
+/// Largest `time_updated` value the UI can turn into a JS `Date`
+/// (JS Date max is ±8.64e15 ms; in whole seconds here): anything past
+/// it renders as `Invalid Date`.
+const MAX_DATE_SECS: u64 = 8_640_000_000_000;
+
+fn plausible_file_size(details: &serde_json::Value) -> u64 {
+    u64_field(details, "file_size")
+        .filter(|&size| size <= MAX_PLAUSIBLE_FILE_SIZE_BYTES)
+        .unwrap_or(0)
+}
+
+fn plausible_time_updated(details: &serde_json::Value) -> u64 {
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let max = now_secs
+        .saturating_add(MAX_TIME_UPDATED_SKEW_SECS)
+        .min(MAX_DATE_SECS);
+    u64_field(details, "time_updated")
+        .filter(|&time| time <= max)
+        .unwrap_or(0)
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkshopPreview {
@@ -290,9 +325,9 @@ pub fn parse_published_file_details(
         preview_url: crate::browse::trusted_image_url(
             &str_field(details, "preview_url").unwrap_or_default(),
         ),
-        file_size_bytes: u64_field(details, "file_size").unwrap_or(0),
+        file_size_bytes: plausible_file_size(details),
         tags,
-        time_updated: u64_field(details, "time_updated").unwrap_or(0),
+        time_updated: plausible_time_updated(details),
     })
 }
 
@@ -468,6 +503,40 @@ mod tests {
         let not_found = json!({"response": {"publishedfiledetails": [{"result": 9}]}});
         assert!(parse_published_file_details("1234567", &not_found).is_err());
         assert!(parse_published_file_details("1234567", &json!({})).is_err());
+    }
+
+    #[test]
+    fn absurd_file_size_and_time_updated_are_dropped() {
+        // u64-max / far-future timestamps must not reach the UI as
+        // absurd GB sizes or `Invalid Date` values.
+        let mut body = sample(431960);
+        body["response"]["publishedfiledetails"][0]["file_size"] = json!(u64::MAX);
+        body["response"]["publishedfiledetails"][0]["time_updated"] = json!(u64::MAX);
+        let p = parse_published_file_details("2841928371", &body).unwrap();
+        assert_eq!(p.file_size_bytes, 0);
+        assert_eq!(p.time_updated, 0);
+        // Just over the plausible file-size cap drops to the default;
+        // a far-future (year 2100) update time drops too.
+        let mut body = sample(431960);
+        body["response"]["publishedfiledetails"][0]["file_size"] =
+            json!(MAX_PLAUSIBLE_FILE_SIZE_BYTES + 1);
+        body["response"]["publishedfiledetails"][0]["time_updated"] = json!(4_102_444_800u64);
+        let p = parse_published_file_details("2841928371", &body).unwrap();
+        assert_eq!(p.file_size_bytes, 0);
+        assert_eq!(p.time_updated, 0);
+        // In-range values (including a timestamp slightly ahead of the
+        // local clock, within the skew allowance) are kept verbatim.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut body = sample(431960);
+        body["response"]["publishedfiledetails"][0]["file_size"] =
+            json!(MAX_PLAUSIBLE_FILE_SIZE_BYTES);
+        body["response"]["publishedfiledetails"][0]["time_updated"] = json!(now + 3600);
+        let p = parse_published_file_details("2841928371", &body).unwrap();
+        assert_eq!(p.file_size_bytes, MAX_PLAUSIBLE_FILE_SIZE_BYTES);
+        assert_eq!(p.time_updated, now + 3600);
     }
 
     #[test]

@@ -84,9 +84,9 @@ fn unwrap_value(mut v: &Value) -> &Value {
             Value::Object(entries)
                 if !entries.is_empty()
                     && entries.iter().any(|(k, _)| k == "value")
-                    && entries
-                        .iter()
-                        .all(|(k, _)| matches!(k.as_str(), "value" | "user" | "script")) =>
+                    && entries.iter().all(|(k, _)| {
+                        matches!(k.as_str(), "value" | "user" | "script" | "scriptproperties")
+                    }) =>
             {
                 match entries.iter().rev().find(|(k, _)| k == "value") {
                     Some((_, inner)) => v = inner,
@@ -217,8 +217,13 @@ fn parse_texture_slots(v: &Value) -> Vec<Option<String>> {
 
 /// `combos: { "NAME": 1 }`. Booleans map to 0/1; non-numeric values are skipped.
 fn parse_combos(v: &Value) -> HashMap<String, i32> {
-    let mut out = HashMap::new();
-    if let Some(Value::Object(entries)) = get_unwrapped(v, "combos") {
+    // A sole-`"value"` combos map (`{"value": 3}` — a combo literally named
+    // `value`) must not collapse through the whole-map unwrap to the scalar
+    // `3`: try the raw object as the combos map first, and only fall back
+    // to the unwrapped object when the raw entries parse to nothing (the
+    // binding/wrapper spelling `{"value": {"NAME": 1}}`).
+    let parse_entries = |entries: &Vec<(String, Value)>| -> HashMap<String, i32> {
+        let mut out = HashMap::new();
         // Capped like the other per-pass maps: an uncapped clone of a huge crafted
         // combos object would double its memory for nothing.
         for (k, val) in entries.iter().take(MAX_COMBOS) {
@@ -261,6 +266,25 @@ fn parse_combos(v: &Value) -> HashMap<String, i32> {
             if let Some(n) = n {
                 out.insert(k.clone(), n);
             }
+        }
+        out
+    };
+    let raw = v.get("combos");
+    let unwrapped = get_unwrapped(v, "combos");
+    let mut candidates: Vec<&Vec<(String, Value)>> = Vec::new();
+    if let Some(Value::Object(entries)) = raw {
+        candidates.push(entries);
+    }
+    if let Some(Value::Object(entries)) = unwrapped {
+        if !candidates.iter().any(|c| std::ptr::eq(*c, entries)) {
+            candidates.push(entries);
+        }
+    }
+    let mut out = HashMap::new();
+    for entries in candidates {
+        out = parse_entries(entries);
+        if !out.is_empty() {
+            break;
         }
     }
     out
@@ -424,7 +448,11 @@ fn condition_from_value(name: &str, v: &Value) -> Option<EffectCondition> {
             .map(unwrap_value);
         let value_v = value_v?;
         if let Value::Array(items) = value_v {
-            let values: Vec<f64> = items.iter().filter_map(condition_number).collect();
+            let values: Vec<f64> = items
+                .iter()
+                .take(MAX_CONDITION_VALUES)
+                .filter_map(condition_number)
+                .collect();
             if values.is_empty() {
                 // Empty/all-nonnumeric in-list: never matches (an
                 // unsatisfiable marker), instead of dropping the
@@ -457,7 +485,11 @@ fn condition_from_value(name: &str, v: &Value) -> Option<EffectCondition> {
         });
     }
     if let Value::Array(items) = v {
-        let values: Vec<f64> = items.iter().filter_map(condition_number).collect();
+        let values: Vec<f64> = items
+            .iter()
+            .take(MAX_CONDITION_VALUES)
+            .filter_map(condition_number)
+            .collect();
         if values.is_empty() {
             // Empty/all-nonnumeric in-list: never matches (see the
             // comparison-object array arm above).
@@ -486,6 +518,11 @@ fn condition_from_value(name: &str, v: &Value) -> Option<EffectCondition> {
 
 /// Most conditions one pass/bind/FBO may declare.
 const MAX_CONDITIONS: usize = 64;
+
+/// Most entries examined from one condition in-list (`op: "in"` values):
+/// an uncapped crafted list would otherwise materialise unbounded.
+/// Excess entries are deterministically truncated.
+const MAX_CONDITION_VALUES: usize = 4096;
 
 fn parse_conditions(v: &Value) -> Vec<EffectCondition> {
     let mut out: Vec<EffectCondition> = Vec::new();
@@ -526,14 +563,28 @@ fn parse_conditions(v: &Value) -> Vec<EffectCondition> {
     // A present-but-unusable `conditions` counts as absent for fallback
     // selection: null or a wrong-typed scalar must not shadow a usable
     // `condition` spelling (only array/object forms are consumed below).
-    let usable = |x: &Value| matches!(unwrap_value(x), Value::Array(_) | Value::Object(_));
-    let Some(raw) = v
+    // A raw object also counts as usable even when its whole-map unwrap
+    // collapses to a scalar (`{"value": 5}` is a conditions map with one
+    // entry named `value`, not a wrapped scalar): preserve the raw map
+    // in that case instead of unwrapping it away.
+    let usable = |x: &Value| {
+        matches!(x, Value::Object(_))
+            || matches!(unwrap_value(x), Value::Array(_) | Value::Object(_))
+    };
+    let Some(selected) = v
         .get("conditions")
         .filter(|x| usable(x))
         .or_else(|| v.get("condition").filter(|x| usable(x)))
-        .map(unwrap_value)
     else {
         return out;
+    };
+    let unwrapped = unwrap_value(selected);
+    let raw = if matches!(unwrapped, Value::Array(_) | Value::Object(_))
+        || !matches!(selected, Value::Object(_))
+    {
+        unwrapped
+    } else {
+        selected
     };
     match raw {
         Value::Array(items) => {

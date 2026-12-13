@@ -22,6 +22,10 @@ fn split_directives(raw: &str) -> Vec<&str> {
     // bracket type and expose an inner comma to the splitter. Mismatched
     // closers are ignored (regex content), matched ones pop their opener.
     let mut stack: Vec<char> = Vec::new();
+    // Brace presence alongside the stack (incremented on `{`, decremented
+    // on the matching `}` pop): the quote check below reads it in O(1)
+    // instead of rescanning the whole stack per `"` (O(n²) on long input).
+    let mut brace_count: usize = 0;
     let mut in_quote = false;
     let mut escaped = false;
     let mut prev_significant: Option<char> = None;
@@ -52,15 +56,16 @@ fn split_directives(raw: &str) -> Vec<&str> {
             continue;
         }
         match ch {
-            '"' if quote_starts_field_value(
-                prev_significant,
-                stack.iter().any(|opener| *opener == '{'),
-            ) =>
-            {
+            '"' if quote_starts_field_value(prev_significant, brace_count > 0) => {
                 in_quote = true;
             }
-            '[' | '{' => {
+            '[' => {
                 stack.push(ch);
+                prev_significant = Some(ch);
+            }
+            '{' => {
+                stack.push(ch);
+                brace_count += 1;
                 prev_significant = Some(ch);
             }
             ']' if stack.last() == Some(&'[') => {
@@ -69,6 +74,7 @@ fn split_directives(raw: &str) -> Vec<&str> {
             }
             '}' if stack.last() == Some(&'{') => {
                 stack.pop();
+                brace_count -= 1;
                 prev_significant = Some(ch);
             }
             ',' if stack.is_empty() => {
@@ -135,6 +141,10 @@ fn trim_punctuation_padding(directive: &str) -> String {
     // enclosing brace's state, so a whitespace run reads it in O(1)
     // instead of rescanning the whole typed stack per run.
     let mut brace_in_values: Vec<bool> = Vec::new();
+    // Brace presence alongside the typed stack (parallel to
+    // `brace_in_values`): the `"` check below reads it in O(1) instead of
+    // rescanning the whole stack per quote (O(n²) on long input).
+    let mut brace_count: usize = 0;
     let mut i = 0;
     while i < chars.len() {
         let ch = chars[i];
@@ -169,7 +179,7 @@ fn trim_punctuation_padding(directive: &str) -> String {
             // `,` inside braces) opens quote state; a bare mid-value quote
             // is regex content (see `quote_starts_field_value`).
             let prev_significant = out.chars().rev().find(|c| !c.is_whitespace());
-            let inside_braces = stack.iter().any(|frame| matches!(frame, Frame::Brace));
+            let inside_braces = brace_count > 0;
             if quote_starts_field_value(prev_significant, inside_braces) {
                 in_quote = true;
             }
@@ -244,6 +254,7 @@ fn trim_punctuation_padding(directive: &str) -> String {
             '[' => stack.push(Frame::Bracket),
             '{' => {
                 stack.push(Frame::Brace);
+                brace_count += 1;
                 brace_in_values.push(false);
             }
             ']' => {
@@ -254,6 +265,7 @@ fn trim_punctuation_padding(directive: &str) -> String {
             '}' => {
                 if matches!(stack.last(), Some(Frame::Brace)) {
                     stack.pop();
+                    brace_count -= 1;
                     brace_in_values.pop();
                 }
             }
@@ -288,6 +300,8 @@ fn level_separator_index(directive: &str) -> Option<usize> {
     // regex value must not expose the span's inner `=` as the level
     // separator by popping the wrong opener.
     let mut stack: Vec<char> = Vec::new();
+    // O(1) brace presence alongside the stack (see `split_directives`).
+    let mut brace_count: usize = 0;
     let mut in_quote = false;
     let mut escaped = false;
     let mut prev_significant: Option<char> = None;
@@ -315,15 +329,16 @@ fn level_separator_index(directive: &str) -> Option<usize> {
             continue;
         }
         match ch {
-            '"' if quote_starts_field_value(
-                prev_significant,
-                stack.iter().any(|opener| *opener == '{'),
-            ) =>
-            {
+            '"' if quote_starts_field_value(prev_significant, brace_count > 0) => {
                 in_quote = true;
             }
-            '[' | '{' => {
+            '[' => {
                 stack.push(ch);
+                prev_significant = Some(ch);
+            }
+            '{' => {
+                stack.push(ch);
+                brace_count += 1;
                 prev_significant = Some(ch);
             }
             ']' if stack.last() == Some(&'[') => {
@@ -332,6 +347,7 @@ fn level_separator_index(directive: &str) -> Option<usize> {
             }
             '}' if stack.last() == Some(&'{') => {
                 stack.pop();
+                brace_count -= 1;
                 prev_significant = Some(ch);
             }
             '=' if stack.is_empty() => return Some(i),
@@ -379,6 +395,8 @@ fn directive_has_unbalanced(segment: &str) -> bool {
     // quote) mean absorbed siblings; a mismatched closer is regex
     // content and does not unbalance the segment.
     let mut stack: Vec<char> = Vec::new();
+    // O(1) brace presence alongside the stack (see `split_directives`).
+    let mut brace_count: usize = 0;
     let mut in_quote = false;
     let mut escaped = false;
     let mut prev_significant: Option<char> = None;
@@ -406,15 +424,16 @@ fn directive_has_unbalanced(segment: &str) -> bool {
             continue;
         }
         match ch {
-            '"' if quote_starts_field_value(
-                prev_significant,
-                stack.iter().any(|opener| *opener == '{'),
-            ) =>
-            {
+            '"' if quote_starts_field_value(prev_significant, brace_count > 0) => {
                 in_quote = true;
             }
-            '[' | '{' => {
+            '[' => {
                 stack.push(ch);
+                prev_significant = Some(ch);
+            }
+            '{' => {
+                stack.push(ch);
+                brace_count += 1;
                 prev_significant = Some(ch);
             }
             ']' if stack.last() == Some(&'[') => {
@@ -423,6 +442,7 @@ fn directive_has_unbalanced(segment: &str) -> bool {
             }
             '}' if stack.last() == Some(&'{') => {
                 stack.pop();
+                brace_count -= 1;
                 prev_significant = Some(ch);
             }
             _ => {
@@ -443,6 +463,8 @@ fn directive_has_unbalanced(segment: &str) -> bool {
 fn split_salvage_pieces(segment: &str) -> Vec<&str> {
     let mut pieces = Vec::new();
     let mut stack: Vec<char> = Vec::new();
+    // O(1) brace presence alongside the stack (see `split_directives`).
+    let mut brace_count: usize = 0;
     let mut in_quote = false;
     let mut escaped = false;
     let mut prev_significant: Option<char> = None;
@@ -468,15 +490,16 @@ fn split_salvage_pieces(segment: &str) -> Vec<&str> {
         }
         match ch {
             '\\' => escaped = true,
-            '"' if quote_starts_field_value(
-                prev_significant,
-                stack.iter().any(|opener| *opener == '{'),
-            ) =>
-            {
+            '"' if quote_starts_field_value(prev_significant, brace_count > 0) => {
                 in_quote = true;
             }
-            '[' | '{' => {
+            '[' => {
                 stack.push(ch);
+                prev_significant = Some(ch);
+            }
+            '{' => {
+                stack.push(ch);
+                brace_count += 1;
                 prev_significant = Some(ch);
             }
             ']' if stack.last() == Some(&'[') => {
@@ -485,6 +508,7 @@ fn split_salvage_pieces(segment: &str) -> Vec<&str> {
             }
             '}' if stack.last() == Some(&'{') => {
                 stack.pop();
+                brace_count -= 1;
                 prev_significant = Some(ch);
             }
             ',' => {
@@ -531,38 +555,72 @@ fn fresh_bracketed_directive_piece(piece: &str) -> bool {
     if piece.is_empty() {
         return false;
     }
-    // One `[...]` group starting at `at` (pointing at `[`): after `[` and
-    // any padding, either `{` (field list) or a span name followed by
-    // padding and `{`/`]`. Anything else (a regex class, `[]=`, ...) is
-    // not a directive start.
-    fn bracket_group_is_directive_start(bytes: &[u8], at: usize) -> bool {
-        let skip_ws = |mut i: usize| {
-            while i < bytes.len() && (bytes[i] as char).is_whitespace() {
-                i += 1;
-            }
-            i
-        };
-        let mut i = skip_ws(at + 1);
-        if bytes.get(i) == Some(&b'{') {
+    // One `[...]` group starting at `group` (pointing at `[`): after `[`
+    // and any padding, either `{` (field list) or a span name followed by
+    // padding and `{` (span + fields) or `]` (span-only). Anything else
+    // (a regex class, `[]=`, ...) is not a directive start.
+    fn bracket_group_is_directive_start(group: &str) -> bool {
+        // A pure regex range class (`a-z`, `a-zA-Z`, `0-9`, …): repeated
+        // single-char `-` single-char ranges over ASCII alphanumerics,
+        // nothing else. A span *named* exactly that is indistinguishable
+        // from the class in a field's regex value (`{msg=[a-z]}`), so
+        // the class reading wins for the span-only form.
+        fn is_pure_range_class(name: &str) -> bool {
+            let name = name.strip_prefix('^').unwrap_or(name);
+            let chars: Vec<char> = name.chars().collect();
+            chars.len() >= 3
+                && chars.len() % 3 == 0
+                && chars.iter().enumerate().all(|(idx, &c)| {
+                    if idx % 3 == 1 {
+                        c == '-'
+                    } else {
+                        c.is_ascii_alphanumeric()
+                    }
+                })
+        }
+        let after_open = group[1..].trim_start();
+        if after_open.starts_with('{') {
             return true;
         }
-        // Span name: identifier-ish run (letters/digits/`_`/`-`/`.`).
-        let name_start = i;
-        while i < bytes.len()
-            && ((bytes[i] as char).is_ascii_alphanumeric()
-                || matches!(bytes[i], b'_' | b'-' | b'.'))
-        {
-            i += 1;
-        }
-        if i == name_start {
+        // Span name candidate: any run of chars other than the group
+        // delimiters (`]`/`{`/`}`/`=`), trimmed — so spaced (`my span`),
+        // colon (`ns:span`) and unicode span names count, where the old
+        // ASCII identifier-ish run missed them entirely.
+        let Some((name_end, delimiter)) = after_open
+            .char_indices()
+            .find(|&(_, c)| matches!(c, ']' | '{' | '}' | '='))
+        else {
+            return false;
+        };
+        let name = after_open[..name_end].trim();
+        // A fresh span-only (or span+fields) start requires a valid span
+        // name token — a letter/`_` start (unicode letters included) —
+        // not a regex class: `[a-z]}…` (a class inside a field value,
+        // its `]` followed by the field's `}`), `[^a-z]…` and `[0-9]…`
+        // are classes, never directive starts.
+        let Some(first) = name.chars().next() else {
+            return false;
+        };
+        if !(first.is_alphabetic() || first == '_') || is_pure_range_class(name) {
             return false;
         }
-        let i = skip_ws(i);
-        matches!(bytes.get(i), Some(b'{') | Some(b']'))
+        match delimiter {
+            '{' => true,
+            ']' => {
+                // Span-only form: the closing `]` must be the directive's
+                // own — followed by padding, then `=` (the level
+                // separator) or the end of the piece. A class `]` inside
+                // a regex value is followed by field/directive content
+                // (`}`, `]`, …), never by `=`/end.
+                let after_close = after_open[name_end + delimiter.len_utf8()..].trim_start();
+                after_close.is_empty() || after_close.starts_with('=')
+            }
+            _ => false,
+        }
     }
     let bytes = piece.as_bytes();
     if bytes[0] == b'[' {
-        return bracket_group_is_directive_start(bytes, 0);
+        return bracket_group_is_directive_start(piece);
     }
     // Bare target head: identifier/path chars up to the first `[`, with
     // padding allowed between the head and the bracket. An `=` or brace
@@ -580,7 +638,7 @@ fn fresh_bracketed_directive_piece(piece: &str) -> bool {
     while i < bytes.len() && (bytes[i] as char).is_whitespace() {
         i += 1;
     }
-    i < bytes.len() && bytes[i] == b'[' && bracket_group_is_directive_start(bytes, i)
+    i < bytes.len() && bytes[i] == b'[' && bracket_group_is_directive_start(&piece[i..])
 }
 
 /// Parses one directive segment into `valid`, salvaging absorbed siblings
@@ -595,12 +653,13 @@ fn fresh_bracketed_directive_piece(piece: &str) -> bool {
 /// filter one by one avoids that re-split entirely.
 /// Bounded piece salvage for an unbalanced segment (see the salvage
 /// comment in [`collect_directives`]): re-split on raw commas and try
-/// longest combinations first. The candidate-byte budget is *per start
-/// piece*: an oversized candidate is skipped (shorter combinations from
-/// the same start, then later starts, still get their turn) instead of
-/// aborting the whole salvage, and the budget resets at each start so
-/// early longest joins from a broken head cannot exhaust it for the
-/// valid directives starting later.
+/// longest combinations first. The candidate-byte *and* parse-attempt
+/// budgets are *per start piece*: an oversized/exhausted candidate is
+/// skipped (shorter combinations from the same start, then later
+/// starts, still get their turn) instead of aborting the whole
+/// salvage, and both budgets reset at each start so early longest
+/// joins from a broken head cannot exhaust it for the valid directives
+/// starting later.
 fn salvage_unbalanced_directive(
     directive: &str,
     valid: &mut Vec<tracing_subscriber::filter::Directive>,
@@ -612,10 +671,10 @@ fn salvage_unbalanced_directive(
     // Bounded salvage: the longest-first search below is O(pieces^3) in
     // candidate bytes, so a multi-KB unbalanced `RUST_LOG` (one segment
     // absorbing thousands of comma pieces) would stall startup joining
-    // and re-parsing ever-longer candidates. Cap the pieces considered,
-    // the parse attempts, and the candidate bytes joined per start; past
-    // the pieces/attempts caps the segment simply yields nothing more
-    // (the caller falls back to the default filter when nothing else
+    // and re-parsing ever-longer candidates. Cap the pieces considered
+    // and, per start, the parse attempts and candidate bytes joined;
+    // past the pieces cap the segment simply yields nothing (the
+    // caller falls back to the default filter when nothing else
     // parsed).
     const MAX_SALVAGE_PIECES: usize = 64;
     const MAX_SALVAGE_ATTEMPTS: usize = 256;
@@ -623,16 +682,20 @@ fn salvage_unbalanced_directive(
     if pieces.len() < 2 || pieces.len() > MAX_SALVAGE_PIECES {
         return;
     }
-    let mut attempts = 0usize;
     let mut start = 0;
     while start < pieces.len() {
-        // Per-start budget (reset): see the fn doc above.
+        // Per-start budgets (reset): see the fn doc above.
         let mut candidate_bytes = 0usize;
+        let mut attempts = 0usize;
         let mut consumed = None;
         for end in (start + 1..=pieces.len()).rev() {
             attempts += 1;
             if attempts > MAX_SALVAGE_ATTEMPTS {
-                return;
+                // This start exhausted its attempt budget: skip to the
+                // next start with a fresh budget (not a whole-salvage
+                // abort — a broken head's failed joins must not lose
+                // the valid directives starting later).
+                break;
             }
             let joined = pieces[start..end].join(",");
             if joined.len() > MAX_SALVAGE_CANDIDATE_BYTES {
@@ -963,6 +1026,35 @@ mod tests {
     }
 
     #[test]
+    fn span_only_fresh_detection_rejects_regex_classes_and_widens_span_names() {
+        // A regex class inside a field value is not a span-only start:
+        // `[a-z]}…` (class `]` then the field's `}`), a pure range class
+        // even in `]=` form, a negated class, and a digit-start class.
+        for piece in [
+            "[a-z]}]=debug",
+            "[a-z]=debug",
+            "[0-9]=debug",
+            "[^a-z]=debug",
+            "valid[a-z]=debug",
+            "[span]}]=debug",
+        ] {
+            assert!(!fresh_bracketed_directive_piece(piece), "{piece:?}");
+        }
+        // Spaced, colon and unicode span names are valid span tokens.
+        for piece in [
+            "[my span]=debug",
+            "[my span{y=2}]=debug",
+            "[ns:span]=debug",
+            "valid[ns:span]=debug",
+            "[\u{30b9}\u{30d1}\u{30f3}]=debug",
+            "[span]",
+            "[span] = debug",
+        ] {
+            assert!(fresh_bracketed_directive_piece(piece), "{piece:?}");
+        }
+    }
+
+    #[test]
     fn bracketed_span_sibling_is_not_swallowed_as_a_field() {
         let filter = build_env_filter("bad[{x=1,valid[span{y=2}]=debug", "truongpaper=info");
         let text = filter.to_string();
@@ -1020,6 +1112,24 @@ mod tests {
         let text = filter.to_string();
         assert!(text.contains("valid=debug"), "{text}");
         assert!(!text.contains("bad"), "{text}");
+    }
+
+    #[test]
+    fn salvage_attempts_budget_is_per_start_not_global_abort() {
+        // Dozens of failing pieces each burn their longest-first joins
+        // from their own start — far past the old global attempt cap in
+        // aggregate — yet the valid sibling at the last start must
+        // still salvage on its fresh per-start budget.
+        let mut raw = String::from("bad[{x=1");
+        for n in 0..60 {
+            raw.push_str(&format!(",p{n}=boguslevel"));
+        }
+        raw.push_str(",valid=debug");
+        let filter = build_env_filter(&raw, "truongpaper=info");
+        let text = filter.to_string();
+        assert!(text.contains("valid=debug"), "{text}");
+        assert!(!text.contains("bad"), "{text}");
+        assert!(!text.contains("boguslevel"), "{text}");
     }
 
     #[test]

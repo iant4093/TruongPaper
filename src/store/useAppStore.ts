@@ -271,6 +271,19 @@ function cancelSteamLoginBackend(): Promise<void> {
 function fingerprintMatches(captured: string, other: string): boolean {
   return captured.trim() === other.trim();
 }
+
+/** Canonical Application-type classifier, mirroring the backend: Rust-trim
+ *  the stored type, then ASCII-case-fold (A–Z only — NEVER JS `toLowerCase()`,
+ *  which also folds non-ASCII code points the backend keeps distinct). The
+ *  backend accepts `"Application"` / `" Application "` as an Application
+ *  wallpaper, so an exact `type === 'application'` gate misses those
+ *  spellings locally: the apply would skip the trust park and the backend
+ *  would then refuse it at spawn with no prompt. Every exact application
+ *  check in this store must go through this classifier. */
+export function isApplicationWallpaperType(type: unknown): boolean {
+  return typeof type === 'string'
+    && rustTrim(type).replace(/[A-Z]/g, (c) => c.toLowerCase()) === 'application';
+}
 /** Ordering token for cross-window selected-monitor events; older tokens lose. */
 let selectedMonitorSeq = 0;
 /** Highest selected-monitor token applied in this window. */
@@ -466,10 +479,20 @@ function canonicalizeSettingsPatchValue(key: string, value: unknown): unknown {
       return valid ? value : 'auto';
     }
     case 'photoCaptionByMonitor': {
+      // A null map is what the backend stores as `{}` (its JSON null reads
+      // as an absent/empty map): canonicalize it to `{}` instead of passing
+      // it verbatim, or the rollback intended-check falsely rejects a
+      // landed write and the synthesis poisons `confirmedSettings` with null.
+      if (value === null) return {};
       if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
       // Core sanitize: drop empty/whitespace-only/overlong (>256 chars)/
       // control-char keys, keep the first 64 (BTreeMap = code-point order),
-      // and default missing caption parts to false.
+      // and default missing caption parts to false. Entries whose value
+      // JSON-drops on the wire (`undefined`/function/symbol) never reach the
+      // backend map at all, so they must not count toward the 64 cap —
+      // counting them falsely rejects a landed write (a surviving 65th
+      // entry the backend kept looks truncated) and poisons the
+      // synthesized `confirmedSettings` with the truncated map.
       const compareCodePoints = (a: string, b: string): number => {
         const aa = [...a];
         const bb = [...b];
@@ -482,10 +505,18 @@ function canonicalizeSettingsPatchValue(key: string, value: unknown): unknown {
       };
       return Object.fromEntries(
         Object.entries(value as Record<string, unknown>)
+          .filter(([, parts]) => parts !== undefined && typeof parts !== 'function' && typeof parts !== 'symbol')
           .filter(([k]) => rustTrim(k).length > 0 && [...k].length <= 256 && !/[\u0000-\u001f\u007f-\u009f]/.test(k))
           .sort(([a], [b]) => compareCodePoints(a, b))
           .slice(0, 64)
           .map(([k, parts]): [string, unknown] => {
+            // Seq-form parts (`[time, album, exif]`, the backend tuple
+            // spelling) map by index; object-form parts by field name.
+            // Mapping an array through the object fields alone read every
+            // part as all-false, falsely rejecting the landed write.
+            if (Array.isArray(parts)) {
+              return [k, { time: parts[0] === true, album: parts[1] === true, exif: parts[2] === true }];
+            }
             const p = parts && typeof parts === 'object' ? parts as Record<string, unknown> : {};
             return [k, { time: p.time === true, album: p.album === true, exif: p.exif === true }];
           }),
@@ -1079,7 +1110,19 @@ export const useAppStore = create<AppState>((set, get) => {
           // dropped attempt). Immediate retries cover the common one-shot
           // transient; after a few consecutive requeues, back off between
           // passes so a persistently failing read cannot spin this loop.
+          // BOUNDED: after a fixed number of consecutive requeued attempts
+          // the loop stops instead of re-reading `settings_get` every
+          // second forever on a PERMANENT read failure (the converge never
+          // converges, so the unconverged limit simply stays stale until
+          // the next trigger). Dropping the pending flag here means only
+          // a NEWER trigger (a later `setCacheLimit` error/mirror calling
+          // the converge again, which re-arms this chain with a fresh
+          // attempt budget) requeues — timer advancement alone never does.
           requeuedPasses += 1;
+          if (requeuedPasses >= 5) {
+            pendingCacheLimitConverge = false;
+            return;
+          }
           if (requeuedPasses >= 3) {
             const delay = Math.min(50 * 2 ** (requeuedPasses - 3), 1000);
             await new Promise<void>((resolve) => { setTimeout(resolve, delay); });
@@ -1689,6 +1732,29 @@ export const useAppStore = create<AppState>((set, get) => {
       const albumCommittedAndAbsentFromBackend = (slug: string): boolean =>
         stampKeysForSlug(slug).some((k) => (albumCommittedSeqBySlug.get(k) ?? 0) > 0)
         && !stampKeysForSlug(slug).some((k) => backendAlbumSlugKeys.has(k));
+      // ANY committed toggle-ON stamp, not only `> baseline`: on a retry
+      // run (the migrated flag is still unwritten, which is exactly when
+      // this migration is running at all) a user toggle-ON that committed
+      // BEFORE this load's baseline compares EQUAL to that baseline, so
+      // `albumMutatedDuringMigration`'s `> baseline` checks miss it and
+      // the migration's post-add disable toggle would switch the album
+      // back off over the user's committed toggle-ON. Like the remove arm
+      // above, honor ANY committed stamp (`> 0`) here. A committed
+      // toggle-OFF is not a toggle-ON: its toggle-off stamp is still this
+      // slug's newest started stamp (a toggle-ON/add clears that stamp),
+      // so the disable toggle still runs after the add's enabled upsert
+      // and leaves the album disabled as the user committed.
+      const albumAnyCommittedToggleOn = (slug: string): boolean => {
+        const keys = stampKeysForSlug(slug);
+        if (!keys.some((k) => (albumCommittedSeqBySlug.get(k) ?? 0) > 0)) return false;
+        const latestStarted = keys.reduce(
+          (latest, k) => Math.max(latest, albumMutationSeqBySlug.get(k) ?? 0), 0,
+        );
+        const latestToggleOff = keys.reduce(
+          (latest, k) => Math.max(latest, albumToggleOffSeqBySlug.get(k) ?? 0), 0,
+        );
+        return !(latestToggleOff > 0 && latestToggleOff === latestStarted);
+      };
       const albumPermanentlySkippedByUserOp = (slug: string): boolean =>
         albumCommittedDuringMigration(slug) || albumCommittedAndAbsentFromBackend(slug);
       const albumMutatedDuringMigration = (slug: string): boolean =>
@@ -1766,8 +1832,12 @@ export const useAppStore = create<AppState>((set, get) => {
           }
           // Recheck before the disable toggle too: a user toggle/remove
           // landing while THIS add was in flight must not be overwritten by
-          // the migration's legacy `isEnabled: false`.
-          if (album.isEnabled === false && !albumMutatedDuringMigration(album.albumSlug)) {
+          // the migration's legacy `isEnabled: false`. The any-committed
+          // toggle-ON arm covers a toggle-ON committed before this load's
+          // baseline (equal to it, so the `> baseline` mutated check above
+          // misses it on a retry run with the migrated flag unwritten).
+          if (album.isEnabled === false && !albumMutatedDuringMigration(album.albumSlug)
+            && !albumAnyCommittedToggleOn(album.albumSlug)) {
             await invoke('photo_toggle_album', { albumSlug: album.albumSlug, enabled: false });
           }
         } catch (error) {
@@ -4148,7 +4218,7 @@ export const useAppStore = create<AppState>((set, get) => {
         // No alreadyHere bypass: a fingerprint change must re-enter the trust prompt
         // even when this display already shows the wallpaper, or every retry is refused
         // by the backend with no re-trust path.
-        if (wallpaper?.type === 'application') {
+        if (wallpaper && isApplicationWallpaperType(wallpaper.type)) {
           // Backend trust (enforced again at spawn) is the only trust that counts. When it
           // is missing, park the apply in `pendingUntrustedApplication` for the UI to
           // confirm and throw CancelledError so callers show no spurious error toast.
@@ -4174,6 +4244,10 @@ export const useAppStore = create<AppState>((set, get) => {
               if (deletedWallpaperTombstones.has(wallpaper.wallpaperId)) throw new CancelledError();
               // Abort BEFORE prompting (mirror `applicationTrust`): consent cannot
               // bind to bytes that could not be read, so never park a null fingerprint.
+              // Promote first: this apply may have superseded the parked
+              // occupant (or its monitor may be gone), and throwing straight
+              // out would leave that stale occupant blocking the queue.
+              promoteQueuedUntrustedApplication();
               throw new Error(`Could not read the current executable fingerprint of “${wallpaper.title ?? wallpaper.wallpaperId}” before prompting to trust it; refusing to ask.`);
             }
             parkUntrusted(fingerprint);
@@ -4202,6 +4276,10 @@ export const useAppStore = create<AppState>((set, get) => {
           } else if (libraryFetchFailed) {
             if (applySeqByMonitor.get(monitorId) !== seq) throw new CancelledError();
             if (deletedWallpaperTombstones.has(source.wallpaperId)) throw new CancelledError();
+            // Promote first (as on the known-locally path above): throwing
+            // straight out would leave a stale occupant this apply
+            // superseded blocking every queued prompt behind it.
+            promoteQueuedUntrustedApplication();
             throw new Error(`Could not read the current executable fingerprint of “${source.wallpaperId}” before prompting to trust it; refusing to ask.`);
           }
         }
@@ -4444,18 +4522,51 @@ export const useAppStore = create<AppState>((set, get) => {
         const presentAtStart = new Set(get().wallpapers.map((w) => w.wallpaperId));
         const deleteGenerationsAtCapture = deleteGenerationsAtStart();
         const deleteInFlightAtStart = deleteInFlightIdsAtStart();
+        // Favorite epochs at re-list start (like `recoverFromWriteError`):
+        // a favorite toggle for this wallpaper landing/settling during the
+        // flight is fresher than the snapshot's `isFavorite`, so the
+        // stale-branch targeted replace below must preserve the local
+        // favorite over it instead of reverting to the snapshot value.
+        const favoriteSeqAtListStart = new Map(favoriteSeqByWallpaper);
+        const favoriteSettledSeqAtListStart = new Map(favoriteSettledSeqByWallpaper);
         const listed = await invoke<WallpaperItem[]>('library_list_wallpapers');
         set((state) => {
-          // A landing during this re-list is fresher than the snapshot, and a
-          // wallpaper deleted during the flight (tombstoned, or present at
+          // A wallpaper deleted during the flight (tombstoned, or present at
           // fetch start and gone now) must not be brought back by the preset
-          // landing — skip the replace in both cases (the epoch bump above
+          // landing — skip the replace in that case (the epoch bump above
           // already landed this preset).
           const deletedDuringFlight = wasDeletedDuringFlight(wallpaperId, deleteGenerationsAtCapture, deleteInFlightAtStart);
           const goneNow = presentAtStart.has(wallpaperId)
             && !state.wallpapers.some((w) => w.wallpaperId === wallpaperId);
-          if (liveWallpapersLandedSeq !== startWallpapersLandedSeq || deletedDuringFlight || goneNow) {
+          if (deletedDuringFlight || goneNow) {
             return state;
+          }
+          // A landing during this re-list is fresher than the snapshot for
+          // everything EXCEPT this preset application: discarding the whole
+          // re-list would lose the applied preset values entirely (the epoch
+          // bump above only guards other snapshots, it lands nothing here).
+          // Land a TARGETED replace instead, mirroring
+          // `recoverFromWriteError`'s stale branch: only this wallpaper
+          // takes the listed value, merged over the pending/scheduled-since
+          // fields `mergeListedWallpapers` preserves (pending fields and
+          // fields settled during the flight) and with a favorite toggled
+          // since the re-list started preserved from local state.
+          if (liveWallpapersLandedSeq !== startWallpapersLandedSeq) {
+            const fresh = listed.find((w) => w.wallpaperId === wallpaperId);
+            if (!fresh) return state;
+            const mergedFresh = mergeListedWallpapers(state.wallpapers, [fresh], pendingAtDrain)[0] ?? fresh;
+            const preservedFresh = preserveLocalFavoriteIfChangedSince(
+              state.wallpapers.find((w) => w.wallpaperId === wallpaperId),
+              mergedFresh,
+              {
+                seq: favoriteSeqAtListStart.get(wallpaperId) ?? 0,
+                settled: favoriteSettledSeqAtListStart.get(wallpaperId) ?? 0,
+              },
+            );
+            spendDeletedWallpaperTombstones([wallpaperId], deleteInFlightAtStart);
+            return {
+              wallpapers: replaceWallpaper(state.wallpapers, [preservedFresh], wallpaperId),
+            };
           }
           if (listed.some((w) => w.wallpaperId === wallpaperId)) {
             spendDeletedWallpaperTombstones([wallpaperId], deleteInFlightAtStart);

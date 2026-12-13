@@ -1557,6 +1557,8 @@ mod tests {
             initial_alpha: 1.0,
             size: 3e38,
             initial_size: 3e38,
+            oscillate_base_alpha: 1.0,
+            oscillate_base_size: 3e38,
             age: 0.0,
             lifetime: 1.0,
             noise_seed: 0.0,

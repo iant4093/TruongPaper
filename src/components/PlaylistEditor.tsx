@@ -185,8 +185,46 @@ export const PlaylistEditor: React.FC<{
   // that case and the refusal stayed silent.
   const renderDraftWorkshop = draft.items.filter((i) => i.kind === 'workshop');
   const renderDraftPhotos = draft.items.filter((i) => i.kind === 'photo_api_draw');
-  const stashTotalItems = fullList(renderDraftWorkshop, stash.workshop).length
-    + (renderDraftPhotos.length > 0 ? fullList(renderDraftPhotos, stash.photos) : stash.photos).length;
+  const effectiveWorkshopPicks = fullList(renderDraftWorkshop, stash.workshop);
+  // Synthetic fallback draws are NOT picks: the photos_only forced draw
+  // (isSyntheticForcedDraw above) and the mixed-mode fallback draw
+  // switchMode inserts when no photo pick exists and none was explicitly
+  // zeroed (a lone on-screen draw with an empty, non-explicit photos
+  // stash can only be that fallback — a real pick always commits to the
+  // stash). Counting either inflated the cap total by one and asked the
+  // hint to explain a phantom pick. Effective photos are the stash's real
+  // picks whenever the on-screen draw is synthetic (stash.photos is empty
+  // by definition then, so the count is honestly 0).
+  const isMixedFallbackDraw = draft.mode === 'mixed'
+    && renderDraftPhotos.length === 1 && stash.photos.length === 0 && stash.photosExplicit !== true;
+  const isHintSyntheticDraw = isSyntheticForcedDraw || isMixedFallbackDraw;
+  const effectivePhotoPicks = isHintSyntheticDraw
+    ? stash.photos
+    : (renderDraftPhotos.length > 0 ? fullList(renderDraftPhotos, stash.photos) : stash.photos);
+  const stashTotalItems = effectiveWorkshopPicks.length + effectivePhotoPicks.length;
+  // Cap-hint breakdown: picks past the cap IN THIS MODE (the effective
+  // picks of the kinds this mode shows that the capped draft view does
+  // not include) vs picks HIDDEN IN THE OTHER MODE (effective picks of
+  // the kind this mode does not show). Mixed shows both kinds, so its
+  // past-cap excess is same-mode, never other-mode hidden. The synthetic
+  // draw is excluded from every count (visible or effective).
+  const visibleWorkshopPicks = renderDraftWorkshop.length;
+  const visiblePhotoPicks = isHintSyntheticDraw ? 0 : renderDraftPhotos.length;
+  const sameModePastCapPicks = draft.mode === 'photos_only'
+    ? Math.max(0, effectivePhotoPicks.length - visiblePhotoPicks)
+    : draft.mode === 'workshop_only'
+      ? Math.max(0, effectiveWorkshopPicks.length - visibleWorkshopPicks)
+      : Math.max(0, effectiveWorkshopPicks.length - visibleWorkshopPicks)
+        + Math.max(0, effectivePhotoPicks.length - visiblePhotoPicks);
+  const otherModeHiddenPicks = draft.mode === 'photos_only'
+    ? Math.max(0, effectiveWorkshopPicks.length - visibleWorkshopPicks)
+    : draft.mode === 'workshop_only'
+      ? Math.max(0, effectivePhotoPicks.length - visiblePhotoPicks)
+      : 0;
+  const capHintBreakdown = [
+    ...(sameModePastCapPicks > 0 ? [`${sameModePastCapPicks} picks past the limit in this mode`] : []),
+    ...(otherModeHiddenPicks > 0 ? [`${otherModeHiddenPicks} picks hidden in the other mode`] : []),
+  ].join(', ');
   const limitHit = draft.items.length > MAX_PLAYLIST_ITEMS
     || (limitHitAttempt && (draft.items.length >= MAX_PLAYLIST_ITEMS || stashTotalItems >= MAX_PLAYLIST_ITEMS));
   const capItems = (items: PlaylistItem[]): PlaylistItem[] => {
@@ -329,7 +367,7 @@ export const PlaylistEditor: React.FC<{
         )}
       </div>
       {limitHit && (
-        <div role="status" className="view-subtitle">Playlist limit of {MAX_PLAYLIST_ITEMS} items reached{stashTotalItems > draft.items.length ? ` (${stashTotalItems} picks including picks hidden in the other mode)` : ''} — remove an item before adding more.</div>
+        <div role="status" className="view-subtitle">Playlist limit of {MAX_PLAYLIST_ITEMS} items reached{capHintBreakdown ? ` (${stashTotalItems} picks including ${capHintBreakdown})` : stashTotalItems > draft.items.length ? ` (${stashTotalItems} picks including picks hidden in the other mode)` : ''} — remove an item before adding more.</div>
       )}
 
       <div className="playlist-editor-row">

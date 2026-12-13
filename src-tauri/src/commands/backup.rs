@@ -727,6 +727,45 @@ fn s(err: impl std::fmt::Display) -> String {
     err.to_string()
 }
 
+/// Tolerant reader for the stored pending-photo-favorites list, shared by
+/// the export read in [`build_backup`] and the import-side restore in
+/// [`restore_photo_favorites`]: a strict `get_setting::<Vec<String>>`
+/// loses *every* pending id when the blob is mixed-type (`["a", 42,
+/// "b"]`) or carries an overflowing number literal, while the tolerant
+/// parse keeps every string id (non-strings dropped, overflow literals
+/// clamped / unparseable elements salvaged away by
+/// [`crate::models::tolerant_json_value`]). Returns the salvaged ids
+/// plus whether the stored blob may be overwritten: `false` only when
+/// a blob is present but is not a salvageable array at all, in which
+/// case the raw value must be preserved untouched (see
+/// `restore_photo_favorites`).
+fn load_pending_photo_favorite_ids(conn: &Connection) -> Result<(Vec<String>, bool), String> {
+    let raw_pending: Option<String> = conn
+        .query_row(
+            "SELECT value_json FROM settings WHERE key = ?1",
+            params![truongpaper_core::SETTING_PENDING_FAVORITES],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(s)?;
+    let Some(raw) = raw_pending else {
+        return Ok((Vec::new(), true));
+    };
+    if let Ok(ids) = serde_json::from_str::<Vec<String>>(&raw) {
+        return Ok((ids, true));
+    }
+    match crate::models::tolerant_json_value(&raw) {
+        Some(Value::Array(items)) => Ok((
+            items
+                .iter()
+                .filter_map(|item| item.as_str().map(String::from))
+                .collect(),
+            true,
+        )),
+        _ => Ok((Vec::new(), false)),
+    }
+}
+
 /// Builds the backup from the database and the current settings (as JSON).
 pub fn build_backup(conn: &Connection, settings: Value) -> Result<Backup, String> {
     let rows = db::list_wallpapers(conn)?;
@@ -775,10 +814,11 @@ pub fn build_backup(conn: &Connection, settings: Value) -> Result<Backup, String
                 .filter(|id| !id.is_empty()),
         );
     }
-    let pending: Vec<String> =
-        truongpaper_core::get_setting(conn, truongpaper_core::SETTING_PENDING_FAVORITES)
-            .map_err(s)?
-            .unwrap_or_default();
+    // Tolerant salvage read (see `load_pending_photo_favorite_ids`):
+    // the strict `get_setting` read lost every pending id on a
+    // mixed-type/overflow blob, even though the import-side restore
+    // salvages the same blob fine.
+    let (pending, _) = load_pending_photo_favorite_ids(conn)?;
     photo_favorites.extend(
         pending
             .into_iter()
@@ -844,16 +884,32 @@ pub fn build_backup(conn: &Connection, settings: Value) -> Result<Backup, String
                 }
             }
             if let Some(adj) = &entry.adjustments {
+                // Sanitize before export serialization (like every other
+                // write path): a pending blob carrying non-finite values
+                // (e.g. an overflowing literal salvaged into `f32::INFINITY`
+                // on load) would serialize as JSON `null`, and the
+                // import-side per-entry parse would then drop the whole
+                // entry instead of restoring it with defaults.
                 backup
                     .wallpaper_adjustments
                     .entry(id.clone())
-                    .or_insert_with(|| adj.clone());
+                    .or_insert_with(|| adj.clone().sanitized());
             }
             if !entry.presets.is_empty() {
                 backup
                     .wallpaper_presets
                     .entry(id.clone())
-                    .or_insert_with(|| entry.presets.clone());
+                    .or_insert_with(|| {
+                        entry
+                            .presets
+                            .iter()
+                            .cloned()
+                            .map(|mut preset| {
+                                preset.adjustments = preset.adjustments.sanitized();
+                                preset
+                            })
+                            .collect()
+                    });
             }
             if !known_ids.contains(id) {
                 // No live row (title unknown — the index entry's title is
@@ -921,12 +977,40 @@ pub(crate) fn list_presets(
         .map_err(s)?;
     Ok(rows
         .into_iter()
-        .map(|(preset_id, name, props, adj)| WallpaperPreset {
-            preset_id,
-            wallpaper_id: wallpaper_id.to_string(),
-            name,
-            properties: serde_json::from_str(&props).unwrap_or_default(),
-            adjustments: UniversalAdjustments::from_stored_json(&adj, IpcFitMode::Fill),
+        .map(|(preset_id, name, props, adj)| {
+            // Tolerant per-field salvage for the properties blob, like
+            // the wallpaper-level `user_properties` reader: a strict
+            // `from_str(...).unwrap_or_default()` emptied *every*
+            // property when one field was malformed/overflowing/deep,
+            // and the export (or the next preset write) then persisted
+            // that empty map. Salvage the readable fields and warn.
+            let properties = match serde_json::from_str::<Map<String, Value>>(&props) {
+                Ok(props) => props,
+                Err(err) => {
+                    tracing::warn!(
+                        preset_id = %preset_id,
+                        wallpaper_id = %wallpaper_id,
+                        "stored preset properties for {wallpaper_id}/{preset_id} \
+                         do not parse ({err}); salvaging per-field"
+                    );
+                    match crate::models::tolerant_json_value(&props) {
+                        Some(Value::Object(props)) => props,
+                        _ => Map::new(),
+                    }
+                }
+            };
+            WallpaperPreset {
+                preset_id,
+                wallpaper_id: wallpaper_id.to_string(),
+                name,
+                properties,
+                // `from_stored_json` already sanitizes; the explicit
+                // pass keeps the export guarantee obvious (a non-finite
+                // here would serialize as `null` and drop the preset
+                // entry on import).
+                adjustments: UniversalAdjustments::from_stored_json(&adj, IpcFitMode::Fill)
+                    .sanitized(),
+            }
         })
         .collect())
 }
@@ -1295,6 +1379,68 @@ pub fn parse_backup(text: &str) -> Result<Backup, String> {
         wallpaper_presets,
         library_index,
     })
+}
+
+/// Per-row tolerant `saved_albums` list for the import-time snapshot:
+/// one row whose columns no longer decode (a mistyped `image_count`/
+/// `is_enabled`/`added_at`, say) is skipped alone instead of failing
+/// the whole `list_saved_albums` collect — the old
+/// `unwrap_or_default()` emptied the snapshot on any row error, so
+/// every existing album's stored blurhash/`added_at` fallback was lost
+/// and the upsert below wiped them. Skips are tallied and warned once.
+fn list_saved_albums_tolerant(conn: &Connection) -> Vec<SavedAlbumRow> {
+    let mut stmt = match conn.prepare(
+        "SELECT album_slug, title, description, category, album_url, cover_thumbnail_url,
+                cover_blurhash, image_count, is_enabled, added_at
+         FROM saved_albums ORDER BY added_at, album_slug",
+    ) {
+        Ok(stmt) => stmt,
+        Err(err) => {
+            tracing::warn!(
+                "backup import: saved-albums snapshot query failed ({err}); continuing without it"
+            );
+            return Vec::new();
+        }
+    };
+    let rows = match stmt.query_map([], |r| {
+        Ok(SavedAlbumRow {
+            album_slug: r.get(0)?,
+            title: r.get(1)?,
+            description: r.get(2)?,
+            category: r.get(3)?,
+            album_url: r.get(4)?,
+            cover_thumbnail_url: r.get(5)?,
+            cover_blurhash: r.get(6)?,
+            image_count: r
+                .get::<_, Option<i64>>(7)?
+                .map(|v| v.clamp(0, u32::MAX as i64) as u32),
+            is_enabled: r.get::<_, i64>(8)? != 0,
+            added_at: r.get(9)?,
+        })
+    }) {
+        Ok(rows) => rows,
+        Err(err) => {
+            tracing::warn!(
+                "backup import: saved-albums snapshot query failed ({err}); continuing without it"
+            );
+            return Vec::new();
+        }
+    };
+    let mut out = Vec::new();
+    let mut skipped = 0usize;
+    for row in rows {
+        match row {
+            Ok(row) => out.push(row),
+            Err(_) => skipped += 1,
+        }
+    }
+    if skipped > 0 {
+        tracing::warn!(
+            "backup import: skipped {skipped} saved-album rows that did not decode \
+             while snapshotting existing albums"
+        );
+    }
+    out
 }
 
 /// Monitor sources stored by an import, so the caller can refresh what is shown.
@@ -1880,8 +2026,7 @@ pub fn apply_backup(
     // whenever the backup carries a cover URL. Keyed canonically so a
     // legacy non-canonical stored slug still matches.
     let existing_albums: std::collections::HashMap<String, SavedAlbumRow> =
-        truongpaper_core::list_saved_albums(conn)
-            .unwrap_or_default()
+        list_saved_albums_tolerant(conn)
             .into_iter()
             .map(|row| {
                 let key = truongpaper_core::parse_album_slug(&row.album_slug)
@@ -2235,37 +2380,15 @@ fn restore_photo_favorites(conn: &Connection, favorite_ids: &[String]) -> Result
     // apply on every path, not only inside a caller's transaction.
     const MAX_PENDING_FAVORITES: usize = 10_000;
     fn restore_inner(conn: &Connection, favorite_ids: &[String]) -> Result<usize, String> {
-        // Tolerant load mirroring core `restore_favorites`: `get_setting`
-        // maps an undecodable blob to empty, and overwriting it below
-        // would silently discard ids a tolerant parse could have
-        // salvaged (a JSON array with some non-string entries). Salvage
-        // the string ids; when the blob cannot be salvaged at all,
-        // preserve the raw value untouched (no writeback this call).
-        let raw_pending: Option<String> = conn
-            .query_row(
-                "SELECT value_json FROM settings WHERE key = ?1",
-                params![truongpaper_core::SETTING_PENDING_FAVORITES],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(s)?;
-        let mut pending_overwrite_ok = true;
-        let loaded_pending: Vec<String> = match &raw_pending {
-            None => Vec::new(),
-            Some(raw) => match serde_json::from_str::<Vec<String>>(raw) {
-                Ok(v) => v,
-                Err(_) => match serde_json::from_str::<Value>(raw) {
-                    Ok(Value::Array(items)) => items
-                        .iter()
-                        .filter_map(|item| item.as_str().map(String::from))
-                        .collect(),
-                    _ => {
-                        pending_overwrite_ok = false;
-                        Vec::new()
-                    }
-                },
-            },
-        };
+        // Tolerant load mirroring core `restore_favorites` (shared with
+        // the export read — see `load_pending_photo_favorite_ids`):
+        // `get_setting` maps an undecodable blob to empty, and
+        // overwriting it below would silently discard ids a tolerant
+        // parse could have salvaged (a JSON array with some non-string
+        // entries). Salvage the string ids; when the blob cannot be
+        // salvaged at all, preserve the raw value untouched (no
+        // writeback this call).
+        let (loaded_pending, pending_overwrite_ok) = load_pending_photo_favorite_ids(conn)?;
         // Normalize the existing pendings on load: trim, drop empties and
         // overlong ids, dedupe (whitespace-colliding entries are one photo).
         // A changed list is written back below even if no new id is added, so
@@ -3901,5 +4024,114 @@ mod tests {
         // Order is the saved added_at order, not slug-alphabetical.
         assert_eq!(rows[0].album_slug, "kept");
         assert_eq!(rows[1].album_slug, "fresh");
+    }
+
+    #[test]
+    fn pending_photo_favorites_export_salvages_mixed_and_overflow_blobs() {
+        let src = test_db();
+        src.execute(
+            "INSERT INTO settings (key, value_json) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+            params![
+                truongpaper_core::SETTING_PENDING_FAVORITES,
+                r#"["p1",42,"p2",1e999,true]"#
+            ],
+        )
+        .unwrap();
+        let (ids, overwrite_ok) = load_pending_photo_favorite_ids(&src).unwrap();
+        assert_eq!(ids, vec!["p1".to_string(), "p2".to_string()]);
+        assert!(overwrite_ok);
+        // And the export read keeps them (the strict `get_setting`
+        // read used to lose every pending id here).
+        let backup = build_backup(&src, json!({})).unwrap();
+        assert_eq!(
+            backup.photo_favorites,
+            vec!["p1".to_string(), "p2".to_string()]
+        );
+    }
+
+    #[test]
+    fn list_presets_salvages_properties_per_field() {
+        let conn = test_db();
+        add_wallpaper(&conn, "workshop:1", Some("1"));
+        conn.execute(
+            "INSERT INTO wallpaper_presets (preset_id, wallpaper_id, preset_name,
+                user_properties_json, adjustments_json, created_at)
+             VALUES ('pr1', 'workshop:1', 'A', ?1, ?2, 1)",
+            params![
+                r#"{"speed":3,"big":1e999,"name":"x"}"#,
+                r#"{"zoom":1e999,"volume":0.5}"#
+            ],
+        )
+        .unwrap();
+        let presets = list_presets(&conn, "workshop:1").unwrap();
+        assert_eq!(presets.len(), 1);
+        let preset = &presets[0];
+        // The overflowing field is clamped, not fatal to its siblings.
+        assert_eq!(preset.properties.get("speed"), Some(&json!(3)));
+        assert_eq!(preset.properties.get("name"), Some(&json!("x")));
+        assert!(preset
+            .properties
+            .get("big")
+            .and_then(Value::as_f64)
+            .is_some_and(|v| v.is_finite()));
+        assert!(preset.adjustments.zoom.is_finite());
+        assert!((preset.adjustments.volume - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn saved_albums_snapshot_skips_only_the_undecodable_row() {
+        let conn = test_db();
+        conn.execute(
+            "INSERT INTO saved_albums (album_slug, title, album_url,
+                cover_thumbnail_url, cover_blurhash, image_count, is_enabled, added_at)
+             VALUES ('good', 'T', 'https://example.com/a', NULL, 'hash-good', 3, 1, 1)",
+            [],
+        )
+        .unwrap();
+        // Text in an INTEGER column: this row fails to decode.
+        conn.execute(
+            "INSERT INTO saved_albums (album_slug, title, album_url,
+                cover_thumbnail_url, cover_blurhash, image_count, is_enabled, added_at)
+             VALUES ('bad', 'T', 'https://example.com/b', NULL, 'hash-bad', 'not-a-number', 1, 2)",
+            [],
+        )
+        .unwrap();
+        // The strict list fails whole on the bad row…
+        assert!(truongpaper_core::list_saved_albums(&conn).is_err());
+        // …the tolerant snapshot keeps the good row (blurhash included).
+        let rows = list_saved_albums_tolerant(&conn);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].album_slug, "good");
+        assert_eq!(rows[0].cover_blurhash.as_deref(), Some("hash-good"));
+    }
+
+    #[test]
+    fn pending_non_finite_adjustments_are_sanitized_on_export() {
+        // A pending blob whose overflowing literals salvage into
+        // non-finite `f32`s in memory: exported unsanitized they would
+        // serialize as `null` and the import parse would drop the
+        // whole entry; sanitized, they round-trip with defaults.
+        let src = test_db();
+        let raw = r#"{"wallpapers":{"workshop:100002":{"adjustments":{"zoom":1e308},"presets":[{"presetId":"p1","wallpaperId":"workshop:100002","name":"A","properties":{},"adjustments":{"volume":1e308}}]}},"monitorSources":{}}"#;
+        src.execute(
+            "INSERT INTO settings (key, value_json) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+            params![SETTING_PENDING_WALLPAPER_CUSTOMIZATIONS, raw],
+        )
+        .unwrap();
+        let backup = build_backup(&src, json!({})).unwrap();
+        let adj = backup.wallpaper_adjustments["workshop:100002"];
+        assert!(adj.zoom.is_finite(), "exported zoom must be sanitized");
+        let preset = &backup.wallpaper_presets["workshop:100002"][0];
+        assert!(
+            preset.adjustments.volume.is_finite(),
+            "exported preset volume must be sanitized"
+        );
+        // The serialized backup parses its entries back on import.
+        let text = serde_json::to_string(&backup).unwrap();
+        let parsed = parse_backup(&text).unwrap();
+        assert!(parsed.wallpaper_adjustments.contains_key("workshop:100002"));
+        assert!(parsed.wallpaper_presets.contains_key("workshop:100002"));
     }
 }

@@ -215,11 +215,18 @@ fn raw_occlusion_from_snapshot(
             .iter()
             .any(|w| !w.zoomed && w.rect.covers(&monitor_rect));
     let work_area = work_area_rect.area();
-    let foreground_maximized = snapshot.foreground_zoomed
-        && snapshot.foreground.is_some_and(|fg| {
-            fg.intersection_area(&work_area_rect) * 100.0
+    // Same rule as `decide_occlusion_snapshot`: a zoomed foreground counts
+    // at >=92% of the work area, and so does an *unzoomed* foreground that
+    // covers >=92% without covering the whole monitor (a whole-monitor
+    // unzoomed foreground is fullscreen-class, handled above). Requiring
+    // the zoomed bit here dropped that evidence from the stored raw
+    // decision, so an outage replay missed a maximized pause the live
+    // policy would have reported.
+    let foreground_maximized = snapshot.foreground.is_some_and(|fg| {
+        (snapshot.foreground_zoomed || !fg.covers(&monitor_rect))
+            && fg.intersection_area(&work_area_rect) * 100.0
                 >= work_area * truongpaper_platform::policy::WIN32_MAXIMIZED_COVERAGE_PERCENT
-        });
+    });
     let maximized_covering = work_area > 0.0
         && (foreground_maximized
             || snapshot.windows.iter().any(|w| {
@@ -740,6 +747,52 @@ mod tests {
         assert_eq!(
             effective_decision_from_raw(raw, fullscreen_only),
             MonitorPlaybackPolicy::PausedFullscreen
+        );
+    }
+
+    #[test]
+    fn unzoomed_foreground_over_92pct_is_maximized_evidence_in_the_raw_twin() {
+        // The live policy (`decide_occlusion_snapshot`) counts an unzoomed
+        // foreground covering >=92% of the work area — but not the whole
+        // monitor — as maximized. The raw twin must store the same
+        // evidence, or an outage replay stays `Playing` under maximized
+        // pausing after a mid-outage enable.
+        let monitor = truongpaper_platform::ScreenRect::from_ltrb(0.0, 0.0, 1000.0, 1000.0);
+        let fg = truongpaper_platform::ScreenRect::from_ltrb(0.0, 0.0, 970.0, 980.0);
+        let snapshot = truongpaper_platform::WindowSnapshot {
+            foreground: Some(fg),
+            foreground_zoomed: false,
+            windows: Vec::new(),
+        };
+        let raw = raw_occlusion_from_snapshot(monitor, monitor, &snapshot);
+        assert_eq!(
+            raw,
+            RawOcclusion {
+                fullscreen_covering: false,
+                maximized_covering: true,
+            }
+        );
+        let maximized_only = OcclusionPrefs {
+            pause_on_fullscreen: false,
+            pause_on_maximized: true,
+        };
+        assert_eq!(
+            effective_decision_from_raw(raw, maximized_only),
+            MonitorPlaybackPolicy::PausedMaximized
+        );
+        // A whole-monitor unzoomed foreground stays fullscreen-class only:
+        // it must not double-count as maximized evidence.
+        let whole = truongpaper_platform::WindowSnapshot {
+            foreground: Some(monitor),
+            foreground_zoomed: false,
+            windows: Vec::new(),
+        };
+        assert_eq!(
+            raw_occlusion_from_snapshot(monitor, monitor, &whole),
+            RawOcclusion {
+                fullscreen_covering: true,
+                maximized_covering: false,
+            }
         );
     }
 

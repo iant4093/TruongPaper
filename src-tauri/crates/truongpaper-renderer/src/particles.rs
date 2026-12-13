@@ -127,6 +127,14 @@ pub struct ParticleChildSpec {
 
 impl ParticleChildSpec {
     pub fn from_json(v: &Value) -> Self {
+        // Legacy children omit `type` and carry `flags` bit 1 (`2`) for
+        // event-follow (per-parent-particle follow instances): with no
+        // type key, that bit selects EventFollow instead of the Static
+        // default. An explicit type always wins.
+        let type_missing = v
+            .get("type")
+            .and_then(Value::as_str)
+            .is_none_or(|s| s.trim().is_empty());
         let kind = match json_string(v, "type", "static")
             .to_ascii_lowercase()
             .as_str()
@@ -134,6 +142,7 @@ impl ParticleChildSpec {
             "eventfollow" => ParticleChildKind::EventFollow,
             "eventspawn" => ParticleChildKind::EventSpawn,
             "eventdeath" => ParticleChildKind::EventDeath,
+            _ if type_missing && json_u32(v, "flags", 0) & 2 != 0 => ParticleChildKind::EventFollow,
             // WE omits the key for its default kind, a single fixed instance.
             _ => ParticleChildKind::Static,
         };
@@ -176,11 +185,19 @@ pub struct ParticleEmitterSpec {
     pub maxperiodicdelay: f32,
     pub minperiodicduration: f32,
     pub maxperiodicduration: f32,
-    /// Emitter-velocity hemisphere sign (WE): a negative sign flips the
-    /// spawn-direction hemisphere around the `directions` forward axis.
-    pub sign: f32,
-    /// Emitter-velocity cone half-angle in degrees around the forward
-    /// axis (180 = unrestricted sphere).
+    /// Maximum particles emitted per random-periodic on-period
+    /// (`maxtoemitperperiod`, used when `flags & 4`): `0` (default)
+    /// disables the cap.
+    pub maxtoemitperperiod: u32,
+    /// Per-axis sphere-spawn sign restriction (WE `sign`, an ivec3):
+    /// component `1` forces that axis of the spawn offset positive,
+    /// `-1` forces it negative, `0` leaves both sides open. Parsed from
+    /// a `"x y z"` string, a scalar (all axes), or a 3-array.
+    pub sign: Vec3,
+    /// Sphere-spawn cone shape `0..1` (WE `cone`): `0` = whole sphere,
+    /// `1` = the +X point (spawn directions restricted to a spherical
+    /// cap around +X whose half-angle shrinks as the value grows).
+    /// Applied to sphere spawn positions, not to emitter velocity.
     pub cone: f32,
     /// Emitter-velocity speed range (`0..0` = no emitter velocity;
     /// initializers may still set velocity).
@@ -292,6 +309,68 @@ fn json_array<'a>(v: &'a Value, key: &str) -> &'a [Value] {
     v.get(key).and_then(Value::as_array).unwrap_or(&[])
 }
 
+/// WE emitter `sign` (ivec3): parsed from a `"x y z"` string, a scalar
+/// (applied to every axis), or a numeric array; each component is
+/// normalised to its signum (`-1`/`0`/`1`), the only values the
+/// per-axis spawn restriction reads. Absent = `(0, 0, 0)` (both sides
+/// of every axis open).
+fn parse_sign_json(v: Option<&Value>) -> Vec3 {
+    let norm = |x: f64| {
+        if x > 0.0 {
+            1.0
+        } else if x < 0.0 {
+            -1.0
+        } else {
+            0.0
+        }
+    };
+    let from_parts = |parts: [f64; 3]| {
+        Vec3::new(
+            norm(parts[0]) as f32,
+            norm(parts[1]) as f32,
+            norm(parts[2]) as f32,
+        )
+    };
+    match v {
+        Some(Value::String(s)) => {
+            let mut parts = [0.0f64; 3];
+            let mut n = 0usize;
+            for tok in s.split_whitespace().take(3) {
+                if let Ok(x) = tok.parse::<f64>() {
+                    parts[n] = x;
+                    n += 1;
+                }
+            }
+            from_parts(parts)
+        }
+        Some(Value::Number(n) | Value::BigNumber(n, _)) => {
+            let f = if n.is_finite() { *n } else { 0.0 };
+            from_parts([f, f, f])
+        }
+        Some(Value::Array(items)) => {
+            let mut parts = [0.0f64; 3];
+            for (slot, item) in parts.iter_mut().zip(items.iter()) {
+                if let Some(x) = item.as_f64() {
+                    if x.is_finite() {
+                        *slot = x;
+                    }
+                }
+            }
+            from_parts(parts)
+        }
+        Some(other) => {
+            // Wrapped spellings (`{"value": …}`) unwrap like other fields.
+            let inner = other.get("value").unwrap_or(other);
+            if std::ptr::eq(inner, other) {
+                Vec3::ZERO
+            } else {
+                parse_sign_json(Some(inner))
+            }
+        }
+        None => Vec3::ZERO,
+    }
+}
+
 impl Default for ParticleEmitterSpec {
     /// Mirrors the doc's `#[serde(default = ...)]` values (`rate = 10`, `directions = "1 1 1"`).
     fn default() -> Self {
@@ -311,8 +390,9 @@ impl Default for ParticleEmitterSpec {
             maxperiodicdelay: 2.0,
             minperiodicduration: 2.0,
             maxperiodicduration: 3.0,
-            sign: 1.0,
-            cone: 180.0,
+            maxtoemitperperiod: 0,
+            sign: Vec3::ZERO,
+            cone: 0.0,
             speedmin: 0.0,
             speedmax: 0.0,
             origin_vec3_cache: std::sync::OnceLock::new(),
@@ -346,7 +426,8 @@ impl ParticleEmitterSpec {
             maxperiodicdelay: json_f32(v, "maxperiodicdelay", d.maxperiodicdelay),
             minperiodicduration: json_f32(v, "minperiodicduration", d.minperiodicduration),
             maxperiodicduration: json_f32(v, "maxperiodicduration", d.maxperiodicduration),
-            sign: json_f32(v, "sign", d.sign),
+            maxtoemitperperiod: json_u32(v, "maxtoemitperperiod", d.maxtoemitperperiod),
+            sign: parse_sign_json(v.get("sign")),
             cone: json_f32(v, "cone", d.cone),
             speedmin: json_f32(v, "speedmin", d.speedmin),
             speedmax: json_f32(v, "speedmax", d.speedmax),
@@ -560,6 +641,12 @@ pub struct SingleParticle {
     pub initial_alpha: f32,
     pub size: f32,
     pub initial_size: f32,
+    /// Pre-oscillation alpha/size bases (captured at spawn, refreshed by
+    /// alphafade/alphachange/sizechange): oscillate operators SET
+    /// `base * multiplier` each step instead of multiplying the current
+    /// (already oscillating) value, so repeated steps do not compound.
+    pub oscillate_base_alpha: f32,
+    pub oscillate_base_size: f32,
     /// Age accumulated in f64: an f32 accumulator stalls (`age += dt` is a
     /// no-op once `dt` is below the ulp of a large age — e.g. a huge
     /// authored lifetime), leaving the particle immortal and its life
@@ -610,6 +697,9 @@ pub(crate) struct EmitterPeriodicState {
     timer: f64,
     duration: f64,
     delay: f64,
+    /// Particles emitted so far in the current on-period, for the
+    /// `maxtoemitperperiod` cap (reset at every on-period start).
+    emitted_this_period: u32,
 }
 
 pub struct ParticleSystemInstance {
@@ -633,6 +723,10 @@ pub struct ParticleSystemInstance {
     /// Per-emitter random-periodic state (see [`EmitterPeriodicState`]),
     /// indexed like `instantaneous_remaining`.
     pub(crate) emitter_periodic: Vec<EmitterPeriodicState>,
+    /// Per-compiled-initializer map-sequence counters (index = position
+    /// in the compiled initializer list): each mapsequence spawn
+    /// consumes one step of its counter. Grown on demand at spawn.
+    pub(crate) map_sequence_counters: Vec<u64>,
     /// Offset of this system's origin from the layer origin (non-zero for child systems).
     pub anchor: Vec3,
     /// World-space systems keep particles where they were emitted when `anchor` moves.
@@ -875,6 +969,7 @@ impl ParticleSystemInstance {
                 .map(|e| e.instantaneous as usize)
                 .collect(),
             emitter_periodic: vec![EmitterPeriodicState::default(); spec.emitter.len()],
+            map_sequence_counters: Vec::new(),
             overrides: ParticleOverrides::default(),
             spec_generation: spec.clone(),
             spec,
@@ -926,6 +1021,18 @@ impl ParticleSystemInstance {
         let rot = (old >> 59) as u32;
         let r = xorshifted.rotate_right(rot);
         (r as f32) / (u32::MAX as f32)
+    }
+
+    /// Next map-sequence step for compiled initializer `idx` (0-based,
+    /// wrapping): the spawn-sequence counter each mapsequence
+    /// initializer consumes per spawned particle.
+    fn next_map_sequence(&mut self, idx: usize) -> u64 {
+        if self.map_sequence_counters.len() <= idx {
+            self.map_sequence_counters.resize(idx + 1, 0);
+        }
+        let v = self.map_sequence_counters[idx];
+        self.map_sequence_counters[idx] = v.wrapping_add(1);
+        v
     }
 
     /// Random in `[min, max]` with the bounds kept in f64: casting a >f32::MAX f64
@@ -1182,18 +1289,63 @@ impl ParticleSystemInstance {
                 (hi - lo).clamp(0.0, dt as f64) as f32
             };
             // Random periodic emission (`flags & 4`): advance the
-            // on/off phase by the active portion; the emitter only
-            // spawns while in an on-period.
+            // on/off phase by the active portion, SUBSTEPPING through
+            // phase transitions within this step instead of discarding
+            // the overshoot at the first boundary: the remainder of the
+            // step after an off->on transition counts toward the new
+            // on-period (and vice versa), multiple periods can elapse
+            // in one step, and each on-period re-arms the instantaneous
+            // burst. `active_dt` becomes the total on-time in the step.
+            let mut period_burst_due = 0usize;
+            let mut period_transitions = 0usize;
+            let mut completed_allowance: u64 = 0;
+            let mut current_allowance: u64 = 0;
             if emitter.flags & 4 != 0 && active_dt > 0.0 {
+                let per_cap = emitter.maxtoemitperperiod as u64;
                 let mut st = self.emitter_periodic[e_idx];
-                st.timer += active_dt as f64;
-                let on = if !st.emitting {
-                    if st.timer >= st.delay {
+                if st.emitting && per_cap > 0 {
+                    current_allowance = per_cap.saturating_sub(st.emitted_this_period as u64);
+                }
+                let mut remaining = active_dt as f64;
+                let mut on_time = 0.0f64;
+                let mut transitions = 0usize;
+                loop {
+                    if remaining <= 0.0 {
+                        break;
+                    }
+                    // Zero-length phases ping-pong without consuming
+                    // time; cap the transitions (crediting any remainder
+                    // to the current phase) instead of looping forever.
+                    if transitions > 8192 {
+                        if st.emitting {
+                            on_time += remaining;
+                        }
+                        break;
+                    }
+                    if !st.emitting {
+                        let need = (st.delay - st.timer).max(0.0);
+                        if need > 0.0 {
+                            let consume = need.min(remaining);
+                            st.timer += consume;
+                            remaining -= consume;
+                            if st.timer < st.delay {
+                                break;
+                            }
+                        }
                         st.emitting = true;
                         st.timer = 0.0;
+                        transitions += 1;
+                        period_transitions += 1;
                         st.duration = self
                             .rand_range(emitter.minperiodicduration, emitter.maxperiodicduration)
                             as f64;
+                        if st.duration < 0.0 {
+                            st.duration = 0.0;
+                        }
+                        st.emitted_this_period = 0;
+                        if per_cap > 0 {
+                            current_allowance = per_cap;
+                        }
                         // Re-arm this emitter's instantaneous burst for
                         // the new on-period: without it the burst fired
                         // only in the first on-period and later periods
@@ -1201,19 +1353,59 @@ impl ParticleSystemInstance {
                         if let Some(r) = self.instantaneous_remaining.get_mut(e_idx) {
                             *r = emitter.instantaneous as usize;
                         }
-                        true
+                        period_burst_due =
+                            period_burst_due.saturating_add(emitter.instantaneous as usize);
+                        // Map-sequence initializers authored to restart
+                        // with periodic emission restart their sequence
+                        // at each new on-period.
+                        {
+                            let compiled = self.spec.compiled_initializers();
+                            for (idx, init) in compiled.iter().enumerate() {
+                                let restart = match init {
+                                    CompiledInitializer::MapSequenceAround {
+                                        restart_with_periodic,
+                                        ..
+                                    }
+                                    | CompiledInitializer::MapSequenceBetween {
+                                        restart_with_periodic,
+                                        ..
+                                    } => *restart_with_periodic,
+                                    _ => false,
+                                };
+                                if restart {
+                                    if let Some(c) = self.map_sequence_counters.get_mut(idx) {
+                                        *c = 0;
+                                    }
+                                }
+                            }
+                        }
                     } else {
-                        false
+                        let need = (st.duration - st.timer).max(0.0);
+                        if need > 0.0 {
+                            let consume = need.min(remaining);
+                            st.timer += consume;
+                            remaining -= consume;
+                            on_time += consume;
+                            if st.timer < st.duration {
+                                break;
+                            }
+                        }
+                        st.emitting = false;
+                        st.timer = 0.0;
+                        transitions += 1;
+                        if per_cap > 0 {
+                            completed_allowance += current_allowance;
+                            current_allowance = 0;
+                        }
+                        st.emitted_this_period = 0;
+                        st.delay = self
+                            .rand_range(emitter.minperiodicdelay, emitter.maxperiodicdelay)
+                            as f64;
+                        if st.delay < 0.0 {
+                            st.delay = 0.0;
+                        }
                     }
-                } else if st.timer >= st.duration {
-                    st.emitting = false;
-                    st.timer = 0.0;
-                    st.delay =
-                        self.rand_range(emitter.minperiodicdelay, emitter.maxperiodicdelay) as f64;
-                    false
-                } else {
-                    true
-                };
+                }
                 if st.duration < 0.0 {
                     st.duration = 0.0;
                 }
@@ -1221,21 +1413,25 @@ impl ParticleSystemInstance {
                     st.delay = 0.0;
                 }
                 self.emitter_periodic[e_idx] = st;
-                if !on {
-                    active_dt = 0.0;
-                }
+                active_dt = on_time as f32;
             }
             let mut to_spawn = 0usize;
             // This emitter's own unspent instantaneous burst (per-emitter tracking: a
             // global flag let one emitter's periodic spawns burn a later emitter's).
             let mut instantaneous_due = 0usize;
             if active_dt > 0.0 {
-                let remaining = self
-                    .instantaneous_remaining
-                    .get(e_idx)
-                    .copied()
-                    .unwrap_or(0);
-                instantaneous_due = remaining.min(max_count.max(1));
+                // Bursts re-armed by on-period transitions during this
+                // step accumulate (one per period elapsed); with no
+                // transition, the still-unspent remainder is due.
+                instantaneous_due = if period_transitions > 0 {
+                    period_burst_due.min(max_count.max(1))
+                } else {
+                    self.instantaneous_remaining
+                        .get(e_idx)
+                        .copied()
+                        .unwrap_or(0)
+                        .min(max_count.max(1))
+                };
                 to_spawn += instantaneous_due;
             }
             // Product in f64, clamped to the particle cap before it becomes
@@ -1269,6 +1465,14 @@ impl ParticleSystemInstance {
                 periodic
             };
             to_spawn += periodic;
+            // Per-period cap (`maxtoemitperperiod`, 0 = uncapped): this
+            // step's spawns may not exceed the allowances of the
+            // on-periods it touched (the continuing period's remainder
+            // plus each completed/fresh period's full cap).
+            if emitter.flags & 4 != 0 && emitter.maxtoemitperperiod > 0 && active_dt > 0.0 {
+                let allowance = completed_allowance + current_allowance;
+                to_spawn = (to_spawn as u64).min(allowance) as usize;
+            }
 
             if active_dt <= 0.0 {
                 continue;
@@ -1316,6 +1520,20 @@ impl ParticleSystemInstance {
             if spent > 0 {
                 if let Some(remaining) = self.instantaneous_remaining.get_mut(e_idx) {
                     *remaining = remaining.saturating_sub(spent);
+                }
+            }
+            // Per-period accounting: spawns fill completed periods'
+            // allowances first; whatever remains belongs to the current
+            // on-period (reset when the next period starts).
+            if emitter.flags & 4 != 0 && emitter.maxtoemitperperiod > 0 {
+                if let Some(st) = self.emitter_periodic.get_mut(e_idx) {
+                    st.emitted_this_period = if st.emitting {
+                        (spawned_this as u64)
+                            .saturating_sub(completed_allowance)
+                            .min(emitter.maxtoemitperperiod as u64) as u32
+                    } else {
+                        0
+                    };
                 }
             }
         }
@@ -1508,16 +1726,53 @@ impl ParticleSystemInstance {
             let r_max = emitter.distancemax.as_f64().unwrap_or(100.0);
             let radius = self.rand_range_f64(r_min, r_max);
             let theta = self.rand_range(0.0, std::f32::consts::TAU);
-            let phi = self.rand_range(-1.0, 1.0).acos();
-            let dir64 = [
-                phi.sin() as f64 * theta.cos() as f64 * dirs.x as f64,
-                phi.sin() as f64 * theta.sin() as f64 * dirs.y as f64,
-                phi.cos() as f64 * dirs.z as f64,
+            // WE sphere `cone` (0..1, applied to spawn positions, not
+            // velocity): `0` = whole sphere (the legacy uniform-sphere
+            // draw below), `1` = the +X point. In between, directions
+            // are uniform in a spherical cap around +X whose half-angle
+            // is `(1 - cone) * π`.
+            let cone = if emitter.cone.is_finite() {
+                emitter.cone.clamp(0.0, 1.0) as f64
+            } else {
+                0.0
+            };
+            let unit = if cone <= 0.0 {
+                let phi = self.rand_range(-1.0, 1.0).acos();
+                [
+                    phi.sin() as f64 * theta.cos() as f64,
+                    phi.sin() as f64 * theta.sin() as f64,
+                    phi.cos() as f64,
+                ]
+            } else {
+                let cos_min = ((1.0 - cone) * std::f64::consts::PI).cos();
+                let cos_x = self.rand_range_f64(cos_min, 1.0) as f64;
+                let sin_x = (1.0 - cos_x * cos_x).max(0.0).sqrt();
+                [
+                    cos_x,
+                    sin_x * theta.cos() as f64,
+                    sin_x * theta.sin() as f64,
+                ]
+            };
+            let mut off64 = [
+                unit[0] * dirs.x as f64 * radius as f64,
+                unit[1] * dirs.y as f64 * radius as f64,
+                unit[2] * dirs.z as f64 * radius as f64,
             ];
+            // WE sphere `sign` (ivec3): force each spawn-offset axis to
+            // its signed side (component > 0 positive, < 0 negative,
+            // 0 unrestricted).
+            let sign = [emitter.sign.x, emitter.sign.y, emitter.sign.z];
+            for axis in 0..3 {
+                if sign[axis] > 0.0 {
+                    off64[axis] = off64[axis].abs();
+                } else if sign[axis] < 0.0 {
+                    off64[axis] = -off64[axis].abs();
+                }
+            }
             Vec3::new(
-                clamp_f64_to_f32(origin64[0] + dir64[0] * radius as f64),
-                clamp_f64_to_f32(origin64[1] + dir64[1] * radius as f64),
-                clamp_f64_to_f32(origin64[2] + dir64[2] * radius as f64),
+                clamp_f64_to_f32(origin64[0] + off64[0]),
+                clamp_f64_to_f32(origin64[1] + off64[1]),
+                clamp_f64_to_f32(origin64[2] + off64[2]),
             )
         };
 
@@ -1533,6 +1788,8 @@ impl ParticleSystemInstance {
             initial_alpha: 1.0,
             size: 20.0,
             initial_size: 20.0,
+            oscillate_base_alpha: 1.0,
+            oscillate_base_size: 20.0,
             age: 0.0,
             lifetime: 5.0,
             noise_seed: self.rand01(),
@@ -1540,12 +1797,11 @@ impl ParticleSystemInstance {
             id: 0,
         };
 
-        // Emitter velocity (WE `speedmin`/`speedmax`/`cone`/`sign`): the
-        // spawn offset direction, limited to a cone of `cone` degrees
-        // around the `directions` forward axis (a negative `sign` flips
-        // that axis to the opposite hemisphere), at a random speed in
-        // the authored range. Initializers below may still override or
-        // add to this velocity.
+        // Emitter velocity (WE `speedmin`/`speedmax`, kept separate from
+        // the sphere-spawn `cone`/`sign` above): along the spawn offset
+        // direction (falling back to the `directions` forward axis for a
+        // zero offset), at a random speed in the authored range.
+        // Initializers below may still override or add to this velocity.
         if emitter.speedmin.is_finite()
             && emitter.speedmax.is_finite()
             && (emitter.speedmin > 0.0 || emitter.speedmax > 0.0)
@@ -1560,49 +1816,7 @@ impl ParticleSystemInstance {
                 p.position.z as f64 - origin64[2],
             ];
             let fwd = unit64([dirs.x as f64, dirs.y as f64, dirs.z as f64]);
-            let mut dir = unit64(offset).or(fwd).unwrap_or([0.0, 0.0, 1.0]);
-            if let Some(fwd) = fwd {
-                let axis_sign = if emitter.sign < 0.0 { -1.0 } else { 1.0 };
-                let axis = [fwd[0] * axis_sign, fwd[1] * axis_sign, fwd[2] * axis_sign];
-                let cone_deg = if emitter.cone.is_finite() {
-                    emitter.cone.clamp(0.0, 180.0)
-                } else {
-                    180.0
-                };
-                let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-                if cone_deg < 180.0 {
-                    let angle = dot(dir, axis).clamp(-1.0, 1.0).acos();
-                    let max_angle = (cone_deg as f64).to_radians();
-                    if angle > max_angle {
-                        // dir × axis: rotating dir about it by +excess
-                        // moves dir toward the cone axis.
-                        let cross = [
-                            dir[1] * axis[2] - dir[2] * axis[1],
-                            dir[2] * axis[0] - dir[0] * axis[2],
-                            dir[0] * axis[1] - dir[1] * axis[0],
-                        ];
-                        if let Some(rot_axis) = unit64(cross) {
-                            // Rotate dir toward the axis by the excess angle.
-                            let excess = angle - max_angle;
-                            let (sin_a, cos_a) = excess.sin_cos();
-                            let cross2 = [
-                                rot_axis[1] * dir[2] - rot_axis[2] * dir[1],
-                                rot_axis[2] * dir[0] - rot_axis[0] * dir[2],
-                                rot_axis[0] * dir[1] - rot_axis[1] * dir[0],
-                            ];
-                            dir = [
-                                dir[0] * cos_a + cross2[0] * sin_a,
-                                dir[1] * cos_a + cross2[1] * sin_a,
-                                dir[2] * cos_a + cross2[2] * sin_a,
-                            ];
-                        } else {
-                            dir = axis;
-                        }
-                    }
-                } else if axis_sign < 0.0 && dot(dir, axis) < 0.0 {
-                    dir = [-dir[0], -dir[1], -dir[2]];
-                }
-            }
+            let dir = unit64(offset).or(fwd).unwrap_or([0.0, 0.0, 1.0]);
             let speed =
                 self.rand_range_f64(emitter.speedmin as f64, emitter.speedmax as f64) as f64;
             p.velocity = Vec3::new(
@@ -1617,7 +1831,7 @@ impl ParticleSystemInstance {
         // initializers run per spawn, so an unbounded list is
         // per-spawn freeze work, and their vec3 fields re-parsed the
         // JSON on every spawn.
-        for init in spec.compiled_initializers().iter() {
+        for (init_idx, init) in spec.compiled_initializers().iter().enumerate() {
             match init {
                 CompiledInitializer::Lifetime { min, max, exponent } => {
                     p.lifetime = self.rand_range_f64_exp(*min, *max, *exponent).max(0.05);
@@ -1758,6 +1972,215 @@ impl ParticleSystemInstance {
                         clamp_f64_to_f32(p.velocity.z as f64 + dir[2] * speed),
                     );
                 }
+                CompiledInitializer::MapSequenceAround {
+                    control_point,
+                    count,
+                    mirror,
+                    bounds_min,
+                    bounds_max,
+                    restart_with_periodic: _,
+                    axis,
+                    speed_min,
+                    speed_max,
+                } => {
+                    let seq = self.next_map_sequence(init_idx);
+                    let center = self
+                        .control_points
+                        .get(*control_point)
+                        .copied()
+                        .unwrap_or(Vec3::ZERO);
+                    let count_u = (*count).max(1) as u64;
+                    let step = if *mirror && count_u > 1 {
+                        let period = 2 * count_u;
+                        let phase = seq % period;
+                        if phase < count_u {
+                            phase
+                        } else {
+                            2 * count_u - 1 - phase
+                        }
+                    } else {
+                        seq % count_u
+                    };
+                    let frac =
+                        bounds_min + (bounds_max - bounds_min) * (step as f64 / count_u as f64);
+                    let angle = frac * std::f64::consts::TAU;
+                    let axis_n = normalize_vec3_f64(*axis);
+                    let axis_u = if axis_n == Vec3::ZERO {
+                        Vec3::Z
+                    } else {
+                        axis_n
+                    };
+                    let axis64 = [axis_u.x as f64, axis_u.y as f64, axis_u.z as f64];
+                    let rel = [
+                        p.position.x as f64 - center.x as f64,
+                        p.position.y as f64 - center.y as f64,
+                        p.position.z as f64 - center.z as f64,
+                    ];
+                    let axial = rel[0] * axis64[0] + rel[1] * axis64[1] + rel[2] * axis64[2];
+                    let radial0 = [
+                        rel[0] - axis64[0] * axial,
+                        rel[1] - axis64[1] * axial,
+                        rel[2] - axis64[2] * axial,
+                    ];
+                    let rlen =
+                        (radial0[0].powi(2) + radial0[1].powi(2) + radial0[2].powi(2)).sqrt();
+                    let unit3 = |v: [f64; 3]| -> [f64; 3] {
+                        let l = (v[0].powi(2) + v[1].powi(2) + v[2].powi(2)).sqrt();
+                        if l > 0.0 && l.is_finite() {
+                            [v[0] / l, v[1] / l, v[2] / l]
+                        } else {
+                            [0.0, 0.0, 0.0]
+                        }
+                    };
+                    // Circle basis: the spawn radial direction (radius is
+                    // the emitter spawn distance from the control point,
+                    // so binding the emitter to the same point fixes the
+                    // circle size), or any perpendicular when spawning
+                    // exactly at the center.
+                    let u0 = if rlen > 0.0 && rlen.is_finite() {
+                        [radial0[0] / rlen, radial0[1] / rlen, radial0[2] / rlen]
+                    } else if axis64[2].abs() < 0.9 {
+                        unit3([
+                            axis64[1] * 1.0 - axis64[2] * 0.0,
+                            axis64[2] * 0.0 - axis64[0] * 1.0,
+                            axis64[0] * 0.0 - axis64[1] * 0.0,
+                        ])
+                    } else {
+                        unit3([
+                            axis64[1] * 0.0 - axis64[2] * 1.0,
+                            axis64[2] * 0.0 - axis64[0] * 0.0,
+                            axis64[0] * 1.0 - axis64[1] * 0.0,
+                        ])
+                    };
+                    let w0 = [
+                        axis64[1] * u0[2] - axis64[2] * u0[1],
+                        axis64[2] * u0[0] - axis64[0] * u0[2],
+                        axis64[0] * u0[1] - axis64[1] * u0[0],
+                    ];
+                    let (sin_a, cos_a) = angle.sin_cos();
+                    let radial_dir = [
+                        u0[0] * cos_a + w0[0] * sin_a,
+                        u0[1] * cos_a + w0[1] * sin_a,
+                        u0[2] * cos_a + w0[2] * sin_a,
+                    ];
+                    let tangent_dir = [
+                        axis64[1] * radial_dir[2] - axis64[2] * radial_dir[1],
+                        axis64[2] * radial_dir[0] - axis64[0] * radial_dir[2],
+                        axis64[0] * radial_dir[1] - axis64[1] * radial_dir[0],
+                    ];
+                    let pos = Vec3::new(
+                        clamp_f64_to_f32(
+                            center.x as f64 + radial_dir[0] * rlen + axis64[0] * axial,
+                        ),
+                        clamp_f64_to_f32(
+                            center.y as f64 + radial_dir[1] * rlen + axis64[1] * axial,
+                        ),
+                        clamp_f64_to_f32(
+                            center.z as f64 + radial_dir[2] * rlen + axis64[2] * axial,
+                        ),
+                    );
+                    p.position = pos;
+                    p.initial_position = pos;
+                    // Velocity in the local frame: x along the circle
+                    // (tangential), y outward radial, z along the axis,
+                    // each drawn from its authored speed range.
+                    let vt = self.rand_range(speed_min.x, speed_max.x) as f64;
+                    let vr = self.rand_range(speed_min.y, speed_max.y) as f64;
+                    let va = self.rand_range(speed_min.z, speed_max.z) as f64;
+                    p.velocity = Vec3::new(
+                        clamp_f64_to_f32(tangent_dir[0] * vt + radial_dir[0] * vr + axis64[0] * va),
+                        clamp_f64_to_f32(tangent_dir[1] * vt + radial_dir[1] * vr + axis64[1] * va),
+                        clamp_f64_to_f32(tangent_dir[2] * vt + radial_dir[2] * vr + axis64[2] * va),
+                    );
+                }
+                CompiledInitializer::MapSequenceBetween {
+                    start,
+                    end,
+                    count,
+                    mirror,
+                    bounds_min,
+                    bounds_max,
+                    restart_with_periodic: _,
+                    arc_amount,
+                    arc_direction,
+                    size_reduction_amount,
+                } => {
+                    let seq = self.next_map_sequence(init_idx);
+                    let start_cp = self
+                        .control_points
+                        .get(*start)
+                        .copied()
+                        .unwrap_or(Vec3::ZERO);
+                    let end_cp = self.control_points.get(*end).copied().unwrap_or(Vec3::ZERO);
+                    let count_u = (*count).max(1) as u64;
+                    let step_frac = if count_u <= 1 {
+                        0.0
+                    } else {
+                        let last = count_u - 1;
+                        let step = if *mirror {
+                            let period = 2 * last;
+                            let phase = seq % period;
+                            if phase <= last {
+                                phase
+                            } else {
+                                2 * last - phase
+                            }
+                        } else {
+                            seq % count_u
+                        };
+                        step as f64 / last as f64
+                    };
+                    let t = bounds_min + (bounds_max - bounds_min) * step_frac;
+                    let line = [
+                        end_cp.x as f64 - start_cp.x as f64,
+                        end_cp.y as f64 - start_cp.y as f64,
+                        end_cp.z as f64 - start_cp.z as f64,
+                    ];
+                    let line_len = (line[0].powi(2) + line[1].powi(2) + line[2].powi(2)).sqrt();
+                    let mut pos64 = [
+                        start_cp.x as f64 + line[0] * t,
+                        start_cp.y as f64 + line[1] * t,
+                        start_cp.z as f64 + line[2] * t,
+                    ];
+                    if *arc_amount != 0.0 && arc_amount.is_finite() {
+                        // Parabolic arc bulge: amount * 4t(1-t) of the
+                        // chord length along the arc direction (the
+                        // screen-plane perpendicular when none authored).
+                        let mut arc_dir = normalize_vec3_f64(*arc_direction);
+                        if arc_dir == Vec3::ZERO {
+                            arc_dir = normalize_vec3_f64(Vec3::new(
+                                clamp_f64_to_f32(-line[1]),
+                                clamp_f64_to_f32(line[0]),
+                                0.0,
+                            ));
+                            if arc_dir == Vec3::ZERO {
+                                arc_dir = Vec3::Z;
+                            }
+                        }
+                        let bulge = *arc_amount as f64 * 4.0 * t * (1.0 - t) * line_len;
+                        pos64[0] += arc_dir.x as f64 * bulge;
+                        pos64[1] += arc_dir.y as f64 * bulge;
+                        pos64[2] += arc_dir.z as f64 * bulge;
+                    }
+                    p.position = Vec3::new(
+                        clamp_f64_to_f32(pos64[0]),
+                        clamp_f64_to_f32(pos64[1]),
+                        clamp_f64_to_f32(pos64[2]),
+                    );
+                    p.initial_position = p.position;
+                    // Placed particles do not move on their own.
+                    p.velocity = Vec3::ZERO;
+                    if size_reduction_amount.is_finite() && *size_reduction_amount > 0.0 {
+                        // Taper toward both ends: full size mid-line,
+                        // `(1 - amount)` at the control points.
+                        let amount = (*size_reduction_amount).clamp(0.0, 1.0) as f64;
+                        let tt = t.clamp(0.0, 1.0);
+                        let factor = (1.0 - amount * (1.0 - (std::f64::consts::PI * tt).sin()))
+                            .clamp(0.0, 1.0);
+                        p.size = clamp_f64_to_f32(p.size as f64 * factor);
+                        p.initial_size = clamp_f64_to_f32(p.initial_size as f64 * factor);
+                    }
+                }
                 CompiledInitializer::Other => {}
             }
         }
@@ -1822,6 +2245,12 @@ impl ParticleSystemInstance {
                 clamp_f64_to_f32(initial_col64[2]),
             );
         }
+        // Capture the pre-oscillation bases at spawn (post-initializer,
+        // post-override values): oscillate operators set
+        // `base * multiplier` from these instead of compounding the
+        // current alpha/size step over step.
+        p.oscillate_base_alpha = p.alpha;
+        p.oscillate_base_size = p.size;
         p
     }
 
@@ -1971,6 +2400,37 @@ pub(crate) enum CompiledInitializer {
         right: Vec3,
         exponent: f64,
     },
+    /// `mapsequencearoundcontrolpoint`: spawn on a circle around a
+    /// control point (sequence step per spawn). `axis` is the circle
+    /// axis; speed components are drawn in the local frame
+    /// (x = along the circle/tangential, y = outward radial,
+    /// z = along the axis).
+    MapSequenceAround {
+        control_point: usize,
+        count: u32,
+        mirror: bool,
+        bounds_min: f64,
+        bounds_max: f64,
+        restart_with_periodic: bool,
+        axis: Vec3,
+        speed_min: Vec3,
+        speed_max: Vec3,
+    },
+    /// `mapsequencebetweencontrolpoints`: spawn along the line between
+    /// two control points (sequence step per spawn), with an optional
+    /// parabolic arc bulge and end-tapered size reduction.
+    MapSequenceBetween {
+        start: usize,
+        end: usize,
+        count: u32,
+        mirror: bool,
+        bounds_min: f64,
+        bounds_max: f64,
+        restart_with_periodic: bool,
+        arc_amount: f32,
+        arc_direction: Vec3,
+        size_reduction_amount: f32,
+    },
     Other,
 }
 
@@ -2042,6 +2502,67 @@ impl CompiledInitializer {
                         Vec3::Z,
                     ),
                     exponent,
+                }
+            }
+            "mapsequencearoundcontrolpoint" | "mapsequencebetweencontrolpoints" => {
+                let fnum = |key: &str, default: f64| {
+                    init.get(key)
+                        .and_then(|v| v.as_f64())
+                        .filter(|n| n.is_finite())
+                        .unwrap_or(default)
+                };
+                let mirror = init.get("limitbehavior").and_then(|v| v.as_str()) == Some("mirror")
+                    || init
+                        .get("flags")
+                        .and_then(|v| v.as_u64())
+                        .is_some_and(|f| f & 2 != 0);
+                let bounds_min = init
+                    .get("boundsmin")
+                    .or_else(|| init.get("start"))
+                    .and_then(|v| v.as_f64())
+                    .filter(|n| n.is_finite())
+                    .unwrap_or(0.0);
+                let bounds_max = init
+                    .get("boundsmax")
+                    .or_else(|| init.get("end"))
+                    .and_then(|v| v.as_f64())
+                    .filter(|n| n.is_finite())
+                    .unwrap_or(1.0);
+                let restart_with_periodic = [
+                    "restartwithperiodicemission",
+                    "restartonperiodicemission",
+                    "restartwithperiodic",
+                    "resetwithperiodicemission",
+                ]
+                .iter()
+                .any(|k| init.get(*k).and_then(|v| v.as_bool()) == Some(true));
+                if init.get("name").and_then(|v| v.as_str())
+                    == Some("mapsequencearoundcontrolpoint")
+                {
+                    Self::MapSequenceAround {
+                        control_point: fnum("controlpoint", 0.0).max(0.0) as usize,
+                        count: fnum("count", 1.0).max(1.0) as u32,
+                        mirror,
+                        bounds_min,
+                        bounds_max,
+                        restart_with_periodic,
+                        axis: parse_vec3_json(init.get("axis"), Vec3::Z),
+                        speed_min: parse_vec3_json(init.get("speedmin"), Vec3::ZERO),
+                        speed_max: parse_vec3_json(init.get("speedmax"), Vec3::splat(100.0)),
+                    }
+                } else {
+                    Self::MapSequenceBetween {
+                        start: fnum("controlpointstart", 0.0).max(0.0) as usize,
+                        end: fnum("controlpointend", 1.0).max(0.0) as usize,
+                        count: fnum("count", 10.0).max(1.0) as u32,
+                        mirror,
+                        bounds_min,
+                        bounds_max,
+                        restart_with_periodic,
+                        arc_amount: clamp_f64_to_f32(fnum("arcamount", 0.0)),
+                        arc_direction: parse_vec3_json(init.get("arcdirection"), Vec3::ZERO),
+                        size_reduction_amount: clamp_f64_to_f32(fnum("sizereductionamount", 0.0)),
+                    }
                 }
             }
             _ => Self::Other,
@@ -2123,17 +2644,31 @@ pub(crate) enum Operator {
         outer: f32,
         speed_inner: f32,
         speed_outer: f32,
-        /// `vortex_v2` flags: bit 0 = infinite (falloff continues past
-        /// the outer radius), bit 1 = m-dist (falloff distance floored
-        /// at the inner radius), bit 2 = ring (band falloff at `ring`).
+        /// `vortex_v2` flags: bit 0 = infinite axis (distance is the
+        /// cylinder projection onto the plane perpendicular to `axis`),
+        /// bit 1 = maintain distance (gates `center_force` below),
+        /// bit 2 = ring shape (the `ring_*` fields below).
         flags: u32,
-        /// `vortex_v2` radial pull toward the centre (`centerforce`).
+        /// Whether this operator was authored as `vortex_v2` (vs the
+        /// legacy `vortex`, whose center force is ungated): for v2 the
+        /// center force applies only under flags bit 1.
+        vortex_v2: bool,
+        /// Radial pull toward the centre (`centerforce`).
         center_force: f32,
-        /// `vortex_v2` ring radius for the band falloff (0 = plain
-        /// inner..outer lerp); a boolean `ring` field or the ring flag
-        /// without a numeric field centres the band between inner and
-        /// outer.
+        /// Legacy v1 `ring` radius for the band falloff (0 = plain
+        /// inner..outer lerp); a boolean `ring` field centres the band
+        /// between inner and outer. Ignored under the v2 ring flag,
+        /// which uses the `ring_*` fields.
         ring: f32,
+        /// v2 ring geometry (`ringradius`/`ringwidth`): the ring band is
+        /// `[radius - width/2, radius + width/2]`.
+        ring_radius: f32,
+        ring_width: f32,
+        /// v2 ring pull (`ringpulldistance`/`ringpullforce`): outside
+        /// the band (within the pull distance) particles are pulled
+        /// toward the ring with fading tangential speed.
+        ring_pull_distance: f32,
+        ring_pull_force: f32,
     },
     ControlPointAttract {
         control_point: usize,
@@ -2245,8 +2780,14 @@ impl Operator {
                     speed_inner: num("speedinner", 100.0),
                     speed_outer: num("speedouter", 0.0),
                     flags,
+                    vortex_v2: op.get("name").and_then(|v| v.as_str()) == Some("vortex_v2"),
                     center_force: num("centerforce", 0.0),
                     ring,
+                    // WE v2 ring fields (linux-wallpaperengine defaults).
+                    ring_radius: num("ringradius", 300.0),
+                    ring_width: num("ringwidth", 50.0),
+                    ring_pull_distance: num("ringpulldistance", 50.0),
+                    ring_pull_force: num("ringpullforce", 10.0),
                 }
             }
             "controlpointattract" => Self::ControlPointAttract {
@@ -2330,6 +2871,7 @@ impl Operator {
                     1.0
                 };
                 p.alpha = p.initial_alpha * factor.clamp(0.0, 1.0);
+                p.oscillate_base_alpha = p.alpha;
             }
             Self::SizeChange {
                 start,
@@ -2346,6 +2888,7 @@ impl Operator {
                 // difference of opposite-huge endpoints overflows.
                 let factor = lerp(start_value, end_value, t);
                 p.size = clamp_f64_to_f32(p.initial_size as f64 * factor as f64);
+                p.oscillate_base_size = p.size;
             }
             Self::ColorChange {
                 start,
@@ -2378,27 +2921,32 @@ impl Operator {
                 .clamp(0.0, 1.0) as f32;
                 let factor = lerp(start_value, end_value, t);
                 p.alpha = clamp_f64_to_f32(p.initial_alpha as f64 * factor as f64);
+                p.oscillate_base_alpha = p.alpha;
             }
             Self::OscillateAlpha {
                 frequency,
                 scale,
                 phase,
             } => {
-                // Multiply the CURRENT alpha (post fade/change this
-                // frame), not the initial: recomputing from initial
-                // discarded a paired alphafade/alphachange factor.
+                // Set from the captured base (spawn value, refreshed by
+                // alphafade/alphachange when they run), not the current
+                // alpha: multiplying the current value compounded the
+                // oscillation step over step, while recomputing from
+                // initial discarded a paired fade/change factor.
                 let multiplier =
                     oscillate_multiplier(p.noise_seed, p.age, frequency, scale, phase, 1.0);
-                p.alpha = clamp_f64_to_f32(p.alpha as f64 * multiplier);
+                p.alpha = clamp_f64_to_f32(p.oscillate_base_alpha as f64 * multiplier);
             }
             Self::OscillateSize {
                 frequency,
                 scale,
                 phase,
             } => {
+                // Set from the captured base (see OscillateAlpha):
+                // idempotent across steps, refreshed by sizechange.
                 let multiplier =
                     oscillate_multiplier(p.noise_seed, p.age, frequency, scale, phase, 11.0);
-                p.size = clamp_f64_to_f32(p.size as f64 * multiplier);
+                p.size = clamp_f64_to_f32(p.oscillate_base_size as f64 * multiplier);
             }
             Self::OscillatePosition {
                 frequency,
@@ -2488,8 +3036,13 @@ impl Operator {
                 speed_inner,
                 speed_outer,
                 flags,
+                vortex_v2,
                 center_force,
                 ring,
+                ring_radius,
+                ring_width,
+                ring_pull_distance,
+                ring_pull_force,
             } => {
                 // Center and r_vec in f64 *before* widening: the f32 sums
                 // overflowed to infinity for huge control-point/offset
@@ -2505,70 +3058,141 @@ impl Operator {
                     p.position.y as f64 - center64[1],
                     p.position.z as f64 - center64[2],
                 ];
-                // Distance and falloff in f64: `length()` overflowed to infinity
-                // for huge offsets (pinning t at the outer speed and zeroing the
-                // tangent via r_vec/inf), and `(outer - inner)` overflowed for
-                // opposite-huge radii.
-                let dist = (r64[0].powi(2) + r64[1].powi(2) + r64[2].powi(2))
-                    .sqrt()
-                    .max(0.001);
-                // `vortex_v2` falloff flags: m-dist floors the falloff
-                // distance at the inner radius; infinite continues past
-                // the outer radius with inverse-distance decay from the
-                // outer speed (continuous at the outer radius); a ring
-                // band peaks at the ring radius and fades over half the
-                // inner..outer span either side.
-                let eff_dist = if flags & 2 != 0 {
-                    dist.max(inner as f64)
+                // Unit axis in f64 (compilation already normalises, but a
+                // directly constructed operator may not).
+                let alen =
+                    ((axis.x as f64).powi(2) + (axis.y as f64).powi(2) + (axis.z as f64).powi(2))
+                        .sqrt();
+                let axis64 = if alen > 0.0 && alen.is_finite() {
+                    [
+                        axis.x as f64 / alen,
+                        axis.y as f64 / alen,
+                        axis.z as f64 / alen,
+                    ]
                 } else {
-                    dist
+                    [0.0, 0.0, 1.0]
                 };
-                let t = ((eff_dist - inner as f64) / (outer as f64 - inner as f64).max(0.001))
-                    .clamp(0.0, 1.0) as f32;
-                let mut speed = lerp(speed_inner, speed_outer, t);
-                if flags & 1 != 0 && eff_dist > outer as f64 && outer as f64 > 0.0 {
-                    speed = clamp_f64_to_f32(speed_outer as f64 * (outer as f64 / eff_dist));
+                // `vortex_v2` bit 0 (infinite axis): distance and spin are
+                // measured on the cylinder projection — the radial vector
+                // with its axis component projected out — instead of the
+                // full 3D offset.
+                let radial64 = if flags & 1 != 0 {
+                    let axial = r64[0] * axis64[0] + r64[1] * axis64[1] + r64[2] * axis64[2];
+                    [
+                        r64[0] - axis64[0] * axial,
+                        r64[1] - axis64[1] * axial,
+                        r64[2] - axis64[2] * axial,
+                    ]
+                } else {
+                    r64
+                };
+                // Distance in f64: `length()` overflowed to infinity for
+                // huge offsets (pinning t at the outer speed and zeroing
+                // the tangent via r_vec/inf), and `(outer - inner)`
+                // overflowed for opposite-huge radii.
+                let dist_raw =
+                    (radial64[0].powi(2) + radial64[1].powi(2) + radial64[2].powi(2)).sqrt();
+                let radial_unit = if dist_raw > 0.001 && dist_raw.is_finite() {
+                    [
+                        radial64[0] / dist_raw,
+                        radial64[1] / dist_raw,
+                        radial64[2] / dist_raw,
+                    ]
+                } else {
+                    [0.0, 0.0, 0.0]
+                };
+                let mut radial_force64 = [0.0f64; 3];
+                let mut speed: f32;
+                if flags & 4 != 0 {
+                    // `vortex_v2` ring shape (bit 2): a hollow-centred
+                    // band `[ringradius - ringwidth/2, ringradius +
+                    // ringwidth/2]` with speed lerped inner->outer
+                    // across it; outside the band but within
+                    // `ringpulldistance`, tangential speed fades from
+                    // the outer speed and a radial pull toward the ring
+                    // (`ringpullforce`, growing with distance into the
+                    // pull zone) applies; beyond that, no effect.
+                    let ring_inner = ring_radius as f64 - ring_width as f64 * 0.5;
+                    let ring_outer = ring_radius as f64 + ring_width as f64 * 0.5;
+                    if dist_raw < ring_inner {
+                        speed = 0.0;
+                    } else if dist_raw <= ring_outer {
+                        let t = if ring_width > 0.0 {
+                            ((dist_raw - ring_inner) / ring_width as f64).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        speed = lerp(speed_inner, speed_outer, t as f32);
+                    } else if dist_raw <= ring_outer + ring_pull_distance as f64 {
+                        let pull_t = if ring_pull_distance > 0.0 {
+                            ((dist_raw - ring_outer) / ring_pull_distance as f64).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        speed = clamp_f64_to_f32(speed_outer as f64 * (1.0 - pull_t));
+                        let pull = ring_pull_force as f64 * pull_t;
+                        radial_force64 = [
+                            -radial_unit[0] * pull,
+                            -radial_unit[1] * pull,
+                            -radial_unit[2] * pull,
+                        ];
+                    } else {
+                        speed = 0.0;
+                    }
+                } else {
+                    // Standard vortex: full speed inside the inner
+                    // radius, none (outer speed) past the outer radius,
+                    // lerped between. The legacy v1 numeric `ring` band
+                    // (no ring flag) still fades the speed around it.
+                    let t = ((dist_raw - inner as f64) / (outer as f64 - inner as f64).max(0.001))
+                        .clamp(0.0, 1.0) as f32;
+                    speed = lerp(speed_inner, speed_outer, t);
+                    if ring > 0.0 {
+                        let band = ((outer as f64 - inner as f64) * 0.5).max(1.0);
+                        let factor = (1.0 - (dist_raw - ring as f64).abs() / band).clamp(0.0, 1.0);
+                        speed = clamp_f64_to_f32(speed as f64 * factor);
+                    }
                 }
-                if ring > 0.0 {
-                    let band = ((outer as f64 - inner as f64) * 0.5).max(1.0);
-                    let factor = (1.0 - (dist - ring as f64).abs() / band).clamp(0.0, 1.0);
-                    speed = clamp_f64_to_f32(speed as f64 * factor);
-                }
-                // Tangent in f64: cross + normalise without the f32 casts
-                // (the f32 unit/axis products are bounded, but a degenerate
-                // axis or a near-parallel unit must normalise exactly here
-                // rather than underflow through `normalize_or_zero`).
-                let unit64 = [r64[0] / dist, r64[1] / dist, r64[2] / dist];
+                // Tangent in f64: axis x radial_unit, normalised without
+                // the f32 casts (a degenerate axis or a near-parallel
+                // radial must normalise exactly here rather than
+                // underflow through `normalize_or_zero`).
                 let cross64 = [
-                    axis.y as f64 * unit64[2] - axis.z as f64 * unit64[1],
-                    axis.z as f64 * unit64[0] - axis.x as f64 * unit64[2],
-                    axis.x as f64 * unit64[1] - axis.y as f64 * unit64[0],
+                    axis64[1] * radial_unit[2] - axis64[2] * radial_unit[1],
+                    axis64[2] * radial_unit[0] - axis64[0] * radial_unit[2],
+                    axis64[0] * radial_unit[1] - axis64[1] * radial_unit[0],
                 ];
                 let clen = (cross64[0].powi(2) + cross64[1].powi(2) + cross64[2].powi(2)).sqrt();
                 let tangent = if clen > 0.0 && clen.is_finite() {
-                    Vec3::new(
-                        (cross64[0] / clen) as f32,
-                        (cross64[1] / clen) as f32,
-                        (cross64[2] / clen) as f32,
-                    )
+                    [cross64[0] / clen, cross64[1] / clen, cross64[2] / clen]
                 } else {
-                    Vec3::ZERO
+                    [0.0, 0.0, 0.0]
                 };
-                // Tangential spin plus the `vortex_v2` centre force
-                // (radial pull along -unit; a negative force pushes out).
-                let cf = center_force as f64 * dt as f64;
+                // Centre force (radial pull along -radial_unit; a
+                // negative force pushes out): for `vortex_v2` it is
+                // gated by bit 1 (maintain distance); the legacy
+                // `vortex` operator applies it ungated.
+                if (!vortex_v2 || flags & 2 != 0) && dist_raw > 0.001 {
+                    for axis_i in 0..3 {
+                        radial_force64[axis_i] -= radial_unit[axis_i] * center_force as f64;
+                    }
+                }
+                let dt64 = dt as f64;
                 p.velocity = Vec3::new(
                     clamp_f64_to_f32(
-                        p.velocity.x as f64 + tangent.x as f64 * speed as f64 * dt as f64
-                            - unit64[0] * cf,
+                        p.velocity.x as f64
+                            + tangent[0] * speed as f64 * dt64
+                            + radial_force64[0] * dt64,
                     ),
                     clamp_f64_to_f32(
-                        p.velocity.y as f64 + tangent.y as f64 * speed as f64 * dt as f64
-                            - unit64[1] * cf,
+                        p.velocity.y as f64
+                            + tangent[1] * speed as f64 * dt64
+                            + radial_force64[1] * dt64,
                     ),
                     clamp_f64_to_f32(
-                        p.velocity.z as f64 + tangent.z as f64 * speed as f64 * dt as f64
-                            - unit64[2] * cf,
+                        p.velocity.z as f64
+                            + tangent[2] * speed as f64 * dt64
+                            + radial_force64[2] * dt64,
                     ),
                 );
             }
@@ -2889,6 +3513,8 @@ mod override_tests {
             initial_alpha: 1.0,
             size: 10.0,
             initial_size: 10.0,
+            oscillate_base_alpha: 1.0,
+            oscillate_base_size: 10.0,
             age: 0.0,
             lifetime: 1.0,
             noise_seed: 0.0,
@@ -3323,6 +3949,8 @@ mod round13_tests {
             initial_alpha: 1.0,
             size: 1.0,
             initial_size: 1.0,
+            oscillate_base_alpha: 1.0,
+            oscillate_base_size: 1.0,
             age: 0.0,
             lifetime: 10.0,
             noise_seed: 0.0,
@@ -3340,8 +3968,13 @@ mod round13_tests {
             speed_inner: 100.0,
             speed_outer: 0.0,
             flags: 0,
+            vortex_v2: false,
             center_force: 0.0,
             ring: 0.0,
+            ring_radius: 300.0,
+            ring_width: 50.0,
+            ring_pull_distance: 50.0,
+            ring_pull_force: 10.0,
         };
         let mut p = particle(Vec3::new(110.0, 10.0, 0.0));
         vortex.apply_with_center_offset(&mut p, 0.01, 0.0, 0.0, &cps, Vec3::new(100.0, 0.0, 0.0));
@@ -3456,6 +4089,8 @@ mod round13_tests {
             initial_alpha: 1.0,
             size: 10.0,
             initial_size: 10.0,
+            oscillate_base_alpha: 1.0,
+            oscillate_base_size: 10.0,
             age: 0.0,
             lifetime: 1.0,
             noise_seed: 0.0,

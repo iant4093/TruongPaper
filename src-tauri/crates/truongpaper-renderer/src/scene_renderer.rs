@@ -722,6 +722,18 @@ pub fn map_material_constants(
             }
         }
     }
+    // Composite-pass identity defaults (common_composite.h): when no
+    // material/metadata supplies them, the GLSL uniforms would read 0 —
+    // alpha 0 makes the composite invisible and color 0 blacks it out.
+    // Unsupplied must be identity: alpha 1, offset 0. (Color is supplied
+    // by the builtin layer color; its metadata default covers the rest.)
+    for (name, default) in [
+        ("g_CompositeAlpha", vec![1.0f32]),
+        ("g_CompositeOffset", vec![0.0f32, 0.0]),
+        ("g_CompositeColor", vec![1.0f32, 1.0, 1.0]),
+    ] {
+        out.entry(name.to_string()).or_insert(default);
+    }
     out
 }
 
@@ -8756,11 +8768,47 @@ impl SceneRenderer {
                     }
                     if let Some(output) = layer.id.and_then(|id| self.layer_outputs.get(&id)) {
                         if let Some(source) = fx.targets.get(source) {
-                            encoder.copy_texture_to_texture(
-                                source.texture.as_image_copy(),
-                                output.texture.as_image_copy(),
-                                copy_extent(source.texture.size(), output.texture.size()),
-                            );
+                            if source.texture.size() == output.texture.size() {
+                                encoder.copy_texture_to_texture(
+                                    source.texture.as_image_copy(),
+                                    output.texture.as_image_copy(),
+                                    copy_extent(source.texture.size(), output.texture.size()),
+                                );
+                            } else if let Some(pipeline) = self
+                                .composite_pipelines
+                                .get(&(FBO_FORMAT, BlendMode::Normal))
+                            {
+                                // Sizes differ (a budget-shrunk layer output):
+                                // a raw texture copy at the min extent crops
+                                // the image to the output's top-left region.
+                                // Copy scaled instead — a fullscreen quad
+                                // sampling the whole source into the whole
+                                // output extent (the same draw the Copy step
+                                // uses for texture-to-target copies).
+                                let copy_draw = self.make_simple_draw(device, &source.view);
+                                run_pass(
+                                    encoder,
+                                    "scene_layer_output_copy_scaled",
+                                    &output.view,
+                                    transparent,
+                                    |rp| {
+                                        rp.set_pipeline(pipeline);
+                                        rp.set_bind_group(0, &copy_draw.bind_group, &[]);
+                                        rp.set_vertex_buffer(0, self.fullscreen_quad.slice(..));
+                                        rp.set_index_buffer(
+                                            self.quad_indices.slice(..),
+                                            wgpu::IndexFormat::Uint16,
+                                        );
+                                        rp.draw_indexed(0..6, 0, 0..1);
+                                    },
+                                );
+                            } else {
+                                encoder.copy_texture_to_texture(
+                                    source.texture.as_image_copy(),
+                                    output.texture.as_image_copy(),
+                                    copy_extent(source.texture.size(), output.texture.size()),
+                                );
+                            }
                         }
                     }
                     if !graph.effective_visible(li) {

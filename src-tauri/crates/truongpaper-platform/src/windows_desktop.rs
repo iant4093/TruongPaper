@@ -327,17 +327,52 @@ unsafe fn setup_desktop_layer_once() -> Option<DesktopHandles> {
         Some(&mut result as *mut usize),
     );
 
+    // The WorkerW immediately following Progman in top-level Z-order
+    // (bounded walk): on some Explorer generations the icons DefView
+    // is hosted by that following WorkerW rather than by Progman
+    // itself. Either window may anchor the DefView search below; any
+    // other top-level window hosting a `SHELLDLL_DefView` child must
+    // not (round-37): the first DefView found by an unanchored
+    // enumeration can belong to an unrelated top-level window, pairing
+    // this desktop layer with the wrong window entirely.
+    let following_worker_w = {
+        let mut following = HWND::default();
+        let mut cur = GetWindow(progman, GW_HWNDNEXT).ok();
+        let mut hops = 0;
+        while let Some(h) = cur {
+            if h.0.is_null() || hops > 64 {
+                break;
+            }
+            if window_class_is(h, "WorkerW") {
+                following = h;
+                break;
+            }
+            hops += 1;
+            cur = GetWindow(h, GW_HWNDNEXT).ok();
+        }
+        following
+    };
+
     struct FindCtx {
         shell_view: HWND,
         worker_w: HWND,
+        progman: HWND,
+        following_worker_w: HWND,
     }
     let mut ctx = FindCtx {
         shell_view: HWND::default(),
         worker_w: HWND::default(),
+        progman,
+        following_worker_w,
     };
 
     unsafe extern "system" fn enum_proc(top_hwnd: HWND, lparam: LPARAM) -> BOOL {
         let ctx = &mut *(lparam.0 as *mut FindCtx);
+        // Anchor the DefView host to Progman (or its following WorkerW)
+        // specifically: skip every other top-level candidate window.
+        if top_hwnd != ctx.progman && top_hwnd != ctx.following_worker_w {
+            return BOOL(1);
+        }
         if let Ok(def_view) =
             FindWindowExW(Some(top_hwnd), None, w!("SHELLDLL_DefView"), PCWSTR::null())
         {

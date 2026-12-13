@@ -80,14 +80,21 @@ const topmostComposedAncestorEl = (el: Element): Element => {
     node = parent;
   }
 };
+/** Node cap for descent walks (mirrors useModalFocus): a seen-set stops
+ *  cycles but not a hostile fixture fabricating a fresh element per read
+ *  (unbounded breadth) — past this many visited nodes the walk stops,
+ *  keeping the prefix already collected. */
+const MAX_FLAT_NODES = 10000;
 /** Every element of the flat (composed) tree under `root`, in flat-tree
  *  order: assigned nodes for slots, shadow-root children for hosts, light
- *  children otherwise (mirrors useModalFocus's flatElements). */
+ *  children otherwise (mirrors useModalFocus's flatElements). Descent is
+ *  capped in depth (MAX_COMPOSED_WALK_DEPTH) and node count so a hostile
+ *  tree cannot freeze tree-order comparisons. */
 const flatElementsList = (root: Element): Element[] => {
   const out: Element[] = [];
   const seen = new Set<Element>();
-  const visit = (node: Element): void => {
-    if (seen.has(node)) return;
+  const visit = (node: Element, depth: number): void => {
+    if (seen.has(node) || depth > MAX_COMPOSED_WALK_DEPTH || out.length >= MAX_FLAT_NODES) return;
     seen.add(node);
     out.push(node);
     const el = node as HTMLElement;
@@ -99,7 +106,8 @@ const flatElementsList = (root: Element): Element[] => {
       } catch { assigned = []; }
       if (assigned.length > 0) {
         for (const child of assigned) {
-          if (child.nodeType === 1) visit(child as Element);
+          if (out.length >= MAX_FLAT_NODES) return;
+          if (child.nodeType === 1) visit(child as Element, depth + 1);
         }
         return;
       }
@@ -107,12 +115,22 @@ const flatElementsList = (root: Element): Element[] => {
     let shadow: ShadowRoot | null = null;
     try { shadow = el.shadowRoot ?? null; } catch { shadow = null; }
     if (shadow) {
-      for (const child of [...shadow.children]) visit(child);
+      let shadowKids: Element[] = [];
+      try { shadowKids = [...shadow.children]; } catch { shadowKids = []; }
+      for (const child of shadowKids) {
+        if (out.length >= MAX_FLAT_NODES) return;
+        visit(child, depth + 1);
+      }
       return;
     }
-    for (const child of [...el.children]) visit(child);
+    let kids: Element[] = [];
+    try { kids = [...el.children]; } catch { kids = []; }
+    for (const child of kids) {
+      if (out.length >= MAX_FLAT_NODES) return;
+      visit(child, depth + 1);
+    }
   };
-  visit(root);
+  visit(root, 0);
   return out;
 };
 /** Tree-order comparison (negative = `a` before/below `b`); disconnected

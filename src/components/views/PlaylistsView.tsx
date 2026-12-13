@@ -627,6 +627,11 @@ export const PlaylistsView: React.FC<{
 
   const editPlaylist = async (playlist: Playlist) => {
     if (anyPlaylistsBusy()) return;
+    // Load gate (like New/export): editing a stale list whose refresh
+    // never landed would let a later save overwrite backend changes the
+    // snapshot never saw. The row button is disabled in this state too;
+    // the live recheck covers a dispatched click on the disabled row.
+    if (!playlistsLoaded || loadFailed || !useAppStore.getState().playlistsLoaded || useAppStore.getState().loadFailed) return;
     if (draftDirty && !(await confirmDiscardDraft())) return;
     if (anyPlaylistsBusy()) return;
     openDraft(JSON.parse(JSON.stringify(playlist)) as Playlist);
@@ -686,6 +691,11 @@ export const PlaylistsView: React.FC<{
     // import/save would race its writes — a later import save (or this
     // delete's own Undo below) would resurrect the playlist over them.
     if (anyPlaylistsBusy()) return;
+    // Load gate (like New/export): deleting from a stale list whose
+    // refresh never landed could remove a playlist the backend has
+    // already changed/replaced. The row button is disabled in this
+    // state too; the live recheck covers a dispatched click on it.
+    if (!playlistsLoaded || loadFailed || !useAppStore.getState().playlistsLoaded || useAppStore.getState().loadFailed) return;
     const draftAtDelete = livePlaylistsDraftRef.current;
     const users = usedBy(p.playlistId);
     // A dirty draft open for THIS playlist is closed by the delete below and
@@ -701,6 +711,20 @@ export const PlaylistsView: React.FC<{
       deleteDetails.length > 0 ? deleteDetails.join(' ') : undefined);
     if (!ok) return;
     if (anyPlaylistsBusy()) return;
+    // Shape-guarded existence check (safeTrimmedPlaylistId): a null /
+    // partial / non-string-id store entry is skipped instead of throwing
+    // a TypeError out of rustTrim — in undoDelete that throw would lose
+    // the Undo, and in the post-row failure check below it would escape
+    // the catch entirely instead of offering Undo for a deleted row.
+    const playlistStillExists = (): boolean => {
+      try {
+        const targetId = safeTrimmedPlaylistId(p);
+        if (!targetId) return false;
+        const rawPlaylists = useAppStore.getState().playlists;
+        if (!Array.isArray(rawPlaylists)) return false;
+        return rawPlaylists.some((existing) => safeTrimmedPlaylistId(existing) === targetId);
+      } catch { return false; }
+    };
     // Undo holds the busy registry for the whole savePlaylist (a bare
     // start-of-click busy check would let a save/import/delete started
     // DURING the undo write race / resurrect over it) and refuses to
@@ -711,7 +735,7 @@ export const PlaylistsView: React.FC<{
       if (anyPlaylistsBusy()) throw new Error('Saving, importing or deleting is in progress — undo is not available yet. Try again in a moment.');
       setDeletingPlaylist(true);
       try {
-        if (useAppStore.getState().playlists.some((existing) => rustTrim(existing.playlistId) === rustTrim(p.playlistId))) {
+        if (playlistStillExists()) {
           throw new Error(`“${p.name}” already exists again, so undo did not overwrite it.`);
         }
         await savePlaylist(p);
@@ -731,7 +755,7 @@ export const PlaylistsView: React.FC<{
       // the playlist WAS deleted, so close its draft and offer Undo like
       // the success path instead of a plain "Could not delete" error.
       const message = err instanceof Error ? err.message : String(err);
-      const rowGone = !useAppStore.getState().playlists.some((existing) => rustTrim(existing.playlistId) === rustTrim(p.playlistId));
+      const rowGone = !playlistStillExists();
       if (message.startsWith('Playlist deleted, but') && rowGone) {
         if (draftAtDelete?.playlistId === p.playlistId && livePlaylistsDraftRef.current === draftAtDelete) closeDraft();
         toast.info(message, undoDelete);
@@ -783,7 +807,7 @@ export const PlaylistsView: React.FC<{
       for (const i of safePlaylistItems(p)) {
         try {
           const rec = i as { kind?: unknown; wallpaperId?: unknown } | null;
-          if (rec && rec.kind === 'workshop' && typeof rec.wallpaperId === 'string') referenced.add(rec.wallpaperId);
+          if (rec && rec.kind === 'workshop' && typeof rec.wallpaperId === 'string') referenced.add(rustTrim(rec.wallpaperId));
         } catch { /* item unreadable: validity below names its playlist */ }
       }
     }
@@ -792,7 +816,7 @@ export const PlaylistsView: React.FC<{
     }
     const exportPresets: WallpaperPreset[] = [];
     for (const [id, list] of Object.entries(presetsByWallpaper)) {
-      if (!referenced.has(id)) continue;
+      if (!referenced.has(rustTrim(id))) continue;
       // A non-array list is preserved as one (invalid) entry so the
       // validity check below names it instead of silently dropping it.
       if (Array.isArray(list)) exportPresets.push(...(list as WallpaperPreset[]));
@@ -804,8 +828,20 @@ export const PlaylistsView: React.FC<{
     const exportAlbumSlugs = savedAlbums.map((a, i) => {
       let slug: unknown;
       try { slug = (a as { albumSlug?: unknown } | null)?.albumSlug; } catch { slug = undefined; }
-      if (typeof slug !== 'string') {
-        throw new Error(`Album entry #${i + 1} is invalid, so it could not be saved to a file that can be loaded back. Fix or remove it first.`);
+      // Name the offending entry (display name, else the raw slug) in the
+      // refusal below — an empty/whitespace slug itself says nothing.
+      let label: string | null = null;
+      try {
+        const displayName = (a as { displayName?: unknown } | null)?.displayName;
+        if (typeof displayName === 'string' && rustTrim(displayName)) label = rustTrim(displayName);
+        else if (typeof slug === 'string' && rustTrim(slug)) label = rustTrim(slug);
+      } catch { label = null; }
+      // Canonical validity, not just typeof: an empty/whitespace or
+      // unparseable slug is dropped (or fails) on re-import, so writing
+      // it and toasting success would back up a lossy file. Refuse up
+      // front, naming the entry, like the playlist/preset checks below.
+      if (typeof slug !== 'string' || parseCanonicalAlbumSlug(slug) === null) {
+        throw new Error(`Album entry #${i + 1}${label ? ` “${label}”` : ''} is invalid, so it could not be saved to a file that can be loaded back. Fix or remove it first.`);
       }
       return slug;
     });
@@ -1037,16 +1073,38 @@ export const PlaylistsView: React.FC<{
       if (Object.hasOwn(importedProps, trimmedKey)) duplicatePresetKeys += 1;
       importedProps[trimmedKey] = value;
     }
+    // Missing/non-object property maps read as {} priors, not a throw:
+    // a wallpaper row seeded without userProperties/projectJson (or
+    // with them null/non-object) simply has no prior values, so every
+    // imported key falls through to missingKeys instead of crashing
+    // the restore on Object.hasOwn(null, …) / null.general.
+    const asStringKeyRecord = (value: unknown): Record<string, unknown> =>
+      value !== null && typeof value === 'object' && !Array.isArray(value)
+        ? value as Record<string, unknown>
+        : {};
+    const safeUserProperties = (owner: unknown): Record<string, unknown> => {
+      try { return asStringKeyRecord((owner as { userProperties?: unknown } | null)?.userProperties); }
+      catch { return {}; }
+    };
+    const safeProjectProperties = (owner: unknown): Record<string, unknown> => {
+      try {
+        const projectJson = asStringKeyRecord((owner as { projectJson?: unknown } | null)?.projectJson);
+        const general = asStringKeyRecord(projectJson.general);
+        return asStringKeyRecord(general.properties);
+      } catch { return {}; }
+    };
     const rollbackProps: Record<string, string | number | boolean> = Object.create(null);
     let missingKeys = 0;
+    const wallpaperUserProperties = safeUserProperties(wallpaper);
+    const wallpaperProjectProperties = safeProjectProperties(wallpaper);
     for (const key of Object.keys(importedProps)) {
       // Own-property only: an inherited member (toString, constructor, …)
       // is not a prior value and must not pose as the rollback target.
-      const prior = Object.hasOwn(wallpaper.userProperties, key) ? wallpaper.userProperties[key] : undefined;
-      if (prior !== undefined) rollbackProps[key] = prior;
+      const prior = Object.hasOwn(wallpaperUserProperties, key) ? wallpaperUserProperties[key] : undefined;
+      if (prior !== undefined) rollbackProps[key] = prior as string | number | boolean;
       else {
-        const fallback = wallpaper.projectJson.general?.properties?.[key]?.value;
-        if (fallback !== undefined && ['string', 'number', 'boolean'].includes(typeof fallback)) rollbackProps[key] = fallback;
+        const fallback = (wallpaperProjectProperties[key] as { value?: unknown } | null | undefined)?.value;
+        if (fallback !== undefined && ['string', 'number', 'boolean'].includes(typeof fallback)) rollbackProps[key] = fallback as string | number | boolean;
         else missingKeys += 1;
       }
     }
@@ -1103,9 +1161,10 @@ export const PlaylistsView: React.FC<{
             // live: never-reached keys (after a throwing writeProps) keep
             // their prior (absent) state and must not be recounted.
             if (!writtenImportedKeys.has(key)) continue;
-            const freshValue = Object.hasOwn(fresh.userProperties, key) ? fresh.userProperties[key] : undefined;
+            const freshUserProperties = safeUserProperties(fresh);
+            const freshValue = Object.hasOwn(freshUserProperties, key) ? freshUserProperties[key] : undefined;
             if (freshValue !== undefined && !sameValue(freshValue, importedProps[key]) && !sameValue(freshValue, rollbackProps[key])) {
-              effectiveRollback[key] = freshValue;
+              effectiveRollback[key] = freshValue as string | number | boolean;
             } else if (!Object.hasOwn(effectiveRollback, key)) {
               effectiveMissing += 1;
             }
@@ -1162,10 +1221,11 @@ export const PlaylistsView: React.FC<{
               try { await wallpaperWrites.drain(`prop:${preset.wallpaperId}:`); }
               catch (err) { noteError(err); keyFailed = true; }
               const freshNow = useAppStore.getState().wallpapers.find((w) => w.wallpaperId === preset.wallpaperId);
-              if (freshNow && Object.hasOwn(freshNow.userProperties, propKey)) {
-                const freshValue = freshNow.userProperties[propKey];
+              const freshNowUserProperties = freshNow ? safeUserProperties(freshNow) : {};
+              if (freshNow && Object.hasOwn(freshNowUserProperties, propKey)) {
+                const freshValue = freshNowUserProperties[propKey];
                 if (freshValue !== undefined && !sameValue(freshValue, importedProps[propKey]) && !sameValue(freshValue, rollbackProps[propKey])) {
-                  target = freshValue;
+                  target = freshValue as string | number | boolean;
                 }
               }
               const generationBeforeInvoke = wallpaperWrites.scheduleGeneration();
@@ -1472,18 +1532,26 @@ export const PlaylistsView: React.FC<{
           if (!importId) { malformedPlaylistEntries += 1; skippedPlaylistsImport += 1; continue; }
           let liveNow: unknown;
           let liveFound = false;
+          // Fail closed on an unreadable live list: a non-array list (or a
+          // throwing read/scan) cannot prove this playlist is absent or
+          // unchanged, so it must read as CHANGED (skip the save) — never
+          // as "no live entry", which would overwrite an unseen playlist
+          // the prompt snapshot also could not see.
+          let liveUnreadable = false;
           try {
             const rawPlaylists = useAppStore.getState().playlists;
             if (Array.isArray(rawPlaylists)) {
               for (const entry of rawPlaylists) {
                 if (safeTrimmedPlaylistId(entry) === importId) { liveNow = entry; liveFound = true; break; }
               }
+            } else {
+              liveUnreadable = true;
             }
-          } catch { /* unreadable live list: judge as no live entry (prompt snapshot already counted the malformed store) */ }
+          } catch { liveUnreadable = true; }
           const promptJson = promptPlaylists.get(importId);
           let changed: boolean;
           try {
-            changed = promptJson !== undefined ? (!liveFound || JSON.stringify(liveNow) !== promptJson) : liveFound;
+            changed = liveUnreadable ? true : promptJson !== undefined ? (!liveFound || JSON.stringify(liveNow) !== promptJson) : liveFound;
           } catch {
             malformedPlaylistEntries += 1;
             skippedPlaylistsImport += 1;
@@ -1537,10 +1605,20 @@ export const PlaylistsView: React.FC<{
           // Judge against the live store (addAlbum updates it), not the list
           // captured at click — shape-guarded so a null/partial/throwing
           // store entry is skipped instead of throwing out of the loop.
+          // Fail closed on an unreadable live list: a non-array list (or a
+          // throwing read/scan) cannot prove this album is absent, so it
+          // reads as PRESENT (skip addAlbum) — never as not-saved, which
+          // would re-add an album the unseen list may already hold.
           let alreadySaved = false;
-          const rawAlbums = useAppStore.getState().savedAlbums;
-          if (Array.isArray(rawAlbums)) {
-            alreadySaved = rawAlbums.some((a) => safeStoredAlbumSlug(a) === normalized);
+          try {
+            const rawAlbums = useAppStore.getState().savedAlbums;
+            if (Array.isArray(rawAlbums)) {
+              alreadySaved = rawAlbums.some((a) => safeStoredAlbumSlug(a) === normalized);
+            } else {
+              alreadySaved = true;
+            }
+          } catch {
+            alreadySaved = true;
           }
           if (alreadySaved) { skippedExistingAlbumsCount += 1; continue; }
           try { await addAlbum(normalized); savedAlbumsCount += 1; }
@@ -1675,10 +1753,10 @@ export const PlaylistsView: React.FC<{
                   {users.length ? `Playing on: ${users.join(', ')}` : 'Not used by any display'}
                 </div>
               </div>
-              <button type="button" className="button" data-playlist-id={p.playlistId} aria-label={`Edit ${p.name}`} disabled={savingDraft || importingPlaylists || deletingPlaylist} onClick={() => void editPlaylist(p)}>
+              <button type="button" className="button" data-playlist-id={p.playlistId} aria-label={`Edit ${p.name}`} disabled={!playlistsLoaded || loadFailed || savingDraft || importingPlaylists || deletingPlaylist} onClick={() => void editPlaylist(p)}>
                 <Pencil size={13} /> Edit
               </button>
-              <button type="button" className="button button-quiet" aria-label={`Delete ${p.name}`} disabled={savingDraft || importingPlaylists || deletingPlaylist} onClick={() => void removePlaylist(p)}>
+              <button type="button" className="button button-quiet" aria-label={`Delete ${p.name}`} disabled={!playlistsLoaded || loadFailed || savingDraft || importingPlaylists || deletingPlaylist} onClick={() => void removePlaylist(p)}>
                 <Trash2 size={13} /> Delete
               </button>
             </div>

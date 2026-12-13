@@ -47,6 +47,17 @@ function shadowRootOf(node: Node): ShadowRoot | null {
  *  stops after this many steps. Real trees are far shallower. */
 const MAX_ANCESTOR_WALK_DEPTH = 1000;
 
+/** Descent caps for the flat-tree walks below (flatElements /
+ *  allTreeElements / collectFocusable / the elementById fallback): a
+ *  seen-set stops cycles but not a hostile fixture whose children getters
+ *  fabricate a fresh element per read — descent stops past this depth and
+ *  this many visited nodes, keeping the prefix already collected, so a
+ *  pathological tree cannot freeze (or stack-overflow) a scan. Depth
+ *  reuses the ancestor-walk cap (1000); the node cap is generous enough
+ *  for whole-document scans of real app trees. */
+const MAX_DESCENT_DEPTH = MAX_ANCESTOR_WALK_DEPTH;
+const MAX_DESCENT_NODES = 10000;
+
 /** Composed-tree parent: an assigned slot wins over the light parent, and a shadow
  *  root's host continues the walk — so shadow/slot boundaries are transparent. */
 function composedParent(node: Element): Element | null {
@@ -102,8 +113,8 @@ function deepActiveElement(doc: Document | null | undefined): Element | null {
 function flatElements(root: Element): Element[] {
   const out: Element[] = [];
   const seen = new Set<Element>();
-  const visit = (node: Element): void => {
-    if (seen.has(node)) return;
+  const visit = (node: Element, depth: number): void => {
+    if (seen.has(node) || depth > MAX_DESCENT_DEPTH || out.length >= MAX_DESCENT_NODES) return;
     seen.add(node);
     out.push(node);
     const el = node as HTMLElement;
@@ -115,7 +126,8 @@ function flatElements(root: Element): Element[] {
       } catch { assigned = []; }
       if (assigned.length > 0) {
         for (const child of assigned) {
-          if (child.nodeType === 1) visit(child as Element);
+          if (out.length >= MAX_DESCENT_NODES) return;
+          if (child.nodeType === 1) visit(child as Element, depth + 1);
         }
         return;
       }
@@ -123,12 +135,22 @@ function flatElements(root: Element): Element[] {
     let shadow: ShadowRoot | null = null;
     try { shadow = el.shadowRoot ?? null; } catch { shadow = null; }
     if (shadow) {
-      for (const child of [...shadow.children]) visit(child);
+      let shadowKids: Element[] = [];
+      try { shadowKids = [...shadow.children]; } catch { shadowKids = []; }
+      for (const child of shadowKids) {
+        if (out.length >= MAX_DESCENT_NODES) return;
+        visit(child, depth + 1);
+      }
       return;
     }
-    for (const child of [...el.children]) visit(child);
+    let kids: Element[] = [];
+    try { kids = [...el.children]; } catch { kids = []; }
+    for (const child of kids) {
+      if (out.length >= MAX_DESCENT_NODES) return;
+      visit(child, depth + 1);
+    }
   };
-  visit(root);
+  visit(root, 0);
   return out;
 }
 
@@ -943,8 +965,8 @@ if (typeof document !== 'undefined' && typeof document.addEventListener === 'fun
 function allTreeElements(root: Element): Element[] {
   const out: Element[] = [];
   const seen = new Set<Element>();
-  const visit = (node: Element): void => {
-    if (seen.has(node)) return;
+  const visit = (node: Element, depth: number): void => {
+    if (seen.has(node) || depth > MAX_DESCENT_DEPTH || out.length >= MAX_DESCENT_NODES) return;
     seen.add(node);
     out.push(node);
     const el = node as HTMLElement;
@@ -955,17 +977,28 @@ function allTreeElements(root: Element): Element[] {
         if (typeof slot.assignedNodes === 'function') assigned = slot.assignedNodes({ flatten: true });
       } catch { assigned = []; }
       for (const child of assigned) {
-        if (child.nodeType === 1) visit(child as Element);
+        if (out.length >= MAX_DESCENT_NODES) return;
+        if (child.nodeType === 1) visit(child as Element, depth + 1);
       }
     }
     let shadow: ShadowRoot | null = null;
     try { shadow = el.shadowRoot ?? null; } catch { shadow = null; }
     if (shadow) {
-      for (const child of [...shadow.children]) visit(child);
+      let shadowKids: Element[] = [];
+      try { shadowKids = [...shadow.children]; } catch { shadowKids = []; }
+      for (const child of shadowKids) {
+        if (out.length >= MAX_DESCENT_NODES) return;
+        visit(child, depth + 1);
+      }
     }
-    for (const child of [...el.children]) visit(child);
+    let kids: Element[] = [];
+    try { kids = [...el.children]; } catch { kids = []; }
+    for (const child of kids) {
+      if (out.length >= MAX_DESCENT_NODES) return;
+      visit(child, depth + 1);
+    }
   };
-  visit(root);
+  visit(root, 0);
   return out;
 }
 
@@ -988,22 +1021,26 @@ function elementByIdInTreeRoot(el: Element, id: string): Element | null {
     // Shadow content is walked too (a host's shadowRoot childNodes ride
     // along), keeping the old flat-tree coverage.
     const start: Node = (root && typeof root === 'object') ? root : el;
-    const stack: Node[] = [start];
+    // Descent-capped stack walk (depth + node count, like the flat-tree
+    // walks above): a hostile childNodes/shadow fabrication must not grow
+    // this stack or the seen-set without bound.
+    const stack: Array<{ node: Node; depth: number }> = [{ node: start, depth: 0 }];
     const seen = new Set<Node>();
     while (stack.length > 0) {
-      const node = stack.pop() as Node;
-      if (seen.has(node)) continue;
+      const { node, depth } = stack.pop() as { node: Node; depth: number };
+      if (seen.has(node) || depth > MAX_DESCENT_DEPTH || seen.size >= MAX_DESCENT_NODES) continue;
       seen.add(node);
       try {
         if (node.nodeType === 1 && (node as HTMLElement).id === id) return node as Element;
       } catch { /* keep walking */ }
+      if (depth >= MAX_DESCENT_DEPTH || seen.size >= MAX_DESCENT_NODES) continue;
       try {
         const shadow = node.nodeType === 1 ? (node as HTMLElement).shadowRoot : null;
-        if (shadow) stack.push(shadow as unknown as Node);
+        if (shadow) stack.push({ node: shadow as unknown as Node, depth: depth + 1 });
       } catch { /* no shadow access */ }
       try {
         const kids = node.childNodes;
-        for (let i = kids.length - 1; i >= 0; i -= 1) stack.push(kids[i]);
+        for (let i = kids.length - 1; i >= 0; i -= 1) stack.push({ node: kids[i], depth: depth + 1 });
       } catch { /* leaf */ }
     }
     return null;
@@ -1743,8 +1780,10 @@ function isProgrammaticallyFocusable(el: HTMLElement | null | undefined): el is 
 function collectFocusable(root: HTMLElement): HTMLElement[] {
   const out: HTMLElement[] = [];
   const seen = new Set<Element>();
-  const visit = (node: Element): void => {
-    if (seen.has(node)) return;
+  // Node budget counts POSITIONS visited (seen), not just matches: the
+  // descent itself is the unbounded work on a hostile tree.
+  const visit = (node: Element, depth: number): void => {
+    if (seen.has(node) || depth > MAX_DESCENT_DEPTH || seen.size >= MAX_DESCENT_NODES) return;
     seen.add(node);
     try {
       if (node.matches(FOCUSABLE) || isScrollContainerStop(node as HTMLElement)) out.push(node as HTMLElement);
@@ -1764,7 +1803,8 @@ function collectFocusable(root: HTMLElement): HTMLElement[] {
       } catch { assigned = []; }
       if (assigned.length > 0) {
         for (const child of assigned) {
-          if (child.nodeType === 1) visit(child as Element);
+          if (seen.size >= MAX_DESCENT_NODES) return;
+          if (child.nodeType === 1) visit(child as Element, depth + 1);
         }
         return;
       }
@@ -1773,12 +1813,22 @@ function collectFocusable(root: HTMLElement): HTMLElement[] {
     let shadow: ShadowRoot | null = null;
     try { shadow = el.shadowRoot ?? null; } catch { shadow = null; }
     if (shadow) {
-      for (const child of [...shadow.children]) visit(child);
+      let shadowKids: Element[] = [];
+      try { shadowKids = [...shadow.children]; } catch { shadowKids = []; }
+      for (const child of shadowKids) {
+        if (seen.size >= MAX_DESCENT_NODES) return;
+        visit(child, depth + 1);
+      }
       return;
     }
-    for (const child of [...el.children]) visit(child);
+    let kids: Element[] = [];
+    try { kids = [...el.children]; } catch { kids = []; }
+    for (const child of kids) {
+      if (seen.size >= MAX_DESCENT_NODES) return;
+      visit(child, depth + 1);
+    }
   };
-  visit(root);
+  visit(root, 0);
   return out;
 }
 
@@ -2648,7 +2698,14 @@ export function useModalFocus(
       }
     };
     document.addEventListener('focusin', onScopeFocusIn, true);
-    const focusable = () => (dialogRef.current ? tabbableIn(dialogRef.current) : []);
+    // Guarded: a throwing tabbableIn (hostile children/shadow getters in
+    // the dialog tree) at the INITIAL call below must not abort this
+    // passive effect before the keydown listeners register — the abort
+    // leaked the scope record + escape token pushed above (cleanup never
+    // returned) and left an untrapped modal. Degrade to [] instead.
+    const focusable = (): HTMLElement[] => {
+      try { return dialogRef.current ? tabbableIn(dialogRef.current) : []; } catch { return []; }
+    };
     const initial = initialFocusRef?.current;
     // The initial-focus path applies the same grouping/visibility rules as Tab
     // navigation (a non-representative radio, for instance, is not a stop):
@@ -2734,7 +2791,10 @@ export function useModalFocus(
         if (!isTopEscapeLayer(layer)) return; // a newer layer (a confirm dialog) owns this key press
         event.preventDefault(); event.stopPropagation(); event.stopImmediatePropagation(); closeRef.current(); return;
       }
-      if (event.key !== 'Tab' || !dialogRef.current) return;
+      // Ctrl/Meta/Alt+Tab are browser/OS tab switching, not dialog
+      // navigation: never trap (or preventDefault) them. Shift+Tab is
+      // reverse navigation and stays trapped below.
+      if (event.key !== 'Tab' || !dialogRef.current || event.ctrlKey || event.metaKey || event.altKey) return;
       if (!isTopEscapeLayer(layer)) {
         // A DIRECT layer (dropdown / color picker / context menu pushed via
         // pushEscapeLayer, not a useModalFocus scope) is on top: it owns
@@ -2981,16 +3041,26 @@ export function useModalFocus(
     const frameLoadHandlers = new Map<HTMLIFrameElement, () => void>();
     const frameKeyHandlers = new Map<HTMLIFrameElement, Array<{ doc: Document; handler: (event: KeyboardEvent) => void }>>();
     const frameDocObservers = new Map<HTMLIFrameElement, MutationObserver[]>();
+    // Which document each registered frame observer watches (its frame
+    // document, or the frame document owning its shadow root): pruning a
+    // navigated-away document disconnects exactly its observers.
+    const frameObserverDocs = new Map<MutationObserver, Document>();
     const frameShadowRoots = new Map<HTMLIFrameElement, Set<ShadowRoot>>();
     const docFrameOwner = new Map<Document, HTMLIFrameElement>();
+    // Subframe element -> the frame document it was discovered in: the
+    // candidate set for frame-document detach scans (a subframe removed
+    // from its owning document is detached by identity, not by walking
+    // the owner's NEW tree it no longer appears in).
+    const frameParentDocs = new Map<HTMLIFrameElement, Document>();
     // Dialog-scope frames from the LAST scanIframes pass (subframes nested
     // inside a frame document are not dialog-scope and are detached
     // recursively through their owning frame, not by this set).
     const scannedFrames = new Set<HTMLIFrameElement>();
-    const registerFrameDocObserver = (frame: HTMLIFrameElement, observer: MutationObserver): void => {
+    const registerFrameDocObserver = (frame: HTMLIFrameElement, observer: MutationObserver, doc?: Document): void => {
       const list = frameDocObservers.get(frame) ?? [];
       list.push(observer);
       frameDocObservers.set(frame, list);
+      if (doc) frameObserverDocs.set(observer, doc);
     };
     const watchFrameLoad = (frame: HTMLIFrameElement) => {
       if (loadWatchedFrames.has(frame)) return;
@@ -3017,6 +3087,7 @@ export function useModalFocus(
           } catch { /* shadow unreadable: keep scanning */ }
           if (!isIframeElement(el as HTMLElement)) continue;
           const sub = el as HTMLIFrameElement;
+          frameParentDocs.set(sub, doc);
           watchFrameLoad(sub);
           attachIframeListeners(sub);
         }
@@ -3027,7 +3098,10 @@ export function useModalFocus(
       observedFrameShadowRoots.add(shadowRoot);
       try {
         const observer = new MutationObserver((mutations) => {
-          if (mutationAddsIframeOrPopover(mutations)) discoverSubframesInDoc(doc);
+          // Removals too (mirror the main-document observers): a subframe
+          // removed inside this frame document must be DETACHED, not just
+          // additions discovered — rescanFrameDoc does both.
+          if (mutationAddsIframeOrPopover(mutations) || mutationRemovesIframeOrPopover(mutations)) rescanFrameDoc(doc);
         });
         observer.observe(shadowRoot, { childList: true, subtree: true, attributes: true, attributeFilter: ['popover', 'popovertarget'] });
         // Registered under the owning frame (when known) so a rescan that
@@ -3035,7 +3109,7 @@ export function useModalFocus(
         // stop suppressing a re-observe if the frame returns).
         const ownerFrame = docFrameOwner.get(doc);
         if (ownerFrame) {
-          registerFrameDocObserver(ownerFrame, observer);
+          registerFrameDocObserver(ownerFrame, observer, doc);
           const roots = frameShadowRoots.get(ownerFrame) ?? new Set<ShadowRoot>();
           roots.add(shadowRoot);
           frameShadowRoots.set(ownerFrame, roots);
@@ -3046,12 +3120,79 @@ export function useModalFocus(
         });
       } catch { observedFrameShadowRoots.delete(shadowRoot); }
     };
+    // Prune ONE previous document of a frame (navigation replaced it):
+    // detach subframes that lived in the old document, remove the frame's
+    // keydown handlers registered on it, disconnect the observers watching
+    // it, and drop its registry entries — the new document is then
+    // attached fresh by the caller. Without this the old document's
+    // handlers/observers kept driving the dialog until effect cleanup.
+    const detachIframeDoc = (frame: HTMLIFrameElement, oldDoc: Document): void => {
+      const staleSubs = new Set<HTMLIFrameElement>();
+      try {
+        if (oldDoc.documentElement) {
+          for (const el of flatElements(oldDoc.documentElement)) {
+            if (isIframeElement(el as HTMLElement)) staleSubs.add(el as HTMLIFrameElement);
+          }
+        }
+      } catch { /* old document unreadable: registry candidates below still detach */ }
+      for (const [sub, parentDoc] of [...frameParentDocs]) {
+        if (parentDoc === oldDoc) staleSubs.add(sub);
+      }
+      for (const sub of staleSubs) {
+        if (sub !== frame) detachIframeFrame(sub);
+      }
+      const handlers = frameKeyHandlers.get(frame) ?? [];
+      const keptHandlers: Array<{ doc: Document; handler: (event: KeyboardEvent) => void }> = [];
+      for (const entry of handlers) {
+        if (entry.doc === oldDoc) {
+          try { entry.doc.removeEventListener('keydown', entry.handler, true); } catch { /* document gone */ }
+        } else keptHandlers.push(entry);
+      }
+      if (keptHandlers.length > 0) frameKeyHandlers.set(frame, keptHandlers);
+      else frameKeyHandlers.delete(frame);
+      const observers = frameDocObservers.get(frame) ?? [];
+      const keptObservers: MutationObserver[] = [];
+      for (const observer of observers) {
+        if (frameObserverDocs.get(observer) === oldDoc) {
+          try { observer.disconnect(); } catch { /* observer gone */ }
+          frameObserverDocs.delete(observer);
+        } else keptObservers.push(observer);
+      }
+      if (keptObservers.length > 0) frameDocObservers.set(frame, keptObservers);
+      else frameDocObservers.delete(frame);
+      const roots = frameShadowRoots.get(frame);
+      if (roots) {
+        for (const shadowRoot of [...roots]) {
+          try {
+            const hostDoc = (shadowRoot.host as HTMLElement | undefined)?.ownerDocument ?? null;
+            if (hostDoc === oldDoc) {
+              observedFrameShadowRoots.delete(shadowRoot);
+              roots.delete(shadowRoot);
+            }
+          } catch { /* keep the root registered */ }
+        }
+        if (roots.size === 0) frameShadowRoots.delete(frame);
+      }
+      attachedIframeDocs.delete(oldDoc);
+      if (docFrameOwner.get(oldDoc) === frame) docFrameOwner.delete(oldDoc);
+    };
     const attachIframeListeners = (iframe: HTMLIFrameElement) => {
       let doc: Document | null = null;
       try { doc = iframe.contentDocument; } catch { doc = null; }
       if (!doc) { inaccessibleIframes.add(iframe); return; }
       inaccessibleIframes.delete(iframe);
       if (attachedIframeDocs.has(doc)) return;
+      // Navigation replaced this frame's document: prune the PREVIOUS
+      // document's handlers/observers/registries (and its subframes)
+      // before attaching the new one — never accumulate stale docs.
+      const previousDocs = new Set<Document>();
+      for (const entry of frameKeyHandlers.get(iframe) ?? []) previousDocs.add(entry.doc);
+      for (const [ownerDoc, owner] of [...docFrameOwner]) {
+        if (owner === iframe) previousDocs.add(ownerDoc);
+      }
+      for (const oldDoc of previousDocs) {
+        if (oldDoc !== doc) detachIframeDoc(iframe, oldDoc);
+      }
       attachedIframeDocs.add(doc);
       docFrameOwner.set(doc, iframe);
       const handler = (event: KeyboardEvent) => onKey(event, iframe);
@@ -3070,11 +3211,15 @@ export function useModalFocus(
       try {
         if (typeof MutationObserver !== 'undefined') {
           const frameObserver = new MutationObserver((mutations) => {
-            if (!mutationAddsIframeOrPopover(mutations)) return;
-            discoverSubframesInDoc(doc);
+            // Additions discover new subframes; REMOVALS must detach the
+            // removed subframe (mirror the main-document observers, whose
+            // removal branch rescans and detaches stale frames) —
+            // rescanFrameDoc does both against the current tree.
+            if (!mutationAddsIframeOrPopover(mutations) && !mutationRemovesIframeOrPopover(mutations)) return;
+            rescanFrameDoc(doc);
           });
           frameObserver.observe(doc, { childList: true, subtree: true, attributes: true, attributeFilter: ['popover', 'popovertarget'] });
-          registerFrameDocObserver(iframe, frameObserver);
+          registerFrameDocObserver(iframe, frameObserver, doc);
           iframeCleanups.push(() => frameObserver.disconnect());
         }
       } catch { /* frame document unobservable: attach-time recursion stands */ }
@@ -3120,11 +3265,43 @@ export function useModalFocus(
       frameKeyHandlers.delete(frame);
       for (const observer of frameDocObservers.get(frame) ?? []) {
         try { observer.disconnect(); } catch { /* observer gone */ }
+        frameObserverDocs.delete(observer);
       }
       frameDocObservers.delete(frame);
       for (const shadowRoot of frameShadowRoots.get(frame) ?? []) observedFrameShadowRoots.delete(shadowRoot);
       frameShadowRoots.delete(frame);
+      frameParentDocs.delete(frame);
       inaccessibleIframes.delete(frame);
+    };
+    // Detach scan for ONE frame document (mirror scanIframes): subframes
+    // discovered in this doc that are no longer in its current tree are
+    // detached (their listeners/observers stop driving the dialog), then
+    // the current tree is (re)discovered so additions attach. Triggered by
+    // removal mutations in the frame document/shadow roots, which the
+    // additions-only observers previously never acted on.
+    const rescanFrameDoc = (doc: Document): void => {
+      const current = new Set<HTMLIFrameElement>();
+      try {
+        const rootEl = doc.documentElement;
+        if (!rootEl) return;
+        for (const el of flatElements(rootEl)) {
+          if (isIframeElement(el as HTMLElement)) current.add(el as HTMLIFrameElement);
+        }
+      } catch { return; }
+      const candidates = new Set<HTMLIFrameElement>();
+      for (const [sub, parentDoc] of [...frameParentDocs]) {
+        if (parentDoc === doc) candidates.add(sub);
+      }
+      for (const frame of [...frameLoadHandlers.keys()]) {
+        try { if (frame.ownerDocument === doc) candidates.add(frame); } catch { /* keep scanning */ }
+      }
+      for (const sub of [...docFrameOwner.values()]) {
+        try { if (sub.ownerDocument === doc) candidates.add(sub); } catch { /* keep scanning */ }
+      }
+      for (const stale of candidates) {
+        if (!current.has(stale)) detachIframeFrame(stale);
+      }
+      discoverSubframesInDoc(doc);
     };
     // Shadow roots discovered by flat-tree scans are observed too (the dialog-root
     // observer cannot see inside them), so frames inserted into a shadow tree

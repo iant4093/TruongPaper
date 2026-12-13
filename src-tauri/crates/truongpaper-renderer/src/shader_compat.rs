@@ -310,6 +310,11 @@ pub fn fixup_hlsl_source(body: &str) -> String {
     // `//` and `/* */`, string-aware): declarations inside block
     // comments previously counted as code.
     let comment_stripped_body = strip_comments(body);
+    // One paren-match table for the whole-body scans below (the bool /
+    // decl-type / struct / declared-name / main-variable paren-list
+    // walks, which run on clones of this same text): each `(` lookup is
+    // O(1) instead of a fresh scan from byte 0.
+    let body_paren_matches = paren_match_table(&comment_stripped_body);
     // Scalar-returning function names at width 1 in the widths map
     // (consumed only by `convert_vector_statement_typed` below, whose
     // splat classification reads a width-1 callee as a scalar call):
@@ -396,7 +401,7 @@ pub fn fixup_hlsl_source(body: &str) -> String {
         let mut i = 0usize;
         while i < bytes.len() {
             if bytes[i] == b'(' {
-                if let Some(close) = matching_close_paren(&comment_stripped_body, i) {
+                if let Some(close) = body_paren_matches.get(i).copied().flatten() {
                     let inner = &comment_stripped_body[i + 1..close];
                     let mut inherited_bool = false;
                     for segment in split_top_level(inner) {
@@ -582,12 +587,35 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                 | "uint"
         )
     };
-    let mut decl_types: HashMap<String, &'static str> = re!(
+    // A name declared with two different conversion families anywhere in
+    // the body (shadowing across scopes is common) is ambiguous and
+    // dropped entirely, like `vector_widths`: keeping the last-seen type
+    // converted assignments in the other scope through the wrong family.
+    // Conflicted names are remembered so a later declaration agreeing
+    // with the first does not resurrect the entry.
+    let mut decl_type_conflicts: HashSet<String> = HashSet::new();
+    let mut decl_types: HashMap<String, &'static str> = HashMap::new();
+    for c in re!(
         r"(?m)\b(vec[234]|float[234]|ivec[234]|uvec[234]|bvec[234]|bool[234]|int[234]|uint[234]|float|int|uint)\s+(\w+)\s*[\[;=,]"
     )
     .captures_iter(&comment_stripped_body)
-    .map(|c| (c[2].to_string(), conv_of_type(&c[1])))
-    .collect();
+    {
+        let (name, conv) = (c[2].to_string(), conv_of_type(&c[1]));
+        if decl_type_conflicts.contains(&name) {
+            continue;
+        }
+        match decl_types.entry(name.clone()) {
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(conv);
+            }
+            std::collections::hash_map::Entry::Occupied(e) => {
+                if *e.get() != conv {
+                    e.remove();
+                    decl_type_conflicts.insert(name);
+                }
+            }
+        }
+    }
     // The regex above only sees a name directly after its type, so grouped
     // continuators (`int a, b = flag;` — `b` has no type of its own) and the
     // last parameter (followed by `)`, not `[,;=`) were missing and their
@@ -637,13 +665,30 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                 .trim()
                 .trim_end_matches(',')
         }
-        let record_decl = |decl_types: &mut HashMap<String, &'static str>, ty: &str, name: &str| {
+        let record_decl = |decl_types: &mut HashMap<String, &'static str>,
+                           decl_type_conflicts: &mut HashSet<String>,
+                           ty: &str,
+                           name: &str| {
             if !name.is_empty()
                 && name
                     .chars()
                     .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
             {
-                decl_types.insert(name.to_string(), conv_of_type(ty));
+                let conv = conv_of_type(ty);
+                if decl_type_conflicts.contains(name) {
+                    return;
+                }
+                match decl_types.entry(name.to_string()) {
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        e.insert(conv);
+                    }
+                    std::collections::hash_map::Entry::Occupied(e) => {
+                        if *e.get() != conv {
+                            e.remove();
+                            decl_type_conflicts.insert(name.to_string());
+                        }
+                    }
+                }
             }
         };
         // Scan the whole (comment-stripped) body segment by segment, not
@@ -673,7 +718,12 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                     }
                 }
                 for declarator in parts {
-                    record_decl(&mut decl_types, ty, clean_decl_name(declarator));
+                    record_decl(
+                        &mut decl_types,
+                        &mut decl_type_conflicts,
+                        ty,
+                        clean_decl_name(declarator),
+                    );
                 }
             }
         }
@@ -684,7 +734,7 @@ pub fn fixup_hlsl_source(body: &str) -> String {
         let mut i = 0usize;
         while i < bytes.len() {
             if bytes[i] == b'(' {
-                if let Some(close) = matching_close_paren(&comment_stripped_body, i) {
+                if let Some(close) = body_paren_matches.get(i).copied().flatten() {
                     let inner = &comment_stripped_body[i + 1..close];
                     let mut inherited: Option<&str> = None;
                     for segment in split_top_level(inner) {
@@ -700,7 +750,12 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                             if is_decl_type_name(first_tok) {
                                 if let Some(name_tok) = toks.next() {
                                     let name = clean_decl_name(name_tok);
-                                    record_decl(&mut decl_types, first_tok, name);
+                                    record_decl(
+                                        &mut decl_types,
+                                        &mut decl_type_conflicts,
+                                        first_tok,
+                                        name,
+                                    );
                                     if !name.is_empty() {
                                         inherited = Some(first_tok);
                                     }
@@ -714,7 +769,12 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                                     + first_tok.len()]
                                     .contains('(')
                                 {
-                                    record_decl(&mut decl_types, ty, name);
+                                    record_decl(
+                                        &mut decl_types,
+                                        &mut decl_type_conflicts,
+                                        ty,
+                                        name,
+                                    );
                                 }
                             }
                         }
@@ -866,7 +926,7 @@ pub fn fixup_hlsl_source(body: &str) -> String {
         let mut svi = 0usize;
         while svi < sv_bytes.len() {
             if sv_bytes[svi] == b'(' {
-                if let Some(close) = matching_close_paren(&struct_joined, svi) {
+                if let Some(close) = body_paren_matches.get(svi).copied().flatten() {
                     let inner = &struct_joined[svi + 1..close];
                     let mut inherited: Option<String> = None;
                     for seg in split_top_level(inner) {
@@ -1120,7 +1180,7 @@ pub fn fixup_hlsl_source(body: &str) -> String {
             let mut i = 0usize;
             while i < bytes_nc.len() {
                 if bytes_nc[i] == b'(' {
-                    if let Some(close) = matching_close_paren(&comment_stripped_body, i) {
+                    if let Some(close) = body_paren_matches.get(i).copied().flatten() {
                         let inner = &comment_stripped_body[i + 1..close];
                         let mut inherited: Option<&str> = None;
                         // Declarator-aware position tracking: a bare
@@ -1381,7 +1441,7 @@ pub fn fixup_hlsl_source(body: &str) -> String {
             let mut i = 0usize;
             while i < bytes.len() && !found {
                 if bytes[i] == b'(' {
-                    if let Some(close) = matching_close_paren(&joined, i) {
+                    if let Some(close) = body_paren_matches.get(i).copied().flatten() {
                         let inner = &joined[i + 1..close];
                         let mut inherited: Option<&str> = None;
                         for segment in split_top_level(inner) {
@@ -1449,6 +1509,33 @@ pub fn fixup_hlsl_source(body: &str) -> String {
         found
     };
 
+    // Entry-point `main` tokens to protect from the variable rename below,
+    // found on the comment-masked whole body (byte-preserving mask, so
+    // offsets map back to the original lines): a signature split across
+    // lines (`void\nmain()`) or with a comment between the keywords
+    // (`void /*c*/ main()`) matches here, where the old per-line
+    // `\bvoid\s+main\b` on the raw line missed both and renamed the
+    // entry point itself. `(line index, start col, end col)` per token.
+    let void_main_tokens: Vec<(usize, usize, usize)> = if main_variable {
+        let mut in_block = false;
+        let masked_body = body
+            .lines()
+            .map(|line| mask_comments_line_stateful(line, &mut in_block))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut toks = Vec::new();
+        for m in re!(r"\bvoid\s+main\b").find_iter(&masked_body) {
+            let off = m.as_str().rfind("main").unwrap_or(0);
+            let start = m.start() + off;
+            let line_idx = masked_body[..start].matches('\n').count();
+            let line_start = masked_body[..start].rfind('\n').map_or(0, |p| p + 1);
+            toks.push((line_idx, start - line_start, start - line_start + 4));
+        }
+        toks
+    } else {
+        Vec::new()
+    };
+
     let mut out_lines: Vec<String> = Vec::new();
     for name in PREAMBLE_NAMES {
         // Any function definition of a preamble macro name needs the
@@ -1486,7 +1573,7 @@ pub fn fixup_hlsl_source(body: &str) -> String {
     // below (its `.main` accesses were already preserved, so
     // renaming the declaration broke the pair).
     let mut struct_field_depth: Option<i32> = None;
-    for line in body.lines() {
+    for (line_idx, line) in body.lines().enumerate() {
         let trimmed = line.trim_start();
         // A stray `#endif` / `#else` (the shader author's typo) is ignored by Wallpaper Engine.
         if re!(r"^#\s*if").is_match(trimmed) {
@@ -1616,11 +1703,33 @@ pub fn fixup_hlsl_source(body: &str) -> String {
             // merely contained `void main` missed locals on compact
             // one-liners (`void main() { vec2 main = …; … }`); renaming
             // everything on such a line would rename the entry point too.
-            let sig_main = re!(r"\bvoid\s+main\b").find(&l).and_then(|m| {
-                let text = m.as_str();
-                text.rfind("main")
-                    .map(|off| (m.start() + off)..(m.start() + off + 4))
-            });
+            // Protected signature ranges in `l` coordinates: the
+            // whole-body tokens for this line (split/comment signatures
+            // from earlier lines included), plus a masked scan of `l`
+            // itself (covers a line the alias pass above re-joined with
+            // newlines, whose columns no longer match the body offsets).
+            let sig_ranges: Vec<std::ops::Range<usize>> = {
+                let mut ranges: Vec<std::ops::Range<usize>> = void_main_tokens
+                    .iter()
+                    .filter(|&&(li, _, _)| li == line_idx)
+                    .map(|&(_, s, e)| s..e)
+                    .collect();
+                let mut in_block = false;
+                let masked_l = l
+                    .split('\n')
+                    .map(|piece| mask_comments_line_stateful(piece, &mut in_block))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                for m in re!(r"\bvoid\s+main\b").find_iter(&masked_l) {
+                    let off = m.as_str().rfind("main").unwrap_or(0);
+                    let s = m.start() + off;
+                    let range = s..s + 4;
+                    if !ranges.contains(&range) {
+                        ranges.push(range);
+                    }
+                }
+                ranges
+            };
             // Struct state at this line: cleared once the brace
             // depth fell below the field block, (re)armed by a
             // `struct … {` opener on an earlier line.
@@ -1689,7 +1798,7 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                 let struct_field_main =
                     matches!(after_main.chars().next(), Some(';' | '[' | '=' | ','))
                         && in_struct_body;
-                if Some(m.range()) == sig_main || member_main || struct_field_main {
+                if sig_ranges.iter().any(|r| m.range() == *r) || member_main || struct_field_main {
                     renamed.push_str("main");
                 } else {
                     renamed.push_str("tp_main_var");
@@ -2454,6 +2563,7 @@ fn vector_widths(body: &str) -> HashMap<String, usize> {
     // previous segment's width); call arguments carry no type tokens, so
     // they are not mistaken for declarations.
     {
+        let stripped_paren_matches = paren_match_table(&stripped_body);
         let bytes = stripped_body.as_bytes();
         let mut i = 0usize;
         while i < bytes.len() {
@@ -2461,7 +2571,7 @@ fn vector_widths(body: &str) -> HashMap<String, usize> {
                 i += 1;
                 continue;
             }
-            let Some(close) = matching_close_paren(&stripped_body, i) else {
+            let Some(close) = stripped_paren_matches.get(i).copied().flatten() else {
                 i += 1;
                 continue;
             };
@@ -5168,6 +5278,14 @@ fn compound_logical_ternary_condition_bool(line: &str, bools: &HashSet<String>) 
         }
     }
     fn convert_operand(part: &str, bools: &HashSet<String>) -> String {
+        convert_operand_depth(part, bools, 0)
+    }
+    fn convert_operand_depth(part: &str, bools: &HashSet<String>, depth: usize) -> String {
+        // Nested logical groups recurse one level per nesting; cap the
+        // depth so a crafted nest fails soft (operand left verbatim).
+        if depth > 32 {
+            return part.trim().to_string();
+        }
         let trimmed = part.trim();
         let (mut lead, mut trail, mut core) = (String::new(), String::new(), trimmed);
         loop {
@@ -5187,13 +5305,46 @@ fn compound_logical_ternary_condition_bool(line: &str, bools: &HashSet<String>) 
             }
         }
         let core = core.trim();
-        if core.is_empty() || matches!(core, "true" | "false") || has_top_level_comparison(core) {
+        if core.is_empty() || matches!(core, "true" | "false") {
+            return trimmed.to_string();
+        }
+        // Nested logical group (`(a && b)`, `a && (b || c)` as one operand
+        // of the outer chain): recurse into the group so its operands
+        // convert too, instead of leaving the whole group verbatim.
+        // This runs before the comparison bail-out below (a group like
+        // `a && b > 0` converts per operand: the comparison stays, the
+        // bare operand wraps).
+        {
+            let (lparts, lops) = split_logical(core);
+            if lparts.len() >= 2 {
+                let converted: Vec<String> = lparts
+                    .iter()
+                    .map(|p| convert_operand_depth(p, bools, depth + 1))
+                    .collect();
+                let mut joined = String::new();
+                for (idx, piece) in converted.iter().enumerate() {
+                    if idx > 0 {
+                        joined.push_str(&format!(" {} ", lops[idx - 1]));
+                    }
+                    joined.push_str(piece);
+                }
+                return format!("{lead}{joined}{trail}");
+            }
+        }
+        if has_top_level_comparison(core) {
             return trimmed.to_string();
         }
         // Negated operand (`!h`, `!f(x)`, `!(h)`): `!` on a float/int is
         // invalid GLSL, so the inner operand converts first
         // (`!bool(h)`); a negation of an already-bool operand stays.
         if let Some((negs, rest)) = strip_negation_run(core) {
+            // A negated nested logical group (`!(a && b)`): convert the
+            // inner operands first; the converted group is bool, so the
+            // negation stays bare.
+            let converted_rest = convert_operand_depth(rest, bools, depth + 1);
+            if converted_rest != rest {
+                return format!("{lead}{negs}{converted_rest}{trail}");
+            }
             if operand_is_bool_producing(rest, bools) {
                 return trimmed.to_string();
             }
@@ -5225,6 +5376,19 @@ fn compound_logical_ternary_condition_bool(line: &str, bools: &HashSet<String>) 
         while i > 0 {
             i -= 1;
             let top = depth_paren <= 0 && depth_bracket <= 0;
+            // `return` is a boundary too: in `return a && b ? …` the
+            // condition starts after the keyword, otherwise the segment
+            // includes `return a` as its first operand and that operand
+            // never converts.
+            if top
+                && bytes[i..].starts_with(b"return")
+                && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+                && bytes
+                    .get(i + 6)
+                    .is_none_or(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
+            {
+                return i + 6;
+            }
             match bytes[i] {
                 b')' => depth_paren += 1,
                 b']' => depth_bracket += 1,
@@ -7441,6 +7605,21 @@ fn is_scalar_wrapped_source_depth(
 /// recurse into their argument. A bare head operand types by its
 /// declared type / literal form. Unknown callees give no evidence.
 fn int_flip_arg_is_float(arg: &str, decl_types: &HashMap<String, &'static str>) -> bool {
+    int_flip_arg_is_float_depth(arg, decl_types, 0)
+}
+
+/// Depth-capped worker for [`int_flip_arg_is_float`]: `abs(sign(abs(…)))`
+/// nesting recursed once per layer with no cap, so a crafted thousands-deep
+/// nest overflowed the stack. Past the cap the argument is not float
+/// evidence (fail-soft: the caller leaves the builtin alone).
+fn int_flip_arg_is_float_depth(
+    arg: &str,
+    decl_types: &HashMap<String, &'static str>,
+    depth: usize,
+) -> bool {
+    if depth > 32 {
+        return false;
+    }
     fn is_float_ctor(name: &str) -> bool {
         matches!(
             name,
@@ -7539,7 +7718,7 @@ fn int_flip_arg_is_float(arg: &str, decl_types: &HashMap<String, &'static str>) 
             let inner = &s[open + 1..close];
             return split_top_level(inner)
                 .first()
-                .is_some_and(|a| int_flip_arg_is_float(a, decl_types));
+                .is_some_and(|a| int_flip_arg_is_float_depth(a, decl_types, depth + 1));
         }
         // Strictly float-returning builtins (the `floor` family
         // included): evidence regardless of their arguments.
@@ -8981,13 +9160,13 @@ pub fn localize_fragment_varyings(vert: &str, frag: &str) -> String {
     // as well as follow it (`varying highp …`); either placement must
     // match or the declaration is invisible to the split below.
     let decl = re!(
-        r"(?m)((?:^|[;{}])\s*(?:(?:highp|mediump|lowp|flat|smooth|centroid|noperspective|sample)\s+)*(?:varying|in)(?:\s+(?:highp|mediump|lowp|flat|smooth|centroid|noperspective|sample))*\s+)(\w+)\s+([^;\n]+);"
+        r"(?m)((?:^|[;{}])\s*(?:(?:highp|mediump|lowp|flat|smooth|centroid|noperspective|sample)\s+|layout\s*\([^)]*\)\s+)*(?:varying|in)(?:\s+(?:(?:highp|mediump|lowp|flat|smooth|centroid|noperspective|sample)|layout\s*\([^)]*\)))*\s+)(\w+)\s+([^;\n]+);"
     );
     // HLSL vector spellings (`float4`, `int3`, …) localize like their
     // GLSL counterparts: a `float4` vertex varying against a
     // `float2` fragment declaration is the wider-match case too.
     let vert_decl = re!(
-        r"(?m)(?:^|[;{}])\s*(?:(?:highp|mediump|lowp|flat|smooth|centroid|noperspective|sample)\s+)*(?:varying|out)(?:\s+(?:highp|mediump|lowp|flat|smooth|centroid|noperspective|sample))*\s+((?:vec|ivec|uvec|bvec|float|int|uint|bool)[234])\s+([^;\n]+);"
+        r"(?m)(?:^|[;{}])\s*(?:(?:highp|mediump|lowp|flat|smooth|centroid|noperspective|sample)\s+|layout\s*\([^)]*\)\s+)*(?:varying|out)(?:\s+(?:(?:highp|mediump|lowp|flat|smooth|centroid|noperspective|sample)|layout\s*\([^)]*\)))*\s+((?:vec|ivec|uvec|bvec|float|int|uint|bool)[234])\s+([^;\n]+);"
     );
     // Wrapped grouped declarations (`varying vec2 v_A,\n v_B;`) are
     // joined onto one line first, so the per-line split below sees the
@@ -8999,7 +9178,7 @@ pub fn localize_fragment_varyings(vert: &str, frag: &str) -> String {
         // at a `;` inside a `//` comment on a wrapped line, truncating
         // the declaration and dropping its continuation declarators).
         let start_pat = Regex::new(&format!(
-            r"(?m)(?:^|[;{{}}])[ \t]*(?:(?:highp|mediump|lowp|flat|smooth|centroid|noperspective|sample)\s+)*(?:{storage})(?:\s+(?:highp|mediump|lowp|flat|smooth|centroid|noperspective|sample))*\s+\w+\s+"
+            r"(?m)(?:^|[;{{}}])[ \t]*(?:(?:highp|mediump|lowp|flat|smooth|centroid|noperspective|sample)\s+|layout\s*\([^)]*\)\s+)*(?:{storage})(?:\s+(?:(?:highp|mediump|lowp|flat|smooth|centroid|noperspective|sample)|layout\s*\([^)]*\)))*\s+\w+\s+"
         ))
         .expect("valid regex");
         let clean_match = |matched: &str| -> String {
@@ -9736,22 +9915,46 @@ fn has_top_level_comparison(s: &str) -> bool {
     false
 }
 
-/// Byte index of the `)` matching the `(` at `open`, if any.
+/// Byte index of the `)` matching the `(` at `open`, if any. Starts the
+/// scan at `open` instead of re-walking the prefix from byte 0 per call
+/// (the old `skip_while` made every scan O(n·parens) on long bodies).
 fn matching_close_paren(s: &str, open: usize) -> Option<usize> {
     let mut depth = 0i32;
-    for (i, c) in s.char_indices().skip_while(|&(i, _)| i < open) {
+    for (off, c) in s.get(open..)?.char_indices() {
         match c {
             '(' => depth += 1,
             ')' => {
                 depth -= 1;
                 if depth == 0 {
-                    return Some(i);
+                    return Some(open + off);
                 }
             }
             _ => {}
         }
     }
     None
+}
+
+/// Single-pass match table for `s`: `table[open]` is the byte index of the
+/// `)` matching the `(` at `open` (stack definition, identical to
+/// [`matching_close_paren`] for every `(`), or `None` when unmatched.
+/// Precomputed once per fixup pass so the whole-body paren scans are
+/// O(n) total instead of rescanning from each `(`.
+fn paren_match_table(s: &str) -> Vec<Option<usize>> {
+    let mut table = vec![None; s.len()];
+    let mut stack: Vec<usize> = Vec::new();
+    for (i, b) in s.bytes().enumerate() {
+        match b {
+            b'(' => stack.push(i),
+            b')' => {
+                if let Some(open) = stack.pop() {
+                    table[open] = Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    table
 }
 
 /// The RHS of a compound assignment with its bool/comparison subexpression converted to

@@ -749,7 +749,7 @@ pub fn apply_linked_varying_compatibility(vert_src: &str, frag_src: &str) -> Str
         // declaration needing the upgrade: `(seg_start, seg_end,
         // kind, declarator segments, upgraded names)` in `core`
         // offsets (`core` aligns with `trimmed` at its start).
-        let mut found: Option<(usize, usize, String, Vec<String>, Vec<String>)> = None;
+        let mut found: Option<(usize, usize, String, Vec<String>, Vec<String>, String)> = None;
         {
             let mut seg_start = 0usize;
             let mut idx = 0usize;
@@ -772,8 +772,55 @@ pub fn apply_linked_varying_compatibility(vert_src: &str, frag_src: &str) -> Str
                             .filter(|b| !b.is_empty() && frag_vec4_varyings.contains(b))
                             .collect();
                         if !upgraded_here.is_empty() {
-                            found =
-                                Some((seg_start, idx, kind.to_string(), segments, upgraded_here));
+                            // Preserve interpolation qualifiers
+                            // (`flat`/`centroid`/`noperspective`/`sample`, before
+                            // or after the storage keyword) in the emitted
+                            // declaration: `parse_varying_decl` consumes them
+                            // but does not return them, and dropping them
+                            // silently switched the varying to smooth
+                            // interpolation. `smooth` is the default and stays
+                            // implicit (as in the 450 rewrite).
+                            let interp_prefix: String = {
+                                let cleaned = strip_layout_parens(seg);
+                                let mut seen: Vec<&str> = Vec::new();
+                                for tok in cleaned.split_whitespace() {
+                                    let tok = tok.trim_end_matches(';');
+                                    if matches!(
+                                        tok,
+                                        "flat" | "centroid" | "noperspective" | "sample"
+                                    ) {
+                                        if !seen.contains(&tok) {
+                                            seen.push(tok);
+                                        }
+                                    } else if matches!(
+                                        tok,
+                                        "highp"
+                                            | "mediump"
+                                            | "lowp"
+                                            | "smooth"
+                                            | "varying"
+                                            | "in"
+                                            | "out"
+                                    ) {
+                                        continue;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                if seen.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!("{} ", seen.join(" "))
+                                }
+                            };
+                            found = Some((
+                                seg_start,
+                                idx,
+                                kind.to_string(),
+                                segments,
+                                upgraded_here,
+                                interp_prefix,
+                            ));
                             break;
                         }
                     }
@@ -782,7 +829,7 @@ pub fn apply_linked_varying_compatibility(vert_src: &str, frag_src: &str) -> Str
                 idx += 1;
             }
         }
-        let Some((seg_start, seg_end, kind, segments, upgraded_here)) = found else {
+        let Some((seg_start, seg_end, kind, segments, upgraded_here, interp_prefix)) = found else {
             // Bare (compound) assignments to an upgraded varying are
             // rewritten in a second pass below, once every declaration
             // upgrade is known.
@@ -814,7 +861,7 @@ pub fn apply_linked_varying_compatibility(vert_src: &str, frag_src: &str) -> Str
                 "vec2"
             };
             out_lines.push(format!(
-                "{indent}{kind} {ty} {seg};{}",
+                "{indent}{interp_prefix}{kind} {ty} {seg};{}",
                 if idx == last && suffix.is_empty() {
                     comment.clone()
                 } else {
@@ -864,6 +911,16 @@ pub fn apply_linked_varying_compatibility(vert_src: &str, frag_src: &str) -> Str
 fn strip_qualifier_words<'a>(mut rest: &'a str, quals: &[&str]) -> &'a str {
     loop {
         let trimmed = rest.trim_start();
+        // A balanced `layout(…)` prefix may lead the declaration or sit
+        // between qualifiers (`layout(location = 0) vec4 v`,
+        // `in layout(binding = 0) vec4 v`): skip it the same way so the
+        // type token every `declared_*` scan splits on is the real type,
+        // not `layout`.
+        let after_layout = skip_layout_prefix(trimmed);
+        if after_layout.len() < trimmed.len() {
+            rest = after_layout;
+            continue;
+        }
         let hit = quals.iter().find(|q| {
             trimmed.starts_with(**q) && trimmed[q.len()..].starts_with(char::is_whitespace)
         });
@@ -872,6 +929,35 @@ fn strip_qualifier_words<'a>(mut rest: &'a str, quals: &[&str]) -> &'a str {
             None => return trimmed,
         }
     }
+}
+
+/// `s` with every balanced `layout(…)` qualifier removed (replaced by one
+/// space): token scans that re-extract a declaration's type token must never
+/// read `layout` (or a token inside its parentheses) as the type.
+fn strip_layout_parens(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let at_word = s[i..].starts_with("layout")
+            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'));
+        if at_word {
+            let after_kw = &s[i + 6..];
+            let skipped = after_kw.len() - after_kw.trim_start().len();
+            let paren_at = i + 6 + skipped;
+            if s[paren_at..].starts_with('(') {
+                if let Some(close) = matching_close_after(s[paren_at..].as_bytes(), 0, b'(', b')') {
+                    out.push(' ');
+                    i = paren_at + close + 1;
+                    continue;
+                }
+            }
+        }
+        let ch_len = s[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+        out.push_str(&s[i..i + ch_len]);
+        i += ch_len;
+    }
+    out
 }
 
 /// Whole-body code text for the `declared_*` scans: `//` comments
@@ -6799,8 +6885,10 @@ fn right_operand_end(s: &str) -> usize {
     end
 }
 
-/// Whether `pos` in `s` sits inside an index bracket (`arr[i % 4]`): the
-/// index must stay int, so a `%` there is never rewritten to float `mod()`.
+/// Whether `pos` in `s` sits inside an index bracket (`arr[i % 4]`).
+/// Retained for analysis callers; the modulo rewrite no longer keeps a
+/// `%` merely for sitting in a bracket (see `rewrite_modulo_typed_dims`).
+#[allow(dead_code)]
 fn inside_index_bracket(s: &str, pos: usize) -> bool {
     let mut stack: Vec<u8> = Vec::new();
     for &b in s[..pos].as_bytes() {
@@ -7032,9 +7120,11 @@ fn operand_is_int_literal(op: &str) -> bool {
 ///
 /// Integer contexts keep their `%` (GLSL ES 3.0 `%` on ints is valid and
 /// keeps the truncated-remainder semantics `mod()` lacks for negatives):
-/// a `%` inside an index bracket, or with *both* operands integer-typed (see
-/// [`operand_is_integer_typed`]), is left alone; a mixed float/int `%`
-/// converts through float `mod()`.
+/// a `%` with *both* operands integer-typed (see
+/// [`operand_is_integer_typed`]) is left alone, wherever it sits — an index
+/// bracket alone does not qualify (a float modulo inside an `int(…)`
+/// conversion still converts); a mixed float/int `%` converts through
+/// float `mod()`.
 /// Width of a `%` operand for the float()-wrap decision: `Some(1)` for
 /// scalars/literals, the vector width for declared vectors, swizzles and
 /// vector constructors, the widest operand for a binary chain, and `None`
@@ -7452,9 +7542,8 @@ fn rewrite_modulo_typed_dims(
         // what gets wrapped, so comments survive inside the operand.
         let left_clean = comments_removed(left_op);
         let right_clean = comments_removed(right_op);
-        // Integer contexts keep `%`: inside an index bracket the result must
-        // stay int, and only an operation whose operands are *both*
-        // integer-typed is integer arithmetic (whose `%` GLSL accepts with
+        // Integer contexts keep `%`: only an operation whose operands are
+        // *both* integer-typed is integer arithmetic (whose `%` GLSL accepts with
         // HLSL's sign semantics). A mixed `float % int` / `int % float`
         // converts through float `mod()` like any float operation; a lone
         // integer literal counts as integer-typed for this pairing, so
@@ -7468,7 +7557,12 @@ fn rewrite_modulo_typed_dims(
         let right_int = operand_is_integer_typed(&right_clean, int_names)
             || operand_is_int_literal(&right_clean)
             || operand_is_int_vector_ctor(&right_clean);
-        if inside_index_bracket(&s, pos) || (left_int && right_int) {
+        // Keep `%` only for a both-integer operation (see above): sitting
+        // inside an index bracket does not by itself make the modulo
+        // integer — a float modulo inside an `int(…)` index conversion
+        // (`arr[int(f % g)]`) still converts through float `mod()` here
+        // and the surrounding `int(…)` produces the index.
+        if left_int && right_int {
             searched = pos + 1;
             continue;
         }
@@ -8295,7 +8389,12 @@ fn directive_keyword(trimmed: &str) -> Option<&str> {
 /// precision-flexible. `image*` storage types are not sampler-family here:
 /// they have no separated texture/sampler split.
 fn uniform_sampler_declarators(line: &str) -> Option<(String, Vec<String>)> {
-    let rest = uniform_decl_rest(line.trim())?;
+    // Strip comments before parsing/filtering names: a trailing block
+    // comment (`g_T /* note */;`) otherwise made the declarator name fail
+    // the identifier filter and the sampler lost its slot. Comments are
+    // blanked to spaces (byte length preserved), tokens stay aligned.
+    let cleaned = strip_comments(line);
+    let rest = uniform_decl_rest(cleaned.trim())?;
     let ty = rest.split_whitespace().next()?;
     if !(ty.starts_with("sampler") && ty != "sampler"
         || ty.starts_with("isampler")
@@ -8627,7 +8726,12 @@ pub fn we_extra_sampler_slots(sources: &[&str]) -> HashMap<String, u32> {
         // sampler declaration's continuation declarators must get slots
         // too, or they fell back to a colliding default binding.
         for line in joined_uniform_lines(src) {
-            let line = line.as_str();
+            // Strip comments before the segment split and the name
+            // filter: a trailing block comment on a declarator
+            // (`g_T /* note */;`) otherwise filtered the name out (and a
+            // `;` inside a comment split the declaration early).
+            let cleaned = strip_comments(&line);
+            let line = cleaned.as_str();
             // Split at `;` (and `}`) first: a second sampler
             // declaration sharing the line (`uniform sampler2D a;
             // uniform sampler2D b;`, or after a same-line `}`:
@@ -9050,6 +9154,39 @@ fn joined_uniform_lines_with_comments(src: &str) -> Vec<String> {
     out
 }
 
+/// Text after a global `const int` head (`static const int …`,
+/// `const static int …`, `const int …`, precision qualifiers interspersed
+/// in any position): `static` may precede or follow `const`, so both
+/// spellings collect (and both strip twins recognise the declaration).
+/// Returns the declarator text after `int`, or `None` when the head is
+/// not a const-int declaration.
+fn const_int_decl_rest(s: &str) -> Option<&str> {
+    let mut rest = s.trim_start();
+    let mut saw_const = false;
+    loop {
+        rest = strip_precision_qualifiers(rest);
+        let word_end = rest
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(rest.len());
+        let word = &rest[..word_end];
+        if word == "const" {
+            saw_const = true;
+        } else if word != "static" {
+            break;
+        }
+        if word_end >= rest.len() || !rest[word_end..].starts_with(char::is_whitespace) {
+            return None;
+        }
+        rest = rest[word_end..].trim_start();
+    }
+    if !saw_const {
+        return None;
+    }
+    strip_precision_qualifiers(rest)
+        .strip_prefix("int")
+        .filter(|after| after.starts_with(char::is_whitespace))
+}
+
 /// Strips leading precision qualifiers (`highp`/`mediump`/`lowp` run).
 fn strip_precision_qualifiers(mut s: &str) -> &str {
     loop {
@@ -9156,16 +9293,9 @@ fn collect_global_const_ints(
                 seg_offset += segment.len();
                 if seg_depth_before == 0 {
                     let seg_text = segment.trim().trim_end_matches([';', '}']).trim();
-                    // `(precision)* const (precision)* int <declarators>`
-                    let after_const = strip_precision_qualifiers(seg_text)
-                        .strip_prefix("const")
-                        .filter(|rest| rest.starts_with(char::is_whitespace));
-                    let Some(rest) = after_const
-                        .map(|rest| strip_precision_qualifiers(rest.trim_start()))
-                        .and_then(|rest| {
-                            rest.strip_prefix("int")
-                                .filter(|rest| rest.starts_with(char::is_whitespace))
-                        })
+                    // `(precision|static)* const (precision|static)* int
+                    // <declarators>` — `static` before or after `const`.
+                    let Some(rest) = const_int_decl_rest(seg_text)
                         .map(|rest| rest.trim())
                         .filter(|rest| !rest.is_empty())
                     else {
@@ -9349,6 +9479,13 @@ fn upgrade_to_naga_glsl450(
 
     for (src, stage_int_defines) in [(vert_src, &vert_int_defines), (frag_src, &frag_int_defines)] {
         for line in joined_uniform_lines(src) {
+            // Strip `/* … */` (and `//`) comments before any statement
+            // split or name read: a `;`/`[`/`/` inside a block comment
+            // otherwise split the statement or corrupted the declarator
+            // name (`g_A /* x[y]; */` reflected a bogus field).
+            // `strip_comments` blanks comments to spaces (byte length
+            // preserved), so offsets still line up.
+            let line = strip_comments(&line);
             // Split the line at statement boundaries first: several
             // statements can share one line (`uniform float g_A;
             // uniform float g_B`), and the whole-line parse garbled
@@ -9387,6 +9524,13 @@ fn upgrade_to_naga_glsl450(
                     for segment in split_top_level_commas(names) {
                         let raw_name = segment.split('=').next().unwrap_or("").trim().to_string();
                         let clean_name = raw_name.split('[').next().unwrap_or("").trim();
+                        // Validate the identifier: a declarator whose name
+                        // still carries comment residue or other junk
+                        // (`g_A /`, `g_A;` fragments) must never become a
+                        // UBO field.
+                        if !is_ident(clean_name) {
+                            continue;
+                        }
                         if clean_name.is_empty()
                             || !uniform_fields
                                 .iter()
@@ -10190,15 +10334,10 @@ fn upgrade_to_naga_glsl450(
             // Branch-varying names are in no stage's needed set, so
             // their conditional originals stay in place entirely.
             if !stage_needed_names.is_empty() && depth_before[logical_start] == 0 {
-                let const_int_rest = strip_precision_qualifiers(t)
-                    .strip_prefix("const")
-                    .filter(|rest| rest.starts_with(char::is_whitespace))
-                    .and_then(|rest| {
-                        strip_precision_qualifiers(rest.trim_start())
-                            .strip_prefix("int")
-                            .filter(|rest| rest.starts_with(char::is_whitespace))
-                    })
-                    .map(|rest| rest.trim().trim_end_matches(';').trim());
+                // `static` before or after `const` strips its twin too
+                // (same head parser as the collector).
+                let const_int_rest =
+                    const_int_decl_rest(t).map(|rest| rest.trim().trim_end_matches(';').trim());
                 if let Some(rest) = const_int_rest {
                     // The declaration ends at its first `;`: anything
                     // after it on the same line is following code
@@ -10333,6 +10472,17 @@ fn upgrade_to_naga_glsl450(
             let attr_input = {
                 let mut r = masked_t;
                 loop {
+                    // A balanced `layout(…)` prefix may lead the
+                    // declaration (`layout(location = 0) in vec4 …`):
+                    // skip it before the keyword check, or the attribute
+                    // leaks verbatim with no location (and the reflection
+                    // in `attribute_declarations` advances locations the
+                    // rewrite never assigned).
+                    let after_layout = skip_layout_prefix(r);
+                    if after_layout.len() < r.trim_start().len() {
+                        r = after_layout;
+                        continue;
+                    }
                     let first = r.split_whitespace().next().unwrap_or("");
                     // Interpolation qualifiers may precede the keyword
                     // too (`flat in vec3 …` is a vertex attribute):
@@ -10362,13 +10512,20 @@ fn upgrade_to_naga_glsl450(
             // them like the `attribute` keyword (layout location in)
             // instead of leaking verbatim with no location (the
             // fragment `in` case is the varying branch below).
-            let attr_rest = decl_keyword_rest(attr_input, "attribute").or_else(|| {
-                if is_vert {
-                    decl_keyword_rest(attr_input, "in")
-                } else {
-                    None
-                }
-            });
+            // `layout(…)` may also sit after the keyword (`in layout(…)
+            // vec4 …`): skip it on this side too, so the emitted
+            // declaration carries exactly one layout qualifier (the
+            // freshly assigned location) and the type-token read below
+            // sees the real type for the location advance.
+            let attr_rest = decl_keyword_rest(attr_input, "attribute")
+                .or_else(|| {
+                    if is_vert {
+                        decl_keyword_rest(attr_input, "in")
+                    } else {
+                        None
+                    }
+                })
+                .map(skip_layout_prefix);
             if let Some(rest) = attr_rest {
                 // Split at the declaration's `;`: anything after it on
                 // the line re-enters the loop as its own logical line
@@ -10386,6 +10543,11 @@ fn upgrade_to_naga_glsl450(
                 // attribute onto a matrix/array element's slot.
                 let mut attr_rest = decl_rest;
                 loop {
+                    let after_layout = skip_layout_prefix(attr_rest);
+                    if after_layout.len() < attr_rest.trim_start().len() {
+                        attr_rest = after_layout;
+                        continue;
+                    }
                     let first = attr_rest.split_whitespace().next().unwrap_or("");
                     if matches!(
                         first,
@@ -10518,8 +10680,11 @@ fn upgrade_to_naga_glsl450(
                 .map(|(_, width, rest)| {
                     // The type token sits after any precision/storage
                     // qualifiers (parse_varying_decl consumed them but
-                    // does not return the type spelling).
-                    let ty = masked_t
+                    // does not return the type spelling). A leading or
+                    // interspersed `layout(…)` must be skipped too, or
+                    // its token is re-extracted as the type.
+                    let layout_free = strip_layout_parens(masked_t);
+                    let ty = layout_free
                         .split_whitespace()
                         .find(|tok| {
                             !matches!(
@@ -10556,6 +10721,14 @@ fn upgrade_to_naga_glsl450(
                         // one precision token.
                         let mut base = masked_t;
                         loop {
+                            // `layout(…)` may lead the declaration or sit
+                            // between qualifiers: skip it so the type token
+                            // below is the real type, not `layout`.
+                            let after_layout = skip_layout_prefix(base);
+                            if after_layout.len() < base.trim_start().len() {
+                                base = after_layout;
+                                continue;
+                            }
                             let first = base.split_whitespace().next().unwrap_or("");
                             if matches!(
                                 first,
@@ -10578,6 +10751,11 @@ fn upgrade_to_naga_glsl450(
                     };
                     decl_keyword_rest(base, "varying").and_then(|mut rest| {
                         loop {
+                            let after_layout = skip_layout_prefix(rest);
+                            if after_layout.len() < rest.trim_start().len() {
+                                rest = after_layout;
+                                continue;
+                            }
                             let first = rest.split_whitespace().next()?;
                             if matches!(
                                 first,
@@ -11373,6 +11551,16 @@ pub const WE_BUILTIN_UNIFORMS: &[BuiltinUniform] = &[
     bu("g_Brightness", "float", "Layer brightness"),
     bu("g_Color", "vec3", "Layer RGB color"),
     bu("g_CompositeColor", "vec3", "Layer RGB color"),
+    bu(
+        "g_CompositeAlpha",
+        "float",
+        "Composite-pass alpha multiplier (default 1.0)",
+    ),
+    bu(
+        "g_CompositeOffset",
+        "vec2",
+        "Composite-pass pixel offset (default 0)",
+    ),
     bu("g_Color4", "vec4", "Layer RGBA color"),
     bu("g_OrientationUp", "vec3", "(0,1,0)"),
     bu("g_OrientationRight", "vec3", "(1,0,0)"),

@@ -56,6 +56,11 @@ struct PlayState {
     /// sample freeze at midnight instead of falling back to the sampled
     /// wall-clock frame.
     frozen: Option<f32>,
+    /// Exact integer frame index shown while paused (when the paused
+    /// frame was integral): the paused TimeOfDay path reads this
+    /// verbatim instead of recomputing `frozen_seconds * fps` in f32,
+    /// whose roundtrip through seconds drifts for large frames.
+    frozen_frame: Option<i64>,
     /// Accumulated effective seconds while playing.
     offset: f32,
     /// Last `seconds` argument seen (NaN before the first sample).
@@ -64,6 +69,17 @@ struct PlayState {
     /// the first): `pause()` freezes there instead of recomputing from the
     /// system clock, which need not be the host wall clock the sample used.
     last_wall_frame: f32,
+}
+
+/// Exact integer frame index for an integral frame value, else `None`
+/// (fractional frames keep the seconds roundtrip, which is exact
+/// enough below the magnitudes where the roundtrip drifts).
+fn exact_frame_index(frame64: f64) -> Option<i64> {
+    if frame64.is_finite() && frame64.fract() == 0.0 {
+        Some(frame64 as i64)
+    } else {
+        None
+    }
 }
 
 impl Key {
@@ -286,6 +302,7 @@ impl Timeline {
                 playing: !start_paused,
                 stateful: false,
                 frozen: None,
+                frozen_frame: None,
                 offset: 0.0,
                 last: f32::NAN,
                 last_wall_frame: f32::NAN,
@@ -338,30 +355,53 @@ impl Timeline {
             // tiny fps overflowed the bound to infinity (or the quotient
             // to inf) before the clamp could apply.
             let (len64, fps64) = (len as f64, self.fps as f64);
-            s.frozen = Some(if s.last_wall_frame.is_finite() {
-                ((s.last_wall_frame as f64).clamp(0.0, len64) / fps64)
-                    .clamp(0.0, len64 / fps64)
-                    .clamp(0.0, f32::MAX as f64) as f32
+            // Freeze the exact integer frame index alongside the
+            // seconds: recomputing `seconds * fps` on every paused
+            // sample roundtrips through f32 and drifts off large
+            // integral frames.
+            let preserved_frame = s.frozen_frame;
+            let (frozen_secs, frozen_frame) = if s.last_wall_frame.is_finite() {
+                let frame64 = (s.last_wall_frame as f64).clamp(0.0, len64);
+                (
+                    ((frame64 / fps64)
+                        .clamp(0.0, len64 / fps64)
+                        .clamp(0.0, f32::MAX as f64)) as f32,
+                    exact_frame_index(frame64),
+                )
             } else if let Some(frozen) = s.frozen {
                 // No wall frame was ever shown (or `set_frame(non-finite)`
                 // invalidated it): freeze at the recorded frozen frame
                 // instead of jumping to the current system wall clock.
-                (frozen as f64)
+                let secs = (frozen as f64)
                     .clamp(0.0, len64 / fps64)
-                    .clamp(0.0, f32::MAX as f64) as f32
+                    .clamp(0.0, f32::MAX as f64) as f32;
+                (
+                    secs,
+                    preserved_frame.or_else(|| exact_frame_index(secs as f64 * fps64)),
+                )
             } else {
                 // Never sampled and never frozen at a value: fall back to
                 // the current system wall-clock frame (the finite `0.0`
                 // this used to hit froze the timeline at midnight).
                 let secs = system_time_of_day_seconds() as f64;
                 let frame64 = (secs / 86_400.0 * len64).clamp(0.0, len64);
-                (frame64 / fps64)
-                    .clamp(0.0, len64 / fps64)
-                    .clamp(0.0, f32::MAX as f64) as f32
-            });
+                (
+                    ((frame64 / fps64)
+                        .clamp(0.0, len64 / fps64)
+                        .clamp(0.0, f32::MAX as f64)) as f32,
+                    exact_frame_index(frame64),
+                )
+            };
+            s.frozen = Some(frozen_secs);
+            s.frozen_frame = frozen_frame;
             s.offset = s.frozen.unwrap_or(0.0);
         } else {
             s.frozen = Some(s.offset);
+            s.frozen_frame = if self.fps.is_finite() && self.fps > 0.0 {
+                exact_frame_index(s.offset as f64 * self.fps as f64)
+            } else {
+                None
+            };
         }
         self.play_state.set(s);
     }
@@ -380,33 +420,52 @@ impl Timeline {
         // first playing sample after `play()` baselines at the set frame
         // instead of adding the delta since a pre-jump sample.
         s.last = f32::NAN;
-        s.frozen = if self.fps.is_finite() && self.fps > 0.0 && frame.is_finite() {
-            // No one-year cap: frame/fps in f64, saturated to the f32 range.
-            Some(((frame as f64).max(0.0) / self.fps as f64).clamp(0.0, f32::MAX as f64) as f32)
-        } else if frame.is_finite() {
-            Some(0.0)
-        } else if s.frozen.is_some() {
-            // Non-finite frame: freeze at the currently shown/frozen frame
-            // (consistent with `pause()`'s fallback), not a reset to 0.
-            s.frozen
-        } else if self.mode == TimelineMode::TimeOfDay && self.fps.is_finite() && self.fps > 0.0 {
-            // Never sampled and never frozen: leaving `frozen` unset made
-            // the next paused sample read frame 0 (midnight). Fall back
-            // to the current system wall clock exactly like `pause()`'s
-            // never-shown branch, so the invalid set holds *now*.
-            let len64 = self.length.max(f32::EPSILON) as f64;
-            let secs = system_time_of_day_seconds() as f64;
-            let frame64 = (secs / 86_400.0 * len64).clamp(0.0, len64);
-            Some(
-                ((frame64 / self.fps as f64).clamp(0.0, len64 / self.fps as f64))
-                    .clamp(0.0, f32::MAX as f64) as f32,
-            )
-        } else {
-            // Other modes freeze at the recorded offset like `pause()`
-            // (0 when never sampled), instead of leaving `frozen` unset
-            // for the next sample to read as frame 0 through a stale path.
-            Some(s.offset)
-        };
+        let preserved_frame = s.frozen_frame;
+        let (frozen_secs, frozen_frame) =
+            if self.fps.is_finite() && self.fps > 0.0 && frame.is_finite() {
+                // No one-year cap: frame/fps in f64, saturated to the f32 range.
+                // The exact integer index (when integral) is kept verbatim:
+                // the seconds roundtrip drifts off large frames.
+                let frame64 = (frame as f64).max(0.0);
+                (
+                    Some(((frame64 / self.fps as f64).clamp(0.0, f32::MAX as f64)) as f32),
+                    exact_frame_index(frame64),
+                )
+            } else if frame.is_finite() {
+                (Some(0.0), Some(0))
+            } else if s.frozen.is_some() {
+                // Non-finite frame: freeze at the currently shown/frozen frame
+                // (consistent with `pause()`'s fallback), not a reset to 0.
+                (s.frozen, preserved_frame)
+            } else if self.mode == TimelineMode::TimeOfDay && self.fps.is_finite() && self.fps > 0.0
+            {
+                // Never sampled and never frozen: leaving `frozen` unset made
+                // the next paused sample read frame 0 (midnight). Fall back
+                // to the current system wall clock exactly like `pause()`'s
+                // never-shown branch, so the invalid set holds *now*.
+                let len64 = self.length.max(f32::EPSILON) as f64;
+                let secs = system_time_of_day_seconds() as f64;
+                let frame64 = (secs / 86_400.0 * len64).clamp(0.0, len64);
+                (
+                    Some(
+                        ((frame64 / self.fps as f64).clamp(0.0, len64 / self.fps as f64))
+                            .clamp(0.0, f32::MAX as f64) as f32,
+                    ),
+                    exact_frame_index(frame64),
+                )
+            } else {
+                // Other modes freeze at the recorded offset like `pause()`
+                // (0 when never sampled), instead of leaving `frozen` unset
+                // for the next sample to read as frame 0 through a stale path.
+                let exact = if self.fps.is_finite() && self.fps > 0.0 {
+                    preserved_frame.or_else(|| exact_frame_index(s.offset as f64 * self.fps as f64))
+                } else {
+                    None
+                };
+                (Some(s.offset), exact)
+            };
+        s.frozen = frozen_secs;
+        s.frozen_frame = frozen_frame;
         s.offset = s.frozen.unwrap_or(0.0);
         // Invalidate any stale wall-clock frame from an earlier TimeOfDay
         // sample: a `pause()` after `set_frame` + `play()` with no sample in
@@ -484,12 +543,21 @@ impl Timeline {
                 if !s.playing {
                     // Start-paused (never played) or explicitly paused/set: hold.
                     let frame = if s.stateful {
-                        // frozen (seconds) × fps in f64, then clamped: the
-                        // f32 product overflowed to infinity for a huge
-                        // frozen/fps pair before the clamp bound applied.
-                        (s.frozen.unwrap_or(0.0) as f64 * self.fps as f64)
-                            .clamp(0.0, len as f64)
-                            .clamp(0.0, f32::MAX as f64) as f32
+                        // Exact stored frame index when the paused frame
+                        // was integral (no seconds roundtrip drift);
+                        // otherwise frozen (seconds) × fps in f64, then
+                        // clamped: the f32 product overflowed to infinity
+                        // for a huge frozen/fps pair before the clamp
+                        // bound applied.
+                        if let Some(fi) = s.frozen_frame {
+                            (fi as f64)
+                                .clamp(0.0, len as f64)
+                                .clamp(0.0, f32::MAX as f64) as f32
+                        } else {
+                            (s.frozen.unwrap_or(0.0) as f64 * self.fps as f64)
+                                .clamp(0.0, len as f64)
+                                .clamp(0.0, f32::MAX as f64) as f32
+                        }
                     } else {
                         0.0
                     };
@@ -540,6 +608,7 @@ impl Timeline {
                 // at the shown frame.
                 let mut s = s;
                 s.last_wall_frame = frame;
+                s.frozen_frame = exact_frame_index(frame64);
                 if self.fps.is_finite() && self.fps > 0.0 {
                     s.frozen = Some((frame64 / self.fps as f64).clamp(0.0, f32::MAX as f64) as f32);
                 }
@@ -972,6 +1041,23 @@ mod tests {
         t.pause();
         assert_eq!(t.frame_at_wall(0.0, Some(0.0)), 50.0);
         assert_eq!(t.frame_at_wall(5.0, Some(0.0)), 50.0);
+    }
+
+    #[test]
+    fn round37_paused_timeofday_frame_is_exact_not_seconds_roundtripped() {
+        // A large integral frame set/held on a TimeOfDay timeline must
+        // come back byte-exact: the seconds roundtrip (frame/fps stored
+        // f32, ×fps) drifts off such frames.
+        let t = tl(
+            r#"{ "c0": [ { "frame": 0, "value": 0 }, { "frame": 100, "value": 100 } ],
+            "options": { "fps": 30, "length": 20000000, "mode": "timeofday" } }"#,
+        );
+        t.set_frame(12_345_671.0);
+        assert_eq!(t.frame_at_wall(0.0, Some(0.0)), 12_345_671.0);
+        // Repeated paused samples stay exact (no compounding drift).
+        assert_eq!(t.frame_at_wall(5.0, Some(0.0)), 12_345_671.0);
+        t.pause();
+        assert_eq!(t.frame_at_wall(9.0, Some(0.0)), 12_345_671.0);
     }
 
     #[test]

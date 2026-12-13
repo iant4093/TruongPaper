@@ -1588,10 +1588,18 @@ fn is_executable_companion_name(name: &str) -> bool {
         || lower.ends_with(".7z")
         || lower.ends_with(".cab")
         || lower.ends_with(".msi")
+        // Windows installer companions a host can hand to the installer
+        // by path: `.ins`/`.isp` Internet-access/installer description
+        // files and `.msp` MSI patch packages.
+        || lower.ends_with(".ins")
+        || lower.ends_with(".isp")
+        || lower.ends_with(".msp")
         // Unreal plugin descriptors: the engine loads the modules a
         // sibling `.uplugin` manifest names, so the manifest text
-        // itself is fingerprint-bound.
+        // itself is fingerprint-bound. `.uproject` project descriptors
+        // likewise name the modules/plugins a project loads.
         || lower.ends_with(".uplugin")
+        || lower.ends_with(".uproject")
         // Godot extension manifests: the engine loads the native
         // libraries `.gdextension` files name, so the manifest text
         // itself is fingerprint-bound. Godot scripts (`.gd`) and
@@ -1627,6 +1635,11 @@ fn is_executable_companion_name(name: &str) -> bool {
         // tree (its `home` key), redirecting imports — exact basename
         // only, like `package.json`/`qt.conf` above.
         || lower == "pyvenv.cfg"
+        // Qt QML module directory listings: a sibling `qmldir` file
+        // names the QML types/modules (and their files) a Qt runtime
+        // loads from that directory, so its text redirects loading —
+        // exact basename only, like `package.json`/`qt.conf` above.
+        || lower == "qmldir"
 }
 
 /// The file name a symlink at `path` resolves to (its canonical target's
@@ -1738,6 +1751,35 @@ fn bytes_have_loadable_magic(bytes: &[u8]) -> bool {
         || bytes.starts_with(b"RSRC")
         || bytes.starts_with(b"[gd_scene")
         || bytes.starts_with(b"[gd_resource")
+    {
+        return true;
+    }
+    // Godot resource packs (`GDPC` pack header — the renamed-`.pck`
+    // case the `.pck` extension binding cannot see) and Unity asset
+    // bundles (`UnityFS` header): packaged code/data a host loads by
+    // path regardless of name.
+    if bytes.starts_with(b"GDPC") || bytes.starts_with(b"UnityFS") {
+        return true;
+    }
+    // SPIR-V shader modules (magic `0x07230203`, in either byte order:
+    // little-endian `03 02 23 07`, big-endian `07 23 02 03`) and
+    // Direct3D shader blobs (`DXBC`): loadable by path regardless of
+    // name, like the native images above.
+    if bytes.starts_with(&[0x03, 0x02, 0x23, 0x07])
+        || bytes.starts_with(&[0x07, 0x23, 0x02, 0x03])
+        || bytes.starts_with(b"DXBC")
+    {
+        return true;
+    }
+    // cpio archives (ASCII newc/newc-CRC/odc magics `070701`/`070702`/
+    // `070707`), Unix compress (`.Z`, `\x1f\x9d`) and compiled HTML
+    // help (`.chm`, `ITSF`): extractable/loadable by path regardless
+    // of name.
+    if bytes.starts_with(b"070701")
+        || bytes.starts_with(b"070702")
+        || bytes.starts_with(b"070707")
+        || bytes.starts_with(&[0x1f, 0x9d])
+        || bytes.starts_with(b"ITSF")
     {
         return true;
     }
@@ -5209,7 +5251,11 @@ mod tests {
             "7z",
             "cab",
             "msi",
+            "ins",
+            "isp",
+            "msp",
             "uplugin",
+            "uproject",
             "gd",
             "gdc",
             "gdextension",
@@ -5266,6 +5312,12 @@ mod tests {
         assert!(!is_executable_companion_name("xpyvenv.cfg"));
         assert!(!is_executable_companion_name("pyvenv.cfg.bak"));
         assert!(!is_executable_companion_name("other.cfg"));
+        // `qmldir` binds by exact basename only.
+        assert!(is_executable_companion_name("qmldir"));
+        assert!(is_executable_companion_name("QMLDIR"));
+        assert!(!is_executable_companion_name("xqmldir"));
+        assert!(!is_executable_companion_name("qmldir.bak"));
+        assert!(!is_executable_companion_name("other.qmldir.txt"));
     }
 
     #[test]
@@ -5306,6 +5358,20 @@ mod tests {
         ));
         assert!(bytes_have_loadable_magic(b"RSCCrest"));
         assert!(bytes_have_loadable_magic(b"RSRCrest"));
+        // Godot packs and Unity bundles bind regardless of name.
+        assert!(bytes_have_loadable_magic(b"GDPCrest"));
+        assert!(bytes_have_loadable_magic(b"UnityFS\0rest"));
+        // SPIR-V in both byte orders, and DXBC shader blobs.
+        assert!(bytes_have_loadable_magic(&[0x03, 0x02, 0x23, 0x07, 0x00]));
+        assert!(bytes_have_loadable_magic(&[0x07, 0x23, 0x02, 0x03, 0x00]));
+        assert!(bytes_have_loadable_magic(b"DXBCrest"));
+        // cpio (all three ASCII magics), compress and ITSF bind.
+        assert!(bytes_have_loadable_magic(b"070701rest"));
+        assert!(bytes_have_loadable_magic(b"070702rest"));
+        assert!(bytes_have_loadable_magic(b"070707rest"));
+        assert!(!bytes_have_loadable_magic(b"070700rest"));
+        assert!(bytes_have_loadable_magic(&[0x1f, 0x9d, 0x90, 0x00]));
+        assert!(bytes_have_loadable_magic(b"ITSFrest"));
         // MSI's OLE compound magic alone does not bind: too widely shared.
         assert!(!bytes_have_loadable_magic(&[
             0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1

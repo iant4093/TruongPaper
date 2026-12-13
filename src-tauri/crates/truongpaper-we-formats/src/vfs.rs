@@ -511,6 +511,27 @@ fn compat_fold_str(c: char) -> Option<String> {
         // sign and squared four-dot punctuation carry the same `::`
         // skeleton (UTS #39).
         '\u{2A74}' | '\u{2237}' | '\u{2E2C}' => "::",
+        // Colon-equals / equals-colon operators (UTS #39 skeletons
+        // `:=` / `=:`): the folded segment carries a hidden ':'.
+        '\u{2254}' => ":=",
+        '\u{2255}' => "=:",
+        // Rule-delayed skeleton is ':' + U+2192 (UTS #39): the folded
+        // segment carries a hidden ':' (the arrow itself is kept, like
+        // the other non-ASCII skeleton remainders).
+        '\u{29F4}' => ":\u{2192}",
+        // Reverse-solidus preceding subset: skeleton starts with '\'
+        // (UTS #39 skeleton `\` + U+1455 remainder) — the ASCII '\'
+        // alone carries the hidden separator.
+        '\u{27C8}' => "\\",
+        // Superset preceding solidus: skeleton ends with '/'
+        // (UTS #39 skeleton U+1450 + `/`) — the ASCII '/' alone carries
+        // the hidden separator.
+        '\u{27C9}' => "/",
+        // Per-mille family (UTS #39 skeletons `°/₀₀` / `°/₀₀₀`, solidus
+        // included): map to the ASCII percent form carrying that '/'
+        // (Arabic-Indic per-mille spellings share the skeletons).
+        '\u{2030}' | '\u{0609}' => "%/00",
+        '\u{2031}' | '\u{060A}' => "%/000",
         // Lisu tone marks with multi-dot skeletons (UTS #39): a folded
         // segment carries a hidden `..` traversal or `.,` junk pair.
         '\u{A4FA}' => "..",
@@ -1948,6 +1969,35 @@ mod tests {
         assert!(WeVirtualFileSystem::sanitize_virtual_path("a\u{2237}b").is_err());
         assert!(WeVirtualFileSystem::sanitize_virtual_path("a\u{2AFD}b").is_err());
         assert!(WeVirtualFileSystem::sanitize_virtual_path("a\u{244A}b").is_err());
+        // Multi-char UTS #39 skeletons (colon-equals / equals-colon /
+        // rule-delayed / reverse-solidus-preceding-subset / superset-
+        // preceding-solidus / per-mille family): the folded segment
+        // carries a hidden ':' / '\' / '/', so sanitize rejects each.
+        assert_eq!(fold_str("a\u{2254}b"), "a:=b");
+        assert_eq!(fold_str("a\u{2255}b"), "a=:b");
+        assert_eq!(fold_str("a\u{29F4}b"), "a:\u{2192}b");
+        assert_eq!(fold_str("a\u{27C8}b"), "a\\b");
+        assert_eq!(fold_str("a\u{27C9}b"), "a/b");
+        assert_eq!(fold_str("a\u{2030}b"), "a%/00b");
+        assert_eq!(fold_str("a\u{2031}b"), "a%/000b");
+        assert_eq!(fold_str("a\u{0609}b"), "a%/00b");
+        assert_eq!(fold_str("a\u{060A}b"), "a%/000b");
+        for p in [
+            "a\u{2254}b",
+            "a\u{2255}b",
+            "a\u{29F4}b",
+            "a\u{27C8}b",
+            "a\u{27C9}b",
+            "a\u{2030}b",
+            "a\u{2031}b",
+            "a\u{0609}b",
+            "a\u{060A}b",
+        ] {
+            assert!(
+                WeVirtualFileSystem::sanitize_virtual_path(p).is_err(),
+                "{p:?} folds to a hidden separator/colon and must reject"
+            );
+        }
         // Roman-numeral / parenthesized-digit / ordinal compatibility folds.
         assert_eq!(fold_dos_char('\u{216D}'), 'c');
         assert_eq!(fold_dos_char('\u{2474}'), '1');

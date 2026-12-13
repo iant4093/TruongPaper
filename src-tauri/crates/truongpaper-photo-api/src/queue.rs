@@ -791,6 +791,18 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
                     pending_network_outcome = Some(RefillOutcome::Offline);
                 }
             }
+            DeckFetch::Rejected(partial_entries, message) => {
+                // Partial-sync the pages fetched before the pagination
+                // failure (merge without deleting the un-fetched tail
+                // or stamping freshness, like the throttle/offline arms
+                // above) BEFORE aborting, so a repeated cursor / early
+                // end / truncation never discards pages already fetched.
+                if !partial_entries.is_empty() {
+                    let mut conn = db.lock();
+                    sync_photo_deck_partial(&mut conn, &deck_key, &partial_entries)?;
+                }
+                return Err(PhotoApiError::Rejected(message));
+            }
             DeckFetch::Entries(entries) => {
                 let mut conn = db.lock();
                 sync_photo_deck(&mut conn, &deck_key, &entries, now_ms())?;
@@ -1317,6 +1329,15 @@ enum DeckFetch {
     /// wholesale — the next refill restarted from an empty deck even
     /// though the fetched pages were already in hand).
     Offline(Vec<DeckPhotoEntry>),
+    /// Pagination failure mid-fetch (repeated cursor, an early
+    /// `NoPhotos` after some pages, or the page cap truncating the
+    /// list), carrying the pages accumulated before the failure plus
+    /// the rejection message: the caller partial-syncs the accumulated
+    /// entries (merge without deleting the un-fetched tail or stamping
+    /// freshness, exactly like the throttle/offline arms) BEFORE
+    /// aborting the refill with the error, so fetched pages are never
+    /// discarded wholesale.
+    Rejected(Vec<DeckPhotoEntry>, String),
 }
 
 async fn fetch_deck_entries<T: PhotoTransport>(
@@ -1392,7 +1413,8 @@ async fn fetch_deck_entries<T: PhotoTransport>(
                             // Any repeated cursor (not just the immediately previous one)
                             // means the server is cycling; bail instead of looping.
                             if !seen_cursors.insert(next.clone()) {
-                                return Err(PhotoApiError::Rejected(
+                                return Ok(DeckFetch::Rejected(
+                                    entries,
                                     "photo list pagination did not progress".into(),
                                 ));
                             }
@@ -1407,10 +1429,13 @@ async fn fetch_deck_entries<T: PhotoTransport>(
                 Err(PhotoApiError::EndpointNotFound) => return Ok(DeckFetch::Unsupported),
                 Err(PhotoApiError::NoPhotos) => {
                     // NoPhotos is only a legitimate finish on the first page (empty pool).
-                    // On a later page the sync is incomplete: syncing the partial entries
-                    // would delete the un-fetched tail and stamp the deck fresh.
+                    // On a later page the sync is incomplete: carry the accumulated
+                    // entries to the caller, which partial-syncs them (merge without
+                    // deleting the un-fetched tail or stamping freshness) before
+                    // aborting, instead of discarding the fetched pages.
                     if cursor.is_some() {
-                        return Err(PhotoApiError::Rejected(
+                        return Ok(DeckFetch::Rejected(
+                            entries,
                             "photo list pagination ended early (incomplete sync)".into(),
                         ));
                     }
@@ -1430,9 +1455,12 @@ async fn fetch_deck_entries<T: PhotoTransport>(
             }
         }
         // The page cap was exhausted with a cursor still pending: the list is truncated, and
-        // syncing it as complete would permanently drop the un-fetched tail.
+        // syncing it as complete would permanently drop the un-fetched tail. Carry the
+        // accumulated entries out (partial-synced by the caller before aborting) instead
+        // of discarding every fetched page.
         if !finished {
-            return Err(PhotoApiError::Rejected(
+            return Ok(DeckFetch::Rejected(
+                entries,
                 "photo list pagination truncated".into(),
             ));
         }
@@ -3376,6 +3404,159 @@ mod tests {
             Some(100),
             "network partial sync must not stamp the deck fresh"
         );
+    }
+
+    #[tokio::test]
+    async fn deck_fetch_pagination_failure_partial_syncs_before_aborting() {
+        // Repeated cursor, early NoPhotos, and truncation all abort the
+        // refill — but the pages fetched before the failure must be
+        // partial-synced first (tail kept, no freshness stamp), not
+        // discarded. Mirrors the throttle/network partial-sync tests.
+        fn seed_tail(db: &Arc<Mutex<Connection>>, key: &str) {
+            let mut conn = db.lock();
+            sync_photo_deck(
+                &mut conn,
+                key,
+                &[DeckPhotoEntry {
+                    id: "tail".into(),
+                    album_slug: "nature".into(),
+                    album_url: "https://iantruongphotography.com/album/nature".into(),
+                    image_url: "https://photos-api.iantruongphotography.com/v1/images/tail".into(),
+                    width: Some(64),
+                    height: Some(48),
+                    bytes: 100,
+                    featured: false,
+                    fallback_used: false,
+                }],
+                100,
+            )
+            .unwrap();
+        }
+        let img = make_jpeg(64, 48);
+
+        // Repeated cursor: page 2 hands back the page-1 cursor again.
+        {
+            let dir = TempDir::new();
+            let db = new_db();
+            let f = filter(&["nature"]);
+            let key = f.deck_key();
+            seed_tail(&db, &key);
+            let img2 = img.clone();
+            let transport = FnTransport(move |url: &str, q: &[(&str, &str)]| {
+                if url == crate::API_PHOTOS_URL {
+                    let items = if q.iter().any(|(k, _)| *k == "cursor") {
+                        vec![meta_json("d2", "nature", 64, 48, 100)]
+                    } else {
+                        vec![
+                            meta_json("d0", "nature", 64, 48, 100),
+                            meta_json("d1", "nature", 64, 48, 100),
+                        ]
+                    };
+                    Ok(HttpResponse::json(
+                        200,
+                        &format!(
+                            r#"{{"items":[{}],"fallbackUsed":false,"nextCursor":"1"}}"#,
+                            items.join(",")
+                        ),
+                    ))
+                } else {
+                    Ok(HttpResponse {
+                        status: 200,
+                        body: img2.clone(),
+                        retry_after: None,
+                    })
+                }
+            });
+            let out = refill_queue_with_deck(
+                &transport,
+                &SlidingRateLimiter::new(),
+                &db,
+                &dir.0,
+                &f,
+                1 << 30,
+                &[],
+                usize::MAX,
+                false,
+            )
+            .await;
+            assert!(out.is_err(), "repeated cursor aborts the refill");
+            let conn = db.lock();
+            assert_eq!(
+                photo_deck_count(&conn, &key).unwrap(),
+                4,
+                "pages before the repeated cursor are partial-synced, tail kept"
+            );
+            assert_eq!(
+                photo_deck_refreshed_at(&conn, &key).unwrap(),
+                Some(100),
+                "repeated-cursor partial sync must not stamp the deck fresh"
+            );
+        }
+
+        // Early NoPhotos: page 2 answers with an empty pool.
+        {
+            let dir = TempDir::new();
+            let db = new_db();
+            let f = filter(&["nature"]);
+            let key = f.deck_key();
+            seed_tail(&db, &key);
+            let img2 = img.clone();
+            let transport = FnTransport(move |url: &str, q: &[(&str, &str)]| {
+                if url == crate::API_PHOTOS_URL {
+                    if q.iter().any(|(k, _)| *k == "cursor") {
+                        // 404 without the route-not-found marker maps to
+                        // `NoPhotos` at the client boundary.
+                        Ok(HttpResponse {
+                            status: 404,
+                            body: b"{}".to_vec(),
+                            retry_after: None,
+                        })
+                    } else {
+                        let items = vec![
+                            meta_json("d0", "nature", 64, 48, 100),
+                            meta_json("d1", "nature", 64, 48, 100),
+                        ];
+                        Ok(HttpResponse::json(
+                            200,
+                            &format!(
+                                r#"{{"items":[{}],"fallbackUsed":false,"nextCursor":"1"}}"#,
+                                items.join(",")
+                            ),
+                        ))
+                    }
+                } else {
+                    Ok(HttpResponse {
+                        status: 200,
+                        body: img2.clone(),
+                        retry_after: None,
+                    })
+                }
+            });
+            let out = refill_queue_with_deck(
+                &transport,
+                &SlidingRateLimiter::new(),
+                &db,
+                &dir.0,
+                &f,
+                1 << 30,
+                &[],
+                usize::MAX,
+                false,
+            )
+            .await;
+            assert!(out.is_err(), "early NoPhotos aborts the refill");
+            let conn = db.lock();
+            assert_eq!(
+                photo_deck_count(&conn, &key).unwrap(),
+                3,
+                "pages before the early end are partial-synced, tail kept"
+            );
+            assert_eq!(
+                photo_deck_refreshed_at(&conn, &key).unwrap(),
+                Some(100),
+                "early-end partial sync must not stamp the deck fresh"
+            );
+        }
     }
 
     #[tokio::test]

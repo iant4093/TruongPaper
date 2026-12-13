@@ -1243,6 +1243,28 @@ fn exact_header(bytes: &[u8], pos: usize) -> bool {
 /// the streaming anchor scan scores each candidate once and reuses the
 /// score here instead of paying `exact_header`'s rescore per candidate.
 fn exact_header_with_score(bytes: &[u8], pos: usize, scored: Option<i32>) -> bool {
+    exact_header_with_score_inner(bytes, pos, scored, |nb| header_score(bytes, nb, true))
+}
+
+/// [`exact_header_with_score`] with neighbour scores taken through the
+/// resync memo: every neighbour scoring is memoised and charged to
+/// `ResyncMemo.work` (the direct form's neighbour `header_score` calls
+/// bypassed the accounting entirely, so the budget never saw them).
+fn exact_header_with_score_memo(
+    bytes: &[u8],
+    pos: usize,
+    scored: Option<i32>,
+    memo: &mut ResyncMemo,
+) -> bool {
+    exact_header_with_score_inner(bytes, pos, scored, |nb| memo.score(bytes, nb, true))
+}
+
+fn exact_header_with_score_inner(
+    bytes: &[u8],
+    pos: usize,
+    scored: Option<i32>,
+    mut score_neighbour: impl FnMut(usize) -> Option<i32>,
+) -> bool {
     let Some(score) = scored else {
         return false;
     };
@@ -1318,7 +1340,7 @@ fn exact_header_with_score(bytes: &[u8], pos: usize, scored: Option<i32>) -> boo
         if wild_successor(delta, nb) {
             continue;
         }
-        if let Some(ns) = header_score(bytes, nb, true) {
+        if let Some(ns) = score_neighbour(nb) {
             if ns > score {
                 return false;
             }
@@ -1774,6 +1796,15 @@ fn find_next_header_inner_skip_memo(
             control_searched_to = search_end;
         }
         let mut run_start = last_control.map(|c| c + 1).unwrap_or(from).max(from);
+        // A control byte INSIDE the name (or a nonzero `unk[3]` with one)
+        // resets the printable run past the true name start, so the
+        // scan-back candidates never derived the true header. When the
+        // run starts after the NUL-derived name start, extend the scan
+        // back to that start: every candidate name_start from there to
+        // the terminator is tried, the true one included.
+        if run_start > name_start {
+            run_start = name_start;
+        }
         if search_end > run_start && search_end - run_start > 4096 {
             run_start = search_end - 4096;
         }
@@ -1811,7 +1842,7 @@ fn find_next_header_inner_skip_memo(
                     stream_best_anchored = Some((s, p));
                 }
             }
-            if !exact_header_with_score(bytes, p, cand_score) {
+            if !exact_header_with_score_memo(bytes, p, cand_score, memo) {
                 continue;
             }
             exact_positions.push(p);
@@ -1946,7 +1977,8 @@ fn find_next_header_inner_skip_memo(
                 break;
             }
         }
-        if !exact_header_with_score(bytes, p, memo.score(bytes, p, true)) {
+        let cand_score = memo.score(bytes, p, true);
+        if !exact_header_with_score_memo(bytes, p, cand_score, memo) {
             continue;
         }
         match best_exact {
@@ -1981,15 +2013,25 @@ fn find_next_header_inner_skip_memo(
             }
         }
     }
-    if let Some((_, p)) = best {
-        if let Some(q) = nonanchored_header_before(bytes, from, p) {
-            return (Some(q), false, certified_no_anchor, false);
+    // An anchored best whose score is low (below the exact threshold)
+    // may be a shifted parse whose true header the anchored generation
+    // missed (control-byte name with a nonzero `unk[3]`): run the
+    // fallback scan below regardless of the anchored best existing,
+    // and keep whichever wins. The anchored best is only returned
+    // outright at or above the threshold.
+    let low_anchored_best = match best {
+        Some((bs, p)) if bs < 60 => Some((bs, p)),
+        Some((_, p)) => {
+            if let Some(q) = nonanchored_header_before(bytes, from, p) {
+                return (Some(q), false, certified_no_anchor, false);
+            }
+            // Anchored-best winner: subset-stable for later starts inside
+            // `[from, p]` (same scores, no non-anchored header before p),
+            // so the range is certified for the caller's memo.
+            return (Some(p), false, certified_no_anchor, true);
         }
-        // Anchored-best winner: subset-stable for later starts inside
-        // `[from, p]` (same scores, no non-anchored header before p),
-        // so the range is certified for the caller's memo.
-        return (Some(p), false, certified_no_anchor, true);
-    }
+        None => None,
+    };
     // Fallback for headers with an unusual/empty mode string the anchors miss: a
     // byte scan with a cheap bounded prefilter (id > 0 and short name/mode cstrings)
     // before the full plausible check, so the scan never does unbounded cstr work
@@ -2062,7 +2104,25 @@ fn find_next_header_inner_skip_memo(
             }
         }
     }
-    (best.map(|(_, p)| p), false, certified_no_anchor, false)
+    // Low anchored best vs fallback scan: the fallback winner takes it
+    // only on a strictly higher score (both scorings include the same
+    // anchor bonus when the mode matches); otherwise the anchored best
+    // stands with its range certification.
+    match low_anchored_best {
+        Some((anchored_score, anchored_p)) => match best {
+            Some((fb_score, fb_p)) if fb_score > anchored_score => {
+                (Some(fb_p), false, certified_no_anchor, false)
+            }
+            _ => {
+                if let Some(q) = nonanchored_header_before(bytes, from, anchored_p) {
+                    (Some(q), false, certified_no_anchor, false)
+                } else {
+                    (Some(anchored_p), false, certified_no_anchor, true)
+                }
+            }
+        },
+        None => (best.map(|(_, p)| p), false, certified_no_anchor, false),
+    }
 }
 
 fn sane_or(v: f32, fallback: f32) -> f32 {

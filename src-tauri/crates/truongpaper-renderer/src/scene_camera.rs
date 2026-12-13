@@ -675,12 +675,46 @@ fn active_camera_inner(
         // sign at extreme scales) before normalisation ever sees them.
         // Normalise each column in f64, then cast the unit axes.
         let orient64 = orient;
+        // Rescale by the largest entry magnitude (f64) before the
+        // determinant / axis work: for huge composed scales the triple
+        // products overflow f64 to infinity (det sign lost) and the
+        // per-column squared lengths overflow in `unit_axis` (fallback
+        // axis chosen instead of the real one). A positive global scale
+        // preserves the determinant sign and every column direction;
+        // the mirrored-world matrix below still uses the unscaled
+        // `orient64`.
+        let orient_scaled = {
+            let max_mag = orient64
+                .iter()
+                .flatten()
+                .fold(0.0f64, |m, v| m.max(v.abs()));
+            if max_mag > 0.0 && max_mag.is_finite() {
+                let mut scaled = orient64;
+                for col in &mut scaled {
+                    for v in col.iter_mut() {
+                        *v /= max_mag;
+                    }
+                }
+                scaled
+            } else {
+                orient64
+            }
+        };
         let det64 = {
-            let (c0, c1, c2) = (orient64[0], orient64[1], orient64[2]);
+            let (c0, c1, c2) = (orient_scaled[0], orient_scaled[1], orient_scaled[2]);
             c0[0] * (c1[1] * c2[2] - c1[2] * c2[1]) - c0[1] * (c1[0] * c2[2] - c1[2] * c2[0])
                 + c0[2] * (c1[0] * c2[1] - c1[1] * c2[0])
         };
         let unit_axis = |col: [f64; 3], fallback: Vec3| -> Vec3 {
+            // Per-column rescale first: squared entries of a huge finite
+            // column overflow f64 even after the global rescale when
+            // another column carried an infinite entry.
+            let col_max = col.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+            let col = if col_max > 0.0 && col_max.is_finite() {
+                [col[0] / col_max, col[1] / col_max, col[2] / col_max]
+            } else {
+                col
+            };
             let len = (col[0] * col[0] + col[1] * col[1] + col[2] * col[2]).sqrt();
             if len > 0.0 && len.is_finite() {
                 Vec3::new(
@@ -693,11 +727,15 @@ fn active_camera_inner(
             }
         };
         let forward = unit_axis(
-            [-orient64[2][0], -orient64[2][1], -orient64[2][2]],
+            [
+                -orient_scaled[2][0],
+                -orient_scaled[2][1],
+                -orient_scaled[2][2],
+            ],
             Vec3::NEG_Z,
         );
-        let up_axis = unit_axis(orient64[1], Vec3::Y);
-        let right_axis = unit_axis(orient64[0], Vec3::X);
+        let up_axis = unit_axis(orient_scaled[1], Vec3::Y);
+        let right_axis = unit_axis(orient_scaled[0], Vec3::X);
         let (eye, center, up) = camera_basis_from_axes(eye, forward, up_axis, right_axis);
         // Mirrored ancestor chain (`det(orient) < 0`, computed in f64
         // above): carry the inverse world matrix as the view instead of

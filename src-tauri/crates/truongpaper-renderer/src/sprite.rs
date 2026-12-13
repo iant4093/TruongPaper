@@ -69,6 +69,15 @@ impl SpriteSheet {
                 // (1, 1) corner inside as well (componentwise: the shift
                 // is toward the origin corner's clamped position).
                 let u_axis = (origin + u_axis).clamp(Vec2::ZERO, bounds) - origin;
+                // Zero-area frames (dropped/out-of-range rects) collapse
+                // to a single texel point at the origin instead of
+                // mapping the whole quad onto their authored texel.
+                let (origin, u_axis, v_axis) =
+                    if u_axis_raw == Vec2::ZERO && v_axis_raw == Vec2::ZERO {
+                        (Vec2::ZERO, Vec2::ZERO, Vec2::ZERO)
+                    } else {
+                        (origin, u_axis, v_axis)
+                    };
                 SpriteFrame {
                     origin,
                     u_axis,
@@ -320,6 +329,12 @@ impl AtlasPacker {
             // fallback drops such frames entirely; zero-size is the
             // slice-preserving equivalent here.
             if !(0..self.n as i32).contains(&f.image_id) {
+                // Collapse the UV rect to a single texel point at the
+                // origin (zero-area): keeping the authored origin with
+                // zero axes mapped the whole quad onto that one authored
+                // texel (clamped into the texture by `SpriteSheet`).
+                f.x = 0.0;
+                f.y = 0.0;
                 f.width = 0.0;
                 f.width_y = 0.0;
                 f.height_x = 0.0;
@@ -566,6 +581,45 @@ mod tests {
             image_id: id,
             ..frame(x, y, 2.0, 2.0, 0.1)
         }
+    }
+
+    #[test]
+    fn round37_dropped_frame_collapses_to_origin_texel_point() {
+        // Out-of-range image_id: rect collapses to the origin point
+        // (zero-area UV), not the authored origin texel.
+        let parts = vec![(vec![7; 4 * 4 * 4], 4, 4)];
+        let mut frames = [atlas_frame(9, 3.0, 2.0)];
+        pack_sprite_atlases(&parts, &mut frames).unwrap();
+        assert_eq!(
+            (
+                frames[0].x,
+                frames[0].y,
+                frames[0].width,
+                frames[0].width_y,
+                frames[0].height_x,
+                frames[0].height
+            ),
+            (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+        );
+        // And a zero-area sheet frame-uniforms to that same point.
+        let sheet = SpriteSheet::new(
+            &[
+                TexFrameInfo {
+                    width: 0.0,
+                    width_y: 0.0,
+                    height_x: 0.0,
+                    height: 0.0,
+                    ..frame(5.0, 6.0, 8.0, 8.0, 0.1)
+                },
+                frame(0.0, 0.0, 8.0, 8.0, 0.1),
+            ],
+            16,
+            16,
+        )
+        .unwrap();
+        let (rot, tr) = sheet.frame_uniforms(0);
+        assert_eq!(rot, Vec4::ZERO);
+        assert_eq!(tr, Vec2::ZERO);
     }
 
     #[test]

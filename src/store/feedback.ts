@@ -127,6 +127,15 @@ const safeEntryWithId = <T extends object>(entry: unknown): { entry: T; id: numb
  *  (an external partial reset dropped the list); entries in a well-behaved
  *  list are unaffected (per-entry throwing getters are still isolated by the
  *  `safeEntryWithId`/`safeToastWithId` guards). */
+/** Hard iteration bound for list snapshots: a real confirm queue/toast list
+ *  is nowhere near this size, but a foreign-seeded INFINITE iterable (a
+ *  generator that never ends) would otherwise hang every snapshot — including
+ *  the reset subscription, freezing `ask`/`answer` forever. Snapshots are
+ *  capped at this many entries; an iterable that exceeds the cap is treated
+ *  as a READ FAILURE (an empty INCOMPLETE snapshot, skipped by callers'
+ *  incomplete-snapshot handling) instead of being consumed without bound. */
+const MAX_ARRAY_SNAPSHOT_ITEMS = 10_000;
+
 const safeArraySnapshotDetailed = (value: unknown): { items: unknown[]; incomplete: boolean } => {
   const out: unknown[] = [];
   try {
@@ -146,7 +155,17 @@ const safeArraySnapshotDetailed = (value: unknown): { items: unknown[]; incomple
       return { items: out, incomplete: isArray };
     }
     try {
-      for (const entry of value as Iterable<unknown>) out.push(entry);
+      for (const entry of value as Iterable<unknown>) {
+        out.push(entry);
+        if (out.length > MAX_ARRAY_SNAPSHOT_ITEMS) {
+          // Cap exceeded: stop consuming (never hang on an infinite
+          // iterable) and treat the read as failed — skip this snapshot
+          // entirely rather than publishing a truncated prefix as if it
+          // were the queue. `incomplete` lets confirm callers orphan-settle
+          // the known asks this unreadable queue drops, so none hang.
+          return { items: [], incomplete: true };
+        }
+      }
     } catch { return { items: out, incomplete: true }; }
     return { items: out, incomplete: false };
   } catch { return { items: out, incomplete: true }; }
@@ -1076,6 +1095,28 @@ export const useFeedback = create<FeedbackState>((set, get) => {
           || (afterForce !== stateBeforeForce && toastsAfterForce !== toastsBeforeForce);
         if (forceApplied && !toastStillPresent(toastsAfterForce)) return;
         if (forceApplied && toastsAfterForce === forceHolder.intendedToasts) return;
+        // Capture the live token/resolver records BEFORE the replace
+        // fallback below: when a `confirm`/`confirmQueue` getter throws,
+        // the fallback's `field(...) ??` defaults install `null`/`[]` and
+        // DROP the live asks those fields held — and the reset
+        // subscription that would normally orphan-settle asks dropped by
+        // a publish reads `prev` through the same throwing getters, sees
+        // an empty COMPLETE snapshot, and settles nothing, so those asks
+        // hang forever. The raw-resolver map (unioned with the known-
+        // unsettled set) is the authoritative record of live asks that
+        // survives unreadable state fields; the dropped subset is settled
+        // `false` explicitly after the fallback installs empty (below).
+        const fallbackTokenRecords: object[] = [];
+        {
+          const seenFallbackTokens = new Set<object>();
+          for (const token of knownUnsettledConfirmTokens.keys()) {
+            if (!seenFallbackTokens.has(token)) { seenFallbackTokens.add(token); fallbackTokenRecords.push(token); }
+          }
+          for (const token of rawResolversByToken.keys()) {
+            if (!seenFallbackTokens.has(token)) { seenFallbackTokens.add(token); fallbackTokenRecords.push(token); }
+          }
+        }
+        let droppedFallbackTokens: object[] = [];
         safeSet(() => set((state) => {
           let raw: unknown;
           try { raw = state.toasts; } catch { raw = undefined; }
@@ -1101,6 +1142,35 @@ export const useFeedback = create<FeedbackState>((set, get) => {
           };
           const confirmField = field('confirm');
           const queueField = field('confirmQueue');
+          // A nullish field installs its empty default (`null` / `[]`)
+          // below, dropping whatever live asks it held unreadably. Work
+          // out which captured asks that drops: every captured token the
+          // PRESERVED (readable, installed-verbatim) fields do not carry.
+          // Both fields readable preserves everything and drops nothing;
+          // one field defaulting drops only the asks not preserved by the
+          // other. Threaded out and settled after this set applies.
+          if (confirmField == null || queueField == null) {
+            const preservedFallbackTokens = new Set<object>();
+            try {
+              if (confirmField != null) {
+                const confirmSnap = safeEntryWithId<ConfirmRequest>(confirmField);
+                if (confirmSnap) {
+                  const preservedToken = tokenForConfirmEntry(confirmSnap.entry, confirmSnap.id);
+                  if (preservedToken) preservedFallbackTokens.add(preservedToken);
+                }
+              }
+            } catch { /* an unreadable preserved field preserves nothing */ }
+            try {
+              if (queueField != null) {
+                for (const snap of queueSnapshotsOf(queueField)) {
+                  if (snap.token) preservedFallbackTokens.add(snap.token);
+                }
+              }
+            } catch { /* an unreadable preserved field preserves nothing */ }
+            droppedFallbackTokens = fallbackTokenRecords.filter(
+              (token) => !preservedFallbackTokens.has(token),
+            );
+          }
           return {
             toasts,
             confirm: confirmField ?? null,
@@ -1111,6 +1181,16 @@ export const useFeedback = create<FeedbackState>((set, get) => {
             answer: actionField('answer'),
           } as FeedbackState;
         }, true));
+        // The replace installed: settle every ask it dropped `false`
+        // explicitly (see the capture above). Pinned tokens belong to a
+        // publish still in flight on an ancestor stack frame — its own
+        // publish path settles it — so they are skipped here.
+        for (const token of droppedFallbackTokens) {
+          try {
+            if (pinnedConfirmTokens.has(token)) continue;
+            if (!settleConfirmByToken(token, false)) knownUnsettledConfirmTokens.delete(token);
+          } catch { /* per-token isolation: keep settling the rest */ }
+        }
       }
     } catch { /* a dismiss never throws to its caller */ }
   },

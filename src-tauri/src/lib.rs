@@ -295,6 +295,15 @@ pub fn tray_reopenable() -> bool {
     TRAY_REOPENABLE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// App handle stashed by the setup closure in [`run`] so a later
+/// `Builder::build` failure can route through [`startup_fail_with_handle`]'s
+/// dialog path (build's `Err` carries no `App` to take a handle from). Note
+/// Tauri 2.12 runs the setup hook inside `App::run`, after `build` succeeds,
+/// so a build failure that happens before setup (plugin/config init) leaves
+/// this empty — no handle and no running event loop exist to present a
+/// dialog through, and that path falls back to log + `exit(1)`.
+static STARTUP_APP_HANDLE: std::sync::OnceLock<tauri::AppHandle> = std::sync::OnceLock::new();
+
 /// A critical startup step failed: log it, show it to the user (release GUI builds have no
 /// console to print to), then exit the process with a nonzero code. Never return an `Err`
 /// for the setup hook to propagate: Tauri 2.12.5 panics on a setup-hook `Err` in its Ready
@@ -308,30 +317,39 @@ pub fn tray_reopenable() -> bool {
 /// loop its own thread is blocking. Instead this spawns a dedicated dialog thread and
 /// returns immediately; `setup_app` early-returns `Ok(())` so Tauri proceeds into its
 /// event loop, which dispatches the queued show. The dialog thread then exits the
-/// process driven by *presentation*, not a fixed timer from queueing: it queues a
-/// presentation marker ahead of the dialog show (see below), and only after that
-/// signal (bounded by a timeout cap) does a short grace run out and exit(1).
+/// process driven by the dialog's own callback, not a fixed timer from queueing:
+/// the grace clock starts only when the show callback fires (see below), bounded
+/// before that by a presentation cap, and exits(1) when the grace runs out.
 fn startup_fail(app: &tauri::App, what: &str, err: impl std::fmt::Display) {
+    startup_fail_with_handle(app.handle().clone(), what, err);
+}
+
+/// [`startup_fail`] from an [`tauri::AppHandle`] directly: the `Builder::build`
+/// failure path in [`run`] has no `App` (build returned `Err`), so it routes
+/// through this same dialog path with the handle stashed during setup (see
+/// [`STARTUP_APP_HANDLE`]) before exiting.
+fn startup_fail_with_handle(handle: tauri::AppHandle, what: &str, err: impl std::fmt::Display) {
     tracing::error!("startup failed while {what}: {err}");
     eprintln!("TruongPaper could not start ({what}): {err}");
-    let handle = app.handle().clone();
     let what = what.to_string();
     let err = err.to_string();
     let spawned = std::thread::Builder::new()
         .name("truongpaper-startup-fail".into())
         .spawn(move || {
-            // Presentation signal, created in this dialog thread before the
-            // show: the marker below is queued on the main loop ahead of
-            // the plugin's own queueing, so its firing means the loop has
-            // dispatched everything queued up to the dialog show itself
-            // (presentation is the next dispatch); the show callback is a
-            // second sender, firing once the dialog has been presented and
-            // dismissed.
+            // Presented signal, from the dialog's own callback only. The
+            // plugin API (tauri-plugin-dialog 2.x) has no presented/shown
+            // hook: `.show(callback)` queues a main-thread closure that
+            // spawns a thread polling the native (rfd) dialog, and the
+            // callback fires when that dialog is dismissed — which proves
+            // it was actually presented. The previous queued main-loop
+            // marker fired on dispatch of the plugin closure, before the
+            // spawned thread polled/presented the dialog, so a >2 s
+            // presentation delay still exited unseen (and the later
+            // dismissal signal was neutralized by the first-signal-wins
+            // guard below). The callback is now the only sender and the
+            // grace clock starts at it, unconditionally.
             let (presented_tx, presented_rx) = std::sync::mpsc::channel::<()>();
-            let marker_tx = presented_tx.clone();
-            let _ = handle.run_on_main_thread(move || {
-                let _ = marker_tx.send(());
-            });
+            let queued_at = std::time::Instant::now();
             {
                 use tauri_plugin_dialog::DialogExt;
                 // Non-blocking show: queues the dialog onto the main loop and
@@ -347,31 +365,36 @@ fn startup_fail(app: &tauri::App, what: &str, err: impl std::fmt::Display) {
                         let _ = presented_tx.send(());
                     });
             }
-            // Grace-exit driven by presentation: the grace clock starts at
-            // the presented signal, not at queueing — if the main loop has
-            // not presented the dialog when a fixed timer would have fired,
-            // keep waiting until presented or the cap expires, then exit.
-            // Startup failed critically, so the process must not linger in
-            // its half-initialized state past the cap either way.
+            // Grace-exit driven by the presented (dismissal-callback)
+            // signal: the grace clock starts at that signal, not at
+            // queueing — if presentation is deferred (main-loop dispatch
+            // plus the plugin thread's first poll), a fixed timer from
+            // queueing would exit while the dialog has never been seen.
+            // The cap bounds only the wait *for* that signal (dialog
+            // never presented/dismissed: startup failed critically, so
+            // the process must not linger in its half-initialized state
+            // past the cap either way). Once the signal fires, the cap
+            // no longer truncates the grace: the deadline runs from the
+            // presented instant, extending the total lifetime to at most
+            // cap + grace from queueing.
             const STARTUP_DIALOG_GRACE: std::time::Duration =
                 std::time::Duration::from_millis(2_000);
             const STARTUP_DIALOG_PRESENTATION_CAP: std::time::Duration =
                 std::time::Duration::from_secs(30);
-            let queued_at = std::time::Instant::now();
             let mut grace_deadline: Option<std::time::Instant> = None;
             loop {
                 let now = std::time::Instant::now();
                 if grace_deadline.is_some_and(|deadline| now >= deadline) {
                     break;
                 }
-                if now >= queued_at + STARTUP_DIALOG_PRESENTATION_CAP {
+                if grace_deadline.is_none()
+                    && now >= queued_at + STARTUP_DIALOG_PRESENTATION_CAP
+                {
                     break;
                 }
                 match presented_rx.recv_timeout(std::time::Duration::from_millis(50)) {
                     Ok(()) => {
-                        if grace_deadline.is_none() {
-                            grace_deadline = Some(now + STARTUP_DIALOG_GRACE);
-                        }
+                        grace_deadline = Some(now + STARTUP_DIALOG_GRACE);
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
@@ -773,7 +796,12 @@ pub fn run() {
                 });
             },
         )
-        .setup(setup_app)
+        .setup(|app| {
+            // Stash the handle for the `Builder::build` failure path below
+            // (see `STARTUP_APP_HANDLE`).
+            let _ = STARTUP_APP_HANDLE.set(app.handle().clone());
+            setup_app(app)
+        })
         .invoke_handler(tauri::generate_handler![
             // --- Photo API & Cache ---
             commands::photo::photo_get_status,
@@ -842,6 +870,23 @@ pub fn run() {
         ])
         .build(context)
         .unwrap_or_else(|err| {
+            // Route through the startup-fail dialog path (which logs,
+            // shows the error in a GUI build where `eprintln` is
+            // invisible, and exits from its dialog thread after the
+            // presented-signal grace/cap) when a handle was stashed
+            // during setup. `build` returning `Err` carries no `App`, and
+            // Tauri 2.12 build failures happen before setup/event loop,
+            // so with no stashed handle no dialog can be presented —
+            // log, print for console builds, and exit(1) directly.
+            if let Some(handle) = STARTUP_APP_HANDLE.get().cloned() {
+                startup_fail_with_handle(handle, "build its application", err);
+                // The dialog thread owns the exit (grace/cap above);
+                // park this thread until it exits the process rather
+                // than returning from `run` half-initialized.
+                loop {
+                    std::thread::sleep(std::time::Duration::from_secs(60));
+                }
+            }
             tracing::error!("error while building TruongPaper Tauri application: {err}");
             eprintln!("TruongPaper could not build its application ({err})");
             std::process::exit(1);
@@ -923,6 +968,31 @@ mod tests {
         );
         super::clear_startup_hotkey_failures();
         assert!(!super::has_startup_hotkey_failures());
+    }
+
+    #[test]
+    fn startup_build_failure_routes_through_the_dialog_path() {
+        // The build-failure branch must go through the startup-fail dialog
+        // path (not eprintln-and-exit alone), and the presented signal must
+        // be the dialog callback only — no queued main-loop marker sender
+        // and no first-signal-wins grace guard (both read from source: the
+        // dialog thread itself only runs inside a GUI process).
+        let src = include_str!("lib.rs");
+        assert!(
+            src.contains("startup_fail_with_handle(handle, \"build its application\", err)"),
+            "build failure must route through the startup-fail dialog path"
+        );
+        // Assembled at runtime so this test's own source does not trip them.
+        let marker_sender = concat!("marker", "_tx");
+        let first_signal_guard = concat!("if grace_deadline.is_none()", " {");
+        assert!(
+            !src.contains(marker_sender),
+            "no queued presentation marker: grace starts at the dialog callback"
+        );
+        assert!(
+            !src.contains(first_signal_guard),
+            "the presented signal sets the grace deadline unconditionally"
+        );
     }
 
     #[test]

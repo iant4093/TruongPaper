@@ -601,15 +601,29 @@
   function derefMasterContext(ref) {
     try { return ref && typeof ref.deref === 'function' ? ref.deref() : ref; } catch { return undefined; }
   }
+  // A context with a throwing `state` getter must not abort collection
+  // sweeps: treat it as closed (prune/skip) rather than propagating.
+  function contextIsClosed(context) {
+    try { return context.state === 'closed'; } catch { return true; }
+  }
   // Live (non-closed) master contexts from `masterContexts`, pruning dead
   // WeakRefs and closed contexts (and their master nodes) as a side effect.
   function liveMasterContexts() {
     const live = [];
     for (const ref of [...masterContexts]) {
       const context = derefMasterContext(ref);
-      if (!context || context.state === 'closed') {
+      if (!context) {
         masterContexts.delete(ref);
-        if (context) masterNodes.delete(context);
+        continue;
+      }
+      // Per-ref guard (round-37): a throwing `state` getter skips only
+      // this ref for this sweep (kept tracked — unreadable is not
+      // closed), never aborting the collection for the remaining refs.
+      let closed;
+      try { closed = context.state === 'closed'; } catch { continue; }
+      if (closed) {
+        masterContexts.delete(ref);
+        masterNodes.delete(context);
         continue;
       }
       live.push(context);
@@ -627,11 +641,16 @@
     // used to push a fresh WeakRef, accumulating duplicates per context.
     for (const ref of [...suspendedContexts]) {
       const live = derefMasterContext(ref);
-      if (!live || live.state === 'closed') {
+      if (!live) {
         suspendedContexts.delete(ref);
         continue;
       }
       if (live === context) return;
+      // Guarded prune (round-37): a throwing `state` getter on a
+      // sibling ref skips only that ref here, never this dedupe/add.
+      try {
+        if (live.state === 'closed') suspendedContexts.delete(ref);
+      } catch {}
     }
     suspendedContexts.add(masterContextRef(context));
   }
@@ -639,7 +658,14 @@
     const live = [];
     for (const ref of [...suspendedContexts]) {
       const context = derefMasterContext(ref);
-      if (!context || context.state === 'closed') {
+      if (!context) {
+        suspendedContexts.delete(ref);
+        continue;
+      }
+      // Per-ref guard (round-37): see `liveMasterContexts`.
+      let closed;
+      try { closed = context.state === 'closed'; } catch { continue; }
+      if (closed) {
         suspendedContexts.delete(ref);
         continue;
       }
@@ -656,11 +682,15 @@
   function addPageSuspendedContext(context) {
     for (const ref of [...pageSuspendedContexts]) {
       const live = derefMasterContext(ref);
-      if (!live || live.state === 'closed') {
+      if (!live) {
         pageSuspendedContexts.delete(ref);
         continue;
       }
       if (live === context) return;
+      // Guarded prune (round-37): see `addSuspendedContext`.
+      try {
+        if (live.state === 'closed') pageSuspendedContexts.delete(ref);
+      } catch {}
     }
     pageSuspendedContexts.add(masterContextRef(context));
   }
@@ -698,11 +728,15 @@
     if (!context) return;
     for (const ref of [...allContexts]) {
       const live = derefMasterContext(ref);
-      if (!live || live.state === 'closed') {
+      if (!live) {
         allContexts.delete(ref);
         continue;
       }
       if (live === context) return;
+      // Guarded prune (round-37): see `addSuspendedContext`.
+      try {
+        if (live.state === 'closed') allContexts.delete(ref);
+      } catch {}
     }
     allContexts.add(masterContextRef(context));
   }
@@ -710,9 +744,19 @@
     const live = [];
     for (const ref of [...allContexts]) {
       const context = derefMasterContext(ref);
-      if (!context || context.state === 'closed') {
+      if (!context) {
         allContexts.delete(ref);
-        if (context) masterNodes.delete(context);
+        continue;
+      }
+      // Per-ref guard (round-37): a throwing `state` getter skips only
+      // this context for this sweep (kept tracked), so the pause loop
+      // in `__truongpaper_set_paused` still reaches every later
+      // context — the collection itself must not throw first.
+      let closed;
+      try { closed = context.state === 'closed'; } catch { continue; }
+      if (closed) {
+        allContexts.delete(ref);
+        masterNodes.delete(context);
         continue;
       }
       live.push(context);
@@ -1617,20 +1661,32 @@
   }
   function syncMasterNodes() {
     for (const context of liveMasterContexts()) {
-      const master = masterNodes.get(context);
-      if (master) master.gain.value = paused ? 0 : masterVolume;
+      // Per-context guard (round-37): one context whose gain write (or
+      // map lookup) throws must not abort the remaining master syncs.
+      try {
+        const master = masterNodes.get(context);
+        if (master) master.gain.value = paused ? 0 : masterVolume;
+      } catch {}
     }
   }
   defineHostControl('__truongpaper_set_volume', (token, level) => {
     if (!hostToken || token !== hostToken) return;
     masterVolume = Math.min(1, Math.max(0, Number(level) || 0));
-    for (const element of activeMedia) syncMedia(element);
-    document.querySelectorAll('video, audio').forEach(syncMedia);
+    // Guarded sweeps (round-37, mirroring the pause sweep): a throwing
+    // `querySelectorAll` or one element whose volume accessors throw
+    // must not abort the remaining legs below (master nodes, subframe
+    // propagation).
+    for (const element of activeMedia) { try { syncMedia(element); } catch {} }
+    try {
+      document.querySelectorAll('video, audio').forEach((element) => {
+        try { syncMedia(element); } catch {}
+      });
+    } catch {}
     // A was-playing element removed while playing is parked OUT of
     // `activeMedia` but keeps sounding while detached: the volume
     // sweep must still reach it (the park itself is kept for the
     // reinsertion resume intent).
-    for (const element of liveDetachedPlaying()) syncMedia(element);
+    for (const element of liveDetachedPlaying()) { try { syncMedia(element); } catch {} }
     syncMasterNodes();
     propagateVolumeToSubframes(masterVolume);
   });
@@ -2038,6 +2094,14 @@
     try { pruneDetachedMedia(); } catch {}
   }
 
+  // Reveal-animation check (round-37): `id` is read on exotic/fake
+  // animation objects whose getter can throw — that must never abort a
+  // sweep or escape into a page `animate()`/`play()`/constructor call.
+  // A throwing read is treated as "not the reveal" (the animation is
+  // then handled normally by the caller's own guards).
+  function isRevealAnimation(animation) {
+    try { return !!animation && animation.id === 'truongpaper-reveal'; } catch { return false; }
+  }
   function collectAnimations() {
     pruneDisconnectedShadowRoots();
     // Unguarded `document.getAnimations()` aborted the pause sweep
@@ -2212,16 +2276,24 @@
       seen.add(svg);
       svgs.push(svg);
     };
-    try { document.querySelectorAll?.('svg')?.forEach?.(pushSvg); } catch {}
+    // Per-element guard (round-37): `usable()` reads `pauseAnimations`,
+    // whose getter can throw for one element — that must skip only
+    // that element, not abort the rest of the `forEach` (the outer
+    // try would otherwise swallow the whole leg). Mirrors the
+    // per-element detached guard below (round-36).
+    const pushSvgGuarded = (svg) => {
+      try { pushSvg(svg); } catch {}
+    };
+    try { document.querySelectorAll?.('svg')?.forEach?.(pushSvgGuarded); } catch {}
     for (const root of [...wiredShadowRoots]) {
-      try { root.querySelectorAll?.('svg')?.forEach?.(pushSvg); } catch {}
+      try { root.querySelectorAll?.('svg')?.forEach?.(pushSvgGuarded); } catch {}
     }
     for (const el of [...liveDetachedPlaying(), ...liveDetachedResumes()]) {
       // Per-element guard: one parked subtree whose query throws must
       // not skip later parked SMIL timelines (round-36 tests).
       try {
         if (usable(el) && el.localName === 'svg') pushSvg(el);
-        el.querySelectorAll?.('svg')?.forEach?.(pushSvg);
+        el.querySelectorAll?.('svg')?.forEach?.(pushSvgGuarded);
       } catch {}
     }
     return svgs;
@@ -2396,9 +2468,12 @@
     // SMIL timelines first (not in `getAnimations()`; see above).
     try { pauseSmilAnimations(); } catch {}
     for (const animation of collectAnimations()) {
-      // The host's reveal must still finish when applying a paused wallpaper.
-      if (animation.id === 'truongpaper-reveal') continue;
       try {
+        // The host's reveal must still finish when applying a paused
+        // wallpaper. The id read lives INSIDE the per-animation try
+        // (round-37, via the guarded helper): a throwing `id` getter
+        // skips only this animation's reveal check, never the sweep.
+        if (isRevealAnimation(animation)) continue;
         if (animation.playState === 'running') {
           hostPauseAnimation(animation);
         } else {
@@ -2422,22 +2497,27 @@
     const animate = Element.prototype.animate;
     Element.prototype.animate = function (...args) {
       const animation = animate.apply(this, args);
-      if (animation && animation.id !== 'truongpaper-reveal') {
-        // Newly created WAAPI animations start at rate 1: apply the current playback
-        // rate at creation (the `animationstart` listener would only catch it later,
-        // and only for CSS-driven starts).
-        if (rate !== 1) syncAnimationRate(animation);
-        // The host's reveal exemption, as in the pause sweep: never freeze it.
-        if (paused && animation.playState === 'running') {
-          try {
-            hostPauseAnimation(animation);
-          } catch {}
-        } else if (paused) {
-          // Created idle/finished while paused: no replay tracking, but
-          // a later seek assignment must still be trapped.
-          try { wrapAnimationPause(animation); } catch {}
+      // Post-start processing is fully guarded (round-37): the `id`
+      // read (via the guarded helper) and the `playState` read must
+      // never escape into the page's `animate()` call.
+      try {
+        if (animation && !isRevealAnimation(animation)) {
+          // Newly created WAAPI animations start at rate 1: apply the current playback
+          // rate at creation (the `animationstart` listener would only catch it later,
+          // and only for CSS-driven starts).
+          if (rate !== 1) syncAnimationRate(animation);
+          // The host's reveal exemption, as in the pause sweep: never freeze it.
+          if (paused && animation.playState === 'running') {
+            try {
+              hostPauseAnimation(animation);
+            } catch {}
+          } else if (paused) {
+            // Created idle/finished while paused: no replay tracking, but
+            // a later seek assignment must still be trapped.
+            try { wrapAnimationPause(animation); } catch {}
+          }
         }
-      }
+      } catch {}
       return animation;
     };
   }
@@ -2461,22 +2541,27 @@
       if (typeof nativeStart !== 'function') continue;
       Animation.prototype[name] = function (...args) {
         const result = nativeStart.apply(this, args);
-        if (this.id !== 'truongpaper-reveal') {
-          if (rate !== 1) {
-            try {
-              const nativeRate = this.playbackRate;
-              // `reverse()` on a zero rate lands at -1 natively; keep
-              // that direction instead of defaulting it forward.
-              const sign = nativeRate < 0 || (nativeRate === 0 && name === 'reverse') ? -1 : 1;
-              this.playbackRate = sign * rate;
-            } catch {}
+        // Guarded post-start processing (round-37): a throwing `id`
+        // (or `playState`) getter must not escape into the page's
+        // `play()`/`reverse()` call after the native start succeeded.
+        try {
+          if (!isRevealAnimation(this)) {
+            if (rate !== 1) {
+              try {
+                const nativeRate = this.playbackRate;
+                // `reverse()` on a zero rate lands at -1 natively; keep
+                // that direction instead of defaulting it forward.
+                const sign = nativeRate < 0 || (nativeRate === 0 && name === 'reverse') ? -1 : 1;
+                this.playbackRate = sign * rate;
+              } catch {}
+            }
+            if (paused && this.playState === 'running') {
+              try { hostPauseAnimation(this); } catch {}
+            } else if (paused) {
+              try { wrapAnimationPause(this); } catch {}
+            }
           }
-          if (paused && this.playState === 'running') {
-            try { hostPauseAnimation(this); } catch {}
-          } else if (paused) {
-            try { wrapAnimationPause(this); } catch {}
-          }
-        }
+        } catch {}
         return result;
       };
     }
@@ -2489,14 +2574,19 @@
     const WrappedAnimation = function (...args) {
       if (!new.target) throw new TypeError("Animation constructor requires 'new'");
       const animation = Reflect.construct(NativeAnimation, args, new.target);
-      if (animation && animation.id !== 'truongpaper-reveal') {
-        if (rate !== 1) syncAnimationRate(animation);
-        if (paused && animation.playState === 'running') {
-          try { hostPauseAnimation(animation); } catch {}
-        } else if (paused) {
-          try { wrapAnimationPause(animation); } catch {}
+      // Guarded post-construction processing (round-37): a throwing
+      // `id`/`playState` getter must not escape the constructor after
+      // the native animation was already created.
+      try {
+        if (animation && !isRevealAnimation(animation)) {
+          if (rate !== 1) syncAnimationRate(animation);
+          if (paused && animation.playState === 'running') {
+            try { hostPauseAnimation(animation); } catch {}
+          } else if (paused) {
+            try { wrapAnimationPause(animation); } catch {}
+          }
         }
-      }
+      } catch {}
       return animation;
     };
     WrappedAnimation.prototype = NativeAnimation.prototype;
@@ -2584,7 +2674,7 @@
           get() { return nativeAnimRateGet ? nativeAnimRateGet.call(this) : undefined; },
           set(value) {
             nativeAnimRateSet.call(this, value);
-            if (!syncingAnimationRate && (paused || rate !== 1) && this.id !== 'truongpaper-reveal') {
+            if (!syncingAnimationRate && (paused || rate !== 1) && !isRevealAnimation(this)) {
               try { syncAnimationRate(this); } catch {}
             }
           },
@@ -2621,7 +2711,7 @@
           get() { return nativeAnimTimingGet ? nativeAnimTimingGet.call(this) : undefined; },
           set(value) {
             nativeAnimTimingSet.call(this, value);
-            if (paused && this.id !== 'truongpaper-reveal') {
+            if (paused && !isRevealAnimation(this)) {
               try { syncAnimationRate(this); } catch {}
               try {
                 if (this.playState === 'running') hostPauseAnimation(this);
@@ -2644,7 +2734,7 @@
       const nativeUpdatePlaybackRate = Animation.prototype.updatePlaybackRate;
       const wrappedUpdatePlaybackRate = function (...args) {
         const result = nativeUpdatePlaybackRate.apply(this, args);
-        if (!syncingAnimationRate && (paused || rate !== 1) && this.id !== 'truongpaper-reveal') {
+        if (!syncingAnimationRate && (paused || rate !== 1) && !isRevealAnimation(this)) {
           try { syncAnimationRate(this); } catch {}
         }
         return result;
@@ -2679,7 +2769,7 @@
       if (paused) pauseAnimations();
       if (rate !== 1) {
         for (const a of collectAnimations()) {
-          if (a.id !== 'truongpaper-reveal') syncAnimationRate(a);
+          if (!isRevealAnimation(a)) syncAnimationRate(a);
         }
       }
     };
@@ -2894,7 +2984,7 @@
     try { document.addEventListener?.('DOMContentLoaded', retryInstall, { once: true }); } catch {}
   }
   document.addEventListener('animationstart', () => {
-    if (rate !== 1) for (const a of collectAnimations()) { if (a.id !== 'truongpaper-reveal') syncAnimationRate(a); }
+    if (rate !== 1) for (const a of collectAnimations()) { if (!isRevealAnimation(a)) syncAnimationRate(a); }
   }, true);
   // Wallpapers animate from the frame timestamp, performance.now(), Date.now() (GSAP, most
   // canvas effects) or timers: all of them run at `rate` and freeze while paused. `new
@@ -3114,13 +3204,20 @@
       dateBase = dateBase + (effectiveDate(dateNow) - dateRealBase) * rate;
       dateRealBase = effectiveDate(dateNow);
       rate = next;
-      document.querySelectorAll('video, audio').forEach(syncRate);
-      for (const element of activeMedia) syncRate(element);
+      // Guarded sweeps (round-37, mirroring the pause sweep): a throwing
+      // `querySelectorAll` or element must not abort the animation
+      // rate sync, SMIL stepper, timer re-arm or the style legs below.
+      try {
+        document.querySelectorAll('video, audio').forEach((element) => {
+          try { syncRate(element); } catch {}
+        });
+      } catch {}
+      for (const element of activeMedia) { try { syncRate(element); } catch {} }
       // Detached was-playing parks (see the volume sweep): rate must
       // reach an element still sounding while detached, park kept.
-      for (const element of liveDetachedPlaying()) syncRate(element);
+      for (const element of liveDetachedPlaying()) { try { syncRate(element); } catch {} }
       for (const a of collectAnimations()) {
-        if (a.id !== 'truongpaper-reveal') syncAnimationRate(a);
+        if (!isRevealAnimation(a)) syncAnimationRate(a);
       }
       // SMIL has no rate setter: (re)start the `setCurrentTime` stepper at
       // the new rate (it self-terminates at rate 1 / while paused).
@@ -3170,6 +3267,21 @@
     for (const frameEl of subframeWindows()) {
       try { frameEl.contentWindow?.__truongpaper_set_paused?.(hostToken, next); } catch {}
     }
+  }
+  // Notify the property-listener bridge (the platform preload, installed
+  // after this playback preload in the same init script) of an accepted
+  // host pause/resume so it can deliver
+  // `window.wallpaperPropertyListener.setPaused(next)` (round-37).
+  // Looked up live at call time (the bridge defines it later in the
+  // init script than this file runs) and fully guarded: a missing,
+  // throwing-getter or throwing hook must never break the pause sweep.
+  // Subframes notify their own bridge through their own
+  // `__truongpaper_set_paused` handler above, not through this frame.
+  function notifyHostPausedChanged(next) {
+    try {
+      const notify = window.__truongpaper_host_paused_changed;
+      if (typeof notify === 'function') notify(next);
+    } catch {}
   }
   // Volume + adjustments propagate exactly like pause (above): a subframe
   // keeping its own defaults would keep its own speed/volume/filter while
@@ -3248,19 +3360,29 @@
     if (paused) {
       pausedSincePerf = realPerfNow();
       pausedSinceDate = realDateNow();
+      // WE calls `setPaused(true)` just before freezing the page: notify
+      // the property-listener bridge now (guarded; see
+      // `notifyHostPausedChanged`), before timers/media/animations are
+      // swept below.
+      notifyHostPausedChanged(true);
       freezeTimers();
       // Suspend ALL tracked contexts, not only destination-connected
       // ones (`liveMasterContexts`): an unconnected running context
       // would keep advancing (and sound once connected) through the pause.
       for (const context of liveAllContexts()) {
-        // Contexts without a `suspend` (OfflineAudioContext, tracked via a
-        // node's `context`) are skipped, not fatal: throwing here would
-        // abort suspending the remaining contexts and the media/animation
-        // pause below.
-        if (context.state === 'running' && typeof context.suspend === 'function') {
-          addSuspendedContext(context);
-          callHostSuspend(context).catch(() => {});
-        }
+        // Per-context guard (round-37): a throwing `state`/`suspend`
+        // getter, a throwing `addSuspendedContext`, or a synchronously
+        // throwing host suspend for ONE context must not abort
+        // suspending the remaining contexts or the media/animation
+        // pause below. Contexts without a `suspend`
+        // (OfflineAudioContext, tracked via a node's `context`) are
+        // skipped, not fatal.
+        try {
+          if (context.state === 'running' && typeof context.suspend === 'function') {
+            addSuspendedContext(context);
+            callHostSuspend(context).catch(() => {});
+          }
+        } catch {}
       }
       for (const frame of frames.values()) {
         if (frame.handle !== null) cancelFrame(frame.handle);
@@ -3347,6 +3469,11 @@
       // each timeline's frozen clock, unpause, and re-arm rate-stepping.
       try { resumeSmilAnimations(); } catch {}
       try { unwrapAnimationPauses(); } catch {}
+      // WE calls `setPaused(false)` right after resuming: notify the
+      // property-listener bridge only once the thaw above has replayed
+      // media/animations and unwrapped the traps (guarded; see
+      // `notifyHostPausedChanged`).
+      notifyHostPausedChanged(false);
     }
   });
 })();

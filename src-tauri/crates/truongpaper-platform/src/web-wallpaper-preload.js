@@ -117,6 +117,16 @@
   // is suppressed only when that generation is still current.
   let cachedPropsGeneration = 0;
   let cachedGeneralGeneration = 0;
+  // Host pause state (round-37): WE calls `wallpaperPropertyListener.setPaused`
+  // on pause/resume and once at load when starting paused. The playback
+  // preload owns the actual freeze; it notifies this bridge (see the
+  // `__truongpaper_host_paused_changed` hook below) and this state is what
+  // late-registering / late-attaching listeners are replayed. The
+  // generation bumps on every accepted transition so an initial delivery
+  // can be deduped per pause period (a returning listener is not
+  // re-notified within the same pause, but is notified again on the next).
+  let hostPaused = false;
+  let hostPausedGeneration = 0;
   let propertyListener = undefined;
   // Copy own enumerable keys via defineProperty (never plain assignment /
   // Object.assign): an own `__proto__` key from JSON must stay an own data
@@ -344,7 +354,9 @@
   // buffered-payload generation the delivered delta was dispatched
   // with; setter/watcher replays record the still-current buffer.
   const payloadGeneration = (name) =>
-    name === 'applyUserProperties' ? cachedPropsGeneration : cachedGeneralGeneration;
+    name === 'applyUserProperties' ? cachedPropsGeneration
+    : name === 'setPaused' ? hostPausedGeneration
+    : cachedGeneralGeneration;
   const isZeroKeyPayload = (payload) =>
     !!payload && typeof payload === 'object' && !Array.isArray(payload)
     && payloadOwnKeys(payload).length === 0;
@@ -557,6 +569,33 @@
       while (recorded.length > DELIVERED_SET_LIMIT) recorded.shift();
     } catch (err) { /* best-effort, as above */ }
   };
+  // Per-listener+method "dispatch landed while unresolvable" sequence
+  // (round-37): bumped by `deliverProperties` whenever a payload dispatch
+  // finds no callable method. The watcher pairs it with the buffer
+  // generation: a method restored to the *same* fn after an unresolvable
+  // window (no watcher tick in between, so identity never changed from
+  // `lastSeen`'s point of view) still replays the payload it missed,
+  // because this sequence moved even though the fn identity did not.
+  // WeakMap-keyed like the other delivery records (best-effort).
+  const unresolvedMethodSeqs = new WeakMap();
+  const bumpUnresolvedMethod = (listener, name) => {
+    try {
+      let rec = unresolvedMethodSeqs.get(listener);
+      if (!rec) {
+        rec = {};
+        unresolvedMethodSeqs.set(listener, rec);
+      }
+      rec[name] = (rec[name] || 0) + 1;
+    } catch (err) { /* best-effort */ }
+  };
+  const getUnresolvedMethodSeq = (listener, name) => {
+    try {
+      const rec = unresolvedMethodSeqs.get(listener);
+      return (rec && rec[name]) || 0;
+    } catch (err) {
+      return 0;
+    }
+  };
   // Listeners already instrumented, by object identity. A WeakSet needs no
   // property on the listener, so it also covers frozen/non-extensible
   // listeners whose marker property cannot be defined (those previously
@@ -581,12 +620,24 @@
   // Each watcher registers its own idempotent stop function once its
   // interval exists and unregisters itself when it stops for any reason.
   const listenerWatcherStops = new WeakMap();
+  // Stop function for the per-listener directory watcher (round-37,
+  // `userDirectoryFiles*` methods): registered by `startDirectoryWatcher`
+  // below and flushed by `stopListenerWatchers` on a listener switch,
+  // like the per-method watcher stops above.
+  const directoryWatcherStops = new WeakMap();
+  const stopDirectoryWatcher = (listener) => {
+    try {
+      const stop = directoryWatcherStops.get(listener);
+      if (typeof stop === 'function') stop();
+    } catch (err) { /* best-effort */ }
+  };
   const stopListenerWatchers = (listener) => {
     if (!listener || (typeof listener !== 'object' && typeof listener !== 'function')) return;
+    try { stopDirectoryWatcher(listener); } catch (err) { /* best-effort */ }
     let stops;
     try { stops = listenerWatcherStops.get(listener); } catch (err) { return; }
     if (!stops) return;
-    for (const name of ['applyUserProperties', 'applyGeneralProperties']) {
+    for (const name of ['applyUserProperties', 'applyGeneralProperties', 'setPaused']) {
       const stop = stops[name];
       if (typeof stop === 'function') {
         try { stop(); } catch (err) { /* retiring stale watchers is best-effort */ }
@@ -636,6 +687,15 @@
     }
     if (current) {
       try { instrumentPropertyListener(current); } catch (err) { /* dispatch below still uses the switched reference */ }
+      // A switched-in listener has also missed the current host-pause
+      // state and the directory snapshot (round-37): deliver both
+      // initial-state notifications here (guarded, generation/set
+      // deduped inside) so every sync caller — dispatch, watcher tick,
+      // accessor replay, host-pause transition — starts the new
+      // listener from the same state. The apply* payload replay stays
+      // with the callers (`deliverProperties` consults its switch flag).
+      try { deliverSetPausedValue(current, hostPaused, false); } catch (err) { /* best-effort */ }
+      try { deliverDirectorySnapshotToListener(current); } catch (err) { /* best-effort */ }
     }
     return true;
   };
@@ -696,7 +756,14 @@
         // The read is inside the try: a throwing getter for one method must
         // not break delivery of the other.
         fn = listener[name];
-        if (typeof fn !== 'function') continue;
+        if (typeof fn !== 'function') {
+          // Payload landed while this method is unresolvable (round-37):
+          // mark it so the watcher replays to the same fn if it is
+          // restored before the next tick (identity unchanged, dirty
+          // sequence changed — see `getUnresolvedMethodSeq`).
+          try { bumpUnresolvedMethod(listener, name); } catch (err) { /* best-effort */ }
+          continue;
+        }
         // A fallback wrapper forwards to its resolved method: consult and
         // record deliveries under that unwrapped fn (watcher/setter
         // replays resolve to it), not under the wrapper identity.
@@ -764,6 +831,13 @@
         // Only a function that actually existed (and was called) earns a
         // watcher record: a getter that threw before yielding any fn must
         // not mark this payload as attempted for the method.
+        if (typeof fn !== 'function') {
+          // The getter threw before yielding a fn: this dispatch landed
+          // while unresolvable, so dirty-mark it like the non-function
+          // branch above (round-37) — a later restore of the same fn
+          // must still replay the missed payload.
+          try { bumpUnresolvedMethod(listener, name); } catch (err) { /* best-effort */ }
+        }
         if (typeof fn === 'function') {
           const recordFn = typeof effectiveFn === 'function' ? effectiveFn : fn;
           recordDelivery(listener, name, recordFn, payload);
@@ -821,7 +895,11 @@
   const findPrototypeGetter = (listener, name) => {
     try {
       let proto = Object.getPrototypeOf(listener);
-      while (proto) {
+      // Capped walk (round-37): a Proxy `getPrototypeOf` trap can hand
+      // back a fresh object forever; an unbounded walk would hang the
+      // page (and every dispatch resolving through it) instead of
+      // simply reporting "no getter found".
+      for (let hops = 0; proto && hops < 32; hops++) {
         const desc = Object.getOwnPropertyDescriptor(proto, name);
         if (desc) return typeof desc.get === 'function' ? desc.get : undefined;
         proto = Object.getPrototypeOf(proto);
@@ -905,7 +983,9 @@
       if (!ownDesc.get) return undefined;
     }
     let proto = Object.getPrototypeOf(listener);
-    while (proto) {
+    // Capped walk (round-37): see `findPrototypeGetter` — a hostile
+    // Proxy prototype chain must terminate as "unresolvable", not hang.
+    for (let hops = 0; proto && hops < 32; hops++) {
       const desc = Object.getOwnPropertyDescriptor(proto, name);
       if (desc) {
         if ('value' in desc) return unwrapFallbackWrapper(desc.value);
@@ -928,7 +1008,8 @@
   const findPrototypeSetter = (listener, name) => {
     try {
       let proto = Object.getPrototypeOf(listener);
-      while (proto) {
+      // Capped walk (round-37): see `findPrototypeGetter`.
+      for (let hops = 0; proto && hops < 32; hops++) {
         const desc = Object.getOwnPropertyDescriptor(proto, name);
         if (desc) return typeof desc.set === 'function' ? desc.set : undefined;
         proto = Object.getPrototypeOf(proto);
@@ -953,6 +1034,406 @@
     const unwrapped = unwrapFallbackWrapper(fn);
     return typeof unwrapped === 'function' ? unwrapped : fn;
   };
+  // --- Host-pause (`setPaused`) delivery (round-37) ---------------------
+  // WE calls `wallpaperPropertyListener.setPaused(isPaused)` on host
+  // pause/resume and once after load when starting paused. The playback
+  // preload owns the freeze and notifies this bridge through the
+  // `__truongpaper_host_paused_changed` hook installed below (called
+  // after the playback handler accepts a toggle, plus — when this
+  // preload runs without the playback preload — through a fallback
+  // `__truongpaper_set_paused` installed only if the playback one is
+  // absent). `setPaused` is instrumented like `apply*` (accessor +
+  // watcher, see `instrumentPropertyListener`), so a late-attached or
+  // replaced method replays the current paused state to the new fn.
+  const resolveSetPausedFn = (listener) => {
+    try {
+      const boxes = listenerMethodOwn.get(listener);
+      const own = boxes && boxes.setPaused;
+      if (own) {
+        try {
+          const resolved = resolveListenerMethod(listener, 'setPaused', own);
+          return typeof resolved === 'function' ? resolved : undefined;
+        } catch (err) { return undefined; }
+      }
+    } catch (err) { /* fall through to the plain read */ }
+    try {
+      const fn = listener.setPaused;
+      return typeof fn === 'function' ? unwrapFallbackWrapper(fn) : undefined;
+    } catch (err) { return undefined; }
+  };
+  // Deliver `value` to `listener.setPaused` (if any), deduped per pause
+  // generation: a delivery already recorded for this fn at the current
+  // `hostPausedGeneration` (by the sync/setter initial delivery or the
+  // transition delivery, whichever ran first) is not repeated, while
+  // the next pause period (generation bumped) delivers again. With
+  // `force` false this is the initial-state delivery and is suppressed
+  // entirely while unpaused (WE never calls `setPaused(false)` at
+  // load). Guarded throughout: a throwing method/getter is recorded as
+  // attempted and logged, never escaping into the host pause path.
+  const deliverSetPausedValue = (listener, value, force) => {
+    if (!listener || (typeof listener !== 'object' && typeof listener !== 'function')) return false;
+    if (!value && !force) return false;
+    let fn;
+    try { fn = resolveSetPausedFn(listener); } catch (err) { return false; }
+    if (typeof fn !== 'function') return false;
+    let effectiveFn = fn;
+    try { effectiveFn = effectiveListenerFn(listener, 'setPaused', fn); } catch (err) { effectiveFn = fn; }
+    try {
+      const entries = deliveredEntries(listener, 'setPaused', effectiveFn);
+      if (entries && entries.some((e) => e && e.payload === value && e.gen === hostPausedGeneration)) return false;
+      // Fresh-per-access getter: the per-fn record above can never match
+      // (a new bound fn every resolve), so also consult the fn-agnostic
+      // watcher record — suppressing only when a re-resolve proves this
+      // access really is a fresh identity (a stable replacement fn
+      // must still receive this pause period's state).
+      const rec = watcherReplayed.get(listener);
+      const recorded = rec && rec.setPaused;
+      if (Array.isArray(recorded) && recorded.some((e) =>
+        e && e.payload === value && e.gen === hostPausedGeneration)) {
+        let freshPerAccess = false;
+        try { freshPerAccess = resolveSetPausedFn(listener) !== fn; } catch (err) { freshPerAccess = false; }
+        if (freshPerAccess) return false;
+      }
+    } catch (err) { /* dedupe is best-effort */ }
+    try { recordDelivery(listener, 'setPaused', effectiveFn, value); } catch (err) { /* best-effort */ }
+    try { recordWatcherReplay(listener, 'setPaused', value); } catch (err) { /* best-effort */ }
+    try {
+      fn.call(listener, value);
+    } catch (err) {
+      try { recordDelivery(listener, 'setPaused', effectiveFn, value); } catch (e) { /* best-effort */ }
+      try { recordWatcherReplay(listener, 'setPaused', value); } catch (e) { /* best-effort */ }
+      try { console.error('[TruongPaper WebBridge] setPaused error:', err); } catch (e) { /* best-effort */ }
+    }
+    return true;
+  };
+  // Host pause/resume transition entry (playback hook + standalone
+  // fallback below): update the tracked state (bumping the generation
+  // only on a real change), sync a page-redefined listener first
+  // (switch + instrument + its own initial deliveries run inside the
+  // sync; replay the buffered apply* payloads to it here), then deliver
+  // the new state to the current listener. Repeated calls with the
+  // same value are deduped by the per-generation record inside
+  // `deliverSetPausedValue`.
+  const handleHostPausedTransition = (next) => {
+    const value = !!next;
+    if (value !== hostPaused) {
+      hostPaused = value;
+      hostPausedGeneration += 1;
+    }
+    let switched = false;
+    try { switched = syncPropertyListenerFromWindow(); } catch (err) { switched = false; }
+    if (switched) {
+      try { deliverProperties(cachedProps, cachedGeneral, true); } catch (err) { /* best-effort */ }
+    }
+    const listener = propertyListener;
+    if (!listener) return;
+    try { deliverSetPausedValue(listener, value, true); } catch (err) { /* guarded inside; belt-and-braces */ }
+  };
+  try {
+    Object.defineProperty(window, '__truongpaper_host_paused_changed', {
+      configurable: false, writable: false, enumerable: false,
+      value: handleHostPausedTransition,
+    });
+  } catch (err) {
+    try { window.__truongpaper_host_paused_changed = handleHostPausedTransition; } catch (e) { /* best-effort */ }
+  }
+  try {
+    let existingPausedControl;
+    try { existingPausedControl = window.__truongpaper_set_paused; } catch (err) { existingPausedControl = undefined; }
+    if (typeof existingPausedControl !== 'function') {
+      // Standalone preload (no playback preload installed its token-gated
+      // control): accept `(paused)` or `(token, paused)` — the last
+      // boolean argument wins, mirroring the host call shape.
+      Object.defineProperty(window, '__truongpaper_set_paused', {
+        configurable: true, writable: true, enumerable: false,
+        value: function (...args) {
+          let value;
+          for (let i = args.length - 1; i >= 0; i--) {
+            if (typeof args[i] === 'boolean') { value = args[i]; break; }
+          }
+          if (value === undefined) value = args[0];
+          handleHostPausedTransition(value);
+        },
+      });
+    }
+  } catch (err) { /* best-effort: the playback hook above is the primary path */ }
+  // --- Directory-files (`userDirectoryFiles*`) delivery (round-37) -----
+  // For `fetchall` directory properties WE calls
+  // `userDirectoryFilesAddedOrChanged(propertyName, changedFiles)` /
+  // `userDirectoryFilesRemoved(propertyName, removedFiles)` with file
+  // lists. There is no filesystem watcher on our side: the host serves
+  // a snapshot (`window.__truongpaper_files_by_prop`, rebuilt on load
+  // and on directory-property changes by the Rust bridge). This bridge
+  // hooks that snapshot — an accessor on the window property whose
+  // setter reconciles the new snapshot — and reconciles the same
+  // snapshot to a listener on registration/switch, on directory-method
+  // appearance (watcher below), and on random-file requests, so every
+  // path that can observe a new snapshot delivers the diff exactly
+  // once per listener (tracked per listener+property as a Set of the
+  // files that listener has been told about).
+  let directorySnapshotMap = new Map();
+  let lastDirectorySource = undefined;
+  let hasDirectorySource = false;
+  const directoryDelivered = new WeakMap();
+  // Last `userDirectoryFilesAddedOrChanged` fn reconciled per listener:
+  // an appearance/replacement since the last reconcile forgets that
+  // listener's delivered set (the new fn's list starts empty and must
+  // receive the full snapshot), while the same fn returning after an
+  // interlude reconciles differentially against its retained set.
+  const directoryAddedFnByListener = new WeakMap();
+  const directoryMapFromSource = (source) => {
+    const map = new Map();
+    if (!source || typeof source !== 'object') return map;
+    let keys;
+    try { keys = Object.getOwnPropertyNames(source); } catch (err) { return map; }
+    for (const key of keys) {
+      try {
+        const desc = Object.getOwnPropertyDescriptor(source, key);
+        let value;
+        if (desc && 'value' in desc) value = desc.value;
+        else if (desc && desc.get) {
+          try { value = source[key]; } catch (err) { continue; }
+        } else continue;
+        if (Array.isArray(value)) map.set(key, value.slice());
+      } catch (err) { /* per-property best-effort: skip this entry */ }
+    }
+    // A literal-arrived `__proto__` entry sets the prototype instead of
+    // creating an own key (see the random-file snapshot read below).
+    if (!map.has('__proto__')) {
+      try {
+        const proto = Object.getPrototypeOf(source);
+        if (Array.isArray(proto)) map.set('__proto__', proto.slice());
+      } catch (err) { /* best-effort */ }
+    }
+    return map;
+  };
+  const readFilesByPropSource = () => {
+    try { return window.__truongpaper_files_by_prop; } catch (err) { return undefined; }
+  };
+  const snapshotFromLiveDirectorySource = () => {
+    const source = readFilesByPropSource();
+    const map = directoryMapFromSource(source);
+    lastDirectorySource = source;
+    hasDirectorySource = true;
+    directorySnapshotMap = map;
+    return map;
+  };
+  const deliverDirectorySnapshotToListener = (listener) => {
+    if (!listener || (typeof listener !== 'object' && typeof listener !== 'function')) return;
+    let snapshot;
+    try { snapshot = snapshotFromLiveDirectorySource(); } catch (err) { return; }
+    let delivered;
+    try {
+      delivered = directoryDelivered.get(listener);
+      if (!delivered) {
+        delivered = new Map();
+        directoryDelivered.set(listener, delivered);
+      }
+    } catch (err) { return; }
+    // Added-handler identity check (see `directoryAddedFnByListener`):
+    // a stable fn that appeared or replaced the previously reconciled
+    // one forgets the delivered set below; a fresh-per-access getter
+    // (re-resolve differs) never resets — its set alone dedupes.
+    try {
+      let addedFnNow;
+      try {
+        const fn = listener.userDirectoryFilesAddedOrChanged;
+        addedFnNow = typeof fn === 'function' ? fn : undefined;
+      } catch (err) { addedFnNow = undefined; }
+      if (typeof addedFnNow === 'function') {
+        let freshPerAccess = false;
+        try {
+          const again = listener.userDirectoryFilesAddedOrChanged;
+          freshPerAccess = again !== addedFnNow;
+        } catch (err) { freshPerAccess = false; }
+        if (!freshPerAccess) {
+          const recorded = directoryAddedFnByListener.get(listener);
+          if (!recorded || recorded.fn !== addedFnNow) delivered.clear();
+          directoryAddedFnByListener.set(listener, { fn: addedFnNow });
+        }
+      } else {
+        directoryAddedFnByListener.set(listener, { fn: undefined });
+      }
+    } catch (err) { /* best-effort */ }
+    const deliverFiles = (name, propertyName, files) => {
+      if (!files.length) return false;
+      let fn;
+      try { fn = listener[name]; } catch (err) { return false; }
+      if (typeof fn !== 'function') return false;
+      let set = delivered.get(propertyName);
+      if (!set) {
+        set = new Set();
+        delivered.set(propertyName, set);
+      }
+      // Record before invoking (like the apply* paths): a reentrant
+      // snapshot assignment / registration during the callback must
+      // not re-deliver the same diff.
+      if (name === 'userDirectoryFilesAddedOrChanged') {
+        for (const file of files) set.add(file);
+      } else {
+        for (const file of files) set.delete(file);
+      }
+      try {
+        fn.call(listener, propertyName, files.slice());
+      } catch (err) {
+        try { console.error('[TruongPaper WebBridge] ' + name + ' error:', err); } catch (e) { /* best-effort */ }
+      }
+      return true;
+    };
+    for (const [propertyName, files] of snapshot) {
+      let set = delivered.get(propertyName);
+      if (!set) {
+        set = new Set();
+        delivered.set(propertyName, set);
+      }
+      const snapshotSet = new Set(files);
+      const removed = [];
+      for (const file of [...set]) {
+        if (!snapshotSet.has(file)) removed.push(file);
+      }
+      if (removed.length) deliverFiles('userDirectoryFilesRemoved', propertyName, removed);
+      const added = [];
+      const seenLocal = new Set();
+      for (const file of files) {
+        if (!set.has(file) && !seenLocal.has(file)) {
+          seenLocal.add(file);
+          added.push(file);
+        }
+      }
+      if (added.length && !deliverFiles('userDirectoryFilesAddedOrChanged', propertyName, added)) {
+        // No Added handler (or it could not be read): still track the
+        // files as known for this listener, so a later snapshot
+        // removal reconciles to its Removed handler (WE reports
+        // removals for the directory's files, not only for files this
+        // listener was previously Added-notified about). A handler
+        // appearing later resets the set in the identity check above
+        // and receives the full snapshot then.
+        for (const file of added) set.add(file);
+      }
+      if (!set.size) delivered.delete(propertyName);
+    }
+    // Properties gone from the snapshot entirely: everything the
+    // listener was told about for them has been removed.
+    for (const propertyName of [...delivered.keys()]) {
+      if (snapshot.has(propertyName)) continue;
+      const set = delivered.get(propertyName);
+      if (set && set.size) deliverFiles('userDirectoryFilesRemoved', propertyName, [...set]);
+      if (!set || !set.size) delivered.delete(propertyName);
+    }
+  };
+  const handleDirectorySnapshotAssignment = (value) => {
+    try {
+      directorySnapshotMap = directoryMapFromSource(value);
+      lastDirectorySource = value;
+      hasDirectorySource = true;
+    } catch (err) { /* reconcile below recomputes from the live read */ }
+    let switched = false;
+    try { switched = syncPropertyListenerFromWindow(); } catch (err) { switched = false; }
+    if (switched) {
+      try { deliverProperties(cachedProps, cachedGeneral, true); } catch (err) { /* best-effort */ }
+    }
+    try {
+      if (propertyListener) deliverDirectorySnapshotToListener(propertyListener);
+    } catch (err) { /* best-effort */ }
+  };
+  // One watcher per listener for the two directory methods (mirrors the
+  // apply* watcher): a method appearing/replaced after registration —
+  // by plain assignment, prototype change, or fallback overwrite —
+  // reconciles the current snapshot to the new fn; a snapshot source
+  // identity change bypassing the accessor below (data-property
+  // redefinition) is picked up here too. Syncs the window listener at
+  // each tick like the apply* watcher (round-37, item 1).
+  const startDirectoryWatcher = (listener) => {
+    if (!listener || (typeof listener !== 'object' && typeof listener !== 'function')) return;
+    try { if (directoryWatcherStops.has(listener)) return; } catch (err) { /* fall through */ }
+    const resolveDirectoryFn = (name) => {
+      try {
+        const fn = listener[name];
+        return typeof fn === 'function' ? fn : undefined;
+      } catch (err) { return undefined; }
+    };
+    let lastAdded;
+    let lastRemoved;
+    try { lastAdded = resolveDirectoryFn('userDirectoryFilesAddedOrChanged'); } catch (err) { lastAdded = undefined; }
+    try { lastRemoved = resolveDirectoryFn('userDirectoryFilesRemoved'); } catch (err) { lastRemoved = undefined; }
+    let lastSource;
+    let hasLastSource = false;
+    try { lastSource = readFilesByPropSource(); hasLastSource = true; } catch (err) { hasLastSource = false; }
+    let stopped = false;
+    let timer;
+    const stop = () => {
+      if (stopped) return;
+      stopped = true;
+      try { if (timer !== undefined) clearInterval(timer); } catch (err) { /* best-effort */ }
+      try {
+        if (directoryWatcherStops.get(listener) === stop) directoryWatcherStops.delete(listener);
+      } catch (err) { /* best-effort */ }
+    };
+    try { directoryWatcherStops.set(listener, stop); } catch (err) { /* best-effort */ }
+    try {
+      timer = setInterval(() => {
+        try {
+          if (stopped) return;
+          let switched = false;
+          try { switched = syncPropertyListenerFromWindow(); } catch (err) { switched = false; }
+          if (switched) {
+            try { deliverProperties(cachedProps, cachedGeneral, true); } catch (err) { /* best-effort */ }
+          }
+          if (propertyListener !== listener) {
+            stop();
+            return;
+          }
+          const currentAdded = resolveDirectoryFn('userDirectoryFilesAddedOrChanged');
+          const currentRemoved = resolveDirectoryFn('userDirectoryFilesRemoved');
+          let source;
+          let sourceReadable = true;
+          try { source = readFilesByPropSource(); } catch (err) { sourceReadable = false; }
+          const sourceChanged = sourceReadable && (!hasLastSource || source !== lastSource);
+          const addedChanged = currentAdded !== lastAdded;
+          const removedChanged = currentRemoved !== lastRemoved;
+          if (sourceChanged) {
+            lastSource = source;
+            hasLastSource = true;
+          }
+          if (!addedChanged && !removedChanged && !sourceChanged) return;
+          lastAdded = currentAdded;
+          lastRemoved = currentRemoved;
+          // The reconcile itself forgets the delivered set when the
+          // Added handler appeared/was replaced since its last run
+          // (see `directoryAddedFnByListener`), so a changed fn here
+          // replays the full snapshot to the new handler.
+          deliverDirectorySnapshotToListener(listener);
+        } catch (err) { /* the watcher must never break the page */ }
+      }, 50);
+    } catch (err) {
+      stop();
+    }
+  };
+  // Accessor over the host-served snapshot so plain assignments
+  // (`window.__truongpaper_files_by_prop = {...}` from the Rust bridge,
+  // on load and on directory-property changes) reconcile to the
+  // listener immediately. A pre-existing value is captured as the
+  // backing store; a page redefinition (configurable) bypasses the
+  // setter but is still picked up on registration/requests/watcher
+  // ticks through the live reads above.
+  let filesByPropBacking = undefined;
+  try { filesByPropBacking = window.__truongpaper_files_by_prop; } catch (err) { filesByPropBacking = undefined; }
+  try {
+    directorySnapshotMap = directoryMapFromSource(filesByPropBacking);
+    lastDirectorySource = filesByPropBacking;
+    hasDirectorySource = true;
+  } catch (err) { /* best-effort */ }
+  try {
+    Object.defineProperty(window, '__truongpaper_files_by_prop', {
+      configurable: true,
+      enumerable: true,
+      get() { return filesByPropBacking; },
+      set(value) {
+        filesByPropBacking = value;
+        handleDirectorySnapshotAssignment(value);
+      },
+    });
+  } catch (err) { /* live reads still serve the random-file helper */ }
   // Polls the *resolved* identity of one listener method. This covers the
   // two late-appearance paths no assignment-time hook can see: a method
   // appearing on the prototype after the listener was assigned (instance
@@ -986,6 +1467,15 @@
     } catch (err) {
       lastSeen = undefined;
     }
+    // Buffer generation + unresolvable-dispatch sequence at `lastSeen`
+    // (round-37): a tick whose resolved identity is unchanged still
+    // replays when either moved — a payload dispatched while the
+    // method was unresolvable and then restored to the same fn (with
+    // no tick in between to observe the gap) must not be lost to the
+    // identity early-return below. The delivered-record checks below
+    // still suppress payloads this fn already received.
+    let lastSeenGeneration = payloadGeneration(name);
+    let lastSeenUnresolvedSeq = getUnresolvedMethodSeq(listener, name);
     let stopped = false;
     const releaseWatcher = (clearInstrumented) => {
       try {
@@ -1036,6 +1526,19 @@
       timer = setInterval(() => {
         try {
           if (stopped) return;
+          // Sync a page-redefined `wallpaperPropertyListener` at the
+          // tick (round-37): the dispatch path already does this, but a
+          // redefinition with no following dispatch would otherwise
+          // leave this watcher polling the stale listener forever (and
+          // the new listener uninstrumented). On a switch the sync
+          // instruments the new listener and delivers its initial
+          // setPaused/directory state; replay the buffered apply*
+          // payloads here too, then retire this watcher below.
+          let switchedAtTick = false;
+          try { switchedAtTick = syncPropertyListenerFromWindow(); } catch (err) { switchedAtTick = false; }
+          if (switchedAtTick) {
+            try { deliverProperties(cachedProps, cachedGeneral, true); } catch (err) { /* best-effort */ }
+          }
           if (propertyListener !== listener) {
             stopWatcher();
             return;
@@ -1047,10 +1550,18 @@
           // (its setter/sync replay ran during the getter). Invoking the
           // now-stale listener with the same payload would duplicate it.
           if (propertyListener !== listener) return;
-          if (current === lastSeen) return;
+          const bufferGeneration = payloadGeneration(name);
+          const unresolvedSeq = getUnresolvedMethodSeq(listener, name);
+          const dirtySinceResolve =
+            bufferGeneration !== lastSeenGeneration || unresolvedSeq !== lastSeenUnresolvedSeq;
+          if (current === lastSeen && !dirtySinceResolve) return;
           lastSeen = current;
+          lastSeenGeneration = bufferGeneration;
+          lastSeenUnresolvedSeq = unresolvedSeq;
           if (typeof current !== 'function') return;
-          const payload = name === 'applyUserProperties' ? cachedProps : cachedGeneral;
+          const payload = name === 'applyUserProperties' ? cachedProps
+            : name === 'setPaused' ? (hostPaused ? true : null)
+            : cachedGeneral;
           if (!payload) return;
           if (deliveredMatches(listener, name, current, payload)) return;
           // A getter returning a fresh bound function per access resolves
@@ -1135,10 +1646,13 @@
         const rec = listenerWatcherCounts.get(listener);
         allWatchersLive = !!(
           rec && rec.live
-          && rec.live.applyUserProperties && rec.live.applyGeneralProperties
+          && rec.live.applyUserProperties && rec.live.applyGeneralProperties && rec.live.setPaused
         );
       } catch (err) { /* best-effort liveness check */ }
-      if (allWatchersLive) return;
+      if (allWatchersLive) {
+        try { startDirectoryWatcher(listener); } catch (err) { /* best-effort */ }
+        return;
+      }
     } else {
       try { instrumentedListeners.add(listener); } catch (err) { /* WeakSet is best-effort for exotic objects; fall through */ }
     }
@@ -1154,7 +1668,8 @@
       // methods can still be wrapped by assignment). Assignment-time replay
       // in the setter of `wallpaperPropertyListener` still applies regardless.
     }
-    for (const name of ['applyUserProperties', 'applyGeneralProperties']) {
+    try { startDirectoryWatcher(listener); } catch (err) { /* best-effort */ }
+    for (const name of ['applyUserProperties', 'applyGeneralProperties', 'setPaused']) {
       // A sibling watcher for this method is still live (re-instrumentation
       // after the other method's watcher stopped): leave its accessor/
       // wrapper and watcher exactly as they are — reinstalling either
@@ -1289,6 +1804,18 @@
         let targetFn = fn;
         let effectiveFn = fn;
         try {
+          // Sync a page-redefined `wallpaperPropertyListener` at the
+          // replay entry (round-37): if the window value was redefined
+          // without our setter running, switch + instrument the new
+          // listener (its initial setPaused/directory deliveries run
+          // inside the sync) and replay the buffered apply* payloads
+          // to it here — `deliverProperties` consults the switch and
+          // is deduped against what the sync already delivered.
+          let switchedAtReplay = false;
+          try { switchedAtReplay = syncPropertyListenerFromWindow(); } catch (err) { switchedAtReplay = false; }
+          if (switchedAtReplay) {
+            try { deliverProperties(cachedProps, cachedGeneral, true); } catch (err) { /* best-effort */ }
+          }
           // Only the *active* listener replays: an instrumented listener
           // that has been replaced keeps its setter, and a late assignment
           // on it must not receive payloads meant for the current listener.
@@ -1298,10 +1825,19 @@
           // Consult the delivered set first: re-attaching (or re-assigning)
           // a method that already received this exact buffered payload via
           // dispatch/the watcher must not deliver it a second time.
-          payload =
-            name === 'applyUserProperties' ? cachedProps :
-            name === 'applyGeneralProperties' ? cachedGeneral : null;
-          if (!payload) return;
+          if (name === 'setPaused') {
+            // Initial-state replay only while paused (WE never calls
+            // `setPaused(false)` at load/attach): a late-attached
+            // setPaused receives the current `true`; transitions are
+            // delivered by `handleHostPausedTransition`.
+            if (!hostPaused) return;
+            payload = true;
+          } else {
+            payload =
+              name === 'applyUserProperties' ? cachedProps :
+              name === 'applyGeneralProperties' ? cachedGeneral : null;
+            if (!payload) return;
+          }
           // If a foreign setter (own pair, or a prototype getter/setter
           // pair) stored a wrapped/bound fn readable via its getter, replay
           // to that getter result (see resolveListenerMethod box
@@ -1576,6 +2112,13 @@
         // so re-assigning a listener that already received the buffered
         // payloads does not deliver them again.
         deliverProperties(cachedProps, cachedGeneral, true);
+        // Initial host-pause + directory snapshot for the newly
+        // registered listener (round-37), guarded against a callback
+        // above having already replaced it.
+        if (propertyListener === listener) {
+          try { deliverSetPausedValue(listener, hostPaused, false); } catch (err) { /* best-effort */ }
+          try { deliverDirectorySnapshotToListener(listener); } catch (err) { /* best-effort */ }
+        }
       }
     },
   });
@@ -1633,6 +2176,12 @@
   // served once before any repeats, and a reshuffle avoids an immediate
   // repeat of the previous pick when the list has more than one file.
   const randomBags = new Map();
+  // Bounded bag cache (round-37): a strong Map keyed by property name
+  // grew without limit as pages requested files for ever-new names.
+  // Cap it like the other caches here; eviction is oldest-first by
+  // insertion order, with use refreshing an entry to the recent end —
+  // evicting only loses the no-repeat shuffle memory for that property.
+  const RANDOM_BAG_LIMIT = 64;
   const sameFileList = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
   const pickFromBag = (propertyName, items) => {
     let state = randomBags.get(propertyName);
@@ -1646,6 +2195,18 @@
         lastPick: state ? state.lastPick : undefined,
         hasLastPick: state ? state.hasLastPick : false,
       };
+      // delete+set refreshes insertion order for a replaced entry, then
+      // evict oldest-first past the cap (round-37).
+      randomBags.delete(propertyName);
+      randomBags.set(propertyName, state);
+      while (randomBags.size > RANDOM_BAG_LIMIT) {
+        const first = randomBags.keys().next();
+        if (!first || first.done) break;
+        randomBags.delete(first.value);
+      }
+    } else {
+      // LRU touch: a bag in active use must not be the eviction victim.
+      randomBags.delete(propertyName);
       randomBags.set(propertyName, state);
     }
     if (state.bag.length === 0) {
@@ -1678,49 +2239,82 @@
       try {
         callback(propertyName, value);
       } catch (err) {
-        console.error('[TruongPaper WebBridge] Random file callback error:', err);
+        try { console.error('[TruongPaper WebBridge] Random file callback error:', err); } catch (e) { /* guarded: answering must not throw */ }
       }
     };
     // queueMicrotask where available (real webviews); some embeddings
     // (fresh vm contexts) lack the global, where a resolved promise is
     // the same microtask turn. Either way the callback never runs
-    // synchronously inside the request call.
-    if (typeof queueMicrotask === 'function') queueMicrotask(invoke);
-    else Promise.resolve().then(invoke);
+    // synchronously inside the request call — unless scheduling itself
+    // throws (round-37), in which case invoke directly rather than
+    // leaving the requester unanswered.
+    try {
+      if (typeof queueMicrotask === 'function') {
+        queueMicrotask(invoke);
+        return;
+      }
+    } catch (err) { /* fall through to the promise leg */ }
+    try {
+      Promise.resolve().then(invoke);
+    } catch (err) {
+      invoke();
+    }
   };
   window.wallpaperRequestRandomFileForProperty = function (propertyName, callback) {
-    // Own-property lookup only, through a Map: inherited members
-    // (`constructor`, `hasOwnProperty`, ...) are not file lists and must
-    // miss ('' below), and a Map (like an `Object.create(null)` map)
-    // treats `__proto__` as an ordinary key instead of the prototype
-    // accessor a plain-object read would hit. The Rust snapshot is an
-    // object literal, where a `__proto__` entry instead *sets the
-    // prototype* to its array value and creates no own property — recover
-    // that entry from an array prototype when no own one exists.
-    const filesByProp = window.__truongpaper_files_by_prop;
-    let list;
-    if (filesByProp && typeof filesByProp === 'object') {
-      try {
-        const byProp = new Map();
-        for (const key of Object.getOwnPropertyNames(filesByProp)) {
-          const desc = Object.getOwnPropertyDescriptor(filesByProp, key);
-          if (desc && 'value' in desc) byProp.set(key, desc.value);
-        }
-        if (!byProp.has('__proto__')) {
-          const proto = Object.getPrototypeOf(filesByProp);
-          if (Array.isArray(proto)) byProp.set('__proto__', proto);
-        }
-        list = byProp.get(propertyName);
-      } catch (err) { list = undefined; }
-    }
     if (typeof callback !== 'function') return;
-    if (list && list.length > 0) {
-      const items = [];
-      for (let i = 0; i < list.length; i++) items.push(list[i]);
-      deliverRandomFile(propertyName, callback, pickFromBag(propertyName, items));
-    } else {
-      console.warn('[TruongPaper WebBridge] No files known for property:', propertyName);
-      deliverRandomFile(propertyName, callback, '');
+    // Whole-handler guard (round-37): the snapshot read, per-element
+    // reads, the bag pick and even `console.warn` can all throw on an
+    // exotic page (throwing snapshot getter, throwing array-element
+    // getters, a replaced console) — none of that may leave the
+    // requester unanswered. Any failure answers '' exactly once.
+    let answered = false;
+    const answer = (value) => {
+      if (answered) return;
+      answered = true;
+      deliverRandomFile(propertyName, callback, value);
+    };
+    try {
+      // Reconcile the directory snapshot on requests too (round-37,
+      // item 3): a snapshot that bypassed the accessor setter, or a
+      // directory method attached since registration, is delivered
+      // here before answering. Guarded separately so a reconcile
+      // failure never costs the random pick below.
+      try {
+        let switched = false;
+        try { switched = syncPropertyListenerFromWindow(); } catch (err) { switched = false; }
+        if (switched) {
+          try { deliverProperties(cachedProps, cachedGeneral, true); } catch (err) { /* best-effort */ }
+        }
+        if (propertyListener) deliverDirectorySnapshotToListener(propertyListener);
+      } catch (err) { /* best-effort */ }
+      // Own-property lookup only, through a Map: inherited members
+      // (`constructor`, `hasOwnProperty`, ...) are not file lists and must
+      // miss ('' below), and a Map (like an `Object.create(null)` map)
+      // treats `__proto__` as an ordinary key instead of the prototype
+      // accessor a plain-object read would hit. The Rust snapshot is an
+      // object literal, where a `__proto__` entry instead *sets the
+      // prototype* to its array value and creates no own property —
+      // `directoryMapFromSource` recovers that entry from an array
+      // prototype when no own one exists.
+      const filesByProp = window.__truongpaper_files_by_prop;
+      const byProp = directoryMapFromSource(filesByProp);
+      try {
+        directorySnapshotMap = byProp;
+        lastDirectorySource = filesByProp;
+        hasDirectorySource = true;
+      } catch (err) { /* baseline tracking is best-effort */ }
+      const list = byProp.get(propertyName);
+      if (list && list.length > 0) {
+        const items = [];
+        for (let i = 0; i < list.length; i++) items.push(list[i]);
+        answer(pickFromBag(propertyName, items));
+      } else {
+        try { console.warn('[TruongPaper WebBridge] No files known for property:', propertyName); } catch (err) { /* guarded */ }
+        answer('');
+      }
+    } catch (err) {
+      try { console.warn('[TruongPaper WebBridge] Random file request failed:', err); } catch (e) { /* guarded */ }
+      try { answer(''); } catch (e) { /* guarded: nothing left to answer with */ }
     }
   };
 })();

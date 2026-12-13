@@ -153,8 +153,15 @@ function page(opts: { nullRootAtLoad?: boolean; reducedMotion?: boolean; compute
   // and the throw-path pins assert `disabled` was restored afterwards.
   const disabledDuringReads: boolean[] = [];
   const displayDuringReads: string[] = [];
-  const getComputedStyle = vi.fn((_el: unknown) => {
+  const getComputedStyle = vi.fn((el: unknown) => {
     if (opts.computedOpacityThrows) throw new Error('getComputedStyle unavailable');
+    // Round-37 #23: ELEMENT-AWARE fake — only the ROOT (documentElement)
+    // carries the custom/covered opacity. A read on any OTHER element
+    // (the cover <style>, a child) returns the default opacity '1',
+    // exactly like the real cascade: the previous any-element fake
+    // returned the cover-adjusted root value for every element, so a
+    // stage reading the WRONG element (e.g. the cover) could still pass.
+    if (el !== root) return { opacity: '1' };
     // Internal sheet level (never the JS getter, which may throw): this
     // is the state the real cascade would see during the read.
     disabledDuringReads.push(disabledLevel);
@@ -460,17 +467,26 @@ it("round-25: reveal fade animates from 0 to the root's computed opacity with th
   p.cover.style.display = 'none';
   expect(p.getComputedStyle(p.root)).toEqual({ opacity: '0' });
   p.cover.style.display = '';
+  // Round-37 #23: NON-ROOT reads default (element-aware fake) — the cover
+  // element itself never computes to the root's custom/covered opacity.
+  expect(p.getComputedStyle(p.cover)).toEqual({ opacity: '1' });
   // Round-30 #19: isolate the reveal's OWN live read — it must run with
   // the sheet disabled (the load-bearing neutralization for a real
   // <style>; display:none alone leaves the !important rule live).
+  // Round-37 #23: clear the mock's call history too — the test's OWN
+  // direct reads above would otherwise satisfy the called-with pin below
+  // even if reveal never read computed style at all (self-pollution).
   p.disabledDuringReads.length = 0;
   p.displayDuringReads.length = 0;
+  p.getComputedStyle.mockClear();
   p.reveal();
   expect(p.disabledDuringReads).toEqual([true]);
   expect(p.displayDuringReads).toEqual(['none']);
   // After a successful reveal the sheet is restored to its prior
   // (enabled) state before the cover node is removed.
   expect(p.cover.disabled).toBe(false);
+  // Exactly ONE read since the clear — reveal's own live root read.
+  expect(p.getComputedStyle).toHaveBeenCalledTimes(1);
   expect(p.getComputedStyle).toHaveBeenCalledWith(p.root);
   expect(p.matchMedia).toHaveBeenCalledWith('(prefers-reduced-motion: reduce)');
   expect(p.root.animate).toHaveBeenCalledTimes(1);

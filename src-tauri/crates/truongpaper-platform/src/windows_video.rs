@@ -773,6 +773,29 @@ impl Engine {
             if resource_lost_pending
                 && resource_lost_retry_at.is_some_and(|until| Instant::now() >= until)
             {
+                // Snapshot the pre-recreation event queue (round-37):
+                // drain (counting) every event queued *now* — all of
+                // them were produced by the dead engine (the fresh one
+                // does not exist yet) and are stale. Events arriving
+                // after this snapshot, including fresh-engine events
+                // queued between its `SetSource` and the recreation
+                // returning, stay queued for the next loop iteration:
+                // a fresh RESOURCELOST/ERROR there must retrigger
+                // recreation / fail the new engine, not be discarded
+                // by an unconditional post-recreation drain of the
+                // untagged channel. The count is kept for tracing so
+                // the snapshot itself is observable.
+                let mut pre_recreation_events: usize = 0;
+                while events.try_recv().is_ok() {
+                    pre_recreation_events += 1;
+                }
+                if pre_recreation_events > 0 {
+                    tracing::debug!(
+                        "embedded video {} discarding {pre_recreation_events} \
+                         pre-recreation engine event(s) from the lost device",
+                        path.display()
+                    );
+                }
                 // The engine being replaced ran at whatever rate was last
                 // applied; a fresh engine starts at the default 1.0 (see
                 // `recreate_after_resource_lost`). Reset `applied_rate`
@@ -785,18 +808,15 @@ impl Engine {
                 // SAFETY: engine recreation on its own thread.
                 match unsafe { self.recreate_after_resource_lost(path) } {
                     Ok(()) => {
-                        // Drain events the DEAD engine queued behind the
-                        // RESOURCELOST that stopped the drain above
-                        // (round-33, item 12): recreation succeeded, so
-                        // clearing `resource_lost_pending` now would let
-                        // the next tick process those stale events as if
-                        // the fresh engine had produced them — a queued
-                        // ERROR would false-`Failed` the new engine.
-                        // Events the fresh engine raises from here on
-                        // stay queued and process normally. A queued
-                        // RESOURCELOST is likewise stale (the device was
-                        // just recreated); a fresh one re-queues.
-                        while events.try_recv().is_ok() {}
+                        // Pre-recreation events were already drained at
+                        // the snapshot above (round-37): nothing is
+                        // drained here. Events queued by the fresh
+                        // engine between its `SetSource` (inside the
+                        // recreation) and now stay queued and process
+                        // normally next iteration — a fresh
+                        // RESOURCELOST re-triggers recreation instead
+                        // of being discarded as if it were stale, and a
+                        // fresh ERROR/Ready describes the new engine.
                         resource_lost_pending = false;
                         resource_lost_attempts = 0;
                         resource_lost_retry_at = None;

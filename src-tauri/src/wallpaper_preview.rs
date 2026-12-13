@@ -138,6 +138,234 @@ fn pinned_preview_cache_dir(cache_dir: &Path) -> Option<PathBuf> {
     Some(current)
 }
 
+/// Path equality for confinement checks on case-insensitive filesystems:
+/// exact, or ASCII case-insensitive on Windows *and macOS* (APFS is
+/// case-insensitive by default, so a canonical parent may respell a
+/// `Cache`/`cache` component's case relative to the pinned spelling).
+fn paths_equal_fs(a: &Path, b: &Path) -> bool {
+    a == b
+        || (cfg!(any(windows, target_os = "macos"))
+            && a.to_string_lossy()
+                .eq_ignore_ascii_case(&b.to_string_lossy()))
+}
+
+/// Dirfd-relative syscalls for the pinned-cache write/eviction below,
+/// declared directly (the `photo_preview` pattern — `libc` is not a
+/// direct dependency of this crate) with per-OS flag constants.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod dirfd_sys {
+    use std::ffi::{c_char, c_int};
+    extern "C" {
+        #[link_name = "open"]
+        pub(super) fn open_sys(path: *const c_char, flags: c_int, ...) -> c_int;
+        #[link_name = "openat"]
+        pub(super) fn openat_sys(dirfd: c_int, path: *const c_char, flags: c_int, ...) -> c_int;
+        pub(super) fn renameat(
+            olddirfd: c_int,
+            oldpath: *const c_char,
+            newdirfd: c_int,
+            newpath: *const c_char,
+        ) -> c_int;
+        pub(super) fn unlinkat(dirfd: c_int, path: *const c_char, flags: c_int) -> c_int;
+    }
+    pub(super) const O_RDONLY: c_int = 0;
+    pub(super) const O_WRONLY: c_int = 1;
+    #[cfg(target_os = "macos")]
+    pub(super) const O_CREAT: c_int = 0x0200;
+    #[cfg(target_os = "macos")]
+    pub(super) const O_EXCL: c_int = 0x0800;
+    #[cfg(target_os = "macos")]
+    pub(super) const O_DIRECTORY: c_int = 0x0010_0000;
+    #[cfg(target_os = "macos")]
+    pub(super) const O_NOFOLLOW: c_int = 0x0100;
+    #[cfg(target_os = "macos")]
+    pub(super) const O_CLOEXEC: c_int = 0x0100_0000;
+    #[cfg(target_os = "linux")]
+    pub(super) const O_CREAT: c_int = 0x40;
+    #[cfg(target_os = "linux")]
+    pub(super) const O_EXCL: c_int = 0x80;
+    #[cfg(target_os = "linux")]
+    pub(super) const O_DIRECTORY: c_int = 0x1_0000;
+    #[cfg(target_os = "linux")]
+    pub(super) const O_NOFOLLOW: c_int = 0x2_0000;
+    #[cfg(target_os = "linux")]
+    pub(super) const O_CLOEXEC: c_int = 0x8_0000;
+}
+
+/// Opens the pinned cache directory itself as a directory fd, walking
+/// component-by-component with `openat(O_DIRECTORY|O_NOFOLLOW)` from the
+/// root: a symlinked component (final or intermediate, whenever swapped
+/// in) refuses instead of being followed, and the returned handle pins
+/// the directory *inode* — later dirfd-relative creates/renames/unlinks
+/// through it cannot be redirected by any subsequent path swap.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn open_pinned_cache_dir(dir: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::io::FromRawFd as _;
+    if !dir.is_absolute() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "pinned cache dir is not absolute",
+        ));
+    }
+    let root_c = std::ffi::CString::new("/").expect("static root path");
+    // SAFETY: plain open/openat calls on NUL-terminated single components;
+    // every fd is wrapped in a `File` (and closed) as soon as it is
+    // superseded.
+    unsafe {
+        let mut fd = dirfd_sys::open_sys(
+            root_c.as_ptr(),
+            dirfd_sys::O_RDONLY | dirfd_sys::O_DIRECTORY | dirfd_sys::O_CLOEXEC,
+        );
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        for component in dir.components() {
+            let name = match component {
+                std::path::Component::RootDir | std::path::Component::CurDir => continue,
+                std::path::Component::Normal(name) => name,
+                _ => {
+                    drop(std::fs::File::from_raw_fd(fd));
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "pinned cache dir has a non-normal component",
+                    ));
+                }
+            };
+            let name_c = std::ffi::CString::new(name.as_bytes()).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "cache dir component contains NUL",
+                )
+            })?;
+            let next = dirfd_sys::openat_sys(
+                fd,
+                name_c.as_ptr(),
+                dirfd_sys::O_RDONLY
+                    | dirfd_sys::O_DIRECTORY
+                    | dirfd_sys::O_NOFOLLOW
+                    | dirfd_sys::O_CLOEXEC,
+            );
+            drop(std::fs::File::from_raw_fd(fd));
+            if next < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            fd = next;
+        }
+        let file = std::fs::File::from_raw_fd(fd);
+        // The handle's own metadata must be a directory (the open flags
+        // already require it; this keeps the invariant on the fd).
+        if !file.metadata()?.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "pinned cache handle is not a directory",
+            ));
+        }
+        Ok(file)
+    }
+}
+
+/// One cache-file name as a NUL-terminated single component for the
+/// dirfd-relative calls (no separators ever reach the kernel).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn cache_component_c(name: &std::ffi::OsStr) -> std::io::Result<std::ffi::CString> {
+    use std::os::unix::ffi::OsStrExt as _;
+    if name.as_bytes().iter().any(|&b| b == 0 || b == b'/') {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "cache file name is not a single component",
+        ));
+    }
+    std::ffi::CString::new(name.as_bytes()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "cache file name contains NUL",
+        )
+    })
+}
+
+/// Writes `bytes` to `temp_name` in the pinned cache dir and renames it
+/// to `target_name`, both *relative to the opened dir fd*
+/// (`openat(O_CREAT|O_EXCL|O_NOFOLLOW)` + `renameat`): no path string is
+/// ever resolved after the pin, so a symlink swap anywhere in the path
+/// during decode cannot redirect the create or the rename. A stale
+/// `.part` from a crashed generation (generation lock held by the
+/// caller, so no live writer owns it) is unlinked relative to the same
+/// fd and the exclusive create retried once.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn write_cache_file_via_dir(
+    dir: &std::fs::File,
+    temp_name: &std::ffi::OsStr,
+    target_name: &std::ffi::OsStr,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::io::{AsRawFd as _, FromRawFd as _};
+    let temp_c = cache_component_c(temp_name)?;
+    let target_c = cache_component_c(target_name)?;
+    let dirfd = dir.as_raw_fd();
+    // SAFETY: plain openat/renameat/unlinkat calls on NUL-terminated
+    // single components relative to the pinned dir fd; the temp fd is
+    // wrapped in a `File` immediately.
+    let attempt = || -> std::io::Result<()> {
+        unsafe {
+            let fd = dirfd_sys::openat_sys(
+                dirfd,
+                temp_c.as_ptr(),
+                dirfd_sys::O_WRONLY
+                    | dirfd_sys::O_CREAT
+                    | dirfd_sys::O_EXCL
+                    | dirfd_sys::O_NOFOLLOW
+                    | dirfd_sys::O_CLOEXEC,
+                0o600,
+            );
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let mut file = std::fs::File::from_raw_fd(fd);
+            let written = file.write_all(bytes).and_then(|()| file.sync_all());
+            drop(file);
+            if let Err(err) = written {
+                let _ = dirfd_sys::unlinkat(dirfd, temp_c.as_ptr(), 0);
+                return Err(err);
+            }
+            if dirfd_sys::renameat(dirfd, temp_c.as_ptr(), dirfd, target_c.as_ptr()) != 0 {
+                let err = std::io::Error::last_os_error();
+                let _ = dirfd_sys::unlinkat(dirfd, temp_c.as_ptr(), 0);
+                return Err(err);
+            }
+            Ok(())
+        }
+    };
+    match attempt() {
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            // SAFETY: as above, relative to the pinned dir fd.
+            unsafe {
+                let _ = dirfd_sys::unlinkat(dirfd, temp_c.as_ptr(), 0);
+            }
+            attempt()
+        }
+        other => other,
+    }
+}
+
+/// Unlinks one cache-file name relative to the pinned dir fd (eviction
+/// deletions on Unix): the name inside the pinned directory inode is
+/// removed whatever any path spelling now resolves to.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn unlink_via_dir(dir: &std::fs::File, name: &std::ffi::OsStr) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd as _;
+    let name_c = cache_component_c(name)?;
+    // SAFETY: plain unlinkat on a NUL-terminated single component
+    // relative to the pinned dir fd.
+    unsafe {
+        if dirfd_sys::unlinkat(dir.as_raw_fd(), name_c.as_ptr(), 0) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 pub async fn serve(ctx: Option<PreviewContext>, request: Request<Vec<u8>>) -> Response<Vec<u8>> {
     let Some(ctx) = ctx else {
         return empty(StatusCode::FORBIDDEN);
@@ -447,6 +675,16 @@ async fn load(
             pinned_cache == cache_dir,
             "wallpaper preview cache directory changed while generating"
         );
+        // Unix: pin the cache dir by an opened dir fd *before* the
+        // (slow) decode, and hold it across it — the create/rename
+        // below are dirfd-relative (`openat`/`renameat`), so a symlink
+        // swap during decode cannot redirect the write. (The earlier
+        // re-pin alone could not: it resolved a path string that a
+        // later swap could re-point before the create/rename.)
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let pinned_dir = open_pinned_cache_dir(&pinned_cache).map_err(|err| {
+            anyhow::anyhow!("could not open pinned wallpaper preview cache directory: {err}")
+        })?;
         let bytes = encode_from_open_file(
             std_file,
             &source,
@@ -455,41 +693,95 @@ async fn load(
             expected_inode,
             expected_ctime,
         )?;
-        std::fs::create_dir_all(&pinned_cache)?;
-        let temp = written.with_extension("part");
-        // Exclusive create (`create_new` = O_EXCL/CREATE_NEW): a pre-planted
-        // symlink at the predictable `.part` path is refused instead of
-        // followed into its target. A stale `.part` from a crashed
-        // generation (generation lock held here, so no live writer owns it)
-        // is removed and the exclusive create retried once.
-        // A cache-write failure surfaces as a generation failure (the caller
-        // negative-caches it like a decode failure): returning the bytes as
-        // a silent success would re-encode on every request against a
-        // permanently unwritable cache dir.
-        use std::io::Write;
-        let write_part = |temp: &Path| -> std::io::Result<()> {
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(temp)?;
-            file.write_all(&bytes).and_then(|()| file.sync_all())
-        };
-        let rename_in = |temp: &Path| -> std::io::Result<()> {
-            write_part(temp).and_then(|()| std::fs::rename(temp, &written))
-        };
-        let mut rename_result = rename_in(&temp);
-        if let Err(err) = &rename_result {
-            if err.kind() == std::io::ErrorKind::AlreadyExists {
-                // `create_new` refused (stale temp or planted entry): drop a
-                // stale `.part` (removing a symlink removes the link, never
-                // its target) and retry the exclusive create once.
-                let _ = std::fs::remove_file(&temp);
-                rename_result = rename_in(&temp);
-            }
+        // Exclusive create (`create_new` = O_EXCL/CREATE_NEW, or
+        // `openat(O_EXCL|O_NOFOLLOW)` via the pinned dir fd on Unix): a
+        // pre-planted symlink at the predictable `.part` path is refused
+        // instead of followed into its target. A stale `.part` from a
+        // crashed generation (generation lock held here, so no live
+        // writer owns it) is removed and the exclusive create retried
+        // once. A cache-write failure surfaces as a generation failure
+        // (the caller negative-caches it like a decode failure):
+        // returning the bytes as a silent success would re-encode on
+        // every request against a permanently unwritable cache dir.
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            let target_name = written
+                .file_name()
+                .ok_or_else(|| anyhow::anyhow!("wallpaper preview cache file has no file name"))?;
+            let temp_name_path = Path::new(target_name).with_extension("part");
+            let temp_name = temp_name_path
+                .file_name()
+                .ok_or_else(|| anyhow::anyhow!("wallpaper preview temp file has no file name"))?;
+            write_cache_file_via_dir(&pinned_dir, temp_name, target_name, &bytes)
+                .map_err(|err| anyhow::anyhow!("could not cache wallpaper preview: {err}"))?;
         }
-        if let Err(err) = rename_result {
-            let _ = std::fs::remove_file(&temp);
-            return Err(anyhow::anyhow!("could not cache wallpaper preview: {err}"));
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            std::fs::create_dir_all(&pinned_cache)?;
+            let temp = written.with_extension("part");
+            // Windows (no dirfd ops): re-pin and re-verify the parent
+            // canonical equality immediately before the create *and*
+            // immediately before the rename — a swap during decode must
+            // refuse here rather than redirect either path operation —
+            // and check the temp's final component before renaming.
+            // Cleanup removals go through the same re-pin: a temp under
+            // a swapped parent is left for eviction, never removed by
+            // a redirected path.
+            let repin = || -> std::io::Result<()> {
+                let denied = |msg: &'static str| {
+                    std::io::Error::new(std::io::ErrorKind::PermissionDenied, msg)
+                };
+                let repinned = pinned_preview_cache_dir(&cache_dir)
+                    .ok_or_else(|| denied("wallpaper preview cache directory is not confined"))?;
+                if !paths_equal_fs(&repinned, &pinned_cache) {
+                    return Err(denied("wallpaper preview cache directory changed"));
+                }
+                let parent_canon = std::fs::canonicalize(&pinned_cache)?;
+                if !paths_equal_fs(&parent_canon, &pinned_cache) {
+                    return Err(denied("wallpaper preview cache parent changed"));
+                }
+                Ok(())
+            };
+            use std::io::Write;
+            let write_part = |temp: &Path| -> std::io::Result<()> {
+                repin()?;
+                let mut file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(temp)?;
+                file.write_all(&bytes).and_then(|()| file.sync_all())
+            };
+            let rename_in = |temp: &Path| -> std::io::Result<()> {
+                write_part(temp)?;
+                repin()?;
+                let meta = std::fs::symlink_metadata(temp)?;
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "wallpaper preview temp file is not a regular file",
+                    ));
+                }
+                std::fs::rename(temp, &written)
+            };
+            let mut rename_result = rename_in(&temp);
+            if let Err(err) = &rename_result {
+                if err.kind() == std::io::ErrorKind::AlreadyExists {
+                    // `create_new` refused (stale temp or planted entry):
+                    // drop a stale `.part` *only through the still-pinned
+                    // parent* (removing a symlink removes the link, never
+                    // its target) and retry the exclusive create once.
+                    if repin().is_ok() {
+                        let _ = std::fs::remove_file(&temp);
+                    }
+                    rename_result = rename_in(&temp);
+                }
+            }
+            if let Err(err) = rename_result {
+                if repin().is_ok() {
+                    let _ = std::fs::remove_file(&temp);
+                }
+                return Err(anyhow::anyhow!("could not cache wallpaper preview: {err}"));
+            }
         }
         evict_cache_dir(&pinned_cache, &written);
         Ok(bytes)
@@ -525,7 +817,8 @@ async fn fresh(path: &Path, cache_dir: &Path) -> Option<Vec<u8>> {
     // swapped for a symlink after the load-start pin resolves the
     // canonical parent below into the target (which a parent-only
     // confinement would happily serve from), so re-pin and miss.
-    if pinned_preview_cache_dir(cache_dir).as_deref() != Some(cache_dir) {
+    if !pinned_preview_cache_dir(cache_dir).is_some_and(|pinned| paths_equal_fs(&pinned, cache_dir))
+    {
         return None;
     }
     // Open no-follow on the canonical path, confined to its canonical
@@ -542,14 +835,12 @@ async fn fresh(path: &Path, cache_dir: &Path) -> Option<Vec<u8>> {
         return None;
     }
     // The canonical parent must be the pinned cache dir itself (exact,
-    // or case-insensitively on Windows where canonicalization may
-    // respell a component's case): serving from any other resolved
-    // parent (a swapped-in symlink component's target) misses.
-    let parent_is_pinned = parent_canon == cache_dir
-        || (cfg!(windows)
-            && parent_canon
-                .to_string_lossy()
-                .eq_ignore_ascii_case(&cache_dir.to_string_lossy()));
+    // or case-insensitively on Windows and macOS — APFS is
+    // case-insensitive by default, so canonicalization may respell a
+    // `Cache` component's case relative to the pinned spelling, and an
+    // exact compare missed every hit there): serving from any other
+    // resolved parent (a swapped-in symlink component's target) misses.
+    let parent_is_pinned = paths_equal_fs(&parent_canon, cache_dir);
     if !parent_is_pinned {
         return None;
     }
@@ -754,11 +1045,42 @@ fn evict_cache_dir_with_limits(cache_dir: &Path, keep: &Path, max_bytes: u64, ma
     // the lexical cache dir) so the just-written preview is protected.
     let keep_pinned: PathBuf = match (keep.parent(), keep.file_name()) {
         (Some(parent), Some(name))
-            if std::fs::canonicalize(parent).ok().as_ref() == Some(&pinned) =>
+            if std::fs::canonicalize(parent).is_ok_and(|canon| paths_equal_fs(&canon, &pinned)) =>
         {
             pinned.join(name)
         }
         _ => keep.to_path_buf(),
+    };
+    // Confinement recheck per deletion: the entry must be a direct
+    // child of the pinned dir *and* its canonical parent must still
+    // resolve to the pinned dir at the moment of removal — a component
+    // swapped for a symlink after the pin/listing resolves the parent
+    // into the target, and the deletion is skipped instead of
+    // sweeping the target. On Unix the removal itself is additionally
+    // dirfd-relative (`unlinkat` on the pinned dir inode opened once
+    // here), so no path spelling is resolved for the delete at all.
+    let parent_still_pinned = |path: &Path| -> bool {
+        path.parent()
+            .is_some_and(|parent| paths_equal_fs(parent, &pinned))
+            && path
+                .parent()
+                .and_then(|parent| std::fs::canonicalize(parent).ok())
+                .is_some_and(|canon| paths_equal_fs(&canon, &pinned))
+    };
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let pinned_dir_handle = open_pinned_cache_dir(&pinned).ok();
+    let remove_direct_child = |path: &Path| {
+        if !parent_still_pinned(path) {
+            return;
+        }
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if let Some(dir) = &pinned_dir_handle {
+            if let Some(name) = path.file_name() {
+                let _ = unlink_via_dir(dir, name);
+                return;
+            }
+        }
+        let _ = std::fs::remove_file(path);
     };
     let mut entries = Vec::new();
     let Ok(read_dir) = std::fs::read_dir(&pinned) else {
@@ -767,7 +1089,7 @@ fn evict_cache_dir_with_limits(cache_dir: &Path, keep: &Path, max_bytes: u64, ma
     for entry in read_dir.flatten() {
         let path = entry.path();
         if path.extension().is_some_and(|e| e == "part") && path != keep_pinned {
-            let _ = std::fs::remove_file(&path);
+            remove_direct_child(&path);
             continue;
         }
         if path.extension().is_some_and(|e| e == "jpg") {
@@ -782,12 +1104,15 @@ fn evict_cache_dir_with_limits(cache_dir: &Path, keep: &Path, max_bytes: u64, ma
     for path in plan_evictions(&entries, max_bytes, max_files, &keep_pinned) {
         // Belt-and-braces: only direct-child regular files of the pinned
         // dir are ever removed (entries come from `read_dir(pinned)`,
-        // and a swap since the listing fails the re-stat).
+        // a swap since the listing fails the re-stat), and the
+        // canonical-parent confinement is rechecked per deletion in
+        // `remove_direct_child` immediately before the remove.
         let confined = path.parent() == Some(pinned.as_path())
+            && parent_still_pinned(&path)
             && std::fs::symlink_metadata(&path)
                 .is_ok_and(|meta| meta.is_file() && !meta.file_type().is_symlink());
         if confined {
-            let _ = std::fs::remove_file(path);
+            remove_direct_child(&path);
         }
     }
 }
@@ -1079,6 +1404,57 @@ mod tests {
         std::os::unix::fs::symlink(&victim, &link).unwrap();
         assert!(pinned_preview_cache_dir(&link).is_none());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cache_parent_equality_folds_case_on_case_insensitive_platforms() {
+        let pinned = Path::new("/Users/x/Library/Caches/app/cache/wallpaper-previews");
+        let differently_cased = Path::new("/Users/x/Library/caches/app/CACHE/Wallpaper-Previews");
+        let other = Path::new("/Users/x/Library/Caches/app/cache/other-previews");
+        assert!(paths_equal_fs(pinned, pinned));
+        assert!(!paths_equal_fs(pinned, other));
+        // APFS (macOS) and Windows filesystems are case-insensitive, so
+        // a case-differing `Cache` spelling is the same parent there;
+        // elsewhere the exact compare stands.
+        #[cfg(any(windows, target_os = "macos"))]
+        assert!(paths_equal_fs(pinned, differently_cased));
+        #[cfg(not(any(windows, target_os = "macos")))]
+        assert!(!paths_equal_fs(pinned, differently_cased));
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn pinned_dir_write_and_unlink_are_dirfd_relative() {
+        let dir =
+            std::env::temp_dir().join(format!("tp-wallpaper-preview-dirfd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let canon = std::fs::canonicalize(&dir).unwrap();
+        let pinned_dir = open_pinned_cache_dir(&canon).unwrap();
+        // Create + rename happen through the fd, landing in the dir.
+        write_cache_file_via_dir(
+            &pinned_dir,
+            std::ffi::OsStr::new("x.part"),
+            std::ffi::OsStr::new("x.jpg"),
+            b"data",
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(canon.join("x.jpg")).unwrap(), b"data");
+        assert!(!canon.join("x.part").exists());
+        // A stale `.part` is unlinked through the fd and retried.
+        std::fs::write(canon.join("y.part"), b"stale").unwrap();
+        write_cache_file_via_dir(
+            &pinned_dir,
+            std::ffi::OsStr::new("y.part"),
+            std::ffi::OsStr::new("y.jpg"),
+            b"new",
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(canon.join("y.jpg")).unwrap(), b"new");
+        // Dirfd-relative unlink removes the name in the pinned dir.
+        unlink_via_dir(&pinned_dir, std::ffi::OsStr::new("y.jpg")).unwrap();
+        assert!(!canon.join("y.jpg").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -2592,12 +2592,18 @@ pub fn upsert_saved_albums_bulk(
 /// same album under canonicalization is updated, so disabling by the canonical
 /// slug cannot leave a legacy non-canonical spelling rotating (and vice versa).
 pub fn set_album_enabled(conn: &Connection, album_slug: &str, enabled: bool) -> CoreResult<()> {
-    for stored in equivalent_saved_album_slugs(conn, album_slug)? {
-        conn.execute(
+    let stored_slugs = equivalent_saved_album_slugs(conn, album_slug)?;
+    // One transaction for every spelling: autocommitting per spelling
+    // could leave some equivalent rows flipped when a later update
+    // failed mid-loop.
+    let tx = conn.unchecked_transaction()?;
+    for stored in &stored_slugs {
+        tx.execute(
             "UPDATE saved_albums SET is_enabled = ?1 WHERE album_slug = ?2",
             params![i32::from(enabled), stored],
         )?;
     }
+    tx.commit()?;
     Ok(())
 }
 
@@ -2605,12 +2611,17 @@ pub fn set_album_enabled(conn: &Connection, album_slug: &str, enabled: bool) -> 
 /// denoting the same album under canonicalization is removed, so a legacy
 /// spelling cannot resurrect the album after the canonical row is deleted.
 pub fn remove_saved_album(conn: &Connection, album_slug: &str) -> CoreResult<()> {
-    for stored in equivalent_saved_album_slugs(conn, album_slug)? {
-        conn.execute(
+    let stored_slugs = equivalent_saved_album_slugs(conn, album_slug)?;
+    // One transaction for every spelling (see `set_album_enabled`):
+    // a mid-loop failure must not leave a legacy spelling undeleted.
+    let tx = conn.unchecked_transaction()?;
+    for stored in &stored_slugs {
+        tx.execute(
             "DELETE FROM saved_albums WHERE album_slug = ?1",
             params![stored],
         )?;
     }
+    tx.commit()?;
     Ok(())
 }
 
@@ -4124,6 +4135,53 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].album_slug, "cape-horn-11-7");
         assert!(rows[0].is_enabled);
+    }
+
+    #[test]
+    fn set_enabled_and_remove_are_atomic_across_spellings() {
+        let conn = db();
+        for (slug, added_at) in [("cape-horn-11-7", 5i64), ("Cape-Horn-11-7", 6)] {
+            conn.execute(
+                "INSERT INTO saved_albums (album_slug, title, description, category,
+                    album_url, cover_thumbnail_url, cover_blurhash, image_count,
+                    is_enabled, added_at)
+                 VALUES (?1, 'T', NULL, NULL, '', NULL, NULL, NULL, 1, ?2)",
+                params![slug, added_at],
+            )
+            .unwrap();
+        }
+        // Abort the update/delete of the second spelling processed:
+        // the whole multi-spelling operation must roll back, leaving
+        // the first spelling untouched (no partial autocommits).
+        conn.execute_batch(
+            "CREATE TRIGGER fail_second_spelling_update
+             BEFORE UPDATE ON saved_albums
+             WHEN NEW.album_slug = 'Cape-Horn-11-7'
+             BEGIN SELECT RAISE(ABORT, 'boom'); END;",
+        )
+        .unwrap();
+        assert!(set_album_enabled(&conn, "cape-horn-11-7", false).is_err());
+        let rows = list_saved_albums(&conn).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(
+            rows.iter().all(|r| r.is_enabled),
+            "failed multi-spelling update rolls back every spelling"
+        );
+        conn.execute_batch("DROP TRIGGER fail_second_spelling_update")
+            .unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_second_spelling_delete
+             BEFORE DELETE ON saved_albums
+             WHEN OLD.album_slug = 'Cape-Horn-11-7'
+             BEGIN SELECT RAISE(ABORT, 'boom'); END;",
+        )
+        .unwrap();
+        assert!(remove_saved_album(&conn, "cape-horn-11-7").is_err());
+        assert_eq!(
+            list_saved_albums(&conn).unwrap().len(),
+            2,
+            "failed multi-spelling delete rolls back every spelling"
+        );
     }
 
     #[test]

@@ -2148,6 +2148,82 @@ globalThis.__WEColor = {
         value: function (str) { return __callVia(__origReTest, this, [__reGuard(this, str)]); },
         writable: true, configurable: true, enumerable: false,
     });
+    // Round-37 #2: RegExp.prototype.compile was frozen unwrapped, so it
+    // recompiled a pattern through the intrinsic matcher with no length
+    // or catastrophic-backtracking guard: `r.compile('x'.repeat(1e6))`
+    // (or an object whose first ToString is small and second is huge)
+    // paid the full native compile cost past the 2048-char cap the
+    // constructor wrapper enforces. The wrapper below checks the
+    // receiver through the captured proto `source` getter first (a
+    // non-RegExp receiver — RegExp.prototype itself included, whose
+    // getter returns "(?:)" without an internal matcher — delegates
+    // untouched so the native TypeError fires with no argument
+    // conversion, as natively). For a genuine pattern the internal
+    // source/flags are read through the proto getters (own shadows
+    // never consulted): a flags argument delegates untouched for the
+    // native "flags must be undefined" TypeError (raised before any
+    // flags conversion or compile), and a copy (no flags) delegates
+    // the measured primitive pair. Every other pattern is converted
+    // exactly once (undefined means ""), the flags exactly once, the
+    // flags are validated, and only then are the 2048-char cap and
+    // the same catastrophic check as the execution guard applied —
+    // delegation always receives the measured primitives, so a
+    // flipping conversion cannot feed native a second, unmeasured
+    // pattern or flags string.
+    const __origReCompile = __reProto.compile;
+    if (typeof __origReCompile === 'function') {
+        const __reIsGenuine37 = (v) => {
+            if (v === null || v === undefined || v === __reProto) return null;
+            if (typeof v !== 'object' && typeof v !== 'function') return null;
+            if (!__reSourceGet) return null;
+            try {
+                const s = __callVia(__reSourceGet, v, []);
+                return typeof s === 'string' ? s : null;
+            } catch { return null; }
+        };
+        const __reFlagsValid37 = (f) => {
+            const seen = {};
+            let unicode = false;
+            let icase = false;
+            let dotAll = false;
+            for (let i = 0; i < f.length; i++) {
+                const c = f[i];
+                if (c !== 'd' && c !== 'g' && c !== 'i' && c !== 'm' && c !== 's' && c !== 'u' && c !== 'v' && c !== 'y') throw new SyntaxError('invalid regular expression flags');
+                if (seen[c]) throw new SyntaxError('invalid regular expression flags');
+                seen[c] = true;
+                if (c === 'u' || c === 'v') unicode = true;
+                if (c === 'i') icase = true;
+                if (c === 's') dotAll = true;
+            }
+            if (seen.u && seen.v) throw new SyntaxError('invalid regular expression flags');
+            return { unicode: unicode, icase: icase, dotAll: dotAll };
+        };
+        const __wrappedReCompile37 = function (pattern, flags) {
+            const self = this;
+            if (__reIsGenuine37(self) === null) return __callVia(__origReCompile, self, [pattern, flags]);
+            const patSrc37 = __reIsGenuine37(pattern);
+            if (patSrc37 !== null) {
+                if (flags !== undefined) return __callVia(__origReCompile, self, [pattern, flags]);
+                let patFlags37 = '';
+                if (__reFlagsGet) {
+                    try { const pf = __callVia(__reFlagsGet, pattern, []); if (typeof pf === 'string') patFlags37 = pf; } catch {}
+                }
+                const fv37 = __reFlagsValid37(patFlags37);
+                if (patSrc37.length > MAX_REGEXP_PATTERN_CHARS) throw new RangeError('RegExp pattern too large');
+                __reCheckCatastrophic(patSrc37, fv37.unicode, fv37.icase, fv37.dotAll);
+                return __callVia(__origReCompile, self, [patSrc37, patFlags37]);
+            }
+            const patStr37 = pattern === undefined ? '' : __reToStringOnce(pattern);
+            const flagsStr37 = flags === undefined ? '' : __reToStringOnce(flags);
+            const fv37b = __reFlagsValid37(flagsStr37);
+            if (patStr37.length > MAX_REGEXP_PATTERN_CHARS) throw new RangeError('RegExp pattern too large');
+            __reCheckCatastrophic(patStr37, fv37b.unicode, fv37b.icase, fv37b.dotAll);
+            return __callVia(__origReCompile, self, [patStr37, flagsStr37]);
+        };
+        try { __objDefineProperty(__wrappedReCompile37, 'name', { value: __origReCompile.name }); } catch {}
+        try { __objDefineProperty(__wrappedReCompile37, 'length', { value: __origReCompile.length }); } catch {}
+        try { __objDefineProperty(__reProto, 'compile', { value: __wrappedReCompile37, writable: true, configurable: true, enumerable: false }); } catch {}
+    }
     const __reSymWraps = [
         [Symbol.match, __reProto[Symbol.match], 1],
         [Symbol.matchAll, __reProto[Symbol.matchAll], 1],
@@ -2570,6 +2646,43 @@ globalThis.__WEColor = {
             };
         },
     });
+    // Round-37 (items 3+4): bounded iterable materialization for the
+    // two native consumers that first swallow the WHOLE iterable into
+    // a list in C (TypedArray.from with a non-function `this`, and the
+    // AggregateError constructor) — a counting delegate cannot help
+    // there because the native list build precedes every check the
+    // delegation could rely on, so the items are pulled HERE through
+    // a manually counted loop (the @@iterator method captured by the
+    // caller is called once; `next` is captured once, exactly as
+    // GetIterator does) and the caller delegates with the capped
+    // list. The count is taken before `value` is read, so the
+    // (cap+1)-th item's value getter never runs. Close semantics
+    // mirror the intrinsic list builder: no `return` call on normal
+    // completion, exactly one (errors suppressed) on any abrupt
+    // completion — a throwing `next`, a throwing done/value getter,
+    // an invalid result, or the overflow RangeError itself.
+    const __materializeCappedIterable37 = (iterable, method) => {
+        const iterator = __callVia(method, iterable, []);
+        if (iterator === null || (typeof iterator !== 'object' && typeof iterator !== 'function')) throw new TypeError('Iterator is not an object');
+        const list37 = [];
+        let count37 = 0;
+        try {
+            const nextFn37 = iterator.next;
+            if (typeof nextFn37 !== 'function') throw new TypeError('Iterator next is not a function');
+            while (true) {
+                const res37 = __callVia(nextFn37, iterator, []);
+                if (res37 === null || (typeof res37 !== 'object' && typeof res37 !== 'function')) throw new TypeError('Iterator result is not an object');
+                if (res37.done) break;
+                count37++;
+                if (count37 > MAX_CTOR_ITERABLE_ITEMS34) throw new RangeError('Iterable too large');
+                list37.push(res37.value);
+            }
+        } catch (err37) {
+            try { const ret37 = iterator.return; if (typeof ret37 === 'function') __callVia(ret37, iterator, []); } catch {}
+            throw err37;
+        }
+        return list37;
+    };
     const __hugeArrayIterable34 = (iterable, method) => {
         try {
             if (method === undefined || method === null) return false;
@@ -2650,6 +2763,57 @@ globalThis.__WEColor = {
         try { __objDefineProperty(__ArrayFromWrapper34, 'name', { value: __origArrayFrom34.name }); } catch {}
         try { __objDefineProperty(__ArrayFromWrapper34, 'length', { value: __origArrayFrom34.length }); } catch {}
         try { __objDefineProperty(__Arr, 'from', { value: __ArrayFromWrapper34, writable: true, configurable: true, enumerable: false }); } catch {}
+    }
+    // Round-37 #4: the AggregateError constructor was frozen
+    // unwrapped, so its native iterator-to-array list build consumed
+    // an unbounded `errors` iterable in C (an infinite iterator grew
+    // the errors list until allocation failure). The global is now
+    // replaced with a wrapper (identity preserved exactly like the
+    // Map/Set wrappers: the wrapper's `prototype` IS the original
+    // prototype, statics are copied, its [[Prototype]] is the
+    // original's (Error), and the original prototype's `constructor`
+    // slot is repointed at the wrapper) installed BEFORE the global
+    // lockdown below. The wrapper converts `message` exactly once
+    // FIRST (the native order: a throwing message conversion never
+    // touches the errors iterable), then — for a non-nullish errors
+    // argument — reads @@iterator once, rejects length-known huge
+    // iterables up front, and materializes the errors through the
+    // round-37 counted loop capped at 1<<20; construction delegates
+    // through the captured Reflect.construct with the capped list
+    // and the measured message, forwarding the caller's new.target
+    // (a plain call constructs with the wrapper as new.target, the
+    // active-function rule). Nullish/non-iterable errors delegate
+    // with the measured message so the native TypeError surfaces.
+    {
+        const __origAggregateError37 = (() => { try { return globalThis.AggregateError; } catch { return undefined; } })();
+        if (typeof __origAggregateError37 === 'function') {
+            const __setProtoOfAgg37 = Object.setPrototypeOf;
+            const __AggregateErrorWrapper37 = function (...args) {
+                const nt = new.target !== undefined ? new.target : __AggregateErrorWrapper37;
+                const errors37 = args.length > 0 ? args[0] : undefined;
+                const message37 = args.length > 1 ? args[1] : undefined;
+                const measuredMessage37 = message37 === undefined ? undefined : __reToStringOnce(message37);
+                if (errors37 === null || errors37 === undefined) return __reflectConstruct(__origAggregateError37, [errors37, measuredMessage37], nt);
+                const method37 = errors37[__symIteratorCap34];
+                if (method37 === undefined || method37 === null || typeof method37 !== 'function') throw new TypeError('value is not iterable');
+                if (__hugeArrayIterable34(errors37, method37)) throw new RangeError('Iterable too large');
+                const capped37 = __materializeCappedIterable37(errors37, method37);
+                return __reflectConstruct(__origAggregateError37, [capped37, measuredMessage37], nt);
+            };
+            try { __objDefineProperty(__AggregateErrorWrapper37, 'name', { value: __origAggregateError37.name }); } catch {}
+            try { __objDefineProperty(__AggregateErrorWrapper37, 'length', { value: __origAggregateError37.length }); } catch {}
+            try { __objDefineProperty(__AggregateErrorWrapper37, 'prototype', { value: __origAggregateError37.prototype, writable: false, configurable: false, enumerable: false }); } catch {}
+            try {
+                for (const k of [...__objGetOwnPropertyNames(__origAggregateError37), ...__objGetOwnPropertySymbols(__origAggregateError37)]) {
+                    if (k === 'prototype' || k === 'name' || k === 'length') continue;
+                    const d = __objGetOwnPropertyDescriptor(__origAggregateError37, k);
+                    if (d) { try { __objDefineProperty(__AggregateErrorWrapper37, k, d); } catch {} }
+                }
+            } catch {}
+            try { const __errCtor37 = __objGetPrototypeOf(__origAggregateError37); if (__setProtoOfAgg37 && __errCtor37) __setProtoOfAgg37(__AggregateErrorWrapper37, __errCtor37); } catch {}
+            try { __objDefineProperty(__origAggregateError37.prototype, 'constructor', { value: __AggregateErrorWrapper37, writable: true, configurable: true, enumerable: false }); } catch {}
+            try { __objDefineProperty(globalThis, 'AggregateError', { value: __AggregateErrorWrapper37, writable: true, configurable: true, enumerable: false }); } catch {}
+        }
     }
     // Round-36 #7: %TypedArray% constructors, their inherited `from`,
     // and `set` ran unwrapped natively: `Uint8Array.from({length:
@@ -2860,9 +3024,30 @@ globalThis.__WEColor = {
                 'use strict';
                 const self = this;
                 if (mapFn !== undefined && typeof mapFn !== 'function') throw new TypeError('TypedArray.from: mapFunction is not callable');
-                if (typeof self !== 'function') return __applyVia(origFrom, self, [items, mapFn]);
                 if (items === null || items === undefined) return __applyVia(origFrom, self, [items, mapFn]);
                 const method = items[__symIteratorCap34];
+                if (typeof self !== 'function' && method !== undefined && method !== null) {
+                    // Round-37 #3: with a non-function `this` the native
+                    // `from` still builds its item list from the whole
+                    // iterable BEFORE the constructor check rejects
+                    // `this`, so delegating the original iterable here
+                    // consumed it unbounded in C (an infinite iterator
+                    // never reached the TypeError). The items are
+                    // therefore materialized FIRST through the round-37
+                    // counted loop (length-known huge iterables rejected
+                    // up front), and only the capped list is delegated —
+                    // the native not-a-function TypeError still surfaces
+                    // from that delegation after bounded consumption, and
+                    // mapFn is still never called on that path, exactly
+                    // as natively. Nullish items (above) consume nothing
+                    // and keep the native @@iterator-read TypeError; the
+                    // array-like path below (method absent) keeps its
+                    // single-read length cap/pin before delegation.
+                    if (typeof method !== 'function') throw new TypeError('TypedArray.from: value is not iterable');
+                    if (__hugeArrayIterable34(items, method)) throw new RangeError('Iterable too large');
+                    const mat37 = __materializeCappedIterable37(items, method);
+                    return __applyVia(origFrom, self, [mat37, mapFn]);
+                }
                 if (method !== undefined && method !== null) {
                     if (typeof method !== 'function') throw new TypeError('TypedArray.from: value is not iterable');
                     if (__hugeArrayIterable34(items, method)) throw new RangeError('Iterable too large');
@@ -7840,6 +8025,165 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
             if (typeof __arrOrigMethod !== 'function') continue;
             __objDefineProperty(__arrayProto, __arrMethodName, { value: __wrapArrayMethod(__arrOrigMethod, __arrMethodName), writable: true, configurable: true, enumerable: false });
         } catch {}
+    }
+    // Round-37 #1/#5/#6: Math.sumPrecise, Iterator.prototype.toArray
+    // and the %TypedArray%.prototype sort/toSorted/join/toLocaleString
+    // ran unwrapped natively and were about to be frozen that way:
+    // sumPrecise looped a huge typed array in C, toArray collected an
+    // unbounded iterator in C, and sort/join scanned a genuine
+    // multi-million-element buffer in C with no JS callback for the
+    // interrupt handler to poll (sort's no-comparator case). All are
+    // wrapped HERE, before the prototype freezes below.
+    //
+    // sumPrecise (#1) delegates with the native call consuming a
+    // counting self-iterator proxy over the ONE iterator obtained
+    // from the single @@iterator read (length-known huge iterables
+    // rejected up front, as in round-34), so the native per-item
+    // number check surfaces interleaved with consumption exactly as
+    // natively — a non-number item stops the iteration at that item
+    // (single-iteration semantics preserved; no capped list is
+    // pre-materialized) — while the proxy counts produced items and
+    // throws RangeError past 1<<20 without the native call ever
+    // consuming more. toArray (#5) applies the same proxy directly
+    // over the receiver: Iterator.prototype.toArray drives the
+    // receiver itself via GetIteratorDirect, so the proxy is a
+    // self-iterator (no @@iterator read on the receiver, matching
+    // the native single captured `next` read) capped the same way.
+    // The shared proxy captures `next` once (as GetIterator /
+    // GetIteratorDirect do), reads each result's done/value exactly
+    // once, and forwards return/throw with fresh reads; its return
+    // is forwarded at most once, so an overflow close inside `next`
+    // cannot double-close when the consumer also closes on the
+    // thrown RangeError. A non-object toArray receiver delegates
+    // untouched for the native TypeError (no consumption possible);
+    // nullish / non-iterable sumPrecise inputs keep the native
+    // errors likewise (nullish delegates, absent/non-callable
+    // @@iterator throws the native TypeError here so a flipping
+    // getter can never feed the delegation a second read).
+    //
+    // The %TypedArray% methods (#6) read the element count ONCE
+    // through the captured intrinsic length getter (a non-typed-array
+    // receiver delegates for the native TypeError; a detached buffer
+    // delegates likewise and the native call throws). Counts over
+    // 1<<20 elements throw RangeError before delegating: for
+    // sort/toSorted that covers the no-comparator C scan and the
+    // comparator case alike (the comparator's JS calls are pollable,
+    // but the native scan around them is not — still capped), except
+    // that a non-callable comparator delegates first so the native
+    // TypeError keeps its native precedence over the cap. join and
+    // toLocaleString cap on the same element count; their separator /
+    // locale arguments pass through untouched for the native single
+    // conversion after the (side-effect-free) length read.
+    {
+        // Runtime-lockdown scope: the bootstrap round-34 counting
+        // helpers are scoped to the bootstrap IIFE, so the cap, the
+        // iterator symbol and the length-known precheck are
+        // re-captured here from the runtime captures above.
+        const __MAX_ITERABLE37 = 1 << 20;
+        const __arrayIsView37 = (() => { try { return g.ArrayBuffer.isView; } catch { return undefined; } })();
+        const __taIteratorFn37 = (() => { try { return __objGetPrototypeOf(g.Uint8Array).prototype[__symbolIterator]; } catch { return undefined; } })();
+        const __hugeKnownIterable37 = (iterable, method) => {
+            try {
+                if (method === undefined || method === null) return false;
+                if (method === __arrIteratorFn) {
+                    const raw = iterable.length;
+                    if (typeof raw === 'bigint') return false;
+                    return __NumberFn(raw) > __MAX_ITERABLE37;
+                }
+                if (typeof iterable === 'string' && method === __strIteratorFn) return iterable.length > 2 * __MAX_ITERABLE37;
+                if (method === __taIteratorFn37 && typeof __arrayIsView37 === 'function' && __arrayIsView37(iterable)) return iterable.length > __MAX_ITERABLE37;
+                return false;
+            } catch { return false; }
+        };
+        const __countedIteratorProxy37 = (iterator) => {
+            const nextFn37 = iterator.next;
+            if (typeof nextFn37 !== 'function') throw new TypeError('Iterator next is not a function');
+            let count37 = 0;
+            let closed37 = false;
+            return {
+                next() {
+                    const res37 = __callVia(nextFn37, iterator, []);
+                    if (res37 === null || (typeof res37 !== 'object' && typeof res37 !== 'function')) throw new TypeError('Iterator result is not an object');
+                    const done37 = res37.done;
+                    if (done37) return { done: true, value: undefined };
+                    count37++;
+                    if (count37 > __MAX_ITERABLE37) {
+                        if (!closed37) {
+                            closed37 = true;
+                            try { const ret37 = iterator.return; if (typeof ret37 === 'function') __callVia(ret37, iterator, []); } catch {}
+                        }
+                        throw new RangeError('Iterable too large');
+                    }
+                    return { done: false, value: res37.value };
+                },
+                'return'(...a) {
+                    if (closed37) return { done: true, value: undefined };
+                    closed37 = true;
+                    const ret37 = iterator.return;
+                    if (typeof ret37 === 'function') return __callVia(ret37, iterator, a);
+                    return { done: true, value: undefined };
+                },
+                'throw'(...a) { const th37 = iterator.throw; if (typeof th37 === 'function') return __callVia(th37, iterator, a); throw new TypeError('Iterator throw is not a function'); },
+            };
+        };
+        const __origSumPrecise37 = (() => { try { const d = __objGetOwnPropertyDescriptor(g.Math, 'sumPrecise'); return d ? d.value : undefined; } catch { return undefined; } })();
+        if (typeof __origSumPrecise37 === 'function') {
+            const __wrappedSumPrecise37 = function (items) {
+                const self37 = this;
+                if (items === null || items === undefined) return __callVia(__origSumPrecise37, self37, [items]);
+                const method37 = items[__symbolIterator];
+                if (method37 === undefined || method37 === null || typeof method37 !== 'function') throw new TypeError('value is not iterable');
+                if (__hugeKnownIterable37(items, method37)) throw new RangeError('Iterable too large');
+                const iterator37 = __callVia(method37, items, []);
+                if (iterator37 === null || (typeof iterator37 !== 'object' && typeof iterator37 !== 'function')) throw new TypeError('Iterator is not an object');
+                const proxy37 = __countedIteratorProxy37(iterator37);
+                return __callVia(__origSumPrecise37, self37, [{ [__symbolIterator]() { return proxy37; } }]);
+            };
+            try { __objDefineProperty(__wrappedSumPrecise37, 'name', { value: __origSumPrecise37.name }); } catch {}
+            try { __objDefineProperty(__wrappedSumPrecise37, 'length', { value: __origSumPrecise37.length }); } catch {}
+            try { __objDefineProperty(g.Math, 'sumPrecise', { value: __wrappedSumPrecise37, writable: true, configurable: true, enumerable: false }); } catch {}
+        }
+        const __origIterToArray37 = (() => { try { const d = __objGetOwnPropertyDescriptor(g.Iterator.prototype, 'toArray'); return d ? d.value : undefined; } catch { return undefined; } })();
+        if (typeof __origIterToArray37 === 'function') {
+            const __wrappedIterToArray37 = function () {
+                const self37 = this;
+                if (self37 === null || (typeof self37 !== 'object' && typeof self37 !== 'function')) return __callVia(__origIterToArray37, self37, []);
+                const proxy37 = __countedIteratorProxy37(self37);
+                return __callVia(__origIterToArray37, proxy37, []);
+            };
+            try { __objDefineProperty(__wrappedIterToArray37, 'name', { value: __origIterToArray37.name }); } catch {}
+            try { __objDefineProperty(__wrappedIterToArray37, 'length', { value: __origIterToArray37.length }); } catch {}
+            try { __objDefineProperty(g.Iterator.prototype, 'toArray', { value: __wrappedIterToArray37, writable: true, configurable: true, enumerable: false }); } catch {}
+        }
+        let __taProto37;
+        try { const __tc37 = __objGetPrototypeOf(g.Uint8Array); __taProto37 = __tc37 ? __tc37.prototype : undefined; } catch {}
+        if (!__taProto37) { try { __taProto37 = __objGetPrototypeOf(g.Uint8Array.prototype); } catch {} }
+        const __taLengthGet37 = (() => { try { const d = __taProto37 ? __objGetOwnPropertyDescriptor(__taProto37, 'length') : undefined; return d ? d.get : undefined; } catch { return undefined; } })();
+        if (__taProto37 && __taLengthGet37) {
+            const __wrapTaMethod37 = (orig37, methodName37) => {
+                const wrapped37 = function (...args37) {
+                    const self37 = this;
+                    let len37;
+                    let lenOk37 = false;
+                    try { len37 = __callVia(__taLengthGet37, self37, []); lenOk37 = true; } catch {}
+                    if (!lenOk37) return __applyVia(orig37, self37, args37);
+                    if ((methodName37 === 'sort' || methodName37 === 'toSorted') && args37.length > 0 && args37[0] !== undefined && typeof args37[0] !== 'function') return __applyVia(orig37, self37, args37);
+                    if (len37 > __MAX_ITERABLE37) throw new RangeError('TypedArray length too large');
+                    return __applyVia(orig37, self37, args37);
+                };
+                try { __objDefineProperty(wrapped37, 'name', { value: orig37.name }); } catch {}
+                try { __objDefineProperty(wrapped37, 'length', { value: orig37.length }); } catch {}
+                return wrapped37;
+            };
+            for (const __taMethodName37 of ['sort', 'toSorted', 'join', 'toLocaleString']) {
+                try {
+                    const __d37 = __objGetOwnPropertyDescriptor(__taProto37, __taMethodName37);
+                    const __orig37 = __d37 ? __d37.value : undefined;
+                    if (typeof __orig37 !== 'function') continue;
+                    __objDefineProperty(__taProto37, __taMethodName37, { value: __wrapTaMethod37(__orig37, __taMethodName37), writable: true, configurable: true, enumerable: false });
+                } catch {}
+            }
+        }
     }
     // Freeze the intrinsic prototypes (captured at runtime start, before
     // any script ran): their methods — `Object.prototype.*`,
@@ -17616,6 +17960,170 @@ export function update(v) { return v; }",
         assert_eq!(
             out,
             "XRangeError|XRangeError|XRangeError|XRangeError|1048577:true|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|1,2,44|5,6|0,0|10,20|7|1,2:g1g2m1m2|1,2,44|5,6|1,2|0,0,0|2:9:true|7,8|1.5,2.5|1,2|true|true|true|1:8|Uint8Array:3:from:1|true|true|true|XRangeError|XTypeError|0,1,2,0|9,8,0,0|9,8,0,0|0,5,0,0:1|XRangeError|7,8,0,0:1|0,0,0,0|XTypeError|5,6:1|5,6:1|5,6:1|5,6|XTypeError|XTypeError|XTypeError|0|0,0,0,0|true:2,3|XTypeError|XTypeError|XTypeError|XTypeError"
+        );
+    }
+
+    #[test]
+    fn round37_wrapped_natives_caps_preserve_legit() {
+        // Round-37 #1-#6: Math.sumPrecise and Iterator.prototype.toArray
+        // counted through a self-iterator proxy (single @@iterator /
+        // captured-next reads, native per-item checks interleaved);
+        // RegExp.prototype.compile measured once (length + flags +
+        // catastrophic) before delegating primitives; TypedArray.from
+        // with a non-function `this` materializes bounded items before
+        // the native constructor check; AggregateError converts its
+        // message once first, then materializes a capped errors list;
+        // %TypedArray% sort/toSorted/join/toLocaleString cap the
+        // intrinsic element count. Legit semantics (conversion counts,
+        // close counts, subclassing, detached/non-typed receivers)
+        // stay native under the caps.
+        let e = engine();
+        e.set_frame_budget(Duration::from_secs(60));
+        let out = run(
+            &e,
+            "r",
+            "L",
+            r#"export function update(v) {
+                 const parts = [];
+                 const att = (f) => { try { return f(); } catch (err) { return 'X' + err.name; } };
+                 parts.push(String(Math.sumPrecise([0.1, 0.2])));
+                 parts.push(String(Math.sumPrecise(new Float64Array([1, 2]))));
+                 parts.push(att(() => Math.sumPrecise(['1'])));
+                 parts.push(att(() => Math.sumPrecise([1n])));
+                 parts.push(att(() => Math.sumPrecise(123)));
+                 parts.push(att(() => Math.sumPrecise(null)));
+                 parts.push(att(() => Math.sumPrecise()));
+                 parts.push(att(() => Math.sumPrecise({ [Symbol.iterator]: 123 })));
+                 { let gc = 0; const arr = [1, 2]; Object.defineProperty(arr, Symbol.iterator, { configurable: true, get() { gc++; return Array.prototype[Symbol.iterator]; } }); parts.push(String(Math.sumPrecise(arr)) + ':' + gc); }
+                 { let gc = 0; let idx = 0; const vals = [1, 2]; const it = { [Symbol.iterator]() { const o = {}; Object.defineProperty(o, 'next', { configurable: true, get() { gc++; return () => idx < vals.length ? { done: false, value: vals[idx++] } : { done: true }; } }); o.return = () => ({ done: true }); return o; } }; parts.push(String(Math.sumPrecise(it)) + ':' + gc); }
+                 { let nx = 0, ret = 0; const it = { [Symbol.iterator]() { return { next() { nx++; return nx === 1 ? { done: false, value: 'x' } : { done: false, value: 2 }; }, 'return'() { ret++; return { done: true }; } }; } }; parts.push(att(() => Math.sumPrecise(it)) + ':nx=' + nx + ':ret=' + ret); }
+                 { let nx = 0, ret = 0; const it = { [Symbol.iterator]() { return { next() { nx++; return nx <= 2 ? { done: false, value: 1 } : { done: true }; }, 'return'() { ret++; return { done: true }; } }; } }; parts.push(String(Math.sumPrecise(it)) + ':nx=' + nx + ':ret=' + ret); }
+                 parts.push(att(() => Math.sumPrecise(new Float64Array(1048577))));
+                 { const huge = []; huge.length = 4294967295; parts.push(att(() => Math.sumPrecise(huge))); }
+                 parts.push(att(() => Math.sumPrecise('a'.repeat(3000000))));
+                 { let nx = 0, ret = 0; const it = { [Symbol.iterator]() { return { next() { nx++; return { done: false, value: 1 }; }, 'return'() { ret++; return { done: true }; } }; } }; parts.push(att(() => Math.sumPrecise(it)) + ':nx=' + nx + ':ret=' + ret); }
+                 function* gen1() { yield 1; yield 2; }
+                 parts.push(String(Math.sumPrecise(gen1())));
+                 parts.push(Math.sumPrecise.name + ':' + Math.sumPrecise.length);
+                 { let r = /a+/gi; const ret = r.compile('b*', 'ims'); parts.push(r.source + ',' + r.flags + ',' + (ret === r)); }
+                 { let r = /a+/gi; r.compile(); parts.push(r.source + ',' + JSON.stringify(r.flags)); }
+                 { let r = /a+/gi; r.compile(undefined); parts.push(r.source + ',' + JSON.stringify(r.flags)); }
+                 { let r = /a+/gi; r.compile(/y+z/i); parts.push(r.source + ',' + r.flags); }
+                 { let r = /a+/gi; r.compile(/def/, undefined); parts.push(r.source + ',' + JSON.stringify(r.flags)); }
+                 parts.push(att(() => { let r = /a/; r.compile(/def/, 'i'); return r.source; }));
+                 parts.push(att(() => { let r = /a/; r.compile('a', 'zz'); return r.source; }));
+                 parts.push(att(() => { let r = /a/; r.compile('('); return r.source; }));
+                 parts.push(att(() => { let r = /a/gi; r.compile('b', null); return r.source; }));
+                 parts.push(att(() => { let r = /a/; r.compile('a', Symbol()); return r.source; }));
+                 parts.push(att(() => { let r = /a/; r.compile(Symbol()); return r.source; }));
+                 parts.push(att(() => RegExp.prototype.compile.call({}, 'a')));
+                 { const log = []; try { RegExp.prototype.compile.call({}, { toString() { log.push('p'); return 'a'; } }, { toString() { log.push('f'); return 'i'; } }); } catch (err) { parts.push('X' + err.name + ':' + log.join(',')); } }
+                 { const log = []; let r = /a/; try { r.compile(/def/, { toString() { log.push('f'); return 'i'; } }); } catch (err) { parts.push('X' + err.name + ':' + log.join(',')); } }
+                 { let c = 0; let r = /a/; r.compile({ toString() { c++; return c === 1 ? 'b' : 'x'.repeat(3000); } }); parts.push(r.source + ':' + c); }
+                 { let c = 0; let r = /a/; r.compile('b', { toString() { c++; return c === 1 ? 'i' : 'xxxx'; } }); parts.push(r.source + ',' + r.flags + ':' + c); }
+                 parts.push(att(() => { let r = /a/; r.compile('x'.repeat(2049)); return r.source; }));
+                 { let fc = 0; parts.push(att(() => { let r = /a/; r.compile('x'.repeat(2049), { toString() { fc++; return 'i'; } }); return r.source; }) + ':fc=' + fc); }
+                 parts.push(att(() => { let r = /a/; r.compile('(a+)+$'); return r.source; }));
+                 parts.push(att(() => { let r = /a/; r.compile('(a+)+$', 'u'); return r.source; }));
+                 { class MyRe extends RegExp {} const r = new MyRe('a', 'gi'); r.compile('b', 'i'); parts.push(r.source + ',' + r.flags + ',' + (r instanceof MyRe)); }
+                 { let r = /a/g; r.lastIndex = 1; const ret = r.compile('b'); parts.push(String(ret === r) + ',' + r.lastIndex + ',' + r.global); }
+                 { let r = /a/; r.compile(null); parts.push(r.source); }
+                 { let r = /a/; r.compile(123); parts.push(r.source); }
+                 parts.push(RegExp.prototype.compile.name + ':' + RegExp.prototype.compile.length);
+                 parts.push(att(() => String(Uint8Array.from.call(123, [1, 2]).length)));
+                 parts.push(att(() => String(Uint8Array.from.call(null, [1, 2]).length)));
+                 parts.push(att(() => String(Uint8Array.from.call(undefined, [1, 2]).length)));
+                 parts.push(att(() => String(Uint8Array.from.call({}, [1, 2]).length)));
+                 parts.push(att(() => String(Uint8Array.from.call(function () {}, [1, 2]).length)));
+                 parts.push(att(() => String(Uint8Array.from.call(123, null).length)));
+                 parts.push(att(() => String(Uint8Array.from.call(123, { [Symbol.iterator]: 123 }).length)));
+                 parts.push(att(() => String(Uint8Array.from.call(123, 'ab').length)));
+                 { let nx = 0, ret = 0; const it = { [Symbol.iterator]() { return { next() { nx++; return { done: false, value: 1 }; }, 'return'() { ret++; return { done: true }; } }; } }; parts.push(att(() => String(Uint8Array.from.call(123, it).length)) + ':nx=' + nx + ':ret=' + ret); }
+                 { let nx = 0, ret = 0; const it = { [Symbol.iterator]() { return { next() { nx++; return nx <= 2 ? { done: false, value: nx } : { done: true }; }, 'return'() { ret++; return { done: true }; } }; } }; parts.push(att(() => String(Uint8Array.from.call(123, it).length)) + ':nx=' + nx + ':ret=' + ret); }
+                 { let nx = 0, ret = 0; const it = { [Symbol.iterator]() { return { next() { nx++; if (nx === 2) throw new Error('boom'); return { done: false, value: 1 }; }, 'return'() { ret++; return { done: true }; } }; } }; parts.push(att(() => String(Uint8Array.from.call(123, it).length)) + ':nx=' + nx + ':ret=' + ret); }
+                 parts.push(att(() => String(Uint8Array.from.call(123, { length: 4294967295 }).length)));
+                 { let lc = 0; const al = { 0: 9, 1: 8 }; Object.defineProperty(al, 'length', { configurable: true, get() { lc++; return lc === 1 ? 2 : 4294967295; } }); parts.push(att(() => String(Uint8Array.from.call(123, al).length)) + ':lc=' + lc); }
+                 { let nx = 0; const it = { [Symbol.iterator]() { return { next() { nx++; return { done: false, value: 1 }; } }; } }; parts.push(att(() => Uint8Array.from.call(123, it, 123)) + ':nx=' + nx); }
+                 parts.push(Uint8Array.from.call(Uint8Array, [1, 300]).join(','));
+                 { let nx = 0, ret = 0; const it = { [Symbol.iterator]() { return { next() { nx++; return nx <= 2 ? { done: false, value: 3 } : { done: true }; }, 'return'() { ret++; return { done: true }; } }; } }; parts.push(att(() => Uint8Array.from.call(function () {}, it).join(',')) + ':nx=' + nx + ':ret=' + ret); }
+                 { const a = new AggregateError([new Error('x'), 2], 'msg'); parts.push(a.name + ',' + a.message + ',' + a.errors.length + ',' + a.errors[0].message + ',' + (a instanceof AggregateError) + ',' + (a instanceof Error)); }
+                 { const a = new AggregateError([1]); parts.push(JSON.stringify(a.message) + ',' + a.errors[0]); }
+                 { const a = new AggregateError('ab', 'm'); parts.push(a.errors.join(',')); }
+                 { const a = new AggregateError([], 42); parts.push(a.message); }
+                 { const a = new AggregateError([], null); parts.push(JSON.stringify(a.message)); }
+                 { const a = new AggregateError([], undefined); parts.push(JSON.stringify(a.message)); }
+                 { let c = 0; const a = new AggregateError([], { [Symbol.toPrimitive]() { c++; return 'pp'; }, toString() { c += 10; return 'tt'; } }); parts.push(a.message + ':' + c); }
+                 { const log = []; const it = { [Symbol.iterator]() { log.push('iter'); return { next() { log.push('next'); return { done: true }; } }; } }; const a = new AggregateError(it, { toString() { log.push('msg'); return 'M'; } }); parts.push(log.join(',') + ':' + a.message); }
+                 { let fc = 0; const it = { [Symbol.iterator]() { fc++; return { next() { return { done: true }; } }; } }; parts.push(att(() => new AggregateError(it, { toString() { throw new Error('boom'); } })) + ':fc=' + fc); }
+                 { const log = []; parts.push(att(() => new AggregateError(123, { toString() { log.push('msg'); return 'M'; } })) + ':' + log.join(',')); }
+                 { const log = []; parts.push(att(() => new AggregateError(undefined, { toString() { log.push('msg'); return 'M'; } })) + ':' + log.join(',')); }
+                 { const a = AggregateError([7], 'pm'); parts.push(String(a instanceof AggregateError) + ',' + a.errors[0] + ',' + a.message); }
+                 { class MyAgg extends AggregateError {} const a = new MyAgg([9], 'mm'); parts.push(String(a instanceof MyAgg) + ',' + String(a instanceof AggregateError) + ',' + String(Object.getPrototypeOf(a) === MyAgg.prototype) + ',' + a.errors[0] + ',' + a.message); }
+                 { function NT() {} NT.prototype = Object.create(AggregateError.prototype); const a = Reflect.construct(AggregateError, [[3], 'rm'], NT); parts.push(String(Object.getPrototypeOf(a) === NT.prototype) + ',' + a.errors[0] + ',' + a.message); }
+                 parts.push(String(Object.getPrototypeOf(AggregateError) === Error) + ',' + String(AggregateError.prototype.constructor === AggregateError) + ',' + AggregateError.name + ',' + AggregateError.length);
+                 parts.push(att(() => new AggregateError({ length: 1, 0: 9 })));
+                 parts.push(att(() => new AggregateError()));
+                 { const huge = []; huge.length = 4294967295; parts.push(att(() => new AggregateError(huge))); }
+                 parts.push(att(() => new AggregateError('a'.repeat(3000000))));
+                 { let nx = 0, ret = 0; const it = { [Symbol.iterator]() { return { next() { nx++; return { done: false, value: 1 }; }, 'return'() { ret++; return { done: true }; } }; } }; parts.push(att(() => new AggregateError(it)) + ':nx=' + nx + ':ret=' + ret); }
+                 { let nx = 0, ret = 0; const it = { [Symbol.iterator]() { return { next() { nx++; return nx <= 2 ? { done: false, value: nx } : { done: true }; }, 'return'() { ret++; return { done: true }; } }; } }; parts.push(new AggregateError(it).errors.join(',') + ':nx=' + nx + ':ret=' + ret); }
+                 { let nx = 0, ret = 0; const it = { [Symbol.iterator]() { return { next() { nx++; if (nx === 2) throw new Error('boom'); return { done: false, value: 1 }; }, 'return'() { ret++; return { done: true }; } }; } }; parts.push(att(() => new AggregateError(it)) + ':nx=' + nx + ':ret=' + ret); }
+                 { let ret = 0; const it = { [Symbol.iterator]() { return { next() { return { done: false, get value() { throw new Error('valget'); } }; }, 'return'() { ret++; return { done: true }; } }; } }; parts.push(att(() => new AggregateError(it)) + ':ret=' + ret); }
+                 { let ret = 0; const it = { [Symbol.iterator]() { return { next() { return 123; }, 'return'() { ret++; return { done: true }; } }; } }; parts.push(att(() => new AggregateError(it)) + ':ret=' + ret); }
+                 { let ret = 0; const it = { [Symbol.iterator]() { return { next: 123, 'return'() { ret++; return { done: true }; } }; } }; parts.push(att(() => new AggregateError(it)) + ':ret=' + ret); }
+                 { let gc = 0; let idx = 0; const vals = [1, 2]; const it = { [Symbol.iterator]() { const o = {}; Object.defineProperty(o, 'next', { configurable: true, get() { gc++; return () => idx < vals.length ? { done: false, value: vals[idx++] } : { done: true }; } }); o.return = () => ({ done: true }); return o; } }; parts.push(new AggregateError(it).errors.join(',') + ':gc=' + gc); }
+                 { const it = { [Symbol.iterator]() { return { next() { throw new Error('nxorig'); }, 'return'() { throw new Error('retthrow'); } }; } }; parts.push(att(() => new AggregateError(it))); }
+                 parts.push(Iterator.from([1, 2]).toArray().join(','));
+                 parts.push([1, 2][Symbol.iterator]().toArray().join(','));
+                 parts.push(att(() => new Set([3, 4]).keys().toArray().join(',')));
+                 { let nx = 0, ret = 0; const o = { [Symbol.iterator]() { return this; }, next() { nx++; return nx <= 2 ? { done: false, value: nx } : { done: true }; }, 'return'() { ret++; return { done: true }; } }; parts.push(Iterator.prototype.toArray.call(o).join(',') + ':nx=' + nx + ':ret=' + ret); }
+                 { let idx = 0; const o = { next() { return idx < 2 ? { done: false, value: ++idx } : { done: true }; } }; parts.push(Iterator.prototype.toArray.call(o).join(',')); }
+                 { let gc = 0; let idx = 0; const vals = [1, 2]; const o = {}; Object.defineProperty(o, 'next', { configurable: true, get() { gc++; return () => idx < vals.length ? { done: false, value: vals[idx++] } : { done: true }; } }); parts.push(Iterator.prototype.toArray.call(o).join(',') + ':gc=' + gc); }
+                 { let gc = 0; const inner = [7, 8][Symbol.iterator](); const o = { next: inner.next.bind(inner) }; Object.defineProperty(o, Symbol.iterator, { configurable: true, get() { gc++; return () => inner; } }); parts.push(Iterator.prototype.toArray.call(o).join(',') + ':gc=' + gc); }
+                 parts.push(att(() => Iterator.prototype.toArray.call('ab')));
+                 parts.push(att(() => Iterator.prototype.toArray.call(123)));
+                 parts.push(att(() => Iterator.prototype.toArray.call(null)));
+                 parts.push(att(() => Iterator.prototype.toArray.call(undefined)));
+                 parts.push(att(() => Iterator.prototype.toArray.call({})));
+                 parts.push(att(() => Iterator.prototype.toArray.call({ next: 123 })));
+                 { let nx = 0, ret = 0; const o = { [Symbol.iterator]() { return this; }, next() { nx++; return { done: false, value: 1 }; }, 'return'() { ret++; return { done: true }; } }; parts.push(att(() => Iterator.prototype.toArray.call(o)) + ':nx=' + nx + ':ret=' + ret); }
+                 { let nx = 0, ret = 0; const o = { [Symbol.iterator]() { return this; }, next() { nx++; if (nx === 2) throw new Error('boom'); return { done: false, value: 1 }; }, 'return'() { ret++; return { done: true }; } }; parts.push(att(() => Iterator.prototype.toArray.call(o)) + ':nx=' + nx + ':ret=' + ret); }
+                 { let ret = 0; const o = { [Symbol.iterator]() { return this; }, next() { return { done: false, get value() { throw new Error('valget'); } }; }, 'return'() { ret++; return { done: true }; } }; parts.push(att(() => Iterator.prototype.toArray.call(o)) + ':ret=' + ret); }
+                 { let ret = 0; const o = { [Symbol.iterator]() { return this; }, next() { return 123; }, 'return'() { ret++; return { done: true }; } }; parts.push(att(() => Iterator.prototype.toArray.call(o)) + ':ret=' + ret); }
+                 { let vc = 0; let nx = 0; const o = { [Symbol.iterator]() { return this; }, next() { nx++; if (nx === 1) return { done: false, value: 5 }; return { done: true, get value() { vc++; return 9; } }; } }; parts.push(Iterator.prototype.toArray.call(o).join(',') + ':vc=' + vc); }
+                 function* gg() { yield 1; yield 2; }
+                 parts.push(att(() => gg().toArray().join(',')));
+                 parts.push(Iterator.from([1, 2]).toArray(99).join(','));
+                 parts.push(Iterator.prototype.toArray.name + ':' + Iterator.prototype.toArray.length);
+                 { const TAp = Object.getPrototypeOf(Uint8Array).prototype; parts.push(TAp.sort.name + ':' + TAp.toSorted.name + ':' + TAp.join.name + ':' + TAp.toLocaleString.name); }
+                 { const u = new Uint8Array([3, 1, 2]); const r = u.sort(); parts.push(String(r === u) + ',' + u.join(',')); }
+                 { const u = new Uint8Array([3, 1, 2]); u.sort((a, b) => a - b); parts.push(u.join(',')); }
+                 { const u = new BigInt64Array([2n, 1n]); u.sort((a, b) => a < b ? -1 : 1); parts.push(u.join(',')); }
+                 parts.push(att(() => { const u = new Uint8Array([3, 1, 2]); try { u.sort(123); } catch (err) { return 'X' + err.name + ':' + u.join(','); } return 'no'; }));
+                 { const u = new Uint8Array([3, 1, 2]); const r = u.toSorted(); parts.push(String(r === u) + ',' + String(r instanceof Uint8Array) + ',' + r.join(',') + ',' + u.join(',')); }
+                 { const u = new Uint8Array([3, 1, 2]); parts.push(u.toSorted((a, b) => b - a).join(',')); }
+                 parts.push(att(() => new Uint8Array([3, 1, 2]).toSorted(123)));
+                 parts.push(new Uint8Array([1, 2]).join('-'));
+                 { let c = 0; parts.push(new Uint8Array([1, 2]).join({ toString() { c++; return '-'; } }) + ':' + c); }
+                 parts.push(new Uint8Array([1, 2]).toLocaleString());
+                 parts.push(att(() => new Float64Array([1, 2]).toLocaleString('en', { minimumFractionDigits: 2 })));
+                 parts.push(new BigInt64Array([2n, 1n]).join(','));
+                 parts.push(new BigInt64Array([2n, 1n]).toLocaleString());
+                 { const buf = new ArrayBuffer(4); const u = new Uint8Array(buf); buf.transfer(); parts.push(att(() => u.sort()) + ',' + att(() => u.join(',')) + ',' + att(() => u.toSorted()) + ',' + att(() => u.toLocaleString())); }
+                 { const TAp = Object.getPrototypeOf(Uint8Array).prototype; parts.push(att(() => TAp.sort.call({}, undefined)) + ',' + att(() => TAp.join.call(null, ',')) + ',' + att(() => TAp.toLocaleString.call(undefined)) + ',' + att(() => TAp.toSorted.call([2, 1]))); }
+                 parts.push(att(() => new Uint8Array(1048577).sort()));
+                 parts.push(att(() => new Uint8Array(1048577).sort(() => 0)));
+                 parts.push(att(() => new Uint8Array(1048577).toSorted()));
+                 parts.push(att(() => new Uint8Array(1048577).toSorted(() => 0)));
+                 parts.push(att(() => new Uint8Array(1048577).sort(123)));
+                 parts.push(att(() => new Uint8Array(1048577).join(',')));
+                 parts.push(att(() => new Uint8Array(1048577).toLocaleString()));
+                 return parts.join('|');
+               }"#,
+        );
+        assert_eq!(
+            out,
+            r#"0.30000000000000004|3|XTypeError|XTypeError|XTypeError|XTypeError|XTypeError|XTypeError|3:1|3:1|XTypeError:nx=1:ret=1|2:nx=3:ret=1|XRangeError|XRangeError|XRangeError|XRangeError:nx=1048577:ret=1|3|sumPrecise:1|b*,ims,true|(?:),""|(?:),""|y+z,i|def,""|XTypeError|XSyntaxError|XSyntaxError|XSyntaxError|XTypeError|XTypeError|XTypeError|XTypeError:|XTypeError:|b:1|b,i:1|XRangeError|XRangeError:fc=1|XRangeError|XRangeError|b,i,true|true,0,false|null|123|compile:2|XTypeError|XTypeError|XTypeError|XTypeError|XTypeError|XTypeError|XTypeError|XTypeError|XRangeError:nx=1048577:ret=1|XTypeError:nx=3:ret=0|XError:nx=2:ret=1|XRangeError|XTypeError:lc=1|XTypeError:nx=0|1,44|XTypeError:nx=3:ret=0|AggregateError,msg,2,x,true,true|"",1|a,b|42|"null"|""|pp:1|msg,iter,next:M|XError:fc=0|XTypeError:msg|XTypeError:msg|true,7,pm|true,true,true,9,mm|true,3,rm|true,true,AggregateError,2|XTypeError|XTypeError|XRangeError|XRangeError|XRangeError:nx=1048577:ret=1|1,2:nx=3:ret=0|XError:nx=2:ret=1|XError:ret=1|XTypeError:ret=1|XTypeError:ret=1|1,2:gc=1|XError|1,2|1,2|3,4|1,2:nx=3:ret=0|1,2|1,2:gc=1|7,8:gc=0|XTypeError|XTypeError|XTypeError|XTypeError|XTypeError|XTypeError|XRangeError:nx=1048577:ret=1|XError:nx=2:ret=0|XError:ret=0|XTypeError:ret=0|5:vc=0|1,2|1,2|toArray:0|sort:toSorted:join:toLocaleString|true,1,2,3|1,2,3|1,2|XTypeError:3,1,2|false,true,1,2,3,3,1,2|3,2,1|XTypeError|1-2|1-2:1|1,2|1,2|2,1|2,1|XTypeError,XTypeError,XTypeError,XTypeError|XTypeError,XTypeError,XTypeError,XTypeError|XRangeError|XRangeError|XRangeError|XRangeError|XTypeError|XRangeError|XRangeError"#
         );
     }
 }

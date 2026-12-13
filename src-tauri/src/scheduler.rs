@@ -524,6 +524,26 @@ impl RotationScheduler {
     /// plan's late success must not clear the newer plan's bookkeeping.
     pub fn note_succeeded(&mut self, plan: &PlannedRotation) {
         if self.is_stale(plan) {
+            // A completable detached advance dropped as stale still showed
+            // its item: rebase the rollback base to that shown index before
+            // dropping it (see `rebase_position_prev_to_shown`), without
+            // touching the newer plan's failure/retry/deferred bookkeeping
+            // below.
+            if let RotationAction::ShowPlaylistItem {
+                playlist_id, index, ..
+            } = &plan.action
+            {
+                let tracked = self
+                    .detached_in_flight
+                    .get(&plan.monitor_id)
+                    .is_some_and(|(seq, target)| *seq == plan.seq && *target == Some(*index));
+                if tracked {
+                    self.rebase_position_prev_to_shown(
+                        &plan.monitor_id,
+                        (playlist_id.clone(), *index),
+                    );
+                }
+            }
             tracing::debug!(
                 "rotation scheduler: dropping stale success outcome for {} (seq {})",
                 plan.monitor_id,
@@ -565,6 +585,36 @@ impl RotationScheduler {
         } else {
             self.revision_deferred_positions.remove(&plan.monitor_id);
         }
+    }
+
+    /// Rebases the rollback base (`position_prev`) to `shown` — the index a
+    /// completable detached advance actually displayed — for a stale-drop.
+    ///
+    /// While the detached advance was in flight, a superseding advance's
+    /// `plan` deliberately did not overwrite the pre-detached base (the
+    /// detached target was unshown then). When the detached task then
+    /// completes successfully, its item *is* displayed, but its outcome is
+    /// stale (the superseding plan carries a newer `seq`), so it is dropped
+    /// without confirming anything. Leaving the pre-detached base standing
+    /// made the superseding advance's retry-exhaustion rollback restore —
+    /// and persist — that pre-detached index while the detached item shows.
+    /// Rebasing to the shown index (display truth) before the drop fixes
+    /// the rollback target. Only an existing base is rebased: with none
+    /// standing, a later shown advance already cleared it and the next
+    /// `plan` seeds its own base (see the `detached_suppress` exception
+    /// there), so resurrecting the detached index could only go stale.
+    /// The mirror updates under the schedules lock first (snapshot order,
+    /// as in `note_succeeded`).
+    fn rebase_position_prev_to_shown(&mut self, monitor_id: &str, shown: (String, usize)) {
+        if !self.position_prev.contains_key(monitor_id) {
+            return;
+        }
+        self.position_prev
+            .insert(monitor_id.to_string(), shown.clone());
+        let _live = LIVE_SCHEDULES.lock();
+        LIVE_POSITION_PREV
+            .lock()
+            .insert(monitor_id.to_string(), shown);
     }
 
     /// Cleans a superseded plan's advance bookkeeping for its own monitor:
@@ -4053,6 +4103,15 @@ fn note_outcome(
         }
         return false;
     }
+    // The tracked detached target for this plan, captured before the
+    // tracking entry is cleared below: the stale-drop rebase at the final
+    // gate needs to know this outcome belongs to the tracked in-flight
+    // advance (and which index it showed) after the entry is gone.
+    let detached_shown_index = scheduler
+        .detached_in_flight
+        .get(&plan.monitor_id)
+        .filter(|(seq, _)| *seq == plan.seq)
+        .and_then(|(_, target)| *target);
     if scheduler
         .detached_in_flight
         .get(&plan.monitor_id)
@@ -4107,6 +4166,36 @@ fn note_outcome(
     let accepted = executed_success(scheduler, &plan, &outcome, manual_current);
     if accepted {
         scheduler.note_succeeded(&plan);
+    } else if scheduler.is_stale(&plan)
+        && !outcome.failed
+        && !outcome.still_running
+        && !outcome.revision_dropped
+        && !outcome.superseded
+        && manual_current
+        && playlist_revision_current(&plan)
+    {
+        // Stale-drop of a completable detached advance: every
+        // `executed_success` condition except staleness holds, so the
+        // detached task ran to completion and its item is displayed —
+        // but a newer plan superseded its `seq`, so nothing is confirmed.
+        // Rebase the rollback base to the shown index (display truth)
+        // before dropping it, or the superseding advance's exhaustion
+        // rollback restores and persists the pre-detached index. Failed,
+        // revision-dropped and superseded outcomes never reach this gate
+        // (handled above) and never showed their item, so they do not
+        // rebase.
+        if let (
+            RotationAction::ShowPlaylistItem {
+                playlist_id, index, ..
+            },
+            Some(shown),
+        ) = (&plan.action, detached_shown_index)
+        {
+            if shown == *index {
+                scheduler
+                    .rebase_position_prev_to_shown(&plan.monitor_id, (playlist_id.clone(), *index));
+            }
+        }
     }
     accepted
 }
@@ -5851,6 +5940,52 @@ mod tests {
         note_outcome(&mut s, launch[0].clone(), PLAN_FAILED, secs(t0, 60), true);
         assert!(!s.detached_in_flight.contains_key("A"));
         assert_eq!(s.position_prev.get("A"), Some(&("p1".into(), 0)));
+    }
+
+    #[test]
+    fn a_stale_completable_detached_success_rebases_position_prev_to_its_shown_index() {
+        let _guard = MANUAL_NOTES_TEST_LOCK.lock();
+        let t0 = Instant::now();
+        let p = playlist(PlaylistMode::Mixed, vec![ws("a"), ws("b"), ws("c")]);
+        let ticks = [playlist_tick("A", &p)];
+        let mut s = RotationScheduler::new(0);
+        s.restore_positions(HashMap::from([("A".to_string(), ("p1".to_string(), 0))]));
+        let launch = s.plan(t0, &ticks, 0, false);
+        assert_eq!(s.position_prev.get("A"), Some(&("p1".into(), 0)));
+        // The launch advance (to index 1) outlives the timeout detached; the
+        // superseding advance (to index 2) is emitted while it is in flight,
+        // so the rollback base stays the pre-detached index 0 for now.
+        note_outcome(&mut s, launch[0].clone(), PLAN_STILL_RUNNING, t0, true);
+        let second = s.plan(secs(t0, 60), &ticks, 0, false);
+        assert_eq!(second.len(), 1);
+        assert_eq!(s.position_prev.get("A"), Some(&("p1".into(), 0)));
+        // The detached task completes successfully — its item (index 1) is
+        // displayed — but its outcome is stale (the superseding plan has a
+        // newer seq), so it confirms nothing and records no retry. It must
+        // still rebase the rollback base to its shown index.
+        let accepted = note_outcome(
+            &mut s,
+            launch[0].clone(),
+            PlanOutcome::default(),
+            secs(t0, 60),
+            true,
+        );
+        assert!(!accepted, "a stale outcome is never an accepted success");
+        assert!(s.retries.is_empty());
+        assert!(s.failures.is_empty());
+        assert_eq!(
+            s.position_prev.get("A"),
+            Some(&("p1".into(), 1)),
+            "stale completable detached advance rebases to its shown index"
+        );
+        // The superseding advance exhausting its retries therefore rolls
+        // back to the displayed detached item (1), not the pre-detached 0.
+        for _ in 0..=MAX_RETRIES {
+            s.note_failed(second[0].clone(), t0);
+        }
+        assert_eq!(s.playlist_index("A"), Some(1));
+        assert_eq!(s.positions.get("A"), Some(&("p1".to_string(), 1)));
+        assert!(!s.position_prev.contains_key("A"));
     }
 
     #[test]

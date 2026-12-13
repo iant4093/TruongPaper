@@ -95,6 +95,15 @@ export const storedAlbumsFeaturedOnly = (): boolean | null => {
 let albumsFeaturedWritePendingCount = 0;
 let albumsFeaturedWritePendingSnapshot = false;
 let lastSentAlbumsFeaturedOnly: boolean | null = null;
+/** Shared monotonic clock for the sent-vs-status preference stamps below:
+ *  every tracked send/land and every landed photoStatus snapshot takes the
+ *  next tick, so "sent newer than status" is a plain stamp comparison. */
+let albumsFeaturedClock = 0;
+let lastSentAlbumsFeaturedStamp = 0;
+let photoStatusLandedStamp = 0;
+try {
+  if (useAppStore.getState().photoStatus) photoStatusLandedStamp = ++albumsFeaturedClock;
+} catch { /* no status yet: stamp 0 (older than any send) */ }
 const albumsFeaturedWriteListeners = new Set<() => void>();
 const notifyAlbumsFeaturedWrite = (): void => {
   const pending = albumsFeaturedWritePendingCount > 0;
@@ -109,12 +118,21 @@ const subscribeAlbumsFeaturedWrite = (listener: () => void): (() => void) => {
 const getAlbumsFeaturedWriteSnapshot = (): boolean => albumsFeaturedWritePendingSnapshot;
 export const useAlbumsFeaturedWritePending = (): boolean =>
   useSyncExternalStore(subscribeAlbumsFeaturedWrite, getAlbumsFeaturedWriteSnapshot, getAlbumsFeaturedWriteSnapshot);
-/** The featured value to send with a mode write NOW: the persisted/
- *  remembered preference, falling back to the last value actually sent
- *  by a tracked write. Callers gate on `isAlbumsFeaturedWritePending`
- *  first, so a send never races an in-flight toggle with a stale read. */
-export const albumsFeaturedOnlyAtSend = (): boolean | null =>
-  storedAlbumsFeaturedOnly() ?? lastSentAlbumsFeaturedOnly;
+/** The featured value to send with a mode write NOW: the sent mirror when
+ *  the last tracked send LANDED newer than the current photoStatus
+ *  snapshot did — after a landed write whose status refresh failed, the
+ *  store still holds the pre-write status, and preferring its stale
+ *  persisted flag over the sent/mirrored value would re-send the old
+ *  preference and revert a landed write. Otherwise the persisted/
+ *  remembered preference, falling back to the last sent value. Callers
+ *  gate on `isAlbumsFeaturedWritePending` first, so a send never races an
+ *  in-flight toggle with a stale read. */
+export const albumsFeaturedOnlyAtSend = (): boolean | null => {
+  if (lastSentAlbumsFeaturedOnly !== null && lastSentAlbumsFeaturedStamp > photoStatusLandedStamp) {
+    return lastSentAlbumsFeaturedOnly;
+  }
+  return storedAlbumsFeaturedOnly() ?? lastSentAlbumsFeaturedOnly;
+};
 const photoFilterTrackingMark = Symbol('albums-featured-write-tracked');
 const ensurePhotoFilterWriteTracking = (): void => {
   try {
@@ -122,16 +140,26 @@ const ensurePhotoFilterWriteTracking = (): void => {
     if (!current || (current as unknown as Record<symbol, unknown>)[photoFilterTrackingMark]) return;
     const wrapped = async (mode: FilterMode, featuredOnly: boolean): Promise<void> => {
       const previousSent = lastSentAlbumsFeaturedOnly;
+      const previousStamp = lastSentAlbumsFeaturedStamp;
       lastSentAlbumsFeaturedOnly = featuredOnly;
+      lastSentAlbumsFeaturedStamp = ++albumsFeaturedClock;
       albumsFeaturedWritePendingCount += 1;
       notifyAlbumsFeaturedWrite();
       try {
         await current(mode, featuredOnly);
         rememberAlbumsFeaturedOnly(featuredOnly);
+        // Landed: restamp the sent mirror so it stays newer than a status
+        // snapshot landed during the write's own (possibly stale/failed)
+        // refresh — the landed write is the preference until a genuinely
+        // later status lands. Only when no newer write superseded it.
+        if (lastSentAlbumsFeaturedOnly === featuredOnly) lastSentAlbumsFeaturedStamp = ++albumsFeaturedClock;
       } catch (err) {
         // Failed write: its optimistic sent value must not linger as
         // the preference (only restore if no newer write superseded it).
-        if (lastSentAlbumsFeaturedOnly === featuredOnly) lastSentAlbumsFeaturedOnly = previousSent;
+        if (lastSentAlbumsFeaturedOnly === featuredOnly) {
+          lastSentAlbumsFeaturedOnly = previousSent;
+          lastSentAlbumsFeaturedStamp = previousStamp;
+        }
         throw err;
       } finally {
         albumsFeaturedWritePendingCount = Math.max(0, albumsFeaturedWritePendingCount - 1);
@@ -153,6 +181,11 @@ try { ensurePhotoFilterWriteTracking(); } catch { /* store unavailable at import
 try {
   useAppStore.subscribe((state, prevState) => {
     if (state.setPhotoFilter !== prevState.setPhotoFilter) ensurePhotoFilterWriteTracking();
+    // Stamp each landed status snapshot (identity change): the sent
+    // mirror only outranks the status while its stamp is newer.
+    try {
+      if (state.photoStatus !== prevState.photoStatus) photoStatusLandedStamp = ++albumsFeaturedClock;
+    } catch { /* status stamp is best-effort */ }
   });
 } catch { /* store subscribe unavailable: import-time wrap + mount re-check stand */ }
 

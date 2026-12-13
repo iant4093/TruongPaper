@@ -143,6 +143,35 @@ const chargeDistinctConditionString = (value: string): boolean => {
   return false;
 };
 
+/** Charge ONE actual string scan (trim/Number/String) length-scaled, on
+ *  EVERY execution — unlike chargeDistinctConditionString, repeats are NOT
+ *  free: when a string cache is full (or thrashing), a repeated megabyte
+ *  operand really is rescanned, up to ~4x per arithmetic addition, and
+ *  uncharged rescans froze render. A rejected charge latches the budget
+ *  flag (parse sites fail open) and callers skip the scan itself. */
+const chargeStringScan = (value: string): boolean => {
+  const charger = conditionScanCharger;
+  if (!charger) return true;
+  if (conditionScanBudgetExceeded) return false;
+  if (charger(value.length)) return true;
+  conditionScanBudgetExceeded = true;
+  return false;
+};
+
+/** Bounded-ring set for the per-evaluation string caches: past the cap the
+ *  oldest entry (insertion order) is evicted for the new one, so a hot
+ *  operand stays memoized instead of every repeat rescanning once the
+ *  cache fills. Charging (chargeStringScan) still bounds the thrash case
+ *  where distinct operands cycle past the cap. */
+const STRING_CACHE_MAX = 1024;
+function setBoundedStringCache<V>(cache: Map<string, V>, key: string, value: V): void {
+  if (!cache.has(key) && cache.size >= STRING_CACHE_MAX) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+  cache.set(key, value);
+}
+
 /** Bool encodings Wallpaper Engine mixes freely: true, 1, '1', 'true' (and their falses),
  *  with strings compared trimmed and case-folded (' True ', 'FALSE'). */
 function asBool(value: ConditionValue): boolean | null {
@@ -152,6 +181,10 @@ function asBool(value: ConditionValue): boolean | null {
       const hit = cache.get(value);
       if (hit !== undefined || cache.has(value)) return hit ?? null;
     }
+    // Cache miss = a real trim/Number scan of this operand: charge it
+    // length-scaled on every miss (even cache-full repeats), so rescans
+    // exhaust the step budget and fail open instead of running uncharged.
+    if (!chargeStringScan(value)) return null;
     let result: boolean | null;
     const trimmed = value.trim();
     if (trimmed === '') {
@@ -176,7 +209,7 @@ function asBool(value: ConditionValue): boolean | null {
       const numeric = Number(trimmed);
       result = numeric === 0 ? false : numeric === 1 ? true : null;
     }
-    if (cache && cache.size < 1024) cache.set(value, result);
+    if (cache) setBoundedStringCache(cache, value, result);
     return result;
   }
   if (value === true || value === 1) return true;
@@ -197,8 +230,17 @@ function conditionTruthy(value: ConditionValue): boolean {
     }
     if (!chargeDistinctConditionString(value)) return false;
     const bool = asBool(value);
-    const result = bool !== null ? bool : value.trim() !== '';
-    if (cache && cache.size < 1024) cache.set(value, result);
+    if (conditionScanBudgetExceeded) return false;
+    let result: boolean;
+    if (bool !== null) {
+      result = bool;
+    } else {
+      // The trim below is its own full scan on every cache miss (a repeat
+      // operand past a full cache rescans it): charge it per execution.
+      if (!chargeStringScan(value)) return false;
+      result = value.trim() !== '';
+    }
+    if (cache) setBoundedStringCache(cache, value, result);
     return result;
   }
   const bool = asBool(value);
@@ -254,6 +296,7 @@ function conditionEquals(a: ConditionValue, b: ConditionValue): boolean {
   }
   const ab = asBool(a);
   const bb = asBool(b);
+  if (conditionScanBudgetExceeded) return false;
   if (ab !== null && bb !== null) return ab === bb;
   if (ab !== null || bb !== null) {
     // Only one side is bool-encoded: fall back to plain/numeric equality (true vs 2 is false).
@@ -294,6 +337,7 @@ function conditionRelational(op: string, lhs: ConditionValue, rhs: ConditionValu
   // lexicographic string path below.
   const lhsBool = asBool(lhs);
   const rhsBool = asBool(rhs);
+  if (conditionScanBudgetExceeded) return null;
   if (lhsBool !== null && rhsBool !== null) {
     const a = lhsBool ? 1 : 0;
     const b = rhsBool ? 1 : 0;
@@ -338,6 +382,11 @@ function conditionNumber(value: ConditionValue): number {
     }
     // One Number() per distinct string operand per evaluation (cached
     // below): the -0 probe and the fallback share this single conversion.
+    // Charge that scan length-scaled on every miss — past a full cache a
+    // repeat operand rescans Number() uncharged (the `+` probe plus the
+    // applyArithmetic call made it up to 4x per addition); the charge makes
+    // those rescans exhaust the budget -> fail open.
+    if (!chargeStringScan(value)) return NaN;
     const numeric = Number(value);
     let result: number;
     if (Object.is(numeric, -0)) {
@@ -348,7 +397,7 @@ function conditionNumber(value: ConditionValue): number {
       const bool = asBool(value);
       result = bool !== null ? (bool ? 1 : 0) : numeric;
     }
-    if (cache && cache.size < 1024) cache.set(value, result);
+    if (cache) setBoundedStringCache(cache, value, result);
     return result;
   }
   if (Array.isArray(value)) {
@@ -951,6 +1000,10 @@ export function evaluatePropertyCondition(
   // '+' string concatenation (incl. array join(',') coercion) materializes a
   // new string: charge its exact produced length before computing it.
   const applyArithCharged = (op: string, lhs: ConditionValue, rhs: ConditionValue): ConditionValue | typeof PARSE_FAILURE => {
+    // A scan charged past the budget during an earlier probe/operand fails
+    // the whole condition open here, so a long addition chain stops at the
+    // budget instead of rescanning operands per operator.
+    if (conditionScanBudgetExceeded) return PARSE_FAILURE;
     if (op === '+') {
       let produced: number | null = null;
       if (Array.isArray(lhs) || Array.isArray(rhs)) {
@@ -961,8 +1014,11 @@ export function evaluatePropertyCondition(
         produced = String(lhs).length + String(rhs).length;
       }
       if (produced !== null && !chargeProduced(produced)) return PARSE_FAILURE;
+      if (conditionScanBudgetExceeded) return PARSE_FAILURE;
     }
-    return applyArithmetic(op, lhs, rhs);
+    const merged = applyArithmetic(op, lhs, rhs);
+    if (conditionScanBudgetExceeded) return PARSE_FAILURE;
+    return merged;
   };
   type ArithParseFn = (depth?: number) => ConditionValue | typeof PARSE_FAILURE;
   const parsePower: ArithParseFn = (depth = 0) => {
@@ -976,7 +1032,9 @@ export function evaluatePropertyCondition(
       pos += 1;
       const right = parsePower(depth);
       if (right === PARSE_FAILURE) return PARSE_FAILURE;
-      return applyArithmetic('**', left, right);
+      const powered = applyArithmetic('**', left, right);
+      if (conditionScanBudgetExceeded) return PARSE_FAILURE;
+      return powered;
     }
     return left;
   };

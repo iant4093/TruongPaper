@@ -1153,12 +1153,20 @@ fn value_to_bool(v: &Value) -> Option<bool> {
     match v {
         Value::Bool(b) => Some(*b),
         Value::Number(n) | Value::BigNumber(n, _) => Some(*n != 0.0),
-        // Mirror `coerce_bool` for bound/live values (`"true"`/`"1"`).
-        Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
-            "true" | "1" => Some(true),
-            "false" | "0" => Some(false),
-            _ => None,
-        },
+        // Mirror `coerce_bool` for bound/live values (`"true"`/`"1"`,
+        // plus float-form numeric strings `"1.0"`/`"0.0"`/`"2"`).
+        Value::String(s) => {
+            let t = s.trim().to_ascii_lowercase();
+            match t.as_str() {
+                "true" | "1" => Some(true),
+                "false" | "0" => Some(false),
+                _ => t
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|n| n.is_finite())
+                    .map(|n| n != 0.0),
+            }
+        }
         _ => None,
     }
 }
@@ -1247,6 +1255,37 @@ fn build_object_bounds(
     }
 }
 
+/// Conditional-name string form (the `de_condition_name` equivalent):
+/// a bare string counts verbatim; a repeated single-key `{"value": …}`
+/// wrapper (all keys `value`, last wins) unwraps first; bool/number
+/// scalars normalize to their string form (`2`, `2.5`, `true`, with big
+/// integers kept as their verbatim lexeme). Null/array/object names
+/// are no name at all.
+fn condition_name_string(v: &Value) -> Option<String> {
+    let mut v = v;
+    loop {
+        match v {
+            Value::Object(entries)
+                if !entries.is_empty() && entries.iter().all(|(k, _)| k == "value") =>
+            {
+                match entries.last() {
+                    // Duplicate `value` keys: unwrap the last-wins entry.
+                    Some((_, inner)) => v = inner,
+                    _ => return None,
+                }
+            }
+            _ => break,
+        }
+    }
+    match v {
+        Value::String(s) => Some(s.clone()),
+        Value::Bool(b) => Some(b.to_string()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::BigNumber(_, lexeme) => Some(lexeme.clone()),
+        _ => None,
+    }
+}
+
 /// Builds a we-formats `UserBoundValue` from raw JSON (Form A/B/C) for fields the schema lacks.
 /// A binding whose `value` is itself a binding object re-resolves
 /// recursively (bounded depth, like `resolve_bound_with`): the inner
@@ -1281,10 +1320,14 @@ where
         let user = match v.get("user") {
             Some(Value::String(name)) => Some(UserConditionSpec::PropertyName(name.clone())),
             Some(obj @ Value::Object(_)) => {
-                obj.get("name")
-                    .and_then(Value::as_str)
-                    .map(|name| UserConditionSpec::Conditional {
-                        name: name.to_string(),
+                // The conditional name accepts the same wrapped /
+                // scalar forms as the condition below (see
+                // `condition_name_string`): bare-string-only here
+                // dropped wrapped (`{"value": "x"}`) and numeric
+                // names to `user = None`, losing the whole binding.
+                obj.get("name").and_then(condition_name_string).map(|name| {
+                    UserConditionSpec::Conditional {
+                        name,
                         // Mirror `de_condition`: string conditions count
                         // verbatim and number/bool conditions are
                         // normalized to their string form (`2`, `2.5`,
@@ -1335,7 +1378,8 @@ where
                                 _ => None,
                             }
                         }),
-                    })
+                    }
+                })
             }
             _ => None,
         };

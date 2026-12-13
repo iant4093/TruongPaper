@@ -35,9 +35,11 @@ fn main() -> anyhow::Result<()> {
         let mode = unsafe { kCFRunLoopDefaultMode };
         CFRunLoop::run_in_mode(mode, Duration::from_millis(16), false);
     }
-    if frames == 0 {
+    if frames < 10 {
+        eprintln!("FAIL: only {frames} frame(s) decoded within 5s, expected 10");
         anyhow::bail!(
-            "no frames decoded (item status {:?}, error {:?})",
+            "only {frames} frame(s) decoded within 5s, expected 10 \
+             (item status {:?}, error {:?})",
             decoder.item_status(),
             decoder.item_error()
         );

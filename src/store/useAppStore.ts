@@ -897,6 +897,18 @@ export const useAppStore = create<AppState>((set, get) => {
    *  not supersede a queued `settings://changed` payload in the consumption
    *  fallback (the payload is then the freshest known backend value). */
   let settingsWriteConfirmedSeq = 0;
+  /** Latest settings WRITE seq whose landed value was SYNTHESIZED locally (its
+   *  `settings_update` landed but BOTH verification reads failed, so the
+   *  synthesis in `updateSettings` noted the intended canonical value without
+   *  advancing `settingsWriteConfirmedSeq` — deliberately, since no backend
+   *  re-read succeeded). Tracked distinctly (the max synthesized seq, a range
+   *  bound over the monotonic write seqs) because such a write DID land
+   *  backend-side and published locally: the queued `settings://changed`
+   *  settle-time fallback and the deferred-event landing must treat a
+   *  post-arrival synthesized write as superseding exactly like a confirmed
+   *  re-read, or they would publish the older payload verbatim over it and
+   *  poison `confirmedSettings` (the rollback target) with the stale value. */
+  let settingsSynthesizedSeq = 0;
   /** Global chain serializing `settings_update` invokes (like the per-wallpaper
    *  favorite chain): each write's invoke waits for the previous write's invoke
    *  to settle, so backend hits land in call order even when an older invoke is
@@ -2898,10 +2910,16 @@ export const useAppStore = create<AppState>((set, get) => {
               }
               return;
             }
-            if (settingsWriteConfirmedSeq > seqAtArrival || arrivalSeq <= publishedSettingsSeq) {
+            if (settingsWriteConfirmedSeq > seqAtArrival || settingsSynthesizedSeq > seqAtArrival || arrivalSeq <= publishedSettingsSeq) {
               // Also drop when a NEWER settings event already published:
               // this older deferred payload must never republish over it
               // (and poison the rollback target via `noteConfirmedSettings`).
+              // A post-arrival SYNTHESIZED write (landed backend-side, both
+              // verification reads failed — `settingsWriteConfirmedSeq` is
+              // deliberately NOT advanced for it) supersedes this payload
+              // exactly like a confirmed re-read: its intended value already
+              // published locally, so republishing over it would also poison
+              // the rollback target.
               publishedSettingsSeq = Math.max(publishedSettingsSeq, arrivalSeq);
               return;
             }
@@ -4396,15 +4414,21 @@ export const useAppStore = create<AppState>((set, get) => {
       // value must roll back to that confirmed value, never to the predecessor's
       // still-unconfirmed optimistic one.
       if (settingsInFlight === 0) { confirmedSettings = before; confirmedSettingsSeq = seq; }
-      settingsInFlight++;
-      settingsWriteRuns++;
-      // Show the change at once; the backend value replaces it when the write returns.
-      if (before) set({ settings: { ...before, ...partial } });
       // Set once THIS write's `settings_update` invoke has resolved: only
       // then can a catch below be a verification-read failure on a LANDED
       // write (see the superseded intended-check in the catch).
       let updateLanded = false;
       try {
+        // Counters increment INSIDE the try (with the optimistic spread/set):
+        // a throw there (a throwing getter on `partial`/`before`, a throwing
+        // subscriber) must still reach the `finally` that decrements them —
+        // incremented before the try, such a throw stuck both counters
+        // forever (`settingsInFlight`/`settingsWriteRuns` never draining
+        // wedges every later write gate and cache converge).
+        settingsInFlight++;
+        settingsWriteRuns++;
+        // Show the change at once; the backend value replaces it when the write returns.
+        if (before) set({ settings: { ...before, ...partial } });
         // Serialized globally: this invoke waits for the previous write's
         // `settings_update` invoke to settle (the optimistic value above is
         // already shown). The chain tail never rejects, so a failed predecessor
@@ -4604,11 +4628,16 @@ export const useAppStore = create<AppState>((set, get) => {
                   ? withLatestCacheLimit(intendedSettings) : intendedSettings;
                 noteConfirmedSettings(seq, guardedIntended);
                 // Synthesis-only knowledge must NOT advance
-                // `settingsWriteConfirmedSeq`: no backend re-read succeeded,
-                // so a queued external `settings://changed` arrival is not
-                // superseded by this write — the settle-time consumption
-                // fallback consults that seq to decide whether the queued
-                // payload may still publish when its own re-read fails.
+                // `settingsWriteConfirmedSeq`: no backend re-read succeeded.
+                // It DOES advance the distinct `settingsSynthesizedSeq`:
+                // this write landed backend-side and its intended value is
+                // what's published/noted, so a queued external
+                // `settings://changed` arrival from BEFORE this write must
+                // not publish over it at settle-time consumption (or in the
+                // deferred-event landing) — those gates consult BOTH seqs,
+                // so synthesis supersedes older arrivals without pretending
+                // a verification re-read succeeded.
+                settingsSynthesizedSeq = Math.max(settingsSynthesizedSeq, seq);
                 // This synthesis (with the earlier landed patches merged
                 // above) now accounts for every patch up to this seq.
                 landedUnverifiedSettingsPatches = landedUnverifiedSettingsPatches.filter((p) => p.seq > seq);
@@ -4704,15 +4733,22 @@ export const useAppStore = create<AppState>((set, get) => {
           } catch {
             if (stillCurrent() && consumedPayload
               && (settingsSeqAtConsume === consumedWriteSeq
-                || settingsWriteConfirmedSeq <= consumedWriteSeq)) {
+                || settingsWriteConfirmedSeq <= consumedWriteSeq)
+              && settingsSynthesizedSeq <= consumedWriteSeq) {
               // No write started after the queued arrival, OR the intervening
               // write(s) started after it but never actually confirmed a
               // re-read (double-failed/rolled back to the pre-write confirmed
-              // value): the payload is the freshest known backend value, so
-              // it is the fallback publish. Only when a superseding write
-              // truly confirmed/re-read is the payload stale vs its own
-              // published re-read (the superseded branch below) — noting it
-              // under that write's seq would corrupt confirmedSettings.
+              // value) AND none of them synthesized a landed value: the
+              // payload is the freshest known backend value, so it is the
+              // fallback publish. Only when a superseding write truly
+              // confirmed/re-read — or landed backend-side with both reads
+              // failing, i.e. SYNTHESIZED its intended value without
+              // advancing `settingsWriteConfirmedSeq` (the distinct
+              // `settingsSynthesizedSeq` gate above) — is the payload stale
+              // vs its own published value (the superseded branch below):
+              // publishing it would overwrite the synthesized write locally
+              // and, via `noteConfirmedSettings`, poison the rollback target
+              // with the pre-write payload.
               clearIfOurs();
               settingsLandedSeq += 1;
               publishedSettingsSeq = Math.max(publishedSettingsSeq, consumedSeq);
@@ -4726,9 +4762,12 @@ export const useAppStore = create<AppState>((set, get) => {
             } else if (stillCurrent() && consumedPayload) {
               // Superseded fallback — gated on the intervening write having
               // ACTUALLY confirmed/re-read (`settingsWriteConfirmedSeq`
-              // past the arrival's write seq) so a double-failed intervening
-              // write cannot drop this backend change: clear without
-              // publishing the stale payload over that confirmed value.
+              // past the arrival's write seq) or landed-and-synthesized
+              // (`settingsSynthesizedSeq` past it; synthesis deliberately
+              // does not advance the confirmed seq) so a merely
+              // double-failed intervening write cannot drop this backend
+              // change: clear without publishing the stale payload over
+              // that confirmed/synthesized value.
               clearIfOurs();
               publishedSettingsSeq = Math.max(publishedSettingsSeq, consumedSeq);
             } else if (publishedSettingsSeq >= consumedSeq) {

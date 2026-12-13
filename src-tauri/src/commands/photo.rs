@@ -21,7 +21,7 @@ use reqwest::Client;
 use rusqlite::Connection;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, State};
 use truongpaper_core::AppSettings;
@@ -57,6 +57,35 @@ impl Drop for PhotoApplyGuard {
     fn drop(&mut self) {
         PHOTO_APPLIES_IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
     }
+}
+
+/// Generation of photo-command quiet-filter clears (manual refill /
+/// retry / cache clear / blacklist-skip below), bumped by
+/// [`clear_quiet_filters`]. A refill captures this at its start
+/// alongside the settings budget generation
+/// (`crate::commands::settings::quiet_filter_clear_generation`, whose
+/// bump is settings-private): if a photo-command clear landed while
+/// the refill was in flight, the refill's completion must not
+/// re-insert the entry the clear just removed — the resurrected entry
+/// would quiet-suppress refills for the whole (≤6 h) quiet period,
+/// and on a manual refill only the first orientation pass is forced,
+/// so the second pass would download nothing. Discarding the insert
+/// when the generation advanced since the refill started is the
+/// in-refill half of the settings path's generation-tagged deferred
+/// clear, applied at the insert instead of behind the refill mutex.
+static QUIET_FILTER_CLEAR_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+fn quiet_filter_clear_generation() -> u64 {
+    QUIET_FILTER_CLEAR_GENERATION.load(Ordering::SeqCst)
+}
+
+/// Clears every quiet-filter entry and advances the clear generation
+/// first, so an in-flight refill finishing afterwards discards its
+/// quiet insert (see [`QUIET_FILTER_CLEAR_GENERATION`]) instead of
+/// resurrecting a cleared entry.
+fn clear_quiet_filters(state: &PhotoServiceState) {
+    QUIET_FILTER_CLEAR_GENERATION.fetch_add(1, Ordering::SeqCst);
+    state.quiet_filters.lock().clear();
 }
 /// Photos kept on disk per filter and display orientation before the daily download budget
 /// applies (a new install or a new album is not stuck on one photo for a day).
@@ -641,6 +670,11 @@ impl PhotoServiceState {
         // afterwards, but must carry the pre-bump generation so the
         // bump's deferred clear removes it (see settings.rs).
         let refill_generation = crate::commands::settings::quiet_filter_clear_generation();
+        // Photo-command clear generation at refill start: a manual
+        // refill/retry/cache-clear/blacklist-skip clear landing while
+        // this refill downloads must win over this refill's completion
+        // insert below (see `clear_quiet_filters`).
+        let local_clear_generation = quiet_filter_clear_generation();
         if !force_deck_refresh {
             let quiet = self
                 .quiet_filters
@@ -680,12 +714,21 @@ impl PhotoServiceState {
             force_deck_refresh,
         )
         .await;
-        if let Some(quiet) = outcome.as_ref().ok().and_then(quiet_period) {
-            self.quiet_filters
-                .lock()
-                .insert(key, (std::time::Instant::now() + quiet, refill_generation));
-        } else if outcome.is_ok() {
-            self.quiet_filters.lock().remove(&key);
+        // Generation-check on insert: if a photo-command clear landed
+        // while this refill was downloading, its quiet verdict is
+        // stale — discard the insert (and skip the remove, which could
+        // otherwise drop an entry a post-clear refill just inserted)
+        // so the cleared filter is not resurrected for the quiet
+        // period. The settings budget bump's own deferred clear still
+        // governs entries stamped with `refill_generation`.
+        if quiet_filter_clear_generation() == local_clear_generation {
+            if let Some(quiet) = outcome.as_ref().ok().and_then(quiet_period) {
+                self.quiet_filters
+                    .lock()
+                    .insert(key, (std::time::Instant::now() + quiet, refill_generation));
+            } else if outcome.is_ok() {
+                self.quiet_filters.lock().remove(&key);
+            }
         }
         outcome
     }
@@ -2445,7 +2488,11 @@ pub async fn photo_trigger_refill(
     state: State<'_, PhotoServiceState>,
 ) -> Result<(), String> {
     // Asked for by the user: try again even where the last refill found nothing new.
-    state.quiet_filters.lock().clear();
+    // Generation-bumping clear: an in-flight refill's quiet insert is
+    // discarded on completion instead of resurrecting the entry (which
+    // would quiet-suppress the second orientation pass — only the
+    // first pass is forced).
+    clear_quiet_filters(&state);
     trigger_refill(&app, &state, true, true).await
 }
 
@@ -2456,7 +2503,7 @@ pub async fn photo_retry_now(
     state: State<'_, PhotoServiceState>,
 ) -> Result<(), String> {
     state.limiter.clear_backoff();
-    state.quiet_filters.lock().clear();
+    clear_quiet_filters(&state);
     trigger_refill(&app, &state, true, true).await
 }
 
@@ -2508,6 +2555,14 @@ pub(crate) async fn trigger_refill(
         // captured before the loop. The deck refresh still happens at
         // most once, on the first pass that actually refills.
         let mut first = true;
+        // Exactly one unfiltered pass must run whenever the loop is in
+        // (or flips to) no-orientation-filtering mode: tracking that
+        // pass explicitly (instead of breaking on the second loop
+        // iteration) covers the flip landing mid-loop — e.g.
+        // skip-mismatched turned off during the landscape filtered
+        // pass, where the portrait iteration then took the unfiltered
+        // `break` without ever downloading unfiltered.
+        let mut unfiltered_done = false;
         for portrait in [false, true] {
             // Per-iteration gate: the updater window can open during an earlier
             // orientation's refill (or the refill-mutex wait above), and later
@@ -2525,11 +2580,14 @@ pub(crate) async fn trigger_refill(
                 filter.required_orientation =
                     Some(display_orientation(portrait).as_str().to_string());
             } else {
-                // No orientation filtering: a single unfiltered pass.
+                // No orientation filtering: exactly one unfiltered
+                // pass across the whole loop, on whichever iteration
+                // first observes the setting off.
                 filter.required_orientation = None;
-                if portrait {
+                if unfiltered_done {
                     break;
                 }
+                unfiltered_done = true;
             }
             // Refresh the shared filter deck at most once across portrait/landscape passes.
             state
@@ -3585,7 +3643,9 @@ pub async fn photo_blacklist_and_skip(
         // exhausted by an earlier refill early-returns the rotation's refill
         // (and the empty-display retry behind it) for hours, leaving the
         // display empty until the quiet expiry or a manual action.
-        state.quiet_filters.lock().clear();
+        // Generation-bumping clear, so an in-flight refill cannot
+        // resurrect the entry on completion.
+        clear_quiet_filters(&state);
         if photo_rotate_next(app.clone(), state.clone(), Some(mid.clone()))
             .await
             .is_err()
@@ -3854,8 +3914,9 @@ pub async fn photo_clear_cache(
     // User-asked cache clear: end any quiet (nothing-new) refill backoff so
     // the next rotation refills immediately instead of holding the stale
     // "nothing new" verdict over a just-emptied cache (mirrors
-    // `photo_trigger_refill` / `photo_retry_now`).
-    state.quiet_filters.lock().clear();
+    // `photo_trigger_refill` / `photo_retry_now`). Generation-bumping
+    // clear, so an in-flight refill cannot resurrect the entry.
+    clear_quiet_filters(&state);
     let files_to_remove = {
         let conn = state.db.lock();
         let displayed_ids = list_displayed_photo_ids(&conn).map_err(e)?;
@@ -4162,6 +4223,26 @@ mod tests {
             Some(&none_active),
             false
         ));
+    }
+
+    #[test]
+    fn quiet_clear_bumps_generation_so_in_flight_refill_inserts_are_discarded() {
+        let svc = service();
+        svc.quiet_filters.lock().insert(
+            "k".to_string(),
+            (
+                std::time::Instant::now() + QUIET_REFILL,
+                crate::commands::settings::quiet_filter_clear_generation(),
+            ),
+        );
+        // A refill that started before the clear captured this value;
+        // after the clear it no longer matches, so its completion
+        // insert is discarded instead of resurrecting the entry.
+        let in_flight_capture = quiet_filter_clear_generation();
+        clear_quiet_filters(&svc);
+        assert!(quiet_filter_clear_generation() > in_flight_capture);
+        assert_ne!(in_flight_capture, quiet_filter_clear_generation());
+        assert!(svc.quiet_filters.lock().is_empty());
     }
 
     #[test]

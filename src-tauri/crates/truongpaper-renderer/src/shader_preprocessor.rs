@@ -48,6 +48,12 @@ precision highp float;
 #define int2 ivec2
 #define int3 ivec3
 #define int4 ivec4
+#define uint2 uvec2
+#define uint3 uvec3
+#define uint4 uvec4
+#define bool2 bvec2
+#define bool3 bvec3
+#define bool4 bvec4
 #define saturate(x) (clamp(x, 0.0, 1.0))
 #define texSample2D texture
 #define texSample2DLod textureLod
@@ -2998,6 +3004,7 @@ fn declared_function_param_widths(src: &str) -> HashMap<String, Vec<Vec<usize>>>
 /// argument being scanned (commas counted at that call's own level).
 /// Grouping parens above the call are skipped (the argument index is the
 /// call frame's count when the group opened).
+#[allow(dead_code)] // superseded by PrefixTracker in truncate_arithmetic_texcoord
 fn innermost_enclosing_call(src: &str) -> Option<(String, usize)> {
     enum Frame {
         Call(String, usize),
@@ -3074,6 +3081,7 @@ fn innermost_enclosing_call(src: &str) -> Option<(String, usize)> {
 /// Byte offset where the innermost enclosing call's current argument
 /// starts in `src` (just after its `(` or the last top-level `,` at that
 /// call's own level), mirroring [`innermost_enclosing_call`].
+#[allow(dead_code)] // superseded by PrefixTracker in truncate_arithmetic_texcoord
 fn enclosing_call_arg_start(src: &str) -> Option<usize> {
     enum Frame {
         Call(usize),
@@ -3260,6 +3268,7 @@ fn expr_contains_top_level_vec4(s: &str, widths: &HashMap<String, usize>, depth:
 /// (the probe continues past `at`, so the count includes arguments after the
 /// scanned one), when that call closes within `src`. Used to resolve helper
 /// overloads by arity.
+#[allow(dead_code)] // superseded by PrefixTracker in truncate_arithmetic_texcoord
 fn innermost_call_total_args(src: &str, at: usize) -> Option<usize> {
     enum Frame {
         Call((), usize),
@@ -3588,6 +3597,250 @@ fn texcoord_left_operand_width(
     widths.get(token).copied()
 }
 
+/// Incremental call-stack tracker over a growing processed prefix,
+/// fed each emitted byte exactly once: it carries the state the
+/// per-occurrence queries in `truncate_arithmetic_texcoord` used to
+/// recompute by rescanning (and copying) the whole prefix
+/// (`inside_sample_call`, `innermost_enclosing_call`,
+/// `enclosing_call_arg_start` — three full scans per occurrence, on
+/// top of the prefix-format copy, i.e. O(N^2) on a large shader).
+/// Two frame stacks mirror those helpers' scans byte for byte:
+/// `sample_stack` mirrors `inside_sample_call` (named calls by
+/// identifier-followed-by-`(`, anonymous groups as `""`, `)` pops
+/// any frame), and `frames` mirrors the byte-wise
+/// `innermost_enclosing_call` stack (Call/Group/Index/Brace with
+/// per-frame argument index and argument start), plus a
+/// parentheses-sequence frame id and, on pop, the frame's total
+/// argument count recorded in `call_totals` (the value
+/// `innermost_call_total_args` computed by scanning the probe text).
+struct PrefixTracker {
+    sample_stack: Vec<String>,
+    sample_cur: Option<String>,
+    sample_pending: Option<String>,
+    frames: Vec<TrackFrame>,
+    pos: usize,
+    b_run: String,
+    b_last_ident: bool,
+    b_last_ws: bool,
+    next_frame_id: usize,
+    call_totals: HashMap<usize, usize>,
+}
+
+#[derive(Clone)]
+enum TrackFrame {
+    Call {
+        name: String,
+        arg_idx: usize,
+        arg_start: usize,
+        id: usize,
+    },
+    Group {
+        arg_idx: usize,
+        arg_start: usize,
+    },
+    Index,
+    Brace,
+}
+
+impl PrefixTracker {
+    fn new() -> Self {
+        Self {
+            sample_stack: Vec::new(),
+            sample_cur: None,
+            sample_pending: None,
+            frames: Vec::new(),
+            pos: 0,
+            b_run: String::new(),
+            b_last_ident: false,
+            b_last_ws: false,
+            next_frame_id: 0,
+            call_totals: HashMap::new(),
+        }
+    }
+
+    fn feed_str(&mut self, s: &str) {
+        for &b in s.as_bytes() {
+            self.feed_byte(b);
+        }
+    }
+
+    fn feed_byte(&mut self, b: u8) {
+        // `innermost_*`-style stack first (its `(` word lookback reads
+        // the run state of *previous* bytes).
+        match b {
+            b'(' => {
+                let word = if self.b_last_ident || self.b_last_ws {
+                    self.b_run.clone()
+                } else {
+                    String::new()
+                };
+                let id = self.next_frame_id;
+                self.next_frame_id += 1;
+                if !word.is_empty()
+                    && !matches!(
+                        word.as_str(),
+                        "if" | "while"
+                            | "for"
+                            | "switch"
+                            | "return"
+                            | "else"
+                            | "do"
+                            | "case"
+                            | "default"
+                    )
+                {
+                    self.frames.push(TrackFrame::Call {
+                        name: word,
+                        arg_idx: 0,
+                        arg_start: self.pos + 1,
+                        id,
+                    });
+                } else {
+                    self.frames.push(TrackFrame::Group {
+                        arg_idx: 0,
+                        arg_start: self.pos + 1,
+                    });
+                }
+            }
+            b'[' => self.frames.push(TrackFrame::Index),
+            b'{' => self.frames.push(TrackFrame::Brace),
+            b')' => {
+                if matches!(
+                    self.frames.last(),
+                    Some(TrackFrame::Call { .. } | TrackFrame::Group { .. })
+                ) {
+                    if let Some(TrackFrame::Call { arg_idx, id, .. }) = self.frames.pop() {
+                        self.call_totals.insert(id, arg_idx + 1);
+                    }
+                }
+            }
+            b']' => {
+                if matches!(self.frames.last(), Some(TrackFrame::Index)) {
+                    self.frames.pop();
+                }
+            }
+            b'}' => {
+                if matches!(self.frames.last(), Some(TrackFrame::Brace)) {
+                    self.frames.pop();
+                }
+            }
+            b',' => match self.frames.last_mut() {
+                Some(TrackFrame::Call {
+                    arg_idx, arg_start, ..
+                })
+                | Some(TrackFrame::Group { arg_idx, arg_start }) => {
+                    *arg_idx += 1;
+                    *arg_start = self.pos + 1;
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        // Update the lookback run state with this byte.
+        if b.is_ascii_whitespace() {
+            self.b_last_ws = true;
+            self.b_last_ident = false;
+        } else if b.is_ascii_alphanumeric() || b == b'_' {
+            if !self.b_last_ident {
+                self.b_run.clear();
+            }
+            self.b_run.push(b as char);
+            self.b_last_ident = true;
+            self.b_last_ws = false;
+        } else {
+            self.b_run.clear();
+            self.b_last_ident = false;
+            self.b_last_ws = false;
+        }
+        self.feed_sample_byte(b);
+        self.pos += 1;
+    }
+
+    fn sample_fresh(&mut self, b: u8) {
+        if b.is_ascii_alphabetic() || b == b'_' {
+            self.sample_cur = Some((b as char).to_string());
+        } else if b == b'(' {
+            self.sample_stack.push(String::new());
+        } else if b == b')' {
+            self.sample_stack.pop();
+        }
+    }
+
+    fn feed_sample_byte(&mut self, b: u8) {
+        let is_ident_byte = b.is_ascii_alphanumeric() || b == b'_';
+        if self.sample_cur.is_some() {
+            if is_ident_byte {
+                if let Some(cur) = &mut self.sample_cur {
+                    cur.push(b as char);
+                }
+                return;
+            }
+            let word = self.sample_cur.take().unwrap_or_default();
+            if b == b'(' {
+                self.sample_stack.push(word);
+                return;
+            }
+            if b.is_ascii_whitespace() {
+                self.sample_pending = Some(word);
+                return;
+            }
+            self.sample_fresh(b);
+            return;
+        }
+        if self.sample_pending.is_some() {
+            if b.is_ascii_whitespace() {
+                return;
+            }
+            if b == b'(' {
+                let word = self.sample_pending.take().unwrap_or_default();
+                self.sample_stack.push(word);
+                return;
+            }
+            self.sample_pending = None;
+            self.sample_fresh(b);
+            return;
+        }
+        self.sample_fresh(b);
+    }
+
+    /// Innermost enclosing named call: `(name, arg index, arg start
+    /// offset in the fed prefix, frame id)`.
+    fn innermost_call(&self) -> Option<(String, usize, usize, usize)> {
+        self.frames.iter().rev().find_map(|f| match f {
+            TrackFrame::Call {
+                name,
+                arg_idx,
+                arg_start,
+                id,
+            } => Some((name.clone(), *arg_idx, *arg_start, *id)),
+            _ => None,
+        })
+    }
+
+    /// Innermost enclosing sample-function name, mirroring
+    /// `inside_sample_call`'s result on the fed prefix.
+    fn sample_call(&self) -> Option<String> {
+        const CALLS: &[&str] = &[
+            "texSample2D",
+            "texSample2DLod",
+            "texture",
+            "textureLod",
+            "textureGrad",
+            "textureProj",
+            "textureLodProj",
+            "textureProjGrad",
+            "texture2D",
+            "tex2D",
+            "tex2DLod",
+        ];
+        self.sample_stack
+            .iter()
+            .rev()
+            .find(|n| CALLS.contains(&n.as_str()))
+            .cloned()
+    }
+}
+
 /// HLSL truncates a wide `v_TexCoord` implicitly when it is an operand of vec2 arithmetic
 /// (`(v_TexCoord * 2.0 - 1.0 - center)`); GLSL rejects the mixed widths. Appends `.xy` to every
 /// bare `v_TexCoord` that sits directly next to an arithmetic operator.
@@ -3604,23 +3857,39 @@ fn truncate_arithmetic_texcoord(src: &str) -> String {
     // below instead of reading as unknown (which truncated beside it).
     let fn_returns = declared_function_return_widths(src);
     let array_elems = declared_array_element_widths(src);
-    let mut out = String::with_capacity(src.len() + 16);
-    // Processed text of all previous lines: a sampling call split across lines
-    // (`texture(t,\n v_TexCoord)`) must still see its enclosing call (and the
-    // preceding comma) from the earlier lines.
-    let mut context = String::new();
+    // Single pass over the processed text: `prefix` is the output
+    // built so far (previous lines plus the current line's consumed
+    // head), and `tracker` is fed every emitted byte exactly once —
+    // per-occurrence queries read tracker state instead of copying
+    // and rescanning the whole prefix (the old `so_far` format per
+    // hit was O(N^2) on a multi-MB shader). A sampling call split
+    // across lines (`texture(t,\n v_TexCoord)`) still sees its
+    // enclosing call from the earlier lines via the tracker stack.
+    let mut prefix = String::with_capacity(src.len() + 16);
+    let mut tracker = PrefixTracker::new();
+    // Total argument counts per call frame for the *original* source
+    // (one pre-pass with the same tracker): the helper-overload
+    // resolution reads the enclosing frame's total from here instead
+    // of format!-joining the whole remaining file per hit. Frame ids
+    // align between the pre-pass and the streaming pass because the
+    // emitted text differs from the source only by inserted swizzles
+    // (no parens/commas) and newline normalization.
+    let call_totals: HashMap<usize, usize> = {
+        let mut pre = PrefixTracker::new();
+        pre.feed_str(src);
+        pre.call_totals
+    };
     let all_lines: Vec<&str> = src.lines().collect();
     for (line_idx, line) in all_lines.iter().copied().enumerate() {
         let t = line.trim_start();
         if t.starts_with("//") {
-            out.push_str(line);
-            out.push('\n');
-            context.push_str(line);
-            context.push('\n');
+            tracker.feed_str(line);
+            prefix.push_str(line);
+            tracker.feed_str("\n");
+            prefix.push('\n');
             continue;
         }
         let mut rest = line;
-        let mut consumed = String::new();
         if matches!(t.split_whitespace().next(), Some("varying" | "in")) {
             // Declaration head stays verbatim (its declarator must not
             // grow a swizzle), but code after its `;` on the same line
@@ -3631,14 +3900,15 @@ fn truncate_arithmetic_texcoord(src: &str) -> String {
             let code_end = line.find("//").unwrap_or(line.len());
             match line[..code_end].find(';') {
                 Some(semi) => {
-                    consumed.push_str(&line[..=semi]);
+                    tracker.feed_str(&line[..=semi]);
+                    prefix.push_str(&line[..=semi]);
                     rest = &line[semi + 1..];
                 }
                 None => {
-                    out.push_str(line);
-                    out.push('\n');
-                    context.push_str(line);
-                    context.push('\n');
+                    tracker.feed_str(line);
+                    prefix.push_str(line);
+                    tracker.feed_str("\n");
+                    prefix.push('\n');
                     continue;
                 }
             }
@@ -3646,6 +3916,13 @@ fn truncate_arithmetic_texcoord(src: &str) -> String {
         while let Some(idx) = rest.find(NAME) {
             let before = &rest[..idx];
             let after = &rest[idx + NAME.len()..];
+            // Emit `before` into the single-pass prefix first: from
+            // here on `prefix` is exactly the old accumulated
+            // `context + consumed + before` text (fed to the tracker
+            // once), and every prefix query below reads it in place.
+            tracker.feed_str(before);
+            prefix.push_str(before);
+            let so_far: &str = &prefix;
             let word_start = !before
                 .chars()
                 .next_back()
@@ -3670,26 +3947,27 @@ fn truncate_arithmetic_texcoord(src: &str) -> String {
                 .trim_end()
                 .chars()
                 .next_back()
-                .or_else(|| context.trim_end().chars().next_back());
+                .or_else(|| so_far.trim_end().chars().next_back());
             // A compound assignment (`x += v_TexCoord`) reads as arithmetic too, but its
             // preceding char is `=`; check the two-char operator on this line or the
-            // accumulated context.
+            // accumulated prefix.
             let prev_compound = {
                 let b = before.trim_end();
-                let ctx = context.trim_end();
+                let ctx = so_far.trim_end();
                 ["+=", "-=", "*=", "/=", "%="]
                     .iter()
                     .any(|op| b.ends_with(op) || (b.is_empty() && ctx.ends_with(op)))
             };
             // `a - b` and unary minus both count; `a-- ` never occurs in shaders.
-            let so_far = format!("{context}{consumed}{before}");
+            // (`so_far` is the live processed prefix — see the feed above.)
+            let innermost_snapshot = tracker.innermost_call();
             // A bare `v_TexCoord` that forms (part of) a sampling call's UV argument must
             // truncate for every sample spelling (`texSample2DLod`/`textureLod` take a third
             // argument, so the bare use is not always right before `)`), including when a
             // wrapper call sits between it and the sampler (`tex(t, uvOf(v_TexCoord))`).
             // `textureProj`/`textureLodProj` take vec4 projected coordinates:
             // truncating their UV argument to `.xy` would drop the divisor.
-            let sample_call = inside_sample_call(&so_far);
+            let sample_call = tracker.sample_call();
             let proj_sampled = matches!(
                 sample_call.as_deref(),
                 Some("textureProj" | "textureLodProj" | "textureProjGrad")
@@ -3724,10 +4002,12 @@ fn truncate_arithmetic_texcoord(src: &str) -> String {
             // `helper(v_TexCoord * uv2 + wide4)`), the helper width
             // decides even though neither immediate neighbour is
             // scalar/vec4.
-            let helper_arg_has_vec4 = innermost_enclosing_call(&so_far)
-                .is_some_and(|(callee, _)| param_widths.contains_key(&callee))
-                && enclosing_call_arg_start(&so_far).is_some_and(|start| {
-                    let left_arg = &so_far[start..];
+            let helper_arg_has_vec4 = innermost_snapshot
+                .as_ref()
+                .is_some_and(|(callee, _, _, _)| param_widths.contains_key(callee))
+                && innermost_snapshot.as_ref().is_some_and(|(_, _, start, _)| {
+                    let arg_start = *start;
+                    let left_arg = &so_far[arg_start..];
                     let mut d = 0i32;
                     let mut end = after_code.len();
                     for (i, c) in after_code.char_indices() {
@@ -3806,77 +4086,76 @@ fn truncate_arithmetic_texcoord(src: &str) -> String {
                 bare || unary || binary || helper_arg_has_vec4
             };
             let helper_width: Option<usize> = if helper_applies {
-                innermost_enclosing_call(&so_far).and_then(|(callee, arg_idx)| {
-                    let overloads = param_widths.get(&callee)?;
-                    let width_at =
-                        |ws: &[usize]| ws.get(arg_idx).copied().filter(|w| (1..=4).contains(w));
-                    let total = {
-                        let mut probe = format!("{so_far}{NAME}{after_code}");
-                        if line_idx + 1 < all_lines.len() {
-                            probe.push('\n');
-                            probe.push_str(&all_lines[line_idx + 1..].join("\n"));
+                innermost_snapshot
+                    .clone()
+                    .and_then(|(callee, arg_idx, _, frame_id)| {
+                        let overloads = param_widths.get(&callee)?;
+                        let width_at =
+                            |ws: &[usize]| ws.get(arg_idx).copied().filter(|w| (1..=4).contains(w));
+                        // Total arity of the enclosing call frame from the
+                        // pre-pass (no probe copy / whole-suffix rescan per
+                        // hit); absent when the frame never closes.
+                        let total = call_totals.get(&frame_id).copied();
+                        // Exact-width match wins over the first same-arity
+                        // overload: HLSL overload resolution picks the parameter
+                        // whose width equals the argument's (the texcoord's
+                        // declared width) over a truncating conversion.
+                        let src_width = tex_widths.get(NAME).copied();
+                        let mut width: Option<usize> = None;
+                        if let Some(n) = total {
+                            let candidates: Vec<&Vec<usize>> =
+                                overloads.iter().filter(|ws| ws.len() == n).collect();
+                            // Fallback: skip placeholder-width (0) candidates when a
+                            // known-width overload exists — taking the first
+                            // candidate blindly picked a 0-width parameter and
+                            // suppressed the truncation another overload decides.
+                            let chosen = src_width
+                                .and_then(|sw| {
+                                    candidates
+                                        .iter()
+                                        .find(|ws| ws.get(arg_idx).copied() == Some(sw))
+                                        .copied()
+                                })
+                                .or_else(|| {
+                                    candidates
+                                        .iter()
+                                        .find(|ws| width_at(ws).is_some())
+                                        .copied()
+                                        .or_else(|| candidates.first().copied())
+                                });
+                            width = chosen.and_then(|ws| width_at(ws));
                         }
-                        innermost_call_total_args(&probe, so_far.len() + NAME.len())
-                    };
-                    // Exact-width match wins over the first same-arity
-                    // overload: HLSL overload resolution picks the parameter
-                    // whose width equals the argument's (the texcoord's
-                    // declared width) over a truncating conversion.
-                    let src_width = tex_widths.get(NAME).copied();
-                    let mut width: Option<usize> = None;
-                    if let Some(n) = total {
-                        let candidates: Vec<&Vec<usize>> =
-                            overloads.iter().filter(|ws| ws.len() == n).collect();
-                        // Fallback: skip placeholder-width (0) candidates when a
-                        // known-width overload exists — taking the first
-                        // candidate blindly picked a 0-width parameter and
-                        // suppressed the truncation another overload decides.
-                        let chosen = src_width
-                            .and_then(|sw| {
-                                candidates
+                        if width.is_none()
+                            && total.is_none()
+                            && src_width.is_some_and(|sw| {
+                                overloads
                                     .iter()
-                                    .find(|ws| ws.get(arg_idx).copied() == Some(sw))
-                                    .copied()
+                                    .any(|ws| ws.get(arg_idx).copied() == Some(sw))
                             })
-                            .or_else(|| {
-                                candidates
+                        {
+                            width = src_width;
+                        }
+                        if width.is_none() && total.is_none() {
+                            if overloads.len() == 1 {
+                                width = width_at(&overloads[0]);
+                            } else {
+                                // Placeholder width 0 carries no information: skip
+                                // it when a known width exists among the overloads.
+                                let mut distinct: Vec<usize> = overloads
                                     .iter()
-                                    .find(|ws| width_at(ws).is_some())
-                                    .copied()
-                                    .or_else(|| candidates.first().copied())
-                            });
-                        width = chosen.and_then(|ws| width_at(ws));
-                    }
-                    if width.is_none()
-                        && total.is_none()
-                        && src_width.is_some_and(|sw| {
-                            overloads
-                                .iter()
-                                .any(|ws| ws.get(arg_idx).copied() == Some(sw))
-                        })
-                    {
-                        width = src_width;
-                    }
-                    if width.is_none() && total.is_none() {
-                        if overloads.len() == 1 {
-                            width = width_at(&overloads[0]);
-                        } else {
-                            // Placeholder width 0 carries no information: skip
-                            // it when a known width exists among the overloads.
-                            let mut distinct: Vec<usize> = overloads
-                                .iter()
-                                .filter_map(|ws| ws.get(arg_idx).copied())
-                                .filter(|w| *w > 0)
-                                .collect();
-                            distinct.sort_unstable();
-                            distinct.dedup();
-                            if distinct.len() == 1 {
-                                width = distinct.first().copied().filter(|w| (1..=4).contains(w));
+                                    .filter_map(|ws| ws.get(arg_idx).copied())
+                                    .filter(|w| *w > 0)
+                                    .collect();
+                                distinct.sort_unstable();
+                                distinct.dedup();
+                                if distinct.len() == 1 {
+                                    width =
+                                        distinct.first().copied().filter(|w| (1..=4).contains(w));
+                                }
                             }
                         }
-                    }
-                    width
-                })
+                        width
+                    })
             } else {
                 None
             };
@@ -3896,7 +4175,7 @@ fn truncate_arithmetic_texcoord(src: &str) -> String {
             let mut other_widths: Vec<usize> = Vec::new();
             if prev_compound {
                 let lhs_text = if before.trim().is_empty() {
-                    context.trim_end()
+                    so_far.trim_end()
                 } else {
                     before.trim_end()
                 };
@@ -3957,8 +4236,11 @@ fn truncate_arithmetic_texcoord(src: &str) -> String {
                 None
             };
             let arithmetic = arithmetic_swizzle.is_some() || sampled || helper_swizzle.is_some();
-            consumed.push_str(before);
-            consumed.push_str(NAME);
+            // `before` was already emitted into the prefix at the top
+            // of this iteration; emit the name (and any swizzle) now,
+            // feeding the tracker in the same left-to-right pass.
+            tracker.feed_str(NAME);
+            prefix.push_str(NAME);
             // A following `[` is indexing (`v_TexCoord[0]`), not a whole-vector
             // operand: never splice a swizzle between the name and its index.
             if word_start && word_end && next != Some('.') && next != Some('[') && arithmetic {
@@ -3969,18 +4251,19 @@ fn truncate_arithmetic_texcoord(src: &str) -> String {
                 // `.xy` fallback fires only when the helper width is
                 // unknown (or already decided `< 4` above).
                 if helper_width != Some(4) {
-                    consumed.push_str(helper_swizzle.or(arithmetic_swizzle).unwrap_or(".xy"));
+                    let swizzle = helper_swizzle.or(arithmetic_swizzle).unwrap_or(".xy");
+                    tracker.feed_str(swizzle);
+                    prefix.push_str(swizzle);
                 }
             }
             rest = after;
         }
-        consumed.push_str(rest);
-        out.push_str(&consumed);
-        out.push('\n');
-        context.push_str(&consumed);
-        context.push('\n');
+        tracker.feed_str(rest);
+        prefix.push_str(rest);
+        tracker.feed_str("\n");
+        prefix.push('\n');
     }
-    out
+    prefix
 }
 
 /// Rule 6: Wallpaper Engine compiles shaders with HLSL-style implicit truncation, so stock
@@ -4110,33 +4393,119 @@ fn truncating_lhs_width(
 /// trailing comment verbatim, or mid-statement comments collected at
 /// the end, one per line.
 fn strip_chunk_comments(text: &str, leading_space: bool) -> (String, String) {
-    let lines: Vec<&str> = text.lines().collect();
-    let mid_comment = lines[..lines.len().saturating_sub(1)]
-        .iter()
-        .any(|l| l.contains("//"));
-    if !mid_comment {
-        return match text.split_once("//") {
-            Some((a, b)) => (
-                a.to_string(),
-                if leading_space {
-                    format!(" //{b}")
+    // Real `//` positions: a `//` inside a `/* … */` span is block-
+    // comment text, not a line comment. Splitting at it moved the
+    // span's tail (often the closing `*/`) into the salvaged comment
+    // and left the code with an unterminated `/*` that swallowed
+    // following code. Block state carries across lines.
+    let real_line_comments = |text: &str| -> Vec<usize> {
+        let bytes = text.as_bytes();
+        let mut positions = Vec::new();
+        let mut in_block = false;
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if in_block {
+                if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    in_block = false;
+                    i += 2;
                 } else {
-                    format!("//{b}")
-                },
-            ),
+                    i += 1;
+                }
+                continue;
+            }
+            if bytes[i..].starts_with(b"/*") {
+                in_block = true;
+                i += 2;
+                continue;
+            }
+            if bytes[i..].starts_with(b"//") {
+                positions.push(i);
+                match text[i..].find('\n') {
+                    Some(off) => i += off + 1,
+                    None => break,
+                }
+                continue;
+            }
+            i += 1;
+        }
+        positions
+    };
+    let comment_starts = real_line_comments(text);
+    let lines: Vec<&str> = text.lines().collect();
+    // Start offset of the last physical line (`lines()` semantics: a
+    // trailing newline does not create an extra empty line).
+    let last_line_start = if lines.len() <= 1 {
+        0
+    } else if text.ends_with('\n') {
+        text[..text.len() - 1]
+            .rfind('\n')
+            .map(|p| p + 1)
+            .unwrap_or(0)
+    } else {
+        text.rfind('\n').map(|p| p + 1).unwrap_or(0)
+    };
+    let mid_comment = comment_starts.iter().any(|&p| p < last_line_start);
+    if !mid_comment {
+        return match comment_starts.first() {
+            Some(&at) => {
+                let (a, b) = (&text[..at], &text[at + 2..]);
+                (
+                    a.to_string(),
+                    if leading_space {
+                        format!(" //{b}")
+                    } else {
+                        format!("//{b}")
+                    },
+                )
+            }
             None => (text.to_string(), String::new()),
         };
     }
     let mut code = String::with_capacity(text.len());
     let mut comments: Vec<String> = Vec::new();
+    let mut in_block = false;
     for (i, l) in lines.iter().enumerate() {
         if i > 0 {
             code.push('\n');
         }
-        match l.split_once("//") {
-            Some((a, b)) => {
-                code.push_str(a);
-                comments.push(format!("//{b}"));
+        // First `//` on this line outside any block-comment span
+        // (state carried from earlier lines); a line handing off in
+        // block-comment state carries it to the next line only when
+        // no real `//` ends the line first.
+        let bytes = l.as_bytes();
+        let mut split_at: Option<usize> = None;
+        let mut j = 0usize;
+        let mut line_in_block = in_block;
+        while j < bytes.len() {
+            if line_in_block {
+                if bytes[j] == b'*' && bytes.get(j + 1) == Some(&b'/') {
+                    line_in_block = false;
+                    j += 2;
+                } else {
+                    j += 1;
+                }
+                continue;
+            }
+            if bytes[j..].starts_with(b"/*") {
+                line_in_block = true;
+                j += 2;
+                continue;
+            }
+            if bytes[j..].starts_with(b"//") {
+                split_at = Some(j);
+                break;
+            }
+            j += 1;
+        }
+        in_block = if split_at.is_some() {
+            false
+        } else {
+            line_in_block
+        };
+        match split_at {
+            Some(at) => {
+                code.push_str(&l[..at]);
+                comments.push(format!("//{}", &l[at + 2..]));
             }
             None => code.push_str(l),
         }
@@ -8035,11 +8404,12 @@ pub fn we_extra_sampler_slots(sources: &[&str]) -> HashMap<String, u32> {
         // too, or they fell back to a colliding default binding.
         for line in joined_uniform_lines(src) {
             let line = line.as_str();
-            // Split at `;` first: a second sampler declaration sharing
-            // the line (`uniform sampler2D a; uniform sampler2D b;`)
-            // otherwise got no extra slot (default binding 16,
-            // duplicating/missing).
-            for segment in line.split(';') {
+            // Split at `;` (and `}`) first: a second sampler
+            // declaration sharing the line (`uniform sampler2D a;
+            // uniform sampler2D b;`, or after a same-line `}`:
+            // `void m(){} uniform sampler2D b;`) otherwise got no
+            // extra slot (default binding 16, duplicating/missing).
+            for segment in line.split([';', '}']) {
                 // Every sampler-family uniform (2D, Cube, 3D, integer and shadow
                 // variants alike) gets a deterministic extra slot: they all take
                 // the separated texture/sampler split in `upgrade_to_naga_glsl450`.
@@ -8091,13 +8461,11 @@ fn collect_int_defines(sources: &[&str]) -> HashMap<String, usize> {
             // Slice after the name in the *trimmed* remainder: `rest` still carries the
             // whitespace after `#define`, so `rest[name.len()..]` lands mid-name whenever
             // that leading whitespace is longer than the name is short.
-            let expr = trimmed[name.len()..]
-                .split("//")
-                .next()
-                .unwrap_or("")
-                .trim()
-                .trim_end_matches(';')
-                .trim();
+            // Strip block comments too (`#define COUNT 64 /*bands*/`
+            // failed evaluation with the comment tail attached);
+            // `strip_comments` blanks `//` tails as well.
+            let no_comments = strip_comments(&trimmed[name.len()..]);
+            let expr = no_comments.trim().trim_end_matches(';').trim();
             if !expr.is_empty() {
                 raw.entry(name.to_string()).or_insert(expr.to_string());
             }
@@ -8434,7 +8802,7 @@ fn collect_global_const_ints(
         let mut li = 0usize;
         while li < physical.len() {
             let code_i = physical[li].split("//").next().unwrap_or(physical[li]);
-            let seg = code_i.rsplit(';').next().unwrap_or(code_i).trim();
+            let seg = code_i.rsplit([';', '}']).next().unwrap_or(code_i).trim();
             if wrapped_decl_starter(seg, &["const"]) {
                 let mut acc = code_i.to_string();
                 let mut j = li + 1;
@@ -8458,11 +8826,26 @@ fn collect_global_const_ints(
         let mut depth = 0i32;
         for line in &logical {
             let code = line.split("//").next().unwrap_or(line);
-            if depth == 0 {
-                for segment in code.split(';') {
-                    let segment = segment.trim();
+            // Segment on `}` boundaries too (treat `}` as a segment
+            // terminator like `;`): a global const after a same-line
+            // closing brace (`void f(){} const int N = 4;`) sat in a
+            // segment a `;`-only split never isolated. Depth is
+            // tracked per segment so that const counts as global
+            // (depth 0 after the `}`), while a function-local shadow
+            // (depth > 0 at its segment start) still does not.
+            let mut seg_depth = depth;
+            for segment in code.split_inclusive([';', '}']) {
+                // Advance depth for this segment up front: the
+                // `continue`s in the const-acceptance path below must
+                // not skip the update (a skipped `{` would read the
+                // following function-local segment as global).
+                let seg_depth_before = seg_depth;
+                seg_depth +=
+                    segment.matches('{').count() as i32 - segment.matches('}').count() as i32;
+                if seg_depth_before == 0 {
+                    let seg_text = segment.trim().trim_end_matches([';', '}']).trim();
                     // `(precision)* const (precision)* int <declarators>`
-                    let after_const = strip_precision_qualifiers(segment)
+                    let after_const = strip_precision_qualifiers(seg_text)
                         .strip_prefix("const")
                         .filter(|rest| rest.starts_with(char::is_whitespace));
                     let Some(rest) = after_const
@@ -8497,7 +8880,7 @@ fn collect_global_const_ints(
                     }
                 }
             }
-            depth += code.matches('{').count() as i32 - code.matches('}').count() as i32;
+            depth = seg_depth;
         }
     }
     // Fixpoint-fold through defines and previously resolved consts. A
@@ -8658,7 +9041,11 @@ fn upgrade_to_naga_glsl450(
             // statements can share one line (`uniform float g_A;
             // uniform float g_B`), and the whole-line parse garbled
             // the first field name into `g_A; uniform float g_B`.
-            for stmt in line.split(';') {
+            // `}` is a boundary too: a uniform after a same-line
+            // closing brace (`void m(){} uniform float g_B;`) sat in
+            // the segment after `}` that a `;`-only split missed, so
+            // its UBO field was never reflected.
+            for stmt in line.split([';', '}']) {
                 let t = stmt.trim();
                 if t.is_empty() {
                     continue;
@@ -9622,8 +10009,12 @@ fn upgrade_to_naga_glsl450(
             // Precision qualifiers may precede the `attribute` keyword
             // (`highp attribute vec4 …`): skip them before the keyword
             // check, or the declaration leaks `attribute` into GLSL 450.
+            // Recognition runs on the block-comment-masked line
+            // (`masked_t`): an `attribute`/`in` inside a `/* … */`
+            // span must not convert, and one after a same-line block
+            // comment must.
             let attr_input = {
-                let mut r = t;
+                let mut r = masked_t;
                 loop {
                     let first = r.split_whitespace().next().unwrap_or("");
                     // Interpolation qualifiers may precede the keyword
@@ -9797,7 +10188,9 @@ fn upgrade_to_naga_glsl450(
             // linking case); scalar/other varyings (`varying float …`)
             // fall back to the generic token split so they still convert
             // instead of leaking `varying` into GLSL 450.
-            let varying_decl: Option<(String, &str)> = parse_varying_decl(t)
+            // Masked recognition (see `attr_input` above): parse the
+            // block-comment-masked line, not the raw trimmed line.
+            let varying_decl: Option<(String, &str)> = parse_varying_decl(masked_t)
                 .filter(|decl| {
                     if is_vert {
                         matches!(decl.0, "varying" | "out")
@@ -9809,7 +10202,7 @@ fn upgrade_to_naga_glsl450(
                     // The type token sits after any precision/storage
                     // qualifiers (parse_varying_decl consumed them but
                     // does not return the type spelling).
-                    let ty = t
+                    let ty = masked_t
                         .split_whitespace()
                         .find(|tok| {
                             !matches!(
@@ -9844,7 +10237,7 @@ fn upgrade_to_naga_glsl450(
                         // `varying` keyword (`flat varying …`, `smooth highp
                         // varying …`): strip the whole leading run, not just
                         // one precision token.
-                        let mut base = t;
+                        let mut base = masked_t;
                         loop {
                             let first = base.split_whitespace().next().unwrap_or("");
                             if matches!(
@@ -9913,7 +10306,7 @@ fn upgrade_to_naga_glsl450(
                 // stays implicit; precision qualifiers are dropped.
                 let interp_prefix: String = {
                     let mut seen: Vec<&str> = Vec::new();
-                    for tok in t.split_whitespace() {
+                    for tok in masked_t.split_whitespace() {
                         let tok = tok.trim_end_matches(';');
                         if matches!(tok, "flat" | "centroid" | "noperspective" | "sample") {
                             if !seen.contains(&tok) {
@@ -9972,8 +10365,8 @@ fn upgrade_to_naga_glsl450(
                 // Preserve the same-line remainder (a second varying,
                 // `void main() {…}`, …) as its own logical line: the
                 // old first-`;` truncation discarded it entirely.
-                if let Some(p) = t.find(';') {
-                    let remainder = t[p + 1..].trim();
+                if let Some(p) = masked_t.find(';') {
+                    let remainder = masked_t[p + 1..].trim();
                     if !remainder.is_empty() {
                         pending_lines.push_back((remainder.to_string(), logical_start, false));
                     }
@@ -9983,7 +10376,7 @@ fn upgrade_to_naga_glsl450(
             // Mid-line uniforms count too (`float g_X; uniform …` after
             // a same-line global): detection is per statement segment,
             // not only at line start.
-            let uniform_somewhere = t
+            let uniform_somewhere = masked_t
                 .split([';', '{', '}'])
                 .any(|seg| uniform_decl_rest(seg.trim()).is_some());
             if uniform_somewhere && !from_uniform_requeue {
@@ -9996,8 +10389,29 @@ fn upgrade_to_naga_glsl450(
                 // attribute/varying remainders) so a same-line
                 // `varying`/`attribute` converts instead of leaking
                 // verbatim into the 450 output.
-                for chunk in line.split_inclusive(';') {
-                    let ct = chunk.trim();
+                // Chunk boundaries are `;` AND `}` (a uniform after a
+                // same-line `}` was missed by the `;`-only split),
+                // taken from the masked line so separators inside
+                // comments/strings do not split; masked byte offsets
+                // match `line`, so each chunk pairs its original text
+                // (requeued/emitted verbatim) with its masked twin
+                // (recognition).
+                let mut chunk_ranges: Vec<(usize, usize)> = Vec::new();
+                {
+                    let mut chunk_start = 0usize;
+                    for (idx, c) in masked_line.char_indices() {
+                        if c == ';' || c == '}' {
+                            chunk_ranges.push((chunk_start, idx + c.len_utf8()));
+                            chunk_start = idx + c.len_utf8();
+                        }
+                    }
+                    if chunk_start < masked_line.len() {
+                        chunk_ranges.push((chunk_start, masked_line.len()));
+                    }
+                }
+                for &(chunk_start, chunk_end) in &chunk_ranges {
+                    let chunk = &line[chunk_start..chunk_end];
+                    let ct = masked_line[chunk_start..chunk_end].trim();
                     if uniform_decl_rest(ct).is_none() {
                         // Requeue EVERY non-uniform chunk in line
                         // order: emitting a following chunk (above

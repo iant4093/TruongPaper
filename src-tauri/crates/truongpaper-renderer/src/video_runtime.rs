@@ -329,8 +329,16 @@ pub fn embedded_mp4_cache_path(wallpaper_dir: &Path, tex_virtual_path: &str) -> 
         name.truncate(name.len() - 4);
     }
     // Keep the file name portable (Windows reserves these characters).
+    // Fullwidth forms (U+FF01..=U+FF5E) fold to their ASCII counterparts
+    // first — as elsewhere in this module — so `：`/`＊`/`？`/`＂`/`＜`/`＞`/`｜`
+    // become the reserved ASCII characters they would fold to downstream
+    // and are replaced here instead of producing an ADS-invalid cache name.
     let name: String = name
         .chars()
+        .map(|c| match c {
+            '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
+            c => c,
+        })
         .map(|c| match c {
             ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
             c if c.is_control() => '_',

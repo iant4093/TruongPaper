@@ -13,10 +13,25 @@ impl DiagnosticsLog {
     /// messages are truncated so a pathological path or shader dump cannot bloat the log.
     pub fn push(&mut self, msg: impl Into<String>) {
         let mut msg = msg.into();
+        // Cap/empty/dedupe checks come before truncation+shrink: once
+        // the log is full (or the message is a duplicate), truncating
+        // and shrinking a throwaway overlong buffer is pure waste.
+        if msg.is_empty() || self.items.len() >= MAX_DIAGNOSTICS || self.items.contains(&msg) {
+            return;
+        }
         if msg.len() > 1024 {
             let mut end = 1024;
             while !msg.is_char_boundary(end) {
                 end -= 1;
+            }
+            // The truncated form may already be logged (the exact-match
+            // check above compared against the untruncated text).
+            if self
+                .items
+                .iter()
+                .any(|s| s.len() == end + '…'.len_utf8() && s.starts_with(&msg[..end]))
+            {
+                return;
             }
             msg.truncate(end);
             msg.push('…');
@@ -27,14 +42,14 @@ impl DiagnosticsLog {
                 msg.shrink_to_fit();
             }
         }
-        if msg.is_empty() || self.items.len() >= MAX_DIAGNOSTICS || self.items.contains(&msg) {
-            return;
-        }
         self.items.push(msg);
     }
 
     pub fn extend<I: IntoIterator<Item = String>>(&mut self, msgs: I) {
         for m in msgs {
+            if self.items.len() >= MAX_DIAGNOSTICS {
+                break;
+            }
             self.push(m);
         }
     }

@@ -633,6 +633,13 @@ describe('settings and displays additions', () => {
     const { invoke } = await import('@tauri-apps/api/core');
     const before = useAppStore.getState().settings!.batteryPolicy;
     try {
+      // Round-34: seed the BACKEND with a DISTINCT continue_playing
+      // before the local legacy seed — `before` (pause_animations, the
+      // effective Freeze value) equalled the expected backend read, so
+      // an eager mount write normalizing switch_to_photo→pause_animations
+      // would have been invisible. continue_playing differs from the
+      // effective value, so any eager write fails the read below.
+      await invoke('settings_update', { settings: { batteryPolicy: 'continue_playing' } });
       // Legacy stored value (removed policy): the segmented control must
       // present its effective remaining choice — Freeze the picture
       // pressed, Keep playing not — without any write having occurred.
@@ -649,7 +656,7 @@ describe('settings and displays additions', () => {
       // on mount (normalizing 'switch_to_photo' eagerly) would pass the
       // aria pins but fail this read; the write must wait for the click.
       const backendBeforeClick = await invoke<{ batteryPolicy: string }>('settings_get');
-      expect(backendBeforeClick.batteryPolicy).toBe(before);
+      expect(backendBeforeClick.batteryPolicy).toBe('continue_playing'); // the distinct backend seed, untouched (not `before`)
       // Drive the segmented control itself: Keep playing persists.
       await act(async () => { fireEvent.click(keep); });
       await vi.waitFor(() => expect(useAppStore.getState().settings!.batteryPolicy).toBe('continue_playing'));
@@ -713,6 +720,7 @@ describe('settings and displays additions', () => {
 
   it('toggles span mode and writes per-display volume once after the drag', async () => {
     await open('Displays');
+    const modeBefore = useAppStore.getState().settings!.multiMonitorMode;
     const span = await screen.findByRole('checkbox', { name: /Span one wallpaper/ });
     await act(async () => { fireEvent.click(span); });
     expect(screen.getByText('Works for photos and scenes. Videos and web wallpapers show on each display.')).toBeTruthy();
@@ -743,9 +751,17 @@ describe('settings and displays additions', () => {
     expect(savedSettings.multiMonitorMode).toBe('span');
     const savedMonitors = await invoke<Array<{ monitorId: string; volume: number }>>('monitors_list');
     expect(savedMonitors.find((m) => m.monitorId === useAppStore.getState().monitors[0].monitorId)?.volume).toBe(0.25);
-    // Round-30 #15: the spanned PARTNER's backend volume also readbacks
-    // 0.25 after the flush (the optimistic local pin above would pass
-    // with a target-only backend write).
-    expect(savedMonitors.find((m) => m.monitorId === partner.monitorId)?.volume).toBe(0.25);
+    // Round-34 (replacing the round-30 spanned read): the spanned
+    // PARTNER's volume must be asserted via an UN-SPANNED stored-entry
+    // read. While spanned, monitors_list ROUTES the partner entry from
+    // the span source, so the old spanned read passed even if only the
+    // source entry was ever written. Un-span first, then the partner's
+    // OWN stored entry must read 0.25.
+    await act(async () => { await useAppStore.getState().updateSettings({ multiMonitorMode: modeBefore }); });
+    await vi.waitFor(async () => {
+      const unspannedMonitors = await invoke<Array<{ monitorId: string; volume: number }>>('monitors_list');
+      expect(unspannedMonitors.find((m) => m.monitorId === partner.monitorId)?.volume).toBe(0.25);
+      expect(unspannedMonitors.find((m) => m.monitorId === useAppStore.getState().monitors[0].monitorId)?.volume).toBe(0.25);
+    });
   });
 });

@@ -446,6 +446,19 @@ const settleKnownConfirmTokensAbsentFromCurrentState = (exclude?: ReadonlySet<ob
   }
 };
 
+/** The store's ORIGINAL actions, captured at creation (populated right after
+ *  `create` below, before any caller can run). `dismiss`'s replace-mode
+ *  force fallback installs a fresh state object field-by-field; a field read
+ *  that throws (or a foreign reset that dropped the action) must fall back
+ *  to these captured functions rather than installing `undefined` verbatim
+ *  and breaking the store's action surface. */
+const originalFeedbackActions: {
+  push: FeedbackState['push'] | null;
+  dismiss: FeedbackState['dismiss'] | null;
+  ask: FeedbackState['ask'] | null;
+  answer: FeedbackState['answer'] | null;
+} = { push: null, dismiss: null, ask: null, answer: null };
+
 export const useFeedback = create<FeedbackState>((set, get) => {
   /** Settle a published confirm by its token AND remove/promote its entry.
    *  This is the function behind a published entry's `resolve` (and behind
@@ -811,7 +824,11 @@ export const useFeedback = create<FeedbackState>((set, get) => {
       const landed = safeGetState();
       if (!landed) return false;
       for (const candidate of safeArraySnapshot(safeToastsOf(landed))) {
-        if (candidate === attemptEntry) return true;
+        // Entry identity present in the CURRENT toasts: the very object this
+        // attempt built, with the id this attempt allocated (single guarded
+        // read — the object is this attempt's plain entry copy).
+        if (candidate !== attemptEntry) continue;
+        try { if ((candidate as Toast).id === attemptEntry.id) return true; } catch { return false; }
       }
       return false;
     };
@@ -831,21 +848,16 @@ export const useFeedback = create<FeedbackState>((set, get) => {
     // swallows it, the state is left untouched, and a pre-merge flag
     // would return a phantom id for a toast that never landed. The
     // post-attempt verify below counts the push landed only when the
-    // merge actually applied: our entry is present in the post-state, or
-    // the intended toasts array was applied and then superseded by a
-    // nested publish during its notification (a subscriber synchronously
-    // dismissing/evicting/cloning it — retrying then would re-push a
-    // duplicate toast the user already saw disappear). State/toasts
-    // references unchanged after the attempt means the merge never
-    // applied: retry, and ultimately return 0 rather than a phantom id.
-    const TOASTS_READ_FAILED = { toastsReadFailed: true };
+    // merge actually applied AND this attempt's entry object (with this
+    // attempt's id) is present in the CURRENT toasts. Reference movement
+    // alone never counts: a nested publish during the updater reads moves
+    // the state/toasts references even when our own merge then throws
+    // before applying, and treating that movement as "landed" returned a
+    // phantom id for a toast that never appeared. Absent entry: retry,
+    // and ultimately return 0 rather than a phantom id.
     let committedToastId: number | null = null;
     for (let attempt = 0; attempt < 10 && committedToastId === null; attempt += 1) {
       const attemptEntryHolder: { entry: Toast | null; intendedToasts: Toast[] | null } = { entry: null, intendedToasts: null };
-      const stateBeforeAttempt = safeGetState();
-      let toastsBeforeAttempt: unknown;
-      try { toastsBeforeAttempt = stateBeforeAttempt ? stateBeforeAttempt.toasts : undefined; }
-      catch { toastsBeforeAttempt = TOASTS_READ_FAILED; }
       safeSet(() => set((state) => {
         const versionAtUpdater = confirmStateVersion;
         const existing: Toast[] = [];
@@ -889,31 +901,16 @@ export const useFeedback = create<FeedbackState>((set, get) => {
         attemptEntryHolder.intendedToasts = toasts;
         return { toasts };
       }));
-      // The id is returned only when THIS attempt's entry actually landed
-      // (merge applied, verified against the post-set state). A toast that
-      // landed and was then synchronously dismissed/evicted/cloned during
-      // the publish notification is gone (or re-objected) by this read, but
-      // its intended array was superseded by that nested publish — the
-      // state/toasts references moved past both the pre-attempt snapshot
-      // and the intended array, which can only happen if our merge applied
-      // and notified. Unchanged references mean the merge threw before
-      // applying: retry instead of returning a phantom id.
+      // The id is returned only when THIS attempt's entry actually landed:
+      // the entry OBJECT (and its id) present in the current toasts. No
+      // reference-movement fallback — a nested publish during the updater
+      // moves the state/toasts references even when our merge throws
+      // before applying, which previously satisfied a ref-based
+      // landed-check and returned a phantom id. Absent: retry instead.
       const landedEntry = attemptEntryHolder.entry;
       if (landedEntry && entryLanded(landedEntry)) {
         committedToastId = landedEntry.id;
         return landedEntry.id;
-      }
-      if (landedEntry && attemptEntryHolder.intendedToasts) {
-        const afterState = safeGetState();
-        if (afterState && afterState !== stateBeforeAttempt) {
-          let toastsAfterAttempt: unknown;
-          try { toastsAfterAttempt = afterState.toasts; } catch { toastsAfterAttempt = TOASTS_READ_FAILED; }
-          if (toastsAfterAttempt !== attemptEntryHolder.intendedToasts
-            && toastsAfterAttempt !== toastsBeforeAttempt) {
-            committedToastId = landedEntry.id;
-            return landedEntry.id;
-          }
-        }
       }
     }
     return committedToastId ?? 0;
@@ -1054,16 +1051,26 @@ export const useFeedback = create<FeedbackState>((set, get) => {
           const field = (key: keyof FeedbackState): unknown => {
             try { return state[key]; } catch { return undefined; }
           };
+          // Action fields: a throwing getter (or a foreign reset that
+          // dropped/replaced the action with a non-function) must NOT be
+          // installed verbatim — `undefined` here would break the store
+          // surface for every later caller. Fall back to the ORIGINAL
+          // actions captured at creation; a readable function (including a
+          // foreign replacement) is kept as-is.
+          const actionField = (key: 'push' | 'dismiss' | 'ask' | 'answer'): unknown => {
+            const value = field(key);
+            return typeof value === 'function' ? value : originalFeedbackActions[key];
+          };
           const confirmField = field('confirm');
           const queueField = field('confirmQueue');
           return {
             toasts,
             confirm: confirmField ?? null,
             confirmQueue: queueField ?? [],
-            push: field('push'),
-            dismiss: field('dismiss'),
-            ask: field('ask'),
-            answer: field('answer'),
+            push: actionField('push'),
+            dismiss: actionField('dismiss'),
+            ask: actionField('ask'),
+            answer: actionField('answer'),
           } as FeedbackState;
         }, true));
       }
@@ -1226,6 +1233,17 @@ export const useFeedback = create<FeedbackState>((set, get) => {
   },
   };
 });
+
+// Capture the original actions at creation (see `originalFeedbackActions`):
+// each read is individually guarded so a throwing state accessor at module
+// load leaves that slot null instead of aborting module evaluation.
+try {
+  const initialState = useFeedback.getState();
+  try { originalFeedbackActions.push = initialState.push; } catch { /* keep null */ }
+  try { originalFeedbackActions.dismiss = initialState.dismiss; } catch { /* keep null */ }
+  try { originalFeedbackActions.ask = initialState.ask; } catch { /* keep null */ }
+  try { originalFeedbackActions.answer = initialState.answer; } catch { /* keep null */ }
+} catch { /* a throwing getState() at load leaves all slots null */ }
 
 // An external `setState` reset (tests, a future reset action) can drop the visible or
 // queued confirm without going through `answer`; resolve any such orphan `false`
@@ -1394,11 +1412,44 @@ useFeedback.subscribe((state, prev) => {
         }
         if (freshVisibleOccupied) { promotionSettled = true; break; }
         if (liveQueue.length > 0) {
-          safeSet(() => useFeedback.setState({ confirm: liveQueue[0], confirmQueue: liveQueue.slice(1) }));
+          const headToPromote = liveQueue[0];
+          safeSet(() => useFeedback.setState({ confirm: headToPromote, confirmQueue: liveQueue.slice(1) }));
+          // Verify the merge actually APPLIED before settling: `safeSet`
+          // swallows a throwing enumerable getter's merge failure with the
+          // state untouched, and unconditionally marking settled then left
+          // the head stranded queued behind the cleared slot forever.
+          // Promoted = the head object is now the visible confirm, or it
+          // was answered during the publish notification (settled token —
+          // the promotion landed and was consumed). Anything else (merge
+          // threw, slot taken by a nested ask) retries from current state.
+          const afterPromotion = safeGetState();
+          let promoted = false;
+          if (afterPromotion) {
+            const visibleAfterPromotion = (() => { try { return safeEntryWithId<ConfirmRequest>(afterPromotion.confirm); } catch { return null; } })();
+            if (visibleAfterPromotion && visibleAfterPromotion.entry === headToPromote) {
+              promoted = true;
+            } else {
+              const headToken = tokenForConfirmEntryStrict(headToPromote);
+              if (headToken && isConfirmTokenSettled(headToken)) promoted = true;
+            }
+          }
+          if (promoted) promotionSettled = true;
         } else if (liveQueue.length !== freshQueue.length) {
           safeSet(() => useFeedback.setState({ confirmQueue: liveQueue }));
+          // Same verify for the prune-only publish: the post-state queue
+          // must be exactly the live remainder, else the merge threw and
+          // the settled/false heads are still queued — retry instead.
+          const afterPrune = safeGetState();
+          let pruned = false;
+          if (afterPrune) {
+            const queueAfterPrune = safeArraySnapshotDetailed(safeQueueOf(afterPrune)).items;
+            pruned = queueAfterPrune.length === liveQueue.length
+              && queueAfterPrune.every((entry, index) => entry === liveQueue[index]);
+          }
+          if (pruned) promotionSettled = true;
+        } else {
+          promotionSettled = true;
         }
-        promotionSettled = true;
       }
       if (!promotionSettled) {
         // Retry exhaustion (the version kept moving under every attempt): still

@@ -331,6 +331,24 @@ export const AllWallpapersView: React.FC<{
   // duplicate toast/recovery and its clear of a NEWER flight's mark.
   const downloadFlightGenRef = useRef(new Map<string, number>());
   const downloadDismissHandledGenRef = useRef(new Map<string, number>());
+  // Focus-caused reveal-scroll tracking for awayIfOutside below: a scroll
+  // is a reveal (exempt) only when it immediately follows focus landing
+  // in that flight's card with no intervening user scroll input (wheel /
+  // touchmove / an outside press such as a scrollbar drag) FOR THAT CARD.
+  // Landing time + a monotonic sequence (per card) distinguish the
+  // focus-driven scroll the browser fires on tab-to-button from a
+  // deliberate wheel/touch/scrollbar scroll whose target merely contains
+  // the card — the latter must keep its away record instead of having
+  // the following scroll event delete it and steal focus back at settle.
+  const downloadCardFocusLandingAtRef = useRef(new Map<string, number>());
+  const downloadCardFocusLandingSeqRef = useRef(new Map<string, number>());
+  const downloadUserScrollSeqByIdRef = useRef(new Map<string, number>());
+  const downloadRevealSeqRef = useRef(0);
+  const noteDownloadCardFocusLanding = (id: string) => {
+    const seq = ++downloadRevealSeqRef.current;
+    downloadCardFocusLandingSeqRef.current.set(id, seq);
+    downloadCardFocusLandingAtRef.current.set(id, Date.now());
+  };
   useEffect(() => {
     const insideDownloadCard = (target: EventTarget | null) =>
       target instanceof Element && !!target.closest?.('.wallpaper-card.is-downloading');
@@ -382,6 +400,7 @@ export const AllWallpapersView: React.FC<{
           focusedDownloadIdRef.current = id;
           downloadCardElRef.current.set(id, card);
           downloadAwayByIdRef.current.delete(id);
+          noteDownloadCardFocusLanding(id);
         }
       }
     };
@@ -407,16 +426,30 @@ export const AllWallpapersView: React.FC<{
       }
       return !!cardEl?.isConnected && cardEl.contains(target);
     };
-    // Reveal-scroll for THIS flight's card: tabbing to a below-fold
-    // Cancel/Retry makes the browser scroll its scroller (the event
-    // target, never inside the card) to reveal the button while focus
-    // sits in the card. Like clearIfOutside's exemption above, such a
-    // scroll is not an away move for that flight.
+    // Reveal-scroll for THIS flight's card — FOCUS-CAUSED only: tabbing
+    // to a below-fold Cancel/Retry makes the browser scroll its scroller
+    // (the event target, never inside the card) to reveal the button
+    // while focus sits in the card, immediately following the focus
+    // landing there. Like clearIfOutside's exemption above, such a
+    // scroll is not an away move for that flight. A scroll whose target
+    // merely CONTAINS the card is not enough: a deliberate
+    // wheel/touch/scrollbar scroll away during the flight produces
+    // exactly that shape, and exempting it deleted the away record the
+    // wheel had just set, stealing focus back at settle. So a reveal
+    // requires (a) a recent focus landing in THIS card, (b) no user
+    // scroll input for this card since that landing (recorded per-id in
+    // awayIfOutside below), and (c) the active-card / scroller-ancestor
+    // containment the old branch checked.
     const isRevealScrollFor = (id: string, target: EventTarget | null): boolean => {
-      if (!(target instanceof Node)) return false;
+      const landingAt = downloadCardFocusLandingAtRef.current.get(id);
+      const landingSeq = downloadCardFocusLandingSeqRef.current.get(id);
+      if (landingAt === undefined || landingSeq === undefined) return false;
+      if (Date.now() - landingAt > 1000) return false;
+      if ((downloadUserScrollSeqByIdRef.current.get(id) ?? 0) > landingSeq) return false;
       const activeEl = document.activeElement;
       const activeCard = activeEl instanceof Element ? activeEl.closest('.wallpaper-card.is-downloading') : null;
       if (activeCard && (activeCard.getAttribute('data-workshop-id') === id || activeCard.getAttribute('data-workshop-id') === null)) return true;
+      if (!(target instanceof Node)) return false;
       let cardEl = downloadCardElRef.current.get(id) ?? null;
       if (!cardEl || !cardEl.isConnected) {
         const escaped = id.replace(/["\\]/g, '\\$&');
@@ -426,10 +459,19 @@ export const AllWallpapersView: React.FC<{
     };
     const awayIfOutside = (event: Event) => {
       for (const id of downloadInFlightRef.current) {
+        const inside = insideCardFor(id, event.target);
+        // User scroll input OUTSIDE this flight's card (a wheel/touch
+        // over the scroller or elsewhere, a press on the scrollbar)
+        // invalidates any focus-landing reveal claim for this card: the
+        // scroll event that input produces next is user-initiated, not
+        // focus-caused, and must keep the away record it sets here.
+        if (!inside && (event.type === 'wheel' || event.type === 'touchmove' || event.type === 'pointerdown')) {
+          downloadUserScrollSeqByIdRef.current.set(id, ++downloadRevealSeqRef.current);
+        }
         // An event INSIDE this flight's live card is a return, not an
         // away: clear any stale away record from a prior flight instead
         // of only ever setting it.
-        if (insideCardFor(id, event.target)) downloadAwayByIdRef.current.delete(id);
+        if (inside) downloadAwayByIdRef.current.delete(id);
         else if (event.type === 'scroll' && isRevealScrollFor(id, event.target)) downloadAwayByIdRef.current.delete(id);
         else downloadAwayByIdRef.current.set(id, true);
       }
@@ -470,6 +512,7 @@ export const AllWallpapersView: React.FC<{
       if (id) {
         downloadAwayByIdRef.current.delete(id);
         if (cardEl) downloadCardElRef.current.set(id, cardEl);
+        noteDownloadCardFocusLanding(id);
       }
     };
     document.addEventListener('focusin', onDownloadFocusIn, true);
@@ -633,20 +676,43 @@ export const AllWallpapersView: React.FC<{
   // WKWebView clicks that never focus. Establishing the record here
   // also lets the away tracker cancel recovery on any genuine move
   // away during the flight.
+  //
+  // Focused-id / card-element establishment is this-card-scoped (the
+  // Steam twin's resolution): a dispatched activation for A while focus
+  // sits in B must not overwrite the focused id to A — B's own flight /
+  // transition recovery keys on that identity, and overwriting it
+  // blocked B — nor point A's captured element at B's card. When B is
+  // itself in flight (and not away), A's initiation mints nothing at
+  // all: B owns the coming recovery. When B is merely focused (no
+  // flight), the any-card ground truth still mints A's had-focus
+  // boolean (the dispatched-click recovery the away-reset tests pin),
+  // but the focused id stays B's and A's element refreshes from A's
+  // own live card.
   const hadFocusInDownloadCardAtActivation = useCallback((workshopId: string): boolean => {
     const activeEl = document.activeElement;
     const activeCard = activeEl instanceof Element ? activeEl.closest('.wallpaper-card.is-downloading') : null;
     const activeCardId = activeCard?.getAttribute('data-workshop-id') ?? null;
+    const insideThisCard = !!activeCard && (activeCardId === workshopId || activeCardId === null);
     const recordedForThisCard = downloadCardHadFocusRef.current && focusedDownloadIdRef.current === workshopId;
-    if (activeCard || recordedForThisCard) {
+    const refreshThisCardEl = () => {
+      if (insideThisCard && activeCard) {
+        downloadCardElRef.current.set(workshopId, activeCard);
+        return;
+      }
+      const escaped = workshopId.replace(/["\\]/g, '\\$&');
+      const live = document.querySelector(`.wallpaper-card.is-downloading[data-workshop-id="${escaped}"]`);
+      if (live) downloadCardElRef.current.set(workshopId, live);
+    };
+    if (insideThisCard || recordedForThisCard) {
       downloadCardHadFocusRef.current = true;
       focusedDownloadIdRef.current = workshopId;
-      // Only this card's own element may replace the captured card:
-      // focus sitting in ANOTHER card (a dispatched click) must not
-      // point this flight's inside-card resolution at that other card.
-      if (activeCard && (activeCardId === workshopId || activeCardId === null)) {
-        downloadCardElRef.current.set(workshopId, activeCard);
-      }
+      refreshThisCardEl();
+      return true;
+    }
+    if (activeCard) {
+      refreshThisCardEl();
+      if (activeCardId && downloadInFlightRef.current.has(activeCardId) && !downloadAwayByIdRef.current.get(activeCardId)) return false;
+      downloadCardHadFocusRef.current = true;
       return true;
     }
     return false;
@@ -931,7 +997,10 @@ export const AllWallpapersView: React.FC<{
     // Record the press for the favorite path even when no flight exists
     // yet (initiation reads it — see `favorite`); existing flights refresh
     // as before.
-    if (event.type === 'pointerdown') favoritePointerCardRef.current.set(id, card);
+    if (event.type === 'pointerdown') {
+      favoritePointerCardRef.current.set(id, card);
+      noteDownloadCardFocusLanding(id);
+    }
     if (favoriteCardElRef.current.has(id)) favoriteCardElRef.current.set(id, card);
     if (downloadCardElRef.current.has(id)) downloadCardElRef.current.set(id, card);
   }, []);
@@ -944,6 +1013,7 @@ export const AllWallpapersView: React.FC<{
     if (focusedDownloadIdRef.current) {
       downloadAwayByIdRef.current.delete(focusedDownloadIdRef.current);
       if (card) downloadCardElRef.current.set(focusedDownloadIdRef.current, card);
+      noteDownloadCardFocusLanding(focusedDownloadIdRef.current);
     }
     refreshLiveCardEls(event);
   }, [refreshLiveCardEls]);

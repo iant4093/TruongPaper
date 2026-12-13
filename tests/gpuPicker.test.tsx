@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 // tests/gpuPicker.test.tsx — Settings › Graphics card picker.
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 
 const invokeMock = vi.fn();
 vi.mock('@tauri-apps/api/core', () => ({
@@ -9,7 +9,8 @@ vi.mock('@tauri-apps/api/core', () => ({
   convertFileSrc: (p: string) => p,
 }));
 
-import { GpuPicker } from '../src/components/views/SettingsView';
+import { GpuPicker, SettingsView } from '../src/components/views/SettingsView';
+import { useAppStore } from '../src/store/useAppStore';
 import { Dropdown } from '../src/components/Dropdown';
 import { popEscapeLayer, pushEscapeLayer } from '../src/lib/escapeStack';
 
@@ -1743,5 +1744,50 @@ describe('GpuPicker', () => {
     await act(async () => { render(<GpuPicker value="auto" onChange={vi.fn()} />); });
     expect(screen.getByText(/This computer has one GPU/)).toBeTruthy();
     expect(screen.getByRole('combobox', { name: 'Graphics card' }).textContent).toContain('Apple M3 Max (integrated)');
+  });
+
+  it('round-34: SettingsView HOST wiring — picking a GPU through the real view calls updateSettings({renderGpu}) and persists', async () => {
+    // The legs above drive GpuPicker with a vi.fn() onChange — they
+    // cannot see the host wiring (`<GpuPicker value={settings.renderGpu}
+    // onChange={(next) => void updateSettings({ renderGpu: next })} />`)
+    // break. Render the REAL SettingsView against a settings backend:
+    // the pick must reach settings_update AND land in the store via the
+    // updateSettings verification read.
+    const initial = useAppStore.getState();
+    const seedSettings = {
+      rotationIntervalSeconds: 1800, transitionType: 'crossfade', transitionDurationSeconds: 1,
+      skipMismatchedOrientation: true, defaultFitMode: 'fill', exhaustionAutoReset: true,
+      maxPhotoCacheBytes: 2 * 1024 * 1024, fpsCap: 60, qualityPreset: 'high',
+      pauseOnFullscreen: true, pauseOnMaximized: false, batteryPolicy: 'pause_animations',
+      launchAtLogin: false, syncLockScreen: false, multiMonitorMode: 'independent',
+      nextHotkey: 'CmdOrCtrl+Alt+Right', pauseHotkey: 'CmdOrCtrl+Alt+P', renderGpu: 'auto',
+      adjustWindowsColor: true, photoDownloadsPerDay: 48,
+      photoShowTime: false, photoShowAlbum: false, photoShowExif: false, photoCaptionByMonitor: {}, photoSchemeColor: '',
+    } as unknown as Record<string, unknown>;
+    let backendSettings: Record<string, unknown> = structuredClone(seedSettings);
+    invokeMock.mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === 'gpu_list_adapters') return twoGpus;
+      if (cmd === 'settings_update') {
+        backendSettings = { ...backendSettings, ...((args as { settings?: Record<string, unknown> })?.settings ?? {}) };
+        return null;
+      }
+      if (cmd === 'settings_get') return structuredClone(backendSettings);
+      return null;
+    });
+    useAppStore.setState({ settings: structuredClone(seedSettings) as never });
+    try {
+      await act(async () => { render(<SettingsView />); });
+      const combo = await screen.findByRole('combobox', { name: 'Graphics card' });
+      await act(async () => { fireEvent.click(combo); });
+      await act(async () => { fireEvent.click(await screen.findByRole('option', { name: 'AMD Radeon(TM) Graphics (integrated)' })); });
+      await waitFor(() => expect(useAppStore.getState().settings?.renderGpu).toBe('adapter:AMD Radeon(TM) Graphics'));
+      expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'settings_update')).toEqual(
+        expect.arrayContaining([['settings_update', { settings: { renderGpu: 'adapter:AMD Radeon(TM) Graphics' } }]]),
+      );
+      expect(backendSettings.renderGpu).toBe('adapter:AMD Radeon(TM) Graphics');
+      expect(screen.getByRole('combobox', { name: 'Graphics card' }).textContent).toContain('AMD Radeon(TM) Graphics');
+    } finally {
+      useAppStore.setState(initial, true);
+    }
   });
 });

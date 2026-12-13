@@ -2294,6 +2294,9 @@ fn jpeg_prescan<R: BufRead + Seek>(reader: &mut R, start: u64) -> JpegPrescanInf
                 0xE1 => payload_len.min(EXT_XMP_PREFIX.len() as u64) as usize,
                 0xE2 => payload_len.min(HDR_META_PREFIX.len() as u64) as usize,
                 0xED => payload_len.min(IPTC_PREFIX.len() as u64) as usize,
+                // APP14: "Adobe" identifier plus the transform byte(s)
+                // zune/spec read (payload offsets 11/12) for validation.
+                0xEE => payload_len.min(13) as usize,
                 _ => 0,
             };
             let mut peek = vec![0u8; peek_len];
@@ -2337,8 +2340,134 @@ fn jpeg_prescan<R: BufRead + Seek>(reader: &mut R, start: u64) -> JpegPrescanInf
                             }
                             ids_ok
                         }
+                        && {
+                            // Scan parameters Ss/Se/AhAl (the 3 bytes
+                            // after the component entries): zune's SOS
+                            // setup rejects Ss/Se > 63 (coefficient
+                            // indices) and Ah/Al > 13 (successive
+                            // approximation bit positions, one nibble
+                            // each) — an oversized-shortcut prescan must
+                            // not answer dims for a scan zune refuses.
+                            let mut sp = [0u8; 3];
+                            reader.read_exact(&mut sp).is_ok()
+                                && sp[0] <= 63
+                                && sp[1] <= 63
+                                && sp[2] >> 4 <= 13
+                                && sp[2] & 0x0F <= 13
+                        }
                 };
                 if !sos_valid {
+                    acc.header_rejected = true;
+                }
+                let _ = reader.seek(SeekFrom::Start(payload_start));
+            }
+            // Segment-shape validations zune enforces while parsing
+            // these headers (an oversized-shortcut prescan must not
+            // answer dims for a stream zune's header decode refuses):
+            // DRI length must be exactly 4; DHT table class <= 1,
+            // index <= 3, symbol sum <= 256 (and within the remaining
+            // segment, canonical codes not oversubscribed); DQT
+            // precision must be 0 or 1 (table position <= 3) with the
+            // table fitting the remaining segment; APP14 Adobe
+            // transform must be <= 2.
+            if marker == 0xDD && seg_len != 4 {
+                acc.header_rejected = true;
+            }
+            if marker == 0xEE
+                && peek.starts_with(b"Adobe")
+                && (seg_len < 14
+                    || peek.get(11).is_some_and(|&t| t > 2)
+                    || (payload_len >= 13 && peek.get(12).is_some_and(|&t| t > 2)))
+            {
+                acc.header_rejected = true;
+            }
+            if matches!(marker, 0xC4 | 0xDB) {
+                // Segment payloads are u16-length bounded (<= 65533 B),
+                // so reading the payload to validate its tables is a
+                // bounded transient; the generic seek-skip below still
+                // positions the walk past the segment either way.
+                let mut payload = vec![0u8; payload_len as usize];
+                let read_ok = reader.seek(SeekFrom::Start(payload_start)).is_ok()
+                    && reader.read_exact(&mut payload).is_ok();
+                let valid = read_ok && {
+                    if marker == 0xC4 {
+                        // DHT, mirroring zune's length accounting.
+                        let mut valid = true;
+                        let mut dht_length = payload_len as i32;
+                        let mut off = 0usize;
+                        while dht_length > 16 {
+                            if off + 17 > payload.len() {
+                                valid = false;
+                                break;
+                            }
+                            let ht_info = payload[off];
+                            let class = ht_info >> 4;
+                            let index = ht_info & 0x0F;
+                            if index >= 4 || class > 1 {
+                                valid = false;
+                                break;
+                            }
+                            let counts = &payload[off + 1..off + 17];
+                            let symbols_sum: i32 = counts.iter().map(|&b| i32::from(b)).sum();
+                            if symbols_sum > 256 {
+                                valid = false;
+                                break;
+                            }
+                            dht_length -= 17;
+                            if symbols_sum > dht_length {
+                                valid = false;
+                                break;
+                            }
+                            // Canonical HuffmanTable codes must not be
+                            // oversubscribed for their length.
+                            let mut code: i32 = 0;
+                            let mut over = false;
+                            for (i, &c) in counts.iter().enumerate() {
+                                code += i32::from(c);
+                                if code >= (1i32 << (i + 1)) {
+                                    over = true;
+                                    break;
+                                }
+                                code <<= 1;
+                            }
+                            if over {
+                                valid = false;
+                                break;
+                            }
+                            dht_length -= symbols_sum;
+                            off += 17 + symbols_sum as usize;
+                        }
+                        valid && dht_length <= 0
+                    } else {
+                        // DQT: each table is precision-tagged (0 = 8-bit,
+                        // 1 = 16-bit) and must fit the remaining segment.
+                        let mut valid = true;
+                        let mut remaining = payload_len as i32;
+                        let mut off = 0usize;
+                        while remaining > 0 {
+                            if off >= payload.len() {
+                                valid = false;
+                                break;
+                            }
+                            let info = payload[off];
+                            let precision = i32::from(info >> 4);
+                            let position = i32::from(info & 0x0F);
+                            let table_bytes = 64 * (precision + 1);
+                            if table_bytes + 1 > remaining {
+                                valid = false;
+                                break;
+                            }
+                            if precision > 1 || position >= 4 {
+                                valid = false;
+                                break;
+                            }
+                            remaining -= table_bytes + 1;
+                            off += 1 + table_bytes as usize;
+                        }
+                        valid
+                    }
+                };
+                if !valid {
                     acc.header_rejected = true;
                 }
                 let _ = reader.seek(SeekFrom::Start(payload_start));
@@ -2358,7 +2487,17 @@ fn jpeg_prescan<R: BufRead + Seek>(reader: &mut R, start: u64) -> JpegPrescanInf
                         .info
                         .header_metadata_bytes
                         .saturating_add(app_segment_copy_len(&peek, payload_len));
-                    if peek.starts_with(EXT_XMP_PREFIX) {
+                    // zune's ExtXMP arm requires payload STRICTLY longer
+                    // than the prefix (`length > EXTENDED_XMP...len()`):
+                    // a segment carrying exactly the 35-byte prefix and
+                    // nothing else falls through to its unknown-APP1
+                    // skip — no entry, no copy, no error. Rejecting it
+                    // here (`header_rejected`) falsely refused dims for
+                    // a stream zune accepts; only a payload LONGER than
+                    // the prefix but truncated short of the 40-byte
+                    // segment header is a header failure.
+                    if payload_len > EXT_XMP_PREFIX.len() as u64 && peek.starts_with(EXT_XMP_PREFIX)
+                    {
                         acc.info.header_metadata_bytes =
                             acc.info.header_metadata_bytes.saturating_add(
                                 payload_len.saturating_sub(EXT_XMP_PREFIX.len() as u64),
@@ -3816,6 +3955,136 @@ mod tests {
         assert_eq!(info.dims, Some((800, 800)));
         assert_eq!(info.coeff_bytes, 0);
         assert_eq!(info.header_metadata_bytes, 700 + PNG_ENTRY_OVERHEAD_BYTES);
+    }
+
+    #[test]
+    fn jpeg_prescan_rejects_zune_refused_segment_params() {
+        fn seg(marker: u8, payload: &[u8]) -> Vec<u8> {
+            let mut out = vec![0xFF, marker];
+            out.extend_from_slice(&((payload.len() + 2) as u16).to_be_bytes());
+            out.extend_from_slice(payload);
+            out
+        }
+        fn base(extra: &[u8], sos_params: [u8; 3]) -> Vec<u8> {
+            let mut jpeg = vec![0xFF, 0xD8];
+            jpeg.extend(seg(
+                0xC2,
+                &[
+                    8u8, 0x03, 0x20, 0x03, 0x20, 3, 1, 0x22, 0, 2, 0x11, 0, 3, 0x11, 0,
+                ],
+            ));
+            jpeg.extend_from_slice(extra);
+            jpeg.extend(seg(
+                0xDA,
+                &[1u8, 1, 0, sos_params[0], sos_params[1], sos_params[2]],
+            ));
+            jpeg.extend_from_slice(&[0x11, 0xFF, 0xD9]);
+            jpeg
+        }
+        let dims = |jpeg: &[u8]| jpeg_prescan(&mut Cursor::new(jpeg), 0).dims;
+        let ok = Some((800, 800));
+        // SOS scan parameters: Ss/Se <= 63, Ah/Al <= 13 (zune SOS setup).
+        for (params, label) in [
+            ([64u8, 0, 0], "Ss>63"),
+            ([0, 64, 0], "Se>63"),
+            ([0, 0, 0xE0], "Ah>13"),
+            ([0, 0, 0x0E], "Al>13"),
+        ] {
+            assert_eq!(dims(&base(&[], params)), None, "SOS {label} rejected");
+        }
+        assert_eq!(dims(&base(&[], [63, 63, 0xDD])), ok, "SOS bounds pass");
+        // DRI: segment length must be exactly 4.
+        assert_eq!(
+            dims(&base(&seg(0xDD, &[0, 1, 2]), [0, 0, 0])),
+            None,
+            "DRI len 5 rejected"
+        );
+        assert_eq!(dims(&base(&seg(0xDD, &[0, 1]), [0, 0, 0])), ok, "DRI len 4");
+        // DHT: class <= 1, index <= 3, symbol sum <= 256.
+        let dht = |info: u8, counts: [u8; 16], symbols: &[u8]| {
+            let mut p = vec![info];
+            p.extend_from_slice(&counts);
+            p.extend_from_slice(symbols);
+            seg(0xC4, &p)
+        };
+        let mut one = [0u8; 16];
+        one[0] = 1;
+        assert_eq!(
+            dims(&base(&dht(0x20, one, &[7]), [0, 0, 0])),
+            None,
+            "DHT class 2"
+        );
+        assert_eq!(
+            dims(&base(&dht(0x04, one, &[7]), [0, 0, 0])),
+            None,
+            "DHT index 4"
+        );
+        let mut big = [0u8; 16];
+        big[0] = 255;
+        big[1] = 2;
+        assert_eq!(
+            dims(&base(&dht(0x00, big, &vec![0u8; 257]), [0, 0, 0])),
+            None,
+            "DHT symbol sum 257"
+        );
+        assert_eq!(
+            dims(&base(&dht(0x00, one, &[7]), [0, 0, 0])),
+            ok,
+            "valid DHT"
+        );
+        // DQT: precision must be 0 or 1 (with the table fitting).
+        let mut qt2 = vec![0x20u8];
+        qt2.extend_from_slice(&vec![1u8; 192]);
+        assert_eq!(
+            dims(&base(&seg(0xDB, &qt2), [0, 0, 0])),
+            None,
+            "DQT precision 2"
+        );
+        let mut qt0 = vec![0x00u8];
+        qt0.extend_from_slice(&vec![1u8; 64]);
+        assert_eq!(dims(&base(&seg(0xDB, &qt0), [0, 0, 0])), ok, "valid DQT");
+        // APP14 Adobe: transform <= 2 (zune reads payload offset 11;
+        // the spec lays it at 12 — either placement over 2 rejects).
+        let mut app14 = b"Adobe\0".to_vec();
+        app14.extend_from_slice(&[0u8; 5]);
+        app14.push(3);
+        assert_eq!(
+            dims(&base(&seg(0xEE, &app14), [0, 0, 0])),
+            None,
+            "APP14 transform@11"
+        );
+        let mut app14 = b"Adobe\0".to_vec();
+        app14.extend_from_slice(&[0u8; 6]);
+        app14.push(3);
+        assert_eq!(
+            dims(&base(&seg(0xEE, &app14), [0, 0, 0])),
+            None,
+            "APP14 transform@12"
+        );
+        let mut app14 = b"Adobe\0".to_vec();
+        app14.extend_from_slice(&[0u8; 6]);
+        app14.push(1);
+        assert_eq!(
+            dims(&base(&seg(0xEE, &app14), [0, 0, 0])),
+            ok,
+            "valid APP14"
+        );
+        // ExtXMP with EXACTLY the 35-byte prefix: zune's strict `>`
+        // falls through to unknown-APP1 (no entry, no rejection);
+        // longer-but-truncated (< prefix+40) still rejects.
+        let ext_prefix = b"http://ns.adobe.com/xmp/extension/\0";
+        assert_eq!(
+            dims(&base(&seg(0xE1, ext_prefix), [0, 0, 0])),
+            ok,
+            "exact ExtXMP prefix is unknown APP1, not a rejection"
+        );
+        let mut truncated = ext_prefix.to_vec();
+        truncated.extend_from_slice(&[0u8; 10]);
+        assert_eq!(
+            dims(&base(&seg(0xE1, &truncated), [0, 0, 0])),
+            None,
+            "truncated ExtXMP header rejects"
+        );
     }
 
     #[test]

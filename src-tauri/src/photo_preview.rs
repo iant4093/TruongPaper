@@ -24,6 +24,46 @@ const MAX_SIDECAR_BYTES: u64 = 4096;
 static HASH_CACHE: std::sync::LazyLock<
     parking_lot::Mutex<HashMap<PathBuf, (u64, u128, i128, u64, u64)>>,
 > = std::sync::LazyLock::new(|| parking_lot::Mutex::new(HashMap::new()));
+/// Decode failures by `(path, size, mtime-nanos)` stat fingerprint, with
+/// their expiry: an undecodable photo otherwise pays a full fingerprint
+/// + a serialized decode attempt behind `GENERATE_PREVIEW` on *every*
+/// request. A fresh entry short-circuits the request before either;
+/// the short TTL bounds how long a same-stat replacement is refused.
+static DECODE_FAILURES: std::sync::LazyLock<
+    parking_lot::Mutex<HashMap<(PathBuf, u64, u128), std::time::Instant>>,
+> = std::sync::LazyLock::new(|| parking_lot::Mutex::new(HashMap::new()));
+const DECODE_FAILURE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+const MAX_DECODE_FAILURE_ENTRIES: usize = 256;
+
+fn decode_failure_fresh(key: &(PathBuf, u64, u128)) -> bool {
+    DECODE_FAILURES
+        .lock()
+        .get(key)
+        .is_some_and(|expiry| *expiry > std::time::Instant::now())
+}
+
+fn record_decode_failure(key: (PathBuf, u64, u128)) {
+    let mut failures = DECODE_FAILURES.lock();
+    let now = std::time::Instant::now();
+    failures.retain(|_, expiry| *expiry > now);
+    if failures.len() >= MAX_DECODE_FAILURE_ENTRIES {
+        failures.clear();
+    }
+    failures.insert(key, now + DECODE_FAILURE_TTL);
+}
+
+fn clear_decode_failure(key: &(PathBuf, u64, u128)) {
+    DECODE_FAILURES.lock().remove(key);
+}
+
+/// The `(path, size, mtime-nanos)` stat fingerprint embedded in a
+/// source fingerprint (`len|nanos|hash`), for negative-cache keying.
+fn stat_key_from_fingerprint(path: &Path, fingerprint: &str) -> Option<(PathBuf, u64, u128)> {
+    let mut parts = fingerprint.split('|');
+    let len = parts.next()?.parse::<u64>().ok()?;
+    let nanos = parts.next()?.parse::<u128>().ok()?;
+    Some((path.to_path_buf(), len, nanos))
+}
 
 pub async fn serve(
     state: Option<PhotoServiceState>,
@@ -816,7 +856,10 @@ fn fingerprint_path(preview: &Path) -> PathBuf {
 /// fingerprint — the single-open flow, so metadata and hash describe the same file the
 /// checks just saw. Mirror the download ingest cap: a cached file larger than any
 /// legitimate download is refused before the decoder sees it (which also caps it).
-async fn fingerprint_open(path: &Path) -> anyhow::Result<(String, tokio::fs::File)> {
+/// The fd is dropped as soon as the fingerprint is captured: generation
+/// re-opens and re-verifies the file under the lock, so retaining the
+/// async fd across the lock wait/decode only pinned an FD for nothing.
+async fn fingerprint_open(path: &Path) -> anyhow::Result<String> {
     let mut file = open_no_follow(path).await?;
     let metadata = file.metadata().await?;
     anyhow::ensure!(metadata.is_file(), "photo is not a regular file");
@@ -834,10 +877,9 @@ async fn fingerprint_open(path: &Path) -> anyhow::Result<(String, tokio::fs::Fil
         "photo file exceeds the preview size limit"
     );
     let hash = content_hash(path, metadata.len(), metadata.modified()?, &mut file).await?;
-    Ok((
-        source_fingerprint(metadata.len(), metadata.modified()?, hash),
-        file,
-    ))
+    let fingerprint = source_fingerprint(metadata.len(), metadata.modified()?, hash);
+    drop(file);
+    Ok(fingerprint)
 }
 
 /// Memory twin of `encode_photo_preview` for platforms without `/dev/fd`, over
@@ -899,7 +941,25 @@ async fn load_preview(
     let root = pinned_photos_root(&app_data_dir, &root).await?;
     let original = tokio::fs::canonicalize(source).await?;
     anyhow::ensure!(original.starts_with(&root), "photo is outside its cache");
-    let (fingerprint, _source_file) = fingerprint_open(&original).await?;
+    // Negative cache: a recent decode failure for this exact stat
+    // fingerprint refuses before the fingerprint/decode work (and
+    // before queueing behind the generation lock). Stat-only, so no
+    // rehash is needed to consult it.
+    if let Ok(meta) = tokio::fs::metadata(&original).await {
+        if meta.is_file() {
+            let key = (
+                original.clone(),
+                meta.len(),
+                meta.modified().map_or(0, modified_nanos),
+            );
+            if decode_failure_fresh(&key) {
+                return Err(anyhow::anyhow!(
+                    "photo preview decode recently failed for this file version"
+                ));
+            }
+        }
+    }
+    let fingerprint = fingerprint_open(&original).await?;
     let preview = photo_preview_path(&original);
     if let Some(bytes) = cached_preview(&preview, &fingerprint).await {
         return Ok(LoadedPreview {
@@ -915,7 +975,7 @@ async fn load_preview(
     // re-confine, then fingerprint the *opened* replacement.
     let original = tokio::fs::canonicalize(&original).await?;
     anyhow::ensure!(original.starts_with(&root), "photo is outside its cache");
-    let (fingerprint, _source_file) = fingerprint_open(&original).await?;
+    let fingerprint = fingerprint_open(&original).await?;
     let preview = photo_preview_path(&original);
     if let Some(bytes) = cached_preview(&preview, &fingerprint).await {
         return Ok(LoadedPreview {
@@ -939,7 +999,7 @@ async fn load_preview(
     let original_for_encode = original.clone();
     let fingerprint_for_encode = fingerprint.clone();
     let preview_for_encode = preview.clone();
-    let bytes = tokio::task::spawn_blocking(move || {
+    let generated = tokio::task::spawn_blocking(move || {
         // Confinement, regular-file and size checks again on the blocking thread, right
         // before the decoder opens the path — and from an fd opened here, so the hashed
         // bytes are the ones fingerprinted.
@@ -1030,15 +1090,35 @@ async fn load_preview(
             &fingerprint_for_encode,
             Some(&expected_parent),
         ) {
-            tracing::debug!("could not cache photo preview: {error}");
+            tracing::warn!(
+                "could not cache photo preview {}: {error}",
+                preview_for_encode.display()
+            );
         }
         Ok(bytes)
     })
-    .await??;
-    Ok(LoadedPreview {
-        bytes,
-        etag: etag_for(&fingerprint),
-    })
+    .await;
+    match generated {
+        Ok(Ok(bytes)) => {
+            if let Some(key) = stat_key_from_fingerprint(&original, &fingerprint) {
+                clear_decode_failure(&key);
+            }
+            Ok(LoadedPreview {
+                bytes,
+                etag: etag_for(&fingerprint),
+            })
+        }
+        Ok(Err(error)) => {
+            // Negative-cache the undecodable stat fingerprint: the
+            // next requests for this file version refuse quickly
+            // instead of rehashing and re-decoding behind the lock.
+            if let Some(key) = stat_key_from_fingerprint(&original, &fingerprint) {
+                record_decode_failure(key);
+            }
+            Err(error)
+        }
+        Err(join_error) => Err(join_error.into()),
+    }
 }
 
 /// Content hash of a cached preview's bytes, recorded in its sidecar so a preview
@@ -1440,4 +1520,30 @@ fn save_preview(
         format!("{fingerprint}|{:016x}\n", preview_hash(bytes)).as_bytes(),
         expected_parent,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_failure_negative_cache_keys_on_the_stat_fingerprint() {
+        let path = PathBuf::from(format!(
+            "/nonexistent/photo-preview-negative-cache-test-{}",
+            std::process::id()
+        ));
+        let key = stat_key_from_fingerprint(&path, "12345|6789|0123abcdef")
+            .expect("stat fields parse out of the fingerprint");
+        assert_eq!(key, (path.clone(), 12345, 6789));
+        assert!(!decode_failure_fresh(&key));
+        record_decode_failure(key.clone());
+        assert!(decode_failure_fresh(&key));
+        // A different size or mtime is a different file version and is
+        // not refused by this entry.
+        assert!(!decode_failure_fresh(&(path.clone(), 999, 6789)));
+        assert!(!decode_failure_fresh(&(path.clone(), 12345, 111)));
+        clear_decode_failure(&key);
+        assert!(!decode_failure_fresh(&key));
+        assert!(stat_key_from_fingerprint(&path, "garbage").is_none());
+    }
 }

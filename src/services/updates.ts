@@ -20,6 +20,19 @@ let installing: Promise<void> | null = null;
 let installingUpdate: Update | null = null;
 /** Replaced updates whose close() is deferred until the install using them settles. */
 const deferredClose = new Set<Update>();
+/**
+ * Latched when macOS reports it could not restore the previous app after a
+ * failed install. At that point the updater shutdown latch is already set,
+ * the scheduler is stopped and the wallpaper hosts are torn down, and the
+ * app bundle is gone from its original location — the process is wedged and
+ * any install retry would run against the missing bundle. The restore-failure
+ * path exits the process (via the restart command, whose relaunch attempt
+ * fails against the missing bundle and exits) after telling the user to move
+ * the kept app back; this latch blocks any retry in the meantime (and if the
+ * exit invoke somehow returns) with a clear manual-recovery message. It is
+ * process-lifetime: only a relaunch after the manual move clears it.
+ */
+let installBlockedAfterRestoreFailure = false;
 
 /** Release a plugin Update's resources; a missing/throwing close() must not break checking. */
 function closeUpdate(u: Update): void {
@@ -129,6 +142,12 @@ export function installUpdate(onProgress: (downloaded: number, total: number | n
 }
 
 async function installSnapshot(onProgress: (downloaded: number, total: number | null) => void) {
+  // A previous install that failed while macOS restored the previous app
+  // wedged this process (shutdown latch set, hosts torn down, bundle moved):
+  // never retry against the missing bundle — say how to recover manually.
+  if (installBlockedAfterRestoreFailure) {
+    throw new Error('Update install is blocked after a failed restore: quit TruongPaper and move the kept app back to its original location, then relaunch it and try again.');
+  }
   // Snapshot the Update now: a check landing mid-install must not swap the object whose
   // download/install/restart sequence is running (its plugin events belong to the old one).
   const update = pending;
@@ -160,9 +179,21 @@ async function installSnapshot(onProgress: (downloaded: number, total: number | 
   } catch (error) {
     const text = error instanceof Error ? error.message : String(error);
     // macOS moved the old app away and could not put it back: there is nothing to relaunch,
-    // and the message says where the app was kept.
+    // and the message says where the app was kept. The updater shutdown latch is already
+    // set, the scheduler stopped and the hosts torn down, so this process is wedged —
+    // it must EXIT (not linger with a retryable-looking install error): block retries,
+    // tell the user to quit and move the kept app back, then exit via the restart
+    // command (its relaunch attempt against the missing bundle exits the process;
+    // the user relaunches manually after restoring the bundle).
     if (/restore the previous app/i.test(text)) {
-      await message(`The update could not be installed: ${text}`, { title: 'Update failed', kind: 'error' }).catch(() => {});
+      installBlockedAfterRestoreFailure = true;
+      await message(`The update could not be installed: ${text}
+
+TruongPaper will now quit. Move the kept app back to its original location (see above), then relaunch it — your wallpapers and settings are preserved in your library data folder.`, {
+        title: 'Update failed',
+        kind: 'error',
+      }).catch(() => {});
+      await invoke('restart_app_after_update').catch(() => {});
       throw error;
     }
     // The wallpaper hosts are already shut down: say why, then restart so the desktop is not

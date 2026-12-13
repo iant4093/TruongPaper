@@ -654,10 +654,23 @@ describe('Tray popover', () => {
     const favLabel = trayPhoto.isFavorite ? '★ Favorited' : '☆ Favorite';
     const otherFavLabel = trayPhoto.isFavorite ? '☆ Favorite' : '★ Favorited';
     expect(favBtn.textContent).toBe(favLabel);
-    await act(async () => { fireEvent.click(favBtn); });
-    await vi.waitFor(() => expect(screen.getByRole('button', { name: /Favorite/ }).textContent).toBe(otherFavLabel));
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Favorite/ })); });
-    await vi.waitFor(() => expect(screen.getByRole('button', { name: /Favorite/ }).textContent).toBe(favLabel));
+    // Round-34: the toggle-back restore runs in a finally — the favorite
+    // flag lives in the SHARED mock backend, so a failed intermediate
+    // assert must not leak the flipped flag into later tests.
+    try {
+      await act(async () => { fireEvent.click(favBtn); });
+      await vi.waitFor(() => expect(screen.getByRole('button', { name: /Favorite/ }).textContent).toBe(otherFavLabel));
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Favorite/ })); });
+      await vi.waitFor(() => expect(screen.getByRole('button', { name: /Favorite/ }).textContent).toBe(favLabel));
+    } finally {
+      try {
+        const restoreBtn = screen.getByRole('button', { name: /Favorite/ });
+        if (restoreBtn.textContent !== favLabel) {
+          await act(async () => { fireEvent.click(restoreBtn); });
+          await vi.waitFor(() => expect(screen.getByRole('button', { name: /Favorite/ }).textContent).toBe(favLabel));
+        }
+      } catch { /* best-effort restore only — never mask the real failure */ }
+    }
   });
 
   it('updates an open popover when Studio applies a video and can switch back to photos', async () => {
@@ -776,7 +789,9 @@ describe('Tray popover', () => {
       expect(trayUi.queryByText(/apply landed but follow-up failed/)).toBeNull();
       expect(trayUi.queryByText('Lo-fi Train Window')).toBeNull();
     } finally {
-      useAppStore.setState({ applyMonitorSource: realApply });
+      // Round-34: the stub restore is a store setState inside a mounted
+      // tree's finally — wrap it in act() like every other setState here.
+      await act(async () => { useAppStore.setState({ applyMonitorSource: realApply }); });
       await act(async () => { await realApply('DISPLAY-1', before); });
     }
   });

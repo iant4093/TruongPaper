@@ -1419,6 +1419,10 @@ fn is_loadable_companion_name(name: &str) -> bool {
 /// entry point. Magic-byte probing cannot see these (text and
 /// archive payloads have no loadable-image signature), so the name-based
 /// fingerprint binding is the enforcement for them.
+/// Later bindings follow the same rule for other game/engine runtimes:
+/// Unreal IoStore (`.ucas`/`.utoc`), Ren'Py (`.rpy`/`.rpyc`), ZIP
+/// archives, Godot (`.gdextension`), Qt (`.qml`/`.qmlc`/`.jsc` plus an
+/// exact `qt.conf`), and the TypeScript `.mtsx`/`.ctsx` suffixes.
 /// Every name classified here is both hashed into the fingerprint by the
 /// companion walk and fail-closed when found under a skipped folder by the
 /// skipped-dir probe — the two call sites share this one classification.
@@ -1487,12 +1491,44 @@ fn is_executable_companion_name(name: &str) -> bool {
         || lower.ends_with(".tsx")
         || lower.ends_with(".mts")
         || lower.ends_with(".cts")
+        // TypeScript module-mode suffixes (`.mts`/`.cts` above do not
+        // subsume the JSX-carrying spellings).
+        || lower.ends_with(".mtsx")
+        || lower.ends_with(".ctsx")
+        // Unreal Engine IoStore containers (`.ucas` payload + `.utoc`
+        // table of contents): the engine memory-maps/loads these beside
+        // the executable, so their bytes are fingerprint-bound.
+        || lower.ends_with(".ucas")
+        || lower.ends_with(".utoc")
+        // Ren'Py scripts and their compiled form: `.rpy` source the
+        // engine runs by path, `.rpyc` compiled bytecode (the v2
+        // `RENPY RPC2` magic is also probed in
+        // `bytes_have_loadable_magic`).
+        || lower.ends_with(".rpy")
+        || lower.ends_with(".rpyc")
+        // ZIP archives: a host handed a sibling archive by path can
+        // load/extract code from it, and renamed archives still carry
+        // the `PK` magic probed in `bytes_have_loadable_magic`.
+        || lower.ends_with(".zip")
+        // Godot extension manifests: the engine loads the native
+        // libraries `.gdextension` files name, so the manifest text
+        // itself is fingerprint-bound.
+        || lower.ends_with(".gdextension")
+        // Qt QML sources, their qmlcache compiled form (`.qmlc`,
+        // `.jsc` QML bytecode cache), loaded by the Qt runtime by path.
+        || lower.ends_with(".qml")
+        || lower.ends_with(".qmlc")
+        || lower.ends_with(".jsc")
         // Loose Electron/NW.js `package.json` manifests: the host resolves
         // the entry point through `main`/`exports` in a sibling manifest,
         // so the manifest text itself redirects loading and is bound.
         // Exact basename only — an arbitrary `.json` (or a name merely
         // ending in it) stays data.
         || lower == "package.json"
+        // Qt runtime configuration: `qt.conf` beside the executable
+        // redirects Qt plugin/import paths, so its text is bound.
+        // Exact basename only, like `package.json` above.
+        || lower == "qt.conf"
 }
 
 /// The file name a symlink at `path` resolves to (its canonical target's
@@ -1542,6 +1578,20 @@ fn bytes_have_loadable_magic(bytes: &[u8]) -> bool {
     // by path regardless of name, like the native images above.
     if bytes.starts_with(&[0x00, b'a', b's', b'm']) || bytes.starts_with(&[0x1b, b'L', b'u', b'a'])
     {
+        return true;
+    }
+    // ZIP archives (`PK\x03\x04` local-file header, `PK\x05\x06` empty
+    // archive, `PK\x07\x08` spanned): a renamed archive is still
+    // extractable/loadable by path, like the native images above.
+    const ZIP_MAGICS: [&[u8]; 3] = [b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08"];
+    if ZIP_MAGICS.iter().any(|magic| bytes.starts_with(magic)) {
+        return true;
+    }
+    // Ren'Py compiled scripts (v2 `.rpyc` header `RENPY RPC2`): the
+    // engine unpickles/loads these by path regardless of name. (The
+    // legacy v1 form is a bare zlib stream with no magic — the `.rpyc`
+    // extension binding covers it, like `.py`.)
+    if bytes.starts_with(b"RENPY RPC2") {
         return true;
     }
     bytes.starts_with(b"MZ")
@@ -4999,6 +5049,46 @@ mod tests {
         assert!(!is_executable_companion_name("other.json"));
         assert!(!is_executable_companion_name("xpackage.json"));
         assert!(!is_executable_companion_name("package.json.bak"));
+        // Engine/game-runtime companions bind by name.
+        for ext in [
+            "ucas",
+            "utoc",
+            "rpy",
+            "rpyc",
+            "zip",
+            "gdextension",
+            "qml",
+            "qmlc",
+            "jsc",
+            "mtsx",
+            "ctsx",
+        ] {
+            assert!(
+                is_executable_companion_name(&format!("helper.{ext}")),
+                ".{ext} must be fingerprint-bound"
+            );
+            assert!(is_executable_companion_name(&format!(
+                "HELPER.{}",
+                ext.to_uppercase()
+            )));
+        }
+        // `qt.conf` binds by exact basename only, like `package.json`.
+        assert!(is_executable_companion_name("qt.conf"));
+        assert!(is_executable_companion_name("QT.CONF"));
+        assert!(!is_executable_companion_name("xqt.conf"));
+        assert!(!is_executable_companion_name("qt.conf.bak"));
+        assert!(!is_executable_companion_name("other.conf"));
+    }
+
+    #[test]
+    fn loadable_magic_covers_zip_and_rpyc_headers() {
+        assert!(bytes_have_loadable_magic(b"PK\x03\x04rest"));
+        assert!(bytes_have_loadable_magic(b"PK\x05\x06rest"));
+        assert!(bytes_have_loadable_magic(b"PK\x07\x08rest"));
+        assert!(bytes_have_loadable_magic(b"RENPY RPC2\0\0\0"));
+        assert!(!bytes_have_loadable_magic(b"PKplain text"));
+        assert!(!bytes_have_loadable_magic(b"RENPY RPC1"));
+        assert!(!bytes_have_loadable_magic(b"just some text"));
     }
 
     #[test]

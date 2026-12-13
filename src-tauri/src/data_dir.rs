@@ -313,6 +313,7 @@ fn lexical_normalize_dir(value: &str) -> String {
 /// Whether two embedded dir suffixes denote the same folder under any
 /// spelling (verbatim prefix, separator style, repeated separators,
 /// `.`/`..` components, trailing separator, case).
+#[allow(dead_code)] // the merge compares folded variant keys directly; this is the pairwise form of that equality
 fn same_dir_suffix(a: &str, b: &str) -> bool {
     eq_ignore_case_unicode(&lexical_normalize_dir(a), &lexical_normalize_dir(b))
 }
@@ -324,25 +325,24 @@ fn same_dir_suffix(a: &str, b: &str) -> bool {
 /// resolves the longest existing ancestor, e.g. a supplied root that is
 /// itself a junction) or a later merge overwrites the earlier row's value
 /// unmerged and strands the variant key.
+#[allow(dead_code)] // the merge indexes `suffix_variant_keys` directly; kept for tests/callers of the pairwise predicate
 fn same_dir_suffix_canonical(a: &str, b: &str) -> bool {
-    // Canonicalize through the OS separator form: a suffix first rewritten
-    // by `rewrite_dir_prefix` + `lexical_normalize_dir` carries `\`
-    // separators even on Unix, where `Path` would treat the whole tail as
-    // one component and never resolve the symlinked ancestor — the
-    // junction/physical pair then compared unequal, merged in separate
-    // passes, and the exact key created by the first pass (holding the
-    // legacy token) outranked the canonical-head row in the second.
-    //
-    // Canonicalization alone is not enough: for a *dangling* alias (link
-    // target already deleted) `canonicalize` fails and collapses to the
-    // supplied spelling, so an alias-spelling suffix and the physical
-    // spelling of the same folder canonicalize to two different strings
-    // and never group — duplicate `pending_delete_owner` rows under alias
-    // and physical spellings then merge in separate passes, with the
-    // synthetic exact key outranking the canonical head. Group by every
-    // `read_link`-resolved variant instead (`expanded_dir_variants`):
-    // two suffixes denote the same folder iff any spelling variant of
-    // one lexically matches any variant of the other.
+    let a_keys = suffix_variant_keys(a);
+    let b_keys = suffix_variant_keys(b);
+    a_keys.iter().any(|key| b_keys.contains(key))
+}
+
+/// The canonical group keys of one dir suffix: every spelling variant of
+/// the suffix (`expanded_dir_variants`, incl. `read_link`-resolved
+/// physical spellings and the canonical form) reduced to its folded
+/// lexical key (`same_dir_suffix` equality is exactly key equality).
+/// Two suffixes denote the same folder iff their key sets intersect —
+/// see [`same_dir_suffix_canonical`] for why every variant matters
+/// (junction/physical spellings, dangling aliases whose canonicalize
+/// collapses). Computing the keys once per suffix lets the marker
+/// merge index rows by key in a `HashMap` instead of re-canonicalizing
+/// (filesystem scans) every suffix against every candidate.
+fn suffix_variant_keys(value: &str) -> Vec<String> {
     fn suffix_variants(value: &str) -> Vec<String> {
         let lex = lexical_normalize_dir(value);
         let os_form = lex.replace('\\', &std::path::MAIN_SEPARATOR.to_string());
@@ -350,11 +350,14 @@ fn same_dir_suffix_canonical(a: &str, b: &str) -> bool {
         variants.push(canonical_dir_string(Path::new(value)));
         variants
     }
-    let a_variants = suffix_variants(a);
-    let b_variants = suffix_variants(b);
-    a_variants
-        .iter()
-        .any(|x| b_variants.iter().any(|y| same_dir_suffix(x, y)))
+    let mut keys: Vec<String> = Vec::new();
+    for variant in suffix_variants(value) {
+        let key = fold_case(&lexical_normalize_dir(&variant));
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+    keys
 }
 
 /// Canonicalizes the longest existing ancestor of `path` and appends the
@@ -508,6 +511,12 @@ fn expanded_dir_variants(roots: &[String]) -> Vec<String> {
 /// prefix-rewritten to `<new>\..\other\w` and later normalized onto a
 /// sibling of the new root that was never under the old one.
 ///
+/// Candidate order is canonical/physical before raw lexical (see the
+/// ordering comment at the passes below): a `link\..\w` tail collapses
+/// differently across a junction component than it does lexically, so
+/// the lexical spelling is only a fallback for paths with no existing
+/// prefix to canonicalize.
+///
 /// The physical-spelling pass runs regardless of whether the canonical
 /// form collapsed to the input (`canonical == value`): with a junction-
 /// alias old root whose folder is already gone, canonicalizing the suffix
@@ -539,38 +548,59 @@ fn rewrite_dir_prefix(value: &str, olds: &[String], new: &str) -> String {
         }
         None
     };
-    if let Some(rewritten) = try_rewrite(value) {
-        return rewritten;
-    }
-    // Canonical form of the value itself — tried even when it equals the
-    // input (see above): equality must not skip the pass.
-    let canonical_value = canonical_dir_string(Path::new(value));
+    // Canonical candidates first: `canonical_dir_string` canonicalizes
+    // the longest existing ancestor and appends the missing tail, so it
+    // is authoritative whenever any prefix of the path exists. Trying
+    // the raw lexical spelling first misrewrites a tail like
+    // `<old>\link\..\w` where `link` is a junction to elsewhere:
+    // lexical normalization collapses `link\..` to the old root and
+    // rewrites to `<new>\w`, while physically `link\..` is the target's
+    // parent. The canonical form is tried even when it equals the input
+    // (see above): equality must not skip the pass.
+    // The OS-separator form is the only spelling whose components the
+    // platform `Path` canonicalizer actually resolves when it differs
+    // from the supplied spelling (a `\`-spelling suffix on Unix is one
+    // opaque component to `Path`, so its "canonical" form would fall
+    // through to lexical `..` collapsing in `try_rewrite` — the
+    // misrewrite above). When the spellings differ, only the OS-form
+    // candidates are authoritative; when they are the same (native
+    // separators), the supplied spelling's candidates are.
+    let os_form = value.replace('\\', &std::path::MAIN_SEPARATOR.to_string());
+    let authoritative = if os_form != value { &os_form } else { value };
+    let canonical_value = canonical_dir_string(Path::new(authoritative));
     if let Some(rewritten) = try_rewrite(&canonical_value) {
         return rewritten;
-    }
-    // OS-separator canonical form: a `\`-spelling suffix only resolves its
-    // symlinked ancestors on Unix through the OS form (see
-    // `same_dir_suffix_canonical`).
-    let os_form = value.replace('\\', &std::path::MAIN_SEPARATOR.to_string());
-    if os_form != value {
-        let canonical_os = canonical_dir_string(Path::new(&os_form));
-        if let Some(rewritten) = try_rewrite(&canonical_os) {
-            return rewritten;
-        }
     }
     // Physical-spelling pass: resolve a symlink/junction component of the
     // suffix itself to its target (works even when the target folder is
     // gone and canonicalization collapsed).
-    for candidate in symlink_target_variants(Path::new(value)) {
+    for candidate in symlink_target_variants(Path::new(authoritative)) {
         if let Some(rewritten) = try_rewrite(&candidate) {
             return rewritten;
         }
     }
-    if os_form != value {
-        for candidate in symlink_target_variants(Path::new(&os_form)) {
-            if let Some(rewritten) = try_rewrite(&candidate) {
-                return rewritten;
-            }
+    // Raw lexical spelling last, and only when no prefix of either
+    // spelling exists to canonicalize (the canonical candidates above
+    // already cover missing tails under an existing prefix): with an
+    // existing ancestor the lexical collapse across a junction
+    // component is exactly the misrewrite above, so it must not run.
+    // "Existing prefix" means a non-trivial ancestor was there to
+    // canonicalize: the filesystem root (or `.`/a bare relative head)
+    // always "exists", but canonicalizing against it resolves nothing
+    // — a verbatim `\\?\C:\...` spelling on Unix has only the root
+    // above it, and its raw lexical pass (verbatim stripping) is the
+    // one that can match. A real intermediate ancestor (`.../link`,
+    // `.../link/..`) makes the canonical candidates authoritative.
+    let any_existing_prefix = [&value.to_string(), &os_form]
+        .iter()
+        .flat_map(|spelling| Path::new(spelling.as_str()).ancestors())
+        .any(|ancestor| {
+            ancestor.parent().is_some_and(|p| !p.as_os_str().is_empty())
+                && ancestor.symlink_metadata().is_ok()
+        });
+    if !any_existing_prefix {
+        if let Some(rewritten) = try_rewrite(value) {
+            return rewritten;
         }
     }
     value.to_string()
@@ -1671,6 +1701,33 @@ pub fn rewrite_moved_paths(
                 }
                 rows
             };
+            // Suffix index, built once per marker: each snapshot suffix
+            // is canonicalized/variant-expanded exactly once
+            // (`suffix_variant_keys`) and indexed by folded variant key,
+            // so a candidate's merge lookup is a handful of hash probes
+            // instead of a full settings scan re-canonicalizing every
+            // suffix against the candidate — the old per-candidate scan
+            // was O(candidates × settings) filesystem work and hung
+            // startup on a large settings table. Merged rows are
+            // appended to the index as they are written, so later
+            // candidates group with them exactly like the old live scan
+            // did; consumed snapshot rows are deactivated in place.
+            // Persisted `completed_delete_gen`/`_seen` rows are *not*
+            // pruned here: their stored generation/seen proof is the
+            // resurrection guard after a restart, so dropping them
+            // opportunistically would reopen the hole they close.
+            let snapshot_len = keys.len();
+            let mut by_variant: std::collections::HashMap<String, Vec<usize>> =
+                std::collections::HashMap::new();
+            for (idx, (row_key, _)) in keys.iter().enumerate() {
+                if let Some((_, row_suffix)) = marker_key_suffix(row_key, marker) {
+                    for variant_key in suffix_variant_keys(row_suffix) {
+                        by_variant.entry(variant_key).or_default().push(idx);
+                    }
+                }
+            }
+            let mut indexed_rows: Vec<(String, String)> = keys;
+            let mut active: Vec<bool> = vec![true; snapshot_len];
             // Rows deleted by an earlier merge in this loop (fold-variant
             // duplicates merged into the canonical key) must not be
             // reprocessed from this snapshot: their own-case key would be
@@ -1678,7 +1735,14 @@ pub fn rewrite_moved_paths(
             // earlier iteration just wrote, stranding the marker.
             let mut consumed_keys: std::collections::HashSet<String> =
                 std::collections::HashSet::new();
-            for (key, snapshot_value) in keys {
+            // Per-candidate canonicalizations happen once per distinct
+            // rewritten suffix / canonical suffix, not per row scanned.
+            let mut rewritten_suffix_cache: std::collections::HashMap<String, String> =
+                std::collections::HashMap::new();
+            let mut canonical_suffix_cache: std::collections::HashMap<String, String> =
+                std::collections::HashMap::new();
+            for candidate_idx in 0..snapshot_len {
+                let key = indexed_rows[candidate_idx].0.clone();
                 if consumed_keys.contains(&key) {
                     continue;
                 }
@@ -1693,7 +1757,6 @@ pub fn rewrite_moved_paths(
                     Err(rusqlite::Error::QueryReturnedNoRows) => continue,
                     Err(err) => return Err(err),
                 };
-                let _ = snapshot_value;
                 let Some((_, suffix)) = marker_key_suffix(&key, marker) else {
                     continue;
                 };
@@ -1703,8 +1766,12 @@ pub fn rewrite_moved_paths(
                 // `marker_suffix_after_rewrite`. The rename below keys off
                 // `new_key != key`, so a suffix this returns unchanged whose
                 // head is already canonical is left in place.
-                let new_suffix =
-                    marker_suffix_after_rewrite(suffix, &old_variants, &new_variants, &new);
+                let new_suffix = rewritten_suffix_cache
+                    .entry(suffix.to_string())
+                    .or_insert_with(|| {
+                        marker_suffix_after_rewrite(suffix, &old_variants, &new_variants, &new)
+                    })
+                    .clone();
                 // Canonical head: readers look up markers by the canonical
                 // `{marker}:` prefix (`completed_delete_generation_key`,
                 // `live_row_override_key`, `pending_delete_owner_key`), so
@@ -1721,30 +1788,30 @@ pub fn rewrite_moved_paths(
                 // any head, any dir spelling), not an exact-key probe — an
                 // exact miss would insert a duplicate canonical key beside
                 // the existing spelling and drop the old value unmerged.
-                let mut existing_rows: Vec<(String, String)> = {
-                    let mut stmt = tx.prepare("SELECT key, value_json FROM settings")?;
-                    let mapped = stmt
-                        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-                    let mut rows = Vec::new();
-                    for row in mapped {
-                        let row = row?;
-                        if row.0 == key {
-                            continue;
-                        }
-                        if let Some((_, existing_suffix)) = marker_key_suffix(&row.0, marker) {
-                            // Canonical-aware: an existing row under the
-                            // physical (junction-resolved) spelling of the
-                            // new root must merge here too — lexical-only
-                            // matching missed it, so the INSERT OR REPLACE
-                            // below overwrote its value unmerged and the
-                            // variant key survived stranded.
-                            if same_dir_suffix_canonical(existing_suffix, &new_suffix) {
-                                rows.push(row);
+                // Canonical-aware via the variant-key index: an existing
+                // row under the physical (junction-resolved) spelling of
+                // the new root shares a variant key with `new_suffix`
+                // (`same_dir_suffix_canonical` is exactly that
+                // intersection), so it merges here too — lexical-only
+                // matching missed it, so the INSERT OR REPLACE below
+                // overwrote its value unmerged and the variant key
+                // survived stranded. Only the candidate's own rewritten
+                // suffix is canonicalized here (once); no settings scan.
+                let mut existing_indices: std::collections::BTreeSet<usize> =
+                    std::collections::BTreeSet::new();
+                for variant_key in suffix_variant_keys(&new_suffix) {
+                    if let Some(indices) = by_variant.get(&variant_key) {
+                        for &idx in indices {
+                            if active[idx] && indexed_rows[idx].0 != key {
+                                existing_indices.insert(idx);
                             }
                         }
                     }
-                    rows
-                };
+                }
+                let mut existing_rows: Vec<(String, String)> = existing_indices
+                    .iter()
+                    .map(|&idx| indexed_rows[idx].clone())
+                    .collect();
                 existing_rows.sort();
                 existing_rows.dedup();
                 // Both spellings exist: merge instead of dropping the
@@ -1775,8 +1842,11 @@ pub fn rewrite_moved_paths(
                 // sets via `same_dir_suffix_canonical`; the rank
                 // comparison here is against that same canonical-resolved
                 // group key.
-                let canonical_key =
-                    format!("{marker}:{}", canonical_dir_string(Path::new(&new_suffix)));
+                let canonical_suffix = canonical_suffix_cache
+                    .entry(new_suffix.clone())
+                    .or_insert_with(|| canonical_dir_string(Path::new(&new_suffix)))
+                    .clone();
+                let canonical_key = format!("{marker}:{canonical_suffix}");
                 let head_rank = |k: &str| {
                     if k == canonical_key {
                         0
@@ -1796,6 +1866,7 @@ pub fn rewrite_moved_paths(
                 for (_, _, merged_json) in &merge_order[1..] {
                     final_value = merged_marker_value(marker, &final_value, merged_json);
                 }
+                let final_value_for_index = final_value.clone();
                 tx.execute(
                     "INSERT OR REPLACE INTO settings (key, value_json) VALUES (?1, ?2)",
                     params![new_key, final_value],
@@ -1808,8 +1879,25 @@ pub fn rewrite_moved_paths(
                     // the canonical key): never reprocess from the snapshot.
                     consumed_keys.insert(existing_key.clone());
                 }
+                for &idx in &existing_indices {
+                    active[idx] = false;
+                }
                 tx.execute("DELETE FROM settings WHERE key = ?1", params![key])?;
                 consumed_keys.insert(key.clone());
+                active[candidate_idx] = false;
+                // Index the merged row: a later candidate whose suffix
+                // groups with this one must find it here exactly like
+                // the old per-candidate live scan found the row just
+                // written (its value is the merged final value, even
+                // when it overwrote an existing row at `new_key`).
+                let merged_idx = indexed_rows.len();
+                indexed_rows.push((new_key.clone(), final_value_for_index));
+                active.push(true);
+                if let Some((_, merged_suffix)) = marker_key_suffix(&new_key, marker) {
+                    for variant_key in suffix_variant_keys(merged_suffix) {
+                        by_variant.entry(variant_key).or_default().push(merged_idx);
+                    }
+                }
                 changed += 1;
             }
         }
@@ -2919,5 +3007,36 @@ mod tests {
         assert_eq!(rewrite_dir_prefix(old, &olds, new), new);
         let already_new = format!(r"{new}\w");
         assert_eq!(rewrite_dir_prefix(&already_new, &olds, new), already_new);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rewrite_dir_prefix_resolves_dotdot_against_the_junction_target() {
+        // `<old>\link\..\w` with `link` a junction to a folder outside
+        // the old root: lexically collapsing `link\..` would rewrite
+        // to `<new>\w`, but physically `link\..` is the target's
+        // parent (`<root>\w`), which is not under the old root — the
+        // value must stay untouched. The canonical candidate (existing
+        // prefix canonicalized, tail appended) is authoritative here.
+        let root = temp("junction-dotdot");
+        let old = root.join("old");
+        let new = root.join("new");
+        let physical = root.join("physical");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::create_dir_all(&physical).unwrap();
+        std::fs::create_dir_all(root.join("w")).unwrap();
+        std::os::unix::fs::symlink(&physical, old.join("link")).unwrap();
+        let olds = vec![old.display().to_string()];
+        let new_s = new.display().to_string();
+        let value = format!(r"{}\link\..\w", old.display());
+        assert_eq!(rewrite_dir_prefix(&value, &olds, &new_s), value);
+        // A plain path under the old root still rewrites (the rewrite
+        // normalizes separators to `\`, so compare separator-free).
+        assert_eq!(
+            rewrite_dir_prefix(&format!(r"{}\other", old.display()), &olds, &new_s)
+                .replace('\\', "/"),
+            format!("{new_s}/other")
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

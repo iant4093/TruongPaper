@@ -9,6 +9,12 @@ import type { WallpaperSource } from '../types/ipc';
 /** At most this many toasts on screen; the rest wait their turn in the queue below. */
 const MAX_VISIBLE_TOASTS = 3;
 
+/** Stable empty-list fallback for selectors: a fresh `[]` per render reads
+ *  as a changed value on every check, so a throwing `state.toasts` getter
+ *  (fallback on every render) rerendered forever. One module-level array
+ *  keeps the fallback identity stable. */
+const EMPTY_TOASTS: Toast[] = [];
+
 /** Safe entry guards for store-seeded values: external setState can publish
  *  non-arrays, null/foreign entries, throwing getters, or NaN ids. Every
  *  render path below validates before dereferencing, and invalid entries
@@ -418,6 +424,8 @@ const ConfirmDialogContent: React.FC<{ request: ConfirmRequest }> = ({ request }
   // handlers (Escape goes through useModalFocus) — or strand an unclosable
   // focus-trapped modal: after a failed dispatch, fall back to a local
   // setState dismissal of THIS prompt (id-matched, like ToastItem's splice).
+  const requestRef = useRef(request);
+  requestRef.current = request;
   const answer = useCallback((ok: boolean, id: number) => {
     let dispatched = false;
     try {
@@ -439,6 +447,27 @@ const ConfirmDialogContent: React.FC<{ request: ConfirmRequest }> = ({ request }
     }
     const capturedQueue = capturedConfirmQueue();
     const capturedOccupant = capturedConfirmOccupant();
+    // Settle THIS prompt's promise with the user's answer BEFORE the local
+    // clear below: a bare clear/promotion removes the occupant, and the
+    // store's reset subscription then orphan-settles its ask `false` — so a
+    // confirmed (ok=true) prompt would resolve false and abort the action
+    // it just approved. The captured occupant's resolve is the token-bound
+    // settle for this prompt; the render-time request snapshot (same id) is
+    // the fallback when the occupant could not be re-read here.
+    let settledViaOccupant = false;
+    try {
+      const occupantSnapshot = snapshotConfirmEntry(capturedOccupant);
+      if (occupantSnapshot.id === id && occupantSnapshot.snapshot) {
+        occupantSnapshot.snapshot.resolve(ok);
+        settledViaOccupant = true;
+      }
+    } catch { /* resolve guarded: fall through to the request snapshot */ }
+    if (!settledViaOccupant) {
+      try {
+        const req = requestRef.current;
+        if (req && req.id === id && typeof req.resolve === 'function') req.resolve(ok);
+      } catch { /* resolve guarded */ }
+    }
     try {
       useFeedback.setState((state) => {
         try {
@@ -767,6 +796,16 @@ const UntrustedApplicationPromptContent: React.FC<{
           if (typeof applyMonitorSource !== 'function') throw new Error('Apply is unavailable');
           await applyMonitorSource(pending.monitorId, pending.source);
         }
+        // Re-read the slot after success: a no-op/foreign confirm-or-apply
+        // leaves the SAME pending item parked, and toasting "Now showing"
+        // then clearing the held copy would resurface this very prompt
+        // behind a success message for an apply that never landed. Treat a
+        // still-parked same item as the failure it is (the catch below keeps
+        // the prompt held with its inline error for a retry).
+        const slotAfter = safePendingSlot();
+        if (slotAfter && trustIdentity(slotAfter) === trustIdentity(pending)) {
+          throw new Error('This wallpaper is still waiting to be trusted — it was not run.');
+        }
         safeToastSuccess(`Now showing ${name}`);
         onConfirmingChange(null);
       } catch (err) {
@@ -1003,7 +1042,7 @@ export const FeedbackHost: React.FC<{ floatingToasts?: boolean }> = ({ floatingT
  * shows; it fades on its own (errors stay a little longer).
  */
 export const StatusBanner: React.FC = () => {
-  const toastsRaw = useFeedback(selectFeedback((s) => s.toasts, [] as Toast[]));
+  const toastsRaw = useFeedback(selectFeedback((s) => s.toasts, EMPTY_TOASTS));
   // Locally dismissed ids (identity fallback when the store dismiss is
   // missing/throws/no-ops): filtered out of every derived list below so a
   // banner the store refuses to drop still leaves, its timer re-arms
@@ -1013,6 +1052,30 @@ export const StatusBanner: React.FC = () => {
     () => safeToasts(toastsRaw).filter((t) => !locallyDismissedIds.has(t.id)),
     [toastsRaw, locallyDismissedIds],
   );
+  // Prune locally-dismissed ids once their toast leaves the store list:
+  // the set is only the local fallback for a store that refused to drop
+  // the toast, so an id no longer present needs no record — keeping it
+  // would grow the set for the host's whole session. Runs on toasts
+  // changes only, and only for a readable array (an unreadable/non-array
+  // list proves nothing about presence, so prune nothing then).
+  useEffect(() => {
+    if (!Array.isArray(toastsRaw)) return;
+    const presentIds = new Set<number>();
+    for (const entry of toastsRaw) {
+      const id = safeToastId(entry);
+      if (id !== null) presentIds.add(id);
+    }
+    setLocallyDismissedIds((prev) => {
+      if (prev.size === 0) return prev;
+      let pruned = false;
+      const next = new Set<number>();
+      for (const id of prev) {
+        if (presentIds.has(id)) next.add(id);
+        else pruned = true;
+      }
+      return pruned ? next : prev;
+    });
+  }, [toastsRaw]);
   const latest = toasts[toasts.length - 1];
   // Whether focus was inside the banner when it last had focus, shared across
   // a supersession remount: the keyed inner div unmounts the focused

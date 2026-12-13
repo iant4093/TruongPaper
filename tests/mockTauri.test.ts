@@ -853,16 +853,23 @@ describe('createMockBackend (browser preview)', () => {
     // canonicalize instead of being kept, canonical names pass through,
     // and anything unknown falls back to liquid_glass — in the STORED
     // settings and in the settings://changed payload alike.
-    for (const [input, expected] of [
-      ['smooth_crossfade', 'crossfade'],
-      ['liquid_glass_morph', 'liquid_glass'],
-      ['crossfade', 'crossfade'],
-      ['blur_dissolve', 'blur_dissolve'],
-      ['liquid_glass', 'liquid_glass'],
-      ['wipe', 'liquid_glass'],
-      ['bogus', 'liquid_glass'],
-      ['', 'liquid_glass'],
+    // Round-34: every leg SEEDS A DISTINCT PRIOR VALUE first (seedBefore,
+    // always a valid value ≠ expected) — consecutive fallback legs whose
+    // expected value equalled the previous leg's result (e.g. bogus→''
+    // both landing liquid_glass) could not distinguish a real fallback
+    // from a skipped/empty patch leaving the prior value in place.
+    for (const [input, expected, seedBefore] of [
+      ['smooth_crossfade', 'crossfade', 'blur_dissolve'],
+      ['liquid_glass_morph', 'liquid_glass', 'crossfade'],
+      ['crossfade', 'crossfade', 'blur_dissolve'],
+      ['blur_dissolve', 'blur_dissolve', 'crossfade'],
+      ['liquid_glass', 'liquid_glass', 'crossfade'],
+      ['wipe', 'liquid_glass', 'crossfade'],
+      ['bogus', 'liquid_glass', 'blur_dissolve'],
+      ['', 'liquid_glass', 'crossfade'],
     ] as const) {
+      update({ transitionType: seedBefore });
+      expect(get().transitionType, `seed ${seedBefore}`).toBe(seedBefore);
       update({ transitionType: input });
       expect(get().transitionType, input).toBe(expected);
       expect(events.filter(([e]) => e === 'settings://changed').at(-1)?.[1], input).toMatchObject({ transitionType: expected });
@@ -870,16 +877,23 @@ describe('createMockBackend (browser preview)', () => {
     // Enum fallbacks (sanitize_settings): an unknown qualityPreset resets
     // to 'high' (valid values pass through), an unknown multiMonitorMode
     // to 'independent', and a bogus defaultFitMode to 'fill' — deleting
-    // any one fallback would store the bogus spelling verbatim.
-    for (const [input, expected] of [['bogus', 'high'], ['', 'high'], ['low', 'low'], ['ultra', 'ultra']] as const) {
+    // any one fallback would store the bogus spelling verbatim. Each leg
+    // seeds a distinct valid prior first (round-34, same reasoning).
+    for (const [input, expected, seedBefore] of [['bogus', 'high', 'low'], ['', 'high', 'ultra'], ['low', 'low', 'high'], ['ultra', 'ultra', 'low']] as const) {
+      update({ qualityPreset: seedBefore });
+      expect(get().qualityPreset, `seed ${seedBefore}`).toBe(seedBefore);
       update({ qualityPreset: input });
       expect(get().qualityPreset, input).toBe(expected);
     }
-    for (const [input, expected] of [['bogus', 'independent'], ['', 'independent'], ['span', 'span'], ['clone', 'clone']] as const) {
+    for (const [input, expected, seedBefore] of [['bogus', 'independent', 'span'], ['', 'independent', 'clone'], ['span', 'span', 'independent'], ['clone', 'clone', 'span']] as const) {
+      update({ multiMonitorMode: seedBefore });
+      expect(get().multiMonitorMode, `seed ${seedBefore}`).toBe(seedBefore);
       update({ multiMonitorMode: input });
       expect(get().multiMonitorMode, input).toBe(expected);
     }
-    for (const [input, expected] of [['bogus', 'fill'], ['', 'fill'], ['fit_blur', 'fit_blur'], ['stretch', 'stretch']] as const) {
+    for (const [input, expected, seedBefore] of [['bogus', 'fill', 'stretch'], ['', 'fill', 'fit_blur'], ['fit_blur', 'fit_blur', 'fill'], ['stretch', 'stretch', 'fill']] as const) {
+      update({ defaultFitMode: seedBefore });
+      expect(get().defaultFitMode, `seed ${seedBefore}`).toBe(seedBefore);
       update({ defaultFitMode: input });
       expect(get().defaultFitMode, input).toBe(expected);
     }

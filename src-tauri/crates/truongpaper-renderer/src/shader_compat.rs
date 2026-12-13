@@ -1731,10 +1731,16 @@ pub fn fixup_hlsl_source(body: &str) -> String {
         let mut seg_idx = 0usize;
         while seg_idx < const_segments.len() {
             let segment_text = const_segments[seg_idx].clone();
+            // Run the const regexes on the comment-stripped segment:
+            // a preceding same-line block comment (`/*c*/ const float
+            // k = u;`) defeated the anchored patterns (and the
+            // brace-depth accounting below reads the stripped form
+            // too, so comment braces never counted).
+            let stripped_segment = strip_comments(&segment_text);
             let const_parts: Option<(String, String, String, String, String)> = re!(
             r"^(\s*)(?:(?:static|highp|mediump|lowp)\s+)*const\s+(?:(?:static|highp|mediump|lowp)\s+)*(\w+)\s+([^;]+?)\s*;([^\n]*)$"
         )
-        .captures(&segment_text.clone())
+        .captures(&stripped_segment)
         .map(|c| {
             (
                 String::new(),
@@ -1751,7 +1757,7 @@ pub fn fixup_hlsl_source(body: &str) -> String {
             // header's closing `)` or the `else`/`do` keyword ends it,
             // not a `;`/`{`/`}`.
             re!(r"^((?:.*?[;{})]|\s*.*?\b(?:else|do)\b|\s*case\b[^;{}]*?:|\s*default\s*:)(\s*))(?:(?:static|highp|mediump|lowp)\s+)*const\s+(?:(?:static|highp|mediump|lowp)\s+)*(\w+)\s+([^;]+?)\s*;([^\n]*)$")
-                .captures(&segment_text.clone())
+                .captures(&stripped_segment)
                 .map(|c| {
                     (
                         c[1].to_string(),
@@ -2145,11 +2151,31 @@ fn prune_unused_blend_helpers(lines: &mut Vec<String>) {
 }
 
 fn type_width(ty: &str) -> usize {
+    // Matrix spellings (`mat4`, `imat3x2`, HLSL `float3x3`) have no
+    // vector width: the trailing digit is a dimension, and recording
+    // e.g. `float3x3` as width 3 made the target conversion splat/
+    // swizzle it like a vec3. Matrix types are treated specially by
+    // returning the no-width marker (0), exactly like `matN` below.
+    let is_matrix = ["mat", "imat", "umat", "bmat"]
+        .iter()
+        .filter_map(|p| ty.strip_prefix(p))
+        .any(|rest| rest.chars().next().is_some_and(|c| c.is_ascii_digit()))
+        || ["float", "int", "uint", "bool"].iter().any(|p| {
+            ty.strip_prefix(p).is_some_and(|rest| {
+                let b = rest.as_bytes();
+                b.len() == 3
+                    && b[0].is_ascii_digit()
+                    && (1..=4).contains(&(b[0] - b'0'))
+                    && b[1] == b'x'
+                    && b[2].is_ascii_digit()
+                    && (1..=4).contains(&(b[2] - b'0'))
+            })
+        });
+    if is_matrix {
+        return 0;
+    }
     match ty {
         "float" | "int" | "uint" | "bool" => 1,
-        // Matrices have no vector width: the trailing digit is their dimension, and
-        // recording e.g. `mat4` as width 4 made truncation append swizzles to matrices.
-        t if t.starts_with("mat") => 0,
         t if t.ends_with(|c: char| c.is_ascii_digit()) => t[t.len() - 1..].parse().unwrap_or(0),
         _ => 0,
     }
@@ -3617,7 +3643,25 @@ fn bool_rvalue_conversion_typed(
                 || bare_chain_base(trimmed)
                     .is_some_and(|base| decl_types.get(base).copied() == Some(cast))
             {
-                trimmed.to_string()
+                // Whole-constructor returns still convert their
+                // arguments like decl/assign: `return vec3(flag,
+                // a > b, 1.0);` kept verbatim left bare-bool and
+                // comparison arguments inside the constructor
+                // unconverted (invalid GLSL). The scalar conversion
+                // family follows the cast family (`vecN`->float,
+                // `ivecN`->int, `uvecN`->uint, `bvecN`->bool, whose
+                // components stay bool so their arguments are
+                // untouched by the numeric-ctor passes).
+                let conv = if cast.starts_with("ivec") || cast.starts_with("int") {
+                    "int"
+                } else if cast.starts_with("uvec") || cast.starts_with("uint") {
+                    "uint"
+                } else if cast.starts_with("bvec") || cast.starts_with("bool") {
+                    "bool"
+                } else {
+                    "float"
+                };
+                convert_bool_rvalue_typed(trimmed, bools, conv, struct_fields, var_structs)
             } else if rhs_is_bool_producing(trimmed, bools) {
                 match fix_mixed_ternary_for_bool(
                     trimmed,
@@ -6804,7 +6848,7 @@ fn is_scalar_typed_expr_depth(expr: &str, widths: &HashMap<String, usize>, depth
             return true;
         }
     }
-    if is_scalar_wrapped_source(core, widths) {
+    if is_scalar_wrapped_source_depth(core, widths, depth) {
         return true;
     }
     if has_top_level_comparison(core) {
@@ -6976,6 +7020,24 @@ fn scalar_returning_fn_names(body: &str) -> HashSet<String> {
 /// chain/literal checks alone miss the wrapped form and leave an
 /// invalid scalar→vecN store.
 fn is_scalar_wrapped_source(core_in: &str, widths: &HashMap<String, usize>) -> bool {
+    is_scalar_wrapped_source_depth(core_in, widths, 0)
+}
+
+/// [`is_scalar_wrapped_source`] with the caller's recursion depth
+/// threaded through the mutual recursion with
+/// `is_scalar_typed_expr_depth`: previously the wrapped-source arm
+/// re-entered the typed-expr check at depth 1 on every cycle, so
+/// deeply nested casts (`float(float(float(…)))` thousands deep)
+/// recursed without bound and overflowed the stack. Threading the
+/// depth (and failing soft at the shared cap) bounds the cycle.
+fn is_scalar_wrapped_source_depth(
+    core_in: &str,
+    widths: &HashMap<String, usize>,
+    depth: usize,
+) -> bool {
+    if depth >= 32 {
+        return false;
+    }
     // A leading unary sign (from `-flag`, converted to `-float(flag)` by
     // the bool pass) hides the conversion prefix; strip signs and whole
     // parens until the wrapped core is exposed.
@@ -7048,7 +7110,7 @@ fn is_scalar_wrapped_source(core_in: &str, widths: &HashMap<String, usize>) -> b
         // source only exists because an earlier pass already typed the
         // inner expression as a scalar operand.
         if has_top_level_comparison(scalar_core)
-            || is_scalar_typed_expr_depth(scalar_core, widths, 1)
+            || is_scalar_typed_expr_depth(scalar_core, widths, depth + 1)
         {
             return true;
         }
@@ -7078,6 +7140,46 @@ fn expr_starts_with_float_builtin(expr: &str) -> bool {
         "min",
         "max",
         "pow",
+        "floor",
+        "ceil",
+        "trunc",
+        "round",
+        "roundEven",
+        "fract",
+        "frac",
+        "mod",
+        "modf",
+        "fmod",
+        "fma",
+        "sqrt",
+        "rsqrt",
+        "inversesqrt",
+        "sin",
+        "cos",
+        "tan",
+        "asin",
+        "acos",
+        "atan",
+        "sinh",
+        "cosh",
+        "tanh",
+        "exp",
+        "exp2",
+        "log",
+        "log2",
+        "log10",
+        "abs",
+        "radians",
+        "degrees",
+        "length",
+        "distance",
+        "dist",
+        "dot",
+        "cross",
+        "normalize",
+        "reflect",
+        "refract",
+        "faceforward",
     ];
     let mut s = expr.trim_start();
     loop {
@@ -7585,8 +7687,37 @@ fn convert_vector_statement_typed_depth(
             // an earlier convertible statement riding in the prefix
             // (`vec2 e = palette[i].xyzw; vec2 g; …` matches `g`), and
             // emitting the head verbatim left that statement
-            // unconverted. The matched statement itself stays verbatim.
+            // unconverted.
             let prefix_end = c.get(1).map(|m| m.end()).unwrap_or(0);
+            // Function-header guard: keep the header (through the
+            // body `{`) verbatim and recurse into the BODY segment
+            // like the int-float branch above — emitting the whole
+            // head verbatim (only prefix/tail recursed) left a
+            // one-line body's first statement untruncated
+            // (`vec2 f() { d = wide; … }` kept `d = wide`).
+            if let Some(rel) = line[prefix_end..cut].find('{') {
+                let brace = prefix_end + rel;
+                return format!(
+                    "{}{}{}",
+                    convert_vector_statement_typed_depth(
+                        &c[1],
+                        widths,
+                        decl_types,
+                        struct_fields,
+                        var_structs,
+                        depth + 1
+                    ),
+                    &line[prefix_end..=brace],
+                    convert_vector_statement_typed_depth(
+                        &line[brace + 1..],
+                        widths,
+                        decl_types,
+                        struct_fields,
+                        var_structs,
+                        depth + 1
+                    )
+                );
+            }
             return format!(
                 "{}{}{}",
                 convert_vector_statement_typed_depth(
@@ -8419,6 +8550,73 @@ pub fn localize_fragment_varyings(vert: &str, frag: &str) -> String {
     // shared type token whole-line corrupted every sibling's width.
     #[allow(clippy::type_complexity)]
     let mut changes: Vec<(String, String, String, Option<usize>)> = Vec::new();
+    // Functions declared in the fragment with writable (`out`/`inout`)
+    // parameters, by name and overload (per-parameter flags): a
+    // varying passed as a bare chain at a writable argument position
+    // (`tweak(v_TexCoord)`) is written through the parameter even
+    // though no assignment operator touches it, so it must localize
+    // like a direct write.
+    let mut writable_params: std::collections::HashMap<String, Vec<Vec<bool>>> =
+        std::collections::HashMap::new();
+    {
+        let header_re = Regex::new(
+            r"(?m)(?:^|[;{}])\s*(?:(?:static|const|highp|mediump|lowp|inline|extern)\s+)*\w+\s+(\w+)\s*\(([^)]*)\)\s*(?:\{|;)",
+        )
+        .expect("valid regex");
+        for c in header_re.captures_iter(&frag_joined) {
+            let fname = c[1].to_string();
+            let params = &c[2];
+            let flags: Vec<bool> = if params.trim().is_empty() {
+                Vec::new()
+            } else {
+                split_top_level(params)
+                    .iter()
+                    .map(|seg| {
+                        seg.split_whitespace()
+                            .any(|tok| tok == "out" || tok == "inout")
+                    })
+                    .collect()
+            };
+            if flags.iter().any(|&w| w) {
+                let overloads = writable_params.entry(fname).or_default();
+                if !overloads.contains(&flags) {
+                    overloads.push(flags);
+                }
+            }
+        }
+    }
+    let written_via_inout = |name: &str| -> bool {
+        for (fname, overloads) in &writable_params {
+            let Ok(call_re) = Regex::new(&format!(r"\b{}\s*\(", regex::escape(fname))) else {
+                continue;
+            };
+            for m in call_re.find_iter(&frag_joined) {
+                let open = m.end() - 1;
+                let Some(close) = matching_close_paren(&frag_joined, open) else {
+                    continue;
+                };
+                let args_text = &frag_joined[open + 1..close];
+                if args_text.trim().is_empty() {
+                    continue;
+                }
+                let args: Vec<&str> = split_top_level(args_text);
+                let any_arity_match = overloads.iter().any(|f| f.len() == args.len());
+                for (idx, arg) in args.iter().enumerate() {
+                    let writable = overloads.iter().any(|flags| {
+                        (flags.len() == args.len() || !any_arity_match)
+                            && flags.get(idx).copied().unwrap_or(false)
+                    });
+                    if writable
+                        && bare_chain_base(strip_whole_parens(arg.trim()))
+                            .is_some_and(|base| base == name)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    };
     for c in decl.captures_iter(&frag_joined) {
         let ty = &c[2];
         for name_owned in declarator_names(&c[3]) {
@@ -8435,6 +8633,9 @@ pub fn localize_fragment_varyings(vert: &str, frag: &str) -> String {
         ))
         .map(|r| r.is_match(&frag_joined))
         .unwrap_or(false);
+            // Passed to a writable (`out`/`inout`) parameter counts as
+            // a write too (`tweak(v_TexCoord)`).
+            let written = written || written_via_inout(name);
             let wider_in_vertex = vert_types
                 .get(name)
                 .copied()
@@ -8479,16 +8680,27 @@ pub fn localize_fragment_varyings(vert: &str, frag: &str) -> String {
             .find(|(n, _, _, _)| n == name)
             .map(|(_, _, it, _)| it.as_str())
     };
-    let rename_uses = |text: &str| -> String {
+    // `text` is a chunk of the current physical line starting at
+    // byte offset `base` in that line; `struct_ranges` are the
+    // line-relative byte ranges inside a struct definition's braces
+    // on this line (field declarations).
+    let rename_uses = |text: &str, base: usize, struct_ranges: &[(usize, usize)]| -> String {
         let mut out_line = text.to_string();
         for (_, local, word) in &word_res {
             // Skip member accesses (`obj.v_P` is a struct field, not the
             // varying): a bare `\bname\b` replacement corrupted them to
-            // `obj.tp_local_v_P`.
+            // `obj.tp_local_v_P`. Skip struct field declarations too
+            // (a field sharing the varying's name): renaming the
+            // declaration broke every `obj.v_P` access (accesses stay
+            // `.`-skipped and would name a field that no longer exists).
             let mut rebuilt = String::with_capacity(out_line.len() + local.len());
             let mut last = 0usize;
             for m in word.find_iter(&out_line) {
                 if out_line[..m.start()].trim_end().ends_with('.') {
+                    continue;
+                }
+                let pos = base + m.start();
+                if struct_ranges.iter().any(|&(s, e)| s <= pos && pos < e) {
                     continue;
                 }
                 rebuilt.push_str(&out_line[last..m.start()]);
@@ -8500,96 +8712,214 @@ pub fn localize_fragment_varyings(vert: &str, frag: &str) -> String {
         }
         out_line
     };
-    let mut result = frag_joined
-        .lines()
-        .map(|l| {
-            let t = l.trim_start();
-            if t.starts_with('#') {
-                return l.to_string();
-            }
-            // Process the line as a sequence of chunks: each declaration
-            // is emitted without renaming its declarators, and whatever
-            // follows its `;` on the same line (uses, a second varying
-            // declaration, `void main() { … }`) re-enters the loop —
-            // returning the decl line verbatim left same-line uses after
-            // `varying vec2 v;` unrenamed.
-            let mut out_line = String::new();
-            let mut remaining = l.to_string();
-            loop {
-                let Some(caps) = decl.captures(&remaining) else {
-                    out_line.push_str(&rename_uses(&remaining));
-                    break;
-                };
-                let mstart = caps.get(0).expect("match").start();
-                let mend = caps.get(0).expect("match").end();
-                // Declaration chunk: never rename its declarators. When
-                // a declarator's input type differs from the shared
-                // declared type, split the grouped declaration so only
-                // that declarator's type changes; unchanged siblings
-                // stay grouped under the original type. Text before the
-                // match (preceding same-line statements) renames as uses.
-                let (before_text, emitted_text, rest) = {
-                    let prefix: &str = &caps[1];
-                    let line_ty: &str = &caps[2];
-                    let list: &str = &caps[3];
-                    let segments: Vec<&str> = split_top_level(list)
-                        .into_iter()
-                        .map(|s| s.trim())
-                        .filter(|s| !s.is_empty())
-                        .collect();
-                    let seg_name =
-                        |seg: &str| -> Option<String> { declarator_names(seg).into_iter().next() };
-                    let needs_split = segments.iter().any(|seg| {
-                        seg_name(seg)
-                            .and_then(|n| input_type_of(&n).map(|it| it != line_ty))
-                            .unwrap_or(false)
-                    });
-                    let emitted_text = if !needs_split {
-                        remaining[mstart..mend].to_string()
-                    } else {
-                        let mut emitted: Vec<String> = Vec::new();
-                        let mut group: Vec<&str> = Vec::new();
-                        for seg in &segments {
-                            let diff_ty = seg_name(seg)
-                                .and_then(|n| input_type_of(&n).map(str::to_string))
-                                .filter(|it| it != line_ty);
-                            match diff_ty {
-                                Some(it) => {
-                                    if !group.is_empty() {
-                                        emitted.push(format!(
-                                            "{prefix}{line_ty} {};",
-                                            group.join(", ")
-                                        ));
-                                        group.clear();
-                                    }
-                                    emitted.push(format!("{prefix}{it} {seg};"));
-                                }
-                                None => group.push(seg),
-                            }
-                        }
-                        if !group.is_empty() {
-                            emitted.push(format!("{prefix}{line_ty} {};", group.join(", ")));
-                        }
-                        emitted.join("\n")
-                    };
-                    (
-                        rename_uses(&remaining[..mstart]),
-                        emitted_text,
-                        remaining[mend..].to_string(),
-                    )
-                };
-                out_line.push_str(&before_text);
-                out_line.push_str(&emitted_text);
-                if rest.trim().is_empty() {
-                    out_line.push_str(&rest);
+    // Struct-definition tracking across lines for `rename_uses`:
+    // brace depth plus a stack of struct-body depths, a pending
+    // `struct Name` awaiting its `{` (which may be on a later line),
+    // and block-comment state — all carried across lines so a field
+    // declaration on any line inside `struct S { … }` is skipped.
+    let mut result_lines: Vec<String> = Vec::new();
+    let mut scan_brace_depth: i32 = 0;
+    let mut struct_stack: Vec<i32> = Vec::new();
+    let mut struct_pending = false;
+    let mut struct_pending_name_seen = false;
+    let mut scan_in_block_comment = false;
+    for l in frag_joined.lines() {
+        let struct_ranges_line: Vec<(usize, usize)> = {
+            let bytes = l.as_bytes();
+            let mut ranges: Vec<(usize, usize)> = Vec::new();
+            let mut range_start: Option<usize> = if struct_stack.is_empty() {
+                None
+            } else {
+                Some(0)
+            };
+            let mut in_string = false;
+            let mut i = 0usize;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if scan_in_block_comment {
+                    if b == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                        scan_in_block_comment = false;
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if in_string {
+                    if b == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if b == b'"' {
+                        in_string = false;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if bytes[i..].starts_with(b"//") {
                     break;
                 }
-                remaining = rest;
+                if bytes[i..].starts_with(b"/*") {
+                    scan_in_block_comment = true;
+                    i += 2;
+                    continue;
+                }
+                if b == b'"' {
+                    in_string = true;
+                    i += 1;
+                    continue;
+                }
+                if b.is_ascii_alphabetic() || b == b'_' {
+                    let start = i;
+                    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_')
+                    {
+                        i += 1;
+                    }
+                    let word = &l[start..i];
+                    if struct_stack.is_empty() {
+                        if word == "struct" && !struct_pending {
+                            struct_pending = true;
+                            struct_pending_name_seen = false;
+                        } else if struct_pending {
+                            if !struct_pending_name_seen {
+                                struct_pending_name_seen = true;
+                            } else {
+                                // `struct S s…`: a variable declaration,
+                                // not a definition.
+                                struct_pending = false;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                match b {
+                    b'{' => {
+                        scan_brace_depth += 1;
+                        if struct_pending {
+                            struct_pending = false;
+                            let was_empty = struct_stack.is_empty();
+                            struct_stack.push(scan_brace_depth);
+                            if was_empty {
+                                range_start = Some(i + 1);
+                            }
+                        }
+                    }
+                    b'}' => {
+                        if struct_stack
+                            .last()
+                            .is_some_and(|&target| scan_brace_depth == target)
+                        {
+                            struct_stack.pop();
+                            if struct_stack.is_empty() {
+                                if let Some(s) = range_start.take() {
+                                    ranges.push((s, i));
+                                }
+                            }
+                        }
+                        scan_brace_depth -= 1;
+                    }
+                    _ => {
+                        if struct_pending && !b.is_ascii_whitespace() {
+                            struct_pending = false;
+                        }
+                    }
+                }
+                i += 1;
             }
-            out_line
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
+            if let Some(s) = range_start {
+                ranges.push((s, l.len()));
+            }
+            ranges
+        };
+        let t = l.trim_start();
+        if t.starts_with('#') {
+            result_lines.push(l.to_string());
+            continue;
+        }
+        // Process the line as a sequence of chunks: each declaration
+        // is emitted without renaming its declarators, and whatever
+        // follows its `;` on the same line (uses, a second varying
+        // declaration, `void main() { … }`) re-enters the loop —
+        // returning the decl line verbatim left same-line uses after
+        // `varying vec2 v;` unrenamed.
+        let mut out_line = String::new();
+        let mut remaining = l.to_string();
+        // Byte offset of `remaining` within the physical line
+        // (for struct-range positions in `rename_uses`).
+        let mut chunk_offset = 0usize;
+        loop {
+            let Some(caps) = decl.captures(&remaining) else {
+                out_line.push_str(&rename_uses(&remaining, chunk_offset, &struct_ranges_line));
+                break;
+            };
+            let mstart = caps.get(0).expect("match").start();
+            let mend = caps.get(0).expect("match").end();
+            // Declaration chunk: never rename its declarators. When
+            // a declarator's input type differs from the shared
+            // declared type, split the grouped declaration so only
+            // that declarator's type changes; unchanged siblings
+            // stay grouped under the original type. Text before the
+            // match (preceding same-line statements) renames as uses.
+            let (before_text, emitted_text, rest) = {
+                let prefix: &str = &caps[1];
+                let line_ty: &str = &caps[2];
+                let list: &str = &caps[3];
+                let segments: Vec<&str> = split_top_level(list)
+                    .into_iter()
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let seg_name =
+                    |seg: &str| -> Option<String> { declarator_names(seg).into_iter().next() };
+                let needs_split = segments.iter().any(|seg| {
+                    seg_name(seg)
+                        .and_then(|n| input_type_of(&n).map(|it| it != line_ty))
+                        .unwrap_or(false)
+                });
+                let emitted_text = if !needs_split {
+                    remaining[mstart..mend].to_string()
+                } else {
+                    let mut emitted: Vec<String> = Vec::new();
+                    let mut group: Vec<&str> = Vec::new();
+                    for seg in &segments {
+                        let diff_ty = seg_name(seg)
+                            .and_then(|n| input_type_of(&n).map(str::to_string))
+                            .filter(|it| it != line_ty);
+                        match diff_ty {
+                            Some(it) => {
+                                if !group.is_empty() {
+                                    emitted
+                                        .push(format!("{prefix}{line_ty} {};", group.join(", ")));
+                                    group.clear();
+                                }
+                                emitted.push(format!("{prefix}{it} {seg};"));
+                            }
+                            None => group.push(seg),
+                        }
+                    }
+                    if !group.is_empty() {
+                        emitted.push(format!("{prefix}{line_ty} {};", group.join(", ")));
+                    }
+                    emitted.join("\n")
+                };
+                (
+                    rename_uses(&remaining[..mstart], chunk_offset, &struct_ranges_line),
+                    emitted_text,
+                    remaining[mend..].to_string(),
+                )
+            };
+            out_line.push_str(&before_text);
+            out_line.push_str(&emitted_text);
+            if rest.trim().is_empty() {
+                out_line.push_str(&rest);
+                break;
+            }
+            chunk_offset += mend;
+            remaining = rest;
+        }
+        result_lines.push(out_line);
+    }
+    let mut result = result_lines.join("\n");
     result.push('\n');
     if init.is_empty() {
         return frag.to_string();

@@ -469,8 +469,15 @@ impl WebCursorEventKind {
 /// Iframe descent converts through the iframe's own computed
 /// transform as an affine map (`matrix`/`matrix3d` plus the individual
 /// `translate`/`rotate`/`scale` properties composed over it; the
-/// inverse map subtracts the transform origin and the composed
-/// translation (`x - rect.left - ox - m[4]`), then origin at
+/// inverse map is `local = origin + R^-1 * (screen - layout - origin -
+/// t)` with the layout (pre-transform) top-left recovered from the
+/// bounding rect by restoring the bbox-min term: the rect is the AABB
+/// of the transformed corners, so `layout = rect.min - min_c Q(c)` for
+/// `Q(c) = origin + R*(c-origin) + t` (per-component minima over the
+/// four corners), giving `dx = x - rect.left + negMinX - a*ox - c*oy`
+/// (the translation cancels against the min term). Dropping that term
+/// shifted every translated/rotated/scaled descent (e.g. `scale(.5)`
+/// about the center), then origin at
 /// `rect.left + clientLeft + paddingLeft`-equivalent local coords,
 /// scale `innerWidth/(clientWidth - padding)` so the subframe
 /// scrollbar gutter is accounted for). Ancestor transforms above the iframe are not
@@ -529,7 +536,7 @@ if(!(innerW>0)){{innerW=contentW;pl=0;pr=0;}}\
 if(!(innerH>0)){{innerH=contentH;pt=0;pb=0;}}\
 var det=m[0]*m[3]-m[1]*m[2];\
 var lx2=0,ly2=0;\
-if(Math.abs(det)>1e-12){{var dx=x-r.left-ox-m[4],dy=y-r.top-oy-m[5];lx2=ox+(m[3]*dx-m[2]*dy)/det;ly2=oy+(-m[1]*dx+m[0]*dy)/det;}}\
+if(Math.abs(det)>1e-12){{var mnx=(m[0]<0?m[0]*W:0)+(m[2]<0?m[2]*H:0),mny=(m[1]<0?m[1]*W:0)+(m[3]<0?m[3]*H:0);var dx=x-r.left+mnx-m[0]*ox-m[2]*oy,dy=y-r.top+mny-m[1]*ox-m[3]*oy;lx2=ox+(m[3]*dx-m[2]*dy)/det;ly2=oy+(-m[1]*dx+m[0]*dy)/det;}}\
 else{{var rsx=(W>0)?r.width/W:1,rsy=(H>0)?r.height/H:1;lx2=(x-r.left)/rsx;ly2=(y-r.top)/rsy;}}\
 var nx=(lx2-bl-pl)*((innerW>0&&iw>0)?iw/innerW:1),ny=(ly2-bt-pt)*((innerH>0&&ih>0)?ih/innerH:1);\
 var inn=null;try{{inn=fd.elementFromPoint(nx,ny);}}catch(e){{inn=null;}}if(!inn)break;\
@@ -612,6 +619,11 @@ fn vfs_segment_fold(s: &str) -> String {
 /// (ADS/drive forms, incl. small-form `﹕`), a folded separator inside the
 /// segment (fullwidth `／`, small-form `﹨`), or a whitespace-only segment.
 fn project_path_segments(project_file: &str) -> Option<Vec<&str>> {
+    // Whole-path trim first (like `sanitize_virtual_path`): leading/
+    // trailing whitespace on the full path is not part of any segment,
+    // so `  index.html  ` judges like `index.html` instead of rejecting
+    // on the padded final segment.
+    let project_file = project_file.trim();
     let mut segments = Vec::new();
     for seg in project_file.split(['/', '\\']) {
         match seg {
@@ -827,5 +839,76 @@ mod tests {
         assert_eq!(web_wallpaper_url(".CON/index.html"), None);
         assert!(web_wallpaper_url("console/index.html").is_some());
         assert!(web_wallpaper_url("com10/index.html").is_some());
+    }
+
+    #[test]
+    fn round34_iframe_inverse_restores_bbox_min_term() {
+        // Forward CSS mapping (independent of the JS inverse):
+        // screen = layout + origin + R*(local-origin) + t, and the
+        // bounding rect is the AABB of the transformed corners. The
+        // inverse under test is the exact expression emitted in the
+        // cursor JS (bbox-min term restored; translation cancels).
+        let js = cursor_event_js(WebCursorEventKind::Move, 0.0, 0.0).unwrap();
+        assert!(js.contains("(m[0]<0?m[0]*W:0)+(m[2]<0?m[2]*H:0)"), "{js}");
+        assert!(js.contains("x-r.left+mnx-m[0]*ox-m[2]*oy"), "{js}");
+        assert!(js.contains("y-r.top+mny-m[1]*ox-m[3]*oy"), "{js}");
+        assert!(!js.contains("x-r.left-ox-m[4]"), "{js}");
+
+        let (w, h) = (400.0f64, 300.0f64);
+        let (layout_x, layout_y) = (137.0f64, 89.0f64);
+        let round_trip = |m: [f64; 6], ox: f64, oy: f64, local: (f64, f64)| {
+            let fwd = |p: (f64, f64)| {
+                (
+                    layout_x + ox + m[0] * (p.0 - ox) + m[2] * (p.1 - oy) + m[4],
+                    layout_y + oy + m[1] * (p.0 - ox) + m[3] * (p.1 - oy) + m[5],
+                )
+            };
+            let corners = [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)];
+            let left = corners
+                .iter()
+                .map(|&c| fwd(c).0)
+                .fold(f64::INFINITY, f64::min);
+            let top = corners
+                .iter()
+                .map(|&c| fwd(c).1)
+                .fold(f64::INFINITY, f64::min);
+            let (sx, sy) = fwd(local);
+            let det = m[0] * m[3] - m[1] * m[2];
+            let mnx = (if m[0] < 0.0 { m[0] * w } else { 0.0 })
+                + (if m[2] < 0.0 { m[2] * h } else { 0.0 });
+            let mny = (if m[1] < 0.0 { m[1] * w } else { 0.0 })
+                + (if m[3] < 0.0 { m[3] * h } else { 0.0 });
+            let dx = sx - left + mnx - m[0] * ox - m[2] * oy;
+            let dy = sy - top + mny - m[1] * ox - m[3] * oy;
+            (
+                ox + (m[3] * dx - m[2] * dy) / det,
+                oy + (-m[1] * dx + m[0] * dy) / det,
+            )
+        };
+        let cases: [([f64; 6], f64, f64); 5] = [
+            // scale(.5) about the center.
+            ([0.5, 0.0, 0.0, 0.5, 0.0, 0.0], w / 2.0, h / 2.0),
+            // Pure translation.
+            ([1.0, 0.0, 0.0, 1.0, 100.0, -40.0], w / 2.0, h / 2.0),
+            // scale(.5) center + translation.
+            ([0.5, 0.0, 0.0, 0.5, 30.0, 12.0], w / 2.0, h / 2.0),
+            // rotate(90deg) about the center.
+            ([0.0, 1.0, -1.0, 0.0, 0.0, 0.0], w / 2.0, h / 2.0),
+            // rotate(30deg) + non-uniform scale + translation, corner origin.
+            (
+                [0.866 * 1.3, 0.5 * 1.3, -0.5 * 0.7, 0.866 * 0.7, -25.0, 61.0],
+                0.0,
+                0.0,
+            ),
+        ];
+        for (m, ox, oy) in cases {
+            for local in [(0.0, 0.0), (w, h), (123.0, 45.0), (w / 2.0, h / 2.0)] {
+                let back = round_trip(m, ox, oy, local);
+                assert!(
+                    (back.0 - local.0).abs() < 1e-9 && (back.1 - local.1).abs() < 1e-9,
+                    "m={m:?} origin=({ox},{oy}) local={local:?} back={back:?}"
+                );
+            }
+        }
     }
 }

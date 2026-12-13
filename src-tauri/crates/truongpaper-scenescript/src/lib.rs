@@ -811,7 +811,17 @@ globalThis.__WEColor = {
     };
     const noteAudioBufferOwner = (buf) => {
         const owner = audioBufferOwner();
-        if (owner !== undefined && buf && (typeof buf === 'object' || typeof buf === 'function')) __mapSet(audioDetachOwners, buf, owner);
+        // Round-34 #5: an obtain-time record must never overwrite a
+        // pending detach record for the same buffer. A slot that merely
+        // OBTAINS the buffer after another slot transferred it (same
+        // frame, before the next step's detach detection clears the
+        // records) previously replaced the transferrer's record, so
+        // detection struck the innocent later obtainer and the actual
+        // transferrer evaded. The first record now wins here; the
+        // transfer hook (`noteAudioTransfer`) still supersedes an
+        // obtain-time placeholder with the actual transferrer, and the
+        // records are cleared on detach detection as before.
+        if (owner !== undefined && buf && (typeof buf === 'object' || typeof buf === 'function') && !__mapHas(audioDetachOwners, buf)) __mapSet(audioDetachOwners, buf, owner);
     };
     // Transfer-time record: when the transfer runs with neither a current
     // slot nor a drain stamp (e.g. inside an async await-resume job, whose
@@ -2426,6 +2436,356 @@ globalThis.__WEColor = {
         } catch {}
         globalThis.BigInt = __BigIntWrapper;
     }
+    // Round-34 #2: capped Map/Set construction and Array.from. The
+    // intrinsic constructors were frozen unwrapped (runtime lockdown),
+    // so `new Set(sparseHugeArray)`, `new Map(hugeIterable)` and
+    // `Array.from(arrayLikeOrIterator)` consumed unbounded items in
+    // native code. Map/Set are now replaced with wrappers (identity
+    // preserved exactly like the RegExp wrapper above: the wrapper's
+    // `prototype` IS the original prototype, its `constructor` slot is
+    // repointed at the wrapper, statics such as @@species are copied
+    // from the original, and construction delegates through the
+    // captured Reflect.construct with the caller's new.target — plain
+    // calls delegate to the native call so the native TypeError for a
+    // missing new.target is preserved verbatim, and subclass
+    // super()/Reflect.construct new.targets are forwarded).
+    // Iteration is capped by a COUNTING iterator wrapper: the
+    // intrinsic constructor still drives the iteration itself (entry
+    // validation, insertion and iterator closing stay interleaved with
+    // consumption exactly as natively), but through a plain-object
+    // iterable whose iterator counts non-done results and throws
+    // RangeError once more than MAX_CTOR_ITERABLE_ITEMS items have been
+    // produced (closing the underlying iterator first). A sparse
+    // genuine array iterated by the original Array iterator is the
+    // named freeze case and is rejected up front from its length
+    // alone (its iterator yields exactly `length` items). Array.from
+    // gets the same counting treatment for iterator inputs (its mapFn
+    // and this/constructor semantics stay native because the intrinsic
+    // still runs over the counting iterable), a single-ToLength +
+    // cap + capped materialization for array-like inputs (the
+    // measured primitive items are then fed to the intrinsic, so a
+    // flipping length/index conversion cannot re-enter), and direct
+    // delegation for nullish inputs (no loop) and BigInt lengths
+    // (native ToLength TypeError before any loop). Host paths use the
+    // captured originals above and are unaffected.
+    const MAX_CTOR_ITERABLE_ITEMS34 = 1 << 20;
+    const __symIteratorCap34 = Symbol.iterator;
+    const __origArrayIteratorFn34 = (() => { try { return __Arr.prototype[__symIteratorCap34]; } catch { return undefined; } })();
+    const __origStringIteratorFn34 = (() => { try { return String.prototype[__symIteratorCap34]; } catch { return undefined; } })();
+    const __origTypedArrayIteratorFn34 = (() => { try { return __objGetPrototypeOf(Uint8Array).prototype[__symIteratorCap34]; } catch { return undefined; } })();
+    const __arrayIsView34 = (() => { try { return ArrayBuffer.isView; } catch { return undefined; } })();
+    const __countedIterable34 = (iterable, method) => ({
+        [__symIteratorCap34]() {
+            const iterator = __callVia(method, iterable, []);
+            if (iterator === null || (typeof iterator !== 'object' && typeof iterator !== 'function')) throw new TypeError('Iterator is not an object');
+            let count = 0;
+            return {
+                next() {
+                    const nextFn = iterator.next;
+                    if (typeof nextFn !== 'function') throw new TypeError('Iterator next is not a function');
+                    const res = __callVia(nextFn, iterator, []);
+                    if (res === null || (typeof res !== 'object' && typeof res !== 'function')) throw new TypeError('Iterator result is not an object');
+                    if (res.done) return res;
+                    count++;
+                    if (count > MAX_CTOR_ITERABLE_ITEMS34) {
+                        try { const ret = iterator.return; if (typeof ret === 'function') __callVia(ret, iterator, []); } catch {}
+                        throw new RangeError('Iterable too large');
+                    }
+                    return res;
+                },
+                'return'(...a) { const ret = iterator.return; if (typeof ret === 'function') return __callVia(ret, iterator, a); return { done: true, value: undefined }; },
+                'throw'(...a) { const th = iterator.throw; if (typeof th === 'function') return __callVia(th, iterator, a); throw new TypeError('Iterator throw is not a function'); },
+            };
+        },
+    });
+    const __hugeArrayIterable34 = (iterable, method) => {
+        try {
+            if (method === undefined || method === null) return false;
+            if (method === __origArrayIteratorFn34) {
+                // The original Array iterator yields one item per index
+                // up to the current length (genuine arrays and
+                // array-likes borrowing it alike), so a length already
+                // over the cap is rejected without consuming anything;
+                // anything else still goes through the counting wrapper.
+                const raw = iterable.length;
+                if (typeof raw === 'bigint') return false;
+                return __NumberFn(raw) > MAX_CTOR_ITERABLE_ITEMS34;
+            }
+            // A primitive string iterated by the original String
+            // iterator yields at least length/2 code points, so beyond
+            // twice the cap the count is certainly over it.
+            if (typeof iterable === 'string' && method === __origStringIteratorFn34) return iterable.length > 2 * MAX_CTOR_ITERABLE_ITEMS34;
+            if (method === __origTypedArrayIteratorFn34 && typeof __arrayIsView34 === 'function' && __arrayIsView34(iterable)) return iterable.length > MAX_CTOR_ITERABLE_ITEMS34;
+            return false;
+        } catch { return false; }
+    };
+    const __ctorCheckedLength34 = (raw) => {
+        if (typeof raw === 'bigint') return -1;
+        const n = __NumberFn(raw);
+        if (!(n > 0)) return 0;
+        if (n > MAX_CTOR_ITERABLE_ITEMS34) throw new RangeError('Array length too large');
+        return __MathFloor(n);
+    };
+    const __wrapMapSetCtor34 = (origCtor, ctorName) => {
+        const wrapper = function (...args) {
+            if (new.target === undefined) return __applyVia(origCtor, undefined, args);
+            const nt = new.target;
+            const iterable = args.length > 0 ? args[0] : undefined;
+            if (iterable === undefined || iterable === null) return __reflectConstruct(origCtor, [iterable], nt);
+            const method = iterable[__symIteratorCap34];
+            if (method === undefined || method === null) throw new TypeError(ctorName + ' value is not iterable');
+            if (typeof method !== 'function') throw new TypeError(ctorName + ' value is not iterable');
+            if (__hugeArrayIterable34(iterable, method)) throw new RangeError('Iterable too large');
+            return __reflectConstruct(origCtor, [__countedIterable34(iterable, method)], nt);
+        };
+        try { __objDefineProperty(wrapper, 'name', { value: ctorName }); } catch {}
+        try { __objDefineProperty(wrapper, 'length', { value: origCtor.length }); } catch {}
+        try { __objDefineProperty(wrapper, 'prototype', { value: origCtor.prototype, writable: false, configurable: false, enumerable: false }); } catch {}
+        try {
+            for (const k of [...__objGetOwnPropertyNames(origCtor), ...__objGetOwnPropertySymbols(origCtor)]) {
+                if (k === 'prototype' || k === 'name' || k === 'length') continue;
+                const d = __objGetOwnPropertyDescriptor(origCtor, k);
+                if (d) { try { __objDefineProperty(wrapper, k, d); } catch {} }
+            }
+            const __spGet = __objGetOwnPropertyDescriptor(wrapper, Symbol.species)?.get;
+            if (__spGet) { try { __objFreeze(__spGet); } catch {} }
+        } catch {}
+        try { __objDefineProperty(origCtor.prototype, 'constructor', { value: wrapper, writable: true, configurable: true, enumerable: false }); } catch {}
+        return wrapper;
+    };
+    __objDefineProperty(globalThis, 'Map', { value: __wrapMapSetCtor34(__Map, 'Map'), writable: true, configurable: true, enumerable: false });
+    __objDefineProperty(globalThis, 'Set', { value: __wrapMapSetCtor34(__Set, 'Set'), writable: true, configurable: true, enumerable: false });
+    const __origArrayFrom34 = __Arr.from;
+    if (typeof __origArrayFrom34 === 'function') {
+        const __ArrayFromWrapper34 = function (items, mapFn, thisArg) {
+            'use strict';
+            const self = this;
+            if (mapFn !== undefined && typeof mapFn !== 'function') throw new TypeError('Array.from: mapFunction is not callable');
+            if (items === null || items === undefined) return __applyVia(__origArrayFrom34, self, [items, mapFn, thisArg]);
+            const method = items[__symIteratorCap34];
+            if (method !== undefined && method !== null) {
+                if (typeof method !== 'function') throw new TypeError('Array.from: value is not iterable');
+                if (__hugeArrayIterable34(items, method)) throw new RangeError('Array length too large');
+                return __applyVia(__origArrayFrom34, self, [__countedIterable34(items, method), mapFn, thisArg]);
+            }
+            const rawLen = items.length;
+            if (typeof rawLen === 'bigint') return __applyVia(__origArrayFrom34, self, [items, mapFn, thisArg]);
+            const len = __ctorCheckedLength34(rawLen);
+            const materialized = [];
+            for (let i = 0; i < len; i++) materialized.push(items[i]);
+            return __applyVia(__origArrayFrom34, self, [materialized, mapFn, thisArg]);
+        };
+        try { __objDefineProperty(__ArrayFromWrapper34, 'name', { value: __origArrayFrom34.name }); } catch {}
+        try { __objDefineProperty(__ArrayFromWrapper34, 'length', { value: __origArrayFrom34.length }); } catch {}
+        try { __objDefineProperty(__Arr, 'from', { value: __ArrayFromWrapper34, writable: true, configurable: true, enumerable: false }); } catch {}
+    }
+    // Round-34 #3: String.prototype.match/search/matchAll with a
+    // STRING (or string-convertible, @@dispatch-less) pattern fall
+    // back to creating a RegExp through the INTRINSIC constructor —
+    // bypassing the wrapped global RegExp and its 2048-char cap — so a
+    // multi-MB pattern paid a quadratic native compile the interrupt
+    // handler cannot poll. These three methods are wrapped BEFORE the
+    // String.prototype freeze: the @@dispatch read happens exactly
+    // once (a callable matcher is called directly with the original
+    // receiver, mirroring the spec dispatch the intrinsic performs;
+    // a non-callable non-nullish matcher throws TypeError as
+    // GetMethod would), the subject is converted once, the pattern is
+    // converted once to a primitive and measured with the SAME
+    // RegExp guard caps (pattern length, subject length) before the
+    // intrinsic — still the delegated original method, now with the
+    // measured primitive pattern and subject — compiles anything
+    // (the catastrophic check then applies exactly once, inside the
+    // @@match/@@search/@@matchAll execution guard on the created
+    // RegExp, as for a RegExp argument). `replace`/`split` need no
+    // such wrap: their
+    // string-pattern paths are literal substring searches (spec
+    // StringReplace/SplitMatch) that never compile a RegExp, and
+    // their RegExp paths already dispatch through the guarded
+    // @@replace/@@split wrappers above.
+    {
+        const __symMatch34 = Symbol.match, __symSearch34 = Symbol.search, __symMatchAll34 = Symbol.matchAll;
+        const __wrapStringPattern34 = (orig, sym) => {
+            const wrapped = function (pattern) {
+                'use strict';
+                const self = this;
+                if (self === null || self === undefined) throw new TypeError('String method called on null or undefined');
+                if (pattern !== null && pattern !== undefined && (typeof pattern === 'object' || typeof pattern === 'function')) {
+                    const matcher = pattern[sym];
+                    if (matcher !== undefined && matcher !== null) {
+                        if (typeof matcher !== 'function') throw new TypeError('String pattern dispatcher is not callable');
+                        return __callVia(matcher, pattern, [self]);
+                    }
+                }
+                const subject = typeof self === 'string' ? self : __reToStringOnce(self);
+                const pat = typeof pattern === 'string' ? pattern : __reToStringOnce(pattern);
+                if (pat.length > MAX_REGEXP_PATTERN_CHARS) throw new RangeError('RegExp pattern too large');
+                if (subject.length > MAX_REGEXP_INPUT_CHARS) throw new RangeError('RegExp input too large');
+                return __callVia(orig, subject, [pat]);
+            };
+            try { __objDefineProperty(wrapped, 'name', { value: orig.name }); } catch {}
+            try { __objDefineProperty(wrapped, 'length', { value: orig.length }); } catch {}
+            return wrapped;
+        };
+        const __origStrMatch34 = String.prototype.match;
+        if (typeof __origStrMatch34 === 'function') {
+            try { __objDefineProperty(String.prototype, 'match', { value: __wrapStringPattern34(__origStrMatch34, __symMatch34), writable: true, configurable: true, enumerable: false }); } catch {}
+        }
+        const __origStrSearch34 = String.prototype.search;
+        if (typeof __origStrSearch34 === 'function') {
+            try { __objDefineProperty(String.prototype, 'search', { value: __wrapStringPattern34(__origStrSearch34, __symSearch34), writable: true, configurable: true, enumerable: false }); } catch {}
+        }
+        const __origStrMatchAll34 = String.prototype.matchAll;
+        if (typeof __origStrMatchAll34 === 'function') {
+            try { __objDefineProperty(String.prototype, 'matchAll', { value: __wrapStringPattern34(__origStrMatchAll34, __symMatchAll34), writable: true, configurable: true, enumerable: false }); } catch {}
+        }
+    }
+    // Round-34 #4: capped eval/Function. Both bindings were merely
+    // LOCKED by the runtime lockdown: generated source had no size
+    // cap, and a body with tens of thousands of lexical declarations
+    // paid quadratic native compile the interrupt handler cannot
+    // poll. Both are now wrapped BEFORE the lockdown locks them:
+    // every string source is capped at 256 KiB total and scanned for
+    // let/const/var declaration keywords (quoted strings, template
+    // text, comments and regex literals are skipped by the scanner;
+    // a declaration keyword must be followed by a declaration
+    // separator and not preceded by `.`, so property names do not
+    // count — an admitted heuristic, since no JS hook parses without
+    // compiling), rejecting past MAX_GENERATED_DECL_KEYWORDS34
+    // cumulative declarations with RangeError before any native
+    // compile. eval passes non-string arguments through untouched
+    // (native eval returns them unchanged) and delegates measured
+    // primitive strings to the captured intrinsic — necessarily
+    // INDIRECT (global-scope) eval: a JS wrapper function can never
+    // be a direct eval, so caller locals and eval-declared var
+    // leakage to the calling scope are the documented semantic cost
+    // of capping the binding at all. Function converts every
+    // argument exactly once to a primitive string (the native
+    // conversion order), caps the summed length / declaration count,
+    // and delegates construction to the captured intrinsic
+    // Reflect.construct with the caller's new.target (identity
+    // preserved like the RegExp wrapper: shared prototype, repointed
+    // prototype constructor, copied statics).
+    const MAX_GENERATED_CODE_CHARS34 = 256 * 1024;
+    const MAX_GENERATED_DECL_KEYWORDS34 = 1024;
+    const __countGeneratedDeclKeywords34 = (src, initial) => {
+        let count = initial;
+        let i = 0;
+        const n = src.length;
+        let mode = 'code';
+        let regexClass = false;
+        let regexAllowed = true;
+        let prevSig = '';
+        const tplBrace = [];
+        const isIdStart = (cc) => (cc >= 65 && cc <= 90) || (cc >= 97 && cc <= 122) || cc === 95 || cc === 36 || cc > 127;
+        const isIdChar = (cc) => isIdStart(cc) || (cc >= 48 && cc <= 57);
+        while (i < n) {
+            const ch = src[i];
+            const cc = src.charCodeAt(i);
+            if (mode === 'single' || mode === 'double') {
+                const quote = mode === 'single' ? '\'' : '"';
+                if (ch === '\\') { i += 2; continue; }
+                if (ch === quote || ch === '\n') { mode = 'code'; regexAllowed = false; prevSig = quote; i++; continue; }
+                i++; continue;
+            }
+            if (mode === 'template') {
+                if (ch === '\\') { i += 2; continue; }
+                if (ch === '`') { mode = 'code'; regexAllowed = false; prevSig = '`'; i++; continue; }
+                if (ch === '$' && src[i + 1] === '{') { tplBrace.push(0); mode = 'code'; regexAllowed = true; prevSig = '${'; i += 2; continue; }
+                i++; continue;
+            }
+            if (mode === 'lineComment') { if (ch === '\n') mode = 'code'; i++; continue; }
+            if (mode === 'blockComment') { if (ch === '*' && src[i + 1] === '/') { mode = 'code'; i += 2; continue; } i++; continue; }
+            if (mode === 'regex') {
+                if (ch === '\\') { i += 2; continue; }
+                if (ch === '[') { regexClass = true; i++; continue; }
+                if (ch === ']') { regexClass = false; i++; continue; }
+                if (ch === '\n') { mode = 'code'; regexAllowed = true; i++; continue; }
+                if (ch === '/' && !regexClass) { mode = 'code'; regexAllowed = false; prevSig = '/'; i++; while (i < n && isIdChar(src.charCodeAt(i))) i++; continue; }
+                i++; continue;
+            }
+            if (ch === '/' && src[i + 1] === '/') { mode = 'lineComment'; i += 2; continue; }
+            if (ch === '/' && src[i + 1] === '*') { mode = 'blockComment'; i += 2; continue; }
+            if (ch === '/') {
+                if (regexAllowed) { mode = 'regex'; regexClass = false; i++; continue; }
+                prevSig = '/'; regexAllowed = true; i++; continue;
+            }
+            if (ch === '\'') { mode = 'single'; i++; continue; }
+            if (ch === '"') { mode = 'double'; i++; continue; }
+            if (ch === '`') { mode = 'template'; i++; continue; }
+            if (ch === '{') { if (tplBrace.length) tplBrace[tplBrace.length - 1]++; prevSig = '{'; regexAllowed = true; i++; continue; }
+            if (ch === '}') {
+                if (tplBrace.length && tplBrace[tplBrace.length - 1] === 0) { tplBrace.pop(); mode = 'template'; i++; continue; }
+                if (tplBrace.length) tplBrace[tplBrace.length - 1]--;
+                prevSig = '}'; regexAllowed = false; i++; continue;
+            }
+            if (isIdStart(cc)) {
+                let j = i + 1;
+                while (j < n && isIdChar(src.charCodeAt(j))) j++;
+                const word = src.slice(i, j);
+                const after = j < n ? src[j] : '';
+                if ((word === 'let' || word === 'const' || word === 'var') && prevSig !== '.'
+                    && (after === '' || after === '{' || after === '[' || after === ' ' || after === '\n' || after === '\r' || after === '\t' || after === '\v' || after === '\f')) {
+                    count++;
+                    if (count > MAX_GENERATED_DECL_KEYWORDS34) throw new RangeError('Generated code too large');
+                }
+                if (word === 'return' || word === 'typeof' || word === 'new' || word === 'delete' || word === 'void' || word === 'in' || word === 'instanceof' || word === 'case' || word === 'await' || word === 'yield' || word === 'else' || word === 'do' || word === 'let' || word === 'const' || word === 'var') regexAllowed = true;
+                else regexAllowed = false;
+                prevSig = word;
+                i = j; continue;
+            }
+            if (cc >= 48 && cc <= 57) {
+                let j = i + 1;
+                while (j < n && (isIdChar(src.charCodeAt(j)) || src[j] === '.')) j++;
+                prevSig = '0'; regexAllowed = false; i = j; continue;
+            }
+            if (ch === ' ' || ch === '\n' || ch === '\r' || ch === '\t' || ch === '\v' || ch === '\f') { i++; continue; }
+            if (ch === ')' || ch === ']') regexAllowed = false;
+            else regexAllowed = true;
+            prevSig = ch; i++;
+        }
+        return count;
+    };
+    const __origEval34 = globalThis.eval;
+    if (typeof __origEval34 === 'function') {
+        const __evalWrapper34 = function (code) {
+            if (typeof code !== 'string') return code;
+            if (code.length > MAX_GENERATED_CODE_CHARS34) throw new RangeError('Generated code too large');
+            __countGeneratedDeclKeywords34(code, 0);
+            return __reflectApply(__origEval34, undefined, [code]);
+        };
+        try { __objDefineProperty(__evalWrapper34, 'name', { value: 'eval' }); } catch {}
+        try { __objDefineProperty(__evalWrapper34, 'length', { value: 1 }); } catch {}
+        try { __objDefineProperty(globalThis, 'eval', { value: __evalWrapper34, writable: true, configurable: true, enumerable: false }); } catch {}
+    }
+    const __origFunctionCtor34 = globalThis.Function;
+    if (typeof __origFunctionCtor34 === 'function') {
+        const __FunctionWrapper34 = function (...args) {
+            const measured = [];
+            let total = 0;
+            for (let a = 0; a < args.length; a++) {
+                const s = __reToStringOnce(args[a]);
+                measured.push(s);
+                total += s.length;
+                if (total > MAX_GENERATED_CODE_CHARS34) throw new RangeError('Generated code too large');
+            }
+            let decls = 0;
+            for (const s of measured) decls = __countGeneratedDeclKeywords34(s, decls);
+            const nt = new.target !== undefined ? new.target : __FunctionWrapper34;
+            return __reflectConstruct(__origFunctionCtor34, measured, nt);
+        };
+        try { __objDefineProperty(__FunctionWrapper34, 'name', { value: 'Function' }); } catch {}
+        try { __objDefineProperty(__FunctionWrapper34, 'length', { value: __origFunctionCtor34.length }); } catch {}
+        try { __objDefineProperty(__FunctionWrapper34, 'prototype', { value: __origFunctionCtor34.prototype, writable: false, configurable: false, enumerable: false }); } catch {}
+        try {
+            for (const k of [...__objGetOwnPropertyNames(__origFunctionCtor34), ...__objGetOwnPropertySymbols(__origFunctionCtor34)]) {
+                if (k === 'prototype' || k === 'name' || k === 'length') continue;
+                const d = __objGetOwnPropertyDescriptor(__origFunctionCtor34, k);
+                if (d) { try { __objDefineProperty(__FunctionWrapper34, k, d); } catch {} }
+            }
+        } catch {}
+        try { __objDefineProperty(__origFunctionCtor34.prototype, 'constructor', { value: __FunctionWrapper34, writable: true, configurable: true, enumerable: false }); } catch {}
+        try { __objDefineProperty(globalThis, 'Function', { value: __FunctionWrapper34, writable: true, configurable: true, enumerable: false }); } catch {}
+    }
     // Descriptor-safe `engine.runtime` read: a script-replaced `engine` object
     // (getter/Proxy/accessor-scripted runtime) must not run getters or `valueOf`
     // conversions here. Attribution is already established by callers: a timer
@@ -2497,11 +2857,40 @@ globalThis.__WEColor = {
         incTimerCount(slot);
         return id;
     };
+    // Round-34 #6: timer cancellation is capability-checked by slot.
+    // Timer ids are sequential and `handle.id` is exposed, so a raw
+    // numeric id (or a leaked handle) reaching `clearTimeout`/
+    // `clearInterval` — or a leaked handle invoked directly — must
+    // cancel ONLY when the calling slot is the slot that created the
+    // timer (the `slot` recorded at `addTimer` time, with the same
+    // curSlot/drainStamp attribution `addTimer` itself uses). A
+    // foreign id is a silent no-op, consistent across clearTimeout,
+    // clearInterval and direct handle invocation; a non-handle
+    // function/hash is likewise ignored (never invoked). Unstamped
+    // timers (`slot` undefined) can only be cleared from an equally
+    // unstamped context — they are dropped unattributed at fire time
+    // regardless.
+    const callerTimerSlot = () => (curSlot !== undefined ? curSlot : drainStamp);
+    const clearOwnTimer = (id) => {
+        if (typeof id !== 'number') return;
+        try {
+            const t = __mapGet(timers, id);
+            if (!t || t.slot !== callerTimerSlot()) return;
+        } catch { return; }
+        deleteTimer(id);
+    };
     // Like Wallpaper Engine, the returned handle is a function that cancels the timer.
-    const handle = (id) => { const stop = () => { deleteTimer(id); }; stop.id = id; return stop; };
+    const handle = (id) => { const stop = () => { clearOwnTimer(id); }; stop.id = id; return stop; };
     globalThis.engine.setTimeout = (fn, ms) => handle(addTimer(fn, ms, false));
     globalThis.engine.setInterval = (fn, ms) => handle(addTimer(fn, ms, true));
-    const clear = (h) => { if (typeof h === 'function') h(); else deleteTimer(h); };
+    const clear = (h) => {
+        if (typeof h === 'function') {
+            const id = ownSlot(h, 'id');
+            if (typeof id === 'number') clearOwnTimer(id);
+            return;
+        }
+        clearOwnTimer(h);
+    };
     globalThis.engine.clearTimeout = clear;
     globalThis.engine.clearInterval = clear;
     // Post-execution holder-wedge noting: the runtime closure owns the
@@ -6164,9 +6553,13 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         const d = __objGetOwnPropertyDescriptor(g, n);
         if (d) __objDefineProperty(g, n, { value: d.value, writable: false, configurable: false, enumerable: sensitive.has(n) ? false : d.enumerable });
     }
-    // Length-capped Array.prototype iteration (round-33 #5): the
-    // intrinsic indexOf/includes/join/forEach/every/some/find/
-    // filter/map/reduce/flat/copyWithin were frozen UNWRAPPED by the
+    // Length-capped Array.prototype iteration (round-33 #5, extended
+    // round-34 #1): the intrinsic indexOf/includes/join/forEach/every/
+    // some/find/filter/map/reduce/flat/copyWithin — and the sibling
+    // traversals/mutators lastIndexOf/findIndex/findLast/findLastIndex/
+    // flatMap/reduceRight/fill/reverse/sort/slice/splice/concat/shift/
+    // unshift (plus the ES2023 copy family with/toReversed/toSorted/
+    // toSpliced when present) — were frozen UNWRAPPED by the
     // lockdown below, so a sparse/array-like `this` with length
     // 2^32-1 (arrays) or up to 2^53-1 (generic array-likes) made them
     // loop natively for an unbounded time with no callback — or only
@@ -6189,6 +6582,7 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
     // captured originals and are unaffected. Residual: a Proxy `this`
     // whose descriptor traps lie about `length` being stable data.
     const MAX_ARRAY_METHOD_LEN = 1 << 20;
+    const __symbolIsConcatSpreadableCap = g.Symbol ? g.Symbol.isConcatSpreadable : undefined;
     const __arrayIsView = g.ArrayBuffer && typeof g.ArrayBuffer.isView === 'function' ? g.ArrayBuffer.isView : undefined;
     const __ProxyCtorCap = g.Proxy;
     const __ReflectGetCap = g.Reflect && typeof g.Reflect.get === 'function' ? g.Reflect.get : undefined;
@@ -6211,12 +6605,28 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         } catch {}
         return undefined;
     };
-    const __wrapArrayMethod = (orig) => {
+    const __wrapArrayMethod = (orig, methodName) => {
         const wrapped = function (...args) {
             const self = this;
             if (self === null || self === undefined) return __applyVia(orig, self, args);
             const len = __arrayCheckedLen(self);
             if (len < 0) return __applyVia(orig, self, args);
+            // Round-34 #1 (concat): the native loop also traverses every
+            // spreadable ARRAY argument, so a huge sparse array passed as
+            // an argument (not the receiver) must be capped the same way.
+            // A genuine array whose `@@isConcatSpreadable` is explicitly
+            // anything but undefined is honoured by the native read in the
+            // delegation below (an explicit `false` appends it as one
+            // element and never traverses its length); only the default
+            // (undefined -> spreadable for genuine arrays) is pre-checked
+            // here, with `__arrayCheckedLen`'s single length read.
+            // Residual: a flipping `@@isConcatSpreadable` getter on an
+            // array argument is re-read by the native delegation.
+            if (methodName === 'concat' && __symbolIsConcatSpreadableCap !== undefined) {
+                for (const a of args) {
+                    if (__arrIsArray(a) && a[__symbolIsConcatSpreadableCap] === undefined) __arrayCheckedLen(a);
+                }
+            }
             let target = self;
             let restoreLen = null;
             if (typeof self === 'object' || typeof self === 'function') {
@@ -6264,12 +6674,21 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         try { __objDefineProperty(wrapped, 'length', { value: orig.length }); } catch {}
         return wrapped;
     };
-    for (const __arrMethodName of ['indexOf', 'includes', 'join', 'forEach', 'every', 'some', 'find', 'filter', 'map', 'reduce', 'flat', 'copyWithin']) {
+    // Round-34 #1: the same single-ToLength + pinning wrapper now covers
+    // every sibling traversal/mutator. Semantics notes: `sort` still
+    // delegates with its comparator callback untouched (the comparator
+    // runs under the native algorithm, but the hole/element scan that
+    // precedes it is a C loop over the measured length — hence the cap);
+    // `fill`/`reverse`/`splice`/`shift`/`unshift` mutate through the
+    // same pinned-length delegation as `copyWithin`; `slice`/`concat`
+    // allocate from the measured length (concat additionally caps
+    // spreadable genuine-array arguments, above).
+    for (const __arrMethodName of ['indexOf', 'includes', 'join', 'forEach', 'every', 'some', 'find', 'findIndex', 'findLast', 'findLastIndex', 'filter', 'map', 'flatMap', 'reduce', 'reduceRight', 'flat', 'copyWithin', 'lastIndexOf', 'fill', 'reverse', 'sort', 'slice', 'splice', 'concat', 'shift', 'unshift', 'with', 'toReversed', 'toSorted', 'toSpliced']) {
         try {
             const __arrMethodDesc = __objGetOwnPropertyDescriptor(__arrayProto, __arrMethodName);
             const __arrOrigMethod = __arrMethodDesc ? __arrMethodDesc.value : undefined;
             if (typeof __arrOrigMethod !== 'function') continue;
-            __objDefineProperty(__arrayProto, __arrMethodName, { value: __wrapArrayMethod(__arrOrigMethod), writable: true, configurable: true, enumerable: false });
+            __objDefineProperty(__arrayProto, __arrMethodName, { value: __wrapArrayMethod(__arrOrigMethod, __arrMethodName), writable: true, configurable: true, enumerable: false });
         } catch {}
     }
     // Freeze the intrinsic prototypes (captured at runtime start, before
@@ -14997,5 +15416,402 @@ export function update(v) { return v; }",
                }"#,
         );
         assert_eq!(out, "7|XRangeError|8|6/number|42|44|44|0");
+    }
+
+    #[test]
+    fn array_sibling_methods_cap_huge_lengths_and_preserve_legit_semantics() {
+        // Round-34 #1: lastIndexOf/findIndex/findLast/findLastIndex/
+        // flatMap/reduceRight/fill/reverse/sort/slice/splice/concat/
+        // shift/unshift omitted from the round-33 wrapper list looped
+        // natively over sparse huge receivers. They now share the
+        // single-ToLength cap (and concat caps spreadable genuine
+        // array arguments); legit semantics stay native.
+        let e = engine();
+        let out = run(
+            &e,
+            "r",
+            "L",
+            r#"export function update(v) {
+                 const parts = [];
+                 const att = (f) => { try { return f(); } catch (err) { return 'X' + err.name; } };
+                 const huge = []; huge.length = 4294967295;
+                 parts.push(att(() => String(huge.lastIndexOf(1))));
+                 parts.push(att(() => String(huge.findIndex(() => true))));
+                 parts.push(att(() => String(huge.findLast(() => true))));
+                 parts.push(att(() => String(huge.findLastIndex(() => true))));
+                 parts.push(att(() => String(huge.flatMap((x) => x).length)));
+                 parts.push(att(() => String(huge.reduceRight((a, b) => a, 0))));
+                 parts.push(att(() => { huge.fill(1); return 'filled'; }));
+                 parts.push(att(() => { huge.reverse(); return 'reversed'; }));
+                 parts.push(att(() => { huge.sort(); return 'sorted'; }));
+                 parts.push(att(() => String(huge.slice().length)));
+                 parts.push(att(() => String(huge.splice(0, 1).length)));
+                 parts.push(att(() => String(huge.concat([1]).length)));
+                 parts.push(att(() => String(huge.shift())));
+                 parts.push(att(() => String(huge.unshift(1))));
+                 parts.push(att(() => String([].concat(huge).length)));
+                 parts.push(String([1, 2, 3, 2].lastIndexOf(2)));
+                 parts.push(String([5, 6, 7].findIndex((x) => x > 5)));
+                 parts.push(String([5, 6, 7].findLast((x) => x < 7)));
+                 parts.push(String([5, 6, 7].findLastIndex((x) => x < 7)));
+                 parts.push([1, 2].flatMap((x) => [x, x * 10]).join(','));
+                 parts.push(String([1, 2, 3].reduceRight((a, b) => a - b, 0)));
+                 const fil = [1, , 3]; fil.fill(9, 1, 2);
+                 parts.push(fil.join('-'));
+                 parts.push([1, 2, 3].reverse().join(','));
+                 parts.push([3, 1, 2].sort((a, b) => b - a).join(','));
+                 const srt = [3, , 1].sort();
+                 parts.push(srt.join(',') + ':' + srt.length + ':' + (2 in srt));
+                 const spl = [1, 2, 3, 4];
+                 parts.push(spl.splice(1, 2).join(',') + '/' + spl.join(','));
+                 parts.push([1, 2, 3, 4].slice(-2).join(','));
+                 parts.push([1].concat([2, 3], 4).join(','));
+                 const h2 = []; h2.length = 4294967295; h2[Symbol.isConcatSpreadable] = false;
+                 const cc = [].concat(h2);
+                 parts.push(String(cc.length === 1 && cc[0] === h2));
+                 const sh = [1, 2, 3];
+                 parts.push(String(sh.shift()) + '/' + sh.join(','));
+                 parts.push(String(sh.unshift(9)) + '/' + sh.join(','));
+                 let sortCalled = false;
+                 parts.push(att(() => String(huge.sort(() => { sortCalled = true; return 0; }))));
+                 parts.push(String(sortCalled));
+                 return parts.join('|');
+               }"#,
+        );
+        assert_eq!(
+            out,
+            "XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|3|1|6|1|1,10,2,20|-6|1-9-3|3,2,1|3,2,1|1,3,:3:false|2,3/1,4|3,4|1,2,3,4|true|1/2,3|3/9,2,3|XRangeError|false"
+        );
+    }
+
+    #[test]
+    fn map_set_and_array_from_cap_huge_iterables_and_preserve_identities() {
+        // Round-34 #2: Map/Set constructors and Array.from consumed
+        // unbounded iterables/array-likes natively. They now count
+        // consumed items through the intrinsic (>1<<20 throws
+        // RangeError, sparse genuine arrays rejected by length),
+        // Array.from array-likes are single-ToLength capped and
+        // materialized, and identity/subclass/mapFn semantics stay
+        // native through Reflect.construct delegation.
+        let e = engine();
+        e.set_frame_budget(Duration::from_secs(30));
+        let out = run(
+            &e,
+            "r",
+            "L",
+            r#"export function update(v) {
+                 const parts = [];
+                 const att = (f) => { try { return f(); } catch (err) { return 'X' + err.name; } };
+                 const huge = []; huge.length = 4294967295;
+                 parts.push(att(() => String(new Set(huge).size)));
+                 parts.push(att(() => String(new Map(huge).size)));
+                 parts.push(att(() => String(Array.from(huge).length)));
+                 parts.push(att(() => String(Array.from({ length: 4294967295 }).length)));
+                 parts.push(att(() => String(new Set(new Uint8Array(1048577)).size)));
+                 parts.push(att(() => String(Array.from('a'.repeat(3000000)).length)));
+                 parts.push(att(() => String(Array.from({ length: 4294967295, [Symbol.iterator]: Array.prototype[Symbol.iterator] }).length)));
+                 let c = 0; let returned = false;
+                 const inf = { [Symbol.iterator]() { return { next() { c++; return { done: false, value: 1 }; }, 'return'() { returned = true; return { done: true }; } }; } };
+                 parts.push(att(() => String(Array.from(inf).length)));
+                 parts.push(String(c) + ':' + String(returned));
+                 try {
+                 parts.push(String(new Set([1, 1, 2]).size));
+                 parts.push(new Map([[1, 'a'], [2, 'b']]).get(2));
+                 parts.push(String(new Set('aba').size));
+                 parts.push(String(new Map(new Map([[1, 2]])).get(1)));
+                 parts.push(String(new Map().size) + ':' + String(new Set().size) + ':' + String(new Map(null).size));
+                 parts.push(att(() => String(new Map(123).size)));
+                 parts.push(att(() => String(new Set(123).size)));
+                 parts.push(att(() => String(Map().size)));
+                 parts.push(att(() => String(Set().size)));
+                 parts.push(att(() => String(new Map([1, 2]).size)));
+                 parts.push(String(new Map([[1, 'a']]) instanceof Map) + ':' + String(new Set([1]) instanceof Set));
+                 parts.push(String(Object.getPrototypeOf(new Map()) === Map.prototype) + ':' + String((new Map()).constructor === Map));
+                 class MyMap extends Map {}
+                 const mm = new MyMap([[3, 'c']]);
+                 parts.push(String(mm instanceof MyMap && mm instanceof Map && mm.get(3) === 'c' && Object.getPrototypeOf(mm) === MyMap.prototype));
+                 class MySet extends Set {}
+                 const ms = new MySet([4, 4, 5]);
+                 parts.push(String(ms instanceof MySet && ms instanceof Set && ms.size === 2));
+                 parts.push(Array.from('abc').join('-'));
+                 parts.push(Array.from({ 0: 'x', 1: 'y', length: 2 }).join('-'));
+                 parts.push(Array.from(new Set([1, 2])).join(','));
+                 parts.push(Array.from([1, 2], (x) => x * 2).join(','));
+                 const ctx = { n: 7 };
+                 parts.push(String(Array.from([1], function () { return this.n; }, ctx)[0]));
+                 class MyArr extends Array {}
+                 const ma = MyArr.from([1, 2]);
+                 parts.push(String(ma instanceof MyArr && ma instanceof Array) + ':' + ma.join(','));
+                 parts.push(att(() => String(Array.from(null).length)));
+                 parts.push(att(() => String(Array.from(undefined).length)));
+                 let order = '';
+                 function* gen() { order += 'g1'; yield 1; order += 'g2'; yield 2; }
+                 const mapped = Array.from(gen(), (x) => { order += 'm' + x; return x; });
+                 parts.push(mapped.join(',') + ':' + order);
+                 parts.push(att(() => String(Array.from([1], 123).length)));
+                 parts.push(Array.from.name + ':' + Array.from.length + ':' + Map.name + ':' + Set.name);
+                 let consumed = 0;
+                 const badEntries = { [Symbol.iterator]() { return { next() { consumed++; if (consumed === 1) return { done: false, value: [1, 'a'] }; if (consumed === 2) return { done: false, value: 5 }; return { done: false, value: [2, 'b'] }; }, 'return'() { return { done: true }; } }; } };
+                 parts.push(att(() => String(new Map(badEntries).size)));
+                 parts.push(String(consumed));
+                 function Ctor() {}
+                 const cm = Array.from.call(Ctor, [1, 2]);
+                 parts.push(String(cm instanceof Ctor) + ':' + cm[0] + ',' + cm[1] + ':' + cm.length);
+                 parts.push(String(new Set(new Map([[1, 'a']]).keys()).has(1)));
+                 parts.push(Array.from(new Uint8Array([3, 4])).join(','));
+                 } catch (err) { parts.push('Xuncaught:' + err.name + ':' + err.message); }
+                 return parts.join('|');
+               }"#,
+        );
+        assert_eq!(
+            out,
+            "XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|1048577:true|2|b|2|2|0:0:0|XTypeError|XTypeError|XTypeError|XTypeError|XTypeError|true:true|true:true|true|true|a-b-c|x-y|1,2|2,4|7|true:1,2|XTypeError|XTypeError|1,2:g1m1g2m2|XTypeError|from:1:Map:Set|XTypeError|2|true:1,2:2|true|3,4"
+        );
+    }
+
+    #[test]
+    fn string_pattern_methods_cap_regexp_fallback_and_preserve_legit_semantics() {
+        // Round-34 #3: match/search/matchAll string-pattern fallbacks
+        // compiled through the intrinsic RegExp constructor, bypassing
+        // the 2048 cap. The pattern is now converted once and measured
+        // with the RegExp guard (cap + catastrophic) before delegating;
+        // RegExp arguments dispatch through their @@methods as before,
+        // and replace/split string patterns stay literal searches.
+        let e = engine();
+        let out = run(
+            &e,
+            "r",
+            "L",
+            r#"export function update(v) {
+                 const parts = [];
+                 const att = (f) => { try { return f(); } catch (err) { return 'X' + err.name; } };
+                 parts.push(att(() => String('aaa'.match('a'.repeat(3000)))));
+                 parts.push(att(() => String('aaa'.search('a'.repeat(3000)))));
+                 parts.push(att(() => String('aaa'.matchAll('a'.repeat(3000)))));
+                 parts.push(att(() => String('aaa'.match(new String('a'.repeat(3000))))));
+                 parts.push(att(() => String('aaa'.match({ toString() { return 'a'.repeat(3000); } }))));
+                 parts.push(att(() => String('a'.repeat(40).match('(a+)+$'))));
+                 parts.push('aaa'.match('a+')[0]);
+                 parts.push(String('abc123'.search('123')));
+                 parts.push(String([...'aaa'.matchAll('a')].length));
+                 parts.push('aaa'.match(/a+/)[0]);
+                 parts.push(String('aaa'.search(/a+/)));
+                 parts.push(String([...'aaa'.matchAll(/a/g)].length));
+                 parts.push('abc'.match('b')[0]);
+                 parts.push(String(String.prototype.match.call(123, '2')[0]));
+                 parts.push(att(() => String(String.prototype.match.call(null, 'a'))));
+                 parts.push(String('a'.repeat(3000)).replace('a'.repeat(3000), 'b'));
+                 parts.push('a1b2c'.split('1|2').join('|'));
+                 parts.push('aaa'.replace(/a/g, 'b'));
+                 parts.push(att(() => String('aaa'.replace('a'.repeat(3000), 'b'))));
+                 const fakeMatch = {};
+                 Object.defineProperty(fakeMatch, Symbol.match, { value(s) { return ['M:' + s]; } });
+                 parts.push('abc'.match(fakeMatch)[0]);
+                 let gc = 0;
+                 const flipObj = {};
+                 Object.defineProperty(flipObj, Symbol.search, { get() { gc++; return function (s) { return 2; }; } });
+                 parts.push(String('abc'.search(flipObj)) + ':' + gc);
+                 parts.push(att(() => String('abc'.match('[b]'.repeat(682) + 'bb'))));
+                 return parts.join('|');
+               }"#,
+        );
+        assert_eq!(
+            out,
+            "XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|aaa|3|3|aaa|0|3|b|2|XTypeError|b|a1b2c|bbb|aaa|M:abc|2:1|null"
+        );
+    }
+
+    #[test]
+    fn eval_and_function_cap_generated_code_and_preserve_legit_semantics() {
+        // Round-34 #4: eval/Function were locked but uncapped. String
+        // sources over 256 KiB and bodies with over 1024 let/const/var
+        // declaration keywords now throw RangeError before native
+        // compile; ordinary generated code (and eval's non-string
+        // passthrough) keeps working through the intrinsic.
+        let e = engine();
+        let out = run(
+            &e,
+            "r",
+            "L",
+            r#"export function update(v) {
+                 const parts = [];
+                 const att = (f) => { try { return f(); } catch (err) { return 'X' + err.name; } };
+                 parts.push(att(() => String(eval('1+1'))));
+                 parts.push(att(() => String(eval(' '.repeat(300000)))));
+                 const manyDecls = Array.from({ length: 2000 }, (_, i) => 'let a' + i + '=1;').join('');
+                 parts.push(att(() => String(eval(manyDecls))));
+                 parts.push(att(() => String(Function(manyDecls)())));
+                 parts.push(att(() => String(Function(' '.repeat(300000)))));
+                 parts.push(att(() => String(Function('return 7')())));
+                 parts.push(att(() => String(new Function('x', 'return x+1')(2))));
+                 parts.push(String(Function('return 1') instanceof Function));
+                 class F extends Function {}
+                 const ff = new F('return 8');
+                 parts.push(String(ff()) + ':' + String(ff instanceof F));
+                 parts.push(String(eval(123)));
+                 const oo = {};
+                 parts.push(String(eval(oo) === oo));
+                 parts.push(String(eval('let qz=3; qz')));
+                 parts.push(String(eval("const s='let let let'; s.length")));
+                 parts.push(String(eval('const t=`let ${1+1}`; t')));
+                 parts.push(Function.name + ':' + Function.length + ':' + eval.name + ':' + eval.length);
+                 parts.push(String(Object.getPrototypeOf(Function('return 1')) === Function.prototype));
+                 parts.push(String(Function('return 1').constructor === Function));
+                 let fc = 0;
+                 const fobj = { toString() { fc++; return fc === 1 ? 'return 5' : 'return 6'; } };
+                 parts.push(String(Function(fobj)()) + ':' + fc);
+                 parts.push(String(eval('const re=/let let/; re.test("let let")')));
+                 parts.push(String(eval('const q=10/2; q')));
+                 return parts.join('|');
+               }"#,
+        );
+        assert_eq!(
+            out,
+            "2|XRangeError|XRangeError|XRangeError|XRangeError|7|3|true|8:true|123|true|3|11|let 2|Function:1:eval:1|true|true|5:1|true|5"
+        );
+    }
+
+    #[test]
+    fn audio_obtain_after_transfer_does_not_steal_detach_blame() {
+        // Round-34 #5: a slot that merely obtained the buffer AFTER
+        // the transferrer transferred it (same frame, in
+        // `noteAudioBufferOwner`) overwrote the transfer record, so
+        // detection struck the innocent later obtainer. Obtain-time
+        // noting no longer overwrites a pending record.
+        let e = engine();
+        e.register_property_script(
+            "obtainer",
+            "L",
+            r#"let done = false;
+               export function update(v) {
+                 if (!done) { done = true; shared.buf = engine.registerAudioBuffers(64).left.buffer; }
+                 return v;
+               }"#,
+            "0",
+        )
+        .unwrap();
+        e.register_property_script(
+            "transferrer",
+            "L",
+            r#"let done = false;
+               export function update(v) {
+                 if (!done && shared.buf) {
+                   done = true;
+                   const n = shared.buf.byteLength;
+                   shared.buf.transferToFixedLength(n);
+                 }
+                 return v;
+               }"#,
+            "0",
+        )
+        .unwrap();
+        e.register_property_script(
+            "lateObtainer",
+            "L",
+            r#"export function update(v) {
+                 engine.registerAudioBuffers(64);
+                 return v;
+               }"#,
+            "0",
+        )
+        .unwrap();
+        step(&e); // obtainer obtains, transferrer transfers, lateObtainer obtains after
+        step(&e); // detach detected here
+        assert_eq!(
+            e.breaker.borrow().slow_strikes.get("transferrer"),
+            Some(&1),
+            "transferring slot must absorb the detach strike"
+        );
+        assert!(
+            !e.breaker.borrow().slow_strikes.contains_key("lateObtainer"),
+            "innocent later obtainer must not be struck: {:?}",
+            e.breaker.borrow().slow_strikes
+        );
+        assert!(
+            !e.breaker.borrow().slow_strikes.contains_key("obtainer"),
+            "first obtainer must not be struck for a transfer it never made"
+        );
+    }
+
+    #[test]
+    fn timer_clear_iscapability_checked_by_creating_slot() {
+        // Round-34 #6: engine.clearTimeout/clearInterval accepted a raw
+        // numeric id (sequential, exposed as handle.id), so any slot
+        // could cancel any other slot's timer. Cancellation now
+        // requires the creating slot: foreign ids/handles are no-ops,
+        // the owner's own clears still work.
+        let e = engine();
+        e.register_property_script(
+            "owner",
+            "L",
+            r#"let armed = false;
+               export function update(v) {
+                 if (!armed) { armed = true; shared.h = engine.setTimeout(() => { shared.hit = true; }, 20); }
+                 return shared.hit ? 'hit' : 'no';
+               }"#,
+            "0",
+        )
+        .unwrap();
+        e.register_property_script(
+            "attacker",
+            "L",
+            r#"let tried = false;
+               export function update(v) {
+                 if (!tried && shared.h) {
+                   tried = true;
+                   try { engine.clearTimeout(shared.h.id); } catch {}
+                   try { engine.clearInterval(shared.h); } catch {}
+                   try { shared.h(); } catch {}
+                 }
+                 return v;
+               }"#,
+            "0",
+        )
+        .unwrap();
+        // Timers due on `engine.runtime`: at(1.0) arms (due 1.02) and
+        // the attacker (registered later, so running later in the same
+        // step) tries every foreign cancellation form; at(1.03) the
+        // timer fires before that frame's updates.
+        let at = |t: f32| e.step_frame(0.016, t, [0.0; 3], &Z64, &Z64).unwrap();
+        at(1.0);
+        at(1.01);
+        let out = at(1.03);
+        assert_eq!(
+            out["owner"], "hit",
+            "foreign clears must not cancel the owner's timer"
+        );
+        // The owner's own clears (raw id, handle via clearTimeout, and
+        // direct handle invocation) still cancel its timers, while a
+        // kept timer fires.
+        let e3 = engine();
+        e3.register_property_script(
+            "probe",
+            "L",
+            r#"let armed = false;
+               export function update(v) {
+                 if (!armed) {
+                   armed = true;
+                   const h1 = engine.setTimeout(() => { shared.hit1 = true; }, 20);
+                   engine.clearTimeout(h1.id);
+                   const h2 = engine.setTimeout(() => { shared.hit2 = true; }, 20);
+                   engine.clearInterval(h2);
+                   const h3 = engine.setTimeout(() => { shared.hit3 = true; }, 20);
+                   h3();
+                   const h4 = engine.setTimeout(() => { shared.hit4 = true; }, 20);
+                   shared.keep = h4;
+                 }
+                 return [shared.hit1, shared.hit2, shared.hit3, shared.hit4].map((x) => String(!!x)).join(',');
+               }"#,
+            "0",
+        )
+        .unwrap();
+        let at3 = |t: f32| e3.step_frame(0.016, t, [0.0; 3], &Z64, &Z64).unwrap();
+        at3(1.0);
+        at3(1.01);
+        let out4 = at3(1.03);
+        assert_eq!(
+            out4["probe"], "false,false,false,true",
+            "own clears cancel, the kept own timer fires"
+        );
     }
 }

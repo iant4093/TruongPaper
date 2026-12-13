@@ -522,6 +522,49 @@ pub async fn download_guest_workshop(
     .await?
 }
 
+/// Port of the zip crate's `is_windows_reserved_device_name` (its
+/// `path.rs`): mirrors Win32 device-name interception exactly — the
+/// stem is the component up to the first `.`/`:` with trailing spaces
+/// and dots trimmed (Win32 strips them, so `CON .txt`/`COM1 .dat`/
+/// `con...txt` are devices), matched case-insensitively against
+/// CON/PRN/AUX/NUL/CONIN$/CONOUT$/CLOCK$/CONFIG$ and COM/LPT with a
+/// single digit 1-9 or superscript ¹²³⁴⁵⁶⁷⁸⁹ suffix.
+fn is_windows_reserved_device_name(name: &str) -> bool {
+    let Some(stem) = name.split(['.', ':']).next() else {
+        return false;
+    };
+    if stem.len() < 3 {
+        return false;
+    }
+    let stem = stem.trim_end_matches([' ', '.']);
+    if stem.len() < 3 || stem.len() > 7 {
+        return false;
+    }
+    let stem = stem.to_ascii_uppercase();
+
+    if matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$" | "CONFIG$"
+    ) {
+        return true;
+    }
+
+    if stem.len() >= 4 && stem.is_char_boundary(3) {
+        let (prefix, rest) = stem.split_at(3);
+        if matches!(prefix, "COM" | "LPT") {
+            let mut chars = rest.chars();
+            if let Some(c) = chars.next() {
+                if chars.next().is_none() && matches!(c, '1'..='9' | '¹' | '²' | '³' | '⁴'..='⁹')
+                {
+                    return true;
+                }
+            }
+        }
+    }
+
+    false
+}
+
 fn safe_relative(path: &Path) -> bool {
     // A leading `./` (CurDir components, e.g. a project.json preview or
     // file of `./images/preview.jpg`) is dropped: it cannot escape the
@@ -548,11 +591,7 @@ fn safe_relative(path: &Path) -> bool {
             {
                 return false;
             }
-            let stem = name.split('.').next().unwrap_or("").to_ascii_uppercase();
-            !matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-                && !(stem.len() == 4
-                    && (stem.starts_with("COM") || stem.starts_with("LPT"))
-                    && stem.as_bytes()[3].is_ascii_digit())
+            !is_windows_reserved_device_name(name)
         })
         && normals > 0
 }
@@ -2117,6 +2156,51 @@ mod tests {
         assert!(!safe_relative(Path::new("../secret.jpg")));
         assert!(!safe_relative(Path::new("/etc/passwd")));
         assert!(!safe_relative(Path::new("")));
+    }
+
+    #[test]
+    fn safe_relative_rejects_windows_reserved_device_names() {
+        // Mirrors the zip crate's `is_windows_reserved_device_name`:
+        // trailing spaces/dots are trimmed from the stem before matching
+        // (Win32 strips them), CONIN$/CONOUT$ count, and superscript
+        // digits in COM¹/LPT² forms are devices too.
+        for name in [
+            "CON",
+            "con.txt",
+            "CON .txt",
+            "COM1 .dat",
+            "con...txt",
+            "CONIN$.txt",
+            "conout$.dat",
+            "COM¹.dat",
+            "LPT².jpg",
+            "COM⁹",
+            "clock$.txt",
+            "CONFIG$.txt",
+            "lpt9.bin",
+        ] {
+            assert!(
+                !safe_relative(Path::new(name)),
+                "{name} is a reserved device name"
+            );
+            assert!(
+                !safe_relative(&Path::new("dir").join(name)),
+                "nested {name} is a reserved device name"
+            );
+        }
+        for name in [
+            "contact.txt",
+            "com0.txt",
+            "lpt0.dat",
+            "cone.png",
+            "aux1.txt",
+            ".con",
+        ] {
+            assert!(
+                safe_relative(Path::new(name)),
+                "{name} is not a reserved device name"
+            );
+        }
     }
 
     #[test]

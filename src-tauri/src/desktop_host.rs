@@ -3547,15 +3547,37 @@ impl SceneState {
         false
     }
 
-    /// Load warnings plus whatever the scene runtime reports.
+    /// Load warnings plus whatever the scene runtime reports, under the same
+    /// bounds as every other diagnostics log: built through a
+    /// [`truongpaper_renderer::DiagnosticsLog`] so the combined list is
+    /// deduplicated (internal load-warning duplicates and load-vs-runtime
+    /// duplicates alike), capped at `MAX_DIAGNOSTICS` (50), and each message
+    /// truncated to 1024 chars. Cloning `load_warnings` uncapped and then
+    /// appending the runtime's (also up to 50) bypassed those bounds and
+    /// sent an unbounded payload to the UI.
     fn diagnostics(&self) -> Vec<String> {
-        let mut out = self.diag.load_warnings.clone();
-        for msg in self.runtime.diagnostics() {
-            if !out.contains(&msg) {
-                out.push(msg);
-            }
+        let mut log = truongpaper_renderer::DiagnosticsLog::default();
+        log.extend(self.diag.load_warnings.iter().cloned());
+        log.extend(self.runtime.diagnostics());
+        log.to_vec()
+    }
+
+    /// Whether [`Self::diagnostics`] would be empty, without materializing
+    /// it: the cross-monitor suppression snapshots only need emptiness, and
+    /// building the full (cloned, deduplicated) list per scene per pass —
+    /// then again in `take_diagnostics` — wasted the double clone. Peekable
+    /// sources answer without cloning (load warnings, the graph's log, the
+    /// skipped-script slots); the runtime's extra/disabled-slot notes have
+    /// no peek accessor, so only in the all-peek-empty case is the runtime
+    /// log materialized (an empty one is cheap to build).
+    fn diagnostics_is_empty(&self) -> bool {
+        if !self.diag.load_warnings.is_empty()
+            || !self.runtime.graph().diagnostics.as_slice().is_empty()
+            || !self.runtime.skipped_script_slots().is_empty()
+        {
+            return false;
         }
-        out
+        self.runtime.diagnostics().is_empty()
     }
 
     /// Whether an embedded-video pause/settings dispatch is still
@@ -5416,15 +5438,20 @@ impl Drop for PollOnDrop {
     }
 }
 
-/// Sleeps `total` in short slices, returning early on shutdown or on a
-/// platform display change. The display-change poll is the same signal the
-/// render loop consumes each iteration (`DesktopSurfaces::take_changed`):
-/// the supervisor owns the surfaces handle between runs, and a change
-/// consumed here is honored by the fresh `run_renderer` the wake leads
-/// straight into — while sleeping through a display attach for the rest of
-/// a 30 s backoff (zero-display launch) left the desktop blank long after
-/// a display appeared. Polling also drives the Windows watcher supervision
-/// inside `take_changed` during the backoff.
+/// Sleeps `total` in short slices, returning early on shutdown, on a
+/// platform display change, or on a renderer-restart request (a GPU-setting
+/// change must rebuild promptly, not wait out the rest of a ≤30 s backoff).
+/// The display-change poll is the same signal the render loop consumes each
+/// iteration (`DesktopSurfaces::take_changed`): the supervisor owns the
+/// surfaces handle between runs, and a change consumed here is honored by
+/// the fresh `run_renderer` the wake leads straight into — while sleeping
+/// through a display attach for the rest of a 30 s backoff (zero-display
+/// launch) left the desktop blank long after a display appeared. Polling
+/// also drives the Windows watcher supervision inside `take_changed` during
+/// the backoff. The restart poll consumes the flag the same way the display
+/// poll consumes its change: the fresh `run_renderer` it wakes straight
+/// into already builds on the newly chosen adapter (and discards any
+/// request still pending at its setup).
 ///
 /// Consuming the change here must also invalidate the shared monitor-list
 /// cache: the fresh `run_renderer` re-queries geometries through
@@ -5432,22 +5459,33 @@ impl Drop for PollOnDrop {
 /// pre-change list (up to a blank retry cycle past the wake) — the cache
 /// is only invalidated by the render loop's own `take_changed`, and this
 /// consume bypasses that path.
+///
+/// Returns `true` when a display change was consumed during the sleep. The
+/// caller must then announce it (compare the post-sleep geometries against
+/// its pre-sleep baseline and emit `EVENT_MONITORS_CHANGED` plus the
+/// hotplug restores on a mismatch): the fresh `run_renderer` baselines on
+/// the *new* geometries, so its own change detection sees nothing differ
+/// and never emits — the frontend/tray/accent stayed stale.
 fn sleep_unless_shutdown(
     host: &WallpaperHost,
     desktop: &mut platform::DesktopSurfaces,
     total: Duration,
-) {
+) -> bool {
     let end = Instant::now() + total;
     while !host.is_shutting_down() {
         if desktop.take_changed() {
             invalidate_live_monitors();
-            return;
+            return true;
+        }
+        if host.take_renderer_restart() {
+            return false;
         }
         let Some(left) = end.checked_duration_since(Instant::now()) else {
-            return;
+            return false;
         };
         std::thread::sleep(left.min(Duration::from_millis(100)));
     }
+    false
 }
 
 /// Supervises the renderer: setup failures, device loss and panics restart it with a 1s, 2s,
@@ -5538,7 +5576,36 @@ fn render_main(app: AppHandle, host: Arc<WallpaperHost>, settings: Arc<Mutex<App
             backoff = INITIAL_BACKOFF;
         }
         tracing::info!("retrying the desktop renderer in {backoff:?}");
-        sleep_unless_shutdown(&host, &mut desktop, backoff);
+        // Baseline for the display-change announcement below: the geometry
+        // set in effect before the sleep. Queried here (not carried over
+        // from the run that just ended, whose geometries died with it).
+        let pre_sleep_geoms = monitor_geometries(&app);
+        let display_changed = sleep_unless_shutdown(&host, &mut desktop, backoff);
+        if display_changed {
+            // The sleep consumed the platform change, so the fresh
+            // `run_renderer` baselines on the new geometries and its own
+            // detection would never emit `EVENT_MONITORS_CHANGED` (nor
+            // re-restore appeared/vanished displays): announce the change
+            // here, comparing against the pre-sleep baseline. A consumed
+            // notification that changed no geometry (a mode/work-area
+            // notice) emits nothing, mirroring the render loop's
+            // unchanged-geometry path. The sleep already invalidated the
+            // shared monitor cache, so this query is the new set.
+            let next_geoms = monitor_geometries(&app);
+            let restore_ids = hotplug_restore_ids(
+                &pre_sleep_geoms
+                    .iter()
+                    .map(|g| g.id.clone())
+                    .collect::<Vec<_>>(),
+                &next_geoms.iter().map(|g| g.id.clone()).collect::<Vec<_>>(),
+            );
+            if surface_geometry_changed(&pre_sleep_geoms, &next_geoms) || !restore_ids.is_empty() {
+                for id in &restore_ids {
+                    crate::scheduler::note_monitor_disconnected(id);
+                }
+                let _ = app.emit(EVENT_MONITORS_CHANGED, ());
+            }
+        }
         backoff = next_backoff(backoff);
     }
     tracing::info!("desktop render thread stopped");
@@ -5930,7 +5997,7 @@ fn run_renderer(
                     let running_nonempty: std::collections::HashSet<String> = monitors
                         .iter()
                         .filter_map(|m| match &m.content {
-                            Content::Scene(scene) if !scene.diagnostics().is_empty() => {
+                            Content::Scene(scene) if !scene.diagnostics_is_empty() => {
                                 scene.wallpaper_id.clone()
                             }
                             _ => None,
@@ -6604,7 +6671,7 @@ fn run_renderer(
             let Some(id) = &scene.wallpaper_id else {
                 continue;
             };
-            let nonempty = !scene.diagnostics().is_empty();
+            let nonempty = !scene.diagnostics_is_empty();
             *any_nonempty_current.entry(id.clone()).or_insert(false) |= nonempty;
         }
         for m in monitors.iter_mut() {

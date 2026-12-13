@@ -352,6 +352,20 @@ fn wav_any_fmt_zero_rate(bytes: &[u8]) -> bool {
                         if chunk_len != 40 {
                             return true;
                         }
+                        // Channel count vs channel-mask popcount:
+                        // symphonia's `fix_channel_mask` shifts by the
+                        // difference (`1 << channel_diff`, up to a
+                        // u16 channel count) — a mismatch beyond the
+                        // shift width panics in debug builds (and wraps
+                        // bogusly in release). Any mismatch is refused
+                        // pre-probe instead of reaching that shift.
+                        let channels = bytes.get(pos + 8 + 2..pos + 8 + 4).map(le16);
+                        let mask = bytes.get(pos + 8 + 20..pos + 8 + 24).map(le32);
+                        if let (Some(ch), Some(mask)) = (channels, mask) {
+                            if mask.count_ones() != u32::from(ch) {
+                                return true;
+                            }
+                        }
                     }
                     // A-law / µ-law: symphonia requires declared length
                     // exactly 18, reads the extra_size field, then skips
@@ -1448,7 +1462,11 @@ fn ogg_next_valid_page_budgeted(
             *pos = cand + 1;
             continue;
         }
-        let stored = u32::from_be_bytes([
+        // Ogg page CRCs are stored LITTLE-endian (the whole Ogg header
+        // is LE, like the serial below): reading them big-endian made
+        // every real page fail CRC, silently disabling all pre-probe
+        // Ogg gates built on this walk.
+        let stored = u32::from_le_bytes([
             bytes[cand + 22],
             bytes[cand + 23],
             bytes[cand + 24],
@@ -2559,10 +2577,14 @@ fn vorbis_setup_tail_dangerous(
         return false;
     };
     let residue_count = count;
+    // Residue types by index, for the type-2/submap channel-set
+    // cross-check in the mappings walk below.
+    let mut residue_types: Vec<u32> = Vec::new();
     for _ in 0..count {
         let Some(residue_type) = br.read_bits(16) else {
             return false;
         };
+        residue_types.push(residue_type);
         if residue_type > 2 {
             return false;
         }
@@ -2680,16 +2702,19 @@ fn vorbis_setup_tail_dangerous(
         if reserved != 0 {
             return false;
         }
+        let mut mux_by_channel = vec![0u32; audio_channels as usize];
         if num_submaps > 1 {
-            for _ in 0..audio_channels {
+            for mux_slot in mux_by_channel.iter_mut() {
                 let Some(mux) = br.read_bits(4) else {
                     return false;
                 };
                 if mux >= num_submaps {
                     return true;
                 }
+                *mux_slot = mux;
             }
         }
+        let mut submap_residues: Vec<u32> = Vec::new();
         for _ in 0..num_submaps {
             if br.skip_bits(8).is_none() {
                 return false;
@@ -2705,6 +2730,32 @@ fn vorbis_setup_tail_dangerous(
             };
             if residue >= residue_count {
                 return true;
+            }
+            submap_residues.push(residue);
+        }
+        // Residue-type-2 vs submap channel-set cross-check: symphonia
+        // deinterleaves a type-2 residue's single interleaved buffer
+        // back into channels with a special two-channel fast path —
+        // for a set {a, b} it splits the channel slice at `a` and then
+        // at `b` and takes element 0 of each piece, which lands on the
+        // WRONG channel unless a == 0, and panics (split/index out of
+        // bounds) when a + b >= n_channels. Any other set size takes
+        // the generic branch, which indexes channels directly and is
+        // safe for every set. So a type-2 submap with exactly two
+        // channels {a, b} where a > 0 or a + b >= n_channels is refused
+        // here; sets of any other size (including 0/1) are fine, and
+        // {0, b} deinterleaves correctly for every b < n.
+        for (submap_idx, &residue_idx) in submap_residues.iter().enumerate() {
+            if residue_types.get(residue_idx as usize).copied() == Some(2) {
+                let set: Vec<u32> = mux_by_channel
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, m)| **m == submap_idx as u32)
+                    .map(|(ch, _)| ch as u32)
+                    .collect();
+                if set.len() == 2 && (set[0] > 0 || set[0] + set[1] >= audio_channels) {
+                    return true;
+                }
             }
         }
     }
@@ -5134,7 +5185,7 @@ mod tests {
             page.push(body.len() as u8);
             page.extend_from_slice(&body);
             let crc = ogg_page_crc(&page, 0, page.len());
-            page[22..26].copy_from_slice(&crc.to_be_bytes());
+            page[22..26].copy_from_slice(&crc.to_le_bytes());
             page.resize(total_len, 0);
             page
         }
@@ -5283,8 +5334,10 @@ mod tests {
         // unreachable!() on the PCM subtype path: refused pre-probe.
         let ext_zero = fmt_core(0xFFFE, 0, 40);
         assert!(declared_zero_sample_rate(&wav_with_fmt(&ext_zero)));
-        // Extensible at the consumed 40 bytes with nonzero bits is fine.
-        let ext_ok = fmt_core(0xFFFE, 16, 40);
+        // Extensible at the consumed 40 bytes with nonzero bits is fine
+        // (channel mask popcount matching the 1 declared channel).
+        let mut ext_ok = fmt_core(0xFFFE, 16, 40);
+        ext_ok[20..24].copy_from_slice(&1u32.to_le_bytes());
         assert!(!declared_zero_sample_rate(&wav_with_fmt(&ext_ok)));
         // Extensible declared longer than its consumed 40 desyncs too.
         let ext_long = fmt_core(0xFFFE, 16, 44);
@@ -5413,7 +5466,7 @@ mod tests {
             p.extend_from_slice(&segs);
             p.extend_from_slice(payload);
             let crc = ogg_page_crc(&p, 0, p.len());
-            p[22..26].copy_from_slice(&crc.to_be_bytes());
+            p[22..26].copy_from_slice(&crc.to_le_bytes());
             p
         }
         fn setup_packet(dimensions: u16, entries: u32) -> Vec<u8> {
@@ -5525,7 +5578,7 @@ mod tests {
             p.extend_from_slice(&segs);
             p.extend_from_slice(payload);
             let crc = ogg_page_crc(&p, 0, p.len());
-            p[22..26].copy_from_slice(&crc.to_be_bytes());
+            p[22..26].copy_from_slice(&crc.to_le_bytes());
             p
         }
         fn ident_packet(channels: u8, bs1_exp: u8) -> Vec<u8> {
@@ -5763,6 +5816,208 @@ mod tests {
     }
 
     #[test]
+    fn vorbis_type2_residue_submap_channel_sets_cross_checked() {
+        struct BitWriter {
+            bytes: Vec<u8>,
+            pos: usize,
+        }
+        impl BitWriter {
+            fn write(&mut self, value: u32, n: u32) {
+                for i in 0..n {
+                    // Zero writes wider than 32 bits (the 72-bit
+                    // residue begin/end/partition fields) are all-zero.
+                    let bit = if i >= 32 { 0 } else { ((value >> i) & 1) as u8 };
+                    let idx = self.pos / 8;
+                    if idx == self.bytes.len() {
+                        self.bytes.push(0);
+                    }
+                    self.bytes[idx] |= bit << (self.pos % 8);
+                    self.pos += 1;
+                }
+            }
+        }
+        fn ogg_page(payload: &[u8]) -> Vec<u8> {
+            let mut p = b"OggS".to_vec();
+            p.push(0);
+            p.push(2);
+            p.extend_from_slice(&0i64.to_le_bytes());
+            p.extend_from_slice(&1234u32.to_le_bytes());
+            p.extend_from_slice(&0u32.to_le_bytes());
+            p.extend_from_slice(&0u32.to_le_bytes());
+            let mut segs = Vec::new();
+            let mut rem = payload.len();
+            while rem >= 255 {
+                segs.push(255u8);
+                rem -= 255;
+            }
+            segs.push(rem as u8);
+            p.push(segs.len() as u8);
+            p.extend_from_slice(&segs);
+            p.extend_from_slice(payload);
+            let crc = ogg_page_crc(&p, 0, p.len());
+            p[22..26].copy_from_slice(&crc.to_le_bytes());
+            p
+        }
+        fn ident_packet(channels: u8) -> Vec<u8> {
+            let mut pkt = b"\x01vorbis".to_vec();
+            pkt.extend_from_slice(&0u32.to_le_bytes());
+            pkt.push(channels);
+            pkt.extend_from_slice(&44100u32.to_le_bytes());
+            pkt.extend_from_slice(&[0u8; 12]);
+            pkt.push((8 << 4) | 6);
+            pkt
+        }
+        // channels + residue types + submaps (residue index per submap)
+        // + mux per channel (only read when submaps > 1).
+        fn stream(
+            channels: u8,
+            residue_types: &[u32],
+            submap_residues: &[u32],
+            mux: &[u32],
+        ) -> Vec<u8> {
+            let mut bw = BitWriter {
+                bytes: Vec::new(),
+                pos: 0,
+            };
+            bw.write(0, 8); // one codebook
+            bw.write(0x564342, 24);
+            bw.write(2, 16);
+            bw.write(4, 24);
+            bw.write(0, 1);
+            bw.write(0, 1);
+            for _ in 0..4 {
+                bw.write(0, 5);
+            }
+            bw.write(0, 4); // lookup 0
+            bw.write(0, 6); // time transforms: 1
+            bw.write(0, 16);
+            bw.write(0, 6); // floors: 1 (floor 0)
+            bw.write(0, 16);
+            bw.write(0, 8 + 16 + 16 + 6 + 8);
+            bw.write(0, 4);
+            bw.write(0, 8);
+            bw.write((residue_types.len() - 1) as u32, 6);
+            for &rt in residue_types {
+                bw.write(rt, 16);
+                bw.write(0, 24 + 24 + 24);
+                bw.write(0, 6);
+                bw.write(0, 8);
+                bw.write(0, 3);
+                bw.write(0, 1);
+            }
+            bw.write(0, 6); // mappings: 1
+            bw.write(0, 16);
+            bw.write(u32::from(submap_residues.len() > 1), 1);
+            if submap_residues.len() > 1 {
+                bw.write((submap_residues.len() - 1) as u32, 4);
+            }
+            bw.write(0, 1); // no couplings
+            bw.write(0, 2); // reserved
+            if submap_residues.len() > 1 {
+                for &m in mux {
+                    bw.write(m, 4);
+                }
+            }
+            for &residue in submap_residues {
+                bw.write(0, 8);
+                bw.write(0, 8); // floor 0
+                bw.write(residue, 8);
+            }
+            bw.write(0, 6); // modes: 1
+            bw.write(0, 1);
+            bw.write(0, 16);
+            bw.write(0, 16);
+            bw.write(0, 8);
+            bw.write(1, 1);
+            let mut pkt = b"\x05vorbis".to_vec();
+            pkt.extend_from_slice(&bw.bytes);
+            let mut clean = ogg_page(&ident_packet(channels));
+            clean.extend_from_slice(&ogg_page(&pkt));
+            clean
+        }
+        let dangerous = |s: &[u8]| vorbis_setup_codebooks_dangerous(s, MAX_DECODED_SOUND_BYTES);
+        // Single submap type-2 over all channels: generic/count-2-from-0
+        // paths both deinterleave correctly.
+        assert!(
+            !dangerous(&stream(4, &[2], &[0], &[])),
+            "4ch 1-submap type2"
+        );
+        assert!(!dangerous(&stream(2, &[2], &[0], &[])), "2ch 0,1 type2");
+        assert!(!dangerous(&stream(1, &[2], &[0], &[])), "1ch type2");
+        // Type-2 submap set 0,1 (mux [1,1,0], submap1 is type2): fine.
+        assert!(
+            !dangerous(&stream(3, &[2, 0], &[1, 0], &[1, 1, 0])),
+            "type2 set 0,1 of 3"
+        );
+        // Type-2 submap set 0,2 of 4: split at 0 then 2 lands exactly
+        // on channels 0 and 2 — symphonia handles it.
+        assert!(
+            !dangerous(&stream(4, &[2, 0], &[0, 1], &[0, 1, 0, 1])),
+            "type2 set 0,2 of 4"
+        );
+        // Type-2 submap set 1,2 of 3: a>0 mis-deinterleaves and
+        // a+b>=n panics the split/index in symphonia.
+        assert!(
+            dangerous(&stream(3, &[2, 0], &[1, 0], &[0, 1, 1])),
+            "type2 set 1,2 of 3"
+        );
+        // Type-2 submap set 1,3 of 4: a>0 (wrong channel) and a+b>=n.
+        assert!(
+            dangerous(&stream(4, &[2, 0], &[1, 0], &[0, 1, 0, 1])),
+            "type2 set 1,3 of 4"
+        );
+        // Non-type2 residue with the same 1,2 set: per-channel reads,
+        // no deinterleave — safe.
+        assert!(
+            !dangerous(&stream(3, &[0], &[0, 0], &[0, 1, 1])),
+            "type0-only set 1,2 of 3"
+        );
+    }
+
+    #[test]
+    fn wav_extensible_channel_mask_popcount_must_match() {
+        fn wav_extensible(channels: u16, mask: u32) -> Vec<u8> {
+            let mut f = vec![0u8; 40];
+            f[0..2].copy_from_slice(&0xFFFEu16.to_le_bytes());
+            f[2..4].copy_from_slice(&channels.to_le_bytes());
+            f[4..8].copy_from_slice(&8000u32.to_le_bytes());
+            f[8..12].copy_from_slice(&32000u32.to_le_bytes());
+            f[12..14].copy_from_slice(&(channels * 2).to_le_bytes());
+            f[14..16].copy_from_slice(&16u16.to_le_bytes());
+            f[16..18].copy_from_slice(&22u16.to_le_bytes()); // cbSize
+            f[18..20].copy_from_slice(&16u16.to_le_bytes()); // valid bits
+            f[20..24].copy_from_slice(&mask.to_le_bytes());
+            // PCM sub-format GUID.
+            f[24..40].copy_from_slice(&[
+                0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38,
+                0x9b, 0x71,
+            ]);
+            let mut b = b"RIFF".to_vec();
+            b.extend_from_slice(&((4 + 8 + f.len() + 8) as u32).to_le_bytes());
+            b.extend_from_slice(b"WAVEfmt ");
+            b.extend_from_slice(&(f.len() as u32).to_le_bytes());
+            b.extend_from_slice(&f);
+            b.extend_from_slice(b"data");
+            b.extend_from_slice(&0u32.to_le_bytes());
+            b
+        }
+        assert!(
+            declared_zero_sample_rate(&wav_extensible(2, 0b01)),
+            "popcount 1 != 2"
+        );
+        assert!(
+            declared_zero_sample_rate(&wav_extensible(2, 0)),
+            "popcount 0 != 2"
+        );
+        assert!(
+            declared_zero_sample_rate(&wav_extensible(40, 0xFFFF_FFFF)),
+            "popcount 32 != 40 (fix_channel_mask shift-overflow shape)"
+        );
+        assert!(!declared_zero_sample_rate(&wav_extensible(2, 0b11)));
+        assert!(!declared_zero_sample_rate(&wav_extensible(1, 0b1)));
+    }
+
+    #[test]
     fn mp4_headers_are_not_a_probe_format() {
         // No ISO-MP4 reader is registered under the enabled symphonia
         // features, so mvhd box contents (well- or malformed) never
@@ -5949,7 +6204,7 @@ mod tests {
             p.extend_from_slice(&segs);
             p.extend_from_slice(payload);
             let crc = ogg_page_crc(&p, 0, p.len());
-            p[22..26].copy_from_slice(&crc.to_be_bytes());
+            p[22..26].copy_from_slice(&crc.to_le_bytes());
             p
         }
         fn vorbis_id(rate: u32) -> Vec<u8> {

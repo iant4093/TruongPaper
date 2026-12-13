@@ -200,6 +200,12 @@ describe('PresetBar', () => {
     // this mid-flight baseline.
     expect((screen.getByLabelText('Preset name') as HTMLInputElement).disabled).toBe(true);
     await choose(/Bravo/);
+    // Round-34: BETWEEN the chooses the combo shows Bravo as the current
+    // selection (selected-not-applied: A's apply is still gated, so Bravo
+    // has not reached the backend yet) — without this pin a combo stuck
+    // on Alpha until the final rollback would pass the settled asserts.
+    await waitFor(() => expect(combo().textContent).toContain('Preset: Bravo'));
+    expect(applied).toEqual(['pA']);
     await choose(/Charlie/);
     // Let the chain drain: A completes (last actually applied = A), B's task
     // sees its seq superseded by C and is SKIPPED without applying, then C

@@ -133,16 +133,47 @@ it('modal-close NOT-STEAL twin: focusing a real control during the dialog exit m
   }
   await act(async () => { releaseInspect(item); });
   expect(await screen.findByRole('dialog', { name: 'Workshop Preview' })).toBeTruthy();
-  await act(async () => { useAppStore.getState().closeWorkshopPreview(); });
-  // Intermediate: the dialog is still exiting (present in the DOM) when
-  // the user moves focus to a real control. The tile must NOT be focused
-  // at this point — an unguarded/immediate restore would put it there
-  // while the dialog still exists.
-  expect(screen.queryByRole('dialog', { name: 'Workshop Preview' })).not.toBeNull();
-  const tileDuringExit = screen.getByRole('button', { name: 'Preview Test mountain' });
-  await act(async () => { searchInput.focus(); });
-  expect(document.activeElement).toBe(searchInput);
-  expect(document.activeElement).not.toBe(tileDuringExit);
+  // Round-34: FREEZE the frame clock BEFORE the async act close — the
+  // async act flushes frames, so without the stub the framer exit could
+  // complete (dialog unmounting) before the search-box focus below,
+  // racing the intermediate asserts and re-opening the not-steal window
+  // this twin exists to pin. Drain one real frame first (the inspect
+  // settle rAF queued on the real clock fires harmlessly while the
+  // preview is open), then stub, close, and focus inside the freeze.
+  await act(async () => { await new Promise<void>((resolve) => { requestAnimationFrame(() => resolve()); }); });
+  expect(await screen.findByRole('dialog', { name: 'Workshop Preview' })).toBeTruthy();
+  const rafQueue = new Map<number, FrameRequestCallback>();
+  let rafSeq = 0;
+  const origRaf = window.requestAnimationFrame;
+  const origCancelRaf = window.cancelAnimationFrame;
+  window.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+    const id = ++rafSeq;
+    rafQueue.set(id, cb);
+    return id;
+  }) as typeof window.requestAnimationFrame;
+  window.cancelAnimationFrame = ((id: number) => { rafQueue.delete(id); }) as typeof window.cancelAnimationFrame;
+  try {
+    await act(async () => { useAppStore.getState().closeWorkshopPreview(); });
+    // Intermediate (frozen clock, deterministic): the dialog is still
+    // exiting (present in the DOM) when the user moves focus to a real
+    // control. The tile must NOT be focused at this point — an
+    // unguarded/immediate restore would put it there while the dialog
+    // still exists.
+    expect(screen.queryByRole('dialog', { name: 'Workshop Preview' })).not.toBeNull();
+    const tileDuringExit = screen.getByRole('button', { name: 'Preview Test mountain' });
+    await act(async () => { searchInput.focus(); });
+    expect(document.activeElement).toBe(searchInput);
+    expect(document.activeElement).not.toBe(tileDuringExit);
+  } finally {
+    // Restore the real clock AND flush stub-queued callbacks through
+    // it — otherwise the exit/retry continuations never run and the
+    // post-dialog asserts below would pass vacuously.
+    const stranded = [...rafQueue.values()];
+    rafQueue.clear();
+    window.requestAnimationFrame = origRaf;
+    window.cancelAnimationFrame = origCancelRaf;
+    for (const cb of stranded) origRaf(cb);
+  }
   // After the exit completes (dialog gone), the tile restore retry must
   // still NOT fire: focus sits on a real control, not <body>.
   await vi.waitFor(() => expect(screen.queryByRole('dialog', { name: 'Workshop Preview' })).toBeNull(), { timeout: 5000 });

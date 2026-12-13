@@ -111,17 +111,24 @@ pub(crate) fn scene_content_revision(roots: &[PathBuf]) -> std::io::Result<u64> 
             }
         }};
     }
-    // Each root is walked COMPLETELY (depth-first, on its own stack) before
-    // the next root starts, in caller order: the first root (the install
-    // dir) claims the entry-cap budget with its whole tree before later
-    // roots (core assets) are visited. A single FIFO queue seeded with both
-    // roots interleaved them by depth — core's depth-1 entries queued ahead
-    // of the install dir's depth-2 entries and claimed the cap, so edits in
+    // Each root is walked COMPLETELY (on its own queue) before the next
+    // root starts, in caller order: the first root (the install dir) claims
+    // the entry-cap budget with its whole tree before later roots (core
+    // assets) are visited. A single FIFO queue seeded with both roots
+    // interleaved them by depth — core's depth-1 entries queued ahead of
+    // the install dir's depth-2 entries and claimed the cap, so edits in
     // install subdirectories went unhashed; a single LIFO stack seeded
     // `[install, core]` popped core first, with the same effect past the cap.
+    // Within a root the queue is level-order (breadth-first): depth-1
+    // entries (`scene.json` itself) are popped and hashed before any deep
+    // subtree is explored, so a large sibling subtree cannot claim the
+    // whole 8192-entry cap while shallow root files still sit unvisited at
+    // the bottom of a depth-first (LIFO) stack — past the cap their edits
+    // would never be hashed and stayed invisible.
     'walk: for root in roots {
-        let mut pending: Vec<(PathBuf, u32)> = vec![(root.clone(), 0)];
-        while let Some((path, depth)) = pending.pop() {
+        let mut pending: std::collections::VecDeque<(PathBuf, u32)> =
+            [(root.clone(), 0)].into_iter().collect();
+        while let Some((path, depth)) = pending.pop_front() {
             visited += 1;
             if visited > REVISION_MAX_ENTRIES {
                 capped = true;
@@ -129,7 +136,18 @@ pub(crate) fn scene_content_revision(roots: &[PathBuf]) -> std::io::Result<u64> 
             }
             let link_metadata = match std::fs::symlink_metadata(&path) {
                 Ok(metadata) => metadata,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    // A missing *root* aborts the revision like every other
+                    // root-level stat failure below: the caller cannot apply
+                    // a scene whose install/core root does not exist, and
+                    // continuing would return a hash over the surviving
+                    // roots (or an empty walk) that activates an unloadable
+                    // scene. A vanished/broken non-root entry is skipped.
+                    if depth == 0 {
+                        return Err(err);
+                    }
+                    continue;
+                }
                 Err(err) => {
                     // A root-level failure aborts the revision (the caller cannot
                     // apply against a root it cannot even stat). A non-root entry
@@ -246,7 +264,7 @@ pub(crate) fn scene_content_revision(roots: &[PathBuf]) -> std::io::Result<u64> 
                             capped = true;
                             break;
                         }
-                        pending.push((entry.path(), depth + 1));
+                        pending.push_back((entry.path(), depth + 1));
                     }
                 }
             } else {
@@ -542,6 +560,18 @@ fn uniforms_equal(a: &CompositorUniforms, b: &CompositorUniforms) -> bool {
 struct ClobberedSpanSource {
     previous: Option<SpanSourceSnapshot>,
     written: SpanSourceSnapshot,
+    /// Uniforms the paired routed `set_source` installed for this entry's
+    /// target. `written` must keep describing what the span-source entry
+    /// currently shows (the restore guard compares it wholesale), so a live
+    /// uniforms/adjustments update for the still-landed old wallpaper —
+    /// which overwrites the source entry's uniforms in place — rewrites
+    /// `written` to those live uniforms. The paired uniforms are excluded
+    /// from that wholesale rewrite and preserved here instead: landing and
+    /// materialization consult them (see `landing_snapshot`), so the
+    /// incoming runtime never lands routed under the old wallpaper's
+    /// uniforms/zoom. `None` when no paired `set_source` uniforms were
+    /// recorded (a transition-only entry, or a hand-built test entry).
+    paired_uniforms: Option<CompositorUniforms>,
     /// The paired per-display runtime already landed (its restore was deferred
     /// behind a later routed write). Only landed entries cascade-restore when a
     /// later restore exposes them again; a still-pending entry stays standing.
@@ -553,6 +583,32 @@ struct ClobberedSpanSource {
     /// stale entries can carry identical snapshots, so equality-based head tests
     /// exclude the true head or pick a stale one.
     seq: u64,
+}
+
+impl ClobberedSpanSource {
+    /// The snapshot landing/materialization must install for this entry's
+    /// target: `written` with the preserved paired `set_source` uniforms
+    /// substituted (see `paired_uniforms`). Only the uniforms differ from
+    /// `written`; every live-field refresh `written` took (descriptor,
+    /// transition, adjustments) stays.
+    fn landing_snapshot(&self) -> SpanSourceSnapshot {
+        let mut snapshot = self.written.clone();
+        if let Some(uniforms) = self.paired_uniforms {
+            snapshot.uniforms = uniforms;
+        }
+        snapshot
+    }
+
+    /// Mirrors a fit/transition-globals refresh of `written` into the
+    /// preserved paired uniforms, so a pending landing reinstalls the new
+    /// globals instead of the paired write's original fit.
+    fn set_paired_fit(&mut self, from_fit_mode: u32, to_fit_mode: u32, transition_mode: u32) {
+        if let Some(uniforms) = &mut self.paired_uniforms {
+            uniforms.from_fit_mode = from_fit_mode;
+            uniforms.to_fit_mode = to_fit_mode;
+            uniforms.transition_mode = transition_mode;
+        }
+    }
 }
 
 /// Restores one clobbered entry into `monitors`, but only while the span source still shows
@@ -589,13 +645,17 @@ fn restore_clobbered_entry(
         // also wipe policy / pause / volume / adjustments set on it since (live
         // mutators create or update the entry independently of the routed write).
         // Only the fields a routed write installs revert; everything else stays.
+        // `transition_secs` is not one of them (a routed `set_source` never
+        // installs it), so — like the `Some` branch preserving its snapshot's
+        // value — the entry's current transition stays: resetting it to the
+        // default discarded a direct `set_transition_secs` on this entry-less
+        // span source.
         None => {
             let defaults = MonitorRuntime::default();
             rt.source = defaults.source;
             rt.wallpaper_id = defaults.wallpaper_id;
             rt.runtime_wallpaper_id = defaults.runtime_wallpaper_id;
             rt.uniforms = defaults.uniforms;
-            rt.transition_secs = defaults.transition_secs;
             true
         }
     }
@@ -930,7 +990,17 @@ impl WallpaperHost {
         }
         // Carry-forward seeds, captured before the drain mutates any entry: the
         // written fields each pending paired write installed, in insertion order.
-        let mut carry: Vec<(String, String, u64, SpanSourceSnapshot)> = pending
+        // The seed is the landing snapshot (paired `set_source` uniforms
+        // substituted), so a live update that overwrote the old source's
+        // uniforms for the still-landed wallpaper does not carry those live
+        // uniforms onto the new source instead of the pending write's.
+        let mut carry: Vec<(
+            String,
+            String,
+            u64,
+            SpanSourceSnapshot,
+            Option<CompositorUniforms>,
+        )> = pending
             .iter()
             .filter(|(_, entry)| !entry.landed)
             .map(|((source_id, target_id), entry)| {
@@ -938,7 +1008,8 @@ impl WallpaperHost {
                     source_id.clone(),
                     target_id.clone(),
                     entry.seq,
-                    entry.written.clone(),
+                    entry.landing_snapshot(),
+                    entry.paired_uniforms,
                 )
             })
             .collect();
@@ -953,8 +1024,9 @@ impl WallpaperHost {
             let Some(entry) = pending.remove(&key) else {
                 break;
             };
+            let landing = entry.landing_snapshot();
             restored |=
-                Self::materialize_written(monitors, global_paused, connected, &key, &entry.written);
+                Self::materialize_written(monitors, global_paused, connected, &key, &landing);
             restored |= restore_clobbered_entry(monitors, &key.0, entry);
         }
         // Entries the chain unwind never matched (a direct apply landed on
@@ -964,8 +1036,9 @@ impl WallpaperHost {
             pending.into_iter().collect();
         pending.sort_by(|a, b| a.1.seq.cmp(&b.1.seq).then_with(|| a.0.cmp(&b.0)));
         for (key, entry) in &pending {
+            let landing = entry.landing_snapshot();
             restored |=
-                Self::materialize_written(monitors, global_paused, connected, key, &entry.written);
+                Self::materialize_written(monitors, global_paused, connected, key, &landing);
         }
         // Carry still-pending paired writes forward onto the new span source
         // (see the doc comment): re-route each written snapshot as a fresh
@@ -975,7 +1048,7 @@ impl WallpaperHost {
         // landed yet, so without this the drain dropped the only record of
         // its fields and it landed under the new source's previous ones.
         if let Some(new_source) = new_source {
-            for (old_source, target_id, seq, written) in &carry {
+            for (old_source, target_id, seq, written, paired_uniforms) in &carry {
                 if target_id == new_source || old_source == new_source {
                     continue;
                 }
@@ -1019,6 +1092,7 @@ impl WallpaperHost {
                         entry.insert(ClobberedSpanSource {
                             previous,
                             written: new_written,
+                            paired_uniforms: *paired_uniforms,
                             landed: false,
                             seq: *seq,
                         });
@@ -1028,6 +1102,7 @@ impl WallpaperHost {
                         // the first carry's `previous` (the new source's
                         // original fields), refresh to the latest write.
                         entry.get_mut().written = new_written;
+                        entry.get_mut().paired_uniforms = *paired_uniforms;
                         entry.get_mut().seq = *seq;
                         entry.get_mut().landed = false;
                     }
@@ -1358,6 +1433,16 @@ impl WallpaperHost {
                 .expect("matching is non-empty")
                 .clone();
             if let Some(entry) = stash.get_mut(&standing) {
+                // `written` takes the live post-mutation snapshot wholesale
+                // so the restore guard still recognises the source — but
+                // only the *live* fields merge: a pending paired routed
+                // write's `set_source` uniforms are excluded from this
+                // rewrite (they stay in `entry.paired_uniforms`, consulted
+                // at landing/materialization via `landing_snapshot`).
+                // Wholesale-everything here landed the incoming runtime
+                // routed under the still-live old wallpaper's uniforms/zoom
+                // whenever a live update intervened between the paired
+                // `set_source` and its landing.
                 entry.written = post.clone();
             }
         }
@@ -1430,6 +1515,14 @@ impl WallpaperHost {
                     entry.written.uniforms.transition_mode = own_mode;
                     if update_adjustments {
                         entry.written.adjustments = post.adjustments;
+                    }
+                    // This snapshot *is* the updated wallpaper's (not a
+                    // pending paired write for a different one): its
+                    // preserved paired uniforms — a same-wallpaper re-apply's
+                    // — take the update too, or the landing would reinstall
+                    // the pre-update uniforms from them.
+                    if entry.paired_uniforms.is_some() {
+                        entry.paired_uniforms = Some(entry.written.uniforms);
                     }
                 }
                 if let Some(previous) = &mut entry.previous {
@@ -1620,6 +1713,7 @@ impl WallpaperHost {
                 entry.written.uniforms.to_fit_mode = to_fit;
                 entry.written.uniforms.transition_mode = transition;
                 entry.written.adjustments.fit_mode = fit_mode;
+                entry.set_paired_fit(from_fit, to_fit, transition);
             }
             if let Some(previous) = &mut entry.previous {
                 if previous_qualifies {
@@ -1663,6 +1757,7 @@ impl WallpaperHost {
                 entry.written.uniforms.to_fit_mode = to_fit;
                 entry.written.uniforms.transition_mode = transition;
                 entry.written.adjustments.fit_mode = fit_mode;
+                entry.set_paired_fit(from_fit, to_fit, transition);
             }
         }
     }
@@ -1869,7 +1964,7 @@ impl WallpaperHost {
                         let mut own: Vec<((String, String), SpanSourceSnapshot)> = stash
                             .iter()
                             .filter(|((_, target), _)| target == monitor_id)
-                            .map(|(key, entry)| (key.clone(), entry.written.clone()))
+                            .map(|(key, entry)| (key.clone(), entry.landing_snapshot()))
                             .collect();
                         own.sort_by(|a, b| {
                             stash[&a.0]
@@ -1902,7 +1997,8 @@ impl WallpaperHost {
                 // span-toggle drain), or the target's own entry keeps its
                 // pre-apply source/wallpaper/uniforms/transition under the
                 // runtime installed below.
-                Self::materialize_written(&mut monitors, global, &connected, &key, &entry.written);
+                let landing = entry.landing_snapshot();
+                Self::materialize_written(&mut monitors, global, &connected, &key, &landing);
                 if restore_clobbered_entry(&mut monitors, &key.0, entry)
                     && !restored_sources.contains(&key.0)
                 {
@@ -1924,7 +2020,8 @@ impl WallpaperHost {
                 let Some(entry) = stash.remove(&key) else {
                     break;
                 };
-                Self::materialize_written(&mut monitors, global, &connected, &key, &entry.written);
+                let landing = entry.landing_snapshot();
+                Self::materialize_written(&mut monitors, global, &connected, &key, &landing);
                 restore_clobbered_entry(&mut monitors, &key.0, entry);
             }
             // Entries dropped by the retain below are discarded too:
@@ -1938,13 +2035,8 @@ impl WallpaperHost {
             dropped.sort_by(|a, b| stash[a].seq.cmp(&stash[b].seq).then_with(|| a.cmp(b)));
             for key in &dropped {
                 if let Some(entry) = stash.get(key) {
-                    Self::materialize_written(
-                        &mut monitors,
-                        global,
-                        &connected,
-                        key,
-                        &entry.written,
-                    );
+                    let landing = entry.landing_snapshot();
+                    Self::materialize_written(&mut monitors, global, &connected, key, &landing);
                 }
             }
             stash.retain(|(source_id, _), _| source_id != monitor_id);
@@ -1966,8 +2058,20 @@ impl WallpaperHost {
                 let standing = monitors
                     .get(&routed)
                     .is_some_and(|rt| entry.written.matches(rt));
-                if !standing {
-                    paired_fields = Some(entry.written.clone());
+                // Standing can still hide a divergence: a live update for
+                // the still-landed old wallpaper rewrote both the source
+                // entry's uniforms and this entry's `written` to the live
+                // uniforms, so the guard matches again — but the paired
+                // `set_source` uniforms preserved in the entry differ.
+                // Reinstall those instead of landing under the old
+                // wallpaper's uniforms/zoom.
+                let paired_diverged = entry.paired_uniforms.is_some_and(|uniforms| {
+                    monitors
+                        .get(&routed)
+                        .is_some_and(|rt| !uniforms_equal(&uniforms, &rt.uniforms))
+                });
+                if !standing || paired_diverged {
+                    paired_fields = Some(entry.landing_snapshot());
                 }
             } else if let Some(target_rt) = monitors.get(monitor_id) {
                 // No stash entry for this pairing: the span source changed between
@@ -2192,13 +2296,8 @@ impl WallpaperHost {
                     let Some(entry) = stash.remove(&key) else {
                         break;
                     };
-                    Self::materialize_written(
-                        &mut monitors,
-                        global,
-                        connected,
-                        &key,
-                        &entry.written,
-                    );
+                    let landing = entry.landing_snapshot();
+                    Self::materialize_written(&mut monitors, global, connected, &key, &landing);
                     restore_clobbered_entry(&mut monitors, &key.0, entry);
                 }
                 for (key, mut entry) in drained {
@@ -2238,13 +2337,8 @@ impl WallpaperHost {
             orphaned.sort_by(|a, b| stash[a].seq.cmp(&stash[b].seq).then_with(|| a.cmp(b)));
             for key in &orphaned {
                 if let Some(entry) = stash.get(key) {
-                    Self::materialize_written(
-                        &mut monitors,
-                        global,
-                        connected,
-                        key,
-                        &entry.written,
-                    );
+                    let landing = entry.landing_snapshot();
+                    Self::materialize_written(&mut monitors, global, connected, key, &landing);
                 }
             }
             monitors.retain(|id, _| connected.contains(id));
@@ -2757,6 +2851,9 @@ impl WallpaperHost {
                     entry.insert(ClobberedSpanSource {
                         previous,
                         written,
+                        // The uniforms this routed write installed, preserved
+                        // for the landing (see `paired_uniforms`).
+                        paired_uniforms: Some(uniforms),
                         landed: false,
                         seq: self.next_clobber_seq.fetch_add(1, Ordering::AcqRel) + 1,
                     });
@@ -2794,6 +2891,7 @@ impl WallpaperHost {
                     if identical && !entry.get().landed {
                         // written is identical; keep seq/landed as they were.
                         entry.get_mut().written = written;
+                        entry.get_mut().paired_uniforms = Some(uniforms);
                     } else {
                         // ANY field rewrite (identical or not) is a new
                         // pending routed write: an earlier landing no
@@ -2803,6 +2901,9 @@ impl WallpaperHost {
                         // predecessor.
                         entry.get_mut().landed = false;
                         entry.get_mut().written = written;
+                        // A fresh routed write supersedes the earlier paired
+                        // uniforms with this write's (`uniforms`).
+                        entry.get_mut().paired_uniforms = Some(uniforms);
                         entry.get_mut().seq =
                             self.next_clobber_seq.fetch_add(1, Ordering::AcqRel) + 1;
                     }
@@ -2825,7 +2926,7 @@ impl WallpaperHost {
             let mut superseded: Vec<((String, String), SpanSourceSnapshot)> = stash
                 .iter()
                 .filter(|((source_id, _), _)| source_id == monitor_id)
-                .map(|(key, entry)| (key.clone(), entry.written.clone()))
+                .map(|(key, entry)| (key.clone(), entry.landing_snapshot()))
                 .collect();
             superseded.sort_by(|(a_key, _), (b_key, _)| {
                 stash[a_key]
@@ -3078,6 +3179,7 @@ impl WallpaperHost {
             entry.written.uniforms.to_fit_mode = to_fit;
             entry.written.uniforms.transition_mode = transition_mode;
             entry.written.adjustments.fit_mode = fit;
+            entry.set_paired_fit(from_fit, to_fit, transition_mode);
             if let Some(previous) = &mut entry.previous {
                 // Source fields only (see `SpanSourceSnapshot::is_photo_draw`):
                 // a pending-scene snapshot (Workshop source, `active` still
@@ -3126,6 +3228,7 @@ impl WallpaperHost {
             entry.written.uniforms.to_fit_mode = to_fit;
             entry.written.uniforms.transition_mode = transition_mode;
             entry.written.adjustments.fit_mode = fit;
+            entry.set_paired_fit(from_fit, to_fit, transition_mode);
         }
         drop(monitors);
         drop(stash);
@@ -3253,6 +3356,7 @@ impl WallpaperHost {
                     entry.insert(ClobberedSpanSource {
                         previous,
                         written,
+                        paired_uniforms: None,
                         landed: false,
                         seq: self.next_clobber_seq.fetch_add(1, Ordering::AcqRel) + 1,
                     });
@@ -3680,6 +3784,7 @@ mod tests {
                 ClobberedSpanSource {
                     previous: Some(live_pre.clone()),
                     written: pred_written,
+                    paired_uniforms: None,
                     landed: true,
                     seq: 1,
                 },
@@ -3689,6 +3794,7 @@ mod tests {
                 ClobberedSpanSource {
                     previous: Some(succ_previous),
                     written: succ_written,
+                    paired_uniforms: None,
                     landed: true,
                     seq: 2,
                 },
@@ -3757,6 +3863,7 @@ mod tests {
                 ClobberedSpanSource {
                     previous: Some(live_pre.clone()),
                     written: pred_written,
+                    paired_uniforms: None,
                     landed: true,
                     seq: 1,
                 },
@@ -3766,6 +3873,7 @@ mod tests {
                 ClobberedSpanSource {
                     previous: Some(succ_previous),
                     written: succ_written,
+                    paired_uniforms: None,
                     landed: false,
                     seq: 2,
                 },
@@ -3819,6 +3927,7 @@ mod tests {
             ClobberedSpanSource {
                 previous: Some(written.clone()),
                 written,
+                paired_uniforms: None,
                 landed: false,
                 seq: 1,
             },
@@ -3842,6 +3951,59 @@ mod tests {
         assert!(entry
             .written
             .matches_snapshot(&SpanSourceSnapshot::of(&source_after)));
+    }
+
+    #[test]
+    fn scene_revision_missing_root_aborts_instead_of_hashing_survivors() {
+        // A missing scene root must abort the revision (the documented
+        // root-level failure behavior): returning a hash over the surviving
+        // roots activated an unloadable scene.
+        let base = std::env::temp_dir().join(format!(
+            "truongpaper-revision-missing-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let missing = base.join("gone");
+        assert!(
+            scene_content_revision(std::slice::from_ref(&missing)).is_err(),
+            "a missing sole root is an error, not an empty-walk hash"
+        );
+        let present = base.join("present");
+        std::fs::create_dir_all(&present).unwrap();
+        std::fs::write(present.join("scene.json"), b"{}").unwrap();
+        assert!(
+            scene_content_revision(&[present.clone(), missing]).is_err(),
+            "a missing later root aborts too, not just the first"
+        );
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn scene_revision_level_order_hashes_shallow_root_files_before_deep_subtrees() {
+        // One root past the 8192-entry cap in a single deep sibling subtree:
+        // the depth-1 `scene.json` must be hashed before that subtree claims
+        // the cap (level-order within the root), or its edits stay invisible.
+        // A depth-first walk popped the subtree first whenever it was pushed
+        // last, stranding `scene.json` at the stack bottom past the cap.
+        let base =
+            std::env::temp_dir().join(format!("truongpaper-revision-level-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let big = base.join("big");
+        std::fs::create_dir_all(&big).unwrap();
+        std::fs::write(base.join("scene.json"), b"{}").unwrap();
+        for i in 0..8300 {
+            std::fs::write(big.join(format!("f{i:05}.txt")), b"x").unwrap();
+        }
+        let revision = || scene_content_revision(std::slice::from_ref(&base)).unwrap();
+        let initial = revision();
+        assert_eq!(initial, revision(), "capped level-order walk is stable");
+        std::fs::write(base.join("scene.json"), b"{\"changed\":true}").unwrap();
+        assert_ne!(
+            initial,
+            revision(),
+            "a depth-1 root edit is hashed before the deep sibling subtree claims the cap"
+        );
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]
@@ -4839,6 +5001,7 @@ mod tests {
                 ClobberedSpanSource {
                     previous: Some(pre.clone()),
                     written: pre.clone(),
+                    paired_uniforms: None,
                     landed: false,
                     seq: 2,
                 },
@@ -4848,6 +5011,7 @@ mod tests {
                 ClobberedSpanSource {
                     previous: Some(pre.clone()),
                     written: pre.clone(),
+                    paired_uniforms: None,
                     landed: true,
                     seq: 1,
                 },
@@ -4857,6 +5021,7 @@ mod tests {
                 ClobberedSpanSource {
                     previous: None,
                     written: other_written,
+                    paired_uniforms: None,
                     landed: false,
                     seq: 3,
                 },
@@ -4876,6 +5041,7 @@ mod tests {
                 ClobberedSpanSource {
                     previous: Some(t4_previous),
                     written: t4_written,
+                    paired_uniforms: None,
                     landed: true,
                     seq: 1,
                 },
@@ -4922,6 +5088,55 @@ mod tests {
             t4_previous.uniforms.transition_mode, 3,
             "previous snapshot keeps its own transition_mode"
         );
+    }
+
+    #[test]
+    fn live_uniform_update_during_pending_routed_apply_keeps_paired_uniforms_for_the_landing() {
+        // A shows landed scene "w". A routed apply for B installs B's paired
+        // uniforms (zoom 2.5) on A; a live uniforms update for the still-live
+        // "w" then overwrites A's uniforms in place (zoom 9.0). When B's
+        // runtime lands routed on A it must carry its paired uniforms, not
+        // the old wallpaper's live ones the wholesale stash rewrite installed.
+        let host = WallpaperHost::new();
+        host.set_span_source(Some("A".to_string()));
+        host.set_source(
+            "A",
+            WallpaperSource::Workshop {
+                wallpaper_id: "w".into(),
+            },
+            Some("w".into()),
+            CompositorUniforms {
+                zoom: 1.25,
+                ..Default::default()
+            },
+        );
+        host.set_runtime("A", scene(), UniversalAdjustments::default(), false);
+        host.set_source(
+            "B",
+            WallpaperSource::Workshop {
+                wallpaper_id: "scene-b".into(),
+            },
+            Some("scene-b".into()),
+            CompositorUniforms {
+                zoom: 2.5,
+                ..Default::default()
+            },
+        );
+        host.update_uniforms_for_wallpaper(
+            "w",
+            CompositorUniforms {
+                zoom: 9.0,
+                ..Default::default()
+            },
+        );
+        host.set_runtime("B", scene(), UniversalAdjustments::default(), false);
+        let a = host.monitor("A").unwrap();
+        assert_eq!(a.wallpaper_id.as_deref(), Some("scene-b"));
+        assert_eq!(
+            a.uniforms.zoom, 2.5,
+            "the routed landing reinstalls the paired set_source uniforms, not the live update's"
+        );
+        assert!(a.active.is_scene());
     }
 
     #[test]
@@ -4976,6 +5191,41 @@ mod tests {
         let a = host.monitor("A").unwrap();
         assert_eq!(a.wallpaper_id.as_deref(), Some("w"));
         assert_eq!(a.uniforms.zoom, 2.0);
+    }
+
+    #[test]
+    fn entryless_span_source_transition_survives_pending_routed_restore() {
+        // Entry-less span source: the routed write creates A's entry (stash
+        // `previous: None`). A direct transition set on A must survive the
+        // restore that branch performs — it used to reset `transition_secs`
+        // to the default, discarding the direct set (the `Some` branch
+        // preserves its snapshot's value).
+        let host = WallpaperHost::new();
+        host.set_span_source(Some("A".to_string()));
+        assert!(host.monitor("A").is_none(), "span source starts entry-less");
+        host.set_source(
+            "B",
+            WallpaperSource::Workshop {
+                wallpaper_id: "scene-b".into(),
+            },
+            Some("scene-b".into()),
+            CompositorUniforms::default(),
+        );
+        host.set_transition_secs("A", Some(4.0));
+        assert_eq!(host.monitor("A").unwrap().transition_secs, Some(4.0));
+        // B lands per-display: restoring A's entry-less previous must not
+        // revert the direct transition.
+        host.set_runtime(
+            "B",
+            webview(WebviewKind::Web, "B"),
+            UniversalAdjustments::default(),
+            false,
+        );
+        assert_eq!(
+            host.monitor("A").unwrap().transition_secs,
+            Some(4.0),
+            "the previous:None restore preserves the current transition_secs"
+        );
     }
 
     #[test]
@@ -5037,6 +5287,7 @@ mod tests {
             ClobberedSpanSource {
                 previous: Some(written.clone()),
                 written,
+                paired_uniforms: None,
                 landed: false,
                 seq: 1,
             },
@@ -5089,6 +5340,7 @@ mod tests {
             ClobberedSpanSource {
                 previous: Some(written.clone()),
                 written,
+                paired_uniforms: None,
                 landed: false,
                 seq: 1,
             },
@@ -5149,6 +5401,7 @@ mod tests {
                 ClobberedSpanSource {
                     previous: Some(photo_previous.clone()),
                     written: photo_previous.clone(),
+                    paired_uniforms: None,
                     landed: true,
                     seq: 1,
                 },
@@ -5158,6 +5411,7 @@ mod tests {
                 ClobberedSpanSource {
                     previous: Some(photo_previous),
                     written: scene_written,
+                    paired_uniforms: None,
                     landed: false,
                     seq: 2,
                 },

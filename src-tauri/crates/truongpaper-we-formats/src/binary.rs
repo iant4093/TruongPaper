@@ -1622,11 +1622,22 @@ impl<'a> Vp8lBits<'a> {
 }
 
 /// Minimal canonical-Huffman representation for the bounded meta-group
-/// parse: either a single symbol (no bits consumed) or a `(len, code)`
-/// map decoded bit by bit (max length 15, image-webp's limit).
+/// parse: either a single symbol (no bits consumed) or an array table
+/// decoded bit by bit (max length 15, image-webp's limit). The table
+/// form is the standard canonical decode: `first_code[len]` is the
+/// first code of that length, `count[len]` how many symbols carry it,
+/// and `symbols` holds every symbol sorted by (length, code) — so a
+/// lookup is a range check plus an indexed `Vec` read, never a hash of
+/// the running code per bit (a hostile stream decoded ~1e9 HashMap
+/// lookups before its pixel-count rejection ever ran).
 enum MiniHuff {
     Single(u16),
-    Map(std::collections::HashMap<(u8, u32), u16>),
+    Table {
+        first_code: [u32; 16],
+        count: [u32; 16],
+        first_index: [u32; 16],
+        symbols: Vec<u16>,
+    },
 }
 
 fn mini_from_lengths(lengths: &[u16]) -> Option<MiniHuff> {
@@ -1653,27 +1664,45 @@ fn mini_from_lengths(lengths: &[u16]) -> Option<MiniHuff> {
         next[len] = curr;
         curr = (curr + hist[len]) << 1;
     }
-    let mut map = std::collections::HashMap::new();
-    for (sym, &len) in lengths.iter().enumerate() {
-        if len > 0 {
-            let code = next[len as usize];
-            next[len as usize] += 1;
-            map.insert((len as u8, code), sym as u16);
+    // Canonical codes are assigned in symbol order within each length,
+    // so the (len, code)-sorted symbol list is just the symbols grouped
+    // by length (each group already in code order).
+    let first_code = next;
+    let mut first_index = [0u32; 16];
+    let mut symbols: Vec<u16> = Vec::with_capacity(nonzero.len());
+    for len in 1..=15usize {
+        first_index[len] = symbols.len() as u32;
+        for (sym, &l) in lengths.iter().enumerate() {
+            if l as usize == len {
+                symbols.push(sym as u16);
+            }
         }
     }
-    Some(MiniHuff::Map(map))
+    Some(MiniHuff::Table {
+        first_code,
+        count: hist,
+        first_index,
+        symbols,
+    })
 }
 
 fn mini_read_symbol(br: &mut Vp8lBits, tree: &MiniHuff) -> Option<u16> {
     match tree {
         MiniHuff::Single(sym) => Some(*sym),
-        MiniHuff::Map(map) => {
+        MiniHuff::Table {
+            first_code,
+            count,
+            first_index,
+            symbols,
+        } => {
             let mut code = 0u32;
-            for len in 1..=15u8 {
+            for len in 1..=15usize {
                 let bit = br.read(1)?;
                 code = (code << 1) | bit;
-                if let Some(&sym) = map.get(&(len, code)) {
-                    return Some(sym);
+                let n = count[len];
+                if n > 0 && code >= first_code[len] && code - first_code[len] < n {
+                    let idx = (first_index[len] + code - first_code[len]) as usize;
+                    return symbols.get(idx).copied();
                 }
             }
             None
@@ -1763,10 +1792,20 @@ fn vp8l_read_huffman_code(br: &mut Vp8lBits, alphabet: u16) -> Option<MiniHuff> 
         if one_symbol >= alphabet {
             return None;
         }
-        let mut map = std::collections::HashMap::new();
-        map.insert((1u8, 0u32), zero_symbol);
-        map.insert((1u8, 1u32), one_symbol);
-        return Some(MiniHuff::Map(map));
+        if zero_symbol == one_symbol {
+            return Some(MiniHuff::Single(zero_symbol));
+        }
+        // Code 0 is the FIRST symbol and code 1 the second, whatever
+        // their numeric order — a lengths-derived canonical table would
+        // sort them numerically and swap the codes.
+        let mut count = [0u32; 16];
+        count[1] = 2;
+        return Some(MiniHuff::Table {
+            first_code: [0; 16],
+            count,
+            first_index: [0; 16],
+            symbols: vec![zero_symbol, one_symbol],
+        });
     }
     const CODE_LENGTH_CODE_ORDER: [usize; 19] = [
         17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
@@ -1829,6 +1868,16 @@ fn vp8l_entropy_groups(br: &mut Vp8lBits, ew: u32, eh: u32) -> Option<u32> {
     }
     let count = (ew as usize).checked_mul(eh as usize)?;
     if count == 0 || count > 16384usize * 16384 {
+        return None;
+    }
+    // Early size reject from the header dims alone, BEFORE any entropy
+    // counting: the retained-peak charge for this image is 6 B per
+    // entropy pixel (see `webp_retained_peak`), so a pixel count whose
+    // charge alone busts the 512 MiB cap can only ever be rejected
+    // downstream — counting up to ~2.7e8 pixels (and a HashMap-free
+    // table decode per bit) just to reach that verdict is the DoS this
+    // bound removes. `None` propagates as the fail-closed unknown.
+    if (count as u64).saturating_mul(6) > MAX_TEX_TOTAL_BYTES as u64 {
         return None;
     }
     let cache_bits = vp8l_read_color_cache(br)?;
@@ -1945,6 +1994,16 @@ fn vp8l_meta_info(data: &[u8], implicit: Option<(u32, u32)>) -> Option<(u32, u64
             (w, h)
         }
     };
+    // Early size reject from the header pixel count, BEFORE the
+    // transform substreams and the entropy-image counting loop: the
+    // RGBA output alone at these dims (4 B/px) busting the 512 MiB cap
+    // means every downstream probe rejects this stream — counting up
+    // to ~1.7e7 entropy pixels (each a multi-bit table walk) just to
+    // reach that verdict is precisely the wasted-work shape to refuse
+    // up front. `None` propagates as the fail-closed unknown.
+    if u64::from(w).saturating_mul(u64::from(h)).saturating_mul(4) > MAX_TEX_TOTAL_BYTES as u64 {
+        return None;
+    }
     // Transform loop (mirrors image-webp `read_transforms`): each transform
     // type may appear at most once; predictor/color carry a subsampled
     // image substream, indexing carries the palette image plus a width
@@ -2904,8 +2963,24 @@ fn embedded_retained_bound(raw: &[u8]) -> u64 {
         // buffer growth peak (a chunk truncated by the end of the
         // buffer keeps the full fail-closed charge, mirroring
         // photo-api's Unknown verdict).
-        let text_valid = data_end - data_start < chunk_len as usize
-            || embedded_png_text_valid(&raw[data_start..data_end], ty);
+        //
+        // CRC gate (like the iCCP/eXIf arms below): png validates the
+        // chunk CRC while reading and skips the ancillary parse
+        // entirely on a mismatch, so a bad-CRC text chunk is never
+        // retained or counted as an entry — compressed peak only. The
+        // gate applies only when the whole chunk (data + CRC) is
+        // present; a truncated chunk keeps the fail-closed charge
+        // above instead of being downgraded by its absent CRC.
+        let chunk_fully_present = rel
+            .saturating_add(8)
+            .saturating_add(chunk_len as usize)
+            .saturating_add(4)
+            <= raw.len();
+        let crc_ok =
+            !chunk_fully_present || embedded_png_chunk_crc_valid(raw, rel, chunk_len as usize);
+        let text_valid = crc_ok
+            && (data_end - data_start < chunk_len as usize
+                || embedded_png_text_valid(&raw[data_start..data_end], ty));
         let extra = match ty {
             // Compressed chunk buffer growth peak + decompressed
             // retained profile growth peak coexist through the
@@ -3957,6 +4032,73 @@ mod tests {
     }
 
     #[test]
+    fn mini_huffman_table_decodes_canonical_codes() {
+        // Lengths [1,2,3,3]: codes 0, 10, 110, 111 for symbols 0..3.
+        let tree = mini_from_lengths(&[1, 2, 3, 3]).unwrap();
+        let read_with_bits = |bits: &[u32]| {
+            let mut byte = 0u8;
+            for (i, &b) in bits.iter().enumerate() {
+                byte |= (b as u8) << i;
+            }
+            let mut br = Vp8lBits {
+                data: &[byte],
+                pos: 0,
+            };
+            mini_read_symbol(&mut br, &tree)
+        };
+        assert_eq!(read_with_bits(&[0]), Some(0));
+        assert_eq!(read_with_bits(&[1, 0]), Some(1));
+        assert_eq!(read_with_bits(&[1, 1, 0]), Some(2));
+        assert_eq!(read_with_bits(&[1, 1, 1]), Some(3));
+        // A lone symbol consumes no bits.
+        let single = mini_from_lengths(&[0, 4, 0]).unwrap();
+        let mut br = Vp8lBits { data: &[], pos: 0 };
+        assert_eq!(mini_read_symbol(&mut br, &single), Some(1));
+        assert_eq!(br.pos, 0);
+    }
+
+    #[test]
+    fn vp8l_entropy_rejects_oversized_dims_before_counting() {
+        // 16384x16384 header, no meta-Huffman: the entropy image is the
+        // full 16384x16384 = 268M pixels, whose 6 B/px charge alone
+        // busts the 512 MiB cap — rejected from the header dims before
+        // any per-pixel counting (the stream carries no pixel data at
+        // all after the header, so only the early bound explains the
+        // immediate `None` here rather than a tree parse).
+        struct BW(Vec<u8>, usize);
+        impl BW {
+            fn put(&mut self, val: u32, n: u32) {
+                for i in 0..n {
+                    let idx = self.1 / 8;
+                    if idx == self.0.len() {
+                        self.0.push(0);
+                    }
+                    if (val >> i) & 1 == 1 {
+                        self.0[idx] |= 1 << (self.1 % 8);
+                    }
+                    self.1 += 1;
+                }
+            }
+        }
+        let mut bw = BW(Vec::new(), 0);
+        bw.put(0x2f, 8);
+        bw.put(16383, 14);
+        bw.put(16383, 14);
+        bw.put(1, 1);
+        bw.put(0, 3);
+        bw.put(0, 1); // no transforms
+        bw.put(0, 1); // main: no color cache
+        bw.put(1, 1); // meta-Huffman present
+        bw.put(0, 3); // huffman_bits = 2 -> entropy 4096x4096; the header pixel bound rejects first regardless
+        assert_eq!(vp8l_meta_groups(&bw.0, None), None);
+        // Directly: entropy groups at the oversized dims refuse at once,
+        // consuming no bits — the pixel-count bound decided it.
+        let mut br = Vp8lBits { data: &[], pos: 0 };
+        assert_eq!(vp8l_entropy_groups(&mut br, 16384, 16384), None);
+        assert_eq!(br.pos, 0, "rejected from dims alone, before counting");
+    }
+
+    #[test]
     fn webp_lossless_roundtrip_passes_the_retained_peak_probe() {
         // A real encoder VP8L stream (predictor/subtract-green transforms
         // per the encoder defaults) must pass the meta-group probe: the
@@ -4208,6 +4350,34 @@ mod tests {
                 + png_capacity_bound(1234),
             "iCCP growth peaks + zTXt peak/copy/capacity (+112/entry), post-IDAT ignored"
         );
+        // Bad-CRC text chunks (tEXt/zTXt/iTXt): png skips the ancillary
+        // parse entirely on a CRC mismatch, so each charges ONLY its
+        // compressed growth peak — no retained copy/capacity, no entry
+        // overhead, no iTXt Vec slot — exactly like bad-CRC iCCP/eXIf.
+        {
+            let text = b"key\0value".to_vec();
+            let ztxt_bad = b"key\0\0zzz".to_vec();
+            let itxt_bad = b"key\0\x00\x00\0\0text".to_vec();
+            let mut badpng = b"\x89PNG\r\n\x1a\n".to_vec();
+            chunk(&mut badpng, b"IHDR", &[0u8; 13]);
+            for (ty, data) in [
+                (b"tEXt".as_slice(), &text),
+                (b"zTXt".as_slice(), &ztxt_bad),
+                (b"iTXt".as_slice(), &itxt_bad),
+            ] {
+                chunk(&mut badpng, ty.try_into().unwrap(), data);
+                let last = badpng.len() - 1;
+                badpng[last] ^= 1; // corrupt the stored CRC
+            }
+            chunk(&mut badpng, b"IDAT", &[]);
+            assert_eq!(
+                embedded_retained_bound(&badpng),
+                png_growth_peak(text.len() as u64)
+                    + png_growth_peak(ztxt_bad.len() as u64)
+                    + png_growth_peak(itxt_bad.len() as u64),
+                "bad-CRC text chunks charge compressed peak only"
+            );
+        }
         // Junk byte before APP2 + SOF2: byte-scan resync (zune-style)
         // still finds both (a length-walk from the junk byte overshoots).
         let mut junky = vec![0xFF, 0xD8, 0x42];

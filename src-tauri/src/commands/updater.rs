@@ -11,6 +11,16 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 /// callback — and the Application process spawn). The scheduler/controls internal
 /// paths must check it too (they have their own stopped-state handling — see
 /// `crate::scheduler::stop`).
+///
+/// This latch is NEVER cleared: the scheduler stop is process-final and the
+/// hosts are torn down, so there is no wedged-process recovery in-place. In
+/// particular the macOS restore-failure path (the updater moved the old app
+/// away and could not put it back) must EXIT the process — via
+/// `restart_app_after_update`, whose relaunch against the missing bundle
+/// exits (see the missing-bundle fast path in `relaunch_after_update`) —
+/// after the frontend tells the user to move the kept app back and relaunch
+/// manually; lingering here would leave a latched, host-less process whose
+/// install retries run against the missing bundle.
 pub(crate) static UPDATER_SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 /// Whether an updater shutdown has been requested (see [`UPDATER_SHUTDOWN_REQUESTED`]).
@@ -219,6 +229,24 @@ fn relaunch_after_update(app: &tauri::AppHandle) -> ! {
         use tauri::Manager;
         if let Ok(exe) = tauri::process::current_binary(&app.env()) {
             if let Some(bundle_root) = macos_app_bundle_root(&exe) {
+                if !bundle_root.exists() {
+                    // The bundle is gone from its original location (the
+                    // macOS restore-failure path: the updater moved the old
+                    // app to a kept location and could not put it back).
+                    // There is nothing to relaunch — the helper/`open` dance
+                    // below would only fail against the missing bundle — so
+                    // exit nonzero now (after the same cleanup the exit paths
+                    // below run) instead of lingering wedged with the updater
+                    // latch set and the hosts torn down. The frontend has
+                    // already told the user to move the kept app back and
+                    // relaunch it manually.
+                    tracing::warn!(
+                        "macOS app bundle {bundle_root:?} is missing (update restore failure?); \
+                         exiting instead of relaunching"
+                    );
+                    app.cleanup_before_exit();
+                    std::process::exit(1);
+                }
                 use std::os::unix::process::CommandExt;
                 use std::process::{Command, Stdio};
 

@@ -553,6 +553,15 @@ fn is_confined_cached_photo_path(path: &Path, app_data_dir: &Path) -> bool {
 /// that filename) are confined to the cache root even though the
 /// final file itself is gone.
 fn is_confined_missing_cached_photo_path(path: &Path, app_data_dir: &Path) -> bool {
+    // Existence check first (mirrors the command layer's
+    // `confined_photo_delete`): an EXISTING final — even a dangling
+    // symlink whose target escapes the root, which `canonicalize`
+    // would resolve outside while its parent stays the root — is not
+    // "missing", and must not pass on the parent-canonical gate alone.
+    // `symlink_metadata` sees dangling links `exists()` would miss.
+    if std::fs::symlink_metadata(path).is_ok() {
+        return false;
+    }
     let Some(root) = canonical_photos_root(app_data_dir) else {
         return false;
     };
@@ -761,6 +770,42 @@ fn surviving_sibling_bytes(full_path: &Path) -> u64 {
 // Queue writes
 // ---------------------------------------------------------------------------------------------
 
+/// Tolerant pending-favorites read shared by the restore, upsert and
+/// blacklist paths: returns the salvaged id list plus whether the blob
+/// may be overwritten (`false` only when the stored value cannot be
+/// salvaged at all, in which case the raw string must be preserved
+/// untouched rather than replaced). A strict `Vec<String>` parse is
+/// tried first; a JSON-array blob with mixed entry types salvages its
+/// string ids (the restore path's long-standing behaviour, now applied
+/// consistently — the strict `get_setting` read silently dropped every
+/// pending id in such a blob at upsert/blacklist time). A missing blob
+/// is an empty list that may be overwritten.
+fn pending_favorites_salvaged(conn: &Connection) -> CoreResult<(Vec<String>, bool)> {
+    let raw_pending: Option<String> = conn
+        .query_row(
+            "SELECT value_json FROM settings WHERE key = ?1",
+            params![SETTING_PENDING_FAVORITES],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(match &raw_pending {
+        None => (Vec::new(), true),
+        Some(raw) => match serde_json::from_str::<Vec<String>>(raw) {
+            Ok(v) => (v, true),
+            Err(_) => match serde_json::from_str::<serde_json::Value>(raw) {
+                Ok(serde_json::Value::Array(items)) => (
+                    items
+                        .iter()
+                        .filter_map(|item| item.as_str().map(String::from))
+                        .collect(),
+                    true,
+                ),
+                _ => (Vec::new(), false),
+            },
+        },
+    })
+}
+
 /// Inserts a freshly downloaded photo into the unused queue (`last_shown_at = NULL`) and
 /// refreshes all metadata when the id already exists.
 pub fn upsert_cached_photo(conn: &Connection, photo: &NewCachedPhoto) -> CoreResult<()> {
@@ -800,7 +845,7 @@ pub fn upsert_cached_photo(conn: &Connection, photo: &NewCachedPhoto) -> CoreRes
             photo.downloaded_at,
         ],
     )?;
-    let mut pending: Vec<String> = get_setting(&tx, SETTING_PENDING_FAVORITES)?.unwrap_or_default();
+    let (mut pending, pending_overwrite_ok) = pending_favorites_salvaged(&tx)?;
     if let Some(at) = pending.iter().position(|id| *id == photo.id) {
         // A blacklist landing since the pending favorite was recorded
         // wins over the consume: never favorite a blacklisted row (the
@@ -816,7 +861,9 @@ pub fn upsert_cached_photo(conn: &Connection, photo: &NewCachedPhoto) -> CoreRes
             set_favorite(&tx, &photo.id, true)?;
         }
         pending.swap_remove(at);
-        set_setting(&tx, SETTING_PENDING_FAVORITES, &pending)?;
+        if pending_overwrite_ok {
+            set_setting(&tx, SETTING_PENDING_FAVORITES, &pending)?;
+        }
     }
     tx.commit()?;
     Ok(())
@@ -843,30 +890,7 @@ pub fn restore_favorites(conn: &Connection, photo_ids: &[String]) -> CoreResult<
     // string ids from a JSON-array blob via a tolerant parse; when the
     // blob cannot be salvaged at all, preserve the raw string untouched
     // (no overwrite this call) instead of replacing it.
-    let raw_pending: Option<String> = tx
-        .query_row(
-            "SELECT value_json FROM settings WHERE key = ?1",
-            params![SETTING_PENDING_FAVORITES],
-            |r| r.get(0),
-        )
-        .optional()?;
-    let mut pending_overwrite_ok = true;
-    let mut pending: Vec<String> = match &raw_pending {
-        None => Vec::new(),
-        Some(raw) => match serde_json::from_str::<Vec<String>>(raw) {
-            Ok(v) => v,
-            Err(_) => match serde_json::from_str::<serde_json::Value>(raw) {
-                Ok(serde_json::Value::Array(items)) => items
-                    .iter()
-                    .filter_map(|item| item.as_str().map(String::from))
-                    .collect(),
-                _ => {
-                    pending_overwrite_ok = false;
-                    Vec::new()
-                }
-            },
-        },
-    };
+    let (mut pending, pending_overwrite_ok) = pending_favorites_salvaged(&tx)?;
     let mut pending_dirty = false;
     for photo_id in photo_ids {
         // A blacklisted photo stays unfavorited (and never pending): a
@@ -1273,6 +1297,30 @@ pub fn sync_photo_deck(
     entries: &[DeckPhotoEntry],
     refreshed_at: i64,
 ) -> CoreResult<usize> {
+    sync_photo_deck_inner(conn, filter_key, entries, Some(refreshed_at))
+}
+
+/// Partial form of [`sync_photo_deck`] for a rate-limited deck fetch: the
+/// accumulated pages are MERGED (upserted) without deleting deck entries
+/// the fetch never reached, and the deck is NOT stamped refreshed — the
+/// completeness signal is the absent/stale `refreshed_at`, so the next
+/// refill still refreshes. A complete sync on a later fetch reconciles
+/// deletions and stamps freshness as usual.
+pub fn sync_photo_deck_partial(
+    conn: &mut Connection,
+    filter_key: &str,
+    entries: &[DeckPhotoEntry],
+) -> CoreResult<usize> {
+    sync_photo_deck_inner(conn, filter_key, entries, None)
+}
+
+fn sync_photo_deck_inner(
+    conn: &mut Connection,
+    filter_key: &str,
+    entries: &[DeckPhotoEntry],
+    refreshed_at: Option<i64>,
+) -> CoreResult<usize> {
+    let complete = refreshed_at.is_some();
     let tx = conn.transaction()?;
 
     let existing_orders: HashMap<String, i64> = {
@@ -1309,13 +1357,17 @@ pub fn sync_photo_deck(
         }
     }
 
-    // Drop deck entries that are no longer in the API pool.
-    for old_id in existing_orders.keys() {
-        if !seen_ids.contains(old_id.as_str()) {
-            tx.execute(
-                "DELETE FROM photo_deck WHERE filter_key = ?1 AND photo_id = ?2",
-                params![filter_key, old_id],
-            )?;
+    // Drop deck entries that are no longer in the API pool. A partial
+    // sync fetched only some pages: entries it never reached are not
+    // "gone", so nothing is deleted (their rows keep their orders).
+    if complete {
+        for old_id in existing_orders.keys() {
+            if !seen_ids.contains(old_id.as_str()) {
+                tx.execute(
+                    "DELETE FROM photo_deck WHERE filter_key = ?1 AND photo_id = ?2",
+                    params![filter_key, old_id],
+                )?;
+            }
         }
     }
 
@@ -1332,6 +1384,21 @@ pub fn sync_photo_deck(
         new_ids.shuffle(&mut rng);
         for (idx, id) in new_ids.iter().enumerate() {
             orders.insert(*id, idx as i64);
+        }
+    } else if !complete {
+        // Partial merge: fetched entries keep their existing orders and
+        // the un-fetched tail keeps its rows untouched, so new photos
+        // append after the current maximum order (shuffled among
+        // themselves) instead of being mixed into slots the tail owns.
+        for entry in &unique {
+            if let Some(&ord) = existing_orders.get(&entry.id) {
+                orders.insert(entry.id.as_str(), ord);
+            }
+        }
+        let base = existing_orders.values().max().map(|m| m + 1).unwrap_or(0);
+        new_ids.shuffle(&mut rng);
+        for (idx, id) in new_ids.iter().enumerate() {
+            orders.insert(*id, base + idx as i64);
         }
     } else {
         for entry in &unique {
@@ -1447,11 +1514,15 @@ pub fn sync_photo_deck(
         )?;
     }
 
-    tx.execute(
-        "INSERT INTO photo_deck_meta (filter_key, refreshed_at) VALUES (?1, ?2)
-         ON CONFLICT(filter_key) DO UPDATE SET refreshed_at = excluded.refreshed_at",
-        params![filter_key, refreshed_at],
-    )?;
+    // Only a complete sync stamps freshness; a partial sync leaves any
+    // existing stamp untouched so the next refill refreshes again.
+    if let Some(refreshed_at) = refreshed_at {
+        tx.execute(
+            "INSERT INTO photo_deck_meta (filter_key, refreshed_at) VALUES (?1, ?2)
+             ON CONFLICT(filter_key) DO UPDATE SET refreshed_at = excluded.refreshed_at",
+            params![filter_key, refreshed_at],
+        )?;
+    }
 
     tx.commit()?;
     Ok(unique.len())
@@ -2142,10 +2213,12 @@ pub fn blacklist_photo(
     // Purge any pending favorite for this id in the same transaction:
     // a later download of the blacklisted photo must not consume it
     // into a favorite.
-    let mut pending: Vec<String> = get_setting(&tx, SETTING_PENDING_FAVORITES)?.unwrap_or_default();
+    let (mut pending, pending_overwrite_ok) = pending_favorites_salvaged(&tx)?;
     if let Some(at) = pending.iter().position(|id| id == photo_id) {
         pending.swap_remove(at);
-        set_setting(&tx, SETTING_PENDING_FAVORITES, &pending)?;
+        if pending_overwrite_ok {
+            set_setting(&tx, SETTING_PENDING_FAVORITES, &pending)?;
+        }
     }
     tx.commit()?;
     Ok(abs_path)
@@ -3600,6 +3673,126 @@ mod tests {
             next_deck_candidates(&conn, &dir.0, &f, std::slice::from_ref(&last), 10).unwrap();
         assert_eq!(next.len(), 3);
         assert!(next.iter().all(|c| c.already_on_disk && c.entry.id != last));
+    }
+
+    #[test]
+    fn partial_deck_sync_merges_without_deleting_tail_or_stamping() {
+        let mut conn = db();
+        let key = "f=0;a=";
+        sync_photo_deck(
+            &mut conn,
+            key,
+            &[deck_entry("p0"), deck_entry("p1"), deck_entry("p2")],
+            100,
+        )
+        .unwrap();
+        // Partial: p0 refreshed + new p3; p1/p2 never fetched this round.
+        let mut refreshed = deck_entry("p0");
+        refreshed.image_url = "https://photos-api.iantruongphotography.com/v1/images/p0-new".into();
+        assert_eq!(
+            sync_photo_deck_partial(&mut conn, key, &[refreshed, deck_entry("p3")]).unwrap(),
+            2
+        );
+        assert_eq!(
+            photo_deck_count(&conn, key).unwrap(),
+            4,
+            "tail preserved + new merged"
+        );
+        assert_eq!(
+            photo_deck_refreshed_at(&conn, key).unwrap(),
+            Some(100),
+            "partial sync leaves the freshness stamp untouched"
+        );
+        // A later complete sync reconciles deletions and stamps.
+        sync_photo_deck(&mut conn, key, &[deck_entry("p0"), deck_entry("p3")], 200).unwrap();
+        assert_eq!(photo_deck_count(&conn, key).unwrap(), 2);
+        assert_eq!(photo_deck_refreshed_at(&conn, key).unwrap(), Some(200));
+    }
+
+    #[test]
+    fn pending_favorites_salvage_applies_at_upsert_and_blacklist() {
+        let conn = db();
+        let dir = TempDir::new();
+        let raw_pending = |conn: &Connection| -> String {
+            conn.query_row(
+                "SELECT value_json FROM settings WHERE key = ?1",
+                params![SETTING_PENDING_FAVORITES],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        // Mixed-type blob: strict Vec<String> parse fails, string ids salvage.
+        conn.execute(
+            "INSERT INTO settings (key, value_json) VALUES (?1, '[\"pend-upsert\", 7, \"pend-blacklist\"]')",
+            params![SETTING_PENDING_FAVORITES],
+        )
+        .unwrap();
+        upsert_cached_photo(&conn, &photo("pend-upsert", "s", 1, 1, 10, 2)).unwrap();
+        assert!(
+            get_cached_photo(&conn, "pend-upsert")
+                .unwrap()
+                .unwrap()
+                .is_favorite,
+            "salvaged pending id fires at upsert"
+        );
+        assert_eq!(raw_pending(&conn), r#"["pend-blacklist"]"#);
+        blacklist_photo(&conn, &dir.0, "pend-blacklist").unwrap();
+        assert_eq!(
+            raw_pending(&conn),
+            "[]",
+            "blacklist purges salvaged pending id"
+        );
+        // Unsalvageable blob: preserved untouched by both paths.
+        conn.execute(
+            "UPDATE settings SET value_json = 'not json' WHERE key = ?1",
+            params![SETTING_PENDING_FAVORITES],
+        )
+        .unwrap();
+        upsert_cached_photo(&conn, &photo("other", "s", 1, 1, 10, 3)).unwrap();
+        assert_eq!(raw_pending(&conn), "not json");
+        blacklist_photo(&conn, &dir.0, "other").unwrap();
+        assert_eq!(raw_pending(&conn), "not json");
+    }
+
+    #[test]
+    fn confined_missing_path_requires_actual_absence() {
+        let dir = TempDir::new();
+        let photos = dir.0.join("wallpapers/photos");
+        std::fs::create_dir_all(&photos).unwrap();
+        // Truly missing final inside the root: confined (siblings gate).
+        assert!(is_evictable_confined_cached_photo_path(
+            &photos.join("gone.jpg"),
+            &dir.0
+        ));
+        // Existing regular file inside the root: confined.
+        std::fs::write(photos.join("real.jpg"), b"x").unwrap();
+        assert!(is_evictable_confined_cached_photo_path(
+            &photos.join("real.jpg"),
+            &dir.0
+        ));
+        #[cfg(unix)]
+        {
+            // Existing final SYMLINK escaping the root: its parent
+            // canonicalizes to the root, so the missing-file gate alone
+            // passed it as evictable — the existence check must refuse.
+            let outside = dir.0.join("outside.jpg");
+            std::fs::write(&outside, b"keep me").unwrap();
+            std::os::unix::fs::symlink(&outside, photos.join("evil.jpg")).unwrap();
+            assert!(!is_evictable_confined_cached_photo_path(
+                &photos.join("evil.jpg"),
+                &dir.0
+            ));
+            // Dangling symlink: `exists()` misses it, symlink_metadata sees it.
+            std::os::unix::fs::symlink(
+                dir.0.join("no-such-target.jpg"),
+                photos.join("dangling.jpg"),
+            )
+            .unwrap();
+            assert!(!is_evictable_confined_cached_photo_path(
+                &photos.join("dangling.jpg"),
+                &dir.0
+            ));
+        }
     }
 
     fn deck_entry(id: &str) -> DeckPhotoEntry {

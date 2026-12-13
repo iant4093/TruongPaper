@@ -243,7 +243,12 @@ function isReadingFlowContainer(el: Element): boolean {
     if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
       const raw = (window.getComputedStyle(el as HTMLElement) as CSSStyleDeclaration & { readingFlow?: string }).readingFlow;
       const value = raw ? stripImportantPriority(raw) : raw;
-      if (value && value !== 'normal') return true;
+      // Validate like the inline path: only a single READING_FLOW_VALUES
+      // keyword (other than the `normal` default) is a reading-flow
+      // container — any other non-empty string (a foreign/junk computed
+      // value) must not bypass that validation by mere non-`normal`-ness.
+      const tokens = value ? value.split(/\s+/).filter(Boolean) : [];
+      if (tokens.length === 1 && READING_FLOW_VALUES.has(tokens[0]) && tokens[0] !== 'normal') return true;
     }
   } catch { /* not a reading-flow container */ }
   return false;
@@ -294,6 +299,66 @@ function readingOrderOf(el: Element | null): number {
  *  decides — a wrapper's reading-order positions ALL its descendant stops
  *  (the wrapper is the reading-flow item), not just the wrapper itself.
  *  Falls back to the element's own (computed) reading-order. */
+/** Whether an AUTHOR stylesheet rule actually declares `property` for `el`
+ *  (CSSOM scan; cross-origin sheets throw on access and are skipped). This
+ *  is what distinguishes a cascaded `0` (a rule sets order/reading-order: 0)
+ *  from the computed style's bare default `0`, which every element reports
+ *  even with no declaration at all — treating that default as explicit
+ *  stopped the effective-order ancestor walk at the element itself and a
+ *  wrapper's order never positioned its descendants. */
+function hasAuthorRuleForProperty(el: Element, property: string): boolean {
+  try {
+    const sheets: unknown[] = [];
+    const seenSheets = new Set<unknown>();
+    const addSheets = (list: unknown): void => {
+      try {
+        if (!list || typeof list !== 'object') return;
+        for (const sheet of list as Iterable<unknown>) {
+          if (sheet && typeof sheet === 'object' && !seenSheets.has(sheet)) {
+            seenSheets.add(sheet);
+            sheets.push(sheet);
+          }
+        }
+      } catch { /* unreadable sheet list */ }
+    };
+    try { addSheets(el.ownerDocument?.styleSheets); } catch { /* no document sheets */ }
+    try {
+      const root = el.getRootNode?.() as (Node & { adoptedStyleSheets?: unknown; styleSheets?: unknown }) | null;
+      if (root) {
+        addSheets(root.adoptedStyleSheets);
+        addSheets(root.styleSheets);
+      }
+    } catch { /* no tree-root sheets */ }
+    const visitRules = (rules: unknown): boolean => {
+      try {
+        if (!rules || typeof rules !== 'object') return false;
+        for (const rule of rules as Iterable<unknown>) {
+          try {
+            const rec = rule as { style?: { getPropertyValue?: unknown }; selectorText?: unknown; cssRules?: unknown } | null;
+            if (rec && typeof rec.style?.getPropertyValue === 'function'
+              && (rec.style.getPropertyValue(property) as unknown)) {
+              const selector = rec.selectorText;
+              if (typeof selector === 'string' && selector) {
+                try {
+                  if (typeof (el as HTMLElement).matches === 'function' && el.matches(selector)) return true;
+                } catch { /* unmatchable selector: keep scanning */ }
+              }
+            }
+            if (rec?.cssRules && visitRules(rec.cssRules)) return true;
+          } catch { /* keep scanning the rule list */ }
+        }
+      } catch { /* unreadable rule list */ }
+      return false;
+    };
+    for (const sheet of sheets) {
+      let rules: unknown;
+      try { rules = (sheet as { cssRules?: unknown }).cssRules; } catch { continue; }
+      if (visitRules(rules)) return true;
+    }
+    return false;
+  } catch { return false; }
+}
+
 /** Explicit reading-order of ONE element: inline declaration, else the
  *  COMPUTED value when the engine reports a non-empty integer (a stylesheet
  *  rule on a wrapper counts; an absent/empty computed value does not). */
@@ -317,15 +382,14 @@ function explicitReadingOrderOf(el: Element | null): number | null {
   }
   const parsed = computedIntegerValue(el, 'readingOrder');
   if (parsed !== null) {
-    // A VALID computed value is present — including a cascaded 0 (a
-    // stylesheet !important 0 overriding an inline declaration the
-    // engine dropped/notionally carries, exactly the parity case the
-    // non-explicit readingOrderOf returns). Returning null for it kept
-    // walking ancestors and let a wrapper's reading-order misposition
-    // this element. Engines report no valid value (null) when no rule
-    // applies, so only a truly absent computed value keeps the walk
-    // going (a wrapper's non-zero still positions descendants then).
-    return parsed;
+    if (parsed !== 0) return parsed;
+    // A computed 0 with NO inline declaration is the indistinguishable
+    // default every element reports — EXCEPT when an author rule actually
+    // sets reading-order: 0 on this element (a cascaded zero, e.g. a
+    // stylesheet !important 0), which must stay explicit so a wrapper's
+    // reading-order does not misposition this element. Detect that via
+    // CSSOM; otherwise return null and keep walking ancestors.
+    return hasAuthorRuleForProperty(el, 'reading-order') ? 0 : null;
   }
   return null;
 }
@@ -359,10 +423,10 @@ function cssOrderOf(el: Element | null): number {
   return computed !== null ? computed : 0;
 }
 
-/** Explicit CSS `order` of ONE element: inline declaration, else the
- *  COMPUTED value when the engine reports a valid integer — INCLUDING a
- *  cascaded 0 (parity with cssOrderOf; see explicitReadingOrderOf). Only a
- *  truly absent computed value (null) keeps the ancestor walk going. */
+/** Explicit CSS `order` of ONE element: inline declaration, else a COMPUTED
+ *  non-zero value, else a cascaded 0 detected via an author rule (see
+ *  explicitReadingOrderOf). A bare computed 0 — the default every element
+ *  reports — is NOT explicit and must not stop the ancestor walk. */
 function explicitCssOrderOf(el: Element | null): number | null {
   if (!el) return null;
   const inline = parseInlineIntegerDeclaration(el, 'order');
@@ -377,7 +441,9 @@ function explicitCssOrderOf(el: Element | null): number | null {
     return inline.value;
   }
   const parsed = computedIntegerValue(el, 'order');
-  return parsed;
+  if (parsed === null) return null;
+  if (parsed !== 0) return parsed;
+  return hasAuthorRuleForProperty(el, 'order') ? 0 : null;
 }
 
 /** Effective CSS `order` for reading-flow tie-breaks: the nearest
@@ -409,9 +475,32 @@ function isPopoverElement(node: Element): boolean {
  *  flat-tree walks plus a `tabbableIn` — on EVERY mutation record batch. */
 function mutationAddsIframeOrPopover(mutations: ReadonlyArray<MutationRecord>): boolean {
   for (const record of mutations) {
+    // Attribute-only popover changes (adding `popover` to an existing
+    // element, or `popovertarget` to an existing button) arrive with no
+    // added nodes: gate them in on the target / attribute name itself.
+    try {
+      if (record.type === 'attributes') {
+        const target = record.target;
+        if (target && target.nodeType === 1) {
+          const el = target as Element;
+          try {
+            if (el.tagName === 'IFRAME') return true;
+            if (isPopoverElement(el)) return true;
+            if ((el as HTMLElement).getAttribute?.('popovertarget')) return true;
+            if (popoverTargetElementOf(el)) return true;
+          } catch { /* fall through to the attribute-name check */ }
+          const attrName = (record as { attributeName?: unknown }).attributeName;
+          if (attrName === 'popover' || attrName === 'popovertarget') return true;
+        }
+        continue;
+      }
+    } catch { /* keep scanning the batch */ }
     for (const node of record.addedNodes) {
       if (!node || node.nodeType !== 1) continue;
-      for (const el of flatElements(node as Element)) {
+      // allTreeElements, not flatElements: a new shadow host's LIGHT
+      // children (e.g. an unassigned popover) are invisible to the flat
+      // walk, which descends only into the shadow tree.
+      for (const el of allTreeElements(node as Element)) {
         try {
           if (el.tagName === 'IFRAME') return true;
           if (isPopoverElement(el)) return true;
@@ -594,8 +683,11 @@ function cachedInvokerStillTargets(cached: Element, popover: Element): boolean {
  *  out-of-dialog button names the same id), while single-trigger
  *  consumers take the first, exactly as before. */
 function findAllPopoverTriggers(popover: Element, preferredCandidates: Iterable<Element> = []): HTMLElement[] {
+  // Declared OUTSIDE the try: a throw anywhere below (e.g. an unguarded
+  // whole-document scan over a hostile fixture) must preserve the triggers
+  // already found, never discard them to an empty result.
+  const triggers: HTMLElement[] = [];
   try {
-    const triggers: HTMLElement[] = [];
     const seenTriggers = new Set<Element>();
     const addTrigger = (candidate: Element): void => {
       if (seenTriggers.has(candidate)) return;
@@ -609,6 +701,14 @@ function findAllPopoverTriggers(popover: Element, preferredCandidates: Iterable<
       if (cachedInvokerStillTargets(cached, popover)) addTrigger(cached);
       else { try { popoverInvokerCache.delete(popover); } catch { /* gone */ } }
     }
+    // Short-circuit: the popover's own native invoker or a still-valid
+    // toggle-time cached invoker IS the actual trigger — scanning the
+    // whole document (and the popover's own tree) on every call made
+    // tabbableIn's scope/anchor resolution O(scopes x document). The full
+    // multi-trigger scan below only runs when neither authority exists
+    // (e.g. engines/fixtures with no native invoker), preserving the
+    // every-declaring-button gathering for that case.
+    if (triggers.length > 0) return triggers;
     const id = (popover as HTMLElement).id;
     const seen = new Set<Element>();
     // Candidate lists in authority order (preferred, document, own tree),
@@ -646,9 +746,13 @@ function findAllPopoverTriggers(popover: Element, preferredCandidates: Iterable<
       }
     };
     const collectExact = (list: Element[]): void => { collectNative(list); collectAttr(list, true); };
-    collectExact(takeList(preferredCandidates));
-    const docRoot = popover.ownerDocument?.documentElement;
-    if (docRoot) collectExact(takeList(allTreeElements(docRoot)));
+    // Each scan is guarded individually: a throwing candidate list or tree
+    // walk must not discard triggers already found by earlier scans.
+    try { collectExact(takeList(preferredCandidates)); } catch { /* keep found triggers */ }
+    try {
+      const docRoot = popover.ownerDocument?.documentElement;
+      if (docRoot) collectExact(takeList(allTreeElements(docRoot)));
+    } catch { /* keep found triggers */ }
     try {
       collectExact(takeList(allTreeElements(topmostComposedAncestor(popover))));
     } catch { /* no detached-tree candidates */ }
@@ -656,7 +760,7 @@ function findAllPopoverTriggers(popover: Element, preferredCandidates: Iterable<
     // follow, in the same list order.
     for (const list of lists) collectAttr(list, false);
     return triggers;
-  } catch { return []; }
+  } catch { return triggers; }
 }
 
 /** The actual invoker for `popover`, in authority order (see
@@ -2492,7 +2596,7 @@ export function useModalFocus(
               }
             } catch { /* cross-origin subframe tree: boundary guard covers it */ }
           });
-          frameObserver.observe(doc, { childList: true, subtree: true });
+          frameObserver.observe(doc, { childList: true, subtree: true, attributes: true, attributeFilter: ['popover', 'popovertarget'] });
           iframeCleanups.push(() => frameObserver.disconnect());
         }
       } catch { /* frame document unobservable: attach-time recursion stands */ }
@@ -2523,7 +2627,7 @@ export function useModalFocus(
       const observer = new MutationObserver((mutations) => {
         if (mutationAddsIframeOrPopover(mutations)) scanIframes();
       });
-      observer.observe(shadowRoot, { childList: true, subtree: true });
+      observer.observe(shadowRoot, { childList: true, subtree: true, attributes: true, attributeFilter: ['popover', 'popovertarget'] });
       iframeCleanups.push(() => {
         observer.disconnect();
         observedShadowRoots.delete(shadowRoot);
@@ -2600,7 +2704,7 @@ export function useModalFocus(
       iframeObserver = new MutationObserver((mutations) => {
         if (mutationAddsIframeOrPopover(mutations)) scanIframes();
       });
-      iframeObserver.observe(dialogRef.current, { childList: true, subtree: true });
+      iframeObserver.observe(dialogRef.current, { childList: true, subtree: true, attributes: true, attributeFilter: ['popover', 'popovertarget'] });
     }
     // Focus-boundary guard for frames we cannot listen into: once focus has
     // entered an inaccessible frame, a focusin landing OUTSIDE the dialog is
@@ -2697,6 +2801,18 @@ export function useModalFocus(
       const frame = enteredInaccessibleFrame;
       enteredInaccessibleFrame = null;
       const items = focusable();
+      // Gathered-items exception (Tab-path parity): a body-portaled
+      // popover's item is part of `items` (gathered in tabbableIn) even
+      // though composedContains(dialog, ...) above is false for it — focus
+      // landing on such an item after entering an inaccessible frame is
+      // INSIDE the trap's sequence, not a frame exit, so do not rescue
+      // focus away from it. The deep active element resolves shadow
+      // retargeting, exactly as the Tab path's activeInItems check does.
+      try {
+        const deepTarget = deepActiveElement(document) as HTMLElement | null;
+        if (items.includes(target as HTMLElement)
+          || (deepTarget !== null && items.includes(deepTarget))) return;
+      } catch { /* gathered check unavailable: boundary rescue stands */ }
       // Direction by COMPOSED (flat-tree) position, not
       // compareDocumentPosition: a slotted/shadow frame and the exit
       // target in different trees compare as DISCONNECTED there, so the

@@ -56,6 +56,10 @@ describe('download cancel', () => {
     expect(isCancelledDownload({ state: 'error', error: 'Download cancelled.' })).toBe(true);
     expect(isCancelledDownload({ state: 'error', error: 'disk full' })).toBe(false);
     expect(isCancelledDownload({ state: 'downloading' })).toBe(false);
+    // Round-34: a downloading card carrying a cancel MESSAGE is still not
+    // a cancelled download — only state 'cancelled', or state 'error' with
+    // the cancel message, counts (the message alone must not drop the card).
+    expect(isCancelledDownload({ state: 'downloading', error: 'Download cancelled.' })).toBe(false);
     expect(isCancelMessage(new Error('Download cancelled.'))).toBe(true);
     expect(isCancelMessage('disk full')).toBe(false);
   });
@@ -72,6 +76,13 @@ describe('replaceWallpaper', () => {
     const out = replaceWallpaper(current, [item('a', 'server'), item('b', 'new')], 'b');
     expect(out.map((w) => w.title)).toEqual(['edited', 'new']);
     expect(replaceWallpaper(current, [], 'b')).toBe(current);
+    // Round-34: a title change RE-SORTS (re-inserted at its sorted
+    // position), it does not stay in its old slot — Bravo→Zebra moves
+    // the item from the middle to the end.
+    const sorted = [item('a', 'Alpha'), item('b', 'Bravo'), item('c', 'Charlie')];
+    const moved = replaceWallpaper(sorted, [item('b', 'Zebra')], 'b');
+    expect(moved.map((w) => w.wallpaperId)).toEqual(['a', 'c', 'b']);
+    expect(moved.map((w) => w.title)).toEqual(['Alpha', 'Charlie', 'Zebra']);
   });
 });
 
@@ -100,6 +111,9 @@ describe('load', () => {
     useAppStore.setState({
       playlists: seededPlaylists, playlistsLoaded: true, selectedPlaylistId: 'keep-pl',
       savedAlbums: seededAlbums, presetsByWallpaper: seededPresets, steamAccount: 'keep-user',
+      // Round-34: seed the per-slice loaded gates too (true) — the light
+      // path must preserve them, not reset them to the initial false.
+      savedAlbumsLoaded: true, presetsLoaded: true,
     });
     await useAppStore.getState().refreshAll({ light: true });
     const cmds = invokeMock.mock.calls.map((c) => c[0]);
@@ -131,6 +145,10 @@ describe('load', () => {
     expect(useAppStore.getState().selectedPlaylistId).toBe('keep-pl');
     expect(useAppStore.getState().savedAlbums).toEqual(seededAlbums);
     expect(useAppStore.getState().presetsByWallpaper).toEqual(seededPresets);
+    // Round-34: the seeded loaded gates survive the light load (a light
+    // landing resetting them to false would pass every assert above).
+    expect(useAppStore.getState().savedAlbumsLoaded).toBe(true);
+    expect(useAppStore.getState().presetsLoaded).toBe(true);
     expect(useAppStore.getState().steamAccount).toBe('keep-user');
   });
 
@@ -141,6 +159,59 @@ describe('load', () => {
     invokeMock.mockImplementation(async () => []);
     await useAppStore.getState().refreshAll();
     expect(useAppStore.getState().loadFailed).toBe(false);
+  });
+
+  it('round-34: overlapping loads seq guard — a stale success cannot clear a newer failure, and a stale failure cannot flag a newer success', async () => {
+    // Only the NEWEST load may clear/set loadFailed (refreshAll captures
+    // the loadAll seq and guards both paths on it; loadAll drops a stale
+    // snapshot outright). Sequential legs above cannot see a missing
+    // guard — both directions are raced here with gated settings_get.
+    // Direction 1: stale SUCCESS landing after a NEWER failure.
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => { releaseFirst = resolve; });
+    let settingsCalls = 0;
+    invokeMock.mockImplementation(async (cmd) => {
+      if (cmd === 'settings_get') {
+        settingsCalls += 1;
+        if (settingsCalls === 1) { await firstGate; return { fpsCap: 111 }; }
+        throw new Error('newer load failed');
+      }
+      return [];
+    });
+    const first = useAppStore.getState().refreshAll();
+    await vi.waitFor(() => expect(settingsCalls).toBe(1));
+    const second = useAppStore.getState().refreshAll();
+    await expect(second).rejects.toThrow('newer load failed');
+    expect(useAppStore.getState().loadFailed).toBe(true);
+    releaseFirst();
+    await first; // stale success resolves (dropped), never throws
+    // …and must NOT clear the newer failure's flag (nor land its snapshot).
+    expect(useAppStore.getState().loadFailed).toBe(true);
+    expect(useAppStore.getState().loaded).toBe(false);
+
+    // Direction 2: stale FAILURE landing after a NEWER success.
+    settingsCalls = 0;
+    let rejectFirst!: (error: Error) => void;
+    const firstFailGate = new Promise<unknown>((_resolve, reject) => { rejectFirst = reject; });
+    invokeMock.mockImplementation(async (cmd) => {
+      if (cmd === 'settings_get') {
+        settingsCalls += 1;
+        if (settingsCalls === 1) return firstFailGate;
+        return { fpsCap: 222 };
+      }
+      return [];
+    });
+    const staleFirst = useAppStore.getState().refreshAll();
+    const staleAssert = expect(staleFirst).rejects.toThrow('stale load failed');
+    await vi.waitFor(() => expect(settingsCalls).toBe(1));
+    await useAppStore.getState().refreshAll(); // newer success lands
+    expect(useAppStore.getState().loadFailed).toBe(false);
+    expect(useAppStore.getState().settings).toEqual({ fpsCap: 222 });
+    rejectFirst(new Error('stale load failed'));
+    await staleAssert; // the stale caller still sees its own failure…
+    // …but it must NOT flag loadFailed over the newer success.
+    expect(useAppStore.getState().loadFailed).toBe(false);
+    expect(useAppStore.getState().settings).toEqual({ fpsCap: 222 });
   });
 
   it('runs one album migration at a time and counts "not found" albums as done', async () => {

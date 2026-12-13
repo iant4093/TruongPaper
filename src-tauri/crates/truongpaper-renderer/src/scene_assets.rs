@@ -291,6 +291,9 @@ impl EffectCondition {
             "le" => actual <= self.value,
             "lt" => actual < self.value,
             "ne" => (actual - self.value).abs() > 1e-9,
+            // Unsatisfiable marker (empty/all-nonnumeric in-lists):
+            // no actual value can satisfy it.
+            "never" => false,
             // A scalar `op: "in"` carries its single candidate in `value`
             // (`values` empty): match equality against it, not the empty list.
             "in" => {
@@ -332,12 +335,25 @@ fn condition_from_value(name: &str, v: &Value) -> Option<EffectCondition> {
             "in" => "in",
             _ => "eq",
         };
-        let value_v = v.get("value").or_else(|| v.get("condition"));
+        // A present-but-null `value` counts as absent for fallback
+        // selection: it must not shadow a usable `condition` spelling.
+        let value_v = v
+            .get("value")
+            .filter(|x| !matches!(x, Value::Null))
+            .or_else(|| v.get("condition").filter(|x| !matches!(x, Value::Null)));
         let value_v = value_v?;
         if let Value::Array(items) = value_v {
             let values: Vec<f64> = items.iter().filter_map(condition_number).collect();
             if values.is_empty() {
-                return None;
+                // Empty/all-nonnumeric in-list: never matches (an
+                // unsatisfiable marker), instead of dropping the
+                // condition so `conditions_met` passes unconditionally.
+                return Some(EffectCondition {
+                    name,
+                    op: "never".to_string(),
+                    value: 0.0,
+                    values: Vec::new(),
+                });
             }
             // An array value keeps the declared op: only `op: "in"` (or an
             // absent op) reads the list as in-list candidates; a declared
@@ -362,7 +378,14 @@ fn condition_from_value(name: &str, v: &Value) -> Option<EffectCondition> {
     if let Value::Array(items) = v {
         let values: Vec<f64> = items.iter().filter_map(condition_number).collect();
         if values.is_empty() {
-            return None;
+            // Empty/all-nonnumeric in-list: never matches (see the
+            // comparison-object array arm above).
+            return Some(EffectCondition {
+                name,
+                op: "never".to_string(),
+                value: 0.0,
+                values: Vec::new(),
+            });
         }
         return Some(EffectCondition {
             name,
@@ -397,22 +420,35 @@ fn parse_conditions(v: &Value) -> Vec<EffectCondition> {
             }
         }
     };
-    let push_object_entry =
-        |c: Option<EffectCondition>, out: &mut Vec<EffectCondition>, scope_start: usize| {
-            if let Some(c) = c {
-                if let Some(pos) = out[scope_start..]
-                    .iter()
-                    .position(|e| e.name == c.name)
-                    .map(|p| p + scope_start)
-                {
-                    out.remove(pos);
-                }
-                if out.len() < MAX_CONDITIONS {
-                    out.push(c);
-                }
+    // Duplicate keys within one object are last-wins even when the
+    // later entry is unparseable: the earlier entry is removed
+    // regardless (leaving it would let a dead first spelling shadow
+    // the winning later key's (failed) condition).
+    let push_object_entry = |name: &str,
+                             c: Option<EffectCondition>,
+                             out: &mut Vec<EffectCondition>,
+                             scope_start: usize| {
+        let name = name.trim();
+        if let Some(pos) = out[scope_start..]
+            .iter()
+            .position(|e| e.name == name)
+            .map(|p| p + scope_start)
+        {
+            out.remove(pos);
+        }
+        if let Some(c) = c {
+            if out.len() < MAX_CONDITIONS {
+                out.push(c);
             }
-        };
-    let Some(raw) = v.get("conditions").or_else(|| v.get("condition")) else {
+        }
+    };
+    // A present-but-null `conditions` counts as absent for fallback
+    // selection: it must not shadow a usable `condition` spelling.
+    let Some(raw) = v
+        .get("conditions")
+        .filter(|x| !matches!(x, Value::Null))
+        .or_else(|| v.get("condition").filter(|x| !matches!(x, Value::Null)))
+    else {
         return out;
     };
     match raw {
@@ -426,7 +462,12 @@ fn parse_conditions(v: &Value) -> Vec<EffectCondition> {
                     if let Value::Object(entries) = item {
                         let scope_start = out.len();
                         for (k, val) in entries {
-                            push_object_entry(condition_from_value(k, val), &mut out, scope_start);
+                            push_object_entry(
+                                k,
+                                condition_from_value(k, val),
+                                &mut out,
+                                scope_start,
+                            );
                         }
                     }
                 }
@@ -441,7 +482,7 @@ fn parse_conditions(v: &Value) -> Vec<EffectCondition> {
             } else if let Value::Object(entries) = raw {
                 let scope_start = out.len();
                 for (k, val) in entries {
-                    push_object_entry(condition_from_value(k, val), &mut out, scope_start);
+                    push_object_entry(k, condition_from_value(k, val), &mut out, scope_start);
                 }
             }
         }
@@ -937,5 +978,41 @@ mod tests {
         assert_eq!(out.len(), 2, "{out:?}");
         assert_eq!(out[0].op, "ge");
         assert_eq!(out[1].op, "le");
+    }
+
+    #[test]
+    fn round34_condition_null_fallbacks_empty_inlists_and_dup_unparseable() {
+        // Present-null `conditions` counts as absent: the `condition`
+        // spelling is selected instead of an empty (always-met) list.
+        let v = Value::parse(r#"{"conditions":null,"condition":{"x":1}}"#).unwrap();
+        let out = parse_conditions(&v);
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert_eq!(out[0].name, "x");
+        // Present-null `value` counts as absent: the `condition`
+        // spelling inside a comparison object is selected.
+        let c = condition_from_value(
+            "x",
+            &Value::parse(r#"{"op":"ge","value":null,"condition":4}"#).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(c.op, "ge");
+        assert_eq!(c.value, 4.0);
+        // Empty / all-nonnumeric in-lists parse to a never-matching
+        // condition (not dropped): conditions_met must fail.
+        for src in [r#"{"x":[]}"#, r#"{"x":["a",null]}"#] {
+            let v = Value::parse(&format!(r#"{{"conditions":{src}}}"#)).unwrap();
+            let out = parse_conditions(&v);
+            assert_eq!(out.len(), 1, "{src}: {out:?}");
+            assert!(!out[0].matches(0.0), "{src}");
+            assert!(!out[0].matches(1.0), "{src}");
+        }
+        let c =
+            condition_from_value("x", &Value::parse(r#"{"op":"in","value":[]}"#).unwrap()).unwrap();
+        assert!(!c.matches(0.0));
+        // Duplicate key whose later entry is unparseable: last-wins
+        // removal drops the earlier entry too.
+        let v = Value::parse(r#"{"conditions":{"x":1,"x":"abc"}}"#).unwrap();
+        let out = parse_conditions(&v);
+        assert!(out.is_empty(), "{out:?}");
     }
 }

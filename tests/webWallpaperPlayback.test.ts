@@ -142,9 +142,14 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
       // DOM: the same Attr node stays associated, its value changes —
       // round-24 #98 fake-fidelity fix; the old detach behaviour made
       // removeAttributeNode(old) throw after a string set, which no
-      // browser does).
+      // browser does). Round-34: with NO node attached yet the string
+      // set CREATES one (real DOM associates an Attr for a first set),
+      // so node-form presence probes (getAttributeNodeNS) see a
+      // string-seeded attribute as present — without it a present
+      // removal read absent and its throw wrongly survived.
       const prevNode = this.attrNodes.get(key) as { value?: string } | undefined;
       if (prevNode) nativeAttrValueSet(prevNode, value);
+      else this.attrNodes.set(key, { name: key, value: String(value), ownerElement: this });
       this.attrs.set(key, String(value));
       if (key === 'src') this.srcLevel = String(value);
     }
@@ -761,9 +766,12 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
       // String-form set UPDATES any attached Attr node IN PLACE (real
       // DOM — round-24 #98 fake-fidelity fix, mirroring the media fake):
       // the same node stays associated with its new value, so a later
-      // removeAttributeNode(old) succeeds.
+      // removeAttributeNode(old) succeeds. Round-34: with no node
+      // attached yet the string set CREATES one (media twin), so a
+      // string-seeded <source> src reads present to the node probe.
       const prevNode = this.attrNodes.get(key) as { value?: string } | undefined;
       if (prevNode) nativeAttrValueSet(prevNode, value);
+      else this.attrNodes.set(key, { name: key, value: String(value), ownerElement: this });
       this.attrs.set(key, String(value));
       if (key === 'src') this.srcLevel = String(value);
     }
@@ -5166,6 +5174,40 @@ it('observer records WITH target: target scans wire shadow roots + sync subframe
   expect(playing.paused).toBe(false); // control replayed
 });
 
+it('round-34: processSourceResetRecords marks AFTER its legs — a record whose leg THROWS is reprocessed on redelivery', async () => {
+  const p = page();
+  const { win, idle, playing } = p;
+  win.__truongpaper_set_paused(true);
+  await idle.play(); // suppressed + deferred while paused
+  await playing.play(); // control
+  expect(idle.paused).toBe(true);
+  const sourceNode = new p.FakeSourceElement();
+  // A record whose addedNodes leg throws on FIRST delivery (the
+  // processSourceResetRecords iteration), healed for the redelivery.
+  // The record is marked processed only AFTER its legs complete, so
+  // the healed redelivery of the SAME record object must re-run the
+  // <source>-reset leg and discard idle's deferred play; a
+  // mark-before-legs mutant would skip it and replay at thaw.
+  let throwOnce = true;
+  const record: { target: typeof idle; removedNodes: unknown[] } = { target: idle, removedNodes: [] };
+  Object.defineProperty(record, 'addedNodes', {
+    get() {
+      if (throwOnce) { throwOnce = false; throw new Error('addedNodes boom'); }
+      return [sourceNode];
+    },
+  });
+  p.mutationObservers[0].cb([record] as never);
+  // First delivery: the leg threw (swallowed by the callback's guard)
+  // BEFORE any marking/discarding — the deferred play is intact.
+  expect(idle.paused).toBe(true);
+  expect(throwOnce).toBe(false); // the throw really fired
+  // Redeliver the identical object, healed: unmarked → reprocessed.
+  p.mutationObservers[0].cb([record] as never);
+  win.__truongpaper_set_paused(false);
+  expect(idle.paused).toBe(true); // NOT replayed: redelivery's leg discarded it
+  expect(playing.paused).toBe(false); // control replayed
+});
+
 it('prunes a shadow root when its host disconnects, and rewires it when the host is removed and reinserted', () => {
   const p = page();
   const { win } = p;
@@ -7126,6 +7168,41 @@ it('round-33: stale-budget spare — prior drain naming the element → append <
   expect(idle.paused).toBe(true); // NOT replayed: gen == baseline, no spare
 });
 
+it('round-34: play-time source fingerprint POSITIVE — source in children AT play(), append+play before callback, NO prior drain → thaw replays', async () => {
+  const p = page();
+  const { win, idle, playing } = p;
+  const observer = p.mutationObservers[0];
+  // POSITIVE: the appended <source> is in idle.children when play()
+  // records the deferred intent, so the play-time snapshot contains
+  // it. NO prior drain names idle (lastObserverDrainGen stays -1), so
+  // the drain-baseline spare of the round-33 leg above cannot fire —
+  // only the play-time fingerprint spare spares this post-append play.
+  const appended = new p.FakeSourceElement();
+  appended.parentNode = idle;
+  idle.children.push(appended);
+  win.__truongpaper_set_paused(true);
+  await playing.play(); // control
+  await idle.play(); // post-append play, snapshot includes `appended`
+  expect(idle.paused).toBe(true); // still suppressed while paused
+  observer.cb([{ target: idle, addedNodes: [appended], removedNodes: [] }] as never);
+  win.__truongpaper_set_paused(false);
+  expect(idle.paused).toBe(false); // SURVIVED via the play-time fingerprint: replayed at thaw
+  expect(playing.paused).toBe(false); // control replayed
+  // CONTROL: play() issued BEFORE the source enters children (snapshot
+  // misses it) — the same-shaped callback must DISCARD, so a blanket
+  // spare for every append leg would fail here.
+  const stray = new p.Media();
+  stray.tagName = 'VIDEO';
+  win.__truongpaper_set_paused(true);
+  await stray.play(); // snapshot empty: no fingerprint cover
+  const late = new p.FakeSourceElement();
+  late.parentNode = stray;
+  stray.children.push(late);
+  observer.cb([{ target: stray, addedNodes: [late], removedNodes: [] }] as never);
+  win.__truongpaper_set_paused(false);
+  expect(stray.paused).toBe(true); // NOT replayed: no fingerprint spare
+});
+
 it('round-33: removeAttributeNodeNS ABSENT legs (media + <source>) throw but the deferred intent SURVIVES; getAttributeNodeNS fake + arg-order pin', async () => {
   const p = page();
   const { win } = p;
@@ -7200,6 +7277,42 @@ it('round-33: removeAttributeNodeNS ABSENT legs (media + <source>) throw but the
   presentSource.removeAttributeNodeNS(null, 'src');
   win.__truongpaper_set_paused(false);
   expect(parent2.paused).toBe(true); // NOT replayed: present child removal discarded
+  // Leg 6 — media STRING-seeded PRESENT (round-34): setAttribute('src')
+  // created an attached Attr node, so the node probe sees present: the
+  // removal is associated (no throw) and DISCARDS the deferred intent.
+  const stringSeeded = new p.Media();
+  stringSeeded.tagName = 'VIDEO';
+  stringSeeded.setAttribute('src', 'string-seeded.mp4');
+  const seededNode = stringSeeded.getAttributeNodeNS(null, 'src') as { name: string; value: string; ownerElement?: unknown } | null;
+  expect(seededNode).not.toBeNull();
+  expect(seededNode).toMatchObject({ name: 'src', value: 'string-seeded.mp4' });
+  expect(seededNode!.ownerElement).toBe(stringSeeded);
+  win.__truongpaper_set_paused(true);
+  await stringSeeded.play();
+  expect(stringSeeded.paused).toBe(true);
+  expect(() => stringSeeded.removeAttributeNodeNS(null, 'src')).not.toThrow();
+  win.__truongpaper_set_paused(false);
+  expect(stringSeeded.paused).toBe(true); // NOT replayed: string-seeded present removal discarded
+  expect(stringSeeded.getAttributeNodeNS(null, 'src')).toBeNull();
+  expect(stringSeeded.src).toBe('');
+  // Leg 7 — <source> STRING-seeded PRESENT (round-34 twin): the child's
+  // string set created its Attr node, so the parent's discarding
+  // removal resolves through the probe instead of throwing absent.
+  const parent3 = new p.Media();
+  parent3.tagName = 'VIDEO';
+  const stringSource = new p.FakeSourceElement();
+  stringSource.parentNode = parent3;
+  parent3.children.push(stringSource);
+  stringSource.setAttribute('src', 'string-seeded-source.mp4');
+  const seededChildNode = stringSource.getAttributeNodeNS(null, 'src') as { name: string; value: string; ownerElement?: unknown } | null;
+  expect(seededChildNode).not.toBeNull();
+  expect(seededChildNode!.ownerElement).toBe(stringSource);
+  win.__truongpaper_set_paused(true);
+  await parent3.play();
+  expect(parent3.paused).toBe(true);
+  expect(() => stringSource.removeAttributeNodeNS(null, 'src')).not.toThrow();
+  win.__truongpaper_set_paused(false);
+  expect(parent3.paused).toBe(true); // NOT replayed: string-seeded present child removal discarded
 });
 
 it('round-33: NamedNodeMap ABSENT remove legs throw but the deferred intent SURVIVES (media + <source> maps; remove legs clear only after a successful native remove)', async () => {
@@ -7300,6 +7413,34 @@ it('round-33: drain-ordering UNPAUSED leg — QUEUED records (reinsert+swap, sam
   p.mutationObservers[0].cb([]);
   expect(p.mutationObservers[0].queuedRecords).toHaveLength(0);
   expect(playing.paused).toBe(false); // replayed on the queued reinsert drain
+});
+
+it('round-34: DIRECT callback multi-record [insertion-before-removal] — interleave + prune-after keeps the final removal park', async () => {
+  const p = page();
+  const { playing } = p;
+  const observer = p.mutationObservers[0];
+  // Natively playing, finally detached, and NO park yet (no removal
+  // record has run). Delivered DIRECTLY via the observer callback —
+  // contrast the queued cb([]) prune-drain leg above, which never
+  // exercises this callback's own interleave/prune-after ordering.
+  playing.paused = false;
+  playing.isConnected = false;
+  observer.cb([
+    { target: p.root, addedNodes: [playing], removedNodes: [] }, // stale insertion FIRST
+    { target: p.root, addedNodes: [], removedNodes: [playing] }, // final removal SECOND
+  ] as never);
+  // Interleave: rec1's restore is a no-op (nothing parked yet), rec2's
+  // drop parks was-playing; the prune-after backstop then runs against
+  // the just-parked element and must leave it parked while detached.
+  // A drops-then-restores batching would instead let rec1's restore
+  // (isConnected false) unpark the park rec2 just created.
+  expect(playing.paused).toBe(false); // native was-playing state untouched by the park
+  // The surviving park is observable on a genuine reinsertion (fixture
+  // flip makes the replay visible, cf. the map-wrap park legs):
+  playing.paused = true;
+  playing.isConnected = true;
+  observer.cb([{ target: p.root, addedNodes: [playing], removedNodes: [] }] as never);
+  expect(playing.paused).toBe(false); // replayed via the surviving park: final removal was the last word
 });
 
 it('round-33: pause-sweep THROW legs — a throwing document query / getAnimations does not abort the rest of the sweep', async () => {

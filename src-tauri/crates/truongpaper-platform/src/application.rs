@@ -60,6 +60,57 @@ pub(crate) fn window_rect_area(left: i32, right: i32, top: i32, bottom: i32) -> 
     i128::from(width) * i128::from(height)
 }
 
+/// Minimum plausible size for a candidate application-wallpaper window:
+/// a splash/helper/tool surface is routinely far below this (or 0-area,
+/// or its rect query fails outright), while a real wallpaper window is
+/// launched at monitor size. A candidate below this is never adopted.
+pub(crate) const MIN_WINDOW_WIDTH: i64 = 100;
+/// See [`MIN_WINDOW_WIDTH`].
+pub(crate) const MIN_WINDOW_HEIGHT: i64 = 100;
+/// See [`MIN_WINDOW_WIDTH`].
+pub(crate) const MIN_WINDOW_AREA: i128 = MIN_WINDOW_WIDTH as i128 * MIN_WINDOW_HEIGHT as i128;
+
+/// Whether a visible, unowned, job-owned top-level window's observed
+/// geometry is plausible as the wallpaper window (round-34): the rect
+/// query succeeded, it is not a tool window, it meets the minimum
+/// size above, and — when the target screen size is known — it is not
+/// absurdly larger than that screen (generous headroom: up to twice
+/// the screen in each dimension, so a startup window spanning more
+/// than the target monitor still qualifies, while a garbage/extreme
+/// foreign rect can no longer outrank the real window by area). A
+/// failed rect query is implausible here; the Windows search ranks
+/// such candidates last (see `find_window_candidate`) instead of
+/// letting their default 0-area rect be selected.
+pub(crate) fn window_candidate_plausible(
+    rect_ok: bool,
+    width: i64,
+    height: i64,
+    tool_window: bool,
+    screen_width: i64,
+    screen_height: i64,
+) -> bool {
+    if !rect_ok || tool_window {
+        return false;
+    }
+    if width < MIN_WINDOW_WIDTH || height < MIN_WINDOW_HEIGHT {
+        return false;
+    }
+    let area = i128::from(width) * i128::from(height);
+    if area < MIN_WINDOW_AREA {
+        return false;
+    }
+    if screen_width > 0 && screen_height > 0 {
+        if width > screen_width.saturating_mul(2) || height > screen_height.saturating_mul(2) {
+            return false;
+        }
+        let screen_area = i128::from(screen_width) * i128::from(screen_height);
+        if area > screen_area.saturating_mul(4) {
+            return false;
+        }
+    }
+    true
+}
+
 #[cfg(target_os = "windows")]
 pub use imp::{ApplicationWallpaperProcess, MonitorRect, WINDOW_SEARCH_TIMEOUT};
 
@@ -78,7 +129,9 @@ mod imp {
     //!
     //! Pause: `NtSuspendProcess` / `NtResumeProcess` (ntdll) on every process of the job.
 
-    use super::{application_launch_args, monitor_rect_edge, window_rect_area};
+    use super::{
+        application_launch_args, monitor_rect_edge, window_candidate_plausible, window_rect_area,
+    };
     use parking_lot::Mutex;
     use std::os::windows::io::AsRawHandle;
     use std::os::windows::process::CommandExt;
@@ -379,13 +432,46 @@ mod imp {
         }
     }
 
-    /// The largest visible, unowned top-level window of any process in `pids`.
-    fn find_window_of(pids: &[u32]) -> Option<HWND> {
+    /// One window found by [`find_window_candidate`]: `plausible`
+    /// candidates meet [`window_candidate_plausible`]; the only
+    /// implausible candidate ever returned is the failed-rect fallback,
+    /// which ranks last (below every plausible candidate) and which
+    /// callers must not treat as a window to adopt yet — the spawn
+    /// search keeps polling past it for a plausible window instead of
+    /// attaching the first surface it sees (a splash adopted on the
+    /// first attach would otherwise be resized/stripped into looking
+    /// like the wallpaper window and kept permanently).
+    struct WindowCandidate {
+        hwnd: HWND,
+        plausible: bool,
+    }
+
+    /// The largest plausible visible, unowned top-level window of any
+    /// process in `pids` (screen size = the target monitor, for the
+    /// sanity bound), or — only when no plausible candidate exists —
+    /// the first visible window whose rect query failed, flagged
+    /// `plausible: false`. Tool windows (`WS_EX_TOOLWINDOW`) and
+    /// too-small / absurdly-large windows are excluded outright:
+    /// they are splash/helper surfaces, not the wallpaper window.
+    /// Visibility (`IsWindowVisible`, i.e. `WS_VISIBLE` unobscured by
+    /// a hidden owner) and unowned (`GW_OWNER` null) are required of
+    /// every candidate, plausible or fallback.
+    fn find_window_candidate(
+        pids: &[u32],
+        screen_width: i64,
+        screen_height: i64,
+    ) -> Option<WindowCandidate> {
         struct Ctx<'a> {
             pids: &'a [u32],
+            screen_width: i64,
+            screen_height: i64,
             // `i128`: see `window_rect_area` — an extreme foreign rect's area
             // exceeds `i64` when its two maximal spans are multiplied.
             best: Option<(HWND, i128)>,
+            // Failed-rect fallback, ranked last: first such window in
+            // enumeration (z-)order, returned only with no plausible
+            // candidate at all.
+            fallback: Option<HWND>,
         }
         unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
             let ctx = &mut *(lparam.0 as *mut Ctx);
@@ -404,20 +490,132 @@ mod imp {
             if String::from_utf16_lossy(&class[..len]) == "ConsoleWindowClass" {
                 return BOOL(1);
             }
+            // Tool windows are auxiliary surfaces (splashes, tooltips,
+            // helpers), never the wallpaper's main window: exclude them
+            // outright rather than ranking them by area. (An already
+            // attached window is a desktop child, not enumerated here,
+            // and our own strip sets this bit only after adoption — see
+            // `stored_window_plausible` for that path.)
+            let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+            let tool_window = ex_style & WS_EX_TOOLWINDOW.0 != 0;
+            if tool_window {
+                return BOOL(1);
+            }
             let mut r = RECT::default();
-            let _ = GetWindowRect(hwnd, &mut r);
+            let rect_ok = GetWindowRect(hwnd, &mut r).is_ok();
+            if !rect_ok {
+                // Rank last: remember as fallback only, never let the
+                // defaulted 0-area rect compete with (or, as the sole
+                // candidate, end the spawn search like) a real rect.
+                if ctx.fallback.is_none() {
+                    ctx.fallback = Some(hwnd);
+                }
+                return BOOL(1);
+            }
+            let width = i64::from(r.right) - i64::from(r.left);
+            let height = i64::from(r.bottom) - i64::from(r.top);
+            if !window_candidate_plausible(
+                true,
+                width,
+                height,
+                tool_window,
+                ctx.screen_width,
+                ctx.screen_height,
+            ) {
+                // Too small (below the minimum area) or absurdly large
+                // for the target screen: not a plausible wallpaper
+                // window, whatever its raw area would have ranked.
+                return BOOL(1);
+            }
             let area = window_rect_area(r.left, r.right, r.top, r.bottom);
             if ctx.best.is_none_or(|(_, a)| area > a) {
                 ctx.best = Some((hwnd, area));
             }
             BOOL(1)
         }
-        let mut ctx = Ctx { pids, best: None };
+        let mut ctx = Ctx {
+            pids,
+            screen_width,
+            screen_height,
+            best: None,
+            fallback: None,
+        };
         // SAFETY: `ctx` outlives the synchronous enumeration.
         unsafe {
             let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut Ctx as isize));
         }
-        ctx.best.map(|(h, _)| h)
+        if let Some((hwnd, _)) = ctx.best {
+            return Some(WindowCandidate {
+                hwnd,
+                plausible: true,
+            });
+        }
+        ctx.fallback.map(|hwnd| WindowCandidate {
+            hwnd,
+            plausible: false,
+        })
+    }
+
+    /// The largest *plausible* candidate from [`find_window_candidate`]
+    /// (the failed-rect fallback is never adopted through here).
+    fn find_window_of(pids: &[u32], screen_width: i64, screen_height: i64) -> Option<HWND> {
+        find_window_candidate(pids, screen_width, screen_height)
+            .and_then(|c| c.plausible.then_some(c.hwnd))
+    }
+
+    /// Whether `hwnd` already looks like a window *we* attached:
+    /// a `WS_CHILD` of the desktop parent (`Progman`/`WorkerW`).
+    ///
+    /// # Safety
+    /// `hwnd` must be a window handle (it may belong to another process);
+    /// read-only queries only.
+    unsafe fn window_looks_attached_by_us(hwnd: HWND) -> bool {
+        if GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_CHILD.0 == 0 {
+            return false;
+        }
+        match GetParent(hwnd) {
+            Ok(parent) if !parent.0.is_null() => {
+                crate::win_desktop::window_class_is(parent, "Progman")
+                    || crate::win_desktop::window_class_is(parent, "WorkerW")
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether a stored window still passes candidate plausibility
+    /// (round-34): the visible stored-window shortcut in
+    /// `current_window` must not keep accepting any visible job window
+    /// by pid+visibility alone, or a splash/helper adopted early would
+    /// be kept permanently. One waiver: `strip_window_chrome` sets
+    /// `WS_EX_TOOLWINDOW` on the window *we* attached, so the tool bit
+    /// alone does not disqualify a stored window that already looks
+    /// attached by us (desktop child) — fresh candidates get no waiver
+    /// (see `find_window_candidate`), which is what stops a splash
+    /// from being adopted in the first place.
+    ///
+    /// # Safety
+    /// `hwnd` must be a window handle; read-only queries only. Callers
+    /// re-check existence, job ownership and visibility themselves.
+    unsafe fn stored_window_plausible(hwnd: HWND, screen_width: i64, screen_height: i64) -> bool {
+        let mut class = [0u16; 64];
+        let len = (GetClassNameW(hwnd, &mut class).max(0) as usize).min(class.len());
+        if String::from_utf16_lossy(&class[..len]) == "ConsoleWindowClass" {
+            return false;
+        }
+        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        let tool_window = ex_style & WS_EX_TOOLWINDOW.0 != 0 && !window_looks_attached_by_us(hwnd);
+        let mut r = RECT::default();
+        let rect_ok = GetWindowRect(hwnd, &mut r).is_ok();
+        let width = i64::from(r.right) - i64::from(r.left);
+        let height = i64::from(r.bottom) - i64::from(r.top);
+        window_candidate_plausible(
+            rect_ok,
+            width,
+            height,
+            tool_window,
+            screen_width,
+            screen_height,
+        )
     }
 
     /// Strips the frame and taskbar presence of a foreign top-level window.
@@ -507,6 +705,14 @@ mod imp {
         /// confirmed pids, and so confirmation can key by (pid, creation).
         fn entries_result(&self) -> Result<Vec<(u32, u64)>, String> {
             self.job.process_ids_with_creation()
+        }
+
+        /// Target monitor size for window-candidate plausibility
+        /// (see `window_candidate_plausible`): the rect the wallpaper
+        /// window is launched/attached at.
+        fn target_screen_size(&self) -> (i64, i64) {
+            let rect = *self.rect.lock();
+            (i64::from(rect.width), i64::from(rect.height))
         }
 
         /// Whether the confirmed set already matches the desired state for
@@ -752,9 +958,13 @@ mod imp {
         }
 
         /// The stored window if it still exists, still belongs to the job,
-        /// and is visible (a hidden stored window with a visible
-        /// replacement candidate is superseded by that candidate), else
-        /// a fresh search (which filters by job pid the same way). A failed/
+        /// is visible, *and* is still a plausible candidate (see
+        /// `stored_window_plausible` — pid+visibility alone would keep a
+        /// splash/helper adopted early forever; an implausible stored
+        /// window falls through to a fresh search for a better
+        /// candidate, exactly as a hidden one does), else a fresh
+        /// search (which filters by job pid and candidate plausibility
+        /// the same way). A failed/
         /// overflowing pid query is unknown: keep the stored HWND untouched
         /// and skip the re-find entirely for this pass (returning `None`
         /// here, retrying next pass) rather than searching with a
@@ -774,6 +984,7 @@ mod imp {
                     return (None, true);
                 }
             };
+            let (screen_width, screen_height) = self.target_screen_size();
             let stored = *self.hwnd.lock();
             if let Some(h) = stored {
                 let hwnd = HWND(h as *mut _);
@@ -782,24 +993,43 @@ mod imp {
                     && pids.contains(&Self::window_owner_pid(hwnd))
                 {
                     if unsafe { IsWindowVisible(hwnd) }.as_bool() {
+                        // Visible shortcut, revalidated (round-34):
+                        // only a *plausible* stored window is reused
+                        // directly. An implausible one (tool window we
+                        // did not attach, below the minimum area, a
+                        // failed/absurd rect — a splash/helper) falls
+                        // through to the fresh search below for a
+                        // better candidate instead of being adopted
+                        // permanently by pid+visibility alone.
+                        // SAFETY: read-only queries on a live window.
+                        if unsafe { stored_window_plausible(hwnd, screen_width, screen_height) } {
+                            return (Some(hwnd), false);
+                        }
+                    } else {
+                        // The stored window still exists and is ours, but it
+                        // is hidden: the app may have hidden the old window
+                        // and shown a replacement. Reusing the hidden handle
+                        // on existence+ownership alone would never adopt the
+                        // replacement. If another *plausible* visible
+                        // candidate exists (the search only returns visible
+                        // plausible windows), adopt it; with none, keep the
+                        // hidden stored window (it may simply be temporarily
+                        // hidden).
+                        if let Some(found) = find_window_of(&pids, screen_width, screen_height) {
+                            *self.hwnd.lock() = Some(found.0 as isize);
+                            return (Some(found), false);
+                        }
                         return (Some(hwnd), false);
                     }
-                    // The stored window still exists and is ours, but it
-                    // is hidden: the app may have hidden the old window
-                    // and shown a replacement. Reusing the hidden handle
-                    // on existence+ownership alone would never adopt the
-                    // replacement. If another visible candidate exists
-                    // (the search only returns visible windows), adopt
-                    // it; with none, keep the hidden stored window (it
-                    // may simply be temporarily hidden).
-                    if let Some(found) = find_window_of(&pids) {
-                        *self.hwnd.lock() = Some(found.0 as isize);
-                        return (Some(found), false);
-                    }
-                    return (Some(hwnd), false);
                 }
             }
-            let found = find_window_of(&pids);
+            // No stored window, a gone/foreign stored window, or a
+            // visible-but-implausible stored window: search for a
+            // plausible candidate. Only a plausible hit is stored —
+            // a failed-rect fallback ranks last and is never adopted
+            // here, so the next pass (spawn search / keep-in-place
+            // sync) keeps looking for a better candidate.
+            let found = find_window_of(&pids, screen_width, screen_height);
             *self.hwnd.lock() = found.map(|h| h.0 as isize);
             (found, false)
         }
@@ -1018,9 +1248,22 @@ mod imp {
                         // of returning on the suspended flag we entered with.
                         continue;
                     }
-                    if find_window_of(&s.pids()).is_some() {
-                        s.attach();
-                        return;
+                    // Attach and end the search only on a *plausible*
+                    // candidate (round-34): exiting on the first surface
+                    // (a splash/helper adopted by the first attach, then
+                    // resized/stripped to look like the wallpaper window)
+                    // adopted it permanently. A failed-rect fallback
+                    // ranks last and does not end the search either —
+                    // keep polling for a plausible window, exactly as
+                    // when no candidate has appeared yet.
+                    let (screen_width, screen_height) = s.target_screen_size();
+                    if let Some(candidate) =
+                        find_window_candidate(&s.pids(), screen_width, screen_height)
+                    {
+                        if candidate.plausible {
+                            s.attach();
+                            return;
+                        }
                     }
                     std::thread::sleep(WINDOW_POLL);
                 }
@@ -1504,6 +1747,58 @@ mod tests {
             window_rect_area(i32::MIN, i32::MAX, i32::MIN, i32::MAX),
             span * span
         );
+    }
+
+    #[test]
+    fn window_candidate_plausibility_requires_a_real_sized_non_tool_rect() {
+        // A monitor-sized window on a known screen is plausible.
+        assert!(window_candidate_plausible(
+            true, 1920, 1080, false, 1920, 1080
+        ));
+        // Generous headroom over the target screen (a startup window
+        // larger than its target monitor) still qualifies.
+        assert!(window_candidate_plausible(
+            true, 2560, 1440, false, 1920, 1080
+        ));
+        // Failed rect query: implausible (the search ranks it last as
+        // a fallback instead of adopting its default 0-area rect).
+        assert!(!window_candidate_plausible(
+            false, 1920, 1080, false, 1920, 1080
+        ));
+        assert!(!window_candidate_plausible(false, 0, 0, false, 1920, 1080));
+        // Tool windows (splashes/helpers) are excluded outright.
+        assert!(!window_candidate_plausible(
+            true, 1920, 1080, true, 1920, 1080
+        ));
+        assert!(!window_candidate_plausible(
+            true, 640, 480, true, 1920, 1080
+        ));
+        // Below the minimum size, zero/negative spans included.
+        assert!(!window_candidate_plausible(true, 50, 50, false, 1920, 1080));
+        assert!(!window_candidate_plausible(
+            true, 99, 1080, false, 1920, 1080
+        ));
+        assert!(!window_candidate_plausible(
+            true, 1920, 99, false, 1920, 1080
+        ));
+        assert!(!window_candidate_plausible(
+            true, 0, 1080, false, 1920, 1080
+        ));
+        assert!(!window_candidate_plausible(
+            true, -1920, 1080, false, 1920, 1080
+        ));
+        // Absurdly larger than the target screen (an extreme foreign
+        // rect) cannot outrank the real window by area.
+        let span = i64::from(i32::MAX) - i64::from(i32::MIN);
+        assert!(!window_candidate_plausible(
+            true, span, span, false, 1920, 1080
+        ));
+        assert!(!window_candidate_plausible(
+            true, 5120, 1080, false, 1920, 1080
+        ));
+        // Unknown screen size: no upper bound, minimums still apply.
+        assert!(window_candidate_plausible(true, 8000, 8000, false, 0, 0));
+        assert!(!window_candidate_plausible(true, 10, 10, false, 0, 0));
     }
 
     /// The job owns the whole process tree: a grandchild is in it and dies with it.

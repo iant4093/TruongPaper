@@ -74,7 +74,11 @@ impl Value {
         match Self::parse(text) {
             Ok(v) => Ok(v),
             Err(e) => {
-                let clamped = clamp_out_of_range_numbers(text);
+                // Mirror the typed parser's salvage retry: separator-
+                // position FEFFs (outside strings) are stripped on the
+                // clamped text too, so a nested BOM neither fails the
+                // retry nor drops its containing member in salvage.
+                let clamped = strip_feff_outside_strings(&clamp_out_of_range_numbers(text));
                 match Self::parse(&clamped) {
                     Ok(v) => Ok(v),
                     // Member-drop salvage mirroring the typed scene
@@ -538,6 +542,47 @@ fn salvage_top_level_members(json: &str) -> Option<Value> {
     }
     kept.push('}');
     Value::parse(&kept).ok()
+}
+
+/// Strips U+FEFF bytes outside string literals (mirrors
+/// `strip_feff_outside_strings` in `truongpaper-we-formats`): a FEFF
+/// inside a string is data and is preserved verbatim.
+fn strip_feff_outside_strings(text: &str) -> String {
+    if !text.contains('\u{FEFF}') {
+        return text.to_string();
+    }
+    let bytes = text.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(text.len());
+    let mut i = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    while i < bytes.len() {
+        if in_string {
+            out.push(bytes[i]);
+            if escaped {
+                escaped = false;
+            } else if bytes[i] == b'\\' {
+                escaped = true;
+            } else if bytes[i] == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            in_string = true;
+            out.push(b'"');
+            i += 1;
+            continue;
+        }
+        if bytes[i..].starts_with(b"\xEF\xBB\xBF") {
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| text.to_string())
 }
 
 /// Replaces f64-overflowing numeric literals outside strings with a

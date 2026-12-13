@@ -1405,8 +1405,19 @@ it('commitJumpIfLeavingPager: tabbing OUT of the pager from Next/Prev blur-commi
   // clear the box, leave via Next, and the box must show '2' again with no
   // new browse — the stale empty text must not survive to the next visit.
   // Same settled-landing poll as the PREV leg (loading guard skip race).
-  await vi.waitFor(() => expect(box.value).toBe('2'));
-  await vi.waitFor(() => expect(prevBtn().disabled).toBe(false));
+  // Round-34: poll the LANDING COMMIT (the header renders the landed
+  // data.page only once loading clears — i.e. displayedPage changed and
+  // committed) plus an effect flush, NOT box.value: the draft re-sync
+  // effect keys off displayedPage separately, so the box can read '2'
+  // while the landing commit (loading=false) has not flushed yet, and a
+  // blur-commit started in that window hits the loading guard.
+  await vi.waitFor(() => {
+    expect(screen.getByText(/Page 2/)).toBeTruthy();
+    expect(screen.queryByText(/Loading Steam Workshop/)).toBeNull();
+    expect(prevBtn().disabled).toBe(false);
+  });
+  await act(async () => {}); // flush the displayedPage-keyed draft re-sync effect
+  expect(box.value).toBe('2');
   fireEvent.change(box, { target: { value: '' } });
   expect(box.value).toBe('');
   await act(async () => { nextBtn().focus(); });

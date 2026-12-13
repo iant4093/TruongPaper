@@ -369,6 +369,13 @@ struct TagAttrScanner {
     attr_name: String,
     /// Attribute whose value is currently being read.
     value_attr: String,
+    /// The current value began with a literal `=` (a doubled `=` after
+    /// the attribute name, e.g. `id==valve-ssr-data`): per HTML's
+    /// before-attribute-value state the first `=` assigns and the
+    /// second `=` is the first character of an UNQUOTED value, so the
+    /// value is `=valve-ssr-data`, never the marker. A following quote
+    /// is ordinary unquoted-value text, not an opening quote.
+    value_starts_with_eq: bool,
     /// Completed `id` attribute names seen in this tag.
     id_count: usize,
 }
@@ -401,11 +408,18 @@ impl TagAttrScanner {
                 if b.is_ascii_whitespace() {
                     // stay expecting
                 } else if b == b'\'' || b == b'"' {
+                    self.value_starts_with_eq = false;
                     self.state = TagAttrState::QuotedValue(b);
                     return false;
                 } else if b == b'>' {
                     return true;
                 } else {
+                    // A second `=` here is the first character of the
+                    // unquoted value (the assigning `=` was consumed
+                    // when this state was entered), not another
+                    // assignment: record it so the marker verdict can
+                    // never collapse `id==valve-ssr-data` to the marker.
+                    self.value_starts_with_eq = b == b'=';
                     self.state = TagAttrState::UnquotedValue;
                 }
                 false
@@ -427,6 +441,7 @@ impl TagAttrScanner {
                     // whitespace) owns the value about to be read.
                     self.complete_attr_name();
                     self.value_attr = self.attr_name.clone();
+                    self.value_starts_with_eq = false;
                     self.state = TagAttrState::ExpectingValue;
                     false
                 }
@@ -454,6 +469,7 @@ impl TagAttrScanner {
                     b'=' if in_name => {
                         self.complete_attr_name();
                         self.value_attr = self.attr_name.clone();
+                        self.value_starts_with_eq = false;
                         self.state = TagAttrState::ExpectingValue;
                         false
                     }
@@ -3056,9 +3072,16 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                     let value_is_first_id = scanner.value_attr == "id" && scanner.id_count == 1;
                     let quote_ok = match scanner.state {
                         TagAttrState::QuotedValue(q) => {
-                            value_is_first_id && at > 0 && lower_bytes[at - 1] == q
+                            value_is_first_id
+                                && !scanner.value_starts_with_eq
+                                && at > 0
+                                && lower_bytes[at - 1] == q
                         }
-                        _ => value_is_first_id,
+                        // A value that itself begins with `=` (doubled
+                        // `id==`): the marker text is mid-value, never
+                        // the value start, even unquoted or after the
+                        // would-be opening quote that is really data.
+                        _ => value_is_first_id && !scanner.value_starts_with_eq,
                     };
                     let current_node_is_html = foreign_stack.is_empty()
                         || foreign_html_stack.has_depth(foreign_stack.len())
@@ -4826,6 +4849,30 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
     // `id=valve-ssr-data/` is a different id), and any extra decoded
     // char (`valve-ssr-dataX`, `…-extra`) is a different value.
     let decoded_marker_ok = |at: usize| -> bool {
+        // Doubled `=`: the value must start right after the SINGLE
+        // assigning `=` (optional surrounding whitespace, optional
+        // opening quote). A second `=` before the value — `id==…`,
+        // `id= =…`, `id=="…"` — is the value's first character, so the
+        // decoded value starts with `=` and can never equal the marker;
+        // the quote in `id=="…"` is unquoted-value data, not an opener.
+        {
+            let mut i = at;
+            if i > 0 && (lower_bytes[i - 1] == b'"' || lower_bytes[i - 1] == b'\'') {
+                i -= 1;
+            }
+            while i > 0 && lower_bytes[i - 1].is_ascii_whitespace() {
+                i -= 1;
+            }
+            if i > 0 && lower_bytes[i - 1] == b'=' {
+                i -= 1;
+                while i > 0 && lower_bytes[i - 1].is_ascii_whitespace() {
+                    i -= 1;
+                }
+                if i > 0 && lower_bytes[i - 1] == b'=' {
+                    return false;
+                }
+            }
+        }
         let opening_quote = (at > 0)
             .then(|| lower_bytes[at - 1])
             .filter(|b| *b == b'"' || *b == b'\'');
@@ -4888,6 +4935,12 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
         i -= 1;
         while i > 0 && lower_bytes[i - 1].is_ascii_whitespace() {
             i -= 1;
+        }
+        // Doubled `=`: the byte before the (single) assigning `=` must
+        // not be another `=` — that second `=` is the value's first
+        // character (`id==valve-ssr-data` has id `=valve-ssr-data`).
+        if i > 0 && lower_bytes[i - 1] == b'=' {
+            return false;
         }
         if i < 2 || &lower_bytes[i - 2..i] != b"id" {
             return false;
@@ -5520,6 +5573,14 @@ mod tests {
             "<script id=\"VALVE-SSR-DATA\">{}</script>",
             // A `/` is part of an unquoted value, so this id is `valve-ssr-data/`.
             "<script id=valve-ssr-data/>{}</script>",
+            // Doubled `=`: the second `=` is the first character of an
+            // unquoted value, so the id is `=valve-ssr-data` (or
+            // `="valve-ssr-data"` with the quote as data) — never the
+            // marker, however the whitespace is spaced.
+            "<script id==valve-ssr-data>{}</script>",
+            "<script id==\"valve-ssr-data\">{}</script>",
+            "<script id= =valve-ssr-data>{}</script>",
+            "<script id = = \"valve-ssr-data\">{}</script>",
             // A bare earlier `id` wins (empty value) over the later marker id.
             "<script id id=\"valve-ssr-data\">{}</script>",
             // Script-like markup inside other raw-text/RCDATA elements is text.

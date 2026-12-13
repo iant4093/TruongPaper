@@ -50,7 +50,15 @@
       const cb = reg.callback;
       try {
         cb(stereo128Array);
-        audioErrorCounts.delete(cb);
+        // Success clears strikes only for the registration that is STILL
+        // current (round-34, same token check as the catch path below):
+        // if this callback unsubscribed/replaced itself during dispatch
+        // and a nested dispatch already recorded strikes for a fresh
+        // registration of the same callback, an unconditional delete
+        // here would wipe those new-registration strikes.
+        if (reg.active && audioCallbacks.includes(reg)) {
+          audioErrorCounts.delete(cb);
+        }
       } catch (err) {
         // Strike only a registration that is STILL current at catch
         // time (round-32): a callback that unsubscribed itself (or was
@@ -569,10 +577,38 @@
   // received this exact buffered payload (see `deliveredMatches`), so
   // re-assigning the same listener (A -> B -> A) does not re-deliver.
   // Regular dispatches pass no flag and always deliver.
+  // Re-read `window.wallpaperPropertyListener` at dispatch time
+  // (round-34): our accessor on `window` is configurable, so a page can
+  // redefine it (data property, or a replacement accessor) and assign a
+  // new listener object without our setter ever running. Delivery used
+  // only the captured `propertyListener` variable, so such a redefined
+  // listener received nothing and the stale captured one kept firing.
+  // Guarded read: a throwing page getter keeps the captured listener
+  // for this dispatch. When the read yields a different object, switch
+  // the captured reference first (so instrumentation replay guards that
+  // compare against `propertyListener` pass) and instrument the new
+  // listener (wrapping its methods) before this dispatch delivers to
+  // it through the normal path below. While our own accessor is still
+  // installed the read returns the captured listener itself, so this
+  // is a no-op on the ordinary setter path.
+  const syncPropertyListenerFromWindow = () => {
+    let current;
+    try {
+      current = window.wallpaperPropertyListener;
+    } catch (err) { return; }
+    if (current === propertyListener) return;
+    propertyListener = current;
+    if (current) {
+      try { instrumentPropertyListener(current); } catch (err) { /* dispatch below still uses the switched reference */ }
+    }
+  };
   const deliverProperties = (propsPayload, generalSettings, consultDelivered) => {
-    // Capture the listener once at dispatch start: both methods go to the
-    // same snapshot even if the first callback reassigns
-    // `wallpaperPropertyListener` mid-dispatch.
+    // Sync a page-redefined `wallpaperPropertyListener` first (see
+    // `syncPropertyListenerFromWindow`), then capture the listener once
+    // at dispatch start: both methods go to the same snapshot even if
+    // the first callback reassigns `wallpaperPropertyListener`
+    // mid-dispatch (that reassignment is picked up at the next dispatch).
+    syncPropertyListenerFromWindow();
     const listener = propertyListener;
     if (!listener) return;
     const dispatchStartSeq = deliverySeq;

@@ -232,10 +232,10 @@ fn cache_path_is_sanitized_and_rejects_traversal() {
         // Folded device spellings (superscript digit, fullwidth letters)
         // name the device to DOS-folding layers, so they guard too.
         ("com\u{00B9}.txt.tex", "_com\u{00B9}.txt-"),
-        (
-            "\u{FF43}\u{FF4F}\u{FF4E}.txt.tex",
-            "_\u{FF43}\u{FF4F}\u{FF4E}.txt-",
-        ),
+        // Fullwidth letters fold to ASCII in the cache name (round 34:
+        // FF01..FF5E fold before the invalid-char replace), so the
+        // DOS guard sees — and prefixes — the ASCII stem.
+        ("\u{FF43}\u{FF4F}\u{FF4E}.txt.tex", "_con.txt-"),
     ] {
         let p = embedded_mp4_cache_path(dir, tex).unwrap();
         assert!(
@@ -588,8 +588,17 @@ fn cursor_events_dispatch_on_element_under_point() {
     // every translated/rotated descent), and the transform-origin
     // percent test is a single-% regex (Rust format! does not escape
     // `%`, so `/%%$/` never matched `50%`).
-    assert!(js.contains("x-r.left-ox-m[4]"), "{js}");
-    assert!(js.contains("y-r.top-oy-m[5]"), "{js}");
+    // Round 34: that form dropped the bbox-min term instead (the rect
+    // is the transformed corners' AABB, so layout must be recovered
+    // from rect.min minus the per-component corner minima; the
+    // translation then cancels). The restored inverse reads
+    // `x-rect.left+minX-a*ox-c*oy` — correct for identity, translate,
+    // scale(.5)-about-center and rotated cases (unit-tested by
+    // round-trip in web_runtime).
+    assert!(js.contains("(m[0]<0?m[0]*W:0)+(m[2]<0?m[2]*H:0)"), "{js}");
+    assert!(js.contains("x-r.left+mnx-m[0]*ox-m[2]*oy"), "{js}");
+    assert!(js.contains("y-r.top+mny-m[1]*ox-m[3]*oy"), "{js}");
+    assert!(!js.contains("x-r.left-ox-m[4]"), "{js}");
     assert!(js.contains("/%$/"), "{js}");
     assert!(!js.contains("/%%$/"), "{js}");
 

@@ -725,6 +725,13 @@ export const MonitorsView: React.FC = () => {
       // FIFO in exactly this order, so position vs the CURRENT occupant
       // re-derives still-pending per verify (see isParkedFor).
       const parkedOrder: string[] = [];
+      // Park/promotion epochs from one monotonic sequence: each display's
+      // park epoch is stamped when it enters parkedOrder, and each
+      // queued-successor promotion stamps its own. A window whose park
+      // epoch predates a promotion was already parked when that promotion
+      // settled the queue past it (see the slot tracker below).
+      let parkPromotionSeq = 0;
+      const parkEpochByMonitor = new Map<string, number>();
       const isParkedFor = (monitorId: string): boolean => {
         const slot = useAppStore.getState().pendingUntrustedApplication;
         if (!slot || typeof slot !== 'object') return false;
@@ -823,9 +830,21 @@ export const MonitorsView: React.FC = () => {
           if (slot && sourceMatchesSlot(slot)) {
             const succPos = parkedOrder.indexOf(slot.monitorId);
             if (succPos >= 0) {
+              const promotionEpoch = ++parkPromotionSeq;
               for (const id of [...confirmReplayWindows]) {
-                const pos = parkedOrder.indexOf(id);
-                if (pos >= 0 && pos < succPos) closeConfirmReplayWindow(id, true);
+                if (id === slot.monitorId) continue;
+                // Queued ahead of the successor (pos < succPos): promoted
+                // past, settled. Jump-ahead occupant parked AFTER the
+                // successor in park order (pos > succPos) whose clear to
+                // null opened this window, then dismissed to promote the
+                // successor: its park epoch predates this promotion, so
+                // it settled too — leaving it in the window counted it
+                // parked at verify though its prompt was dismissed.
+                // A park stamped after this promotion cannot be in the
+                // window yet, so the epoch check only ever closes parks
+                // that predated the promotion.
+                const epoch = parkEpochByMonitor.get(id);
+                if (epoch === undefined || epoch < promotionEpoch) closeConfirmReplayWindow(id, true);
               }
             }
           }
@@ -840,8 +859,14 @@ export const MonitorsView: React.FC = () => {
         const clearedPos = parkedOrder.indexOf(clearedId);
         if (clearedPos === -1 && !exactParkedIds.has(clearedId)) return;
         // Direct occupant→already-queued successor: the previous occupant
-        // settled (promotion never happens over a live replay).
-        if (slot && slot.monitorId !== clearedId && parkedOrder.indexOf(slot.monitorId) > clearedPos) {
+        // settled (promotion never happens over a live replay). Order
+        // between cleared occupant and successor does not matter: a
+        // jump-ahead occupant (parked after the successor in park order)
+        // dismissed straight to that successor settled exactly like a
+        // FIFO occupant dismissed to the next in line — the successor
+        // being already in park order is the proof, not pos > clearedPos.
+        if (slot && slot.monitorId !== clearedId && parkedOrder.indexOf(slot.monitorId) >= 0) {
+          ++parkPromotionSeq;
           closeConfirmReplayWindow(clearedId, true);
           return;
         }
@@ -907,7 +932,10 @@ export const MonitorsView: React.FC = () => {
             if (seq !== sharedCloneEpoch) return;
             if (err instanceof CancelledError && stillPendingFor(monitorId)) {
               parkedIds.add(monitorId);
-              if (!parkedOrder.includes(monitorId)) parkedOrder.push(monitorId);
+              if (!parkedOrder.includes(monitorId)) {
+                parkedOrder.push(monitorId);
+                parkEpochByMonitor.set(monitorId, ++parkPromotionSeq);
+              }
               if (useAppStore.getState().pendingUntrustedApplication?.monitorId === monitorId) exactParkedIds.add(monitorId);
             }
             else {
@@ -1168,7 +1196,7 @@ export const MonitorsView: React.FC = () => {
 
       <SectionTitle>Lock screen</SectionTitle>
       <div className="card lock-screen-card">
-        {windows && (
+        {windows && settings?.syncLockScreen !== undefined && (
           <ToggleRow
             label="Follow the primary display"
             description="Update the lock screen still when the primary wallpaper changes."

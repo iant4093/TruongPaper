@@ -57,6 +57,10 @@ export function filterWorkshopItems(
   const q = query.trim().toLowerCase();
   return items.filter((w) => {
     if (w.type === 'photo') return false;
+    // Local imports (wallpaperId `local:<hash>`, no workshopId) are not
+    // Workshop installations: they must not enter the Installed set at
+    // all, or they inflate its count/filter and strand the empty state.
+    if (!w.workshopId) return false;
     switch (filter) {
       case 'scene':
       case 'video':
@@ -163,7 +167,44 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
   useEffect(() => {
     const insideCard = (target: EventTarget | null) =>
       target instanceof Element && !!target.closest?.('.download-card');
+    // Live card for an id (a captured element goes stale on remount):
+    // resolve it from the DOM before trusting the captured reference.
+    const liveCardForId = (id: string): Element | null => {
+      const escaped = id.replace(/["\\]/g, '\\$&');
+      return document.querySelector(`.download-card[data-workshop-id="${escaped}"], .download-card[data-download-id="${escaped}"]`);
+    };
+    // Reveal-scroll exemption (mirroring AllWallpapersView): tabbing to a
+    // below-fold Cancel makes the browser scroll its scroller (the event
+    // target, never inside the card) to reveal the button while focus
+    // sits in the card. Such a scroll is not an away move: exempt it when
+    // focus is inside a download card, or when the scroll target is the
+    // scroller ancestor of the last-focused card.
+    const isRevealScroll = (target: EventTarget | null): boolean => {
+      const activeEl = document.activeElement;
+      if (activeEl instanceof Element && activeEl.closest?.('.download-card')) return true;
+      const focusedId = focusedDownloadIdRef.current;
+      if (!focusedId || !(target instanceof Node)) return false;
+      let card: Element | null = downloadCardElRef.current.get(focusedId) ?? null;
+      if (!card || !card.isConnected) {
+        card = liveCardForId(focusedId);
+        if (card) downloadCardElRef.current.set(focusedId, card);
+      }
+      return !!card && target.contains(card);
+    };
+    const isRevealScrollFor = (id: string, target: EventTarget | null): boolean => {
+      const activeEl = document.activeElement;
+      const activeCard = activeEl instanceof Element ? activeEl.closest?.('.download-card') : null;
+      if (activeCard && (activeCard.getAttribute('data-workshop-id') === id || activeCard.getAttribute('data-workshop-id') === null)) return true;
+      if (!(target instanceof Node)) return false;
+      let card: Element | null = downloadCardElRef.current.get(id) ?? null;
+      if (!card || !card.isConnected) {
+        card = liveCardForId(id);
+        if (card) downloadCardElRef.current.set(id, card);
+      }
+      return !!card && target.contains(card);
+    };
     const clearIfOutside = (event: Event) => {
+      if (event.type === 'scroll' && isRevealScroll(event.target)) return;
       if (!insideCard(event.target)) {
         downloadHadFocusRef.current = false;
         focusedDownloadIdRef.current = null;
@@ -190,17 +231,36 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
         }
       }
     };
+    // Live-card resolution (mirroring AllWallpapersView): resolve the
+    // event's own card root and refresh the captured element on identity
+    // match, so a remounted card's in-card events read as inside rather
+    // than away. A stale detached capture is live-resolved via the
+    // current element ref / a `[data-workshop-id]` query BEFORE deciding.
     const insideCardFor = (id: string, target: EventTarget | null): boolean => {
       if (!(target instanceof Element)) return false;
-      const cardEl = downloadCardElRef.current.get(id);
-      if (cardEl) return cardEl.contains(target);
-      return insideCard(target);
+      const card = target.closest?.('.download-card');
+      if (card) {
+        const cid = card.getAttribute('data-workshop-id') ?? card.getAttribute('data-download-id');
+        if (cid === id) { downloadCardElRef.current.set(id, card); return true; }
+        // A different card: inside only under the null-initiation fallback
+        // (no card was captured for this flight).
+        return downloadCardElRef.current.get(id) == null;
+      }
+      let cardEl = downloadCardElRef.current.get(id);
+      if (cardEl && !cardEl.isConnected) {
+        const live = liveCardForId(id);
+        if (live) { downloadCardElRef.current.set(id, live); cardEl = live; }
+      }
+      return !!cardEl?.isConnected && cardEl.contains(target);
     };
     const awayIfOutside = (event: Event) => {
       for (const id of downloadInFlightRef.current) {
         // An event inside this flight's card is a RETURN: clear its stale
         // away record instead of leaving it set from an earlier move away.
+        // A reveal scroll for this flight's card (above) is likewise not
+        // an away move.
         if (insideCardFor(id, event.target)) downloadAwayByIdRef.current.delete(id);
+        else if (event.type === 'scroll' && isRevealScrollFor(id, event.target)) downloadAwayByIdRef.current.delete(id);
         else downloadAwayByIdRef.current.set(id, true);
       }
     };
@@ -263,8 +323,16 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
     // AllWallpapersView's beginDownloadFlight. A stale detached capture
     // still enables the live-resolution refresh in insideCardFor.
     const existing = downloadCardElRef.current.get(workshopId) ?? null;
+    // Only THIS card (or an id-less card) may be derived from the active
+    // element — a dispatched activation for this id while focus sits in
+    // ANOTHER card must not point this flight at that other card. A stale
+    // detached capture live-resolves via the `[data-workshop-id]` query.
+    const derivedId = derived?.getAttribute('data-workshop-id') ?? derived?.getAttribute('data-download-id') ?? null;
+    const derivedForThis = derived && (derivedId === workshopId || derivedId === null) ? derived : null;
+    const escaped = workshopId.replace(/["\\]/g, '\\$&');
+    const live = document.querySelector(`.download-card[data-workshop-id="${escaped}"], .download-card[data-download-id="${escaped}"]`);
     downloadCardElRef.current.set(workshopId,
-      existing?.isConnected ? existing : (derived ?? existing));
+      existing?.isConnected ? existing : (derivedForThis ?? live ?? existing));
     downloadAwayByIdRef.current.delete(workshopId);
     downloadInFlightRef.current.add(workshopId);
   }, []);
@@ -344,7 +412,12 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
     for (const id of prevDownloadIdsRef.current) {
       if (!ids.has(id)) {
         if (focusedDownloadIdRef.current === id) focusedDownloadIdRef.current = null;
-        downloadCardElRef.current.delete(id);
+        // Keep the captured card element while this download's flight is
+        // active: deleting it mid-flight defeats insideCardFor's
+        // live-resolution (a remounted card's events would then read as
+        // "inside" via the null fallback, on ANY card). The flight's own
+        // endDownloadFlight cleanup deletes it once the flight settles.
+        if (!downloadInFlightRef.current.has(id)) downloadCardElRef.current.delete(id);
       }
     }
     prevDownloadIdsRef.current = ids;
@@ -399,19 +472,45 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
   // tracker on a wheel/scroll even while the button stays focused, so a
   // click/Enter captured from it alone reads false and recoverFocus
   // early-returns, stranding focus on <body>. The active element inside
-  // THIS card at click time is proof regardless of that record; the
-  // pointerdown/focus record for this card covers WKWebView clicks that
-  // never focus. Establishing the record here also lets the away tracker
-  // cancel recovery on any genuine move away during the flight.
+  // ANY download card at click time is proof regardless of that record
+  // (the dismiss twin's any-card check — requiring THIS card strands the
+  // recovery when focus sits in another card at a dispatched activation);
+  // the pointerdown/focus record for this card covers WKWebView clicks
+  // that never focus. Establishing the record here also lets the away
+  // tracker cancel recovery on any genuine move away during the flight.
+  // Focused-id / card-element establishment stays this-card-scoped: an
+  // activation for this id while focus sits in another card mints the
+  // had-focus boolean but must NOT overwrite the focused id (that card's
+  // own flight still owns it) nor point this flight's captured element at
+  // the other card — and when that other card is itself in flight (and
+  // not away), this initiation does not mint at all: the other flight
+  // owns the coming recovery. The captured element is refreshed from
+  // THIS card's live element either way.
   const hadFocusInDownloadCardAtActivation = (workshopId: string): boolean => {
     const activeEl = document.activeElement;
     const activeCard = activeEl instanceof Element ? activeEl.closest?.('.download-card') : null;
-    const activeCardId = activeCard?.getAttribute('data-workshop-id') ?? null;
+    const activeCardId = activeCard?.getAttribute('data-workshop-id') ?? activeCard?.getAttribute('data-download-id') ?? null;
     const insideThisCard = !!activeCard && (activeCardId === workshopId || activeCardId === null);
     const recordedForThisCard = downloadHadFocusRef.current && focusedDownloadIdRef.current === workshopId;
+    const refreshThisCardEl = () => {
+      if (insideThisCard && activeCard) {
+        downloadCardElRef.current.set(workshopId, activeCard);
+        return;
+      }
+      const escaped = workshopId.replace(/["\\]/g, '\\$&');
+      const live = document.querySelector(`.download-card[data-workshop-id="${escaped}"], .download-card[data-download-id="${escaped}"]`);
+      if (live) downloadCardElRef.current.set(workshopId, live);
+    };
     if (insideThisCard || recordedForThisCard) {
       downloadHadFocusRef.current = true;
       focusedDownloadIdRef.current = workshopId;
+      refreshThisCardEl();
+      return true;
+    }
+    if (activeCard) {
+      refreshThisCardEl();
+      if (activeCardId && downloadInFlightRef.current.has(activeCardId) && !downloadAwayByIdRef.current.get(activeCardId)) return false;
+      downloadHadFocusRef.current = true;
       return true;
     }
     return false;
@@ -595,7 +694,7 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
   useSlashToFocus(active ? searchRef : inactiveSlashRef);
 
   const items = useMemo(() => filterWorkshopItems(wallpapers, filter, query), [wallpapers, filter, query]);
-  const workshopCount = useMemo(() => wallpapers.filter((w) => w.type !== 'photo').length, [wallpapers]);
+  const workshopCount = useMemo(() => wallpapers.filter((w) => w.type !== 'photo' && !!w.workshopId).length, [wallpapers]);
   const activeMonitor = monitors.find((m) => m.monitorId === selectedMonitorId) ?? monitors[0];
   const activeMonitorId = activeMonitor?.monitorId ?? null;
   const activeSource = activeMonitor?.activeSource;
@@ -627,6 +726,24 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
     const insideSyncBtn = (target: EventTarget | null) =>
       !!syncBtnRef.current && target instanceof Node && syncBtnRef.current.contains(target);
     const onAway = (event: Event) => {
+      // Reveal-scroll exemption (mirroring AllWallpapersView's load-retry
+      // tracker): tabbing to a below-fold Retry makes the browser scroll
+      // its scroller (the event target, outside the block) while focus
+      // sits on the button inside the block — or, for a WKWebView press
+      // that never focused, while the pointerdown record above says the
+      // block held the press. Treating that scroll as an away move wiped
+      // the had-focus record AND the initiation snapshot before the
+      // click could capture them, stranding a successful retry's focus
+      // on <body>. Only a scroll while focus/a press record is outside
+      // every load-retry block clears.
+      if (event.type === 'scroll') {
+        const activeEl = document.activeElement;
+        if (activeEl instanceof Element && activeEl.closest?.('[data-focus-block="load-retry"]')) return;
+        if (loadRetryHadFocusRef.current || loadRetryInitiationHadFocusRef.current) {
+          const block = document.querySelector('[data-focus-block="load-retry"]');
+          if (block && event.target instanceof Node && event.target.contains(block)) return;
+        }
+      }
       // A PRESS inside the load-retry block mints its had-focus record: a
       // WKWebView mouse click never focuses the Retry button, so the click
       // handlers' activeElement test alone would strand focus on <body>

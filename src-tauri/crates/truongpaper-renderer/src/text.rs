@@ -275,20 +275,61 @@ pub const TEXT_UNITS_PER_POINT: f32 = 300.0 / 72.0;
 /// its own `(font, char)` cache).
 const MAX_METRICS_GLYPH_CACHE: usize = 8192;
 
-/// Bounded cache insertion: past the cap, evict one arbitrary entry
-/// instead of stopping inserting altogether — a saturated cache used
-/// to re-walk the cmap for every repeated character past the cap
-/// (a many-subtable face froze there before any raster budget).
+/// Bounded cache insertion: past the cap, evict a bulk (half) of the
+/// entries instead of stopping inserting altogether — a saturated
+/// cache used to re-walk the cmap for every repeated character past
+/// the cap (a many-subtable face froze there before any raster
+/// budget). Bulk eviction is the cheap LRU approximation available
+/// on a plain `HashMap` (lookups do not touch recency): one arbitrary
+/// victim per insert could evict a hot entry on almost every insert
+/// past the cap (thrash under a stream of distinct keys), while a
+/// half-cache purge only runs once per ~cap/2 inserts and lets the
+/// surviving half (hot entries included) ride out several epochs.
 fn cache_insert_bounded<K, V>(cache: &mut HashMap<K, V>, key: K, value: V)
 where
     K: Eq + std::hash::Hash + Clone,
 {
     if !cache.contains_key(&key) && cache.len() >= MAX_METRICS_GLYPH_CACHE {
-        if let Some(old) = cache.keys().next().cloned() {
+        let evict = (MAX_METRICS_GLYPH_CACHE / 2).max(1);
+        let victims: Vec<K> = cache.keys().take(evict).cloned().collect();
+        for old in victims {
             cache.remove(&old);
         }
     }
     cache.insert(key, value);
+}
+
+/// Weighted scan work one [`FontMetrics`] instance may perform
+/// (cmap glyph lookups, fallback-font scans, GPOS kern lookups,
+/// `h_advance` executions) before measurements fail soft to nominal
+/// values. Aligned with the raster pixel budget: `measure_text` /
+/// `bitmap_size` have no raster budget of their own, so this
+/// per-instance cap is what bounds their cmap/GPOS work (a crafted
+/// many-subtable face otherwise re-walks every subtable per cache
+/// miss, past the cap-thrashing caches, with nothing charged).
+const MAX_METRICS_SCAN_WORK: u64 = 64_000_000;
+
+/// Weighted cost of one cmap scan of `data`: a flat base plus a
+/// per-subtable term from the cmap header's subtable count (the
+/// linear walk `glyph_id` pays, worst case on a miss).
+fn cmap_scan_cost(data: &[u8]) -> u64 {
+    let mut subtables: u64 = 1;
+    for base in font_face_bases(data) {
+        let Some(num_tables) = sfnt_be_u16(data, base + 4) else {
+            continue;
+        };
+        for rec in 0..num_tables as usize {
+            let at = base + 12 + rec * 16;
+            if data.get(at..at + 4) == Some(b"cmap".as_slice()) {
+                if let Some(off) = sfnt_be_u32(data, at + 8).map(|o| o as usize) {
+                    subtables = u64::from(sfnt_be_u16(data, off + 2).unwrap_or(1)).max(1);
+                }
+                break;
+            }
+        }
+        break;
+    }
+    64 + subtables.saturating_mul(16)
 }
 
 /// [`TextMetrics`] for an `ab_glyph` font at a Wallpaper Engine `pointsize`.
@@ -324,6 +365,13 @@ pub struct FontMetrics<'a> {
     ascent_cache: std::cell::Cell<Option<f32>>,
     descent_cache: std::cell::Cell<Option<f32>>,
     line_gap_cache: std::cell::Cell<Option<f32>>,
+    /// Weighted scan work performed by this instance (see
+    /// [`MAX_METRICS_SCAN_WORK`]): charged on every cache-miss cmap /
+    /// fallback / kern / advance scan, drained into the raster budget
+    /// by `rasterize` via `take_scan_work`.
+    scan_work: std::cell::Cell<u64>,
+    /// Weighted cost of one cmap scan of this face (`cmap_scan_cost`).
+    scan_cost: u64,
 }
 
 impl<'a> FontMetrics<'a> {
@@ -339,6 +387,8 @@ impl<'a> FontMetrics<'a> {
             ascent_cache: std::cell::Cell::new(None),
             descent_cache: std::cell::Cell::new(None),
             line_gap_cache: std::cell::Cell::new(None),
+            scan_work: std::cell::Cell::new(0),
+            scan_cost: cmap_scan_cost(font.font_data()),
         }
     }
 
@@ -364,12 +414,33 @@ impl<'a> FontMetrics<'a> {
             ascent_cache: std::cell::Cell::new(None),
             descent_cache: std::cell::Cell::new(None),
             line_gap_cache: std::cell::Cell::new(None),
+            scan_work: std::cell::Cell::new(0),
+            scan_cost: cmap_scan_cost(font.font_data()),
         }
+    }
+
+    fn scan_exhausted(&self) -> bool {
+        self.scan_work.get() >= MAX_METRICS_SCAN_WORK
+    }
+
+    fn charge_scan(&self, cost: u64) {
+        self.scan_work
+            .set(self.scan_work.get().saturating_add(cost));
+    }
+
+    /// Drains the weighted scan work accrued since the last drain
+    /// (the rasterize path charges it against its pixel budget).
+    fn take_scan_work(&self) -> u64 {
+        self.scan_work.take()
     }
 
     /// Cached `(primary glyph id, fallback face + its glyph id)` for `c`:
     /// one cmap resolution per distinct char per instance, shared by the
     /// `advance` and `kern` paths (the rasterize loop has its own cache).
+    /// Cache misses charge their cmap/fallback scan work (weighted by
+    /// the face's cmap subtable count); past the per-instance work cap
+    /// the resolution fails soft to the `.notdef` id with no fallback
+    /// instead of paying another walk.
     fn cached_glyph(
         &self,
         c: char,
@@ -380,8 +451,15 @@ impl<'a> FontMetrics<'a> {
         if let Some(&v) = self.glyph_cache.borrow().get(&c) {
             return v;
         }
+        if self.scan_exhausted() {
+            return (ab_glyph::GlyphId(0), None);
+        }
+        self.charge_scan(self.scan_cost);
         let primary = self.font.glyph_id(c);
         let fallback = if primary.0 == 0 {
+            // `fallback_font_for` re-walks the primary cmap and then
+            // every fallback face's cmap for this char.
+            self.charge_scan(512 + self.scan_cost);
             fallback_font_for(self.font, c).map(|fb| (fb, fb.glyph_id(c)))
         } else {
             None
@@ -457,15 +535,22 @@ thread_local! {
     /// lengths, different contents) collided — so the key also hashes
     /// the `gvar` table bytes (the bounded region directory ranges
     /// delimit), recomputed per call.
-    static FACE_CONTENTS_HASH_CACHE: std::cell::RefCell<HashMap<(usize, usize, u64, u64), u64>> =
+    static FACE_CONTENTS_HASH_CACHE: std::cell::RefCell<HashMap<(usize, usize, u64, u64, u64), u64>> =
         std::cell::RefCell::new(HashMap::new());
     /// Directory hash memoised once per buffer identity (pointer +
-    /// length + first-bytes fingerprint): `font_dir_hash` rescans
+    /// length + full-directory fingerprint): `font_dir_hash` rescans
     /// every directory record (up to 65535 tables on a crafted face)
     /// on every contents/tables cache miss; the memoised form pays
     /// that scan once per face buffer.
     static FACE_DIR_HASH_CACHE: std::cell::RefCell<HashMap<(usize, usize, u64), u64>> =
         std::cell::RefCell::new(HashMap::new());
+    /// Directory ranges of the tables the contents-hash memo key
+    /// samples (`fvar`/`glyf`/`loca`/`head`/`maxp`, plus `gvar`):
+    /// keyed by (pointer, length, directory hash) like the gvar
+    /// ranges cache, so the directory scan runs once per face buffer.
+    static FACE_KEY_TABLES_CACHE: std::cell::RefCell<
+        HashMap<(usize, usize, u64), Rc<Vec<([u8; 4], usize, usize)>>>,
+    > = std::cell::RefCell::new(HashMap::new());
 }
 
 /// FNV-1a update over 8-byte chunks (the whole-face contents hash is
@@ -497,18 +582,23 @@ fn font_contents_hash(data: &[u8]) -> u64 {
 
 /// [`font_contents_hash`] memoised once per buffer identity
 /// (pointer + length + [`font_dir_hash_memoized`] + `gvar` bytes
-/// hash): per-call cost after the first miss is the memoised
-/// directory hash, the bounded `gvar`-region hash, and a map lookup,
-/// never another whole-font read. A different font at a reused
-/// address misses whenever its directory bytes OR its `gvar` table
-/// contents differ; the memo is bounded like the other per-face
-/// caches.
+/// hash + key-tables bytes hash): per-call cost after the first miss
+/// is the memoised directory hash, the bounded `gvar`-region hash,
+/// the bounded key-tables sample hash, and a map lookup, never
+/// another whole-font read. A different font at a reused address
+/// misses whenever its directory bytes OR its `gvar`/`fvar`/`glyf`/
+/// `loca`/`head`/`maxp` table contents differ (the directory records
+/// alone only pin tags/offsets/lengths — same-length fonts with
+/// identical records but different glyph/header contents collided
+/// on dir+gvar hashes alone); the memo is bounded like the other
+/// per-face caches.
 fn font_contents_hash_memoized(data: &[u8]) -> u64 {
     let key = (
         data.as_ptr() as usize,
         data.len(),
         font_dir_hash_memoized(data),
         font_gvar_bytes_hash(data),
+        font_key_tables_hash(data),
     );
     if let Some(h) = FACE_CONTENTS_HASH_CACHE.with(|c| c.borrow().get(&key).copied()) {
         return h;
@@ -535,14 +625,114 @@ fn font_gvar_bytes_hash(data: &[u8]) -> u64 {
     h
 }
 
+/// Table tags whose contents participate in the contents-hash memo
+/// key: the variation/glyph-location tables the expansion precheck
+/// and advance paths actually read (`gvar` is hashed in full by
+/// [`font_gvar_bytes_hash`]; the rest are sampled bounded below).
+const FONT_KEY_TABLE_TAGS: [[u8; 4]; 6] =
+    [*b"fvar", *b"gvar", *b"glyf", *b"loca", *b"head", *b"maxp"];
+
+/// `(tag, offset, len)` ranges of the key tables in `data`
+/// (directory-declared, validated inside `data`), memoised per face
+/// buffer identity like [`gvar_table_ranges`].
+fn font_key_table_ranges(data: &[u8]) -> Rc<Vec<([u8; 4], usize, usize)>> {
+    let key = (
+        data.as_ptr() as usize,
+        data.len(),
+        font_dir_hash_memoized(data),
+    );
+    if let Some(hit) = FACE_KEY_TABLES_CACHE.with(|c| c.borrow().get(&key).cloned()) {
+        return hit;
+    }
+    let mut ranges = Vec::new();
+    for base in font_face_bases(data) {
+        let Some(num_tables) = sfnt_be_u16(data, base + 4) else {
+            continue;
+        };
+        for rec in 0..num_tables as usize {
+            let at = base + 12 + rec * 16;
+            let Some(tag_bytes) = data.get(at..at + 4) else {
+                continue;
+            };
+            let tag: [u8; 4] = tag_bytes.try_into().unwrap_or([0; 4]);
+            if !FONT_KEY_TABLE_TAGS.contains(&tag) {
+                continue;
+            }
+            if let (Some(off), Some(len)) = (sfnt_be_u32(data, at + 8), sfnt_be_u32(data, at + 12))
+            {
+                let (off, len) = (off as usize, len as usize);
+                if off.checked_add(len).is_some_and(|e| e <= data.len()) {
+                    ranges.push((tag, off, len));
+                }
+            }
+        }
+    }
+    let ranges = Rc::new(ranges);
+    FACE_KEY_TABLES_CACHE.with(|c| {
+        cache_insert_bounded(&mut c.borrow_mut(), key, ranges.clone());
+    });
+    ranges
+}
+
+/// Bounded hash of the key tables' bytes: each range's tag/offset/
+/// length always, plus its contents — in full up to 4096 bytes per
+/// table, otherwise a head+tail sample — under a total hashed-bytes
+/// cap so a huge `glyf` cannot make every memo-key computation read
+/// the whole font. The precheck-relevant fields (glyph contours in
+/// `glyf`, loca offsets, `head` index format, `maxp` glyph count,
+/// `fvar` axes) live in the sampled heads of these tables.
+fn font_key_tables_hash(data: &[u8]) -> u64 {
+    const MAX_KEY_TABLE_HASH_BYTES: usize = 1 << 20;
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut budget = MAX_KEY_TABLE_HASH_BYTES;
+    for (tag, off, len) in font_key_table_ranges(data).iter() {
+        fnv1a_update(&mut h, tag);
+        fnv1a_update(&mut h, &(*off as u64).to_le_bytes());
+        fnv1a_update(&mut h, &(*len as u64).to_le_bytes());
+        if budget == 0 {
+            continue;
+        }
+        let table = &data[*off..*off + *len];
+        let head_len = (*len).min(4096).min(budget);
+        fnv1a_update(&mut h, &table[..head_len]);
+        budget -= head_len;
+        if *len > 4096 && budget > 0 {
+            let tail_len = 256usize.min(budget).min(*len - head_len);
+            fnv1a_update(&mut h, &table[*len - tail_len..]);
+            budget -= tail_len;
+        }
+    }
+    h
+}
+
 /// [`font_dir_hash`] memoised once per buffer identity (pointer +
-/// length + first-bytes fingerprint over the head of the buffer,
-/// where the sfnt header and face directory live): the directory
-/// rescan runs once per face buffer instead of on every
-/// contents/tables cache miss.
+/// length + full-directory fingerprint): the directory rescan runs
+/// once per face buffer instead of on every contents/tables cache
+/// miss. The fingerprint covers every face's directory records
+/// (`base + 12 .. base + 12 + numTables*16`, bounded by the buffer
+/// length) plus each face's base offset and table count — a
+/// first-2048-bytes fingerprint missed records past 2048 bytes (more
+/// than ~127 tables), so a different same-length font at a reused
+/// address with a longer directory inherited the stale memo.
 fn font_dir_hash_memoized(data: &[u8]) -> u64 {
     let mut fp: u64 = 0xcbf2_9ce4_8422_2325;
-    fnv1a_update(&mut fp, &data[..data.len().min(2048)]);
+    fnv1a_update(&mut fp, &(data.len() as u64).to_le_bytes());
+    for &base in &font_face_bases(data) {
+        fnv1a_update(&mut fp, &(base as u64).to_le_bytes());
+        match sfnt_be_u16(data, base + 4) {
+            Some(num_tables) => {
+                fnv1a_update(&mut fp, &u64::from(num_tables).to_le_bytes());
+                let start = base + 12;
+                let end = start
+                    .saturating_add(num_tables as usize * 16)
+                    .min(data.len());
+                if start < end {
+                    fnv1a_update(&mut fp, &data[start..end]);
+                }
+            }
+            None => fnv1a_update(&mut fp, &[0xfe]),
+        }
+    }
     let key = (data.as_ptr() as usize, data.len(), fp);
     if let Some(h) = FACE_DIR_HASH_CACHE.with(|c| c.borrow().get(&key).copied()) {
         return h;
@@ -703,6 +893,14 @@ impl TextMetrics for FontMetrics<'_> {
         if let Some(&adv) = self.advance_cache.borrow().get(&c) {
             return adv;
         }
+        if self.scan_exhausted() {
+            // Per-instance scan-work cap (see `MAX_METRICS_SCAN_WORK`):
+            // fail soft to the nominal one-em advance instead of
+            // paying another cmap/`h_advance` scan.
+            let adv = self.scale.x;
+            cache_insert_bounded(&mut self.advance_cache.borrow_mut(), c, adv);
+            return adv;
+        }
         let f = self.font.as_scaled(self.scale);
         let (gid, fallback) = self.cached_glyph(c);
         let adv = if let Some((fb, fb_id)) = fallback {
@@ -715,12 +913,14 @@ impl TextMetrics for FontMetrics<'_> {
                 // placeholder width instead of paying the phantom work.
                 fscale.x
             } else {
+                self.charge_scan(64);
                 let fs = fb.as_scaled(fscale);
                 fs.h_advance(fb_id)
             }
         } else if glyph_gvar_work_over_budget(self.font, u32::from(gid.0)) {
             self.scale.x
         } else {
+            self.charge_scan(64);
             f.h_advance(gid)
         };
         let mut cache = self.advance_cache.borrow_mut();
@@ -755,6 +955,10 @@ impl TextMetrics for FontMetrics<'_> {
         if let Some(&k) = self.kern_cache.borrow().get(&(left, right)) {
             return k;
         }
+        if self.scan_exhausted() {
+            cache_insert_bounded(&mut self.kern_cache.borrow_mut(), (left, right), 0.0);
+            return 0.0;
+        }
         // Through the shared per-char glyph cache (not a bare
         // `fallback_font_for`/`glyph_id` per pair): pair-diverse text
         // re-walked the cmap for both chars on every kern-cache miss.
@@ -763,6 +967,9 @@ impl TextMetrics for FontMetrics<'_> {
         let k = if left_fb.is_some() || right_fb.is_some() {
             0.0
         } else {
+            // The GPOS kern lookup itself is scan work (charged flat;
+            // the cmap walks above are charged per glyph resolution).
+            self.charge_scan(64);
             let f = self.font.as_scaled(self.scale);
             f.kern(left_id, right_id)
         };
@@ -955,13 +1162,27 @@ pub fn rasterize(
     // outlive the call, so pointer keys cannot alias within it.
     let mut glyph_id_cache: HashMap<(usize, char), ab_glyph::GlyphId> = HashMap::new();
     let mut fallback_cache: HashMap<char, Option<&'static FontRef<'static>>> = HashMap::new();
-    for line in layout_text(&metrics, text, (width as f32, height as f32), style) {
+    // Charge the layout pre-pass's advance/kern scan work against the
+    // same budget (it runs through `FontMetrics` before the loop
+    // below; uncharged, a many-subtable face paid those cmap walks
+    // here and again in the loop with the budget never draining).
+    let laid_out = layout_text(&metrics, text, (width as f32, height as f32), style);
+    raster_budget = raster_budget.saturating_sub(metrics.take_scan_work());
+    for line in laid_out {
         let mut x = line.x;
         let mut prev: Option<char> = None;
         for c in line.text.chars() {
+            // Budget exhausted: no later glyph can rasterize either,
+            // so skip every remaining scan (fallback resolution,
+            // glyph-id walks, advance/kern) instead of paying them
+            // per character with the pen merely advancing.
+            if raster_budget == 0 {
+                continue;
+            }
             let fb_cached = match fallback_cache.get(&c) {
                 Some(v) => *v,
                 None => {
+                    raster_budget = raster_budget.saturating_sub(512);
                     let v = fallback_font_for(font, c);
                     cache_insert_bounded(&mut fallback_cache, c, v);
                     v
@@ -975,6 +1196,7 @@ pub fn rasterize(
                 let id = match glyph_id_cache.get(&fb_key) {
                     Some(&id) => id,
                     None => {
+                        raster_budget = raster_budget.saturating_sub(64);
                         let id = fs.glyph_id(c);
                         cache_insert_bounded(&mut glyph_id_cache, fb_key, id);
                         id
@@ -988,6 +1210,7 @@ pub fn rasterize(
                 // and this runs before the raster-budget gate below.
                 let adv = metrics.advance(c);
                 x += adv;
+                raster_budget = raster_budget.saturating_sub(metrics.take_scan_work());
                 // Budget exhausted: skip the outline parse/raster entirely
                 // (for zero-advance repeats and for advancing glyphs alike):
                 // `outline_glyph` itself parses the outline curves, so
@@ -1011,6 +1234,7 @@ pub fn rasterize(
             let id = match glyph_id_cache.get(&primary_key) {
                 Some(&id) => id,
                 None => {
+                    raster_budget = raster_budget.saturating_sub(metrics.scan_cost);
                     let id = scaled.glyph_id(c);
                     cache_insert_bounded(&mut glyph_id_cache, primary_key, id);
                     id
@@ -1022,11 +1246,13 @@ pub fn rasterize(
                 // recomputed gvar phantoms on variable fonts lacking
                 // `hvar`, before any budget gate could stop it.
                 x += metrics.kern(p, c);
+                raster_budget = raster_budget.saturating_sub(metrics.take_scan_work());
             }
             prev = Some(c);
             let glyph = id.with_scale_and_position(metrics.scale, point(x, line.baseline));
             let adv = metrics.advance(c);
             x += adv;
+            raster_budget = raster_budget.saturating_sub(metrics.take_scan_work());
             // Budget exhausted: skip the outline parse for every glyph —
             // zero-advance repeats, kern-cancelled repeats (`adv + kern ==
             // 0`, the pen never moved), and plain advancing glyphs alike.
@@ -4155,7 +4381,17 @@ pub(crate) fn fallback_font_for(font: &FontVec, c: char) -> Option<&'static Font
         .find(|f| f.glyph_id(c).0 != 0);
     if found.is_none() {
         if let Ok(mut m) = MISSING.lock() {
-            m.get_or_insert_with(Default::default).insert(c);
+            let set = m.get_or_insert_with(Default::default);
+            // Cap the global missing set: a crafted stream of distinct
+            // fallback-less chars (CJK ranges are ~100k codepoints)
+            // otherwise grows it without bound for the process
+            // lifetime. Clearing at the cap only loses the memo (those
+            // chars re-scan their fallback fonts on next use).
+            const MAX_MISSING_FALLBACK_CHARS: usize = 65536;
+            if set.len() >= MAX_MISSING_FALLBACK_CHARS {
+                set.clear();
+            }
+            set.insert(c);
         }
     }
     found
@@ -6128,14 +6364,16 @@ mod tests {
         };
         assert!(run(1.0), "blend-modified index must reach the bomb subr");
         assert!(!run(0.0), "zero scalar must keep the benign subr");
-        // (3) Saturated caches evict instead of refusing inserts:
-        // the newest key is present at the cap, and the map stays
-        // bounded.
+        // (3) Saturated caches evict (bulk half-purge) instead of
+        // refusing inserts: the newest key is present, and the map
+        // stays bounded (at or under the cap, above half of it after
+        // the single purge these inserts trigger).
         let mut cache: HashMap<u32, u32> = HashMap::new();
         for n in 0..(MAX_METRICS_GLYPH_CACHE as u32 + 100) {
             cache_insert_bounded(&mut cache, n, n);
         }
-        assert_eq!(cache.len(), MAX_METRICS_GLYPH_CACHE);
+        assert!(cache.len() <= MAX_METRICS_GLYPH_CACHE, "{}", cache.len());
+        assert!(cache.len() > MAX_METRICS_GLYPH_CACHE / 2, "{}", cache.len());
         assert_eq!(
             cache.get(&(MAX_METRICS_GLYPH_CACHE as u32 + 99)),
             Some(&(MAX_METRICS_GLYPH_CACHE as u32 + 99))

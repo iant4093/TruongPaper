@@ -17,7 +17,8 @@ const WIDE_VERTEX_STRIDE: usize = 84;
 /// position (`f32 x3`) and uv (`f32 x2`).
 const FLAT_MESH_MARKER: usize = 0x9;
 const FLAT_VERTEX_STRIDE: usize = 20;
-/// Bytes per triangle in the index block (`3 * u16`).
+/// Bytes per triangle in a u16 index block (`3 * u16`); meshes with
+/// over 65535 vertices store u32 indices instead (12 bytes/triangle).
 pub const MDL_TRIANGLE_BYTES: usize = 6;
 
 /// Parsed vertex (CPU/GPU side). Note `size_of::<MdlPuppetVertex>()` is 52, not the 80-byte
@@ -45,7 +46,10 @@ pub struct ParsedMdlMesh {
     /// e.g. `"MDLV0023"`.
     pub version: String,
     pub vertices: Vec<MdlPuppetVertex>,
-    pub indices: Vec<u16>,
+    /// Triangle indices widened to `u32` (meshes over 65535 vertices
+    /// store u32 indices on disk; smaller ones store u16, widened here
+    /// so callers never re-derive the on-disk width).
+    pub indices: Vec<u32>,
     /// Newer mesh records insert seven words before the bone indices.
     pub extended_layout: bool,
     /// `MDLS` / `MDLA` sections found after the mesh block, in file order.
@@ -249,7 +253,14 @@ pub fn parse_mdl(bytes: &[u8], layer_size: [f32; 2]) -> IoResult<ParsedMdlMesh> 
         }
         let i_start = v_start.checked_add(v_bytes)?.checked_add(4)?;
         let i_bytes = read_u32(bytes, i_start - 4)?;
-        if i_bytes == 0 || i_bytes % MDL_TRIANGLE_BYTES != 0 {
+        // Index width follows the vertex count (mirrors the static
+        // parser): over 65535 vertices the block stores u32 indices
+        // (12 B/triangle), smaller ones u16 (6 B/triangle) — reading
+        // u32 indices as u16 pairs would scramble every index.
+        let vertex_count = v_bytes / layout.stride();
+        let index_width = if vertex_count > 65535 { 4 } else { 2 };
+        let triangle_bytes = 3 * index_width;
+        if i_bytes == 0 || i_bytes % triangle_bytes != 0 {
             return None;
         }
         if i_start.checked_add(i_bytes)? > limit {
@@ -258,19 +269,23 @@ pub fn parse_mdl(bytes: &[u8], layer_size: [f32; 2]) -> IoResult<ParsedMdlMesh> 
         if let Some(valid) = block_cache.borrow().get(&key).copied() {
             return valid.then_some((v_start, v_bytes, i_bytes, layout));
         }
-        let vertex_count = v_bytes / layout.stride();
         // Charged only for the indices actually checked (the scan stops at the first bad one).
         let mut checked = 0usize;
         let mut valid = true;
         let mut budget_exhausted = false;
-        for i in bytes[i_start..i_start + i_bytes].as_chunks::<2>().0 {
+        for chunk in bytes[i_start..i_start + i_bytes].chunks(index_width) {
+            let idx = if index_width == 4 {
+                u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as usize
+            } else {
+                usize::from(u16::from_le_bytes([chunk[0], chunk[1]]))
+            };
             if checked == index_budget.get() {
                 index_budget.set(0);
                 budget_exhausted = true;
                 break;
             }
             checked += 1;
-            if usize::from(u16::from_le_bytes(*i)) >= vertex_count {
+            if idx >= vertex_count {
                 valid = false;
                 break;
             }
@@ -386,12 +401,24 @@ pub fn parse_mdl(bytes: &[u8], layer_size: [f32; 2]) -> IoResult<ParsedMdlMesh> 
     }
 
     let i_start = v_start + v_bytes + 4;
-    let indices = bytes[i_start..i_start + i_bytes]
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|c| u16::from_le_bytes(*c))
-        .collect();
+    // Widened to Vec<u32> internally: u32 indices (over 65535
+    // vertices) read directly, u16 indices widened — mirrors the
+    // width detection in `find_block` above.
+    let indices: Vec<u32> = if v_count > 65535 {
+        bytes[i_start..i_start + i_bytes]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect()
+    } else {
+        bytes[i_start..i_start + i_bytes]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u32::from(u16::from_le_bytes(*c)))
+            .collect()
+    };
 
     let sections = find_sections(bytes, i_start + i_bytes);
 
@@ -599,6 +626,30 @@ mod tests {
         assert_eq!(mdl.vertices[1].blend_weights, [1.0, 0.0, 0.0, 0.0]);
         assert_eq!(mdl.indices, vec![0, 1, 0]);
         assert!(mdl.sections.is_empty());
+    }
+
+    #[test]
+    fn parses_u32_indices_over_65535_vertices() {
+        // Over 65535 vertices the index block stores u32 indices;
+        // reading them as u16 pairs would scramble every index.
+        let mut b = b"MDLV0016\0".to_vec();
+        b.extend(FLAT_MESH_MARKER.to_le_bytes()[..4].iter());
+        b.extend([1u8, 0, 0, 0, 1, 0, 0, 0]);
+        b.extend(b"materials/x.json\0");
+        b.extend(0u32.to_le_bytes());
+        b.extend(FLAT_MESH_MARKER.to_le_bytes()[..4].iter());
+        let vertex_count = 65_537u32;
+        b.extend((vertex_count * 20).to_le_bytes());
+        for _ in 0..vertex_count {
+            b.extend([0u8; 20]);
+        }
+        b.extend(12u32.to_le_bytes());
+        for i in [0u32, 65_536, 1] {
+            b.extend(i.to_le_bytes());
+        }
+        let mdl = parse_mdl(&b, [0.0, 0.0]).unwrap();
+        assert_eq!(mdl.vertices.len(), 65_537);
+        assert_eq!(mdl.indices, vec![0, 65_536, 1]);
     }
 
     #[test]

@@ -813,12 +813,6 @@ impl MacVideoDecoder {
                         let done_player = completion_player.clone();
                         let done_rate = std::sync::Arc::clone(&completion_rate);
                         let completion: RcBlock<dyn Fn(i8)> = RcBlock::new(move |finished: i8| {
-                            // Respect an unfinished/cancelled seek and a paused
-                            // decoder (shared rate zeroed by `pause`): only
-                            // re-assert a positive rate after a completed seek.
-                            if finished == 0 {
-                                return;
-                            }
                             // Seek completions are delivered on a background
                             // queue, but AVPlayer is main-actor isolated:
                             // messaging it directly here raced the main-queue
@@ -837,27 +831,46 @@ impl MacVideoDecoder {
                             // ahead of the pause runs before the pause lands.
                             // (Those store-before-dispatch comments already
                             // assumed this cell was read on the main queue.)
+                            //
+                            // ALWAYS dispatch (round-34), including
+                            // `finished == 0` and captured-rate-zero
+                            // completions: the `SendRetained` clone queued
+                            // on the main queue keeps at least one strong
+                            // AVPlayer reference alive until the main block
+                            // runs and releases it there. Returning early
+                            // on this background queue could drop the last
+                            // clone here — e.g. the decoder was dropped
+                            // during the loop seek — final-releasing a
+                            // main-actor-isolated AVPlayer off the main
+                            // queue. The main block touches/releases the
+                            // player unconditionally and only re-asserts
+                            // a rate for a finished seek whose captured
+                            // and re-read rates are both positive (an
+                            // unfinished/cancelled seek, or a paused
+                            // decoder whose shared rate `pause` zeroed,
+                            // never re-asserts).
                             let captured = f32::from_bits(
                                 done_rate.load(std::sync::atomic::Ordering::Relaxed),
                             );
-                            if captured > 0.0 {
-                                let done_player = SendRetained(done_player.clone());
-                                let done_rate = std::sync::Arc::clone(&done_rate);
-                                dispatch2::DispatchQueue::main().exec_async(move || {
-                                    // SAFETY: inside the main-queue block;
-                                    // `player` is a live AVPlayer and
-                                    // `setRate:` takes a `float`.
-                                    unsafe {
+                            let done_player = SendRetained(done_player.clone());
+                            let done_rate = std::sync::Arc::clone(&done_rate);
+                            dispatch2::DispatchQueue::main().exec_async(move || {
+                                // SAFETY: inside the main-queue block;
+                                // `player` is a live AVPlayer (released on
+                                // this queue when it drops at block end)
+                                // and `setRate:` takes a `float`.
+                                unsafe {
+                                    let player = done_player.into_inner();
+                                    if finished != 0 && captured > 0.0 {
                                         let rate = f32::from_bits(
                                             done_rate.load(std::sync::atomic::Ordering::Relaxed),
                                         );
                                         if rate > 0.0 {
-                                            let player = done_player.into_inner();
                                             let _: () = msg_send![&*player, setRate: rate];
                                         }
                                     }
-                                });
-                            }
+                                }
+                            });
                         });
                         let _: () = msg_send![
                             &*loop_player,

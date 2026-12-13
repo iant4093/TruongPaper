@@ -1427,10 +1427,28 @@ where
     // (mintime/maxtime are the f32 unbound fields); treat it as missing
     // instead of handing downstream `Some(inf)`. No `f64` unbound field
     // exists, and non-float targets fail the conversion below to `None`
-    // either way.
+    // either way. A BOOL-typed target is the exception: a huge number
+    // is a legitimate non-zero bool (`Some(true)` via the shared
+    // `coerce_bool` path below), so route it through coercion instead
+    // of dropping it to `None`. Bool-typedness is probed by conversion:
+    // the number itself does not convert directly to `T`, but the
+    // coerced bool does and serializes back to that same bool (an
+    // `f32`/`String` target fails the bool conversion, so the guard
+    // above still applies to them).
     if let Some(n) = v.as_f64() {
         if !n.is_finite() || n.abs() > f64::from(f32::MAX) {
-            return Ok(None);
+            let bool_target = coerce_bool(&v).is_some_and(|b| {
+                serde_json::from_value::<T>(v.clone()).is_err()
+                    && serde_json::from_value::<T>(serde_json::Value::Bool(b))
+                        .ok()
+                        .is_some_and(|converted| {
+                            serde_json::to_value(&converted)
+                                .is_ok_and(|j| j == serde_json::Value::Bool(b))
+                        })
+            });
+            if !bool_target {
+                return Ok(None);
+            }
         }
     }
     // One mistyped known field must not abort the whole scene parse: treat it as missing.
@@ -1485,13 +1503,34 @@ where
 fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     D: Deserializer<'de>,
-    T: Default + serde::de::DeserializeOwned,
+    T: Default + serde::de::DeserializeOwned + Serialize,
 {
-    let v = unwrap_authored_value(serde_json::Value::deserialize(deserializer)?);
+    let v = serde_json::Value::deserialize(deserializer)?;
     if v.is_null() {
         return Ok(T::default());
     }
-    Ok(serde_json::from_value(v).unwrap_or_default())
+    let unwrapped = unwrap_authored_value(v.clone());
+    if unwrapped == v {
+        return Ok(serde_json::from_value(v).unwrap_or_default());
+    }
+    // The value carries a `value` wrapper/binding layer. Unwrapping it
+    // unconditionally collapses a legitimately sole-`"value"`-key MAP
+    // (a shader constant literally named `value`) to its inner value,
+    // losing the entry — so try the ORIGINAL value first: when `T`
+    // consumes the top-level `value` key (a map entry, or a struct
+    // field actually named `value`), the serialized result still
+    // carries a `value` key and the original is data, not a wrapper.
+    // A struct section that merely ignores the unknown wrapper keys
+    // (no `value` in its serialization) falls through to the unwrapped
+    // parse, preserving the binding unwrap for scalar/section fields.
+    if let Ok(orig) = serde_json::from_value::<T>(v.clone()) {
+        if let Ok(j) = serde_json::to_value(&orig) {
+            if matches!(j, serde_json::Value::Object(ref obj) if obj.contains_key("value")) {
+                return Ok(orig);
+            }
+        }
+    }
+    Ok(serde_json::from_value(unwrapped).unwrap_or_default())
 }
 
 /// Camera vector strings: null or wrong-typed values take the field default instead of
@@ -1619,14 +1658,17 @@ where
 }
 
 /// `Option<HashMap<String, Value>>` (instanceoverride): null or wrong-typed → `None`
-/// instead of aborting the containing object.
+/// instead of aborting the containing object. The whole map is NOT
+/// authored-value unwrapped: a sole-`"value"`-key map is data (an
+/// override entry literally named `value`), and unwrapping would
+/// collapse it to the inner value and lose the entry.
 fn opt_value_map<'de, D>(
     deserializer: D,
 ) -> Result<Option<HashMap<String, serde_json::Value>>, D::Error>
 where
     D: Deserializer<'de>,
 {
-    let v = unwrap_authored_value(serde_json::Value::deserialize(deserializer)?);
+    let v = serde_json::Value::deserialize(deserializer)?;
     Ok(serde_json::from_value(v).ok())
 }
 
@@ -1771,7 +1813,10 @@ fn combos_map<'de, D>(deserializer: D) -> Result<HashMap<String, i32>, D::Error>
 where
     D: Deserializer<'de>,
 {
-    let v = unwrap_authored_value(serde_json::Value::deserialize(deserializer)?);
+    // The whole combos map is NOT unwrapped (a sole-`"value"` combo is
+    // data, not a binding wrapper — unwrapping collapsed it away);
+    // only the scalar entry values unwrap below.
+    let v = serde_json::Value::deserialize(deserializer)?;
     Ok(match v {
         serde_json::Value::Object(obj) => obj
             .into_iter()
@@ -2745,6 +2790,83 @@ mod tests {
         assert_eq!(holder.combos.get("num"), Some(&2));
         assert_eq!(holder.combos.get("str"), Some(&3));
         assert!(!holder.combos.contains_key("bad"));
+    }
+
+    #[test]
+    fn sole_value_key_maps_are_data_not_wrappers() {
+        // A shader constant / combo / instance override literally NAMED
+        // "value" (the map's only key) must survive: unwrapping the
+        // whole map collapsed it to the inner scalar and lost the entry.
+        #[derive(serde::Deserialize)]
+        struct MapHolder {
+            #[serde(default, deserialize_with = "combos_map")]
+            combos: std::collections::HashMap<String, i32>,
+            #[serde(default, deserialize_with = "null_as_default")]
+            constants: std::collections::HashMap<String, serde_json::Value>,
+            #[serde(default, deserialize_with = "opt_value_map")]
+            overrides: Option<std::collections::HashMap<String, serde_json::Value>>,
+        }
+        let holder: MapHolder = serde_json::from_value(json!({
+            "combos": { "value": 3 },
+            "constants": { "value": 1.5 },
+            "overrides": { "value": { "nested": true } }
+        }))
+        .unwrap();
+        assert_eq!(holder.combos.get("value"), Some(&3));
+        assert_eq!(holder.constants.get("value"), Some(&json!(1.5)));
+        assert_eq!(
+            holder.overrides.as_ref().and_then(|m| m.get("value")),
+            Some(&json!({ "nested": true }))
+        );
+        // End-to-end through the real pass struct shape.
+        let pass: ScenePassOverride = serde_json::from_value(json!({
+            "combos": { "value": 1 },
+            "constantshadervalues": { "value": 2.5 }
+        }))
+        .unwrap();
+        assert_eq!(pass.combos.get("value"), Some(&1));
+        assert_eq!(
+            pass.constantshadervalues["value"].default_value(),
+            &json!(2.5)
+        );
+        let mat_pass: MaterialPassSpec = serde_json::from_value(json!({
+            "combos": { "value": 7 },
+            "constantshadervalues": { "value": "x" }
+        }))
+        .unwrap();
+        assert_eq!(mat_pass.combos.get("value"), Some(&7));
+        assert_eq!(
+            mat_pass.constantshadervalues.get("value"),
+            Some(&json!("x"))
+        );
+    }
+
+    #[test]
+    fn unbound_huge_number_bool_field_is_true_not_missing() {
+        // The finite guard saturates f32 fields to missing, but a
+        // bool-typed field routes a huge (non-zero) number through
+        // coerce_bool: Some(true), not None.
+        #[derive(serde::Deserialize)]
+        struct Holder {
+            #[serde(default, deserialize_with = "unbound")]
+            flag: Option<bool>,
+            #[serde(default, deserialize_with = "unbound")]
+            depth: Option<f32>,
+        }
+        let holder: Holder =
+            serde_json::from_value(json!({ "flag": 1e308, "depth": 1e308 })).unwrap();
+        assert_eq!(holder.flag, Some(true));
+        assert_eq!(holder.depth, None);
+        let holder: Holder =
+            serde_json::from_value(json!({ "flag": -1e308, "depth": 1.5 })).unwrap();
+        assert_eq!(holder.flag, Some(true));
+        assert_eq!(holder.depth, Some(1.5));
+        // Through the real structs too.
+        let general: SceneGeneral =
+            serde_json::from_value(json!({ "clearenabled": 1e308 })).unwrap();
+        assert_eq!(general.clearenabled, Some(true));
+        let model: ModelJsonFile = serde_json::from_value(json!({ "autosize": 1e308 })).unwrap();
+        assert_eq!(model.autosize, Some(true));
     }
 
     #[test]

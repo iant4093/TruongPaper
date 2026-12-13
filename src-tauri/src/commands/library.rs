@@ -2757,6 +2757,15 @@ pub async fn library_delete_wallpaper(
                     if let Err(err) =
                         claim_pending_delete_with_retry(&conn, &pending_dir, &delete_token)
                     {
+                        // The row is already deleted, so this is a
+                        // post-row-deletion failure: bump the completed-
+                        // delete generation (same lock) before returning,
+                        // like the removal outcomes at the end of this
+                        // function — otherwise an import/download that
+                        // snapshotted the generation before this delete
+                        // commits anyway and resurrects the folder. The
+                        // tombstone stays for the startup sweep.
+                        let _persisted = note_wallpaper_completed_delete(Some(&conn), &pending_dir);
                         return Err(format!(
                             "Deleted {old_pending_dir} (moved to {pending_dir}) but could \
                              not record its pending-delete ownership at the final path: \
@@ -2779,6 +2788,12 @@ pub async fn library_delete_wallpaper(
                     tracing::error!(
                         "deleted {pending_dir} but could not claim its pending-delete ownership: {err}"
                     );
+                    // Post-row-deletion failure: bump the completed-delete
+                    // generation (same lock) before returning, like the
+                    // removal outcomes at the end of this function —
+                    // otherwise an import/download that snapshotted the
+                    // generation before this delete resurrects the folder.
+                    let _persisted = note_wallpaper_completed_delete(Some(&conn), &pending_dir);
                     return Err(format!(
                         "Deleted {pending_dir} but could not claim its pending-delete \
                          ownership: {err}; the folder was left in place for the startup sweep"
@@ -2846,6 +2861,13 @@ pub async fn library_delete_wallpaper(
             // aborts the removal (bounded retry first) instead of proceeding
             // toward the folder with no tombstone binding its final path.
             if let Err(err) = claim_pending_delete_with_retry(&conn, &pending_dir, &delete_token) {
+                // Post-row-deletion failure (the row went earlier in this
+                // call): bump the completed-delete generation (same lock)
+                // before returning, like the removal outcomes at the end
+                // of this function — otherwise an import/download that
+                // snapshotted the generation before this delete
+                // resurrects the folder. The tombstone stays.
+                let _persisted = note_wallpaper_completed_delete(Some(&conn), &pending_dir);
                 return Err(format!(
                     "Deleted {old_pending_dir} (moved to {pending_dir}) but could not \
                      rebind its pending-delete ownership at the final path: {err}; \

@@ -9,7 +9,26 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 // over the store on the updateSettings verification read.
 let backendSettings: Record<string, unknown> = {};
 const invokeMock = vi.fn(async (cmd: string, args?: { settings?: Record<string, unknown> }) => {
-  if (cmd === 'settings_update') { backendSettings = { ...backendSettings, ...(args?.settings ?? {}) }; return null; }
+  if (cmd === 'settings_update') {
+    const patch = { ...(args?.settings ?? {}) };
+    // Round-34: canonicalize like the backend (mockTauri sanitize —
+    // PhotoSchemeColor::parse().to_setting()): trim, case-folded 'auto',
+    // bare/# 6-digit hex → lowercase #rrggbb, anything else ''. The
+    // verbatim mock stored the picker's UPPERCASE hex, so the host
+    // persistence asserts below could not tell wire value from the
+    // backend's canonical stored value.
+    if (typeof patch.photoSchemeColor === 'string') {
+      const raw = patch.photoSchemeColor.trim();
+      if (/^auto$/i.test(raw)) {
+        patch.photoSchemeColor = 'auto';
+      } else {
+        const hex = raw.startsWith('#') ? raw.slice(1) : raw;
+        patch.photoSchemeColor = /^[0-9a-fA-F]{6}$/.test(hex) ? `#${hex.toLowerCase()}` : '';
+      }
+    }
+    backendSettings = { ...backendSettings, ...patch };
+    return null;
+  }
   if (cmd === 'settings_get') return structuredClone(backendSettings);
   return cmd === 'photo_list_albums' ? [] : null;
 });
@@ -99,17 +118,22 @@ describe('PhotoSchemeColorControls', () => {
       await waitFor(async () => expect(await backendScheme()).toBe('auto'));
       expect(screen.getByRole('combobox', { name: 'Windows color for photos' }).textContent).toContain('Match each photo');
       // Custom pick through the host: starts at the Windows blue, persisted.
+      // Round-34: the BACKEND canonicalizes to lowercase — the wire patch
+      // is '#0078D4' (asserted in `patches` below) but the persisted
+      // backend + published store values are '#0078d4'.
       await pick('Custom color');
-      await waitFor(() => expect(useAppStore.getState().settings!.photoSchemeColor).toBe('#0078D4'));
-      await waitFor(async () => expect(await backendScheme()).toBe('#0078D4'));
+      await waitFor(() => expect(useAppStore.getState().settings!.photoSchemeColor).toBe('#0078d4'));
+      await waitFor(async () => expect(await backendScheme()).toBe('#0078d4'));
       expect(screen.getByRole('combobox', { name: 'Windows color for photos' }).textContent).toContain('Custom color');
       // Picker APPLY through the host: the applied hex persists too.
       await act(async () => { fireEvent.click(screen.getByRole('button', { name: /^Color(:|$)/ })); });
       fireEvent.change(screen.getByRole('textbox', { name: 'Hex' }), { target: { value: '#12ab34' } });
       await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Apply' })); });
-      await waitFor(() => expect(useAppStore.getState().settings!.photoSchemeColor).toBe('#12AB34'));
-      await waitFor(async () => expect(await backendScheme()).toBe('#12AB34'));
-      // Proof the writes went through settings_update with these patches.
+      await waitFor(() => expect(useAppStore.getState().settings!.photoSchemeColor).toBe('#12ab34'));
+      await waitFor(async () => expect(await backendScheme()).toBe('#12ab34'));
+      // Proof the writes went through settings_update with these patches
+      // (the WIRE values stay uppercase — canonicalization is backend-side,
+      // proven by the lowercase persisted asserts above).
       const patches = invokeMock.mock.calls
         .filter(([cmd]) => cmd === 'settings_update')
         .map(([, args]) => (args as { settings?: { photoSchemeColor?: string } }).settings?.photoSchemeColor);

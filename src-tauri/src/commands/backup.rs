@@ -87,6 +87,14 @@ const MAX_IMPORT_PROPERTY_BLOB_BYTES: usize = 256 * 1024;
 const SETTING_PENDING_WALLPAPER_CUSTOMIZATIONS: &str = "backup_pending_wallpaper_customizations";
 /// Distinct wallpapers/monitor sources kept in the pending record.
 const MAX_PENDING_WALLPAPER_CUSTOMIZATIONS: usize = 10_000;
+/// Largest serialized pending-customizations settings blob: the count
+/// cap above bounds entries, not bytes — 10k entries with large
+/// property maps/preset lists (or a record merged across several
+/// imports) could otherwise grow the single settings row far past the
+/// 10 MB backup-file cap. Deferred insertions are charged their
+/// serialized size against this budget (starting from the loaded
+/// record's size) and refused past it, tallied like the count cap.
+const MAX_PENDING_SETTINGS_BLOB_BYTES: usize = 10 * 1024 * 1024;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -137,6 +145,51 @@ fn save_pending_wallpaper_customizations(
 ) -> Result<(), String> {
     truongpaper_core::set_setting(conn, SETTING_PENDING_WALLPAPER_CUSTOMIZATIONS, pending)
         .map_err(s)
+}
+
+/// Serialized length of one pending-record entry value, for byte-budget
+/// accounting (an unserializable value counts as infinitely large, so
+/// it is refused rather than stored unaccounted).
+fn json_blob_len<T: Serialize>(value: &T) -> usize {
+    serde_json::to_string(value).map_or(usize::MAX, |blob| blob.len())
+}
+
+/// Trims a merged pending record back under
+/// [`MAX_PENDING_SETTINGS_BLOB_BYTES`], dropping the greatest keys
+/// first (the same deterministic order as the count trim) in batches
+/// sized by the overage estimate — one serialization per batch, not
+/// per dropped entry. Returns whether anything was dropped. The
+/// per-insertion accounting in `apply_backup` should keep the merged
+/// record under the cap already; this backstop covers a pre-loaded
+/// record that was itself over the cap.
+fn trim_pending_blob_to_cap(pending: &mut PendingWallpaperCustomizations) -> bool {
+    let mut truncated = false;
+    loop {
+        let current = json_blob_len(pending);
+        if current <= MAX_PENDING_SETTINGS_BLOB_BYTES {
+            return truncated;
+        }
+        let needed = current - MAX_PENDING_SETTINGS_BLOB_BYTES;
+        let mut freed = 0usize;
+        while freed < needed {
+            if let Some(id) = pending.wallpapers.keys().next_back().cloned() {
+                if let Some(entry) = pending.wallpapers.remove(&id) {
+                    freed += id.len() + json_blob_len(&entry) + 4;
+                }
+                truncated = true;
+            } else if let Some(monitor_id) = pending.monitor_sources.keys().next_back().cloned() {
+                if let Some(entry) = pending.monitor_sources.remove(&monitor_id) {
+                    freed += monitor_id.len() + json_blob_len(&entry) + 4;
+                }
+                truncated = true;
+            } else {
+                break;
+            }
+        }
+        if pending.wallpapers.is_empty() && pending.monitor_sources.is_empty() {
+            return truncated;
+        }
+    }
 }
 
 /// Reapplies backup customizations deferred by an earlier import for
@@ -190,6 +243,18 @@ pub(crate) fn apply_pending_wallpaper_customizations_with_sources(
         .filter(|id| existing.contains(*id))
         .cloned()
         .collect();
+    // Drop tallies for the cleaning/caps below, mirroring the direct
+    // import path: reapply runs the same validation, so an over-cap or
+    // oversized deferred entry must warn (once per category) instead
+    // of vanishing silently.
+    let mut dropped_invalid_properties = 0usize;
+    let mut dropped_excess_properties = 0usize;
+    let mut oversized_property_blobs = 0usize;
+    let mut dropped_invalid_presets = 0usize;
+    let mut dropped_excess_presets = 0usize;
+    let mut dropped_invalid_preset_properties = 0usize;
+    let mut dropped_excess_preset_properties = 0usize;
+    let mut oversized_preset_blobs = 0usize;
     for id in ready_wallpapers {
         let Some(entry) = pending.wallpapers.remove(&id) else {
             continue;
@@ -203,10 +268,12 @@ pub(crate) fn apply_pending_wallpaper_customizations_with_sources(
             let mut clean: Map<String, Value> = Map::new();
             for (key, value) in props {
                 if crate::models::validate_property_update(key, value).is_err() {
+                    dropped_invalid_properties += 1;
                     continue;
                 }
                 let key = key.trim().to_string();
                 if !clean.contains_key(&key) && clean.len() >= MAX_IMPORT_PROPERTIES_PER_WALLPAPER {
+                    dropped_excess_properties += 1;
                     continue;
                 }
                 clean.insert(key, value.clone());
@@ -220,6 +287,8 @@ pub(crate) fn apply_pending_wallpaper_customizations_with_sources(
                         params![blob, now_ms(), id],
                     )
                     .map_err(s)?;
+                } else {
+                    oversized_property_blobs += 1;
                 }
             }
         }
@@ -235,25 +304,32 @@ pub(crate) fn apply_pending_wallpaper_customizations_with_sources(
                 || name.chars().count() > 128
                 || preset_id.is_empty()
                 || preset_id.chars().count() > 512
-                || stored_presets >= MAX_IMPORT_PRESETS_PER_WALLPAPER
             {
+                dropped_invalid_presets += 1;
+                continue;
+            }
+            if stored_presets >= MAX_IMPORT_PRESETS_PER_WALLPAPER {
+                dropped_excess_presets += 1;
                 continue;
             }
             let mut clean_props: Map<String, Value> = Map::new();
             for (key, value) in &p.properties {
                 if crate::models::validate_property_update(key, value).is_err() {
+                    dropped_invalid_preset_properties += 1;
                     continue;
                 }
                 let key = key.trim().to_string();
                 if !clean_props.contains_key(&key)
                     && clean_props.len() >= MAX_IMPORT_PROPERTIES_PER_WALLPAPER
                 {
+                    dropped_excess_preset_properties += 1;
                     continue;
                 }
                 clean_props.insert(key, value.clone());
             }
             let props_blob = serde_json::to_string(&clean_props).map_err(s)?;
             if props_blob.len() > MAX_IMPORT_PROPERTY_BLOB_BYTES {
+                oversized_preset_blobs += 1;
                 continue;
             }
             let inserted = conn
@@ -277,6 +353,50 @@ pub(crate) fn apply_pending_wallpaper_customizations_with_sources(
             }
         }
         applied += 1;
+    }
+    // One warning per drop category, like the direct import tallies.
+    if dropped_invalid_properties > 0 {
+        tracing::warn!(
+            "backup pending reapply: dropped {dropped_invalid_properties} invalid wallpaper properties"
+        );
+    }
+    if dropped_excess_properties > 0 {
+        tracing::warn!(
+            "backup pending reapply: dropped {dropped_excess_properties} wallpaper properties over \
+             the {MAX_IMPORT_PROPERTIES_PER_WALLPAPER}-per-wallpaper cap"
+        );
+    }
+    if oversized_property_blobs > 0 {
+        tracing::warn!(
+            "backup pending reapply: skipped {oversized_property_blobs} wallpaper property sets \
+             over the {MAX_IMPORT_PROPERTY_BLOB_BYTES}-byte blob cap"
+        );
+    }
+    if dropped_invalid_presets > 0 {
+        tracing::warn!("backup pending reapply: dropped {dropped_invalid_presets} invalid presets");
+    }
+    if dropped_excess_presets > 0 {
+        tracing::warn!(
+            "backup pending reapply: dropped {dropped_excess_presets} presets over the \
+             {MAX_IMPORT_PRESETS_PER_WALLPAPER}-per-wallpaper cap"
+        );
+    }
+    if dropped_invalid_preset_properties > 0 {
+        tracing::warn!(
+            "backup pending reapply: dropped {dropped_invalid_preset_properties} invalid preset properties"
+        );
+    }
+    if dropped_excess_preset_properties > 0 {
+        tracing::warn!(
+            "backup pending reapply: dropped {dropped_excess_preset_properties} preset properties \
+             over the {MAX_IMPORT_PROPERTIES_PER_WALLPAPER}-per-preset cap"
+        );
+    }
+    if oversized_preset_blobs > 0 {
+        tracing::warn!(
+            "backup pending reapply: skipped {oversized_preset_blobs} presets over the \
+             {MAX_IMPORT_PROPERTY_BLOB_BYTES}-byte property blob cap"
+        );
     }
     let mut materialized_sources: Vec<(String, WallpaperSource)> = Vec::new();
     let ready_monitors: Vec<String> = pending.monitor_sources.keys().cloned().collect();
@@ -801,6 +921,192 @@ fn tolerant_entry_map<T: serde::de::DeserializeOwned>(
     (out, skipped)
 }
 
+/// Clamps number literals that overflow `f64` (`1e999`, `-1e999`) to a
+/// finite magnitude, string-aware so numbers inside quoted text are
+/// untouched. Returns the rewritten text and how many literals were
+/// clamped. `serde_json` rejects the whole document for one such
+/// literal; clamping keeps every other entry parseable (the clamped
+/// entry then flows through the usual per-entry validation/caps).
+fn clamp_overflowing_number_literals(text: &str) -> (String, usize) {
+    let bytes = text.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut clamped = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            out.push(b);
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_string = true;
+            out.push(b);
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_digit() || (b == b'-' && bytes.get(i + 1).is_some_and(|n| n.is_ascii_digit()))
+        {
+            let start = i;
+            i += 1;
+            while i < bytes.len()
+                && matches!(bytes[i], b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-')
+            {
+                i += 1;
+            }
+            let token = &text[start..i];
+            let overflow = token
+                .parse::<f64>()
+                .map(|v| !v.is_finite())
+                .unwrap_or(false);
+            if overflow {
+                clamped += 1;
+                out.extend_from_slice(if token.starts_with('-') {
+                    b"-1e308"
+                } else {
+                    b"1e308"
+                });
+            } else {
+                out.extend_from_slice(token.as_bytes());
+            }
+            continue;
+        }
+        out.push(b);
+        i += 1;
+    }
+    (
+        String::from_utf8(out).unwrap_or_else(|_| text.to_string()),
+        clamped,
+    )
+}
+
+/// Splits `inner` on commas at bracket depth zero (string-aware):
+/// the element/member spans of one array/object level, for salvage
+/// parsing when the level as a whole does not parse.
+fn split_top_level_commas(inner: &str) -> Vec<&str> {
+    let mut spans = Vec::new();
+    let mut depth = 0i32;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut start = 0;
+    for (i, ch) in inner.char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '[' | '{' => depth += 1,
+            ']' | '}' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                spans.push(&inner[start..i]);
+                start = i + ch.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    spans.push(&inner[start..]);
+    spans
+}
+
+/// Splits one object member span at its first depth-zero `:`.
+fn split_object_member(member: &str) -> Option<(&str, &str)> {
+    let mut depth = 0i32;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (i, ch) in member.char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '[' | '{' => depth += 1,
+            ']' | '}' => depth = depth.saturating_sub(1),
+            ':' if depth == 0 => {
+                let (key, rest) = member.split_at(i);
+                return Some((key, &rest[1..]));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Salvage-parses one JSON span that `serde_json` rejected as a whole
+/// (over-deep nesting is the remaining whole-document failure after
+/// number clamping): arrays/objects are split at their top level and
+/// each element/member is salvaged recursively, dropping the entries
+/// that still do not parse (tallied in `dropped`). The depth budget
+/// bounds the recursion — a >budget-deep subtree is dropped whole
+/// rather than recursed into. Legitimate backup nesting (root →
+/// collection → entry → preset → properties) is far below it.
+fn salvage_json_span(text: &str, depth: usize, dropped: &mut usize) -> Option<Value> {
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    if let Ok(value) = serde_json::from_str::<Value>(text) {
+        return Some(value);
+    }
+    if depth == 0 {
+        *dropped += 1;
+        return None;
+    }
+    if text.len() >= 2 && text.starts_with('[') && text.ends_with(']') {
+        let mut out = Vec::new();
+        for element in split_top_level_commas(&text[1..text.len() - 1]) {
+            if let Some(value) = salvage_json_span(element, depth - 1, dropped) {
+                out.push(value);
+            }
+        }
+        return Some(Value::Array(out));
+    }
+    if text.len() >= 2 && text.starts_with('{') && text.ends_with('}') {
+        let mut obj = Map::new();
+        for member in split_top_level_commas(&text[1..text.len() - 1]) {
+            if member.trim().is_empty() {
+                continue;
+            }
+            let Some((key, value)) = split_object_member(member) else {
+                *dropped += 1;
+                continue;
+            };
+            let Ok(key) = serde_json::from_str::<String>(key.trim()) else {
+                *dropped += 1;
+                continue;
+            };
+            if let Some(value) = salvage_json_span(value, depth - 1, dropped) {
+                obj.insert(key, value);
+            }
+        }
+        return Some(Value::Object(obj));
+    }
+    *dropped += 1;
+    None
+}
+
 /// Parses and validates backup text (size cap, format, version). The
 /// top-level format/version stay strict, but each collection entry is
 /// parsed tolerantly (see [`tolerant_entry_list`]/[`tolerant_entry_map`]):
@@ -813,8 +1119,38 @@ pub fn parse_backup(text: &str) -> Result<Backup, String> {
     // Tolerate a UTF-8 BOM (exports edited/saved by Windows editors carry one);
     // `serde_json` rejects it, so strip exactly one leading BOM.
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let value: Value =
-        serde_json::from_str(text).map_err(|e| format!("Not a TruongPaper backup: {e}"))?;
+    // Whole-document parse first. One overflowing number (`1e999`) or
+    // one >128-deep entry makes `serde_json` reject the *entire*
+    // document, which would lose every other collection: fall back to
+    // clamping overflowing literals, then to per-entry salvage parsing
+    // (see `salvage_json_span`), tallying the dropped/clamped entries
+    // with the other parse skips. Only a document with no salvageable
+    // object at all is rejected here.
+    let mut skipped = 0usize;
+    let value: Value = match serde_json::from_str(text) {
+        Ok(value) => value,
+        Err(err) => {
+            let (clamped, clamped_count) = clamp_overflowing_number_literals(text);
+            match serde_json::from_str::<Value>(&clamped) {
+                Ok(value) => {
+                    skipped = clamped_count;
+                    value
+                }
+                Err(_) => {
+                    let mut dropped = clamped_count;
+                    match salvage_json_span(&clamped, 32, &mut dropped) {
+                        Some(value) => {
+                            skipped = dropped;
+                            value
+                        }
+                        None => {
+                            return Err(format!("Not a TruongPaper backup: {err}"));
+                        }
+                    }
+                }
+            }
+        }
+    };
     if value.get("format").and_then(Value::as_str) != Some(BACKUP_FORMAT) {
         return Err("Not a TruongPaper backup (unknown format)".into());
     }
@@ -827,7 +1163,8 @@ pub fn parse_backup(text: &str) -> Result<Backup, String> {
         return Err("Invalid backup: top level is not an object".into());
     };
     let get = |key: &str| obj.get(key);
-    let (playlists, mut skipped) = tolerant_entry_list::<Playlist>(get("playlists"));
+    let (playlists, n) = tolerant_entry_list::<Playlist>(get("playlists"));
+    skipped += n;
     let (monitor_sources, n) = tolerant_entry_map::<WallpaperSource>(get("monitorSources"));
     skipped += n;
     let (favorites, n) = tolerant_entry_list::<String>(get("favorites"));
@@ -920,6 +1257,12 @@ pub fn apply_backup(
     let mut deferred_presets: BTreeMap<String, Vec<WallpaperPreset>> = BTreeMap::new();
     let mut deferred_presets_total = 0usize;
     let mut deferred_truncated = false;
+    // Pending-blob byte budget: start from the loaded record's
+    // serialized size and charge every deferred insertion below its
+    // entry's serialized size, refusing (tallied like the count cap)
+    // once the total would pass the cap — the count cap alone let a
+    // merged record of large entries grow past the backup-file cap.
+    let mut pending_blob_bytes = json_blob_len(&load_pending_wallpaper_customizations(conn)?);
 
     // Validate/dedupe before the cap: iterate all (bounded by the file-size
     // cap) and count only *distinct successfully saved* ids toward it, so
@@ -983,7 +1326,21 @@ pub fn apply_backup(
                 if deferred_favorites.len() >= MAX_PENDING_WALLPAPER_CUSTOMIZATIONS {
                     deferred_truncated = true;
                 } else {
-                    deferred_favorites.insert(id.to_string());
+                    // Byte budget (see `pending_blob_bytes`): refuse
+                    // past the pending-blob cap, tallied like the
+                    // count cap.
+                    let entry_bytes = id.len()
+                        + json_blob_len(&PendingWallpaperCustomization {
+                            favorite: true,
+                            ..Default::default()
+                        })
+                        + 4;
+                    if pending_blob_bytes + entry_bytes > MAX_PENDING_SETTINGS_BLOB_BYTES {
+                        deferred_truncated = true;
+                    } else {
+                        pending_blob_bytes += entry_bytes;
+                        deferred_favorites.insert(id.to_string());
+                    }
                 }
                 continue;
             }
@@ -1028,7 +1385,16 @@ pub fn apply_backup(
                 if deferred_properties.len() >= MAX_PENDING_WALLPAPER_CUSTOMIZATIONS {
                     deferred_truncated = true;
                 } else if !props.is_empty() {
-                    deferred_properties.insert(id.to_string(), props.clone());
+                    // Byte budget: a deferred property map is stored
+                    // raw, so charge its serialized size here instead
+                    // of letting the pending blob grow unchecked.
+                    let entry_bytes = id.len() + json_blob_len(props) + 4;
+                    if pending_blob_bytes + entry_bytes > MAX_PENDING_SETTINGS_BLOB_BYTES {
+                        deferred_truncated = true;
+                    } else {
+                        pending_blob_bytes += entry_bytes;
+                        deferred_properties.insert(id.to_string(), props.clone());
+                    }
                 }
             }
             continue;
@@ -1121,7 +1487,14 @@ pub fn apply_backup(
                     // f32 serializes as `null` into the pending record,
                     // and the whole record then fails to load, dropping
                     // every other deferred customization with it.
-                    deferred_adjustments.insert(id.to_string(), adj.clone().sanitized());
+                    let sanitized = adj.clone().sanitized();
+                    let entry_bytes = id.len() + json_blob_len(&sanitized) + 4;
+                    if pending_blob_bytes + entry_bytes > MAX_PENDING_SETTINGS_BLOB_BYTES {
+                        deferred_truncated = true;
+                    } else {
+                        pending_blob_bytes += entry_bytes;
+                        deferred_adjustments.insert(id.to_string(), sanitized);
+                    }
                 } else if !id.is_empty() && !deferred_adjustments.contains_key(id) {
                     deferred_truncated = true;
                 }
@@ -1169,19 +1542,20 @@ pub fn apply_backup(
             // Defer raw (validation/caps re-run at reapply time); first
             // trimmed entry wins, total deferred presets capped.
             if !id.is_empty() && !deferred_presets.contains_key(id) {
-                // Cap distinct pending *wallpapers*, not just preset count:
-                // an empty preset list costs zero toward the total-presets
-                // cap, so counting presets alone let ~1e6 empty entries in
-                // as distinct pending wallpapers. Each new distinct entry
-                // counts 1 toward MAX_PENDING_WALLPAPER_CUSTOMIZATIONS
-                // (like the other deferred collections) in addition to the
-                // total-presets cap.
+                // Cap distinct pending *wallpapers*, not just preset count.
+                // Each new distinct entry counts 1 toward
+                // MAX_PENDING_WALLPAPER_CUSTOMIZATIONS (like the other
+                // deferred collections) in addition to the
+                // total-presets cap. An empty preset list stores no
+                // entry at all (the same guard as deferred properties):
+                // storing `[]` would block a later whitespace-twin entry
+                // carrying real presets (first trimmed entry wins) and
+                // would overwrite a stored list with `[]` at merge time.
                 if deferred_presets.len() >= MAX_PENDING_WALLPAPER_CUSTOMIZATIONS
                     || deferred_presets_total + presets.len() > MAX_IMPORT_PRESETS_TOTAL
                 {
                     deferred_truncated = true;
-                } else {
-                    deferred_presets_total += presets.len();
+                } else if !presets.is_empty() {
                     // Sanitize each preset's adjustments before deferring
                     // (like the direct path's row write below): the same
                     // non-finite-f32 `null` poison must not be able to
@@ -1194,7 +1568,16 @@ pub fn apply_backup(
                             p
                         })
                         .collect();
-                    deferred_presets.insert(id.to_string(), sanitized_presets);
+                    // Byte budget: charge the deferred list's
+                    // serialized size like the other deferred entries.
+                    let entry_bytes = id.len() + json_blob_len(&sanitized_presets) + 4;
+                    if pending_blob_bytes + entry_bytes > MAX_PENDING_SETTINGS_BLOB_BYTES {
+                        deferred_truncated = true;
+                    } else {
+                        pending_blob_bytes += entry_bytes;
+                        deferred_presets_total += presets.len();
+                        deferred_presets.insert(id.to_string(), sanitized_presets);
+                    }
                 }
             }
             continue;
@@ -1370,14 +1753,21 @@ pub fn apply_backup(
                     {
                         sources_truncated = true;
                     } else {
-                        seen_deferred_monitors.insert(monitor_id.to_string());
-                        deferred_monitor_sources.insert(
-                            monitor_id.to_string(),
-                            PendingMonitorSource {
-                                source: clean_source.clone(),
-                                expected_current: sources_before_import.get(monitor_id).cloned(),
-                            },
-                        );
+                        // Byte budget: charge the deferred source entry
+                        // like the other deferred collections (the ids
+                        // alone were previously unchecked here).
+                        let pending_source = PendingMonitorSource {
+                            source: clean_source.clone(),
+                            expected_current: sources_before_import.get(monitor_id).cloned(),
+                        };
+                        let entry_bytes = monitor_id.len() + json_blob_len(&pending_source) + 4;
+                        if pending_blob_bytes + entry_bytes > MAX_PENDING_SETTINGS_BLOB_BYTES {
+                            deferred_truncated = true;
+                        } else {
+                            pending_blob_bytes += entry_bytes;
+                            seen_deferred_monitors.insert(monitor_id.to_string());
+                            deferred_monitor_sources.insert(monitor_id.to_string(), pending_source);
+                        }
                     }
                 }
             }
@@ -1674,11 +2064,15 @@ pub fn apply_backup(
             }
         }
         for (id, presets) in &deferred_presets {
-            if pending.wallpapers.contains_key(id)
-                || pending.wallpapers.len() < MAX_PENDING_WALLPAPER_CUSTOMIZATIONS
+            // An empty deferred list never overwrites a stored one:
+            // (older records could carry `[]` entries) merging it would
+            // erase the existing presets with this import's empty list.
+            if !presets.is_empty()
+                && (pending.wallpapers.contains_key(id)
+                    || pending.wallpapers.len() < MAX_PENDING_WALLPAPER_CUSTOMIZATIONS)
             {
                 pending.wallpapers.entry(id.clone()).or_default().presets = presets.clone();
-            } else {
+            } else if !presets.is_empty() {
                 merge_truncated = true;
             }
         }
@@ -1709,6 +2103,13 @@ pub fn apply_backup(
             pending.monitor_sources.remove(&last);
             merge_truncated = true;
         }
+        // Byte cap backstop for the merged record (see
+        // `trim_pending_blob_to_cap`): the per-insertion budget above
+        // charges new entries against the loaded record's size, so this
+        // only fires for a pre-loaded record already over the cap.
+        if trim_pending_blob_to_cap(&mut pending) {
+            merge_truncated = true;
+        }
         if merge_truncated {
             deferred_truncated = true;
         }
@@ -1717,8 +2118,9 @@ pub fn apply_backup(
     if deferred_truncated {
         tracing::warn!(
             "backup import: deferred customizations for wallpapers not yet present \
-             exceed the {MAX_PENDING_WALLPAPER_CUSTOMIZATIONS} pending cap; \
-             importing the first {MAX_PENDING_WALLPAPER_CUSTOMIZATIONS}"
+             exceed the pending caps (count {MAX_PENDING_WALLPAPER_CUSTOMIZATIONS}, \
+             blob {MAX_PENDING_SETTINGS_BLOB_BYTES} bytes); \
+             importing the first entries that fit"
         );
     }
     // Earlier pending sources materialized at the top join this import's
@@ -2735,6 +3137,83 @@ mod tests {
         );
         // Consumed: a second pass applies nothing.
         assert_eq!(apply_pending_wallpaper_customizations(&dst).unwrap(), 0);
+    }
+
+    #[test]
+    fn parse_salvages_a_backup_with_one_overflowing_number_and_one_deep_entry() {
+        // `1e999` makes serde_json reject the whole document and a
+        // 200-deep value exceeds its recursion limit: neither may lose
+        // the rest of the backup.
+        let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
+        let mut text = String::from(
+            r#"{"format":"truongpaper-backup","version":1,"favorites":["w1"],"wallpaperProperties":{"w1":{"speed":1e999},"w2":{"deep":"#,
+        );
+        text.push_str(&deep);
+        text.push_str("}}}");
+        let backup = parse_backup(&text).unwrap();
+        assert_eq!(backup.favorites, vec!["w1".to_string()]);
+        let speed = backup.wallpaper_properties["w1"]["speed"]
+            .as_f64()
+            .expect("clamped to a finite number");
+        assert!(speed.is_finite() && speed > 0.0, "got {speed}");
+    }
+
+    #[test]
+    fn empty_deferred_presets_store_nothing_and_do_not_block_a_twin() {
+        let preset = WallpaperPreset {
+            preset_id: "p1".into(),
+            wallpaper_id: "w1".into(),
+            name: "A".into(),
+            properties: Map::new(),
+            adjustments: UniversalAdjustments::default(),
+        };
+        let dst = test_db();
+        let mut b = parse_backup(r#"{"format":"truongpaper-backup","version":1}"#).unwrap();
+        // The whitespace twin sorting first carries an empty list: it
+        // must not be stored (blocking the real entry behind it).
+        b.wallpaper_presets.insert(" w1".into(), Vec::new());
+        b.wallpaper_presets
+            .insert("w1".into(), vec![preset.clone()]);
+        apply_backup(&dst, &b).unwrap();
+        let pending: PendingWallpaperCustomizations =
+            truongpaper_core::get_setting(&dst, SETTING_PENDING_WALLPAPER_CUSTOMIZATIONS)
+                .unwrap()
+                .unwrap();
+        assert_eq!(pending.wallpapers["w1"].presets.len(), 1);
+
+        // A later import whose list is empty must not overwrite the
+        // stored presets with `[]`.
+        let mut b2 = parse_backup(r#"{"format":"truongpaper-backup","version":1}"#).unwrap();
+        b2.wallpaper_presets.insert("w1".into(), Vec::new());
+        apply_backup(&dst, &b2).unwrap();
+        let pending: PendingWallpaperCustomizations =
+            truongpaper_core::get_setting(&dst, SETTING_PENDING_WALLPAPER_CUSTOMIZATIONS)
+                .unwrap()
+                .unwrap();
+        let kept = &pending.wallpapers["w1"].presets;
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].preset_id, preset.preset_id);
+        assert_eq!(kept[0].name, preset.name);
+    }
+
+    #[test]
+    fn pending_blob_trim_drops_an_oversized_record_to_the_cap() {
+        let mut props = Map::new();
+        props.insert(
+            "big".to_string(),
+            Value::String("x".repeat(MAX_PENDING_SETTINGS_BLOB_BYTES + 1024)),
+        );
+        let mut pending = PendingWallpaperCustomizations::default();
+        pending.wallpapers.insert(
+            "w1".into(),
+            PendingWallpaperCustomization {
+                properties: Some(props),
+                ..Default::default()
+            },
+        );
+        assert!(trim_pending_blob_to_cap(&mut pending));
+        assert!(pending.wallpapers.is_empty());
+        assert!(json_blob_len(&pending) <= MAX_PENDING_SETTINGS_BLOB_BYTES);
     }
 
     #[test]

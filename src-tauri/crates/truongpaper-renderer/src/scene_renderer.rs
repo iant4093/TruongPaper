@@ -6879,23 +6879,27 @@ impl SceneRenderer {
                     }
                 };
             for (step, gpu) in plan.steps.iter().zip(steps.iter_mut()) {
-                // Copy steps belonging to a failed effect are cleared too:
-                // they would otherwise copy the failed effect's stale
-                // buffers between its (rewritten) passes. A *swapping*
-                // copy is the exception: clearing it to a no-op would
-                // leave the new ping-pong current (its target) unwritten
-                // for the composite to read, so it degrades to a
-                // passthrough copy from the pre-copy ping-pong buffer
-                // (which holds the base/previous output) into the target.
+                // Copy steps belonging to a failed effect degrade to
+                // passthrough copies instead of running verbatim (they
+                // would otherwise copy the failed effect's stale
+                // buffers between its (rewritten) passes) — swapping
+                // or not: clearing a non-swapping copy left its target
+                // (a named FBO, or `previous`) holding previous
+                // contents, so a later step (or the next effect) read
+                // stale data. Degrading every copy to a passthrough
+                // copy of the pre-effect buffer into the copy's target
+                // keeps the failed effect identity-transparent for
+                // later readers; when the pre-effect buffer already
+                // is the target the passthrough is a no-op
+                // (`passthrough_source` -> None).
                 if let EffectStep::Copy {
                     effect_index,
                     target,
-                    swap,
                     ..
                 } = step
                 {
                     if failed_effects.contains(effect_index) {
-                        *gpu = match passthrough_source(*effect_index, target).filter(|_| *swap) {
+                        *gpu = match passthrough_source(*effect_index, target) {
                             Some(source) => GpuStep::Copy {
                                 draw: self.make_simple_draw(
                                     device,
@@ -7167,7 +7171,7 @@ impl SceneRenderer {
         }
         // Charge both buffers against the buffer budget before allocating them.
         let charge = (vertices.len() * std::mem::size_of::<LayerVertex>()
-            + indices.len() * std::mem::size_of::<u16>()) as u64;
+            + indices.len() * std::mem::size_of::<u32>()) as u64;
         if self.particle_buffer_bytes_left < charge {
             return Err(format!(
                 "puppet buffers need {charge} bytes, budget has {}",
@@ -8733,15 +8737,23 @@ impl SceneRenderer {
                         }
                         // Effects operate on the source image. Warp the finished image
                         // when drawing into the scene, where bones can move past the quad.
-                        let (vb, ib, count) = match &fx.puppet {
-                            Some(p) if p.index_count > 0 => {
-                                (&p.vertex_buffer, &*p.index_buffer, p.index_count)
-                            }
-                            _ if fx.fullscreen => (&self.fullscreen_quad, &self.quad_indices, 6),
-                            _ => (&fx.effect_quad, &self.quad_indices, 6),
+                        let (vb, ib, count, index_format) = match &fx.puppet {
+                            Some(p) if p.index_count > 0 => (
+                                &p.vertex_buffer,
+                                &*p.index_buffer,
+                                p.index_count,
+                                wgpu::IndexFormat::Uint32,
+                            ),
+                            _ if fx.fullscreen => (
+                                &self.fullscreen_quad,
+                                &self.quad_indices,
+                                6,
+                                wgpu::IndexFormat::Uint16,
+                            ),
+                            _ => (&fx.effect_quad, &self.quad_indices, 6, wgpu::IndexFormat::Uint16),
                         };
                         rp.set_vertex_buffer(0, vb.slice(..));
-                        rp.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint16);
+                        rp.set_index_buffer(ib.slice(..), index_format);
                         rp.draw_indexed(0..count, 0, 0..1);
                     });
                 }

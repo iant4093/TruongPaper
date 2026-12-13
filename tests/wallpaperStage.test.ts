@@ -4,7 +4,7 @@ import { expect, it, vi } from 'vitest';
 
 const stage = readFileSync(new URL('../src-tauri/src/wallpaper-stage.js', import.meta.url), 'utf8');
 
-function page(opts: { nullRootAtLoad?: boolean; reducedMotion?: boolean; computedOpacity?: string; computedOpacityThrows?: boolean; throwingStyleGetter?: boolean; throwingDisplaySetter?: boolean; throwingDisabledSetter?: boolean; rafThrowsOnce?: boolean; timerThrows?: boolean } = {}) {
+function page(opts: { nullRootAtLoad?: boolean; reducedMotion?: boolean; computedOpacity?: string; computedOpacityThrows?: boolean; throwingStyleGetter?: boolean; throwingDisplaySetter?: boolean; throwingDisabledSetter?: boolean; rafThrowsOnce?: boolean; timerThrows?: boolean; throwingEventConstructor?: boolean; throwingHrefSetter?: boolean } = {}) {
   // Stateful cover presence (round-28 #3): the conceal CSS zeroes the
   // root's opacity while the cover is appended AND ACTIVE, so a
   // faithful getComputedStyle fake must return 0 in exactly that
@@ -55,6 +55,11 @@ function page(opts: { nullRootAtLoad?: boolean; reducedMotion?: boolean; compute
   // `rafThrowsRemaining` consumes one fault per throwing rAF request;
   // `timerThrows` refuses every fallback arm until flipped off by a test.
   const clockFaults = { rafThrowsRemaining: opts.rafThrowsOnce ? 1 : 0, timerThrows: opts.timerThrows ?? false };
+  // Round-34: mutable Event-constructor / location.href setter faults for
+  // the ready-handshake + reveal-dispatch throw legs (flipped off by a
+  // test to heal the platform for the retry).
+  const eventFaults = { throwOnConstruct: opts.throwingEventConstructor ?? false };
+  const hrefFaults = { throwOnSet: opts.throwingHrefSetter ?? false };
   const root = {
     append: vi.fn((el: unknown) => { if (el === cover) coverAppended = true; }),
     animate: vi.fn(() => ({})),
@@ -69,7 +74,11 @@ function page(opts: { nullRootAtLoad?: boolean; reducedMotion?: boolean; compute
     configurable: true,
     enumerable: true,
     get: () => hrefValue,
-    set: (value: string) => { hrefSets += 1; hrefValue = value; },
+    set: (value: string) => {
+      hrefSets += 1; // count ATTEMPTS (a throwing setter still consumed the call)
+      if (hrefFaults.throwOnSet) throw new Error('location href setter exploded');
+      hrefValue = value;
+    },
   });
   const win: Record<string, unknown> = {
     location,
@@ -130,7 +139,9 @@ function page(opts: { nullRootAtLoad?: boolean; reducedMotion?: boolean; compute
     matchMedia,
     getComputedStyle,
     Event: class {
-      constructor(readonly type: string) {}
+      constructor(readonly type: string) {
+        if (eventFaults.throwOnConstruct) throw new Error('Event constructor unavailable');
+      }
     },
     requestAnimationFrame: (cb: (time: number) => void) => {
       if (clockFaults.rafThrowsRemaining > 0) { clockFaults.rafThrowsRemaining -= 1; throw new Error('requestAnimationFrame unavailable'); }
@@ -145,7 +156,7 @@ function page(opts: { nullRootAtLoad?: boolean; reducedMotion?: boolean; compute
   const signalReady = win.__truongpaper_signal_ready as (() => void) | undefined;
   const stepRaf = () => { const cb = rafQueue.shift(); if (cb) cb(0); };
   const fireTimers = () => { for (const timer of timers.splice(0)) timer.cb(); };
-  return { cover, root, win, document, matchMedia, getComputedStyle, dispatched, reveal, observers, rafQueue, timers, signalReady, stepRaf, fireTimers, createdTags, disabledDuringReads, displayDuringReads, clockFaults, readyHrefSets: () => hrefSets };
+  return { cover, root, win, document, matchMedia, getComputedStyle, dispatched, reveal, observers, rafQueue, timers, signalReady, stepRaf, fireTimers, createdTags, disabledDuringReads, displayDuringReads, clockFaults, eventFaults, hrefFaults, readyHrefSets: () => hrefSets };
 }
 
 it('round-26: normal load conceals IMMEDIATELY (cover appended before any reveal) as a <style> carrying the opacity CSS', () => {
@@ -603,4 +614,104 @@ it('round-33: reduced-motion reveal NEVER reads getComputedStyle — a throwing 
   expect(p.dispatched).toEqual(['truongpaper:revealed']);
   p.reveal();
   expect(p.cover.remove).toHaveBeenCalledTimes(1); // latched
+});
+
+it('round-34: a THROWING dispatchEvent does not latch — the retry re-runs and dispatches exactly once', () => {
+  const p = page();
+  p.cover.style.display = 'block'; // non-default prior (restore pin)
+  const origDispatch = p.win.dispatchEvent as (event: { type: string }) => boolean;
+  let armed = true;
+  p.win.dispatchEvent = ((event: { type: string }) => {
+    if (armed) { armed = false; throw new Error('dispatch exploded'); }
+    return origDispatch(event);
+  }) as never;
+  expect(() => p.reveal()).toThrow(/dispatch exploded/);
+  // No latch: the dispatch never landed, and the guarded sequence
+  // restored the cover priors after the throw (fade + remove ran
+  // before the dispatch leg, exactly as the ordering intends).
+  expect(p.dispatched).toEqual([]);
+  expect(p.root.animate).toHaveBeenCalledTimes(1);
+  expect(p.cover.remove).toHaveBeenCalledTimes(1);
+  expect(p.cover.style.display).toBe('block');
+  expect(p.cover.disabled).toBe(false);
+  // Heal + retry (host eval-with-retry): the WHOLE reveal re-runs and
+  // dispatches exactly once; a latch set before the dispatch would
+  // swallow this retry and leave dispatched empty forever.
+  p.reveal();
+  expect(p.root.animate).toHaveBeenCalledTimes(2);
+  expect(p.cover.remove).toHaveBeenCalledTimes(2);
+  expect(p.dispatched).toEqual(['truongpaper:revealed']);
+  p.reveal(); // latched now
+  expect(p.root.animate).toHaveBeenCalledTimes(2);
+  expect(p.dispatched).toEqual(['truongpaper:revealed']);
+});
+
+it('round-34: a THROWING Event constructor does not latch — the retry dispatches exactly once', () => {
+  const p = page({ throwingEventConstructor: true });
+  // Precondition: constructing the reveal event really throws.
+  expect(() => p.reveal()).toThrow(/Event constructor unavailable/);
+  expect(p.dispatched).toEqual([]);
+  expect(p.cover.remove).toHaveBeenCalledTimes(1); // remove ran, dispatch leg threw
+  p.eventFaults.throwOnConstruct = false;
+  p.reveal();
+  expect(p.root.animate).toHaveBeenCalledTimes(2);
+  expect(p.cover.remove).toHaveBeenCalledTimes(2);
+  expect(p.dispatched).toEqual(['truongpaper:revealed']);
+  p.reveal();
+  expect(p.dispatched).toEqual(['truongpaper:revealed']); // latched
+});
+
+it('round-34: reveal RE-ENTRANCY — a listener calling reveal during the dispatch gets a single fade/remove/dispatch', () => {
+  const p = page();
+  const origDispatch = p.win.dispatchEvent as (event: { type: string }) => boolean;
+  let reentered = false;
+  p.win.dispatchEvent = ((event: { type: string }) => {
+    const result = origDispatch(event);
+    if (!reentered) {
+      reentered = true;
+      // Synchronous re-entrant reveal from inside the dispatch: the
+      // in-progress guard must turn it away (the latch is not set yet).
+      p.reveal();
+    }
+    return result;
+  }) as never;
+  p.reveal();
+  expect(reentered).toBe(true); // the listener really re-entered
+  // …yet exactly one fade, one removal, one dispatch happened.
+  expect(p.root.animate).toHaveBeenCalledTimes(1);
+  expect(p.cover.remove).toHaveBeenCalledTimes(1);
+  expect(p.dispatched).toEqual(['truongpaper:revealed']);
+  p.reveal(); // latched by the outer call
+  expect(p.root.animate).toHaveBeenCalledTimes(1);
+  expect(p.dispatched).toEqual(['truongpaper:revealed']);
+});
+
+it('round-34: ready handshake — a THROWING location.href setter does not consume the send; the other armed leg still sends', () => {
+  const p = page({ throwingHrefSetter: true });
+  expect(p.signalReady).toBeTypeOf('function');
+  p.signalReady!();
+  expect(p.timers).toEqual([expect.objectContaining({ delay: 200 })]);
+  expect(p.rafQueue).toHaveLength(1);
+  // The fallback timer's send attempt THROWS in the href setter: the
+  // attempt is counted but no value lands, and `sent` must NOT latch —
+  // setting it before the assignment would no-op every retry below.
+  expect(() => p.fireTimers()).toThrow(/href setter exploded/);
+  expect(p.readyHrefSets()).toBe(1);
+  expect((p.win.location as { href: string }).href).toBe('');
+  // Heal the setter: the still-armed double-rAF leg sends (second frame;
+  // the first frame alone must not send).
+  p.hrefFaults.throwOnSet = false;
+  p.stepRaf();
+  expect(p.readyHrefSets()).toBe(1);
+  expect((p.win.location as { href: string }).href).toBe('');
+  p.stepRaf();
+  expect((p.win.location as { href: string }).href).toBe('wpe://localhost/__truongpaper_ready__');
+  expect(p.readyHrefSets()).toBe(2); // the failed attempt + the successful send
+  // Latched after the success: no further attempts from any leg.
+  p.fireTimers();
+  p.stepRaf();
+  p.stepRaf();
+  p.signalReady!();
+  p.stepRaf();
+  expect(p.readyHrefSets()).toBe(2);
 });

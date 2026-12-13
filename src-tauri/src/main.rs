@@ -7,7 +7,11 @@
 /// `split(',')` would shred them into invalid fragments.
 fn split_directives(raw: &str) -> Vec<&str> {
     let mut parts = Vec::new();
-    let mut depth = 0i32;
+    // Typed opener stack, not one depth counter: a `]` inside a `{...}`
+    // regex value (or a `}` inside a `[...]` span) must not pop the other
+    // bracket type and expose an inner comma to the splitter. Mismatched
+    // closers are ignored (regex content), matched ones pop their opener.
+    let mut stack: Vec<char> = Vec::new();
     let mut in_quote = false;
     let mut escaped = false;
     let mut start = 0;
@@ -22,11 +26,26 @@ fn split_directives(raw: &str) -> Vec<&str> {
             }
             continue;
         }
+        if escaped {
+            // Backslash-escaped char outside a quote (e.g. `\{`/`\}` in a
+            // regex value): content, never structure.
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
         match ch {
             '"' => in_quote = true,
-            '[' | '{' => depth += 1,
-            ']' | '}' => depth = depth.saturating_sub(1),
-            ',' if depth == 0 => {
+            '[' | '{' => stack.push(ch),
+            ']' if stack.last() == Some(&'[') => {
+                stack.pop();
+            }
+            '}' if stack.last() == Some(&'{') => {
+                stack.pop();
+            }
+            ',' if stack.is_empty() => {
                 parts.push(&raw[start..i]);
                 start = i + ch.len_utf8();
             }
@@ -41,19 +60,31 @@ fn split_directives(raw: &str) -> Vec<&str> {
 /// (`[ ] { } = ,`) — padded span syntax (`"[{field=value}] = debug"`,
 /// `"target[ span ] = debug"`) otherwise reaches the parser with the
 /// padding inside the bracket/level tokens and never matches. Whitespace
-/// inside a quoted span value is content and is preserved, and so is
-/// whitespace inside a `{...}` field list: there it can be part of an
-/// unquoted field value (`{msg=foo [bar]}`, `{msg=a  b}`), where dropping
-/// or collapsing it would rewrite the regex the value matches against.
-/// (The parser tolerates padding inside braces, so preserving it there
-/// costs nothing.) Runs at brace depth zero keep the drop/collapse rule.
+/// inside a quoted span value is content and is preserved. Inside a
+/// `{...}` field list the padding around structural characters is also
+/// dropped (`{ x = 1 , y = 2 }` → `{x=1,y=2}`): preserving the run after
+/// `{` or `,` turned the following field name into `" y"`, which never
+/// matches. The exception is whitespace strictly inside a field *value*
+/// — after a field's `=` and before the `,`/`}` that ends it — which is
+/// unquoted regex content (`{msg=foo [bar]}`, `{msg=a  b}`) and is
+/// preserved verbatim; boundary runs next to the `=`/`}` take the drop
+/// rule. A typed stack tracks each brace frame's in-value state (set by
+/// the field's first `=` at that frame, reset by a `,` at that frame),
+/// so a regex value containing `[...]`/`{...}` does not reset it.
 fn trim_punctuation_padding(directive: &str) -> String {
+    /// One opener on the typed stack. Only brace frames carry in-value
+    /// state; a comma/`=` inside a nested `[...]` regex class belongs to
+    /// the enclosing field's value and must not reset/set it.
+    enum Frame {
+        Bracket,
+        Brace { in_value: bool },
+    }
     let chars: Vec<char> = directive.chars().collect();
     let punctuation = |c: char| matches!(c, '[' | ']' | '{' | '}' | '=' | ',');
     let mut out = String::with_capacity(directive.len());
     let mut in_quote = false;
     let mut escaped = false;
-    let mut brace_depth = 0i32;
+    let mut stack: Vec<Frame> = Vec::new();
     let mut i = 0;
     while i < chars.len() {
         let ch = chars[i];
@@ -66,6 +97,20 @@ fn trim_punctuation_padding(directive: &str) -> String {
             } else if ch == '"' {
                 in_quote = false;
             }
+            i += 1;
+            continue;
+        }
+        if escaped {
+            // `\{`/`\}` (or any escaped char) outside a quote is content:
+            // keep it verbatim without touching the frame stack.
+            escaped = false;
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            out.push(ch);
             i += 1;
             continue;
         }
@@ -82,25 +127,57 @@ fn trim_punctuation_padding(directive: &str) -> String {
             while j < chars.len() && chars[j].is_whitespace() {
                 j += 1;
             }
-            if brace_depth > 0 {
-                // Inside a `{...}` field list the run may be unquoted
-                // field-value content: preserve it verbatim.
-                out.extend(&chars[i..j]);
-                i = j;
-                continue;
-            }
+            let in_value = matches!(
+                stack.iter().rev().find_map(|frame| match frame {
+                    Frame::Brace { in_value } => Some(*in_value),
+                    Frame::Bracket => None,
+                }),
+                Some(true)
+            );
             let prev = out.chars().last();
             let next = chars.get(j).copied();
-            let adjacent = prev.is_some_and(punctuation) || next.is_some_and(punctuation);
-            if !adjacent && prev.is_some() && next.is_some() {
-                out.push(' ');
+            if in_value {
+                // Strictly inside a field value: preserve verbatim,
+                // except a run hugging the value's boundaries (`=` on
+                // the left, `,`/`}` on the right) — that is padding
+                // around a structural char, not value content.
+                let boundary = prev.is_some_and(|p| matches!(p, '{' | '=' | ','))
+                    || next.is_some_and(|n| matches!(n, ',' | '}'));
+                if !boundary {
+                    out.extend(&chars[i..j]);
+                }
+            } else {
+                let adjacent = prev.is_some_and(punctuation) || next.is_some_and(punctuation);
+                if !adjacent && prev.is_some() && next.is_some() {
+                    out.push(' ');
+                }
             }
             i = j;
             continue;
         }
         match ch {
-            '{' => brace_depth += 1,
-            '}' => brace_depth = brace_depth.saturating_sub(1),
+            '[' => stack.push(Frame::Bracket),
+            '{' => stack.push(Frame::Brace { in_value: false }),
+            ']' => {
+                if matches!(stack.last(), Some(Frame::Bracket)) {
+                    stack.pop();
+                }
+            }
+            '}' => {
+                if matches!(stack.last(), Some(Frame::Brace { .. })) {
+                    stack.pop();
+                }
+            }
+            '=' => {
+                if let Some(Frame::Brace { in_value }) = stack.last_mut() {
+                    *in_value = true;
+                }
+            }
+            ',' => {
+                if let Some(Frame::Brace { in_value }) = stack.last_mut() {
+                    *in_value = false;
+                }
+            }
             _ => {}
         }
         out.push(ch);
@@ -114,7 +191,10 @@ fn trim_punctuation_padding(directive: &str) -> String {
 /// `[{field=value}]` carries its own `=` at depth ≥ 1, which must not be
 /// mistaken for the target/level separator.
 fn level_separator_index(directive: &str) -> Option<usize> {
-    let mut depth = 0i32;
+    // Typed stack like `split_directives`: a mismatched closer inside a
+    // regex value must not expose the span's inner `=` as the level
+    // separator by popping the wrong opener.
+    let mut stack: Vec<char> = Vec::new();
     let mut in_quote = false;
     let mut escaped = false;
     for (i, ch) in directive.char_indices() {
@@ -128,11 +208,24 @@ fn level_separator_index(directive: &str) -> Option<usize> {
             }
             continue;
         }
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
         match ch {
             '"' => in_quote = true,
-            '[' | '{' => depth += 1,
-            ']' | '}' => depth = depth.saturating_sub(1),
-            '=' if depth == 0 => return Some(i),
+            '[' | '{' => stack.push(ch),
+            ']' if stack.last() == Some(&'[') => {
+                stack.pop();
+            }
+            '}' if stack.last() == Some(&'{') => {
+                stack.pop();
+            }
+            '=' if stack.is_empty() => return Some(i),
             _ => {}
         }
     }
@@ -164,7 +257,10 @@ fn normalize_directive(directive: &str) -> String {
 /// Whether `segment` ends inside an unclosed bracket/brace or quote, so
 /// the depth-zero splitter absorbed any following directives into it.
 fn directive_has_unbalanced(segment: &str) -> bool {
-    let mut depth = 0i32;
+    // Typed stack (see `split_directives`): leftover openers (or an open
+    // quote) mean absorbed siblings; a mismatched closer is regex
+    // content and does not unbalance the segment.
+    let mut stack: Vec<char> = Vec::new();
     let mut in_quote = false;
     let mut escaped = false;
     for ch in segment.chars() {
@@ -178,14 +274,27 @@ fn directive_has_unbalanced(segment: &str) -> bool {
             }
             continue;
         }
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
         match ch {
             '"' => in_quote = true,
-            '[' | '{' => depth += 1,
-            ']' | '}' => depth -= 1,
+            '[' | '{' => stack.push(ch),
+            ']' if stack.last() == Some(&'[') => {
+                stack.pop();
+            }
+            '}' if stack.last() == Some(&'{') => {
+                stack.pop();
+            }
             _ => {}
         }
     }
-    depth != 0 || in_quote
+    !stack.is_empty() || in_quote
 }
 
 /// Parses one directive segment into `valid`, salvaging absorbed siblings
@@ -219,14 +328,35 @@ fn collect_directives(segment: &str, valid: &mut Vec<tracing_subscriber::filter:
         return;
     }
     let pieces: Vec<&str> = directive.split(',').collect();
-    if pieces.len() < 2 {
+    // Bounded salvage: the longest-first search below is O(pieces^3) in
+    // candidate bytes, so a multi-KB unbalanced `RUST_LOG` (one segment
+    // absorbing thousands of comma pieces) would stall startup joining
+    // and re-parsing ever-longer candidates. Cap the pieces considered,
+    // the parse attempts, and the total candidate bytes joined; past
+    // any cap the segment simply yields nothing (the caller falls back
+    // to the default filter when nothing else parsed).
+    const MAX_SALVAGE_PIECES: usize = 64;
+    const MAX_SALVAGE_ATTEMPTS: usize = 256;
+    const MAX_SALVAGE_CANDIDATE_BYTES: usize = 64 * 1024;
+    if pieces.len() < 2 || pieces.len() > MAX_SALVAGE_PIECES {
         return;
     }
+    let mut attempts = 0usize;
+    let mut candidate_bytes = 0usize;
     let mut start = 0;
     while start < pieces.len() {
         let mut consumed = None;
         for end in (start + 1..=pieces.len()).rev() {
-            let candidate = normalize_directive(&pieces[start..end].join(","));
+            attempts += 1;
+            if attempts > MAX_SALVAGE_ATTEMPTS {
+                return;
+            }
+            let joined = pieces[start..end].join(",");
+            candidate_bytes += joined.len();
+            if candidate_bytes > MAX_SALVAGE_CANDIDATE_BYTES {
+                return;
+            }
+            let candidate = normalize_directive(&joined);
             if candidate.is_empty() {
                 continue;
             }
@@ -300,12 +430,29 @@ mod tests {
             normalize_directive("[{field=value}] = debug"),
             "[{field=value}]=debug"
         );
-        // Padding outside the braces is dropped; inside `{...}` it is
-        // preserved verbatim (the parser accepts it there, and unquoted
-        // field values may carry significant whitespace).
+        // Padding outside the braces is dropped, and so is padding
+        // around the structural chars inside `{...}` (after `{`, around
+        // `=`, before `,`/`}`) — preserving it made the field name
+        // `" field"` inert. Whitespace strictly inside a field value
+        // (past the `=` boundary run, before the `,`/`}` boundary run)
+        // is preserved verbatim below.
         assert_eq!(
             normalize_directive("truongpaper[ span { field = value } ] = debug"),
-            "truongpaper[span{ field = value }]=debug"
+            "truongpaper[span{field=value}]=debug"
+        );
+        assert_eq!(
+            normalize_directive("t[{ x = 1 , y = 2 }] = debug"),
+            "t[{x=1,y=2}]=debug"
+        );
+        assert_eq!(
+            normalize_directive("t[{msg = hello  world }] = debug"),
+            "t[{msg=hello  world}]=debug"
+        );
+        // An escaped brace in a regex value is content, not structure:
+        // it neither opens a frame nor ends the value.
+        assert_eq!(
+            normalize_directive(r"t[{msg=a\{b}] = debug"),
+            r"t[{msg=a\{b}]=debug"
         );
         // Unquoted field values keep their whitespace exactly: the run
         // before `[` and the double run are regex content, not padding.
@@ -339,6 +486,32 @@ mod tests {
             "t[{x=1,y=2}]=info"
         );
         assert_eq!(normalize_directive("[{x=1}]"), "[{x=1}]");
+        // Typed stack: a `]`/`}` inside the other bracket type (regex
+        // content) does not pop it, and `\{` never opens a frame, so
+        // the commas after the real closers still split the directives.
+        assert_eq!(
+            split_directives("t[{msg=a]b}c}]=info, a=debug"),
+            vec!["t[{msg=a]b}c}]=info", " a=debug"]
+        );
+        assert_eq!(
+            split_directives(r"t[{msg=a\{b}]=info, a=debug"),
+            vec![r"t[{msg=a\{b}]=info", " a=debug"]
+        );
+    }
+
+    #[test]
+    fn oversized_unbalanced_segment_salvage_is_bounded() {
+        // One unclosed bracket absorbing hundreds of pieces must fall
+        // back to the default quickly instead of the O(n^3) candidate
+        // search joining ever-longer strings.
+        let mut raw = String::from("bad[{x=1");
+        for n in 0..200 {
+            raw.push_str(&format!(",p{n}=debug"));
+        }
+        let filter = build_env_filter(&raw, "truongpaper=info");
+        let text = filter.to_string();
+        assert!(text.contains("truongpaper=info"), "{text}");
+        assert!(!text.contains("p199"), "{text}");
     }
 
     #[test]

@@ -608,7 +608,7 @@ export const PhotosApiView: React.FC = () => {
   // first (resolved photo or direct entry, newest shown wins), then, in span
   // mode, any non-pinned partner carrying a photo.
   const currentPhoto: PhotoItem | null = (() => {
-    if (directCurrentPhoto || !activeMonitor || !photoStatus) return directCurrentPhoto;
+    if (!activeMonitor || !photoStatus) return directCurrentPhoto;
     const latestPhoto = (photos: Array<PhotoItem | null>): PhotoItem | null => {
       let best: PhotoItem | null = null;
       let bestTime = -Infinity;
@@ -620,20 +620,55 @@ export const PhotosApiView: React.FC = () => {
       return best;
     };
     const isPhotoSource = (m: MonitorInfo) => m.activeSource.kind === 'playlist' || m.activeSource.kind === 'photo_api';
+    // Drawn-item gate, mirroring the generic span fallback below: a display
+    // whose drawn item is a workshop item (a workshop source, or a playlist
+    // currently showing a workshop item) is not showing a photo, whatever
+    // stale photoStatus entry it still carries.
+    const drawnIsNonPhoto = (m: MonitorInfo): boolean => {
+      const item = currentWallpaperForMonitor(m, wallpapers, photoStatus).wallpaper;
+      return !!item && item.type !== 'photo';
+    };
+    const spanSource = monitors.find((m) => m.isPrimary) ?? monitors[0] ?? activeMonitor;
+    const inSpanMode = settings?.multiMonitorMode === 'span';
+    const activeIsSpanSource = activeMonitor.monitorId === spanSource.monitorId;
+    // For a spanned secondary the DRAWN source is the span source, so the
+    // same source-kind + drawn-item gates the generic fallback applies to
+    // the span source (:649) and to this display (:657) must also gate the
+    // direct and exact-source branches — otherwise a stale carrier entry
+    // is presented as current (and Hide blacklists it) after the drawn
+    // source switched to workshop/none/a workshop-showing playlist. For
+    // the span source itself (or in independent mode) the drawn source is
+    // this display, so only its own drawn item gates.
+    const drawnGateBlocks = inSpanMode && !activeIsSpanSource
+      ? !isPhotoSource(spanSource) || drawnIsNonPhoto(spanSource) || drawnIsNonPhoto(activeMonitor)
+      : drawnIsNonPhoto(activeMonitor);
     // A partner's direct photoStatus entry is a routed entry only when that
-    // partner's own source is a photo/playlist source: a workshop/none
-    // partner's direct entry is the stale leftover of a source it has since
-    // switched away from, and surfacing it would present another display's
-    // old photo as this display's current one (Hide would blacklist it).
+    // partner's own source is a photo/playlist source AND that partner is
+    // not drawing a workshop item: a workshop/none partner's direct entry
+    // (or a playlist partner currently showing a workshop item) is the
+    // stale leftover of a source it has since switched away from, and
+    // surfacing it would present another display's old photo as this
+    // display's current one (Hide would blacklist it).
     const partnerPhotos = (partners: MonitorInfo[]): Array<PhotoItem | null> => partners.flatMap((partner) => [
       currentWallpaperForMonitor(partner, wallpapers, photoStatus).photo ?? null,
-      isPhotoSource(partner) ? photoStatus.currentPhotoByMonitor?.[partner.monitorId] ?? null : null,
+      isPhotoSource(partner) && !drawnIsNonPhoto(partner) ? photoStatus.currentPhotoByMonitor?.[partner.monitorId] ?? null : null,
     ]);
     const others = monitors.filter((m) => m.monitorId !== activeMonitor.monitorId);
+    // Direct branch, under the same gates: the entry keyed by THIS display
+    // counts only when this display's own source is a photo/playlist
+    // source (or, for a spanned secondary drawn from the span source, that
+    // drawn source is) and neither drawn item is a workshop item. A gated
+    // direct entry falls through to the routed fallbacks below (which can
+    // still surface the span source's genuine routed photo) instead of
+    // being presented unconditionally.
+    const directSourceOk = isPhotoSource(activeMonitor)
+      || (inSpanMode && !activeIsSpanSource && isPhotoSource(spanSource));
+    if (directCurrentPhoto && directSourceOk && !drawnGateBlocks) return directCurrentPhoto;
     // Exact-source routing only applies in span mode: in independent mode a
     // same-source partner's photo is that partner's own picture, not this
-    // display's, however identical the source.
-    if (settings?.multiMonitorMode === 'span' && isPhotoSource(activeMonitor)) {
+    // display's, however identical the source. The drawn gates apply here
+    // too, for the same stale-carrier reason as the direct branch.
+    if (inSpanMode && isPhotoSource(activeMonitor) && !drawnGateBlocks) {
       const exact = others.filter((m) => sourceKey(m.activeSource) === sourceKey(activeMonitor.activeSource));
       const routed = latestPhoto(partnerPhotos(exact));
       if (routed) return routed;
@@ -645,7 +680,6 @@ export const PhotosApiView: React.FC = () => {
     // photo item type alone proves nothing — a workshop/none source also
     // yields one — and a secondary's stale direct entry must not be
     // presented as current after the source switched away from photos.
-    const spanSource = monitors.find((m) => m.isPrimary) ?? monitors[0] ?? activeMonitor;
     const spanItem = currentWallpaperForMonitor(spanSource, wallpapers, photoStatus).wallpaper;
     if (spanItem && spanItem.type !== 'photo') return null;
     const spanRoutedPhoto = latestPhoto([

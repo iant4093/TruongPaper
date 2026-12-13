@@ -454,8 +454,8 @@ use truongpaper_core::{
     local_day, next_deck_candidates, now_ms, parse_album_slug, photo_deck_count,
     photo_deck_refreshed_at, prune_other_width_decks, record_photo_download,
     refresh_cached_photo_metadata, reset_exhausted_filter_history, set_cached_photo_shuffle_order,
-    sync_photo_deck, update_deck_photo_dimensions, upsert_cached_photo, CandidateStatus,
-    DeckPhotoEntry, NewCachedPhoto, Orientation, PhotoFilter,
+    sync_photo_deck, sync_photo_deck_partial, update_deck_photo_dimensions, upsert_cached_photo,
+    CandidateStatus, DeckPhotoEntry, NewCachedPhoto, Orientation, PhotoFilter,
 };
 
 /// Largest image the refill loop will accept. The API serves display-sized JPEGs (quality 92,
@@ -683,10 +683,17 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
     if filter.matches_nothing() {
         return Ok(RefillOutcome::SmallPoolFullyQueued { unused_count: 0 });
     }
+    // Canonical-dedupe the slugs before per-album queries: distinct
+    // spellings of one album (`Nature`, the album URL, padded forms)
+    // canonicalize to the same slug, and fetching it twice per refill
+    // burns limiter budget (and can itself trip the limiter) for
+    // duplicate pages. First occurrence wins, order preserved.
+    let mut seen_slugs: HashSet<String> = HashSet::new();
     let slugs: Vec<String> = filter
         .album_slugs
         .iter()
         .filter_map(|s| parse_album_slug(s))
+        .filter(|s| seen_slugs.insert(s.clone()))
         .collect();
 
     let photos_dir = app_data_dir.join("wallpapers").join("photos");
@@ -753,7 +760,18 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
                 )
                 .await;
             }
-            DeckFetch::RateLimited => {
+            DeckFetch::RateLimited(partial_entries) => {
+                // Partial-sync the pages fetched before the limiter
+                // tripped: merge them into the deck WITHOUT deleting
+                // the un-fetched tail and WITHOUT stamping freshness
+                // (completeness flag = the stale/absent `refreshed_at`),
+                // so the next refill refreshes/continues instead of
+                // starting from an empty deck — and the queue scan below
+                // can already draw on the fetched pages.
+                if !partial_entries.is_empty() {
+                    let mut conn = db.lock();
+                    sync_photo_deck_partial(&mut conn, &deck_key, &partial_entries)?;
+                }
                 if pending_network_outcome.is_none() {
                     pending_network_outcome = Some(RefillOutcome::RateLimitedOrBackedOff);
                 }
@@ -1263,7 +1281,12 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
 enum DeckFetch {
     Entries(Vec<DeckPhotoEntry>),
     Unsupported,
-    RateLimited,
+    /// Limiter trip (or a throttled page) mid-fetch, carrying the pages
+    /// accumulated before the trip: the caller merge-syncs them as a
+    /// partial deck (no tail deletion, no freshness stamp) so a pool
+    /// larger than one limiter window still lands in the deck instead
+    /// of being discarded on every attempt.
+    RateLimited(Vec<DeckPhotoEntry>),
     Offline,
 }
 
@@ -1274,14 +1297,25 @@ async fn fetch_deck_entries<T: PhotoTransport>(
     featured_only: bool,
     width: Option<u32>,
 ) -> PhotoApiResult<DeckFetch> {
-    let queries: Vec<RandomPhotoQuery> = if slugs.is_empty() {
+    // Canonicalize + dedupe slugs before building per-album queries:
+    // two spellings of one album must not be fetched twice (the refill
+    // caller already canonicalizes; doing it here too keeps direct
+    // callers honest). Unparseable slugs fall back to their raw form so
+    // the client's own slug error path still decides them.
+    let mut seen_slugs: HashSet<String> = HashSet::new();
+    let canonical_slugs: Vec<String> = slugs
+        .iter()
+        .map(|slug| parse_album_slug(slug).unwrap_or_else(|| slug.clone()))
+        .filter(|slug| seen_slugs.insert(slug.clone()))
+        .collect();
+    let queries: Vec<RandomPhotoQuery> = if canonical_slugs.is_empty() {
         vec![RandomPhotoQuery {
             album: None,
             featured: featured_only,
             width,
         }]
     } else {
-        slugs
+        canonical_slugs
             .iter()
             .map(|slug| RandomPhotoQuery {
                 album: Some(slug.clone()),
@@ -1298,7 +1332,12 @@ async fn fetch_deck_entries<T: PhotoTransport>(
         let mut finished = false;
         for _page in 0..MAX_PHOTO_LIST_PAGES {
             if !limiter.try_acquire() {
-                return Ok(DeckFetch::RateLimited);
+                // Limiter trip: hand back everything accumulated so far
+                // (this and any earlier album queries) for a partial
+                // sync instead of discarding pages already fetched —
+                // a pool needing more pages than one window allows
+                // would otherwise never sync at all.
+                return Ok(DeckFetch::RateLimited(entries));
             }
             match client.fetch_photo_list_page(query, cursor.as_deref()).await {
                 Ok(page) => {
@@ -1351,7 +1390,7 @@ async fn fetch_deck_entries<T: PhotoTransport>(
                 }
                 Err(e) if e.is_throttle() => {
                     limiter.note_throttled_with(e.retry_after());
-                    return Ok(DeckFetch::RateLimited);
+                    return Ok(DeckFetch::RateLimited(entries));
                 }
                 Err(e) if e.is_network() => {
                     tracing::warn!("photo API unreachable: {e}");
@@ -3118,6 +3157,151 @@ mod tests {
         }
         assert_eq!(pass2.len(), 6);
         assert!(!pass2.contains(&displayed[0]));
+    }
+
+    #[tokio::test]
+    async fn deck_fetch_limiter_trip_partial_syncs_accumulated_pages() {
+        let dir = TempDir::new();
+        let db = new_db();
+        let f = filter(&["nature"]);
+        let key = f.deck_key();
+        // Seed a complete deck from an earlier era: a partial sync must
+        // neither delete this un-fetched tail nor stamp freshness.
+        {
+            let mut conn = db.lock();
+            sync_photo_deck(
+                &mut conn,
+                &key,
+                &[DeckPhotoEntry {
+                    id: "tail".into(),
+                    album_slug: "nature".into(),
+                    album_url: "https://iantruongphotography.com/album/nature".into(),
+                    image_url: "https://photos-api.iantruongphotography.com/v1/images/tail".into(),
+                    width: Some(64),
+                    height: Some(48),
+                    bytes: 100,
+                    featured: false,
+                    fallback_used: false,
+                }],
+                100,
+            )
+            .unwrap();
+        }
+        let img = make_jpeg(64, 48);
+        let transport = FnTransport(move |url: &str, q: &[(&str, &str)]| {
+            if url == crate::API_PHOTOS_URL {
+                let has_cursor = q.iter().any(|(k, _)| *k == "cursor");
+                let items = if has_cursor {
+                    vec![meta_json("d2", "nature", 64, 48, 100)]
+                } else {
+                    vec![
+                        meta_json("d0", "nature", 64, 48, 100),
+                        meta_json("d1", "nature", 64, 48, 100),
+                    ]
+                };
+                let next = if has_cursor { "null" } else { r#""1""# };
+                Ok(HttpResponse::json(
+                    200,
+                    &format!(
+                        r#"{{"items":[{}],"fallbackUsed":false,"nextCursor":{next}}}"#,
+                        items.join(",")
+                    ),
+                ))
+            } else {
+                Ok(HttpResponse {
+                    status: 200,
+                    body: img.clone(),
+                    retry_after: None,
+                })
+            }
+        });
+        // One request per window: page 0 lands, page 1 trips the limiter.
+        let limiter = SlidingRateLimiter::with_limits(1, Duration::from_secs(300));
+        let out = refill_queue_with_deck(
+            &transport,
+            &limiter,
+            &db,
+            &dir.0,
+            &f,
+            1 << 30,
+            &[],
+            usize::MAX,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out, RefillOutcome::RateLimitedOrBackedOff);
+        let conn = db.lock();
+        assert_eq!(
+            photo_deck_count(&conn, &key).unwrap(),
+            3,
+            "partial pages merged alongside the un-fetched tail"
+        );
+        assert_eq!(
+            photo_deck_refreshed_at(&conn, &key).unwrap(),
+            Some(100),
+            "partial sync must not stamp the deck fresh"
+        );
+        let tail_present: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM photo_deck WHERE filter_key = ?1 AND photo_id = 'tail')",
+                rusqlite::params![key],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(tail_present, "un-fetched tail entry preserved");
+    }
+
+    #[tokio::test]
+    async fn deck_fetch_dedupes_canonical_album_slugs() {
+        let dir = TempDir::new();
+        let db = new_db();
+        let img = make_jpeg(64, 48);
+        let albums_seen = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+        let seen = albums_seen.clone();
+        let transport = FnTransport(move |url: &str, q: &[(&str, &str)]| {
+            if url == crate::API_PHOTOS_URL {
+                if let Some((_, album)) = q.iter().find(|(k, _)| *k == "album") {
+                    seen.lock().push((*album).to_string());
+                }
+                let page = format!(
+                    r#"{{"items":[{}],"fallbackUsed":false,"nextCursor":null}}"#,
+                    meta_json("d0", "nature", 64, 48, 100)
+                );
+                Ok(HttpResponse::json(200, &page))
+            } else {
+                Ok(HttpResponse {
+                    status: 200,
+                    body: img.clone(),
+                    retry_after: None,
+                })
+            }
+        });
+        // Three spellings of one album + one other album: the deck fetch
+        // must query each canonical slug once, first-seen order.
+        let f = filter(&[
+            "Nature",
+            "https://iantruongphotography.com/album/nature/",
+            "NATURE",
+            "other",
+        ]);
+        let _ = refill_queue_with_deck(
+            &transport,
+            &SlidingRateLimiter::new(),
+            &db,
+            &dir.0,
+            &f,
+            1 << 30,
+            &[],
+            usize::MAX,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            *albums_seen.lock(),
+            vec!["nature".to_string(), "other".to_string()]
+        );
     }
 
     #[tokio::test]

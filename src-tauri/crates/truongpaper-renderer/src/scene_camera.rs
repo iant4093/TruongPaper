@@ -583,12 +583,16 @@ fn active_camera_inner(
             ]
         };
         let mul_mat3 = |a: &Mat3x3, b: &Mat3x3| -> Mat3x3 {
+            // Intermediates stay unclamped f64: clamping each composed
+            // entry to the f32 range here destroys ratios between
+            // entries when a later ancestor with an opposite-huge scale
+            // cancels them back into range. Only the final cast below
+            // clamps (to the f32 result range).
             let mut out = [[0.0f64; 3]; 3];
             for col in 0..3 {
                 for row in 0..3 {
-                    out[col][row] = clamp64(
-                        a[0][row] * b[col][0] + a[1][row] * b[col][1] + a[2][row] * b[col][2],
-                    );
+                    out[col][row] =
+                        a[0][row] * b[col][0] + a[1][row] * b[col][1] + a[2][row] * b[col][2];
                 }
             }
             out

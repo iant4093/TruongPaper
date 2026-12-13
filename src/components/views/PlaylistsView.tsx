@@ -663,8 +663,17 @@ export const PlaylistsView: React.FC<{
     if (anyPlaylistsBusy()) return;
     const draftAtDelete = livePlaylistsDraftRef.current;
     const users = usedBy(p.playlistId);
+    // A dirty draft open for THIS playlist is closed by the delete below and
+    // its edits are NOT what Undo restores (Undo re-saves the stored copy):
+    // say so in the confirmation itself, not only in the playing note, so the
+    // user does not delete expecting the draft to survive / come back.
+    const dirtyDraftForPlaylist = draft?.playlistId === p.playlistId && draftDirty;
+    const deleteDetails = [
+      users.length ? `${users.join(', ')} ${users.length === 1 ? 'is' : 'are'} playing it right now.` : null,
+      dirtyDraftForPlaylist ? 'You have unsaved edits to this playlist open — deleting it will discard them, and Undo restores the saved version, not your edits.' : null,
+    ].filter((part): part is string => part !== null);
     const ok = await confirmAction(`Delete the playlist “${p.name}”?`, 'Delete playlist',
-      users.length ? `${users.join(', ')} ${users.length === 1 ? 'is' : 'are'} playing it right now.` : undefined);
+      deleteDetails.length > 0 ? deleteDetails.join(' ') : undefined);
     if (!ok) return;
     if (anyPlaylistsBusy()) return;
     // Undo holds the busy registry for the whole savePlaylist (a bare
@@ -764,6 +773,31 @@ export const PlaylistsView: React.FC<{
       toast.error(new Error(`The presets have too many properties in total to export (${totalPresetProperties}, limit ${MAX_IMPORT_PRESET_PROPERTIES_TOTAL}): this file could not be loaded back. Remove some presets first.`), 'Could not save the playlists');
       return;
     }
+    // Entry validity, not just counts: a legacy/corrupt row that fails the
+    // import validators would be written to the file, toasted as saved, and
+    // then silently dropped on re-import — refuse the export up front,
+    // naming the offending entries, instead of backing up a lossy file.
+    const invalidEntryLabel = (entry: Playlist | WallpaperPreset, index: number): string => {
+      const rec = entry as unknown as { name?: unknown; playlistId?: unknown; presetId?: unknown };
+      if (typeof rec?.name === 'string' && rustTrim(rec.name)) return rustTrim(rec.name);
+      if (typeof rec?.playlistId === 'string' && rustTrim(rec.playlistId)) return rustTrim(rec.playlistId);
+      if (typeof rec?.presetId === 'string' && rustTrim(rec.presetId)) return rustTrim(rec.presetId);
+      return `#${index + 1}`;
+    };
+    const invalidPlaylists = playlists.map((p, i) => ({ p, i })).filter(({ p }) => !isValidPlaylist(p));
+    if (invalidPlaylists.length > 0) {
+      const shown = invalidPlaylists.slice(0, 5).map(({ p, i }) => `“${invalidEntryLabel(p, i)}”`).join(', ');
+      const extra = invalidPlaylists.length > 5 ? ` +${invalidPlaylists.length - 5} more` : '';
+      toast.error(new Error(`${plural(invalidPlaylists.length, 'playlist')} could not be saved to a file that can be loaded back (${shown}${extra}): ${invalidPlaylists.length === 1 ? 'it is' : 'they are'} invalid. Fix or remove ${invalidPlaylists.length === 1 ? 'it' : 'them'} first.`), 'Could not save the playlists');
+      return;
+    }
+    const invalidPresets = exportPresets.map((p, i) => ({ p, i })).filter(({ p }) => !isValidPreset(p));
+    if (invalidPresets.length > 0) {
+      const shown = invalidPresets.slice(0, 5).map(({ p, i }) => `“${invalidEntryLabel(p, i)}”`).join(', ');
+      const extra = invalidPresets.length > 5 ? ` +${invalidPresets.length - 5} more` : '';
+      toast.error(new Error(`${plural(invalidPresets.length, 'preset')} could not be saved to a file that can be loaded back (${shown}${extra}): ${invalidPresets.length === 1 ? 'it is' : 'they are'} invalid. Fix or remove ${invalidPresets.length === 1 ? 'it' : 'them'} first.`), 'Could not save the playlists');
+      return;
+    }
     const file: PlaylistExportFile = {
       format: 'truongpaper-playlists',
       version: 1,
@@ -772,6 +806,19 @@ export const PlaylistsView: React.FC<{
       presets: exportPresets,
       albumSlugs: exportAlbumSlugs,
     };
+    // Serialize ONCE, before the save dialog, and refuse an oversized file
+    // there: the backend caps the export at MAX_PLAYLIST_IMPORT_BYTES, so
+    // stringifying first and checking the byte length here (reusing this
+    // exact string for the write) spares the user a completed save dialog
+    // whose write the backend then rejects.
+    const contents = JSON.stringify(file, null, 2);
+    const byteLength = typeof TextEncoder !== 'undefined'
+      ? new TextEncoder().encode(contents).length
+      : contents.length;
+    if (byteLength > MAX_PLAYLIST_IMPORT_BYTES) {
+      toast.error(new Error(`The playlists file would be too large to save (${Math.round(byteLength / (1024 * 1024))} MB, limit ${Math.round(MAX_PLAYLIST_IMPORT_BYTES / (1024 * 1024))} MB): this file could not be loaded back. Remove some playlists or presets first.`), 'Could not save the playlists');
+      return;
+    }
     // Reserve the in-flight flag BEFORE the dialog await: the Export
     // button disables from it and a concurrent click re-enters nothing.
     setExportingPlaylists(true);
@@ -782,7 +829,7 @@ export const PlaylistsView: React.FC<{
         title: 'Save playlists',
       });
       if (!path) return;
-      await exportPlaylistsFile(path, JSON.stringify(file, null, 2));
+      await exportPlaylistsFile(path, contents);
       toast.success('Playlists saved to a file');
     } catch (err) { toast.error(err, 'Could not save the playlists'); }
     finally { setExportingPlaylists(false); }
@@ -1446,9 +1493,11 @@ export const PlaylistsView: React.FC<{
             this disjoint from the loading state and the hard-failure
             alert above (exportImportReady already subsumes both). Shown
             regardless of an open draft (the hard-failure alert above is
-            draft-independent too), and the empty state below requires
-            exportImportReady so the two never stack over the same
-            failure. The text names the failed slices. */}
+            draft-independent too). The text names the failed slices.
+            Creating a playlist does NOT need the albums/presets slices, so
+            the empty state / New button below gate only on playlistsLoaded
+            (not exportImportReady): with zero playlists and an albums/
+            presets soft-fail there must still be a create path. */}
         {loaded && !loadFailed && !exportImportReady && (
           <div className="view-loading" role="alert">
             Could not load your {softFailedLabels || 'playlists'}.
@@ -1456,7 +1505,7 @@ export const PlaylistsView: React.FC<{
               onClick={() => void refreshAll().catch(() => {})}>Retry</button>
           </div>
         )}
-        {playlists.length === 0 && !draft && loaded && !loadFailed && playlistsLoaded && exportImportReady && (
+        {playlists.length === 0 && !draft && loaded && !loadFailed && playlistsLoaded && (
           <div className="empty-state" role="status">
             No playlists yet.
             <div className="empty-actions">
@@ -1464,7 +1513,7 @@ export const PlaylistsView: React.FC<{
             </div>
           </div>
         )}
-        {!draft && playlists.length > 0 && (
+        {!draft && playlistsLoaded && (
           <button type="button" className="button" style={{ alignSelf: 'flex-start' }} disabled={savingDraft || importingPlaylists || deletingPlaylist} onClick={startNewPlaylist}>
             <Plus size={14} /> New playlist
           </button>

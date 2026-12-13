@@ -729,7 +729,7 @@ describe('services/updates', () => {
     expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'restart_app_after_update')).toHaveLength(1);
   });
 
-  it('does not relaunch when macOS could not put the previous app back', async () => {
+  it('exits via restart when macOS could not put the previous app back (wedged process must not linger)', async () => {
     const m = await freshModule();
     const update = fakeUpdate();
     checkMock.mockResolvedValue(update);
@@ -741,13 +741,13 @@ describe('services/updates', () => {
     // exact options object — no buttons override, nothing extra.
     expect(messageMock).toHaveBeenCalledTimes(1);
     expect(messageMock).toHaveBeenCalledWith(
-      'The update could not be installed: failed to install the update and to restore the previous app, which was left at /tmp/x',
+      'The update could not be installed: failed to install the update and to restore the previous app, which was left at /tmp/x\n\nTruongPaper will now quit. Move the kept app back to its original location (see above), then relaunch it — your wallpapers and settings are preserved in your library data folder.',
       { title: 'Update failed', kind: 'error' },
     );
-    expect(invokeMock).not.toHaveBeenCalledWith('restart_app_after_update');
+    expect(invokeMock).toHaveBeenCalledWith('restart_app_after_update');
   });
 
-  it('does not relaunch — and still rejects with the restore error — when the restore-previous dialog itself rejects', async () => {
+  it('still exits via restart — and still rejects with the restore error — when the restore-previous dialog itself rejects', async () => {
     const m = await freshModule();
     const update = fakeUpdate();
     checkMock.mockResolvedValue(update);
@@ -759,7 +759,7 @@ describe('services/updates', () => {
     messageMock.mockRejectedValueOnce(new Error('dialog unavailable'));
     await expect(m.installUpdate(() => {})).rejects.toThrow('restore the previous app');
     expect(messageMock).toHaveBeenCalledWith(expect.stringContaining('/tmp/x'), expect.anything());
-    expect(invokeMock).not.toHaveBeenCalledWith('restart_app_after_update');
+    expect(invokeMock).toHaveBeenCalledWith('restart_app_after_update');
   });
 
   it('a STRING restore-branch rejection hits the restore regex via String(error), not "undefined" (.message)' , async () => {
@@ -769,7 +769,7 @@ describe('services/updates', () => {
     await m.checkForUpdate();
     // Non-Error string rejection: `error.message` would be undefined and the
     // restore regex could never match. String(error) (updates.ts:137) must
-    // be what the branch tests, so this takes the NO-relaunch restore path.
+    // be what the branch tests, so this takes the restore path (dialog + exit-via-restart).
     const rejection = 'failed to restore the previous app, left at /tmp/str-restore';
     update.install.mockRejectedValueOnce(rejection);
     let caught: unknown;
@@ -778,7 +778,7 @@ describe('services/updates', () => {
     expect(messageMock).toHaveBeenCalledWith(expect.stringContaining('/tmp/str-restore'), expect.anything());
     const shown = messageMock.mock.calls[0][0] as string;
     expect(shown).not.toContain('undefined');
-    expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'restart_app_after_update')).toBe(false);
+    expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'restart_app_after_update')).toBe(true);
   });
 
   it('an OBJECT restore-branch rejection (custom toString) hits the restore regex via String(error)', async () => {
@@ -793,7 +793,7 @@ describe('services/updates', () => {
     expect(caught).toBe(rejection);
     expect(messageMock).toHaveBeenCalledWith(expect.stringContaining('/tmp/obj-restore'), expect.anything());
     expect((messageMock.mock.calls[0][0] as string)).not.toContain('undefined');
-    expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'restart_app_after_update')).toBe(false);
+    expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'restart_app_after_update')).toBe(true);
   });
 
   it('a STRING generic-failure rejection shows the string (String conversion) and relaunches', async () => {

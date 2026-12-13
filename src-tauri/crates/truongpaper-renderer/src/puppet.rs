@@ -385,6 +385,10 @@ fn parse_mdla(
     // full window scan.
     let mut resync_memo: std::collections::HashMap<usize, Option<usize>> =
         std::collections::HashMap::new();
+    // Cross-scan scoring memo + certified successor chain (see
+    // `ResyncMemo`): searched anchor ranges are reused across clips
+    // instead of re-scored per trailer resync.
+    let mut resync_state = ResyncMemo::default();
     // Successor ranges keyed by scan START (`from -> found`): a scan
     // from `from` resolving to `found` certifies the range
     // `[from, found]` (no exact header between a later start inside
@@ -519,8 +523,22 @@ fn parse_mdla(
                         .filter(|&&(a, b)| a <= tracks_end && tracks_end < b)
                         .map(|&(_, b)| b)
                         .unwrap_or(tracks_end);
+                    if resync_state.work > MAX_RESCAN_SCORE_WORK {
+                        return Err(PuppetError::Truncated {
+                            offset: tracks_end,
+                            what: "next animation header (resync scoring budget)",
+                        });
+                    }
                     let (found, exact, certified_end, range_certified) =
-                        find_next_header_inner_skip(bytes, tracks_end, skip_until);
+                        find_next_header_inner_skip_memo(
+                            bytes,
+                            tracks_end,
+                            skip_until,
+                            &mut resync_state,
+                        );
+                    for (start_key, successor) in resync_state.certified_successors.drain(..) {
+                        exact_resyncs.insert(start_key, successor);
+                    }
                     resync_memo.insert(tracks_end, found);
                     if certified_end > tracks_end {
                         match no_anchor_ranges.last_mut() {
@@ -1388,6 +1406,80 @@ fn nonanchored_header_before(bytes: &[u8], from: usize, limit: usize) -> Option<
     best.map(|(_, p)| p)
 }
 
+/// Furthest past the winning exact header a resync scan extends its
+/// horizon while certifying successive exact headers (see
+/// `certified_successor_entries`): small successive clips (zero-frame
+/// clips are ~30-100 bytes) chain within this bound, so one scan can
+/// certify the successors of many following clips.
+const CERTIFIED_SUCCESSOR_EXTENSION: usize = 65536;
+
+/// Total header-scoring work (distinct candidate positions scored)
+/// one `parse_mdla` resync sequence may perform across all scans
+/// before failing fast instead of re-scoring the horizon per clip.
+const MAX_RESCAN_SCORE_WORK: u64 = 4_000_000;
+
+/// Cross-scan resync memo (shared by every trailer resync of one
+/// `parse_mdla`): `header_score` verdicts per candidate position
+/// (keyed with the `require_anchor` variant), the total scoring work
+/// performed, and the successor entries the latest scan certified
+/// (`(first covered start, successor)`) for the caller's successor
+/// map. Searched anchor ranges are thus reused instead of re-scored
+/// per clip: a position scored by an earlier resync never rescans
+/// its cstrings again.
+#[derive(Default)]
+struct ResyncMemo {
+    scores: std::collections::HashMap<(usize, bool), Option<i32>>,
+    work: u64,
+    certified_successors: Vec<(usize, usize)>,
+}
+
+impl ResyncMemo {
+    fn score(&mut self, bytes: &[u8], pos: usize, require_anchor: bool) -> Option<i32> {
+        if let Some(s) = self.scores.get(&(pos, require_anchor)) {
+            return *s;
+        }
+        let s = header_score(bytes, pos, require_anchor);
+        self.scores.insert((pos, require_anchor), s);
+        self.work = self.work.saturating_add(1);
+        s
+    }
+}
+
+/// Successor entries a scan ending at anchor cursor `searched_until`
+/// (with last processed name start `last_name_start`) certifies for
+/// the exact winner `winner`: for each successive cluster winner
+/// `next` whose generation horizon the scan has fully passed
+/// (`searched_until > next + 4108` and `last_name_start > next + 27`,
+/// the same bounds the early exact exit uses for the winner itself —
+/// any anchor that could still generate a candidate at or before
+/// `next + 2` has been searched), the range `(prev_winner + 3 ..
+/// =next)` resolves to `next`. Starts inside the previous winner's
+/// ±2 cluster are excluded (key `prev + 3`), where a fresh scan's
+/// cluster tie-break could still pick a cluster member instead.
+fn certified_successor_entries(
+    winners: &[usize],
+    winner: usize,
+    searched_until: usize,
+    last_name_start: usize,
+) -> Vec<(usize, usize)> {
+    let Some(pos) = winners.iter().position(|&w| w == winner) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for pair in winners[pos..].windows(2) {
+        let (prev, next) = (pair[0], pair[1]);
+        if next > winner.saturating_add(CERTIFIED_SUCCESSOR_EXTENSION) {
+            break;
+        }
+        if searched_until > next.saturating_add(4108) && last_name_start > next.saturating_add(27) {
+            out.push((prev.saturating_add(3), next));
+        } else {
+            break;
+        }
+    }
+    out
+}
+
 /// First byte offset at or after `from` where a clip header starts.
 fn find_next_header(bytes: &[u8], from: usize) -> Option<usize> {
     find_next_header_inner(bytes, from).0
@@ -1428,6 +1520,17 @@ fn find_next_header_inner_skip(
     from: usize,
     skip_until: usize,
 ) -> (Option<usize>, bool, usize, bool) {
+    let mut memo = ResyncMemo::default();
+    find_next_header_inner_skip_memo(bytes, from, skip_until, &mut memo)
+}
+
+fn find_next_header_inner_skip_memo(
+    bytes: &[u8],
+    from: usize,
+    skip_until: usize,
+    memo: &mut ResyncMemo,
+) -> (Option<usize>, bool, usize, bool) {
+    memo.certified_successors.clear();
     let end = bytes
         .len()
         .saturating_sub(24)
@@ -1496,9 +1599,36 @@ fn find_next_header_inner_skip(
     const MAX_HEADER_SCORE: i32 = 135;
     let mut stream_best_anchored: Option<(i32, usize)> = None;
     let mut exact_seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    // Every distinct exact candidate the streaming batches evaluate,
+    // in evaluation order: the successor-chain certification reads
+    // the cluster winners off this set (see
+    // `certified_successor_entries`).
+    let mut exact_positions: Vec<usize> = Vec::new();
+    // Cluster winners of a set of exact positions, in sorted order:
+    // positions within ±2 of the current winner form its shift
+    // cluster, and a later member whose effective name does not start
+    // with the absorbed space byte replaces it — mirroring the
+    // streaming/post-loop tie-breaks.
+    let cluster_winners = |positions: &[usize]| -> Vec<usize> {
+        let mut sorted: Vec<usize> = positions.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        let mut winners: Vec<usize> = Vec::new();
+        for p in sorted {
+            match winners.last_mut() {
+                Some(w) if p <= *w + 2 => {
+                    if eff_first_byte(*w) == Some(0x20) && eff_first_byte(p) != Some(0x20) {
+                        *w = p;
+                    }
+                }
+                _ => winners.push(p),
+            }
+        }
+        winners
+    };
     let mut early_exact_exit = false;
     let mut early_best_exit = false;
-    let mut last_name_start: usize;
+    let mut last_name_start: usize = 0;
     'anchors: while i <= anchor_end {
         let anchor_len = match bytes[i].to_ascii_lowercase() {
             b'l' if i + 5 <= bytes.len() && bytes[i..i + 5].eq_ignore_ascii_case(b"loop\0") => 5,
@@ -1620,7 +1750,7 @@ fn find_next_header_inner_skip(
             if !exact_seen.insert(p) {
                 continue;
             }
-            let cand_score = header_score(bytes, p, true);
+            let cand_score = memo.score(bytes, p, true);
             if let Some(s) = cand_score {
                 let better = match stream_best_anchored {
                     None => true,
@@ -1633,6 +1763,7 @@ fn find_next_header_inner_skip(
             if !exact_header_with_score(bytes, p, cand_score) {
                 continue;
             }
+            exact_positions.push(p);
             match stream_best_exact {
                 None => stream_best_exact = Some(p),
                 Some(b) if p < b => {
@@ -1661,8 +1792,24 @@ fn find_next_header_inner_skip(
             // typically a few KB past the true header instead of
             // the whole 4 MB window per trailer resync.
             if i > b.saturating_add(4108) && last_name_start > b.saturating_add(27) {
-                early_exact_exit = true;
-                break 'anchors;
+                // Extend the horizon while a close successive exact
+                // header is not yet horizon-certified: certifying
+                // the successor chain (see
+                // `certified_successor_entries`) lets the caller
+                // answer the next small clips' resyncs from the
+                // successor memo instead of re-scanning the 4KB
+                // horizon per clip. Successors beyond the extension
+                // cap are not chased.
+                let winners = cluster_winners(&exact_positions);
+                let uncertified_close = winners.iter().copied().any(|w| {
+                    w > b.saturating_add(2)
+                        && w <= b.saturating_add(CERTIFIED_SUCCESSOR_EXTENSION)
+                        && !(i > w.saturating_add(4108) && last_name_start > w.saturating_add(27))
+                });
+                if !uncertified_close {
+                    early_exact_exit = true;
+                    break 'anchors;
+                }
             }
         }
         // Streaming non-exact exit: a max-score anchored candidate
@@ -1684,6 +1831,10 @@ fn find_next_header_inner_skip(
         }
         i += anchor_len;
     }
+    // Candidate generation capped: some candidates were never
+    // generated, so exact-position completeness (needed to certify
+    // successor ranges) cannot be claimed past the cap horizon.
+    let generation_capped = candidates.len() >= MAX_CANDIDATES;
     // No-anchor certification for the caller's range memo: the anchored
     // pass exhausted the window (no early exact exit, no candidate-cap
     // break) and met no anchor in `[max(from, skip_until), anchor_end]`;
@@ -1703,6 +1854,14 @@ fn find_next_header_inner_skip(
         if let Some(p) = stream_best_exact {
             if let Some(q) = nonanchored_header_before(bytes, from, p) {
                 return (Some(q), false, certified_no_anchor, false);
+            }
+            if !generation_capped {
+                memo.certified_successors = certified_successor_entries(
+                    &cluster_winners(&exact_positions),
+                    p,
+                    i,
+                    last_name_start,
+                );
             }
             return (Some(p), true, certified_no_anchor, true);
         }
@@ -1736,7 +1895,7 @@ fn find_next_header_inner_skip(
                 break;
             }
         }
-        if !exact_header(bytes, p) {
+        if !exact_header_with_score(bytes, p, memo.score(bytes, p, true)) {
             continue;
         }
         match best_exact {
@@ -1753,11 +1912,19 @@ fn find_next_header_inner_skip(
         if let Some(q) = nonanchored_header_before(bytes, from, p) {
             return (Some(q), false, certified_no_anchor, false);
         }
+        if !generation_capped {
+            memo.certified_successors = certified_successor_entries(
+                &cluster_winners(&exact_positions),
+                p,
+                i,
+                last_name_start,
+            );
+        }
         return (Some(p), true, certified_no_anchor, true);
     }
     let mut best: Option<(i32, usize)> = None;
     for p in candidates {
-        if let Some(score) = header_score(bytes, p, true) {
+        if let Some(score) = memo.score(bytes, p, true) {
             if best.is_none_or(|(bs, _)| score > bs) {
                 best = Some((score, p));
             }
@@ -1834,7 +2001,7 @@ fn find_next_header_inner_skip(
         })()
         .unwrap_or(false);
         if prefilter_ok {
-            if let Some(score) = header_score(bytes, p, false) {
+            if let Some(score) = memo.score(bytes, p, false) {
                 if best.is_none() {
                     window_end = Some(p.saturating_add(4096));
                 }

@@ -626,7 +626,17 @@ export const PhotosApiView: React.FC = () => {
     // stale photoStatus entry it still carries.
     const drawnIsNonPhoto = (m: MonitorInfo): boolean => {
       const item = currentWallpaperForMonitor(m, wallpapers, photoStatus).wallpaper;
-      return !!item && item.type !== 'photo';
+      if (!item) return false;
+      if (item.type !== 'photo') return true;
+      // A static-photo library item (workshop/local) drawn by a playlist is
+      // still library content on screen, not a photo_api draw: its 'photo'
+      // type must not let a retained API assignment pose as current (Hide
+      // would blacklist that stale photo). Only a bare photo item with no
+      // library identity passes.
+      return !!item.workshopId
+        || item.wallpaperId.startsWith('workshop:')
+        || item.wallpaperId.startsWith('local:')
+        || m.activeSource.kind === 'workshop';
     };
     const spanSource = monitors.find((m) => m.isPrimary) ?? monitors[0] ?? activeMonitor;
     const inSpanMode = settings?.multiMonitorMode === 'span';
@@ -663,7 +673,23 @@ export const PhotosApiView: React.FC = () => {
     // being presented unconditionally.
     const directSourceOk = isPhotoSource(activeMonitor)
       || (inSpanMode && !activeIsSpanSource && isPhotoSource(spanSource));
-    if (directCurrentPhoto && directSourceOk && !drawnGateBlocks) return directCurrentPhoto;
+    if (directCurrentPhoto && directSourceOk && !drawnGateBlocks) {
+      // Span latest-wins BEFORE the direct return: a routed apply assigns
+      // only its carrier, so another exact-source display's carrier
+      // assignment is the photo actually on the span source — this
+      // display's direct entry may be a superseded assignment (presenting
+      // it would make Hide blacklist an off-screen photo). When an
+      // exact-source group is present, the latest shown across the whole
+      // group is authoritative: this entry included, partners after it so
+      // a tie goes to the carrier.
+      if (inSpanMode && isPhotoSource(activeMonitor)) {
+        const exact = others.filter((m) => sourceKey(m.activeSource) === sourceKey(activeMonitor.activeSource));
+        if (exact.length > 0) {
+          return latestPhoto([directCurrentPhoto, ...partnerPhotos(exact)]) ?? directCurrentPhoto;
+        }
+      }
+      return directCurrentPhoto;
+    }
     // Exact-source routing only applies in span mode: in independent mode a
     // same-source partner's photo is that partner's own picture, not this
     // display's, however identical the source. The drawn gates apply here
@@ -680,20 +706,15 @@ export const PhotosApiView: React.FC = () => {
     // photo item type alone proves nothing — a workshop/none source also
     // yields one — and a secondary's stale direct entry must not be
     // presented as current after the source switched away from photos.
-    const spanItem = currentWallpaperForMonitor(spanSource, wallpapers, photoStatus).wallpaper;
-    if (spanItem && spanItem.type !== 'photo') return null;
+    if (drawnIsNonPhoto(spanSource)) return null;
     const spanRoutedPhoto = latestPhoto([
       currentWallpaperForMonitor(spanSource, wallpapers, photoStatus).photo ?? null,
       isPhotoSource(spanSource) ? photoStatus.currentPhotoByMonitor?.[spanSource.monitorId] ?? null : null,
       ...partnerPhotos(others.filter((m) => m.monitorId !== spanSource.monitorId && sourceKey(m.activeSource) === sourceKey(spanSource.activeSource))),
     ]);
     if (!spanRoutedPhoto) return null;
-    const activeItem = currentWallpaperForMonitor(activeMonitor, wallpapers, photoStatus).wallpaper;
-    if (activeItem && activeItem.type !== 'photo') return null;
-    const carriers = others.filter((partner) => {
-      const item = currentWallpaperForMonitor(partner, wallpapers, photoStatus).wallpaper;
-      return !item || item.type === 'photo';
-    });
+    if (drawnIsNonPhoto(activeMonitor)) return null;
+    const carriers = others.filter((partner) => !drawnIsNonPhoto(partner));
     return latestPhoto(partnerPhotos(carriers));
   })();
   const queue = offlinePhotosForDisplay(photoStatus, activeMonitor, settings?.skipMismatchedOrientation ?? true);

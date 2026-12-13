@@ -809,6 +809,17 @@ fn parse_tiff(data: &[u8]) -> Option<CameraSettings> {
         b"MM" => false,
         _ => return None,
     };
+    // The TIFF magic (42, in the declared byte order) must follow the
+    // byte-order mark: without it, arbitrary `II`/`MM`-prefixed bytes
+    // parse as a plausible-looking IFD directory.
+    let magic = match data.get(2..4)? {
+        [lo, hi] => u16::from_le_bytes([*lo, *hi]),
+        _ => return None,
+    };
+    let magic = if le { magic } else { magic.swap_bytes() };
+    if magic != 42 {
+        return None;
+    }
     let tiff = Tiff { data, le };
     let ifd0 = tiff.u32(4)? as usize;
     let mut out = CameraSettings::default();
@@ -909,6 +920,18 @@ pub(crate) mod tests {
             settings.line().as_deref(),
             Some("Canon EOS R7 · 12mm · f/6.3 · 1/125s · ISO 100")
         );
+    }
+
+    #[test]
+    fn tiff_magic_42_is_required() {
+        // A bad magic after the byte-order mark is not a TIFF, even
+        // when the rest parses as a plausible IFD.
+        let mut bad = sample_exif();
+        // Locate the TIFF header inside the JPEG APP1 segment.
+        let at = bad.windows(2).position(|w| w == b"II").unwrap();
+        bad[at + 2] = 99;
+        bad[at + 3] = 0;
+        assert_eq!(parse_jpeg_exif(&bad), None);
     }
 
     #[test]

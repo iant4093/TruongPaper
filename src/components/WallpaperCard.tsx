@@ -589,7 +589,14 @@ const DownloadCardBase: React.FC<DownloadCardProps> = ({
 }) => {
   // Unmount cleanup: clear the host's focused-id record for this card so a
   // later settle for ANOTHER card is not blocked by this card's stale id.
-  useEffect(() => () => { onCardUnmount?.(workshopId); }, [workshopId, onCardUnmount]);
+  // The callback/id live in refs and cleanup runs only on real unmount
+  // (empty deps): an identity change of onCardUnmount while mounted must
+  // not run the cleanup and spuriously clear the host's records.
+  const onCardUnmountRef = useRef(onCardUnmount);
+  onCardUnmountRef.current = onCardUnmount;
+  const workshopIdRef = useRef(workshopId);
+  workshopIdRef.current = workshopId;
+  useEffect(() => () => { onCardUnmountRef.current?.(workshopIdRef.current); }, []);
   const pct = Math.max(0, Math.min(100, Math.round(percent)));
   return (
     <article className={`wallpaper-card is-downloading${failed ? ' is-failed' : ''}`} aria-busy={!failed} data-workshop-id={workshopId}>

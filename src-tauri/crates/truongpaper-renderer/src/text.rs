@@ -321,10 +321,12 @@ fn cmap_scan_cost(data: &[u8]) -> u64 {
         for rec in 0..num_tables as usize {
             let at = base + 12 + rec * 16;
             if data.get(at..at + 4) == Some(b"cmap".as_slice()) {
+                // No break: ttf-parser's table lookup resolves a
+                // duplicated `cmap` record to the *last* record, so the
+                // cost tracks that subtable count, not the first.
                 if let Some(off) = sfnt_be_u32(data, at + 8).map(|o| o as usize) {
                     subtables = u64::from(sfnt_be_u16(data, off + 2).unwrap_or(1)).max(1);
                 }
-                break;
             }
         }
         break;
@@ -372,6 +374,13 @@ pub struct FontMetrics<'a> {
     scan_work: std::cell::Cell<u64>,
     /// Weighted cost of one cmap scan of this face (`cmap_scan_cost`).
     scan_cost: u64,
+    /// Per-face contents hashes computed by this instance (keyed by
+    /// buffer pointer + length, valid while the borrowed fonts live):
+    /// the `gvar` precheck's contents hashing runs once per font
+    /// identity instead of per glyph, and that one-time cost is
+    /// charged to this instance's `scan_work` rather than going
+    /// uncounted.
+    gvar_contents_hashes: std::cell::RefCell<HashMap<(usize, usize), u64>>,
 }
 
 impl<'a> FontMetrics<'a> {
@@ -389,6 +398,7 @@ impl<'a> FontMetrics<'a> {
             line_gap_cache: std::cell::Cell::new(None),
             scan_work: std::cell::Cell::new(0),
             scan_cost: cmap_scan_cost(font.font_data()),
+            gvar_contents_hashes: std::cell::RefCell::new(HashMap::new()),
         }
     }
 
@@ -416,6 +426,7 @@ impl<'a> FontMetrics<'a> {
             line_gap_cache: std::cell::Cell::new(None),
             scan_work: std::cell::Cell::new(0),
             scan_cost: cmap_scan_cost(font.font_data()),
+            gvar_contents_hashes: std::cell::RefCell::new(HashMap::new()),
         }
     }
 
@@ -432,6 +443,35 @@ impl<'a> FontMetrics<'a> {
     /// (the rasterize path charges it against its pixel budget).
     fn take_scan_work(&self) -> u64 {
         self.scan_work.take()
+    }
+
+    /// [`glyph_gvar_work_over_budget`] with the face's one-time
+    /// contents hashing charged to this instance's `scan_work` on
+    /// first sight of the face: verdicts are memoised per font
+    /// identity, so per-glyph lookups after the first pay only the
+    /// memoised verdict, never another whole-face hash.
+    fn gvar_over_budget_charged<F: Font>(&self, font: &F, glyph_id: u32) -> bool {
+        let data = font.font_data();
+        if data.is_empty() {
+            return glyph_gvar_work_over_budget(font, glyph_id);
+        }
+        let id = (data.as_ptr() as usize, data.len());
+        let contents_hash = {
+            let seen = self.gvar_contents_hashes.borrow();
+            seen.get(&id).copied()
+        };
+        let contents_hash = match contents_hash {
+            Some(h) => h,
+            None => {
+                let h = font_contents_hash_memoized(data);
+                // The one-time hashing for this face identity, charged
+                // to this instance's scan-work budget.
+                self.charge_scan(data.len() as u64);
+                self.gvar_contents_hashes.borrow_mut().insert(id, h);
+                h
+            }
+        };
+        glyph_gvar_work_over_budget_with_hash(font, glyph_id, contents_hash)
     }
 
     /// Cached `(primary glyph id, fallback face + its glyph id)` for `c`:
@@ -629,8 +669,9 @@ fn font_gvar_bytes_hash(data: &[u8]) -> u64 {
 /// key: the variation/glyph-location tables the expansion precheck
 /// and advance paths actually read (`gvar` is hashed in full by
 /// [`font_gvar_bytes_hash`]; the rest are sampled bounded below).
-const FONT_KEY_TABLE_TAGS: [[u8; 4]; 6] =
-    [*b"fvar", *b"gvar", *b"glyf", *b"loca", *b"head", *b"maxp"];
+const FONT_KEY_TABLE_TAGS: [[u8; 4]; 8] = [
+    *b"fvar", *b"gvar", *b"glyf", *b"loca", *b"head", *b"maxp", *b"CFF ", *b"CFF2",
+];
 
 /// `(tag, offset, len)` ranges of the key tables in `data`
 /// (directory-declared, validated inside `data`), memoised per face
@@ -675,14 +716,20 @@ fn font_key_table_ranges(data: &[u8]) -> Rc<Vec<([u8; 4], usize, usize)>> {
 }
 
 /// Bounded hash of the key tables' bytes: each range's tag/offset/
-/// length always, plus its contents — in full up to 4096 bytes per
-/// table, otherwise a head+tail sample — under a total hashed-bytes
-/// cap so a huge `glyf` cannot make every memo-key computation read
+/// length always, plus its contents — in full up to a larger per-table
+/// cap, beyond that a head + evenly-strided middle blocks + tail
+/// sample covering the whole table — under a total hashed-bytes cap
+/// so a huge `glyf`/`CFF` cannot make every memo-key computation read
 /// the whole font. The precheck-relevant fields (glyph contours in
 /// `glyf`, loca offsets, `head` index format, `maxp` glyph count,
-/// `fvar` axes) live in the sampled heads of these tables.
+/// `fvar` axes, CFF/CFF2 charstrings) live throughout these tables,
+/// not only in a 4096-byte head.
 fn font_key_tables_hash(data: &[u8]) -> u64 {
-    const MAX_KEY_TABLE_HASH_BYTES: usize = 1 << 20;
+    const MAX_KEY_TABLE_HASH_BYTES: usize = 8 << 20;
+    const FULL_HASH_TABLE_BYTES: usize = 1 << 18;
+    const HEAD_SAMPLE_BYTES: usize = 4096;
+    const BLOCK_SAMPLE_BYTES: usize = 1024;
+    const STRIDE_BLOCKS: usize = 256;
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mut budget = MAX_KEY_TABLE_HASH_BYTES;
     for (tag, off, len) in font_key_table_ranges(data).iter() {
@@ -693,11 +740,34 @@ fn font_key_tables_hash(data: &[u8]) -> u64 {
             continue;
         }
         let table = &data[*off..*off + *len];
-        let head_len = (*len).min(4096).min(budget);
+        if *len <= FULL_HASH_TABLE_BYTES {
+            let take = (*len).min(budget);
+            fnv1a_update(&mut h, &table[..take]);
+            budget -= take;
+            continue;
+        }
+        // Stride-sampled coverage of the middle: head, evenly spaced
+        // blocks across the remainder (each block's offset hashed so a
+        // moved block cannot alias), then the tail.
+        let head_len = HEAD_SAMPLE_BYTES.min(budget);
         fnv1a_update(&mut h, &table[..head_len]);
         budget -= head_len;
-        if *len > 4096 && budget > 0 {
-            let tail_len = 256usize.min(budget).min(*len - head_len);
+        let middle_end = (*len).saturating_sub(4096).max(head_len);
+        if middle_end > head_len && budget > 0 {
+            let span = middle_end - head_len;
+            let stride = (span / STRIDE_BLOCKS).max(1);
+            let mut at = head_len;
+            while at < middle_end && budget > 0 {
+                let take = BLOCK_SAMPLE_BYTES.min(budget).min(middle_end - at);
+                fnv1a_update(&mut h, &(at as u64).to_le_bytes());
+                fnv1a_update(&mut h, &table[at..at + take]);
+                budget -= take;
+                at += stride.max(take);
+            }
+        }
+        if budget > 0 && *len > head_len {
+            let tail_len = 4096usize.min(budget).min(*len - head_len);
+            fnv1a_update(&mut h, &((*len - tail_len) as u64).to_le_bytes());
             fnv1a_update(&mut h, &table[*len - tail_len..]);
             budget -= tail_len;
         }
@@ -863,12 +933,26 @@ fn glyph_gvar_work_over_budget<F: Font>(font: &F, glyph_id: u32) -> bool {
     if data.is_empty() {
         return false;
     }
-    let key = (
-        data.as_ptr() as usize,
-        data.len(),
-        font_contents_hash_memoized(data),
-        glyph_id,
-    );
+    glyph_gvar_work_over_budget_with_hash(font, glyph_id, font_contents_hash_memoized(data))
+}
+
+/// [`glyph_gvar_work_over_budget`] with the face's contents hash
+/// supplied by the caller: `FontMetrics` computes that hash once per
+/// font identity (charging the one-time hashing to its `scan_work`)
+/// and reuses it for every glyph, instead of recomputing the
+/// contents-hash memo key per glyph. The borrowed font cannot change
+/// or be freed while the caller holds it, so the per-instance
+/// (pointer + length) identity is sound where a global one is not.
+fn glyph_gvar_work_over_budget_with_hash<F: Font>(
+    font: &F,
+    glyph_id: u32,
+    contents_hash: u64,
+) -> bool {
+    let data = font.font_data();
+    if data.is_empty() {
+        return false;
+    }
+    let key = (data.as_ptr() as usize, data.len(), contents_hash, glyph_id);
     if let Some(verdict) = FACE_GVAR_PRECHECK_CACHE.with(|c| c.borrow().get(&key).copied()) {
         return verdict;
     }
@@ -905,7 +989,7 @@ impl TextMetrics for FontMetrics<'_> {
         let (gid, fallback) = self.cached_glyph(c);
         let adv = if let Some((fb, fb_id)) = fallback {
             let fscale = PxScale::from(text_px_scale(fb, self.base_pointsize) * self.scale_factor);
-            if glyph_gvar_work_over_budget(fb, u32::from(fb_id.0)) {
+            if self.gvar_over_budget_charged(fb, u32::from(fb_id.0)) {
                 // Fail-soft nominal one-em advance (one `units_per_em`
                 // of advance at this scale is exactly `scale.x` px):
                 // the glyph's own outline is refused by the same
@@ -917,7 +1001,7 @@ impl TextMetrics for FontMetrics<'_> {
                 let fs = fb.as_scaled(fscale);
                 fs.h_advance(fb_id)
             }
-        } else if glyph_gvar_work_over_budget(self.font, u32::from(gid.0)) {
+        } else if self.gvar_over_budget_charged(self.font, u32::from(gid.0)) {
             self.scale.x
         } else {
             self.charge_scan(64);
@@ -6605,6 +6689,39 @@ mod tests {
         assert_ne!(
             font_contents_hash_memoized(&a),
             font_contents_hash_memoized(&b)
+        );
+    }
+
+    #[test]
+    fn round35_cmap_cost_uses_last_record_and_key_hash_covers_cff_middle() {
+        // (17) Two `cmap` records: cost tracks the last (ttf-parser's pick).
+        let mut data = vec![0u8; 512];
+        data[4..6].copy_from_slice(&2u16.to_be_bytes()); // numTables
+                                                         // record 0 at 12: cmap -> offset 100 (3 subtables)
+        data[12..16].copy_from_slice(b"cmap");
+        data[20..24].copy_from_slice(&100u32.to_be_bytes());
+        data[102..104].copy_from_slice(&3u16.to_be_bytes());
+        // record 1 at 28: cmap -> offset 200 (7 subtables)
+        data[28..32].copy_from_slice(b"cmap");
+        data[36..40].copy_from_slice(&200u32.to_be_bytes());
+        data[202..204].copy_from_slice(&7u16.to_be_bytes());
+        assert_eq!(cmap_scan_cost(&data), 64 + 7 * 16);
+        // (19) CFF contents and mid-table bytes participate in the hash.
+        let cff_a = build_sfnt(&[(b"CFF ", vec![0u8; 100_000])]);
+        let mut cff_b_table = vec![0u8; 100_000];
+        cff_b_table[50_000] = 1;
+        let cff_b = build_sfnt(&[(b"CFF ", cff_b_table)]);
+        assert_ne!(
+            font_key_tables_hash(&cff_a),
+            font_key_tables_hash(&cff_b),
+            "CFF middle bytes must hash"
+        );
+        let mut glyf_b = vec![0u8; 20_000];
+        glyf_b[10_000] = 1;
+        assert_ne!(
+            font_key_tables_hash(&build_sfnt(&[(b"glyf", vec![0u8; 20_000])])),
+            font_key_tables_hash(&build_sfnt(&[(b"glyf", glyf_b)])),
+            "mid-table bytes past the old 4096-byte head must hash"
         );
     }
 }

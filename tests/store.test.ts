@@ -371,7 +371,7 @@ describe('store → invoke() contract', () => {
       wallpapers: [], // local miss: the backend list fetch must find it
     });
     invokeMock.mockImplementation(async (cmd: string) => {
-      if (cmd === 'library_list_wallpapers') return [{ wallpaperId: appId, title: 'Fetched App', type: 'application', userProperties: {}, adjustments: {} }];
+      if (cmd === 'library_list_wallpapers') return [{ wallpaperId: appId, title: 'Fetched App', type: 'application', userProperties: { trust_probe: 'fetched-distinct' }, adjustments: { volume: 0.42 } }];
       if (cmd === 'application_is_trusted') return false;
       if (cmd === 'application_fingerprint') return 'fp-fetched-34f';
       if (cmd === 'monitors_list') return [{ monitorId: mon, userPaused: false, activeSource: { kind: 'workshop', wallpaperId: appId }, activeWallpaperId: appId }];
@@ -387,8 +387,15 @@ describe('store → invoke() contract', () => {
       ['application_is_trusted', { wallpaperId: appId }],
       ['application_fingerprint', { wallpaperId: appId }],
     ]);
-    // The fetched item upserted into the local mirror…
-    expect(useAppStore.getState().wallpapers.map((w) => w.wallpaperId)).toContain(appId);
+    // The fetched item upserted into the local mirror as the FULL listed
+    // row — distinct title/type/properties/adjustments from the payload
+    // (a bare {wallpaperId} stub upsert would pass an id-only assert).
+    const landedRow = useAppStore.getState().wallpapers.find((w) => w.wallpaperId === appId)!;
+    expect(landedRow).toBeTruthy();
+    expect(landedRow.title).toBe('Fetched App');
+    expect(landedRow.type).toBe('application');
+    expect(landedRow.userProperties).toEqual({ trust_probe: 'fetched-distinct' });
+    expect(landedRow.adjustments).toEqual({ volume: 0.42 });
     // …and the park carries the fetched-known shape: NOT probeParked.
     expect(useAppStore.getState().pendingUntrustedApplication).toMatchObject({
       wallpaperId: appId,
@@ -1752,6 +1759,50 @@ describe('store → invoke() contract', () => {
     expect(useAppStore.getState().settings).toMatchObject({ fpsCap: 60, qualityPreset: 'high' });
   });
 
+  it('round-35: counters-inside-try — a throwing optimistic spread rejects but does not wedge the counters (a later write still runs and consumes its queued event)', async () => {
+    await useAppStore.getState().initAppListeners();
+    useAppStore.setState({ settings: { fpsCap: 30, qualityPreset: 'low' } as never });
+    let releaseWrite!: () => void;
+    const writeGate = new Promise<void>((resolve) => { releaseWrite = resolve; });
+    let updates = 0;
+    let reads = 0;
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'settings_update') { updates += 1; await writeGate; return null; }
+      if (cmd === 'settings_get') {
+        reads += 1;
+        if (reads === 1) throw new Error('rollback read down'); // phase-1 rollback read
+        if (reads === 2) return { fpsCap: 42, qualityPreset: 'write-read' };
+        return { fpsCap: 77, qualityPreset: 'queued-reread' };
+      }
+      return null;
+    });
+    // Phase 1: the optimistic spread reads a THROWING getter on the partial.
+    // The write must reject with that error, never reach settings_update, and
+    // — counters inside the try — drain settingsInFlight/settingsWriteRuns in
+    // its finally instead of wedging them for every later write.
+    const evil: Record<string, unknown> = {};
+    Object.defineProperty(evil, 'fpsCap', {
+      enumerable: true,
+      get: () => { throw new Error('partial getter exploded'); },
+    });
+    await expect(useAppStore.getState().updateSettings(evil as never)).rejects.toThrow('partial getter exploded');
+    expect(updates).toBe(0); // the spread threw before any invoke
+    expect(reads).toBe(1); // the rollback re-read was attempted (and failed)
+    expect(useAppStore.getState().settings).toMatchObject({ fpsCap: 30, qualityPreset: 'low' });
+    // Phase 2: a later write runs COMPLETELY — gated update, queued event,
+    // settle-time consumption re-read publishes. A wedged in-flight counter
+    // (finally never decremented) would skip the consumption read (the count
+    // never returns to 0) and strand the write-read value 42 standing.
+    const write = useAppStore.getState().updateSettings({ fpsCap: 99 } as never);
+    expect(useAppStore.getState().settings).toMatchObject({ fpsCap: 99 });
+    listeners.get('settings://changed')!({ payload: { fpsCap: 111, qualityPreset: 'event-payload' } });
+    releaseWrite();
+    await write;
+    expect(updates).toBe(1);
+    expect(reads).toBe(3);
+    expect(useAppStore.getState().settings).toMatchObject({ fpsCap: 77, qualityPreset: 'queued-reread' });
+  });
+
   it('only the newest settings write publishes, also when the older write fails late', async () => {
     useAppStore.setState({ settings: { fpsCap: 30, qualityPreset: 'low' } as never });
     let releaseFirst!: () => void;
@@ -1859,6 +1910,72 @@ describe('store → invoke() contract', () => {
     // the queued slot: the queued event payload is the fallback, pinned so
     // the change is neither dropped nor left at the write-read value.
     expect(useAppStore.getState().settings).toMatchObject({ fpsCap: 111, qualityPreset: 'event-payload' });
+  });
+
+  it('round-35: a SYNTHESIZED landed write (settings_update landed, BOTH verify reads reject) supersedes the queued event at consumption — the payload neither publishes nor poisons the confirmed rollback target', async () => {
+    await useAppStore.getState().initAppListeners();
+    useAppStore.setState({ settings: { fpsCap: 30, qualityPreset: 'low' } as never });
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => { releaseFirst = resolve; });
+    let releaseSecond!: () => void;
+    const secondGate = new Promise<void>((resolve) => { releaseSecond = resolve; });
+    let updates = 0;
+    let reads = 0;
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'settings_update') {
+        updates += 1;
+        if (updates === 1) await firstGate;
+        if (updates === 2) await secondGate;
+        if (updates === 3) throw new Error('third write refused');
+        return null;
+      }
+      if (cmd === 'settings_get') {
+        reads += 1;
+        // Read 1 = first write's verify (succeeds, superseded). Reads 2+3 =
+        // the SECOND write's verify AND rollback reads, BOTH rejecting: its
+        // settings_update DID land, so the catch synthesizes the intended
+        // canonical value (settingsSynthesizedSeq advances, the confirmed
+        // re-read seq deliberately does not). Read 4 = the settle-time
+        // queued-event consumption re-read (also rejects). Read 5 = the
+        // poison-check write's rollback read.
+        if (reads === 1) return { fpsCap: 31, qualityPreset: 'first-write-read' };
+        throw new Error(reads === 2 ? 'verify read down' : reads === 3 ? 'rollback read down' : 'later read down');
+      }
+      return null;
+    });
+    const first = useAppStore.getState().updateSettings({ fpsCap: 31 } as never);
+    // The cross-window event arrives DURING the first write: queued with
+    // the first write's seq as its arrival write seq.
+    listeners.get('settings://changed')!({ payload: { fpsCap: 111, qualityPreset: 'event-payload' } });
+    // The second write STARTS after the arrival and synthesizes (above).
+    const second = useAppStore.getState().updateSettings({ fpsCap: 60, qualityPreset: 'high' } as never);
+    expect(useAppStore.getState().settings).toMatchObject({ fpsCap: 60, qualityPreset: 'high' });
+    await vi.waitFor(() => expect(updates).toBe(1));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(updates).toBe(1); // serialized behind the first write's invoke
+    releaseFirst();
+    await first;
+    expect(reads).toBe(1); // first write settled; no consumption while write 2 flies
+    await vi.waitFor(() => expect(updates).toBe(2));
+    releaseSecond();
+    // The second write RESOLVES via synthesis (its update landed backend-side
+    // despite both reads failing) — and its finally consumption re-read
+    // (read 4) also fails. The fallback must take the SUPERSEDED branch
+    // (synthesized seq past the arrival's write seq is the ONLY gate that
+    // fails here: the confirmed seq never passed it, since no re-read
+    // succeeded for write 2): a gates-on-confirmed-only mutant would
+    // publish the stale payload 111 over the synthesized 60.
+    await second;
+    expect(reads).toBe(4);
+    expect(useAppStore.getState().settings).toMatchObject({ fpsCap: 60, qualityPreset: 'high' });
+    expect(useAppStore.getState().settings).not.toMatchObject({ qualityPreset: 'event-payload' });
+    // Poison check: a later write whose update is REFUSED and whose rollback
+    // read also fails publishes the CONFIRMED rollback target. It must
+    // still be the synthesized value — had the consumption fallback noted
+    // the payload confirmed, this rollback would republish 111/'event-payload'.
+    await expect(useAppStore.getState().updateSettings({ fpsCap: 99 } as never)).rejects.toThrow('third write refused');
+    expect(reads).toBe(5);
+    expect(useAppStore.getState().settings).toMatchObject({ fpsCap: 60, qualityPreset: 'high' });
   });
 
   it('a queued settings://changed re-read superseded by a NEWER WRITE during consumption does not publish its stale read (stillCurrent guard)', async () => {
@@ -3437,8 +3554,9 @@ describe('round-9 landing/tombstone race pins', () => {
       { wallpaperId: 'workshop:3', userProperties: {}, adjustments: {} },
     ]);
     await syncing;
-    expect(useAppStore.getState().wallpapers.map((w) => w.wallpaperId)).toEqual(expect.arrayContaining(['workshop:1', 'workshop:3']));
-    expect(useAppStore.getState().wallpapers.map((w) => w.wallpaperId)).not.toContain('workshop:2');
+    // EXACT landed list (not arrayContaining): the stale scan adds only
+    // workshop:3 — workshop:2 stays deleted and nothing else resurrects.
+    expect(useAppStore.getState().wallpapers.map((w) => w.wallpaperId)).toEqual(['workshop:1', 'workshop:3']);
   });
 
   it('round-34: syncLocalSteamFolders ABSENT-at-start twin — an id never present locally but deleted mid-scan stays deleted (tombstone-only)', async () => {
@@ -3468,8 +3586,9 @@ describe('round-9 landing/tombstone race pins', () => {
       { wallpaperId: fresh, userProperties: {}, adjustments: {} },
     ]);
     await syncing;
-    expect(useAppStore.getState().wallpapers.map((w) => w.wallpaperId)).toEqual(expect.arrayContaining(['workshop:1', fresh]));
-    expect(useAppStore.getState().wallpapers.map((w) => w.wallpaperId)).not.toContain(gone);
+    // EXACT landed list (not arrayContaining): the tombstone-only deletion
+    // survives; only the genuinely new id lands alongside the seeded row.
+    expect(useAppStore.getState().wallpapers.map((w) => w.wallpaperId)).toEqual(['workshop:1', fresh]);
   });
 
   it('syncLocalSteamFolders NON-stale scan is authoritative: distinct scan fields replace local mirrors, local-only items survive', async () => {

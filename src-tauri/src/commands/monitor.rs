@@ -1462,6 +1462,7 @@ fn is_executable_companion_name(name: &str) -> bool {
         || lower.ends_with(".pyc")
         || lower.ends_with(".py")
         || lower.ends_with(".pyw")
+        || lower.ends_with(".tcl")
         || lower.ends_with(".lua")
         || lower.ends_with(".rb")
         || lower.ends_with(".pl")
@@ -1469,6 +1470,9 @@ fn is_executable_companion_name(name: &str) -> bool {
         || lower.ends_with(".sh")
         || lower.ends_with(".bash")
         || lower.ends_with(".zsh")
+        // AutoHotkey / AutoIt scripts an interpreter host loads by path.
+        || lower.ends_with(".ahk")
+        || lower.ends_with(".au3")
         || lower.ends_with(".pck")
         || lower.ends_with(".pak")
         || lower.ends_with(".win")
@@ -1500,20 +1504,37 @@ fn is_executable_companion_name(name: &str) -> bool {
         // the executable, so their bytes are fingerprint-bound.
         || lower.ends_with(".ucas")
         || lower.ends_with(".utoc")
-        // Ren'Py scripts and their compiled form: `.rpy` source the
-        // engine runs by path, `.rpyc` compiled bytecode (the v2
-        // `RENPY RPC2` magic is also probed in
-        // `bytes_have_loadable_magic`).
+        // Ren'Py scripts, their compiled form and their packaged
+        // archives: `.rpy` source the engine runs by path, `.rpyc`
+        // compiled bytecode (the v2 `RENPY RPC2` magic is also probed
+        // in `bytes_have_loadable_magic`), and `.rpa` archives
+        // (the `RPA-3.0` magic is likewise probed there).
         || lower.ends_with(".rpy")
         || lower.ends_with(".rpyc")
+        || lower.ends_with(".rpa")
         // ZIP archives: a host handed a sibling archive by path can
         // load/extract code from it, and renamed archives still carry
         // the `PK` magic probed in `bytes_have_loadable_magic`.
         || lower.ends_with(".zip")
+        // 7z / CAB installer archives (their magics are probed in
+        // `bytes_have_loadable_magic`) and MSI packages. MSI binds by
+        // extension only: its OLE compound magic (`D0CF11E0`) is
+        // shared by countless unrelated compound files, so probing
+        // it by magic would bind everything OLE-shaped.
+        || lower.ends_with(".7z")
+        || lower.ends_with(".cab")
+        || lower.ends_with(".msi")
+        // Unreal plugin descriptors: the engine loads the modules a
+        // sibling `.uplugin` manifest names, so the manifest text
+        // itself is fingerprint-bound.
+        || lower.ends_with(".uplugin")
         // Godot extension manifests: the engine loads the native
         // libraries `.gdextension` files name, so the manifest text
-        // itself is fingerprint-bound.
+        // itself is fingerprint-bound. Godot scripts (`.gd`) and
+        // their compiled form (`.gdc`) load by path likewise.
         || lower.ends_with(".gdextension")
+        || lower.ends_with(".gd")
+        || lower.ends_with(".gdc")
         // Qt QML sources, their qmlcache compiled form (`.qmlc`,
         // `.jsc` QML bytecode cache), loaded by the Qt runtime by path.
         || lower.ends_with(".qml")
@@ -1592,6 +1613,20 @@ fn bytes_have_loadable_magic(bytes: &[u8]) -> bool {
     // legacy v1 form is a bare zlib stream with no magic — the `.rpyc`
     // extension binding covers it, like `.py`.)
     if bytes.starts_with(b"RENPY RPC2") {
+        return true;
+    }
+    // Ren'Py archives (`.rpa`, `RPA-3.0` header): packaged script/data
+    // the engine loads by path regardless of name.
+    if bytes.starts_with(b"RPA-3.0") {
+        return true;
+    }
+    // 7z archives (`7z\xBC\xAF'\x1C`) and CAB archives (`MSCF`):
+    // extractable/loadable by path regardless of name. MSI packages
+    // are deliberately *not* magic-bound: they share the OLE
+    // compound magic (`D0CF11E0`) with countless unrelated files, so
+    // `.msi` binds by extension only (see
+    // `is_executable_companion_name`).
+    if bytes.starts_with(&[0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c]) || bytes.starts_with(b"MSCF") {
         return true;
     }
     bytes.starts_with(b"MZ")
@@ -5016,8 +5051,8 @@ mod tests {
         // Non-native containers and interpreter scripts bind by name (magic
         // probing cannot see text/archive payloads).
         for ext in [
-            "asar", "jar", "wasm", "pyc", "py", "lua", "rb", "pl", "php", "sh", "bash", "zsh",
-            "pck", "pak", "win", "pm", "luac",
+            "asar", "jar", "wasm", "pyc", "py", "lua", "tcl", "ahk", "au3", "rb", "pl", "php",
+            "sh", "bash", "zsh", "pck", "pak", "win", "pm", "luac",
         ] {
             assert!(
                 is_executable_companion_name(&format!("helper.{ext}")),
@@ -5055,7 +5090,14 @@ mod tests {
             "utoc",
             "rpy",
             "rpyc",
+            "rpa",
             "zip",
+            "7z",
+            "cab",
+            "msi",
+            "uplugin",
+            "gd",
+            "gdc",
             "gdextension",
             "qml",
             "qmlc",
@@ -5086,6 +5128,15 @@ mod tests {
         assert!(bytes_have_loadable_magic(b"PK\x05\x06rest"));
         assert!(bytes_have_loadable_magic(b"PK\x07\x08rest"));
         assert!(bytes_have_loadable_magic(b"RENPY RPC2\0\0\0"));
+        assert!(bytes_have_loadable_magic(b"RPA-3.0 \0\0\0\0"));
+        assert!(bytes_have_loadable_magic(&[
+            0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c, 0, 0
+        ]));
+        assert!(bytes_have_loadable_magic(b"MSCF\0\0\0\0"));
+        // MSI's OLE compound magic alone does not bind: too widely shared.
+        assert!(!bytes_have_loadable_magic(&[
+            0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1
+        ]));
         assert!(!bytes_have_loadable_magic(b"PKplain text"));
         assert!(!bytes_have_loadable_magic(b"RENPY RPC1"));
         assert!(!bytes_have_loadable_magic(b"just some text"));

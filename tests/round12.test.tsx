@@ -21,7 +21,7 @@ vi.mock('@tauri-apps/api/window', () => ({
 }));
 
 import { App } from '../src/App';
-import { FIRST_RENDER_CAP, VirtualGrid } from '../src/components/VirtualGrid';
+import { VirtualGrid } from '../src/components/VirtualGrid';
 import { useModalFocus } from '../src/lib/useModalFocus';
 import {
   isCancelMessage,
@@ -61,6 +61,11 @@ describe('download cancel', () => {
     // the cancel message, counts (the message alone must not drop the card).
     expect(isCancelledDownload({ state: 'downloading', error: 'Download cancelled.' })).toBe(false);
     expect(isCancelMessage(new Error('Download cancelled.'))).toBe(true);
+    // Round-35: the STRING form positive case — download paths reject with
+    // bare strings too (errorMessage passes strings through), and the
+    // cancel suppression in the download-missing batch keys off it.
+    expect(isCancelMessage('Download cancelled.')).toBe(true);
+    expect(isCancelMessage('download cancelled by user')).toBe(true);
     expect(isCancelMessage('disk full')).toBe(false);
   });
 
@@ -89,7 +94,13 @@ describe('replaceWallpaper', () => {
 describe('load', () => {
   it('light load fetches status, monitors, library and settings, and skips the rest', async () => {
     const photoStatus = { filterMode: 'all', cachedBytes: 12345, marker: 'light-status' };
-    const monitors = [{ monitorId: 'M-light', name: 'Light Monitor', userPaused: false }];
+    // Round-35: TWO monitors with a seeded VALID NON-FIRST selection — a
+    // light landing that "repairs" the selection to monitors[0] would
+    // pass a single-monitor fixture (first IS the only choice).
+    const monitors = [
+      { monitorId: 'M-light-first', name: 'First Monitor', userPaused: false },
+      { monitorId: 'M-light', name: 'Light Monitor', userPaused: false },
+    ];
     const wallpapers = [{ wallpaperId: 'w-light', userProperties: {}, adjustments: {} }];
     const settings = { fpsCap: 77, marker: 'light-settings' };
     invokeMock.mockImplementation(async (cmd) => {
@@ -109,6 +120,7 @@ describe('load', () => {
     const seededAlbums = [{ albumSlug: 'keep-album', displayName: 'Keep Album', albumUrl: '', isEnabled: true, addedAt: 7 } as never];
     const seededPresets = { 'w-light': [{ presetId: 'keep-preset', wallpaperId: 'w-light', name: 'Keep', properties: {}, adjustments: {} } as never] };
     useAppStore.setState({
+      selectedMonitorId: 'M-light', // valid, non-first: must survive the light load
       playlists: seededPlaylists, playlistsLoaded: true, selectedPlaylistId: 'keep-pl',
       savedAlbums: seededAlbums, presetsByWallpaper: seededPresets, steamAccount: 'keep-user',
       // Round-34: seed the per-slice loaded gates too (true) — the light
@@ -233,6 +245,15 @@ describe('load', () => {
     const first = useAppStore.getState().refreshAll();
     await vi.waitFor(() => expect(invokeMock.mock.calls.some((c) => c[0] === 'photo_add_album')).toBe(true));
     const second = useAppStore.getState().refreshAll();
+    // Round-35: EXACTLY ONE add in flight while gated — the second load,
+    // started mid-migration, must join the single-flight migration, not
+    // issue a parallel first add of its own. (Give the second load a full
+    // macrotask of microtask draining to attempt it before counting.)
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await Promise.resolve();
+    const addsInFlight = invokeMock.mock.calls.filter((c) => c[0] === 'photo_add_album');
+    expect(addsInFlight).toHaveLength(1);
+    expect(addsInFlight.map((c) => (c[1] as { urlOrSlug: string }).urlOrSlug)).toEqual(['gone']);
     release();
     await Promise.all([first, second]);
     // Settle first, then recount: the migration writes its flag only after
@@ -257,12 +278,15 @@ describe('VirtualGrid first render', () => {
       <VirtualGrid items={items} getKey={(i) => i.id} label="Big" renderItem={(i) => <div>{i.id}</div>} />,
     );
     const cells = container.querySelectorAll('[data-grid-index]');
-    expect(cells.length).toBe(FIRST_RENDER_CAP);
+    // Round-35: ABSOLUTE pins (24 cells, indices 0..23), not the imported
+    // FIRST_RENDER_CAP constant — a relative assert moves with the
+    // constant and cannot catch the cap itself changing.
+    expect(cells.length).toBe(24);
     expect(cells[0].getAttribute('data-grid-index')).toBe('0');
-    expect(cells[cells.length - 1].getAttribute('data-grid-index')).toBe(String(FIRST_RENDER_CAP - 1));
+    expect(cells[cells.length - 1].getAttribute('data-grid-index')).toBe('23');
     expect(container.textContent).toContain('i0');
-    expect(container.textContent).toContain(`i${FIRST_RENDER_CAP - 1}`);
-    expect(container.textContent).not.toContain(`i${FIRST_RENDER_CAP}`);
+    expect(container.textContent).toContain('i23');
+    expect(container.textContent).not.toContain('i24');
   });
 });
 

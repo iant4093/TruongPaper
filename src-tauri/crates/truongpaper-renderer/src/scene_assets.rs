@@ -66,27 +66,80 @@ fn check_len(what: &'static str, len: usize, max: usize) -> Result<(), SceneAsse
     }
 }
 
+/// The authored value behind `{ "value": … }` wrapper(s): an object
+/// whose every key is `value` unwraps (repeatedly, last duplicate
+/// wins), anything else is itself. Scalar getters below unwrap through
+/// this so wrapped forms (`"scale": {"value": 2}`, a material
+/// `"shader": {"value": "x"}`) read like their bare spellings.
+fn unwrap_value(mut v: &Value) -> &Value {
+    loop {
+        match v {
+            Value::Object(entries)
+                if !entries.is_empty() && entries.iter().all(|(k, _)| k == "value") =>
+            {
+                match entries.last() {
+                    Some((_, inner)) => v = inner,
+                    None => return v,
+                }
+            }
+            _ => return v,
+        }
+    }
+}
+
+fn get_unwrapped<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
+    v.get(key).map(unwrap_value)
+}
+
 fn get_str(v: &Value, key: &str) -> Option<String> {
-    v.get(key).and_then(Value::as_str).map(str::to_string)
+    get_unwrapped(v, key)
+        .and_then(Value::as_str)
+        .map(str::to_string)
 }
 
 fn get_string_or(v: &Value, key: &str, default: &str) -> String {
     get_str(v, key).unwrap_or_else(|| default.to_string())
 }
 
+/// Bool coercion mirroring `coerce_bool` in the scene schema: booleans
+/// as-is, `"true"`/`"1"`/`"false"`/`"0"` and float-form numeric strings
+/// (`"1.0"`), numbers by zero/non-zero — over the unwrapped value, so
+/// model bools authored as `1`, `"true"` or `{"value": true}` count.
 fn get_bool(v: &Value, key: &str) -> Option<bool> {
-    v.get(key).and_then(Value::as_bool)
+    match get_unwrapped(v, key)? {
+        Value::Bool(b) => Some(*b),
+        Value::String(s) => {
+            let t = s.trim().to_ascii_lowercase();
+            match t.as_str() {
+                "true" | "1" => Some(true),
+                "false" | "0" => Some(false),
+                _ => t
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|n| n.is_finite())
+                    .map(|n| n != 0.0),
+            }
+        }
+        Value::Number(n) | Value::BigNumber(n, _) if n.is_finite() => Some(*n != 0.0),
+        _ => None,
+    }
 }
 
 /// Loose bool: JSON bool, `"true"`/`"false"` string, or a number (`0` is
 /// false, anything else true) — FBO flags appear in all three spellings.
 fn get_bool_loose(v: &Value, key: &str) -> Option<bool> {
-    match v.get(key)? {
+    match get_unwrapped(v, key)? {
         Value::Bool(b) => Some(*b),
         Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
             "true" | "1" | "yes" => Some(true),
             "false" | "0" | "no" => Some(false),
-            _ => None,
+            _ => {
+                let t = s.trim();
+                t.parse::<f64>()
+                    .ok()
+                    .filter(|n| n.is_finite())
+                    .map(|n| n != 0.0)
+            }
         },
         Value::Number(n) | Value::BigNumber(n, _) if n.is_finite() => Some(*n != 0.0),
         _ => None,
@@ -113,7 +166,7 @@ fn get_uvs(v: &Value) -> Option<[f32; 4]> {
 /// Non-finite values (`"inf"`, `1e999` already rejected by the JSON parser) are treated as
 /// absent instead of saturating into absurd widths/scales downstream.
 fn get_number(v: &Value, key: &str) -> Option<f64> {
-    match v.get(key)? {
+    match get_unwrapped(v, key)? {
         Value::Number(n) | Value::BigNumber(n, _) => n.is_finite().then_some(*n),
         Value::String(s) => s.trim().parse().ok().filter(|n: &f64| n.is_finite()),
         _ => None,
@@ -189,6 +242,9 @@ fn parse_combos(v: &Value) -> HashMap<String, i32> {
                 }
                 _ => None,
             };
+            // Last-wins eviction regardless of parse success: a later
+            // duplicate key (even unparseable) evicts the earlier entry.
+            out.remove(k);
             if let Some(n) = n {
                 out.insert(k.clone(), n);
             }
@@ -214,6 +270,9 @@ fn parse_constants(v: &Value) -> HashMap<String, Value> {
     if let Some(Value::Object(entries)) = v.get("constantshadervalues") {
         for (k, val) in entries.iter().take(MAX_CONSTANT_VALUES) {
             let mut budget = MAX_CONSTANT_VALUE_NODES;
+            // Last-wins eviction regardless of budget: a later duplicate
+            // that is over-budget evicts the earlier entry.
+            out.remove(k);
             if value_node_count(val, &mut budget) {
                 out.insert(k.clone(), val.clone());
             }
@@ -335,12 +394,20 @@ fn condition_from_value(name: &str, v: &Value) -> Option<EffectCondition> {
             "in" => "in",
             _ => "eq",
         };
-        // A present-but-null `value` counts as absent for fallback
-        // selection: it must not shadow a usable `condition` spelling.
+        // A present-but-unusable `value` counts as absent for fallback
+        // selection: null, a wrong-typed (non-scalar/object) value, or a
+        // non-numeric string must not shadow a usable `condition`
+        // spelling. Arrays are usable forms (an empty/all-nonnumeric
+        // in-list is the never-matching marker below).
+        let usable = |x: &Value| -> bool {
+            let x = unwrap_value(x);
+            matches!(x, Value::Array(_)) || condition_number(x).is_some()
+        };
         let value_v = v
             .get("value")
-            .filter(|x| !matches!(x, Value::Null))
-            .or_else(|| v.get("condition").filter(|x| !matches!(x, Value::Null)));
+            .filter(|x| usable(x))
+            .or_else(|| v.get("condition").filter(|x| usable(x)))
+            .map(unwrap_value);
         let value_v = value_v?;
         if let Value::Array(items) = value_v {
             let values: Vec<f64> = items.iter().filter_map(condition_number).collect();
@@ -442,12 +509,15 @@ fn parse_conditions(v: &Value) -> Vec<EffectCondition> {
             }
         }
     };
-    // A present-but-null `conditions` counts as absent for fallback
-    // selection: it must not shadow a usable `condition` spelling.
+    // A present-but-unusable `conditions` counts as absent for fallback
+    // selection: null or a wrong-typed scalar must not shadow a usable
+    // `condition` spelling (only array/object forms are consumed below).
+    let usable = |x: &Value| matches!(unwrap_value(x), Value::Array(_) | Value::Object(_));
     let Some(raw) = v
         .get("conditions")
-        .filter(|x| !matches!(x, Value::Null))
-        .or_else(|| v.get("condition").filter(|x| !matches!(x, Value::Null)))
+        .filter(|x| usable(x))
+        .or_else(|| v.get("condition").filter(|x| usable(x)))
+        .map(unwrap_value)
     else {
         return out;
     };
@@ -1014,5 +1084,67 @@ mod tests {
         let v = Value::parse(r#"{"conditions":{"x":1,"x":"abc"}}"#).unwrap();
         let out = parse_conditions(&v);
         assert!(out.is_empty(), "{out:?}");
+    }
+
+    #[test]
+    fn round35_wrapped_getters_wrong_typed_fallbacks_and_dup_eviction() {
+        // (14) `{value}` wrappers unwrap in the scalar getters; model
+        // bools coerce like the scene schema (1 / "true" / "1.0").
+        let m = ModelJsonFile::from_json_str(
+            r#"{"material":{"value":"m"},"autosize":{"value":true},"fullscreen":1,"solidlayer":"true","passthrough":"1.0","width":{"value":100}}"#,
+        )
+        .unwrap();
+        assert_eq!(m.material, "m");
+        assert_eq!(m.autosize, Some(true));
+        assert_eq!(m.fullscreen, Some(true));
+        assert_eq!(m.solidlayer, Some(true));
+        assert_eq!(m.passthrough, Some(true));
+        assert_eq!(m.width, Some(100));
+        let f = EffectFile::from_json_str(
+            r#"{"fbos":[{"name":"a","scale":{"value":2}}],"passes":[{"bind":[{"name":"x","index":{"value":3}}]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(f.fbos[0].scale, 2);
+        assert_eq!(f.passes[0].bind[0].index, 3);
+        let mat = MaterialFile::from_json_str(r#"{"passes":[{"shader":{"value":"sh"}}]}"#).unwrap();
+        assert_eq!(mat.passes[0].shader, "sh");
+        // (15) Wrong-typed primaries fall through to the alternate spelling.
+        for src in [
+            r#"{"conditions":4,"condition":{"x":1}}"#,
+            r#"{"conditions":"nope","condition":[{"name":"x","value":2}]}"#,
+        ] {
+            let v = Value::parse(src).unwrap();
+            let out = parse_conditions(&v);
+            assert_eq!(out.len(), 1, "{src}: {out:?}");
+            assert_eq!(out[0].name, "x", "{src}");
+        }
+        for src in [
+            r#"{"op":"ge","value":{"nested":1},"condition":4}"#,
+            r#"{"op":"ge","value":"abc","condition":4}"#,
+            r#"{"op":"ge","value":null,"condition":4}"#,
+        ] {
+            let c = condition_from_value("x", &Value::parse(src).unwrap()).expect("fallback value");
+            assert_eq!((c.op.as_str(), c.value), ("ge", 4.0), "{src}");
+        }
+        // (16) Duplicate keys evict last-wins even when the later entry
+        // is unparseable (combos) or over-budget (constants).
+        let mat = MaterialFile::from_json_str(
+            r#"{"passes":[{"shader":"s","combos":{"A":1,"A":"bad"},"constantshadervalues":{"h":"ok"}}]}"#,
+        )
+        .unwrap();
+        assert!(
+            !mat.passes[0].combos.contains_key("A"),
+            "{:?}",
+            mat.passes[0].combos
+        );
+        let huge = "[".to_string() + &"1,".repeat(2000) + "1]";
+        let src = format!(
+            r#"{{"passes":[{{"shader":"s","constantshadervalues":{{"h":"ok","h":{huge}}}}}]}}"#
+        );
+        let mat = MaterialFile::from_json_str(&src).unwrap();
+        assert!(
+            !mat.passes[0].constantshadervalues.contains_key("h"),
+            "over-budget duplicate must evict the earlier entry"
+        );
     }
 }

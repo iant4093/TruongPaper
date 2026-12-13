@@ -1052,9 +1052,13 @@ fn parse_tga_header<R: BufRead + Seek>(reader: &mut R, start: u64) -> Option<Tga
     }
     let map_type = h[1];
     let image_type = h[2];
-    if ![1u8, 2, 3, 9, 10, 11].contains(&image_type) {
-        return None;
-    }
+    // No image-type whitelist: the vendored `TgaDecoder` maps type 0
+    // (`NoImageData`) and every unknown type byte to a non-colour,
+    // non-colour-mapped image, exactly like grayscale types 3/11 — so
+    // those shapes are plausible TGAs for the hint whenever the
+    // (attrib, other, is_color) tuple below matches a grayscale tuple.
+    // Colour-mapped/colour types keep their exact set via
+    // `color_mapped`/`is_color` below.
     let map_entry_size = u64::from(h[7]);
     let width = u64::from(u16::from_le_bytes([h[12], h[13]]));
     let height = u64::from(u16::from_le_bytes([h[14], h[15]]));
@@ -1520,7 +1524,8 @@ fn webp_prescan<R: BufRead + Seek>(reader: &mut R) -> WebpPrescan {
             // Only the FIRST ANMF is on a consumed path (animated
             // `read_frame` / static chunk-map registration both take the
             // first frame); later frames' subchunks are candidates for
-            // nothing (their EXIF headers are still scanned below).
+            // nothing (their EXIF headers are walked below but never
+            // materialized, so the over-limit check ignores them).
             let is_first_anmf = !first_anmf_seen;
             first_anmf_seen = true;
             // ANMF frame dims (24-bit LE w-1/h-1 at frame-header +6/+9):
@@ -1619,7 +1624,16 @@ fn webp_prescan<R: BufRead + Seek>(reader: &mut R) -> WebpPrescan {
                     frame_real.push((real_fourcc, payload_at, real_size, real_lossless));
                 }
                 let _ = anmf_frame_dims;
-                if &sub_fourcc == b"EXIF" && sub_size > MAX_WEBP_EXIF_BYTES {
+                // Only the materialized subchunks (first ANMF, first two —
+                // the ones the decoder registers/reads) can reach
+                // `orientation()`; an oversized EXIF header in a later
+                // frame or a later subchunk is never materialized, so it
+                // must not fail this prescan closed.
+                if is_first_anmf
+                    && seen < 2
+                    && &sub_fourcc == b"EXIF"
+                    && sub_size > MAX_WEBP_EXIF_BYTES
+                {
                     out.over_exif_limit = true;
                     restore(reader);
                     return out;
@@ -1886,8 +1900,14 @@ fn progressive_coeff_bytes(w: u32, h: u32, sampling: &[(u32, u32)]) -> u64 {
 ///   against a 2×-sampled luma;
 /// the last four exist only when the frame is subsampled (`set_upsampling`
 /// returns early for 1×1-everywhere frames). `width_stride` is zune's:
-/// `hs * ceil(w / (8*h_max)) * 8`; `ratio` is the component's upsample
-/// factor `(h_max/hs) * (v_max/vs)`. The shared scratch space is
+/// `hs * ceil(w / (8*h_max_prefix)) * 8`, where `h_max_prefix` is the
+/// RUNNING maximum of `hs` up to and including this component — zune's
+/// `setup_component_params` folds each component into `h_max`/`mcu_x` in
+/// order and freezes that component's `width_stride` at that point, so a
+/// later component raising `h_max` does not shrink earlier strides (the
+/// final-`h_max` stride undercharged by ~4 MiB on such frames). `ratio`
+/// stays the FINAL-maxima factor `(h_max/hs) * (v_max/vs)` (`set_upsampling`
+/// runs after the fold completes). The shared scratch space is
 /// `max(width_stride) * 8` samples for interleaved frames. A zero
 /// sampling nibble is malformed: fail closed at the cap.
 fn jpeg_scratch_bytes(w: u32, sampling: &[(u32, u32)]) -> u64 {
@@ -1899,17 +1919,21 @@ fn jpeg_scratch_bytes(w: u32, sampling: &[(u32, u32)]) -> u64 {
     if h_max == 0 || v_max == 0 {
         return MAX_DECODE_BYTES;
     }
-    let mcus_x = u64::from(w).div_ceil(8 * u64::from(h_max));
     let interleaved = h_max != 1 || v_max != 1;
     // zune's annoying-bug correction trigger: luma (first component)
     // sampled 2× in either direction.
     let luma_gt_1 = sampling[0].0 == 2 || sampling[0].1 == 2;
     let mut total = 0u64;
     let mut max_stride = 0u64;
+    let mut prefix_h_max = 0u64;
     for (idx, &(hs, vs)) in sampling.iter().enumerate() {
         if hs == 0 || vs == 0 {
             return MAX_DECODE_BYTES;
         }
+        // Prefix max (zune `setup_component_params` fold): this component's
+        // `mcu_x`/`width_stride` freeze at the maxima seen SO FAR.
+        prefix_h_max = prefix_h_max.max(u64::from(hs));
+        let mcus_x = u64::from(w).div_ceil(8 * prefix_h_max);
         let width_stride = u64::from(hs).saturating_mul(mcus_x).saturating_mul(8);
         max_stride = max_stride.max(width_stride);
         let (hs, vs) = (u64::from(hs), u64::from(vs));
@@ -2369,15 +2393,16 @@ fn jpeg_prescan<R: BufRead + Seek>(reader: &mut R, start: u64) -> JpegPrescanInf
             // segment, canonical codes not oversubscribed); DQT
             // precision must be 0 or 1 (table position <= 3) with the
             // table fitting the remaining segment; APP14 Adobe
-            // transform must be <= 2.
+            // transform must be <= 2 at the byte zune reads (payload
+            // offset 11 — zune skips 6+5 from the payload and reads
+            // there, never the spec transform byte at offset 12, so a
+            // >2 offset-12 byte is zune-valid and must not reject).
             if marker == 0xDD && seg_len != 4 {
                 acc.header_rejected = true;
             }
             if marker == 0xEE
                 && peek.starts_with(b"Adobe")
-                && (seg_len < 14
-                    || peek.get(11).is_some_and(|&t| t > 2)
-                    || (payload_len >= 13 && peek.get(12).is_some_and(|&t| t > 2)))
+                && (seg_len < 14 || peek.get(11).is_some_and(|&t| t > 2))
             {
                 acc.header_rejected = true;
             }
@@ -3690,6 +3715,18 @@ mod tests {
     }
 
     #[test]
+    fn jpeg_scratch_bytes_use_prefix_h_max_per_component() {
+        // zune's setup_component_params folds h_max in component order:
+        // the (1,1) first component freezes its width_stride at
+        // ceil(800/8)*8 = 800 (prefix h_max 1), not the final-h_max
+        // stride of 400. The (2,1) components stride 800 either way.
+        // Total (raw_coeff + row/row_up + first_row + upsample_dest per
+        // component, all i16, + shared max-stride scratch) = 118400;
+        // the final-h_max model undercharged this frame at 96000.
+        assert_eq!(jpeg_scratch_bytes(800, &[(1, 1), (2, 1), (2, 1)]), 118_400);
+    }
+
+    #[test]
     fn png_with_large_valid_iccp_still_decodes() {
         // A ~600 KiB (incompressible) ICC profile charged at
         // compressed*1032 exceeded the whole decode budget before; at its
@@ -3781,6 +3818,25 @@ mod tests {
         // 24-bit true-colour reads straight into the output: no copy.
         let hdr = tga_header(2, 0, 0, 100, 50, 24);
         assert_eq!(tga_expansion_bound(&mut Cursor::new(&hdr), 0), 0);
+        // Unknown / zero image types mirror the vendored decoder's
+        // grayscale mapping: type 0 and unknown bytes with a grayscale
+        // tuple are plausible TGAs (hint purposes), a colour tuple
+        // under an unknown type is not.
+        for image_type in [0u8, 99] {
+            let hdr = tga_header(image_type, 0, 0, 100, 50, 8);
+            assert!(
+                parse_tga_header(&mut Cursor::new(&hdr), 0).is_some(),
+                "type {image_type} grayscale shape accepted like the vendored decoder"
+            );
+            let hdr = tga_header(image_type, 0, 0, 100, 50, 24);
+            assert!(
+                parse_tga_header(&mut Cursor::new(&hdr), 0).is_none(),
+                "type {image_type} colour shape rejected (is_color = false)"
+            );
+        }
+        let mut hdr = tga_header(0, 0, 0, 100, 50, 16);
+        hdr[17] = 8; // attrib 8, other 8: LA-shaped grayscale tuple
+        assert!(parse_tga_header(&mut Cursor::new(&hdr), 0).is_some());
     }
 
     #[test]
@@ -4043,8 +4099,9 @@ mod tests {
         let mut qt0 = vec![0x00u8];
         qt0.extend_from_slice(&vec![1u8; 64]);
         assert_eq!(dims(&base(&seg(0xDB, &qt0), [0, 0, 0])), ok, "valid DQT");
-        // APP14 Adobe: transform <= 2 (zune reads payload offset 11;
-        // the spec lays it at 12 — either placement over 2 rejects).
+        // APP14 Adobe: transform <= 2 at payload offset 11, the only
+        // byte zune reads (the spec transform byte at offset 12 is
+        // never inspected by zune, so >2 there is zune-valid).
         let mut app14 = b"Adobe\0".to_vec();
         app14.extend_from_slice(&[0u8; 5]);
         app14.push(3);
@@ -4058,8 +4115,8 @@ mod tests {
         app14.push(3);
         assert_eq!(
             dims(&base(&seg(0xEE, &app14), [0, 0, 0])),
-            None,
-            "APP14 transform@12"
+            ok,
+            "APP14 transform@12 >2 is zune-valid (zune reads offset 11 only)"
         );
         let mut app14 = b"Adobe\0".to_vec();
         app14.extend_from_slice(&[0u8; 6]);

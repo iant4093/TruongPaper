@@ -159,6 +159,23 @@ pub struct ParticleEmitterSpec {
     pub distancemax: Value,
     pub origin: String,
     pub controlpoint: usize,
+    /// Seconds before this emitter starts (instantaneous bursts wait
+    /// too; `duration` only starts counting once the delay is over).
+    pub delay: f32,
+    /// Emitter lifetime in seconds once emission starts: `0` (default)
+    /// means it never stops; otherwise emission stops after `duration`
+    /// and already-spawned particles drain naturally.
+    pub duration: f32,
+    /// Emitter behaviour flags (WE): bit 1 (`2`) = limit to one particle
+    /// per frame, bit 2 (`4`) = random periodic emission.
+    pub flags: u32,
+    /// Random-periodic-emission timing ranges in seconds (used when
+    /// `flags & 4`): emission on-periods between the duration bounds,
+    /// off-periods between the delay bounds.
+    pub minperiodicdelay: f32,
+    pub maxperiodicdelay: f32,
+    pub minperiodicduration: f32,
+    pub maxperiodicduration: f32,
     /// Memoised `origin`/`directions` parses (compiled once per spec,
     /// shared by every instance): `parse_vec3_str` ran per spawn on
     /// strings that never change for a given spec.
@@ -277,6 +294,13 @@ impl Default for ParticleEmitterSpec {
             distancemax: Value::Null,
             origin: String::new(),
             controlpoint: 0,
+            delay: 0.0,
+            duration: 0.0,
+            flags: 0,
+            minperiodicdelay: 1.0,
+            maxperiodicdelay: 2.0,
+            minperiodicduration: 2.0,
+            maxperiodicduration: 3.0,
             origin_vec3_cache: std::sync::OnceLock::new(),
             directions_vec3_cache: std::sync::OnceLock::new(),
             distancemin_vec3_cache: std::sync::OnceLock::new(),
@@ -301,6 +325,13 @@ impl ParticleEmitterSpec {
             distancemax: v.get("distancemax").cloned().unwrap_or_default(),
             origin: json_string(v, "origin", ""),
             controlpoint: json_u32(v, "controlpoint", 0) as usize,
+            delay: json_f32(v, "delay", d.delay),
+            duration: json_f32(v, "duration", d.duration),
+            flags: json_u32(v, "flags", d.flags),
+            minperiodicdelay: json_f32(v, "minperiodicdelay", d.minperiodicdelay),
+            maxperiodicdelay: json_f32(v, "maxperiodicdelay", d.maxperiodicdelay),
+            minperiodicduration: json_f32(v, "minperiodicduration", d.minperiodicduration),
+            maxperiodicduration: json_f32(v, "maxperiodicduration", d.maxperiodicduration),
             origin_vec3_cache: std::sync::OnceLock::new(),
             directions_vec3_cache: std::sync::OnceLock::new(),
             distancemin_vec3_cache: std::sync::OnceLock::new(),
@@ -552,6 +583,17 @@ impl Default for ParticleOverrides {
     }
 }
 
+/// Per-emitter random-periodic-emission state (`flags & 4`): whether
+/// the emitter is currently in an on-period, and the elapsed /
+/// threshold times of the current phase.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct EmitterPeriodicState {
+    emitting: bool,
+    timer: f64,
+    duration: f64,
+    delay: f64,
+}
+
 pub struct ParticleSystemInstance {
     pub overrides: ParticleOverrides,
     pub spec: std::sync::Arc<ParticleFile>,
@@ -570,6 +612,9 @@ pub struct ParticleSystemInstance {
     /// Per-emitter instantaneous bursts not yet spawned (a global flag let one
     /// emitter's periodic spawns burn a later emitter's burst).
     pub(crate) instantaneous_remaining: Vec<usize>,
+    /// Per-emitter random-periodic state (see [`EmitterPeriodicState`]),
+    /// indexed like `instantaneous_remaining`.
+    pub(crate) emitter_periodic: Vec<EmitterPeriodicState>,
     /// Offset of this system's origin from the layer origin (non-zero for child systems).
     pub anchor: Vec3,
     /// World-space systems keep particles where they were emitted when `anchor` moves.
@@ -811,6 +856,7 @@ impl ParticleSystemInstance {
                 .iter()
                 .map(|e| e.instantaneous as usize)
                 .collect(),
+            emitter_periodic: vec![EmitterPeriodicState::default(); spec.emitter.len()],
             overrides: ParticleOverrides::default(),
             spec_generation: spec.clone(),
             spec,
@@ -932,6 +978,7 @@ impl ParticleSystemInstance {
             .iter()
             .map(|e| e.instantaneous as usize)
             .collect();
+        self.emitter_periodic = vec![EmitterPeriodicState::default(); spec.emitter.len()];
         self.spawned_instantaneous = spec.emitter.iter().any(|e| e.instantaneous > 0)
             && spec
                 .emitter
@@ -1037,12 +1084,74 @@ impl ParticleSystemInstance {
             }
         }
         self.instantaneous_remaining.truncate(spec.emitter.len());
+        self.emitter_periodic
+            .resize(spec.emitter.len(), EmitterPeriodicState::default());
         for (e_idx, emitter) in spec.emitter.iter().enumerate() {
+            // This emitter's active window inside the (already
+            // emit-until-pro-rated) step: emission starts only after
+            // `delay` (instantaneous bursts wait too) and stops after
+            // `duration` counted from the delay end (`0` = never
+            // stops; spawned particles then drain by lifetime). A step
+            // crossing a boundary emits pro-rated for the active part.
+            let mut active_dt: f32 = if emit_dt <= 0.0 {
+                0.0
+            } else {
+                let delay = if emitter.delay.is_nan() {
+                    0.0f64
+                } else {
+                    (emitter.delay as f64).max(0.0)
+                };
+                let active_end = if emitter.duration.is_finite() && emitter.duration > 0.0 {
+                    delay + emitter.duration as f64
+                } else {
+                    f64::INFINITY
+                };
+                let lo = elapsed_before.max(delay);
+                let hi = (elapsed_before + emit_dt as f64).min(active_end);
+                (hi - lo).clamp(0.0, dt as f64) as f32
+            };
+            // Random periodic emission (`flags & 4`): advance the
+            // on/off phase by the active portion; the emitter only
+            // spawns while in an on-period.
+            if emitter.flags & 4 != 0 && active_dt > 0.0 {
+                let mut st = self.emitter_periodic[e_idx];
+                st.timer += active_dt as f64;
+                let on = if !st.emitting {
+                    if st.timer >= st.delay {
+                        st.emitting = true;
+                        st.timer = 0.0;
+                        st.duration = self
+                            .rand_range(emitter.minperiodicduration, emitter.maxperiodicduration)
+                            as f64;
+                        true
+                    } else {
+                        false
+                    }
+                } else if st.timer >= st.duration {
+                    st.emitting = false;
+                    st.timer = 0.0;
+                    st.delay =
+                        self.rand_range(emitter.minperiodicdelay, emitter.maxperiodicdelay) as f64;
+                    false
+                } else {
+                    true
+                };
+                if st.duration < 0.0 {
+                    st.duration = 0.0;
+                }
+                if st.delay < 0.0 {
+                    st.delay = 0.0;
+                }
+                self.emitter_periodic[e_idx] = st;
+                if !on {
+                    active_dt = 0.0;
+                }
+            }
             let mut to_spawn = 0usize;
             // This emitter's own unspent instantaneous burst (per-emitter tracking: a
             // global flag let one emitter's periodic spawns burn a later emitter's).
             let mut instantaneous_due = 0usize;
-            if emit_dt > 0.0 {
+            if active_dt > 0.0 {
                 let remaining = self
                     .instantaneous_remaining
                     .get(e_idx)
@@ -1056,7 +1165,7 @@ impl ParticleSystemInstance {
             // overflowed to infinity and was dropped (zero spawns at maximal
             // rate), and unclamped debt floors to a saturating count that
             // spawns for thousands of later frames.
-            let add = emitter.rate as f64 * self.overrides.rate.max(0.0) as f64 * emit_dt as f64;
+            let add = emitter.rate as f64 * self.overrides.rate.max(0.0) as f64 * active_dt as f64;
             if add > 0.0 {
                 let capped = add.min(max_count.max(1) as f64);
                 self.emit_accumulators[e_idx] += capped;
@@ -1074,9 +1183,16 @@ impl ParticleSystemInstance {
                 0
             };
             self.emit_accumulators[e_idx] = (acc - periodic as f64).clamp(0.0, cap);
+            // `flags & 2`: limit to one (rate) particle per frame; the
+            // instantaneous burst above is not capped.
+            let periodic = if emitter.flags & 2 != 0 {
+                periodic.min(1)
+            } else {
+                periodic
+            };
             to_spawn += periodic;
 
-            if emit_dt <= 0.0 {
+            if active_dt <= 0.0 {
                 continue;
             }
             let mut spawned_this = 0usize;
@@ -1390,6 +1506,101 @@ impl ParticleSystemInstance {
                         self.rand_range(min.z, max.z),
                     );
                 }
+                CompiledInitializer::TurbulentVelocity {
+                    speed_min,
+                    speed_max,
+                    scale,
+                    offset,
+                    forward,
+                    time_scale,
+                    phase_min,
+                    phase_max,
+                    right,
+                } => {
+                    // Turbulent velocity: a noise-sampled direction
+                    // (per-particle phase + time-shifted spawn position)
+                    // limited to a cone around `forward` by `scale`
+                    // (0 = straight forward, 1 = all directions, 2 =
+                    // can wind over itself), tilted by `offset` around
+                    // `right`, at a random speed in the authored range.
+                    fn rotate_axis(v: [f64; 3], axis: [f64; 3], angle: f64) -> [f64; 3] {
+                        let (sin_a, cos_a) = angle.sin_cos();
+                        let cross = [
+                            axis[1] * v[2] - axis[2] * v[1],
+                            axis[2] * v[0] - axis[0] * v[2],
+                            axis[0] * v[1] - axis[1] * v[0],
+                        ];
+                        let dot = axis[0] * v[0] + axis[1] * v[1] + axis[2] * v[2];
+                        [
+                            v[0] * cos_a + cross[0] * sin_a + axis[0] * dot * (1.0 - cos_a),
+                            v[1] * cos_a + cross[1] * sin_a + axis[1] * dot * (1.0 - cos_a),
+                            v[2] * cos_a + cross[2] * sin_a + axis[2] * dot * (1.0 - cos_a),
+                        ]
+                    }
+                    fn unit64(v: [f64; 3]) -> Option<[f64; 3]> {
+                        let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+                        (len > 1e-4 && len.is_finite()).then_some([
+                            v[0] / len,
+                            v[1] / len,
+                            v[2] / len,
+                        ])
+                    }
+                    let forward_unit = normalize_vec3_f64(*forward);
+                    let forward = if forward_unit == Vec3::ZERO {
+                        Vec3::Y
+                    } else {
+                        forward_unit
+                    };
+                    let right_unit = normalize_vec3_f64(*right);
+                    let speed = self.rand_range_f64(*speed_min, *speed_max) as f64;
+                    let phase = self.rand_range(*phase_min, *phase_max) as f64;
+                    let t = wrap_turbulence_time(*time_scale, self.elapsed_time_f64) as f64;
+                    let sx = p.position.x as f64 * 0.1 + t + phase;
+                    let sy = p.position.y as f64 * 0.1 + t + phase * 0.7;
+                    let sz = p.position.z as f64 * 0.1 + t + phase * 1.3;
+                    let noise = [(sy + sz).sin(), (sz + sx).cos(), (sx + sy).sin()];
+                    let fwd = [forward.x as f64, forward.y as f64, forward.z as f64];
+                    let right = if right_unit == Vec3::ZERO {
+                        Vec3::Z
+                    } else {
+                        right_unit
+                    };
+                    let right_axis = [right.x as f64, right.y as f64, right.z as f64];
+                    let mut dir = unit64(noise).unwrap_or(fwd);
+                    if *scale <= 0.0 {
+                        dir = fwd;
+                    } else if *scale < 2.0 {
+                        let dot =
+                            (dir[0] * fwd[0] + dir[1] * fwd[1] + dir[2] * fwd[2]).clamp(-1.0, 1.0);
+                        let angle_norm = dot.acos() / std::f64::consts::PI;
+                        let max_angle_norm = (*scale as f64) * 0.5;
+                        if angle_norm > max_angle_norm {
+                            let excess = (angle_norm - max_angle_norm) * std::f64::consts::PI;
+                            let cross = [
+                                dir[1] * fwd[2] - dir[2] * fwd[1],
+                                dir[2] * fwd[0] - dir[0] * fwd[2],
+                                dir[0] * fwd[1] - dir[1] * fwd[0],
+                            ];
+                            let axis = unit64(cross).unwrap_or_else(|| {
+                                let alt = [
+                                    fwd[1] * right_axis[2] - fwd[2] * right_axis[1],
+                                    fwd[2] * right_axis[0] - fwd[0] * right_axis[2],
+                                    fwd[0] * right_axis[1] - fwd[1] * right_axis[0],
+                                ];
+                                unit64(alt).unwrap_or([1.0, 0.0, 0.0])
+                            });
+                            dir = rotate_axis(dir, axis, excess);
+                        }
+                    }
+                    if offset.abs() > 1e-4 {
+                        dir = rotate_axis(dir, right_axis, -(*offset as f64));
+                    }
+                    p.velocity = Vec3::new(
+                        clamp_f64_to_f32(p.velocity.x as f64 + dir[0] * speed),
+                        clamp_f64_to_f32(p.velocity.y as f64 + dir[1] * speed),
+                        clamp_f64_to_f32(p.velocity.z as f64 + dir[2] * speed),
+                    );
+                }
                 CompiledInitializer::Other => {}
             }
         }
@@ -1555,13 +1766,45 @@ impl ParticleSystemInstance {
 /// match the per-spawn reads it replaces, `/255` color scaling included).
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum CompiledInitializer {
-    Lifetime { min: f64, max: f64 },
-    Size { min: f64, max: f64 },
-    Alpha { min: f64, max: f64 },
-    Color { min: Vec3, max: Vec3 },
-    Velocity { min: Vec3, max: Vec3 },
-    Rotation { min: Vec3, max: Vec3 },
-    AngularVelocity { min: Vec3, max: Vec3 },
+    Lifetime {
+        min: f64,
+        max: f64,
+    },
+    Size {
+        min: f64,
+        max: f64,
+    },
+    Alpha {
+        min: f64,
+        max: f64,
+    },
+    Color {
+        min: Vec3,
+        max: Vec3,
+    },
+    Velocity {
+        min: Vec3,
+        max: Vec3,
+    },
+    Rotation {
+        min: Vec3,
+        max: Vec3,
+    },
+    AngularVelocity {
+        min: Vec3,
+        max: Vec3,
+    },
+    TurbulentVelocity {
+        speed_min: f64,
+        speed_max: f64,
+        scale: f32,
+        offset: f32,
+        forward: Vec3,
+        time_scale: f32,
+        phase_min: f32,
+        phase_max: f32,
+        right: Vec3,
+    },
     Other,
 }
 
@@ -1602,6 +1845,30 @@ impl CompiledInitializer {
                 min: parse_vec3_json(init.get("min"), Vec3::ZERO),
                 max: parse_vec3_json(init.get("max"), Vec3::new(0.0, 0.0, 1.0)),
             },
+            "turbulentvelocityrandom" => {
+                let (speed_min, speed_max) = range("speedmin", "speedmax", 100.0, 250.0);
+                let (phase_min, phase_max) = range("phasemin", "phasemax", 0.0, 0.1);
+                let num = |key: &str, default: f32| {
+                    init.get(key)
+                        .and_then(|v| v.as_f64())
+                        .and_then(|n| (!n.is_nan()).then_some(clamp_f64_to_f32(n)))
+                        .unwrap_or(default)
+                };
+                Self::TurbulentVelocity {
+                    speed_min,
+                    speed_max,
+                    scale: num("scale", 1.0),
+                    offset: num("offset", 0.0),
+                    forward: parse_vec3_json(init.get("forward"), Vec3::new(0.0, 1.0, 0.0)),
+                    time_scale: num("timescale", 1.0),
+                    phase_min: clamp_f64_to_f32(phase_min),
+                    phase_max: clamp_f64_to_f32(phase_max),
+                    right: parse_vec3_json(
+                        init.get("right").or_else(|| init.get("normal")),
+                        Vec3::Z,
+                    ),
+                }
+            }
             _ => Self::Other,
         }
     }
@@ -1633,6 +1900,27 @@ pub(crate) enum Operator {
         end: f32,
         start_value: Vec3,
         end_value: Vec3,
+    },
+    AlphaChange {
+        start: f32,
+        end: f32,
+        start_value: f32,
+        end_value: f32,
+    },
+    /// Per-particle frequency/phase inside the min..max ranges; the
+    /// multiplier mixes the scale range by `(cos(w * age + phase) + 1) / 2`
+    /// applied to the particle's initial alpha (WE oscillate alpha).
+    OscillateAlpha {
+        frequency: (f32, f32),
+        scale: (f32, f32),
+        phase: (f32, f32),
+    },
+    /// Oscillate-size counterpart of [`Self::OscillateAlpha`], applied
+    /// to the particle's initial size.
+    OscillateSize {
+        frequency: (f32, f32),
+        scale: (f32, f32),
+        phase: (f32, f32),
     },
     /// Each particle and axis gets its own frequency, scale and phase inside the min..max
     /// ranges (linux-wallpaperengine `createOscillatePositionOperator`).
@@ -1707,6 +1995,22 @@ impl Operator {
                 end: num("endtime", 1.0),
                 start_value: vec3("startvalue", Vec3::ONE),
                 end_value: vec3("endvalue", Vec3::ONE),
+            },
+            "alphachange" => Self::AlphaChange {
+                start: num("starttime", 0.0),
+                end: num("endtime", 1.0),
+                start_value: num("startvalue", 1.0),
+                end_value: num("endvalue", 0.0),
+            },
+            "oscillatealpha" => Self::OscillateAlpha {
+                frequency: (num("frequencymin", 0.0), num("frequencymax", 10.0)),
+                scale: (num("scalemin", 0.0), num("scalemax", 1.0)),
+                phase: (num("phasemin", 0.0), num("phasemax", std::f32::consts::TAU)),
+            },
+            "oscillatesize" => Self::OscillateSize {
+                frequency: (num("frequencymin", 0.0), num("frequencymax", 10.0)),
+                scale: (num("scalemin", 0.8), num("scalemax", 1.2)),
+                phase: (num("phasemin", 0.0), num("phasemax", std::f32::consts::TAU)),
             },
             "oscillateposition" => Self::OscillatePosition {
                 frequency: (num("frequencymin", 0.0), num("frequencymax", 5.0)),
@@ -1853,6 +2157,36 @@ impl Operator {
                     clamp_f64_to_f32(p.initial_color.y as f64 * factor.y as f64),
                     clamp_f64_to_f32(p.initial_color.z as f64 * factor.z as f64),
                 );
+            }
+            Self::AlphaChange {
+                start,
+                end,
+                start_value,
+                end_value,
+            } => {
+                let t = ((life_frac as f64 - start as f64)
+                    / (end as f64 - start as f64).max(0.0001))
+                .clamp(0.0, 1.0) as f32;
+                let factor = lerp(start_value, end_value, t);
+                p.alpha = clamp_f64_to_f32(p.initial_alpha as f64 * factor as f64);
+            }
+            Self::OscillateAlpha {
+                frequency,
+                scale,
+                phase,
+            } => {
+                let multiplier =
+                    oscillate_multiplier(p.noise_seed, p.age, frequency, scale, phase, 1.0);
+                p.alpha = clamp_f64_to_f32(p.initial_alpha as f64 * multiplier);
+            }
+            Self::OscillateSize {
+                frequency,
+                scale,
+                phase,
+            } => {
+                let multiplier =
+                    oscillate_multiplier(p.noise_seed, p.age, frequency, scale, phase, 11.0);
+                p.size = clamp_f64_to_f32(p.initial_size as f64 * multiplier);
             }
             Self::OscillatePosition {
                 frequency,
@@ -2163,6 +2497,32 @@ fn wrap_turbulence_time(time_scale: f32, time: f64) -> f32 {
         return v as f32;
     }
     v.rem_euclid(PERIOD) as f32
+}
+
+/// Oscillate-alpha/size multiplier at `age`: per-particle frequency
+/// and phase drawn (deterministically from the particle seed, like
+/// [`Operator::OscillatePosition`]) inside the configured ranges, the
+/// cosine mapped to `0..=1` and mixed between the scale bounds — the
+/// WE curve (a frequency of `6.28` is one full cycle per second, the
+/// argument is the angular frequency). The argument is reduced modulo
+/// `2π` in f64 so huge frequencies/ages stay finite.
+fn oscillate_multiplier(
+    noise_seed: f32,
+    age: f64,
+    frequency: (f32, f32),
+    scale: (f32, f32),
+    phase: (f32, f32),
+    key: f32,
+) -> f64 {
+    let w = lerp(frequency.0, frequency.1, seeded(noise_seed, key)) as f64;
+    let ph = lerp(phase.0, phase.1, seeded(noise_seed, key + 3.0)) as f64;
+    let arg = w * age + ph;
+    let cos_val = if arg.is_finite() {
+        (arg.rem_euclid(2.0 * std::f64::consts::PI).cos() + 1.0) * 0.5
+    } else {
+        0.5
+    };
+    lerp(scale.0, scale.1, cos_val as f32) as f64
 }
 
 fn seeded(seed: f32, key: f32) -> f32 {
@@ -2829,5 +3189,127 @@ mod round13_tests {
                 .load(std::sync::atomic::Ordering::Relaxed),
             7
         );
+    }
+
+    #[test]
+    fn round35_new_operators_turbulent_initializer_and_emitter_timing() {
+        let cps = [Vec3::ZERO; 8];
+        let compile = |json: &str| Operator::compile(&Value::parse(json).unwrap());
+        let particle = || SingleParticle {
+            position: Vec3::ZERO,
+            initial_position: Vec3::ZERO,
+            velocity: Vec3::ZERO,
+            rotation: Vec3::ZERO,
+            angular_velocity: Vec3::ZERO,
+            color: Vec3::ONE,
+            initial_color: Vec3::ONE,
+            alpha: 1.0,
+            initial_alpha: 1.0,
+            size: 10.0,
+            initial_size: 10.0,
+            age: 0.0,
+            lifetime: 1.0,
+            noise_seed: 0.0,
+            alive: true,
+            id: 1,
+        };
+        // (20) alphachange over the lifetime curve.
+        assert_eq!(
+            compile(r#"{"name":"alphachange"}"#),
+            Operator::AlphaChange {
+                start: 0.0,
+                end: 1.0,
+                start_value: 1.0,
+                end_value: 0.0
+            }
+        );
+        let mut p = particle();
+        compile(r#"{"name":"alphachange","starttime":0,"endtime":1,"startvalue":1,"endvalue":0}"#)
+            .apply(&mut p, 0.0, 0.5, 0.0, &cps);
+        assert!((p.alpha - 0.5).abs() < 1e-6, "{}", p.alpha);
+        // Oscillate alpha/size: full period endpoints of the cosine mix.
+        let osc_a = Operator::OscillateAlpha {
+            frequency: (6.2831855, 6.2831855),
+            scale: (0.0, 1.0),
+            phase: (0.0, 0.0),
+        };
+        let mut p = particle();
+        p.age = 0.0;
+        osc_a.apply(&mut p, 0.0, 0.0, 0.0, &cps);
+        assert!(p.alpha > 0.99, "{}", p.alpha);
+        p.age = 0.5;
+        p.alpha = 1.0;
+        osc_a.apply(&mut p, 0.0, 0.5, 0.0, &cps);
+        assert!(p.alpha < 0.01, "{}", p.alpha);
+        let osc_s = Operator::OscillateSize {
+            frequency: (6.2831855, 6.2831855),
+            scale: (0.5, 1.5),
+            phase: (0.0, 0.0),
+        };
+        let mut p = particle();
+        p.age = 0.0;
+        osc_s.apply(&mut p, 0.0, 0.0, 0.0, &cps);
+        assert!((p.size - 15.0).abs() < 0.01, "{}", p.size);
+        p.age = 0.5;
+        p.size = 10.0;
+        osc_s.apply(&mut p, 0.0, 0.5, 0.0, &cps);
+        assert!((p.size - 5.0).abs() < 0.01, "{}", p.size);
+        // Defaults compile (not Other).
+        assert!(!matches!(
+            compile(r#"{"name":"oscillatealpha"}"#),
+            Operator::Other
+        ));
+        assert!(!matches!(
+            compile(r#"{"name":"oscillatesize"}"#),
+            Operator::Other
+        ));
+        // (21) Turbulent velocity: scale 0 flies exactly along forward.
+        let spec = ParticleFile::from_json_str(
+            r#"{"maxcount":10,"emitter":[{"name":"boxrandom","rate":0,"instantaneous":1}],
+                "initializer":[{"name":"turbulentvelocityrandom","speedmin":10,"speedmax":10,"scale":0,"forward":"0 1 0","phasemin":0,"phasemax":0}]}"#,
+        )
+        .unwrap();
+        let mut sys = ParticleSystemInstance::new_unwarmed(std::sync::Arc::new(spec));
+        sys.step(0.01, Vec3::ZERO);
+        assert_eq!(sys.particles.len(), 1);
+        let v = sys.particles[0].velocity;
+        assert!(
+            v.x.abs() < 1e-4 && (v.y - 10.0).abs() < 1e-3 && v.z.abs() < 1e-4,
+            "{v:?}"
+        );
+        // (22) Emitter delay/duration/flags parse and are honored.
+        let spec = ParticleFile::from_json_str(
+            r#"{"maxcount":100,"emitter":[{"name":"boxrandom","rate":10,"delay":1.0,"duration":2.0,"flags":2}]}"#,
+        )
+        .unwrap();
+        let e = &spec.emitter[0];
+        assert_eq!((e.delay, e.duration, e.flags), (1.0, 2.0, 2));
+        let mut sys = ParticleSystemInstance::new_unwarmed(std::sync::Arc::new(spec));
+        sys.step(0.5, Vec3::ZERO);
+        assert!(sys.particles.is_empty(), "nothing spawns during the delay");
+        sys.step(0.6, Vec3::ZERO);
+        assert_eq!(
+            sys.particles.len(),
+            1,
+            "crossing the delay spawns pro-rated"
+        );
+        // Limit-one-per-frame (:flags & 2) caps a huge rate step at one.
+        let spec = ParticleFile::from_json_str(
+            r#"{"maxcount":100,"emitter":[{"name":"boxrandom","rate":1000,"flags":2}]}"#,
+        )
+        .unwrap();
+        let mut sys = ParticleSystemInstance::new_unwarmed(std::sync::Arc::new(spec));
+        sys.step(1.0, Vec3::ZERO);
+        assert_eq!(sys.particles.len(), 1);
+        // Duration stops emission; spawned particles drain by lifetime.
+        let spec = ParticleFile::from_json_str(
+            r#"{"maxcount":100,"emitter":[{"name":"boxrandom","rate":10,"duration":0.5}]}"#,
+        )
+        .unwrap();
+        let mut sys = ParticleSystemInstance::new_unwarmed(std::sync::Arc::new(spec));
+        sys.step(1.0, Vec3::ZERO);
+        assert_eq!(sys.particles.len(), 5);
+        sys.step(1.0, Vec3::ZERO);
+        assert_eq!(sys.particles.len(), 5, "no spawns after the duration");
     }
 }

@@ -776,7 +776,17 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
                     pending_network_outcome = Some(RefillOutcome::RateLimitedOrBackedOff);
                 }
             }
-            DeckFetch::Offline => {
+            DeckFetch::Offline(partial_entries) => {
+                // Partial-sync the pages fetched before the network
+                // failure exactly like the throttled arm above (merge
+                // without deleting the un-fetched tail or stamping
+                // freshness), so the queue scan below can draw on them
+                // and the next refill continues instead of restarting
+                // from an empty deck.
+                if !partial_entries.is_empty() {
+                    let mut conn = db.lock();
+                    sync_photo_deck_partial(&mut conn, &deck_key, &partial_entries)?;
+                }
                 if pending_network_outcome.is_none() {
                     pending_network_outcome = Some(RefillOutcome::Offline);
                 }
@@ -1004,6 +1014,20 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
         let mut all_ready = true;
         let mut hit_daily_limit = false;
         for cand in &candidates {
+            if !is_safe_photo_id(&cand.entry.id) {
+                // DB deck ids are revalidated before any file path is
+                // built from them (kept-candidate, free-copy and final
+                // paths in `download_and_cache_photo` and
+                // `candidate_has_free_copy` all interpolate the id): a
+                // tampered/legacy row carrying `../` would otherwise
+                // escape `photos_dir`. Skip this candidate only.
+                tracing::warn!(id = %cand.entry.id, "ignoring deck candidate with unsafe photo id");
+                pending_retry_cap = true;
+                skipped_ids.insert(cand.entry.id.clone());
+                all_ready = false;
+                progressed = true;
+                continue;
+            }
             if cand.already_on_disk {
                 // No download needed, but the cached row's album/featured metadata must
                 // still follow the freshly synced deck entry.
@@ -1287,7 +1311,12 @@ enum DeckFetch {
     /// larger than one limiter window still lands in the deck instead
     /// of being discarded on every attempt.
     RateLimited(Vec<DeckPhotoEntry>),
-    Offline,
+    /// Network failure mid-fetch, carrying the pages accumulated before
+    /// the failure for the same partial sync as `RateLimited` (without
+    /// it, a connection drop after some pages discarded those pages
+    /// wholesale — the next refill restarted from an empty deck even
+    /// though the fetched pages were already in hand).
+    Offline(Vec<DeckPhotoEntry>),
 }
 
 async fn fetch_deck_entries<T: PhotoTransport>(
@@ -1395,7 +1424,7 @@ async fn fetch_deck_entries<T: PhotoTransport>(
                 Err(e) if e.is_network() => {
                     tracing::warn!("photo API unreachable: {e}");
                     limiter.note_network_error();
-                    return Ok(DeckFetch::Offline);
+                    return Ok(DeckFetch::Offline(entries));
                 }
                 Err(e) => return Err(e),
             }
@@ -1644,6 +1673,19 @@ async fn download_and_cache_photo<T: PhotoTransport>(
                 let _ = tokio::fs::remove_file(&part_path).await;
                 tracing::warn!(id = %meta.id, "rejecting image download");
                 return Ok(DownloadStep::Rejected { stale_url: false });
+            }
+            // A local `.part` write failure (disk full, locked target, …)
+            // is a per-candidate local failure like the promotion/rename
+            // failures below — it must not abort the whole refill (and
+            // every later candidate) via `Err`.
+            Err(PhotoApiError::Io(e)) => {
+                let _ = tokio::fs::remove_file(&part_path).await;
+                tracing::warn!(
+                    id = %meta.id,
+                    err = %e,
+                    "could not write downloaded photo to temporary file; skipping candidate"
+                );
+                return Ok(DownloadStep::LocalFailure);
             }
             Err(e) => {
                 let _ = tokio::fs::remove_file(&part_path).await;
@@ -2087,10 +2129,16 @@ async fn refill_queue_limited<T: PhotoTransport>(
             DownloadStep::Cached { .. } => {}
             DownloadStep::RateLimited => return Ok(RefillOutcome::RateLimitedOrBackedOff),
             DownloadStep::Offline => return Ok(RefillOutcome::Offline),
-            DownloadStep::Rejected { .. } => {
+            DownloadStep::Rejected { stale_url } => {
                 // Record like the deck path so a twice-rejected photo is held back from
                 // later refills (both paths), and skip it for the rest of this refill.
-                let _ = note_rejection(app_data_dir, &meta.id);
+                // Like the deck arm: a first rejection on a stale (403/404)
+                // link invalidates the deck, whose entries carry the same
+                // dead signed URLs — discarding `stale_url` here left the
+                // deck serving them until its next refresh.
+                if note_rejection(app_data_dir, &meta.id) && stale_url {
+                    let _ = invalidate_photo_deck(&db.lock(), &filter.deck_key());
+                }
                 skipped_ids.insert(meta.id.clone());
                 api_rejections += 1;
                 continue;
@@ -3250,6 +3298,257 @@ mod tests {
             )
             .unwrap();
         assert!(tail_present, "un-fetched tail entry preserved");
+    }
+
+    #[tokio::test]
+    async fn deck_fetch_network_error_partial_syncs_accumulated_pages() {
+        let dir = TempDir::new();
+        let db = new_db();
+        let f = filter(&["nature"]);
+        let key = f.deck_key();
+        {
+            let mut conn = db.lock();
+            sync_photo_deck(
+                &mut conn,
+                &key,
+                &[DeckPhotoEntry {
+                    id: "tail".into(),
+                    album_slug: "nature".into(),
+                    album_url: "https://iantruongphotography.com/album/nature".into(),
+                    image_url: "https://photos-api.iantruongphotography.com/v1/images/tail".into(),
+                    width: Some(64),
+                    height: Some(48),
+                    bytes: 100,
+                    featured: false,
+                    fallback_used: false,
+                }],
+                100,
+            )
+            .unwrap();
+        }
+        let img = make_jpeg(64, 48);
+        let transport = FnTransport(move |url: &str, q: &[(&str, &str)]| {
+            if url == crate::API_PHOTOS_URL {
+                if q.iter().any(|(k, _)| *k == "cursor") {
+                    return Err(PhotoApiError::Transport("connection dropped".into()));
+                }
+                let items = vec![
+                    meta_json("d0", "nature", 64, 48, 100),
+                    meta_json("d1", "nature", 64, 48, 100),
+                ];
+                Ok(HttpResponse::json(
+                    200,
+                    &format!(
+                        r#"{{"items":[{}],"fallbackUsed":false,"nextCursor":"1"}}"#,
+                        items.join(",")
+                    ),
+                ))
+            } else {
+                Ok(HttpResponse {
+                    status: 200,
+                    body: img.clone(),
+                    retry_after: None,
+                })
+            }
+        });
+        let out = refill_queue_with_deck(
+            &transport,
+            &SlidingRateLimiter::new(),
+            &db,
+            &dir.0,
+            &f,
+            1 << 30,
+            &[],
+            usize::MAX,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out, RefillOutcome::Offline);
+        let conn = db.lock();
+        assert_eq!(
+            photo_deck_count(&conn, &key).unwrap(),
+            3,
+            "pages fetched before the network failure are partial-synced, tail kept"
+        );
+        assert_eq!(
+            photo_deck_refreshed_at(&conn, &key).unwrap(),
+            Some(100),
+            "network partial sync must not stamp the deck fresh"
+        );
+    }
+
+    #[tokio::test]
+    async fn random_path_403_invalidates_deck_on_first_rejection() {
+        let dir = TempDir::new();
+        let db = new_db();
+        let f = filter(&[]);
+        let key = f.deck_key();
+        {
+            let mut conn = db.lock();
+            sync_photo_deck(
+                &mut conn,
+                &key,
+                &[DeckPhotoEntry {
+                    id: "seed".into(),
+                    album_slug: "a".into(),
+                    album_url: "https://iantruongphotography.com/album/a".into(),
+                    image_url: "https://photos-api.iantruongphotography.com/v1/images/seed".into(),
+                    width: Some(64),
+                    height: Some(48),
+                    bytes: 100,
+                    featured: false,
+                    fallback_used: false,
+                }],
+                100,
+            )
+            .unwrap();
+        }
+        let n = Arc::new(AtomicUsize::new(0));
+        let n_ref = n.clone();
+        let transport = FnTransport(move |url: &str, _: &[(&str, &str)]| {
+            Ok(if url == API_RANDOM_URL {
+                let i = n_ref.fetch_add(1, Ordering::SeqCst);
+                HttpResponse::json(200, &meta_json(&format!("p{i}"), "a", 64, 48, 10))
+            } else {
+                HttpResponse::json(403, "")
+            })
+        });
+        let out = refill_queue(
+            &transport,
+            &SlidingRateLimiter::new(),
+            &db,
+            &dir.0,
+            &f,
+            1 << 30,
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(out, RefillOutcome::RetryCapReached { unused_count: 0 });
+        let conn = db.lock();
+        assert_eq!(
+            photo_deck_refreshed_at(&conn, &key).unwrap(),
+            None,
+            "first 403 on the random path invalidates the deck like the deck arm"
+        );
+        assert_eq!(
+            photo_deck_count(&conn, &key).unwrap(),
+            1,
+            "deck entries remain; only the freshness meta is invalidated"
+        );
+    }
+
+    #[tokio::test]
+    async fn deck_candidate_with_unsafe_id_is_skipped_before_path_build() {
+        let dir = TempDir::new();
+        let db = new_db();
+        let f = filter(&[]);
+        let key = f.deck_key();
+        let entry = |id: &str| DeckPhotoEntry {
+            id: id.into(),
+            album_slug: "a".into(),
+            album_url: "https://iantruongphotography.com/album/a".into(),
+            image_url: format!("https://photos-api.iantruongphotography.com/v1/images/{id}"),
+            width: Some(64),
+            height: Some(48),
+            bytes: 100,
+            featured: false,
+            fallback_used: false,
+        };
+        {
+            let mut conn = db.lock();
+            sync_photo_deck(
+                &mut conn,
+                &key,
+                &[entry("../../evil"), entry("good")],
+                now_ms(),
+            )
+            .unwrap();
+        }
+        let img = make_jpeg(64, 48);
+        let list_calls = Arc::new(AtomicUsize::new(0));
+        let lc = list_calls.clone();
+        let transport = FnTransport(move |url: &str, _: &[(&str, &str)]| {
+            if url == crate::API_PHOTOS_URL {
+                lc.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(HttpResponse {
+                status: 200,
+                body: img.clone(),
+                retry_after: None,
+            })
+        });
+        let out = refill_queue_with_deck(
+            &transport,
+            &SlidingRateLimiter::new(),
+            &db,
+            &dir.0,
+            &f,
+            1 << 30,
+            &[],
+            usize::MAX,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            list_calls.load(Ordering::SeqCst),
+            0,
+            "fresh deck: no list fetch"
+        );
+        assert!(
+            dir.0.join("wallpapers/photos/good.jpg").exists(),
+            "the valid candidate after the unsafe one is downloaded: {out:?}"
+        );
+        assert!(
+            !dir.0.join("evil.jpg").exists() && !dir.0.join("wallpapers/evil.jpg").exists(),
+            "unsafe id must never build a file path outside photos/"
+        );
+        assert_eq!(unused_count(&db, &f).unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn part_write_io_error_is_per_candidate_local_failure() {
+        let dir = TempDir::new();
+        let db = new_db();
+        let img = make_jpeg(64, 48);
+        let randoms = Arc::new(AtomicUsize::new(0));
+        let images = Arc::new(AtomicUsize::new(0));
+        let (r2, i2) = (randoms.clone(), images.clone());
+        let transport = FnTransport(move |url: &str, _: &[(&str, &str)]| {
+            if url == API_RANDOM_URL {
+                let n = r2.fetch_add(1, Ordering::SeqCst);
+                Ok(HttpResponse::json(
+                    200,
+                    &meta_json(&format!("p{n}"), "a", 64, 48, 100),
+                ))
+            } else if i2.fetch_add(1, Ordering::SeqCst) == 0 {
+                Err(PhotoApiError::Io(std::io::Error::other("disk full")))
+            } else {
+                Ok(HttpResponse {
+                    status: 200,
+                    body: img.clone(),
+                    retry_after: None,
+                })
+            }
+        });
+        let out = refill_queue(
+            &transport,
+            &SlidingRateLimiter::new(),
+            &db,
+            &dir.0,
+            &filter(&[]),
+            1 << 30,
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            out,
+            RefillOutcome::TargetReached { unused_count: 5 },
+            "one I/O failure skips only its candidate; later candidates fill the queue"
+        );
     }
 
     #[tokio::test]

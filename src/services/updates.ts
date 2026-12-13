@@ -20,6 +20,12 @@ let installing: Promise<void> | null = null;
 let installingUpdate: Update | null = null;
 /** Replaced updates whose close() is deferred until the install using them settles. */
 const deferredClose = new Set<Update>();
+/** Updates whose close() has actually been issued (immediate-replace or
+ *  install-finally): a later check resolving the SAME object again must not
+ *  resurrect it as the live pending update — its plugin resources are gone.
+ *  Identity-keyed and weak: membership only needs `has`/`add`, and a closed
+ *  object the plugin never re-offers is collectable. */
+const closedUpdates = new WeakSet<Update>();
 /**
  * Latched when macOS reports it could not restore the previous app after a
  * failed install. At that point the updater shutdown latch is already set,
@@ -34,8 +40,12 @@ const deferredClose = new Set<Update>();
  */
 let installBlockedAfterRestoreFailure = false;
 
-/** Release a plugin Update's resources; a missing/throwing close() must not break checking. */
+/** Release a plugin Update's resources; a missing/throwing close() must not break checking.
+ *  The object is recorded closed FIRST (before any close() re-entrancy), so a
+ *  check resolving it again afterwards is recognised as closed wherever the
+ *  close was issued from — immediate replace or install-finally alike. */
 function closeUpdate(u: Update): void {
+  try { closedUpdates.add(u); } catch { /* non-object test double: nothing to track */ }
   try {
     void u.close?.()?.catch(() => {});
   } catch {
@@ -96,7 +106,19 @@ export function checkForUpdate(): Promise<AvailableUpdate | null> {
   if (checking) return checking;
   const run = (async () => {
     const previous = pending;
-    pending = await checkWithDiagnosis();
+    const resolved = await checkWithDiagnosis();
+    // A check that was in flight while an install's `finally` (or an
+    // immediate replace) closed this very object must not resurrect it:
+    // skip the offer entirely — keep the previous pending update (or
+    // none), close nothing, and notify nobody (listeners already hold
+    // the kept pending state). The caller still receives that kept
+    // summary. (`resolved === previous` cannot normally be closed while
+    // still pending; if it somehow is, drop it rather than offering it.)
+    if (resolved && closedUpdates.has(resolved)) {
+      if (previous === resolved) pending = null;
+      return availableUpdate();
+    }
+    pending = resolved;
     // Release the replaced Update instead of leaking its plugin resources. While an
     // install is running against it, defer the close until that install settles.
     if (previous && previous !== pending) {

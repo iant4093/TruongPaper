@@ -2579,6 +2579,91 @@ globalThis.__WEColor = {
         try { __objDefineProperty(__ArrayFromWrapper34, 'length', { value: __origArrayFrom34.length }); } catch {}
         try { __objDefineProperty(__Arr, 'from', { value: __ArrayFromWrapper34, writable: true, configurable: true, enumerable: false }); } catch {}
     }
+    // Round-35 #2: Set.prototype set-algebra methods drive the
+    // `other` set-like in native code: a fake set-like claiming a
+    // huge `size` (and yielding that many items from keys()) looped
+    // in C with no interrupt poll. Each method is wrapped before
+    // the Set.prototype freeze: a non-Set receiver delegates so the
+    // native TypeError fires without touching `other`; a
+    // non-object `other` delegates likewise (native GetSetRecord
+    // TypeError). Otherwise the GetSetRecord reads happen exactly
+    // once HERE, in spec order (size converted once with ToNumber
+    // semantics — NaN becomes 0 as in GetSetRecord, BigInt throws
+    // TypeError, a throwing size read propagates — then has, then
+    // keys), an integer size over 1<<20 throws RangeError before
+    // any native iteration, and delegation runs on a plain
+    // surrogate record carrying the measured size and has/keys
+    // functions bound to the original `other`, so a flipping
+    // size/has/keys getter cannot feed native a second, unmeasured
+    // record. The surrogate's keys() iterator is counted the same
+    // way as round-34 iterable construction: actually-consumed
+    // items over the cap close the underlying iterator and throw
+    // RangeError, so a small claimed size cannot hide a huge
+    // keys() stream either. Residual: has()/keys() callbacks that
+    // themselves read flipping properties off `other` re-read them
+    // as ordinary JS (pollable) code.
+    const MAX_SETLIKE_SIZE35 = 1 << 20;
+    const __SetSizeGet35 = (() => { try { const d = __objGetOwnPropertyDescriptor(__Set.prototype, 'size'); return d ? d.get : undefined; } catch { return undefined; } })();
+    const __countedSetKeys35 = (iterator) => {
+        if (iterator === null || (typeof iterator !== 'object' && typeof iterator !== 'function')) throw new TypeError('Iterator is not an object');
+        let count35 = 0;
+        return {
+            next() {
+                const nextFn = iterator.next;
+                if (typeof nextFn !== 'function') throw new TypeError('Iterator next is not a function');
+                const res = __callVia(nextFn, iterator, []);
+                if (res === null || (typeof res !== 'object' && typeof res !== 'function')) throw new TypeError('Iterator result is not an object');
+                if (res.done) return res;
+                count35++;
+                if (count35 > MAX_SETLIKE_SIZE35) {
+                    try { const ret = iterator.return; if (typeof ret === 'function') __callVia(ret, iterator, []); } catch {}
+                    throw new RangeError('Set-like iteration too large');
+                }
+                return res;
+            },
+            'return'(...a) { const ret = iterator.return; if (typeof ret === 'function') return __callVia(ret, iterator, a); return { done: true, value: undefined }; },
+            'throw'(...a) { const th = iterator.throw; if (typeof th === 'function') return __callVia(th, iterator, a); throw new TypeError('Iterator throw is not a function'); },
+        };
+    };
+    const __wrapSetMethod35 = (orig) => {
+        const wrapped = function (other) {
+            const self = this;
+            if (__SetSizeGet35) {
+                try { __callVia(__SetSizeGet35, self, []); } catch { return __callVia(orig, self, [other]); }
+            } else {
+                return __callVia(orig, self, [other]);
+            }
+            if (other === null || other === undefined || (typeof other !== 'object' && typeof other !== 'function')) return __callVia(orig, self, [other]);
+            const rawSize = other.size;
+            if (typeof rawSize === 'bigint') throw new TypeError('Cannot convert a BigInt value to a number');
+            let numSize = __NumberFn(rawSize);
+            if (numSize !== numSize) numSize = 0;
+            let intSize;
+            if (numSize === Infinity || numSize === -Infinity) intSize = numSize;
+            else intSize = numSize < 0 ? __MathCeil(numSize) : __MathFloor(numSize);
+            if (intSize > MAX_SETLIKE_SIZE35) throw new RangeError('Set-like size too large');
+            const hasFn = other.has;
+            if (typeof hasFn !== 'function') throw new TypeError('Set-like has is not callable');
+            const keysFn = other.keys;
+            if (typeof keysFn !== 'function') throw new TypeError('Set-like keys is not callable');
+            const surrogate = {
+                size: intSize,
+                has: function (...a) { return __callVia(hasFn, other, a); },
+                keys: function (...a) { return __countedSetKeys35(__callVia(keysFn, other, a)); },
+            };
+            return __callVia(orig, self, [surrogate]);
+        };
+        try { __objDefineProperty(wrapped, 'name', { value: orig.name }); } catch {}
+        try { __objDefineProperty(wrapped, 'length', { value: orig.length }); } catch {}
+        return wrapped;
+    };
+    for (const __setMethodName35 of ['union', 'intersection', 'difference', 'symmetricDifference', 'isDisjointFrom', 'isSupersetOf', 'isSubsetOf']) {
+        try {
+            const __setOrigMethod35 = __Set.prototype[__setMethodName35];
+            if (typeof __setOrigMethod35 !== 'function') continue;
+            __objDefineProperty(__Set.prototype, __setMethodName35, { value: __wrapSetMethod35(__setOrigMethod35), writable: true, configurable: true, enumerable: false });
+        } catch {}
+    }
     // Round-34 #3: String.prototype.match/search/matchAll with a
     // STRING (or string-convertible, @@dispatch-less) pattern fall
     // back to creating a RegExp through the INTRINSIC constructor —
@@ -2596,14 +2681,33 @@ globalThis.__WEColor = {
     // measured primitive pattern and subject — compiles anything
     // (the catastrophic check then applies exactly once, inside the
     // @@match/@@search/@@matchAll execution guard on the created
-    // RegExp, as for a RegExp argument). `replace`/`split` need no
-    // such wrap: their
-    // string-pattern paths are literal substring searches (spec
-    // StringReplace/SplitMatch) that never compile a RegExp, and
-    // their RegExp paths already dispatch through the guarded
-    // @@replace/@@split wrappers above.
+    // RegExp, as for a RegExp argument). `replace`/`split` string
+    // patterns never compile a RegExp and their RegExp paths dispatch
+    // through the guarded @@replace/@@split wrappers above, but
+    // round-35 #1 below still caps their literal substring searches
+    // (and indexOf/lastIndexOf/includes).
     {
         const __symMatch34 = Symbol.match, __symSearch34 = Symbol.search, __symMatchAll34 = Symbol.matchAll;
+        const __symReplace35 = Symbol.replace, __symSplit35 = Symbol.split;
+        const __symToPrimitive35 = Symbol.toPrimitive;
+        // Round-35 #6: String.prototype.matchAll passes
+        // SpeciesConstructor(pattern, %RegExp%) as the second argument
+        // to a custom @@matchAll (and the ToString subject as the
+        // first, unlike match/search). Compute that constructor with
+        // single reads of `constructor`/`@@species` here and pass the
+        // captured value; the wrapped RegExp is the sandbox-presented
+        // %RegExp% fallback (genuine RegExps reach it through their
+        // repointed constructor + species getter in any case). The
+        // constructor check is a typeof approximation of the spec
+        // IsConstructor test (async/generator callables carrying a
+        // custom @@species are the residual).
+        const __speciesCtorForMatchAll35 = (pattern) => {
+            const C = pattern.constructor;
+            if (C === undefined || typeof C !== 'function') return __RegExpWrapper;
+            const S = C[Symbol.species];
+            if (S !== undefined && S !== null) return S;
+            return __RegExpWrapper;
+        };
         const __wrapStringPattern34 = (orig, sym) => {
             const wrapped = function (pattern) {
                 'use strict';
@@ -2613,6 +2717,10 @@ globalThis.__WEColor = {
                     const matcher = pattern[sym];
                     if (matcher !== undefined && matcher !== null) {
                         if (typeof matcher !== 'function') throw new TypeError('String pattern dispatcher is not callable');
+                        if (sym === __symMatchAll34) {
+                            const subjStr = typeof self === 'string' ? self : __reToStringOnce(self);
+                            return __callVia(matcher, pattern, [subjStr, __speciesCtorForMatchAll35(pattern)]);
+                        }
                         return __callVia(matcher, pattern, [self]);
                     }
                 }
@@ -2638,6 +2746,173 @@ globalThis.__WEColor = {
         if (typeof __origStrMatchAll34 === 'function') {
             try { __objDefineProperty(String.prototype, 'matchAll', { value: __wrapStringPattern34(__origStrMatchAll34, __symMatchAll34), writable: true, configurable: true, enumerable: false }); } catch {}
         }
+        // Round-35 #1: replace/split/indexOf/lastIndexOf/includes
+        // (and replaceAll) literal string-pattern paths are naive C
+        // substring searches: a multi-MB subject times a multi-MB
+        // search string is ~1e14 steps with no interrupt poll in
+        // native code. Both conversions happen exactly once here
+        // (spec string-hint ToString via __reToStringOnce, symbols
+        // included) and both lengths are capped at the existing
+        // RegExp subject cap before delegating the measured
+        // primitives to the intrinsic, so native never re-converts
+        // and flipping getters cannot feed it a second, unmeasured
+        // string. Position/replacement arguments are passed through
+        // unconverted (native converts them once, after the string
+        // conversions, in spec order; split's limit is converted
+        // once before the separator, its spec position, below).
+        // @@replace/@@split
+        // dispatch is read once and called directly with the
+        // original receiver (genuine RegExp arguments land in the
+        // guarded @@ wrappers above); replaceAll first performs the
+        // spec IsRegExp/global-flag check (single @@match and flags
+        // reads) so its dispatch cannot bypass the non-global
+        // TypeError. includes performs the spec IsRegExp check with
+        // a single @@match read (genuine RegExps whose @@match is
+        // undefined are still caught via the captured proto source
+        // getter) before converting the search string.
+        const __MAX_STR_SEARCH35 = MAX_REGEXP_INPUT_CHARS;
+        const __strSearchSubject35 = (self) => {
+            if (self === null || self === undefined) throw new TypeError('String method called on null or undefined');
+            const subject = typeof self === 'string' ? self : __reToStringOnce(self);
+            if (subject.length > __MAX_STR_SEARCH35) throw new RangeError('String input too large');
+            return subject;
+        };
+        const __strSearchPattern35 = (pat) => {
+            const p = typeof pat === 'string' ? pat : __reToStringOnce(pat);
+            if (p.length > __MAX_STR_SEARCH35) throw new RangeError('String pattern too large');
+            return p;
+        };
+        const __strIsRegExp35 = (v) => {
+            const m = v[__symMatch34];
+            if (m !== undefined) return !!m;
+            if (__reSourceGet) {
+                try { return typeof __callVia(__reSourceGet, v, []) === 'string'; } catch {}
+            }
+            return false;
+        };
+        const __wrapStrSearch35 = (orig) => {
+            const wrapped = function (searchString, position) {
+                'use strict';
+                const subject = __strSearchSubject35(this);
+                const pat = __strSearchPattern35(searchString);
+                return __callVia(orig, subject, [pat, position]);
+            };
+            try { __objDefineProperty(wrapped, 'name', { value: orig.name }); } catch {}
+            try { __objDefineProperty(wrapped, 'length', { value: orig.length }); } catch {}
+            return wrapped;
+        };
+        const __wrapStrIncludes35 = (orig) => {
+            const wrapped = function (searchString, position) {
+                'use strict';
+                const subject = __strSearchSubject35(this);
+                if (searchString !== null && searchString !== undefined && (typeof searchString === 'object' || typeof searchString === 'function')) {
+                    if (__strIsRegExp35(searchString)) throw new TypeError('regexp not supported');
+                }
+                const pat = __strSearchPattern35(searchString);
+                return __callVia(orig, subject, [pat, position]);
+            };
+            try { __objDefineProperty(wrapped, 'name', { value: orig.name }); } catch {}
+            try { __objDefineProperty(wrapped, 'length', { value: orig.length }); } catch {}
+            return wrapped;
+        };
+        const __wrapStrReplace35 = (orig, isAll) => {
+            const wrapped = function (searchValue, replaceValue) {
+                'use strict';
+                const self = this;
+                if (self === null || self === undefined) throw new TypeError('String method called on null or undefined');
+                if (searchValue !== null && searchValue !== undefined && (typeof searchValue === 'object' || typeof searchValue === 'function')) {
+                    if (isAll && __strIsRegExp35(searchValue)) {
+                        const flagsRaw = searchValue.flags;
+                        if (flagsRaw === null || flagsRaw === undefined) throw new TypeError('String.prototype.replaceAll called with a non-global RegExp argument');
+                        const flagsStr = typeof flagsRaw === 'string' ? flagsRaw : __reToStringOnce(flagsRaw);
+                        let hasGlobal = false;
+                        for (let fi = 0; fi < flagsStr.length; fi++) { if (flagsStr[fi] === 'g') { hasGlobal = true; break; } }
+                        if (!hasGlobal) throw new TypeError('String.prototype.replaceAll called with a non-global RegExp argument');
+                    }
+                    const matcher = searchValue[__symReplace35];
+                    if (matcher !== undefined && matcher !== null) {
+                        if (typeof matcher !== 'function') throw new TypeError('String pattern dispatcher is not callable');
+                        return __callVia(matcher, searchValue, [self, replaceValue]);
+                    }
+                }
+                const subject = __strSearchSubject35(self);
+                const pat = __strSearchPattern35(searchValue);
+                return __callVia(orig, subject, [pat, replaceValue]);
+            };
+            try { __objDefineProperty(wrapped, 'name', { value: orig.name }); } catch {}
+            try { __objDefineProperty(wrapped, 'length', { value: orig.length }); } catch {}
+            return wrapped;
+        };
+        // Spec split order is subject, then limit
+        // (ToIntegerOrInfinity), then the separator string: convert
+        // the limit once here (number-hint ToPrimitive, BigInt
+        // primaries rejected as ToNumber would) and hand the
+        // primitive to the delegation, so neither conversion runs
+        // twice or out of order. An undefined limit passes through
+        // for the native default.
+        const __splitLimit35 = (limit) => {
+            if (limit === undefined) return undefined;
+            if (typeof limit === 'bigint') throw new TypeError('Cannot convert a BigInt value to a number');
+            let prim = limit;
+            if (limit !== null && (typeof limit === 'object' || typeof limit === 'function')) {
+                const exotic = limit[__symToPrimitive35];
+                if (exotic !== undefined && exotic !== null) {
+                    if (typeof exotic !== 'function') throw new TypeError('Cannot convert object to primitive value');
+                    prim = __callVia(exotic, limit, ['number']);
+                    if (prim !== null && (typeof prim === 'object' || typeof prim === 'function')) throw new TypeError('Cannot convert object to primitive value');
+                } else {
+                    let found = false;
+                    for (const m of ['valueOf', 'toString']) {
+                        const fn = limit[m];
+                        if (typeof fn !== 'function') continue;
+                        const r = __callVia(fn, limit, []);
+                        if (r === null || (typeof r !== 'object' && typeof r !== 'function')) { prim = r; found = true; break; }
+                    }
+                    if (!found) throw new TypeError('Cannot convert object to primitive value');
+                }
+            }
+            if (typeof prim === 'bigint') throw new TypeError('Cannot convert a BigInt value to a number');
+            const num = __NumberFn(prim);
+            if (num !== num) return 0;
+            if (num === Infinity || num === -Infinity) return num;
+            return num < 0 ? __MathCeil(num) : __MathFloor(num);
+        };
+        const __wrapStrSplit35 = (orig) => {
+            const wrapped = function (separator, limit) {
+                'use strict';
+                const self = this;
+                if (self === null || self === undefined) throw new TypeError('String method called on null or undefined');
+                if (separator !== null && separator !== undefined && (typeof separator === 'object' || typeof separator === 'function')) {
+                    const matcher = separator[__symSplit35];
+                    if (matcher !== undefined && matcher !== null) {
+                        if (typeof matcher !== 'function') throw new TypeError('String pattern dispatcher is not callable');
+                        return __callVia(matcher, separator, [self, limit]);
+                    }
+                }
+                const subject = __strSearchSubject35(self);
+                const lim = __splitLimit35(limit);
+                const pat = separator === undefined ? undefined : __strSearchPattern35(separator);
+                return __callVia(orig, subject, [pat, lim]);
+            };
+            try { __objDefineProperty(wrapped, 'name', { value: orig.name }); } catch {}
+            try { __objDefineProperty(wrapped, 'length', { value: orig.length }); } catch {}
+            return wrapped;
+        };
+        const __installStrMethod35 = (name, wrapped) => {
+            try { __objDefineProperty(String.prototype, name, { value: wrapped, writable: true, configurable: true, enumerable: false }); } catch {}
+        };
+        const __origStrReplace35 = String.prototype.replace;
+        if (typeof __origStrReplace35 === 'function') __installStrMethod35('replace', __wrapStrReplace35(__origStrReplace35, false));
+        const __origStrReplaceAll35 = String.prototype.replaceAll;
+        if (typeof __origStrReplaceAll35 === 'function') __installStrMethod35('replaceAll', __wrapStrReplace35(__origStrReplaceAll35, true));
+        const __origStrSplit35 = String.prototype.split;
+        if (typeof __origStrSplit35 === 'function') __installStrMethod35('split', __wrapStrSplit35(__origStrSplit35));
+        const __origStrIndexOf35 = String.prototype.indexOf;
+        if (typeof __origStrIndexOf35 === 'function') __installStrMethod35('indexOf', __wrapStrSearch35(__origStrIndexOf35));
+        const __origStrLastIndexOf35 = String.prototype.lastIndexOf;
+        if (typeof __origStrLastIndexOf35 === 'function') __installStrMethod35('lastIndexOf', __wrapStrSearch35(__origStrLastIndexOf35));
+        const __origStrIncludes35 = String.prototype.includes;
+        if (typeof __origStrIncludes35 === 'function') __installStrMethod35('includes', __wrapStrIncludes35(__origStrIncludes35));
     }
     // Round-34 #4: capped eval/Function. Both bindings were merely
     // LOCKED by the runtime lockdown: generated source had no size
@@ -2645,14 +2920,15 @@ globalThis.__WEColor = {
     // paid quadratic native compile the interrupt handler cannot
     // poll. Both are now wrapped BEFORE the lockdown locks them:
     // every string source is capped at 256 KiB total and scanned for
-    // let/const/var declaration keywords (quoted strings, template
+    // let/const/var declarators (quoted strings, template
     // text, comments and regex literals are skipped by the scanner;
     // a declaration keyword must be followed by a declaration
     // separator and not preceded by `.`, so property names do not
     // count — an admitted heuristic, since no JS hook parses without
     // compiling), rejecting past MAX_GENERATED_DECL_KEYWORDS34
-    // cumulative declarations with RangeError before any native
-    // compile. eval passes non-string arguments through untouched
+    // cumulative declarators (round-35 #5: depth-0 commas and
+    // destructuring elements count, not just keywords) with
+    // RangeError before any native compile. eval passes non-string arguments through untouched
     // (native eval returns them unchanged) and delegates measured
     // primitive strings to the captured intrinsic — necessarily
     // INDIRECT (global-scope) eval: a JS wrapper function can never
@@ -2678,6 +2954,86 @@ globalThis.__WEColor = {
         const tplBrace = [];
         const isIdStart = (cc) => (cc >= 65 && cc <= 90) || (cc >= 97 && cc <= 122) || cc === 95 || cc === 36 || cc > 127;
         const isIdChar = (cc) => isIdStart(cc) || (cc >= 48 && cc <= 57);
+        // Round-35 #5: count declarators, not declaration keywords:
+        // `let a0,a1,...` is one keyword but thousands of bindings
+        // for the native compiler (which no JS hook can interrupt).
+        // A per-declaration frame stack tracks binding slots: the
+        // keyword and each depth-0 comma in the declaration list
+        // count one declarator, frames opened in binding position
+        // are destructuring patterns whose top-level commas count
+        // further bindings (nested patterns count their first
+        // element on open), and brackets in initializer position
+        // are expression frames whose commas never count. Frames
+        // end at their semicolon, at an enclosing closer, or by
+        // newline ASI between complete declarators; a declaration
+        // nested in an initializer block/function body pushes its
+        // own frame. This stays the admitted scanner heuristic
+        // (strings/templates/comments/regex skipped as before),
+        // just with declarator accounting instead of keyword
+        // accounting, still capped at the same total.
+        const __declStack35 = [];
+        const __bumpDecl35 = () => { count++; if (count > MAX_GENERATED_DECL_KEYWORDS34) throw new RangeError('Generated code too large'); };
+        const __declTopFrame35 = (ctx) => (ctx.brackets.length ? ctx.brackets[ctx.brackets.length - 1] : null);
+        const __declOpen35 = (opener) => {
+            if (!__declStack35.length) return;
+            const ctx = __declStack35[__declStack35.length - 1];
+            const parent = __declTopFrame35(ctx);
+            let kind = 'expr';
+            if (opener === '[' || opener === '{') {
+                if (!parent) {
+                    if (ctx.mode === 'binding') kind = 'patternTop';
+                } else if ((parent.kind === 'pattern' || parent.kind === 'patternTop') && parent.mode === 'binding' && (parent.opener === '[' || parent.afterColon)) {
+                    kind = 'pattern';
+                    __bumpDecl35();
+                }
+            }
+            ctx.brackets.push({ opener, kind, mode: kind === 'expr' ? 'initializer' : 'binding', afterColon: false });
+        };
+        const __declClose35 = (closer) => {
+            const opener = closer === '}' ? '{' : closer === ']' ? '[' : '(';
+            while (__declStack35.length) {
+                const ctx = __declStack35[__declStack35.length - 1];
+                if (!ctx.brackets.length) { __declStack35.pop(); continue; }
+                const fr = ctx.brackets[ctx.brackets.length - 1];
+                if (fr.opener !== opener) return;
+                ctx.brackets.pop();
+                if (fr.kind === 'pattern' || fr.kind === 'patternTop') {
+                    const pm = __declTopFrame35(ctx) || ctx;
+                    pm.mode = 'afterBinding';
+                    pm.afterColon = false;
+                }
+                return;
+            }
+        };
+        const __declComma35 = () => {
+            if (!__declStack35.length) return;
+            const ctx = __declStack35[__declStack35.length - 1];
+            const fr = __declTopFrame35(ctx);
+            if (!fr) {
+                __bumpDecl35();
+                ctx.mode = 'binding';
+                ctx.afterColon = false;
+            } else if (fr.kind === 'pattern' || fr.kind === 'patternTop') {
+                __bumpDecl35();
+                fr.mode = 'binding';
+                fr.afterColon = false;
+            }
+        };
+        const __declEquals35 = () => {
+            if (!__declStack35.length) return;
+            const ctx = __declStack35[__declStack35.length - 1];
+            const fm = __declTopFrame35(ctx) || ctx;
+            if (fm.mode === 'binding' || fm.mode === 'afterBinding') { fm.mode = 'initializer'; fm.afterColon = false; }
+        };
+        const __declColon35 = () => {
+            if (!__declStack35.length) return;
+            const ctx = __declStack35[__declStack35.length - 1];
+            const fr = __declTopFrame35(ctx);
+            if (fr && (fr.kind === 'pattern' || fr.kind === 'patternTop') && fr.opener === '{' && fr.mode !== 'initializer') {
+                fr.mode = 'binding';
+                fr.afterColon = true;
+            }
+        };
         while (i < n) {
             const ch = src[i];
             const cc = src.charCodeAt(i);
@@ -2712,10 +3068,11 @@ globalThis.__WEColor = {
             if (ch === '\'') { mode = 'single'; i++; continue; }
             if (ch === '"') { mode = 'double'; i++; continue; }
             if (ch === '`') { mode = 'template'; i++; continue; }
-            if (ch === '{') { if (tplBrace.length) tplBrace[tplBrace.length - 1]++; prevSig = '{'; regexAllowed = true; i++; continue; }
+            if (ch === '{') { if (tplBrace.length) tplBrace[tplBrace.length - 1]++; __declOpen35('{'); prevSig = '{'; regexAllowed = true; i++; continue; }
             if (ch === '}') {
                 if (tplBrace.length && tplBrace[tplBrace.length - 1] === 0) { tplBrace.pop(); mode = 'template'; i++; continue; }
                 if (tplBrace.length) tplBrace[tplBrace.length - 1]--;
+                __declClose35('}');
                 prevSig = '}'; regexAllowed = false; i++; continue;
             }
             if (isIdStart(cc)) {
@@ -2723,10 +3080,24 @@ globalThis.__WEColor = {
                 while (j < n && isIdChar(src.charCodeAt(j))) j++;
                 const word = src.slice(i, j);
                 const after = j < n ? src[j] : '';
-                if ((word === 'let' || word === 'const' || word === 'var') && prevSig !== '.'
-                    && (after === '' || after === '{' || after === '[' || after === ' ' || after === '\n' || after === '\r' || after === '\t' || after === '\v' || after === '\f')) {
-                    count++;
-                    if (count > MAX_GENERATED_DECL_KEYWORDS34) throw new RangeError('Generated code too large');
+                const isDeclKw35 = word === 'let' || word === 'const' || word === 'var';
+                let bindingSlot35 = false;
+                if (__declStack35.length) {
+                    const ctx0 = __declStack35[__declStack35.length - 1];
+                    const fm0 = __declTopFrame35(ctx0) || ctx0;
+                    if (fm0.mode === 'binding') bindingSlot35 = true;
+                }
+                if (isDeclKw35 && prevSig !== '.'
+                    && (after === '' || after === '{' || after === '[' || after === ' ' || after === '\n' || after === '\r' || after === '\t' || after === '\v' || after === '\f')
+                    && !bindingSlot35) {
+                    while (__declStack35.length && !__declStack35[__declStack35.length - 1].brackets.length) __declStack35.pop();
+                    __declStack35.push({ brackets: [], mode: 'binding', afterColon: false });
+                    __bumpDecl35();
+                } else if (bindingSlot35 && __declStack35.length) {
+                    const ctx1 = __declStack35[__declStack35.length - 1];
+                    const fm1 = __declTopFrame35(ctx1) || ctx1;
+                    fm1.mode = 'afterBinding';
+                    fm1.afterColon = false;
                 }
                 if (word === 'return' || word === 'typeof' || word === 'new' || word === 'delete' || word === 'void' || word === 'in' || word === 'instanceof' || word === 'case' || word === 'await' || word === 'yield' || word === 'else' || word === 'do' || word === 'let' || word === 'const' || word === 'var') regexAllowed = true;
                 else regexAllowed = false;
@@ -2738,9 +3109,45 @@ globalThis.__WEColor = {
                 while (j < n && (isIdChar(src.charCodeAt(j)) || src[j] === '.')) j++;
                 prevSig = '0'; regexAllowed = false; i = j; continue;
             }
-            if (ch === ' ' || ch === '\n' || ch === '\r' || ch === '\t' || ch === '\v' || ch === '\f') { i++; continue; }
-            if (ch === ')' || ch === ']') regexAllowed = false;
-            else regexAllowed = true;
+            if (ch === ' ' || ch === '\n' || ch === '\r' || ch === '\t' || ch === '\v' || ch === '\f') {
+                if (ch === '\n' && __declStack35.length) {
+                    const ctxN = __declStack35[__declStack35.length - 1];
+                    if (!ctxN.brackets.length && (ctxN.mode === 'afterBinding' || ctxN.mode === 'initializer')) {
+                        const lastCh = prevSig ? prevSig[prevSig.length - 1] : '';
+                        const complete35 = !!lastCh && (isIdChar(lastCh.charCodeAt(0)) || lastCh === ')' || lastCh === ']' || lastCh === '}' || lastCh === '\'' || lastCh === '"' || lastCh === '`');
+                        if (complete35) {
+                            let j2 = i + 1;
+                            while (j2 < n && (src[j2] === ' ' || src[j2] === '\t' || src[j2] === '\r' || src[j2] === '\n' || src[j2] === '\v' || src[j2] === '\f')) j2++;
+                            if (j2 < n) {
+                                const nc = src[j2];
+                                let nextWord35 = '';
+                                if (isIdStart(src.charCodeAt(j2))) {
+                                    let k2 = j2 + 1;
+                                    while (k2 < n && isIdChar(src.charCodeAt(k2))) k2++;
+                                    nextWord35 = src.slice(j2, k2);
+                                }
+                                const cont35 = nc === '.' || nc === ',' || nc === '=' || nc === '?' || nc === ':' || nc === '+' || nc === '-' || nc === '*' || nc === '/' || nc === '%' || nc === '<' || nc === '>' || nc === '&' || nc === '|' || nc === '^' || nc === '!' || nc === '~' || nc === '(' || nc === '[' || nc === '`';
+                                if (!cont35 && nextWord35 !== 'in' && nextWord35 !== 'instanceof') __declStack35.pop();
+                            }
+                        }
+                    }
+                }
+                i++; continue;
+            }
+            if (ch === '[') { __declOpen35('['); prevSig = ch; regexAllowed = true; i++; continue; }
+            if (ch === '(') { __declOpen35('('); prevSig = ch; regexAllowed = true; i++; continue; }
+            if (ch === ')' || ch === ']') { __declClose35(ch); prevSig = ch; regexAllowed = false; i++; continue; }
+            if (ch === ',') { __declComma35(); prevSig = ch; regexAllowed = true; i++; continue; }
+            if (ch === ';') {
+                if (__declStack35.length && !__declStack35[__declStack35.length - 1].brackets.length) __declStack35.pop();
+                prevSig = ch; regexAllowed = true; i++; continue;
+            }
+            if (ch === '=') {
+                if (src[i + 1] !== '=' && src[i + 1] !== '>') __declEquals35();
+                prevSig = ch; regexAllowed = true; i++; continue;
+            }
+            if (ch === ':') { __declColon35(); prevSig = ch; regexAllowed = true; i++; continue; }
+            regexAllowed = true;
             prevSig = ch; i++;
         }
         return count;
@@ -2757,9 +3164,27 @@ globalThis.__WEColor = {
         try { __objDefineProperty(__evalWrapper34, 'length', { value: 1 }); } catch {}
         try { __objDefineProperty(globalThis, 'eval', { value: __evalWrapper34, writable: true, configurable: true, enumerable: false }); } catch {}
     }
-    const __origFunctionCtor34 = globalThis.Function;
-    if (typeof __origFunctionCtor34 === 'function') {
-        const __FunctionWrapper34 = function (...args) {
+    // Round-35 #3: %AsyncFunction%/%GeneratorFunction%/
+    // %AsyncGeneratorFunction% are reachable from any async/
+    // generator function's `.constructor` (and each shared
+    // prototype's constructor slot), but only the global Function
+    // binding was wrapped above, so generated async/generator code
+    // compiled uncapped. All four constructors now share one
+    // wrapper factory: same single-conversion source measurement,
+    // summed-length and declarator caps, Reflect.construct
+    // delegation with the caller's new.target (subclass super()
+    // included), shared prototype with its constructor slot
+    // repointed at the wrapper, and copied statics. The three
+    // intrinsics have no global binding, so their wrappers are
+    // frozen here (the global Function wrapper is frozen by the
+    // runtime lockdown as before, along with the async-function
+    // prototype added there); scripts then only ever reach the
+    // capped wrappers through `.constructor`.
+    const __origAsyncFunctionCtor35 = (() => { try { return (async function () {}).constructor; } catch { return undefined; } })();
+    const __origGeneratorFunctionCtor35 = (() => { try { return (function* () {}).constructor; } catch { return undefined; } })();
+    const __origAsyncGeneratorFunctionCtor35 = (() => { try { return (async function* () {}).constructor; } catch { return undefined; } })();
+    const __wrapFunctionCtor35 = (origCtor) => {
+        const wrapper = function (...args) {
             const measured = [];
             let total = 0;
             for (let a = 0; a < args.length; a++) {
@@ -2770,21 +3195,36 @@ globalThis.__WEColor = {
             }
             let decls = 0;
             for (const s of measured) decls = __countGeneratedDeclKeywords34(s, decls);
-            const nt = new.target !== undefined ? new.target : __FunctionWrapper34;
-            return __reflectConstruct(__origFunctionCtor34, measured, nt);
+            const nt = new.target !== undefined ? new.target : wrapper;
+            return __reflectConstruct(origCtor, measured, nt);
         };
-        try { __objDefineProperty(__FunctionWrapper34, 'name', { value: 'Function' }); } catch {}
-        try { __objDefineProperty(__FunctionWrapper34, 'length', { value: __origFunctionCtor34.length }); } catch {}
-        try { __objDefineProperty(__FunctionWrapper34, 'prototype', { value: __origFunctionCtor34.prototype, writable: false, configurable: false, enumerable: false }); } catch {}
+        try { __objDefineProperty(wrapper, 'name', { value: origCtor.name }); } catch {}
+        try { __objDefineProperty(wrapper, 'length', { value: origCtor.length }); } catch {}
+        try { __objDefineProperty(wrapper, 'prototype', { value: origCtor.prototype, writable: false, configurable: false, enumerable: false }); } catch {}
         try {
-            for (const k of [...__objGetOwnPropertyNames(__origFunctionCtor34), ...__objGetOwnPropertySymbols(__origFunctionCtor34)]) {
+            for (const k of [...__objGetOwnPropertyNames(origCtor), ...__objGetOwnPropertySymbols(origCtor)]) {
                 if (k === 'prototype' || k === 'name' || k === 'length') continue;
-                const d = __objGetOwnPropertyDescriptor(__origFunctionCtor34, k);
-                if (d) { try { __objDefineProperty(__FunctionWrapper34, k, d); } catch {} }
+                const d = __objGetOwnPropertyDescriptor(origCtor, k);
+                if (d) { try { __objDefineProperty(wrapper, k, d); } catch {} }
             }
         } catch {}
-        try { __objDefineProperty(__origFunctionCtor34.prototype, 'constructor', { value: __FunctionWrapper34, writable: true, configurable: true, enumerable: false }); } catch {}
+        try {
+            const proto35 = origCtor.prototype;
+            if (proto35 !== null && (typeof proto35 === 'object' || typeof proto35 === 'function')) {
+                __objDefineProperty(proto35, 'constructor', { value: wrapper, writable: true, configurable: true, enumerable: false });
+            }
+        } catch {}
+        return wrapper;
+    };
+    const __origFunctionCtor34 = globalThis.Function;
+    if (typeof __origFunctionCtor34 === 'function') {
+        const __FunctionWrapper34 = __wrapFunctionCtor35(__origFunctionCtor34);
         try { __objDefineProperty(globalThis, 'Function', { value: __FunctionWrapper34, writable: true, configurable: true, enumerable: false }); } catch {}
+    }
+    for (const __subCtor35 of [__origAsyncFunctionCtor35, __origGeneratorFunctionCtor35, __origAsyncGeneratorFunctionCtor35]) {
+        if (typeof __subCtor35 !== 'function') continue;
+        const __subWrapper35 = __wrapFunctionCtor35(__subCtor35);
+        try { __objFreeze(__subWrapper35); } catch {}
     }
     // Descriptor-safe `engine.runtime` read: a script-replaced `engine` object
     // (getter/Proxy/accessor-scripted runtime) must not run getters or `valueOf`
@@ -6586,6 +7026,18 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
     const __arrayIsView = g.ArrayBuffer && typeof g.ArrayBuffer.isView === 'function' ? g.ArrayBuffer.isView : undefined;
     const __ProxyCtorCap = g.Proxy;
     const __ReflectGetCap = g.Reflect && typeof g.Reflect.get === 'function' ? g.Reflect.get : undefined;
+    const __MathFloorCap35 = g.Math ? g.Math.floor : undefined;
+    const __MathCeilCap35 = g.Math ? g.Math.ceil : undefined;
+    const __objSetPrototypeOfCap35 = g.Object ? g.Object.setPrototypeOf : undefined;
+    const __ObjectCtorCap35 = g.Object;
+    const __arrayNestedCheckedLen35 = (arr) => {
+        const raw35 = arr.length;
+        if (typeof raw35 === 'bigint') throw new TypeError('Cannot convert a BigInt value to a number');
+        const n35 = __NumberFn(raw35);
+        if (!(n35 > 0)) return 0;
+        if (n35 === Infinity) return Infinity;
+        return __MathFloorCap35(n35);
+    };
     const __arrayCheckedLen = (self) => {
         const raw = self.length;
         if (typeof raw === 'bigint') return -1; // native ToLength throws TypeError before looping
@@ -6606,6 +7058,11 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         return undefined;
     };
     const __wrapArrayMethod = (orig, methodName) => {
+        // Captured now (the install loop wraps flatMap before flat,
+        // so this is still the intrinsic flat): the flatMap
+        // prescan below maps through the callback exactly once and
+        // then delegates the single flatten level to it.
+        const __origFlatForFlatMap35 = (() => { try { const d = __objGetOwnPropertyDescriptor(__arrayProto, 'flat'); return d ? d.value : undefined; } catch { return undefined; } })();
         const wrapped = function (...args) {
             const self = this;
             if (self === null || self === undefined) return __applyVia(orig, self, args);
@@ -6665,6 +7122,106 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
                 }
             }
             try {
+                // Round-35 #4: flat/flatMap traversed nested arrays
+                // in native code unchecked — `[hugeSparse].flat()`
+                // passes the receiver-length cap (length 1) and then
+                // loops over the nested 2^32 length in C. flat
+                // pre-scans, iteratively (deep nesting and cycles
+                // cannot overflow the JS stack; a cycle under
+                // Infinity depth accumulates into the same cap),
+                // the single-read length of every array element
+                // reachable within the requested depth — depth is
+                // converted once here and the primitive is handed
+                // to the delegation, so a flipping depth conversion
+                // cannot re-enter; a BigInt depth skips the prescan
+                // and the delegation raises the native TypeError.
+                // The summed nested lengths over the cap throw
+                // RangeError BEFORE delegating (and before walking
+                // an over-cap nested array: its length is added and
+                // checked before its frame is pushed). Depth 0
+                // skips the scan entirely, as native never traverses
+                // nested elements then. flatMap instead maps
+                // through the callback exactly once (spec Has/Get/
+                // call arguments and thisArg, holes skipped), sums
+                // each array result's single-read length with the
+                // same cap as it goes (throwing before further
+                // callbacks), and delegates the one flatten level
+                // to the captured intrinsic flat on the mapped
+                // snapshot, whose prototype is set to the
+                // receiver's so ArraySpeciesCreate sees the same
+                // constructor chain (subclass results preserved;
+                // an own `constructor` shadow on the receiver is
+                // the residual). Non-callable flatMap callbacks
+                // delegate for the native TypeError. Residuals, as
+                // with the concat prescan above: element/length
+                // getters are re-read by the native delegation, so
+                // a getter flipping between prescan and delegation
+                // is not pinned (genuine array lengths are stable
+                // data; Proxy length traps are the usual residual).
+                if (methodName === 'flat' && (typeof target === 'object' && target !== null || typeof target === 'function')) {
+                    let depthNum35 = 1;
+                    let depthOk35 = true;
+                    if (args.length > 0 && args[0] !== undefined) {
+                        if (typeof args[0] === 'bigint') {
+                            depthOk35 = false;
+                        } else {
+                            let dn35 = __NumberFn(args[0]);
+                            if (dn35 !== dn35) dn35 = 0;
+                            else if (dn35 !== Infinity && dn35 !== -Infinity) dn35 = dn35 < 0 ? __MathCeilCap35(dn35) : __MathFloorCap35(dn35);
+                            if (dn35 < 0) dn35 = 0;
+                            depthNum35 = dn35;
+                            args[0] = dn35;
+                        }
+                    } else if (args.length === 0) {
+                        args[0] = 1;
+                    }
+                    if (depthOk35 && depthNum35 > 0) {
+                        let totalNested35 = 0;
+                        const stack35 = [{ arr: target, idx: 0, len: len, depth: depthNum35 }];
+                        while (stack35.length) {
+                            const frame35 = stack35[stack35.length - 1];
+                            if (frame35.idx >= frame35.len) { stack35.pop(); continue; }
+                            const k35 = frame35.idx++;
+                            if (!(k35 in frame35.arr)) continue;
+                            const el35 = frame35.arr[k35];
+                            if (frame35.depth > 0 && __arrIsArray(el35)) {
+                                const nLen35 = __arrayNestedCheckedLen35(el35);
+                                totalNested35 += nLen35;
+                                if (totalNested35 > MAX_ARRAY_METHOD_LEN) throw new RangeError('Array length too large');
+                                if (nLen35 > 0) stack35.push({ arr: el35, idx: 0, len: nLen35, depth: frame35.depth - 1 });
+                            }
+                        }
+                    }
+                } else if (methodName === 'flatMap' && typeof args[0] === 'function') {
+                    const cb35 = args[0];
+                    const recv35 = (typeof target === 'object' && target !== null) || typeof target === 'function' ? target : __ObjectCtorCap35(target);
+                    const mapped35 = [];
+                    let totalMapped35 = 0;
+                    for (let k35 = 0; k35 < len; k35++) {
+                        if (!(k35 in recv35)) continue;
+                        const v35 = recv35[k35];
+                        const mv35 = __callVia(cb35, args[1], [v35, k35, recv35]);
+                        if (__arrIsArray(mv35)) {
+                            const nLen35 = __arrayNestedCheckedLen35(mv35);
+                            totalMapped35 += nLen35;
+                            if (totalMapped35 > MAX_ARRAY_METHOD_LEN) throw new RangeError('Array length too large');
+                        }
+                        mapped35.push(mv35);
+                    }
+                    if (__objSetPrototypeOfCap35) {
+                        try { __objSetPrototypeOfCap35(mapped35, __objGetPrototypeOf(recv35)); } catch {}
+                    }
+                    if (typeof __origFlatForFlatMap35 === 'function') return __applyVia(__origFlatForFlatMap35, mapped35, [1]);
+                    const out35 = [];
+                    for (const mv35 of mapped35) {
+                        if (__arrIsArray(mv35)) {
+                            for (let i35 = 0; i35 < mv35.length; i35++) { if (i35 in mv35) out35.push(mv35[i35]); }
+                        } else {
+                            out35.push(mv35);
+                        }
+                    }
+                    return out35;
+                }
                 return __applyVia(orig, target, args);
             } finally {
                 if (restoreLen !== null) restoreLen();
@@ -6751,6 +7308,15 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
             __objFreeze(__p);
             __p = __objGetPrototypeOf(__p);
         }
+    } catch {}
+    // %AsyncFunctionPrototype% (%AsyncFunction%.prototype, the
+    // prototype of every async function object): freeze it like the
+    // generator counterparts above so its constructor slot — the
+    // round-35 #3 capped wrapper repointed there in the bootstrap —
+    // is locked alongside the others.
+    try {
+        const __afProto = __objGetPrototypeOf(async function () {});
+        if (__afProto) __objFreeze(__afProto);
     } catch {}
     // Iterator prototypes: freeze the %ArrayIteratorPrototype% / Map / Set
     // iterator prototypes (the objects whose own `next` scripts would
@@ -15812,6 +16378,353 @@ export function update(v) { return v; }",
         assert_eq!(
             out4["probe"], "false,false,false,true",
             "own clears cancel, the kept own timer fires"
+        );
+    }
+
+    #[test]
+    fn round35_string_search_methods_cap_subject_and_pattern_and_preserve_legit() {
+        let e = engine();
+        let out = run(
+            &e,
+            "r",
+            "L",
+            r#"export function update(v) {
+                 const parts = [];
+                 const att = (f) => { try { return f(); } catch (err) { return 'X' + err.name; } };
+                 const bigSubject = 'a'.repeat(100000);
+                 const bigPattern = 'a'.repeat(100000);
+                 parts.push(att(() => String(bigSubject.indexOf('a'))));
+                 parts.push(att(() => String(bigSubject.lastIndexOf('a'))));
+                 parts.push(att(() => String(bigSubject.includes('a'))));
+                 parts.push(att(() => bigSubject.replace('a', 'b')));
+                 parts.push(att(() => String(bigSubject.split('a').length)));
+                 parts.push(att(() => bigSubject.replaceAll('a', 'b')));
+                 parts.push(att(() => String('aaa'.indexOf(bigPattern))));
+                 parts.push(att(() => String('aaa'.lastIndexOf(bigPattern))));
+                 parts.push(att(() => String('aaa'.includes(bigPattern))));
+                 parts.push(att(() => 'aaa'.replace(bigPattern, 'b')));
+                 parts.push(att(() => String('aaa'.split(bigPattern).length)));
+                 parts.push(att(() => 'aaa'.replaceAll(bigPattern, 'b')));
+                 parts.push(String('a'.repeat(65536).indexOf('a'.repeat(65536))));
+                 parts.push(String('abcabc'.indexOf('bc')));
+                 parts.push(String('abcabc'.lastIndexOf('bc')));
+                 parts.push(String('abc'.includes('b')));
+                 parts.push(att(() => String('abc'.includes(/b/))));
+                 parts.push(String('abc'.indexOf(/b/)));
+                 parts.push(String('abc'.lastIndexOf(/b/)));
+                 parts.push('a1b2'.replace('1', 'x'));
+                 parts.push('aaa'.replace(/a/g, 'b'));
+                 parts.push('aaa'.replaceAll('a', 'b'));
+                 parts.push('aaa'.replaceAll(/a/g, 'b'));
+                 parts.push(att(() => 'aaa'.replaceAll(/a/, 'b')));
+                 parts.push('a,b,c'.split(',').join('-'));
+                 parts.push('a1b'.split(/[12]/).join('-'));
+                 const fakeReplace = { [Symbol.replace](s, r) { return 'R:' + s + ':' + r; } };
+                 parts.push(att(() => 'abc'.replace(fakeReplace, 'x')));
+                 const fakeSplit = { [Symbol.split](s, l) { return ['S:' + s + ':' + l]; } };
+                 parts.push('abc'.split(fakeSplit, 7)[0]);
+                 parts.push(String(String.prototype.indexOf.call(new String('abc'), 'b')));
+                 parts.push(String(String.prototype.includes.call(12345, '34')));
+                 parts.push(att(() => String(String.prototype.indexOf.call(null, 'a'))));
+                 parts.push(att(() => String('abc'.indexOf(Symbol()))));
+                 let fc = 0;
+                 const flipPat = { toString() { fc++; return fc === 1 ? 'b' : 'x'.repeat(100000); } };
+                 parts.push(String('abcabc'.indexOf(flipPat)) + ':' + fc);
+                 let pc = 0;
+                 const posObj = { valueOf() { pc++; return 2; } };
+                 parts.push(String('abcabc'.indexOf('b', posObj)) + ':' + pc);
+                 parts.push('a1b'.replace('1', () => 'X'));
+                 parts.push(String('abc'.includes(new String('b'))));
+                 let order = '';
+                 const sepObj = { toString() { order += 'S'; return ','; } };
+                 const limObj = { valueOf() { order += 'L'; return 2; } };
+                 parts.push('a,b,c'.split(sepObj, limObj).join('-') + ':' + order);
+                 parts.push([String.prototype.replace.name, String.prototype.split.name, String.prototype.indexOf.name, String.prototype.lastIndexOf.name, String.prototype.includes.name, String.prototype.replaceAll.name].join(':'));
+                 return parts.join('|');
+               }"#,
+        );
+        assert_eq!(
+            out,
+            "XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|0|1|4|true|XTypeError|-1|-1|axb2|bbb|bbb|bbb|XTypeError|a-b-c|a-b|R:abc:x|S:abc:7|1|true|XTypeError|XTypeError|1:1|4:1|aXb|true|a-b:LS|replace:split:indexOf:lastIndexOf:includes:replaceAll"
+        );
+    }
+
+    #[test]
+    fn round35_matchall_passes_species_constructor_to_custom_matcher() {
+        let e = engine();
+        let out = run(
+            &e,
+            "r",
+            "L",
+            r#"export function update(v) {
+                 const parts = [];
+                 const att = (f) => { try { return f(); } catch (err) { return 'X' + err.name; } };
+                 let seenC = null, seenS = null, seenT = '';
+                 const fake = { [Symbol.matchAll](s, C) { seenS = s; seenC = C; seenT = typeof s; return []; } };
+                 parts.push(att(() => String([...'abc'.matchAll(fake)].length)));
+                 parts.push(String(seenC === RegExp));
+                 parts.push(seenT + ':' + seenS);
+                 parts.push(att(() => String([...new String('xyz').matchAll(fake)].length)));
+                 parts.push(seenT + ':' + seenS + ':' + String(seenC === RegExp));
+                 class MyRe extends RegExp {}
+                 let seenC2 = null;
+                 const fake2 = { constructor: MyRe, [Symbol.matchAll](s, C) { seenC2 = C; return []; } };
+                 [...'abc'.matchAll(fake2)];
+                 parts.push(String(seenC2 === MyRe));
+                 class OtherRe extends RegExp {}
+                 class MyRe2 extends RegExp { static get [Symbol.species]() { return OtherRe; } }
+                 let seenC3 = null;
+                 const fake3 = { constructor: MyRe2, [Symbol.matchAll](s, C) { seenC3 = C; return []; } };
+                 [...'abc'.matchAll(fake3)];
+                 parts.push(String(seenC3 === OtherRe));
+                 let seenC4 = null;
+                 const fake4 = { constructor: 123, [Symbol.matchAll](s, C) { seenC4 = C; return []; } };
+                 [...'abc'.matchAll(fake4)];
+                 parts.push(String(seenC4 === RegExp));
+                 let gc = 0;
+                 const fake6 = {};
+                 Object.defineProperty(fake6, Symbol.matchAll, { get() { gc++; return function (s, C) { return []; }; } });
+                 [...'a'.matchAll(fake6)];
+                 parts.push(String(gc));
+                 parts.push(String([...'aaa'.matchAll(/a/g)].length));
+                 parts.push(String([...'aaa'.matchAll('a')].length));
+                 return parts.join('|');
+               }"#,
+        );
+        assert_eq!(
+            out,
+            "0|true|string:abc|0|string:xyz:true|true|true|true|1|3|3"
+        );
+    }
+
+    #[test]
+    fn round35_set_algebra_methods_cap_other_size_and_preserve_legit() {
+        let e = engine();
+        e.set_frame_budget(Duration::from_secs(30));
+        let out = run(
+            &e,
+            "r",
+            "L",
+            r#"export function update(v) {
+                 const parts = [];
+                 const att = (f) => { try { return f(); } catch (err) { return 'X' + err.name; } };
+                 const hugeFake = { size: 4294967295, has() { return false; }, keys() { const h = []; h.length = 4294967295; return h[Symbol.iterator](); } };
+                 parts.push(att(() => String([...new Set([1, 2]).union(hugeFake)].length)));
+                 parts.push(att(() => String([...new Set([1, 2]).intersection(hugeFake)].length)));
+                 parts.push(att(() => String([...new Set([1, 2]).difference(hugeFake)].length)));
+                 parts.push(att(() => String([...new Set([1, 2]).symmetricDifference(hugeFake)].length)));
+                 parts.push(att(() => String(new Set([1, 2]).isDisjointFrom(hugeFake))));
+                 parts.push(att(() => String(new Set([1, 2]).isSupersetOf(hugeFake))));
+                 parts.push(att(() => String(new Set([1, 2]).isSubsetOf(hugeFake))));
+                 const smallSizeHugeKeys = { size: 1, has() { return false; }, keys() { const h = []; h.length = 4294967295; return h[Symbol.iterator](); } };
+                 parts.push(att(() => String([...new Set([1]).union(smallSizeHugeKeys)].length)));
+                 let sc = 0;
+                 const flipFake = { get size() { sc++; return sc === 1 ? 2 : 4294967295; }, has(x) { return x === 2; }, keys() { return [2, 3][Symbol.iterator](); } };
+                 parts.push(att(() => [...new Set([1, 2]).union(flipFake)].join(',')));
+                 parts.push(String(sc));
+                 parts.push(att(() => String([...new Set([1, 2]).union(flipFake)].length)));
+                 parts.push([...new Set([1, 2]).union(new Set([2, 3]))].join(','));
+                 parts.push([...new Set([1, 2]).intersection(new Set([2, 3]))].join(','));
+                 parts.push([...new Set([1, 2]).difference(new Set([2, 3]))].join(','));
+                 parts.push([...new Set([1, 2]).symmetricDifference(new Set([2, 3]))].join(','));
+                 parts.push(String(new Set([1]).isDisjointFrom(new Set([2, 3]))));
+                 parts.push(String(new Set([1, 2]).isSupersetOf(new Set([1]))));
+                 parts.push(String(new Set([1]).isSubsetOf(new Set([1, 2]))));
+                 const fake = { size: 2, has(x) { return x === 2 || x === 3; }, keys() { return [2, 3][Symbol.iterator](); } };
+                 parts.push([...new Set([1]).union(fake)].join(','));
+                 parts.push([...new Set([1, 2, 3]).intersection(fake)].join(','));
+                 parts.push([...new Set([1, 2, 3]).difference(fake)].join(','));
+                 parts.push(String(new Set([2, 3]).isSubsetOf(fake)));
+                 parts.push(att(() => String(Set.prototype.union.call({}, fake))));
+                 let tc = 0;
+                 const throwSize = { get size() { tc++; throw new Error('nope'); }, has() { return false; }, keys() { return [][Symbol.iterator](); } };
+                 parts.push(att(() => String(Set.prototype.union.call({}, throwSize))));
+                 parts.push(String(tc));
+                 parts.push(att(() => String(new Set([1]).union(123))));
+                 parts.push(att(() => String(new Set([1]).union({ size: 1 }))));
+                 const nanFake = { size: NaN, has(x) { return x === 1; }, keys() { return [1][Symbol.iterator](); } };
+                 parts.push([...new Set().union(nanFake)].join(','));
+                 const strFake = { size: '2', has(x) { return x === 2; }, keys() { return [2][Symbol.iterator](); } };
+                 parts.push([...new Set([1]).union(strFake)].join(','));
+                 class MySet extends Set {}
+                 const ms = new MySet([1]);
+                 const mu = ms.union(new Set([2]));
+                 parts.push([...mu].join(',') + ':' + String(mu instanceof Set));
+                 parts.push(Set.prototype.union.name + ':' + Set.prototype.union.length);
+                 return parts.join('|');
+               }"#,
+        );
+        assert_eq!(
+            out,
+            "XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|1,2,3|1|XRangeError|1,2,3|2|1|1,3|true|true|true|1,2,3|2,3|1|true|XTypeError|XTypeError|0|XTypeError|XTypeError|1|1,2|1,2:true|union:1"
+        );
+    }
+
+    #[test]
+    fn round35_async_and_generator_constructors_cap_generated_code_and_preserve_legit() {
+        let e = engine();
+        let out = run(
+            &e,
+            "r",
+            "L",
+            r#"export function update(v) {
+                 const parts = [];
+                 const att = (f) => { try { return f(); } catch (err) { return 'X' + err.name; } };
+                 const AF = (async function () {}).constructor;
+                 const GF = (function* () {}).constructor;
+                 const AGF = (async function* () {}).constructor;
+                 parts.push(String(typeof AF('return 1')));
+                 parts.push([...GF('yield 1; yield 2;')()].join(','));
+                 parts.push(String(typeof AGF('yield 1;')));
+                 parts.push(String((async function () {}).constructor === AF));
+                 parts.push(String((function* () {}).constructor === GF));
+                 parts.push(String((async function* () {}).constructor === AGF));
+                 parts.push(String(Object.getPrototypeOf(async function () {}).constructor === AF));
+                 parts.push(String(AF.prototype.constructor === AF) + ':' + String(GF.prototype.constructor === GF) + ':' + String(AGF.prototype.constructor === AGF));
+                 parts.push(AF.name + ':' + GF.name + ':' + AGF.name);
+                 parts.push(String(AF('return 1') instanceof Function));
+                 parts.push(String(typeof new AF('return 1')));
+                 parts.push(String(Object.getPrototypeOf(GF('yield 1;')) === GF.prototype));
+                 class MyAsync extends AF {}
+                 const ma = new MyAsync('return 1');
+                 parts.push(String(typeof ma) + ':' + String(ma instanceof MyAsync) + ':' + String(ma instanceof AF));
+                 class MyGen extends GF {}
+                 const mg = new MyGen('yield 3;');
+                 parts.push([...mg()].join(',') + ':' + String(mg instanceof MyGen));
+                 class MyAGen extends AGF {}
+                 const mag = new MyAGen('yield 4;');
+                 parts.push(String(typeof mag) + ':' + String(mag instanceof MyAGen) + ':' + String(mag instanceof AGF));
+                 const rc = Reflect.construct(AF, ['return 1'], MyAsync);
+                 parts.push(String(typeof rc) + ':' + String(rc instanceof MyAsync));
+                 class MyAsync2 extends AF { constructor(...a) { super(...a); } }
+                 const ma2 = new MyAsync2('return 8');
+                 parts.push(String(typeof ma2) + ':' + String(ma2 instanceof MyAsync2));
+                 const manyDecls = 'let ' + Array.from({ length: 2000 }, (_, i) => 'a' + i).join(',') + '; return 1;';
+                 parts.push(att(() => String(typeof AF(manyDecls))));
+                 parts.push(att(() => String(typeof GF(manyDecls))));
+                 parts.push(att(() => String(typeof AGF(manyDecls))));
+                 parts.push(att(() => String(typeof AF(' '.repeat(300000)))));
+                 parts.push(att(() => String(typeof GF(' '.repeat(300000)))));
+                 parts.push(att(() => String(typeof AGF(' '.repeat(300000)))));
+                 let fc = 0;
+                 const fobj = { toString() { fc++; return fc === 1 ? 'return 5' : 'return 6'; } };
+                 parts.push(String(typeof AF(fobj)) + ':' + fc);
+                 parts.push([...GF('x', 'yield x;')(5)].join(','));
+                 parts.push(att(() => String(typeof AF('yield 1'))));
+                 parts.push(String(Function('return 1')()));
+                 parts.push(String((async function () {}) instanceof AF) + ':' + String((function* () {}) instanceof GF) + ':' + String((async function* () {}) instanceof AGF));
+                 return parts.join('|');
+               }"#,
+        );
+        assert_eq!(
+            out,
+            "function|1,2|function|true|true|true|true|true:true:true|AsyncFunction:GeneratorFunction:AsyncGeneratorFunction|true|function|true|function:true:true|3:true|function:true:true|function:true|function:true|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|function:1|5|XSyntaxError|1|true:true:true"
+        );
+    }
+
+    #[test]
+    fn round35_flat_and_flatmap_cap_nested_lengths_and_preserve_legit() {
+        let e = engine();
+        e.set_frame_budget(Duration::from_secs(30));
+        let out = run(
+            &e,
+            "r",
+            "L",
+            r#"export function update(v) {
+                 const parts = [];
+                 const att = (f) => { try { return f(); } catch (err) { return 'X' + err.name; } };
+                 const huge = []; huge.length = 4294967295;
+                 const isArrMap = (a) => a.map((x) => Array.isArray(x) ? 'A' : String(x)).join(',');
+                 parts.push(att(() => String([huge].flat().length)));
+                 const f0 = [huge].flat(0);
+                 parts.push(String(f0.length === 1 && f0[0] === huge));
+                 parts.push(att(() => String([[huge]].flat().length)));
+                 parts.push(String([[huge]].flat(1)[0] === huge));
+                 parts.push(att(() => String([[huge]].flat(2).length)));
+                 parts.push(att(() => String([[huge]].flat(Infinity).length)));
+                 parts.push(att(() => String([huge].flatMap((x) => x).length)));
+                 parts.push(att(() => String([1, 2].flatMap(() => huge).length)));
+                 const n1 = []; n1.length = 600000;
+                 const n2 = []; n2.length = 600000;
+                 parts.push(att(() => String([n1, n2].flat().length)));
+                 parts.push(att(() => String([n1, n2].flatMap((x) => x).length)));
+                 const like = { 0: 'x', length: 4294967295 };
+                 parts.push(String([like].flat()[0] === like));
+                 let calls = 0;
+                 const fm = [1, 2, 3].flatMap((x) => { calls++; return [x, x * 10]; });
+                 parts.push(fm.join(',') + ':' + calls);
+                 parts.push(isArrMap([1, [2, [3]]].flat()));
+                 parts.push(isArrMap([1, [2, [3]]].flat(1)));
+                 parts.push(isArrMap([1, [2, [3]]].flat(2)));
+                 parts.push(isArrMap([1, [2, [3]]].flat(0)));
+                 parts.push(isArrMap([1, [2, [3]]].flat(-1)));
+                 parts.push(isArrMap([1, [2, [3]]].flat('2')));
+                 parts.push([1, , [2, , 4]].flat().join('-'));
+                 class MyArr extends Array {}
+                 const ma = new MyArr(); ma.push(1, [2, [3]]);
+                 parts.push(String(ma.flat() instanceof MyArr) + ':' + isArrMap(ma.flat(2)));
+                 parts.push(String(ma.flatMap((x) => [x, x]) instanceof MyArr) + ':' + ma.flatMap((x) => [x]).length);
+                 let hc = 0;
+                 const fh = [1, , 3].flatMap((x) => { hc++; return [x * 2]; });
+                 parts.push(fh.join(',') + ':' + hc);
+                 parts.push([1, 2].flatMap(function (x) { return [x + this.n]; }, { n: 10 }).join(','));
+                 let seen = '';
+                 [10, 20].flatMap((x, i, a) => { seen += i + ':' + a.length + ':'; return [x]; });
+                 parts.push(seen);
+                 parts.push(att(() => String([1].flatMap(123).length)));
+                 let dc = 0;
+                 const depthObj = { valueOf() { dc++; return 2; } };
+                 parts.push(isArrMap([1, [2, [3]]].flat(depthObj)) + ':' + dc);
+                 const cyc = [1]; cyc.push(cyc);
+                 parts.push(String(cyc.flat(2).length));
+                 parts.push(att(() => String([1].flat(10n).length)));
+                 return parts.join('|');
+               }"#,
+        );
+        assert_eq!(
+            out,
+            "XRangeError|true|1|true|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|true|1,10,2,20,3,30:3|1,2,A|1,2,A|1,2,3|1,A|1,A|1,2,3|1-2-4|true:1,2,3|true:2|2,6:2|11,12|0:2:1:2:|XTypeError|1,2,3:1|4|XTypeError"
+        );
+    }
+
+    #[test]
+    fn round35_eval_scanner_counts_declarators_and_preserve_legit() {
+        let e = engine();
+        let out = run(
+            &e,
+            "r",
+            "L",
+            r#"export function update(v) {
+                 const parts = [];
+                 const att = (f) => { try { return f(); } catch (err) { return 'X' + err.name; } };
+                 const names = (n) => Array.from({ length: n }, (_, i) => 'a' + i).join(',');
+                 parts.push(att(() => String(eval('let ' + names(2000) + '; 1'))));
+                 parts.push(att(() => String(eval('let {' + names(2000) + '} = {}; 1'))));
+                 parts.push(att(() => String(eval('const [' + names(2000) + '] = []; 1'))));
+                 parts.push(att(() => String(eval('let {a,' + names(1500) + '} = {}, b = 1; 1'))));
+                 parts.push(att(() => String(eval('let f = () => { let ' + names(2000) + '; }; 1'))));
+                 parts.push(att(() => String(Function('x', 'let ' + names(2000) + '; return x'))));
+                 parts.push(att(() => String(Function('let ' + names(1025) + '=0; return a0')())));
+                 parts.push(String(eval('let ' + names(1024) + '=0; a0 + a1023')));
+                 parts.push(String(eval('let a=1,b=2,c=3; a+b+c')));
+                 parts.push(String(eval('let {a,b:{c,d},e:[f,g]} = {a:1,b:{c:2,d:3},e:[4,5]}; a+c+d+f+g')));
+                 parts.push(String(eval('let o={a:1,b:2,c:3}; o.a+o.b+o.c')));
+                 parts.push(String(eval('let s=0; for (let [a,b] of [[1,2],[3,4]]) s+=a+b; s')));
+                 parts.push(String(eval('let s=0; for(let i=0,j=10;i<3;i++,j--) s+=i; s')));
+                 parts.push(String(eval('let a=1\nlet b=2\na+b')));
+                 parts.push(String(eval('let a=1\n,b=2; a+b')));
+                 parts.push(String(eval('let s="a,b,let x"; s')));
+                 parts.push(String(eval('const t=`x,y ${1,2}`; t')));
+                 parts.push(String(eval('let a=[1,2,3], b=a.map(x=>x*2); b.join("-")')));
+                 parts.push(String(eval('var a1=1; var a2=2; a1+a2')));
+                 parts.push(String(eval('let {a:{b:[c,d]}} = {a:{b:[5,6]}}; c+d')));
+                 parts.push(String(Function('return 7')()));
+                 return parts.join('|');
+               }"#,
+        );
+        assert_eq!(
+            out,
+            "XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|NaN|6|15|6|10|3|3|3|a,b,let x|x,y 2|2-4-6|3|11|7"
         );
     }
 }

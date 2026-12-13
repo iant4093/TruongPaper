@@ -352,25 +352,27 @@ export const MonitorsView: React.FC = () => {
         // landing watch below until its own grant lands.
         sharedTrustRecheckIds.add(clearedPendingId);
         void (async () => {
-          for (const delay of [0, 100, 250, 500, 1000, 2000]) {
-            await new Promise((resolve) => { setTimeout(resolve, delay); });
-            if (!alive || seq !== sharedTrustCheckSeq) return;
-            try {
-              if (await isApplicationTrusted(clearedPendingId)) {
-                if (!alive || seq !== sharedTrustCheckSeq) return;
-                sharedTrustRecheckIds.delete(clearedPendingId);
-                forgetUntrusted(clearedPendingId);
-                return;
-              }
-            } catch { /* keep rechecking within the bound */ }
-          }
-          // Bound exhausted (a dismiss keeps answering false): retire this
-          // id's landing watch. Leaving it set would keep the full hash IPC
+          // Retire this id's landing watch on EVERY exit (seq-abort,
+          // unmount, trusted, bound exhausted) via finally: leaving it set
+          // on an aborted/orphaned exit would keep the full hash IPC
           // running on EVERY monitors change — including per-tick volume
-          // drags — indefinitely. A seq-aborted exit above deliberately
-          // does NOT retire it: the landing watch is then the remaining
-          // retrigger for a grant still in flight.
-          if (alive && seq === sharedTrustCheckSeq) sharedTrustRecheckIds.delete(clearedPendingId);
+          // drags — indefinitely. A superseding run that still sees the
+          // item untrusted re-adds its own watch when its verdict commits.
+          try {
+            for (const delay of [0, 100, 250, 500, 1000, 2000]) {
+              await new Promise((resolve) => { setTimeout(resolve, delay); });
+              if (!alive || seq !== sharedTrustCheckSeq) return;
+              try {
+                if (await isApplicationTrusted(clearedPendingId)) {
+                  if (!alive || seq !== sharedTrustCheckSeq) return;
+                  forgetUntrusted(clearedPendingId);
+                  return;
+                }
+              } catch { /* keep rechecking within the bound */ }
+            }
+          } finally {
+            sharedTrustRecheckIds.delete(clearedPendingId);
+          }
         })();
       }
     });

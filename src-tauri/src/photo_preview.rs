@@ -983,6 +983,18 @@ async fn load_preview(
             etag: etag_for(&fingerprint),
         });
     }
+    // Re-check the negative cache under the generation lock: a
+    // concurrent request for this same file version may have failed
+    // its decode (and recorded the failure) while this request waited
+    // for the lock — without the re-check, duplicates re-decode
+    // serially behind the lock on every burst.
+    if let Some(key) = stat_key_from_fingerprint(&original, &fingerprint) {
+        if decode_failure_fresh(&key) {
+            return Err(anyhow::anyhow!(
+                "photo preview decode recently failed for this file version"
+            ));
+        }
+    }
     let root = root.clone();
     // Captured at generation start (before the decode): the Windows atomic-write
     // fallback pins the preview's parent against this, so a parent swapped
@@ -1084,17 +1096,23 @@ async fn load_preview(
                 == fingerprint_for_encode,
             "original changed while generating its preview"
         );
-        if let Err(error) = save_preview(
+        // A cache-write failure is a generation failure (negative-
+        // cached by the caller like a decode failure): swallowing it
+        // as a success cleared any recorded failure and rehashed +
+        // re-decoded on every request against a permanently
+        // unwritable cache (the `wallpaper_preview` pattern).
+        save_preview(
             &preview_for_encode,
             &bytes,
             &fingerprint_for_encode,
             Some(&expected_parent),
-        ) {
-            tracing::warn!(
+        )
+        .map_err(|error| {
+            anyhow::anyhow!(
                 "could not cache photo preview {}: {error}",
                 preview_for_encode.display()
-            );
-        }
+            )
+        })?;
         Ok(bytes)
     })
     .await;
@@ -1117,7 +1135,15 @@ async fn load_preview(
             }
             Err(error)
         }
-        Err(join_error) => Err(join_error.into()),
+        Err(join_error) => {
+            // A panicked decode is a decode failure too: negative-cache
+            // it (mirroring `wallpaper_preview`) so every request does
+            // not re-run the panicking decode.
+            if let Some(key) = stat_key_from_fingerprint(&original, &fingerprint) {
+                record_decode_failure(key);
+            }
+            Err(join_error.into())
+        }
     }
 }
 

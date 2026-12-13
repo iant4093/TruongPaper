@@ -8750,7 +8750,12 @@ impl SceneRenderer {
                                 6,
                                 wgpu::IndexFormat::Uint16,
                             ),
-                            _ => (&fx.effect_quad, &self.quad_indices, 6, wgpu::IndexFormat::Uint16),
+                            _ => (
+                                &fx.effect_quad,
+                                &self.quad_indices,
+                                6,
+                                wgpu::IndexFormat::Uint16,
+                            ),
                         };
                         rp.set_vertex_buffer(0, vb.slice(..));
                         rp.set_index_buffer(ib.slice(..), index_format);

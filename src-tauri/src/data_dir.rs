@@ -579,6 +579,40 @@ fn rewrite_dir_prefix(value: &str, olds: &[String], new: &str) -> String {
             return rewritten;
         }
     }
+    // Lexical old-root-spelled pass: when the canonical/physical
+    // candidates resolve *outside* every old root (a junction/symlink
+    // component of the stored path points elsewhere) but the stored
+    // spelling itself sits lexically under an old root, the lexical
+    // prefix mapping must win — rewrite by replacing that old-root
+    // spelling with the new root, preserving the subpath after it,
+    // instead of leaving the path stranded at the old root (the
+    // coverage scan below uses this same predicate, so it would
+    // otherwise count the stranded path as covered and clear the
+    // migration marker). The raw remainder is preserved verbatim
+    // when the prefix matches as spelled; the lexically normalized
+    // mapping is the fallback for junk-spelled prefixes. A value
+    // whose normalized form escapes the old root (`<old>\\..\\other`)
+    // does not qualify and stays untouched.
+    let lexical = lexical_normalize_dir(value);
+    let mut lexical_fallback: Option<String> = None;
+    for old in &expanded_olds {
+        if !dir_is_under_root(&lexical, old) {
+            continue;
+        }
+        let raw_rewritten = path_with_new_prefix(value, old, new);
+        if raw_rewritten != value {
+            return raw_rewritten;
+        }
+        if lexical_fallback.is_none() {
+            let rewritten = path_with_new_prefix(&lexical, old, new);
+            if rewritten != lexical {
+                lexical_fallback = Some(rewritten);
+            }
+        }
+    }
+    if let Some(rewritten) = lexical_fallback {
+        return rewritten;
+    }
     // Raw lexical spelling last, and only when no prefix of either
     // spelling exists to canonicalize (the canonical candidates above
     // already cover missing tails under an existing prefix): with an
@@ -610,11 +644,23 @@ fn rewrite_dir_prefix(value: &str, olds: &[String], new: &str) -> String {
 /// `root` (separator boundary, Unicode case-insensitive).
 fn dir_is_under_root(value: &str, root: &str) -> bool {
     let folded_value = fold_case(&lexical_normalize_dir(value));
-    let folded_root = fold_case(&lexical_normalize_dir(root));
+    let folded_root_raw = fold_case(&lexical_normalize_dir(root));
+    // A separator-terminated root (`C:\`, `\\server\share\`) normalizes
+    // with its trailing separator, so a child's remainder after the
+    // prefix never starts with `\` and children never matched. Drop
+    // the trailing separator for the comparison (a root that is only
+    // separators keeps its raw form); the root itself then matches via
+    // the remainder being the separator alone.
+    let folded_root_trimmed = folded_root_raw.trim_end_matches('\\');
+    let folded_root = if folded_root_trimmed.is_empty() {
+        folded_root_raw.as_str()
+    } else {
+        folded_root_trimmed
+    };
     !folded_root.is_empty()
         && (folded_value == folded_root
             || folded_value
-                .strip_prefix(&folded_root)
+                .strip_prefix(folded_root)
                 .is_some_and(|rest| rest.starts_with('\\')))
 }
 
@@ -3015,9 +3061,12 @@ mod tests {
         // `<old>\link\..\w` with `link` a junction to a folder outside
         // the old root: lexically collapsing `link\..` would rewrite
         // to `<new>\w`, but physically `link\..` is the target's
-        // parent (`<root>\w`), which is not under the old root — the
-        // value must stay untouched. The canonical candidate (existing
-        // prefix canonicalized, tail appended) is authoritative here.
+        // parent (`<root>\w`). The canonical candidate resolves
+        // outside the old root, so the lexical old-root-spelled pass
+        // maps the old prefix to the new root *preserving* the raw
+        // `link\..\w` subpath instead of collapsing it — the moved
+        // link keeps the rewritten spelling resolving to the same
+        // physical parent the stored path resolved to before.
         let root = temp("junction-dotdot");
         let old = root.join("old");
         let new = root.join("new");
@@ -3029,7 +3078,17 @@ mod tests {
         let olds = vec![old.display().to_string()];
         let new_s = new.display().to_string();
         let value = format!(r"{}\link\..\w", old.display());
-        assert_eq!(rewrite_dir_prefix(&value, &olds, &new_s), value);
+        assert_eq!(
+            rewrite_dir_prefix(&value, &olds, &new_s).replace('\\', "/"),
+            format!("{new_s}/link/../w")
+        );
+        // A plain path through the same junction (no `..` tail) also
+        // rewrites lexically, preserving the junction component.
+        let through_junction = format!(r"{}\link\thing", old.display());
+        assert_eq!(
+            rewrite_dir_prefix(&through_junction, &olds, &new_s).replace('\\', "/"),
+            format!("{new_s}/link/thing")
+        );
         // A plain path under the old root still rewrites (the rewrite
         // normalizes separators to `\`, so compare separator-free).
         assert_eq!(
@@ -3038,5 +3097,18 @@ mod tests {
             format!("{new_s}/other")
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dir_is_under_root_matches_children_of_a_separator_terminated_root() {
+        assert!(dir_is_under_root(r"C:\wallpapers\w", r"C:\"));
+        assert!(dir_is_under_root(r"C:\wallpapers\w", r"C:"));
+        assert!(dir_is_under_root(r"C:\", r"C:\"));
+        assert!(dir_is_under_root(
+            r"\\server\share\wallpapers\w",
+            r"\\server\share\"
+        ));
+        assert!(!dir_is_under_root(r"D:\wallpapers\w", r"C:\"));
+        assert!(!dir_is_under_root(r"C:\wallpapers2\w", r"C:\wallpapers"));
     }
 }

@@ -26,11 +26,11 @@ impl DiagnosticsLog {
             }
             // The truncated form may already be logged (the exact-match
             // check above compared against the untruncated text).
-            if self
-                .items
-                .iter()
-                .any(|s| s.len() == end + '…'.len_utf8() && s.starts_with(&msg[..end]))
-            {
+            if self.items.iter().any(|s| {
+                s.len() == end + '…'.len_utf8()
+                    && s.starts_with(&msg[..end])
+                    && s.as_bytes().get(end..) == Some("…".as_bytes())
+            }) {
                 return;
             }
             msg.truncate(end);
@@ -77,5 +77,21 @@ mod tests {
         d.extend((0..100).map(|i| format!("m{i}")));
         assert_eq!(d.as_slice().len(), MAX_DIAGNOSTICS);
         assert_eq!(d.as_slice()[0], "a");
+    }
+
+    #[test]
+    fn truncated_dedupe_requires_ellipsis_suffix() {
+        // A stored message with the same 1024-byte prefix and length
+        // but a different 3-byte suffix is not the truncated form:
+        // the overlong push must not dedupe against it.
+        let mut d2 = DiagnosticsLog::default();
+        d2.items.push(format!("{}abc", "x".repeat(1024)));
+        d2.push("x".repeat(2000));
+        assert_eq!(d2.as_slice().len(), 2, "{:?}", d2.as_slice());
+        // …and the true truncated duplicate still dedupes.
+        let mut d3 = DiagnosticsLog::default();
+        d3.push("y".repeat(2000));
+        d3.push("y".repeat(3000));
+        assert_eq!(d3.as_slice().len(), 1);
     }
 }

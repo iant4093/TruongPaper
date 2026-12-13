@@ -61,15 +61,23 @@
         }
       } catch (err) {
         // Strike only a registration that is STILL current at catch
-        // time (round-32): a callback that unsubscribed itself (or was
-        // replaced) during dispatch and then threw must not earn a
-        // strike — the count is keyed by callback identity, so the
-        // stray entry would be inherited by a later re-registration of
-        // the same function and prune it early. Replacement and
-        // unsubscribe already delete the count; the dead-registration
-        // branch deletes again so nothing the catch recreates survives.
-        if (!reg.active || !audioCallbacks.includes(reg)) {
-          audioErrorCounts.delete(cb);
+        // time (round-32), using the same registration-token check as
+        // the success path above (`reg.active &&
+        // audioCallbacks.includes(reg)`): a callback that unsubscribed
+        // itself (or was replaced) during dispatch and then threw must
+        // not earn a strike — the count is keyed by callback identity,
+        // so the stray entry would be inherited by a later
+        // re-registration of the same function and prune it early.
+        // Replacement and unsubscribe already delete the count, and a
+        // dead registration must NOT delete it again here: by the time
+        // this catch runs the same callback may have re-registered
+        // (a fresh registration token) and a nested dispatch may
+        // already have recorded strikes belonging to that fresh
+        // registration, which an unconditional delete would wipe. In
+        // this dead branch the token check is false by construction,
+        // so the count is left untouched for the current registration.
+        const stillCurrent = reg.active && audioCallbacks.includes(reg);
+        if (!stillCurrent) {
           console.error('[TruongPaper WebBridge] Audio callback error:', err);
           continue;
         }
@@ -566,6 +574,25 @@
   // listener re-instruments (restarting just the dead method's watcher)
   // instead of seeing the retained entry and giving up on that method.
   const listenerWatcherCounts = new WeakMap();
+  // Stop functions for the live watchers of a listener, by method name.
+  // `syncPropertyListenerFromWindow` uses this to flush/retire the previous
+  // listener's watchers synchronously on a switch, instead of leaving
+  // their intervals running until their next tick notices the switch.
+  // Each watcher registers its own idempotent stop function once its
+  // interval exists and unregisters itself when it stops for any reason.
+  const listenerWatcherStops = new WeakMap();
+  const stopListenerWatchers = (listener) => {
+    if (!listener || (typeof listener !== 'object' && typeof listener !== 'function')) return;
+    let stops;
+    try { stops = listenerWatcherStops.get(listener); } catch (err) { return; }
+    if (!stops) return;
+    for (const name of ['applyUserProperties', 'applyGeneralProperties']) {
+      const stop = stops[name];
+      if (typeof stop === 'function') {
+        try { stop(); } catch (err) { /* retiring stale watchers is best-effort */ }
+      }
+    }
+  };
   // Per-listener method boxes (`own` below), kept across a watcher
   // stop/reassignment cycle: reusing the same box preserves whether the
   // method was an own assignment or a prototype method. Recapturing on
@@ -586,21 +613,31 @@
   // Guarded read: a throwing page getter keeps the captured listener
   // for this dispatch. When the read yields a different object, switch
   // the captured reference first (so instrumentation replay guards that
-  // compare against `propertyListener` pass) and instrument the new
-  // listener (wrapping its methods) before this dispatch delivers to
-  // it through the normal path below. While our own accessor is still
-  // installed the read returns the captured listener itself, so this
-  // is a no-op on the ordinary setter path.
+  // compare against `propertyListener` pass), flush/retire the previous
+  // listener's stale watchers, and instrument the new listener
+  // (wrapping its methods) before this dispatch delivers to it through
+  // the normal path below. While our own accessor is still installed
+  // the read returns the captured listener itself, so this is a no-op
+  // on the ordinary setter path. Returns whether the listener switched:
+  // the caller (`deliverProperties`) then replays the merged buffered
+  // payloads (`cachedProps`/`cachedGeneral`) to the new listener instead
+  // of only this dispatch's delta, which would otherwise leave the new
+  // listener missing every payload buffered before it appeared.
   const syncPropertyListenerFromWindow = () => {
     let current;
     try {
       current = window.wallpaperPropertyListener;
-    } catch (err) { return; }
-    if (current === propertyListener) return;
+    } catch (err) { return false; }
+    if (current === propertyListener) return false;
+    const previous = propertyListener;
     propertyListener = current;
+    if (previous && previous !== current) {
+      try { stopListenerWatchers(previous); } catch (err) { /* stale watchers also self-retire on their next tick */ }
+    }
     if (current) {
       try { instrumentPropertyListener(current); } catch (err) { /* dispatch below still uses the switched reference */ }
     }
+    return true;
   };
   const deliverProperties = (propsPayload, generalSettings, consultDelivered) => {
     // Sync a page-redefined `wallpaperPropertyListener` first (see
@@ -608,9 +645,26 @@
     // at dispatch start: both methods go to the same snapshot even if
     // the first callback reassigns `wallpaperPropertyListener`
     // mid-dispatch (that reassignment is picked up at the next dispatch).
-    syncPropertyListenerFromWindow();
+    const switchedListener = syncPropertyListenerFromWindow();
     const listener = propertyListener;
     if (!listener) return;
+    if (switchedListener) {
+      // The listener just switched (page redefined
+      // `wallpaperPropertyListener`): it has missed every payload
+      // buffered before it appeared, and this dispatch carries only
+      // its delta (possibly of only one payload kind). Replay the
+      // merged buffered payloads to it — after instrumentation, which
+      // `syncPropertyListenerFromWindow` already ran — instead of the
+      // delta alone, so the delta (already merged into the cache
+      // before this call) is delivered exactly once as part of the
+      // merged payload rather than once merged and once as a delta.
+      // Consult-delivered semantics (like the setter replay) keep a
+      // returning listener that already received the merged payload
+      // from receiving it a second time.
+      propsPayload = cachedProps || propsPayload;
+      generalSettings = cachedGeneral || generalSettings;
+      consultDelivered = true;
+    }
     const dispatchStartSeq = deliverySeq;
     for (const [name, payload] of [
       ['applyUserProperties', propsPayload],
@@ -956,19 +1010,43 @@
       try { instrumentedListeners.delete(listener); } catch (err) { /* best-effort */ }
       try { delete listener.__truongpaperPropsInstrumented; } catch (err) { /* best-effort */ }
     };
+    let timer;
+    // Synchronous retirement for this watcher (registered below once its
+    // interval exists): `syncPropertyListenerFromWindow` flushes the
+    // previous listener's watchers on a switch through this, instead of
+    // waiting for the next tick to notice. Idempotent — a tick that is
+    // already running when the flush lands finishes without releasing
+    // twice, because `stopped` is set here first.
+    const stopWatcher = () => {
+      if (stopped) return;
+      stopped = true;
+      try { if (timer !== undefined) clearInterval(timer); } catch (err) { /* best-effort */ }
+      try {
+        const stops = listenerWatcherStops.get(listener);
+        if (stops && stops[name] === stopWatcher) {
+          delete stops[name];
+          if (!Object.keys(stops).length) listenerWatcherStops.delete(listener);
+        }
+      } catch (err) { /* best-effort */ }
+      // Clears the shared instrumented entry only when no sibling
+      // watcher for this listener remains active (refcount).
+      releaseWatcher(true);
+    };
     try {
-      const timer = setInterval(() => {
+      timer = setInterval(() => {
         try {
           if (stopped) return;
           if (propertyListener !== listener) {
-            stopped = true;
-            try { clearInterval(timer); } catch (err) { /* best-effort */ }
-            // Clears the shared instrumented entry only when no sibling
-            // watcher for this listener remains active (refcount).
-            releaseWatcher(true);
+            stopWatcher();
             return;
           }
           const current = resolveListenerMethod(listener, name, own);
+          // Re-check identity after resolving: the method getter may have
+          // reassigned `wallpaperPropertyListener` mid-resolve, in which
+          // case the new listener already received the buffered payload
+          // (its setter/sync replay ran during the getter). Invoking the
+          // now-stale listener with the same payload would duplicate it.
+          if (propertyListener !== listener) return;
           if (current === lastSeen) return;
           lastSeen = current;
           if (typeof current !== 'function') return;
@@ -988,6 +1066,12 @@
             freshPerAccess = resolveListenerMethod(listener, name, own) !== current;
           } catch (err) { freshPerAccess = false; }
           if (freshPerAccess && watcherReplayMatches(listener, name, payload)) return;
+          // Re-check again before invoking: the fresh-per-access
+          // re-resolve above is another resolve that may have reassigned
+          // the current listener mid-resolve (see the check after the
+          // first resolve). Drop this delivery if it changed; record
+          // nothing for the stale listener.
+          if (propertyListener !== listener) return;
           try {
             // Record the attempt before invoking (see `deliverProperties`):
             // a reentrant reassignment during the callback must not
@@ -1008,6 +1092,16 @@
           }
         } catch (err) { /* the watcher must never break the page */ }
       }, 50);
+      // Register this watcher's stop function so a listener switch can
+      // flush it synchronously (see `stopListenerWatchers`).
+      try {
+        let stops = listenerWatcherStops.get(listener);
+        if (!stops) {
+          stops = {};
+          listenerWatcherStops.set(listener, stops);
+        }
+        stops[name] = stopWatcher;
+      } catch (err) { /* best-effort: the tick identity check still retires it */ }
     } catch (err) {
       // No timers in this environment: dispatch-time delivery still works.
       // This watcher never started, so it must not hold a refcount share.
@@ -1217,6 +1311,13 @@
           if ((own.sourceGetter || own.sourceSetterFromPrototype) && !own.callingSourceSetter) {
             try {
               const resolved = resolveListenerMethod(listener, name, own);
+              // Re-check identity after resolving: the getter may have
+              // reassigned `wallpaperPropertyListener` mid-resolve, in
+              // which case the new listener already received this
+              // payload (its setter/sync replay ran during the getter).
+              // Drop this delivery instead of invoking the stale
+              // listener with the same buffered payload.
+              if (propertyListener !== listener) return;
               if (typeof resolved === 'function') targetFn = resolved;
             } catch (err) { /* keep the assigned fn */ }
           }
@@ -1241,6 +1342,13 @@
             } catch (err) { freshPerAccess = false; }
             if (freshPerAccess) return;
           }
+          // Re-check identity before invoking: every resolve above
+          // (the getter-result resolve, `effectiveListenerFn`, and the
+          // fresh-per-access re-resolve) may have reassigned the current
+          // listener mid-resolve, delivering this payload to the new
+          // listener already. Drop the delivery if it changed; record
+          // nothing for the stale listener.
+          if (propertyListener !== listener) return;
           // Record the attempt before invoking (see `deliverProperties`):
           // a reentrant reassignment of this method during the callback
           // must not duplicate-apply via the inner replay.

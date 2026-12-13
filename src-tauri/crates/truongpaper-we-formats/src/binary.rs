@@ -1792,9 +1792,15 @@ fn vp8l_read_huffman_code(br: &mut Vp8lBits, alphabet: u16) -> Option<MiniHuff> 
         if one_symbol >= alphabet {
             return None;
         }
-        if zero_symbol == one_symbol {
-            return Some(MiniHuff::Single(zero_symbol));
-        }
+        // Equal symbols do NOT collapse to a zero-bit `Single`: the
+        // decoder's simple-code path builds a two-node tree
+        // (`build_two_node`) even when both nodes carry the same symbol,
+        // consuming exactly 1 bit per symbol read. Collapsing it here
+        // desynced the prescan stream (every following symbol was read
+        // from the wrong bit position, undercounting meta-Huffman
+        // groups past the 2048 cap) — fall through to the 1-bit
+        // two-symbol table below, which returns the same symbol for
+        // either bit while consuming that bit.
         // Code 0 is the FIRST symbol and code 1 the second, whatever
         // their numeric order — a lengths-derived canonical table would
         // sort them numerically and swap the codes.
@@ -2238,9 +2244,13 @@ impl OverwrittenCharge {
 /// `width_stride * vs` each, `first_row_upsample_dest` is
 /// `vs * width_stride * ratio`, and `upsample_dest` is
 /// `width_stride * ratio * fix * 8`, the last four only for subsampled
-/// frames; `width_stride` is `hs * ceil(w / (8*h_max)) * 8` and `ratio`
-/// is `(h_max/hs) * (v_max/vs)`. A zero sampling nibble is malformed:
-/// fail closed at the cap.
+/// frames; `width_stride` is `hs * ceil(w / (8*h_max_prefix)) * 8` with
+/// `h_max_prefix` the running maximum of `hs` up to this component
+/// (zune's `setup_component_params` folds each component into
+/// `h_max`/`mcu_x` in order and freezes its stride there — a later
+/// component raising `h_max` does not shrink earlier strides) and
+/// `ratio` is the final-maxima factor `(h_max/hs) * (v_max/vs)`. A zero
+/// sampling nibble is malformed: fail closed at the cap.
 fn embedded_jpeg_scratch_bytes(w: u32, sampling: &[(u32, u32)]) -> u64 {
     const CAP: u64 = 512 * 1024 * 1024;
     if sampling.is_empty() {
@@ -2251,17 +2261,19 @@ fn embedded_jpeg_scratch_bytes(w: u32, sampling: &[(u32, u32)]) -> u64 {
     if h_max == 0 || v_max == 0 {
         return CAP;
     }
-    let mcus_x = u64::from(w).div_ceil(8 * u64::from(h_max));
     let interleaved = h_max != 1 || v_max != 1;
     // zune's annoying-bug correction trigger: luma (first component)
     // sampled 2x in either direction.
     let luma_gt_1 = sampling[0].0 == 2 || sampling[0].1 == 2;
     let mut total = 0u64;
     let mut max_stride = 0u64;
+    let mut prefix_h_max = 0u64;
     for (idx, &(hs, vs)) in sampling.iter().enumerate() {
         if hs == 0 || vs == 0 {
             return CAP;
         }
+        prefix_h_max = prefix_h_max.max(u64::from(hs));
+        let mcus_x = u64::from(w).div_ceil(8 * prefix_h_max);
         let width_stride = u64::from(hs).saturating_mul(mcus_x).saturating_mul(8);
         max_stride = max_stride.max(width_stride);
         let (hs, vs) = (u64::from(hs), u64::from(vs));
@@ -3923,6 +3935,47 @@ mod tests {
             err.to_string().contains("meta-Huffman"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn vp8l_equal_symbol_simple_code_consumes_one_bit_per_symbol() {
+        struct BW(Vec<u8>, usize);
+        impl BW {
+            fn put(&mut self, val: u32, n: u32) {
+                for i in 0..n {
+                    let idx = self.1 / 8;
+                    if idx == self.0.len() {
+                        self.0.push(0);
+                    }
+                    if (val >> i) & 1 == 1 {
+                        self.0[idx] |= 1 << (self.1 % 8);
+                    }
+                    self.1 += 1;
+                }
+            }
+        }
+        let mut bw = BW(Vec::new(), 0);
+        // Simple code, 2 symbols, both = 5 (8-bit first symbol form),
+        // then sentinel bits 1,0,1,1 for alignment checks.
+        bw.put(1, 1);
+        bw.put(1, 1);
+        bw.put(1, 1);
+        bw.put(5, 8);
+        bw.put(5, 8);
+        bw.put(0b1101, 4);
+        let mut br = Vp8lBits {
+            data: &bw.0,
+            pos: 0,
+        };
+        let tree = vp8l_read_huffman_code(&mut br, 256).expect("simple code parses");
+        // image-webp's build_two_node consumes 1 bit/symbol even when
+        // both nodes carry the same symbol: two reads return 5 and
+        // leave the reader aligned on the sentinel bits.
+        assert_eq!(mini_read_symbol(&mut br, &tree), Some(5));
+        assert_eq!(mini_read_symbol(&mut br, &tree), Some(5));
+        // The two symbol reads consumed the sentinel's low bits (1,0);
+        // the remaining sentinel bits (1,1) are still aligned.
+        assert_eq!(br.read(2), Some(0b11));
     }
 
     #[test]

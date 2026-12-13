@@ -353,16 +353,29 @@ fn wav_any_fmt_zero_rate(bytes: &[u8]) -> bool {
                             return true;
                         }
                         // Channel count vs channel-mask popcount:
-                        // symphonia's `fix_channel_mask` shifts by the
-                        // difference (`1 << channel_diff`, up to a
-                        // u16 channel count) — a mismatch beyond the
-                        // shift width panics in debug builds (and wraps
-                        // bogusly in release). Any mismatch is refused
-                        // pre-probe instead of reaching that shift.
+                        // symphonia's `fix_channel_mask` ADJUSTS most
+                        // mismatches instead of rejecting them (mask 0
+                        // gains low channel bits; excess ones are
+                        // stripped from the top), so only the shapes
+                        // whose adjustment shifts overflow are refused
+                        // pre-probe. Deriving from its code: with
+                        // `channel_diff = n_channels - popcount > 0` it
+                        // computes `((1 << channel_diff) - 1) << shift`
+                        // where `shift = 32 - (!mask).leading_ones()` —
+                        // the first shift panics (debug) when
+                        // `channel_diff >= 32`, and the second when
+                        // `shift >= 32`, i.e. when `!mask` has no leading
+                        // ones, i.e. the mask's top bit is set. Every
+                        // other mismatch is shift-safe: `popcount >=
+                        // n_channels` only clears top bits one by one
+                        // (shifts <= 31), mask 0 with a small channel
+                        // count shifts by 0, and a too-few mask without
+                        // the top bit shifts by (highest set bit + 1).
                         let channels = bytes.get(pos + 8 + 2..pos + 8 + 4).map(le16);
                         let mask = bytes.get(pos + 8 + 20..pos + 8 + 24).map(le32);
                         if let (Some(ch), Some(mask)) = (channels, mask) {
-                            if mask.count_ones() != u32::from(ch) {
+                            let channel_diff = i32::from(ch) - mask.count_ones() as i32;
+                            if channel_diff > 0 && (channel_diff >= 32 || mask & 0x8000_0000 != 0) {
                                 return true;
                             }
                         }
@@ -2160,9 +2173,9 @@ fn ogg_any_setup_packet_dangerous(bytes: &[u8], max_alloc: u64) -> bool {
     let mut scan_budget = OggScanBudget::new(bytes.len());
     // Per-serial partial packets (see `ogg_metadata_lengths_dangerous`).
     let mut partials: std::collections::HashMap<u32, Vec<u8>> = std::collections::HashMap::new();
-    // Per-serial symphonia-valid ident `(n_channels, bs1_exp)` from the
-    // `\x01vorbis` packet preceding each setup packet (see below).
-    let mut ident_by_serial: std::collections::HashMap<u32, Option<(u32, u32)>> =
+    // Per-serial symphonia-valid ident `(n_channels, bs0_exp, bs1_exp)`
+    // from the `\x01vorbis` packet preceding each setup packet (see below).
+    let mut ident_by_serial: std::collections::HashMap<u32, Option<(u32, u32, u32)>> =
         std::collections::HashMap::new();
     let mut setup_packets = 0usize;
     while let Some(page) = ogg_next_valid_page_budgeted(bytes, &mut pos, &mut scan_budget) {
@@ -2182,7 +2195,9 @@ fn ogg_any_setup_packet_dangerous(bytes: &[u8], max_alloc: u64) -> bool {
                 // couplings/multiplex widths) and long-block exponent
                 // (floor1 rangebits bound). Only a symphonia-valid
                 // ident (1..=32 channels, blocksize exps 6..=13,
-                // bs0 <= bs1) is recorded; anything else leaves the
+                // bs0 <= bs1) is recorded — bs0_exp bounds floor1
+                // rangebits when a short-block mode exists (the modes
+                // walk in the setup tail knows); anything else leaves the
                 // setup checks that need it skipped (symphonia rejects
                 // such an ident gracefully before ever reading setup).
                 if packet.starts_with(b"\x01vorbis") && packet.len() >= 29 {
@@ -2194,7 +2209,7 @@ fn ogg_any_setup_packet_dangerous(bytes: &[u8], max_alloc: u64) -> bool {
                         && (6..=13).contains(&bs1_exp)
                         && bs0_exp <= bs1_exp
                     {
-                        ident_by_serial.insert(serial, Some((channels, bs1_exp)));
+                        ident_by_serial.insert(serial, Some((channels, bs0_exp, bs1_exp)));
                     } else {
                         ident_by_serial.insert(serial, None);
                     }
@@ -2264,7 +2279,7 @@ fn vorbis_setup_codebooks_dangerous(bytes: &[u8], max_alloc: u64) -> bool {
 fn vorbis_setup_packet_codebooks_dangerous(
     packet: &[u8],
     max_alloc: u64,
-    ident: Option<(u32, u32)>,
+    ident: Option<(u32, u32, u32)>,
 ) -> bool {
     let mut br = LsbBitReader {
         data: &packet[7..],
@@ -2451,7 +2466,7 @@ fn vorbis_setup_packet_codebooks_dangerous(
 fn vorbis_setup_tail_dangerous(
     br: &mut LsbBitReader<'_>,
     codebook_count: u32,
-    ident: Option<(u32, u32)>,
+    ident: Option<(u32, u32, u32)>,
 ) -> bool {
     // Time-domain transforms: 6-bit count + 1, 16 bits each.
     let Some(count) = br.read_bits(6).map(|v| v + 1) else {
@@ -2467,6 +2482,13 @@ fn vorbis_setup_tail_dangerous(
         return false;
     };
     let floor_count = count;
+    // Largest floor1 `rangebits` seen (the implicit x endpoint is
+    // `1 << rangebits`): checked against the SMALLEST block size any
+    // mode can select once the modes walk below has run — a short-block
+    // mode synthesizes floor1 into the `(1 << bs0_exp) >> 1` buffer, so
+    // `rangebits >= bs0_exp` panics `render_line` there even when it
+    // fits the long-block buffer (`rangebits < bs1_exp`).
+    let mut max_floor1_rangebits: Option<u32> = None;
     for _ in 0..count {
         let Some(floor_type) = br.read_bits(16) else {
             return false;
@@ -2544,8 +2566,13 @@ fn vorbis_setup_tail_dangerous(
                 // `rangebits < bs1_exp` — or synthesis panics indexing
                 // past the buffer. (Ident-validated bs1_exp only; with
                 // no valid ident symphonia rejects the stream before
-                // setup, so there is nothing to bound against.)
-                if let Some((_, bs1_exp)) = ident {
+                // setup, so there is nothing to bound against.) The
+                // tighter short-block bound (`rangebits < bs0_exp` when
+                // any mode uses short blocks) is applied after the
+                // modes walk, which is the first point short-block usage
+                // is known — see `max_floor1_rangebits`.
+                max_floor1_rangebits = Some(max_floor1_rangebits.unwrap_or(0).max(rangebits));
+                if let Some((_, _, bs1_exp)) = ident {
                     if rangebits >= bs1_exp {
                         return true;
                     }
@@ -2648,7 +2675,7 @@ fn vorbis_setup_tail_dangerous(
     // Shapes symphonia rejects gracefully for non-index reasons
     // (mapping type, reserved bits, window/transform types) simply
     // stop the walk, like every other graceful shape above.
-    let Some((audio_channels, _bs1_exp)) = ident else {
+    let Some((audio_channels, _bs0_exp, _bs1_exp)) = ident else {
         return false;
     };
     if audio_channels == 0 {
@@ -2764,9 +2791,13 @@ fn vorbis_setup_tail_dangerous(
     let Some(mode_count) = br.read_bits(6).map(|v| v + 1) else {
         return false;
     };
+    let mut any_short_block_mode = false;
     for _ in 0..mode_count {
-        if br.read_bits(1).is_none() {
+        let Some(blockflag) = br.read_bits(1) else {
             return false;
+        };
+        if blockflag == 0 {
+            any_short_block_mode = true;
         }
         let Some(window_type) = br.read_bits(16) else {
             return false;
@@ -2782,6 +2813,21 @@ fn vorbis_setup_tail_dangerous(
         }
         if mapping >= mapping_count {
             return true;
+        }
+    }
+    // Short-block floor1 bound, now that mode blockflags are known: the
+    // endpoint `1 << rangebits` must fit the SMALLEST used block's floor
+    // buffer — `(1 << bs0_exp) >> 1` when any mode selects short blocks —
+    // i.e. `rangebits < bs0_exp`, or floor1 synthesis in the short
+    // buffer indexes past its end (`render_line` panic). With only
+    // long-block modes the bs1 bound applied in the floors walk is the
+    // only bound. (Graceful-stop returns above never reach here, matching
+    // symphonia rejecting such setups before any packet decodes.)
+    if any_short_block_mode {
+        if let Some((_, bs0_exp, _)) = ident {
+            if max_floor1_rangebits.is_some_and(|rangebits| rangebits >= bs0_exp) {
+                return true;
+            }
         }
     }
     false
@@ -5605,6 +5651,7 @@ mod tests {
             submap_residue: u32,
             couplings: &[(u32, u32)],
             mode_mapping: u32,
+            blockflag: u32,
         ) -> Vec<u8> {
             let mut bw = BitWriter {
                 bytes: Vec::new(),
@@ -5673,7 +5720,7 @@ mod tests {
                 bw.write(submap_residue, 8);
             }
             bw.write(0, 6); // modes: 1
-            bw.write(0, 1); // blockflag
+            bw.write(blockflag, 1); // blockflag (0 = short, 1 = long)
             bw.write(0, 16); // window type
             bw.write(0, 16); // transform type
             bw.write(mode_mapping, 8);
@@ -5684,21 +5731,28 @@ mod tests {
             stream.extend_from_slice(&ogg_page(&pkt));
             stream
         }
-        let clean = stream_with_tail(false, 0, &[], 1, &[], 0, 0, &[], 0);
+        let clean = stream_with_tail(false, 0, &[], 1, &[], 0, 0, &[], 0, 0);
         assert!(
             !vorbis_setup_codebooks_dangerous(&clean, MAX_DECODED_SOUND_BYTES),
             "clean ident+setup must pass"
         );
         // Floor1: duplicate endpoint x (1<<rangebits) and duplicate 0
         // are dangerous; a clean unique x passes; rangebits reaching
-        // the long-block exponent overflows the floor buffer.
-        for (rangebits, xs, dangerous, label) in [
-            (4u32, &[16u32][..], true, "duplicate endpoint"),
-            (4, &[0][..], true, "duplicate zero endpoint"),
-            (4, &[5][..], false, "clean floor1"),
-            (8, &[5][..], true, "rangebits >= bs1_exp"),
+        // the long-block exponent overflows the floor buffer. The
+        // ident here is bs0_exp=6, bs1_exp=8: with a SHORT-block mode
+        // the bs0 bound applies (rangebits >= 6 overflows the short
+        // floor buffer), with only a long-block mode it does not.
+        for (rangebits, xs, blockflag, dangerous, label) in [
+            (4u32, &[16u32][..], 0u32, true, "duplicate endpoint"),
+            (4, &[0][..], 0, true, "duplicate zero endpoint"),
+            (4, &[5][..], 0, false, "clean floor1"),
+            (5, &[5][..], 0, false, "rangebits < bs0_exp short mode"),
+            (6, &[5][..], 0, true, "rangebits >= bs0_exp short mode"),
+            (6, &[5][..], 1, false, "rangebits >= bs0_exp long-only mode"),
+            (7, &[5][..], 1, false, "rangebits < bs1_exp long-only mode"),
+            (8, &[5][..], 1, true, "rangebits >= bs1_exp"),
         ] {
-            let stream = stream_with_tail(true, rangebits, xs, 1, &[], 0, 0, &[], 0);
+            let stream = stream_with_tail(true, rangebits, xs, 1, &[], 0, 0, &[], 0, blockflag);
             assert_eq!(
                 vorbis_setup_codebooks_dangerous(&stream, MAX_DECODED_SOUND_BYTES),
                 dangerous,
@@ -5708,27 +5762,27 @@ mod tests {
         // Mapping/mode index bounds (each differs from clean by one field).
         for (stream, label) in [
             (
-                stream_with_tail(false, 0, &[], 1, &[], 0, 1, &[], 0),
+                stream_with_tail(false, 0, &[], 1, &[], 0, 1, &[], 0, 0),
                 "submap residue >= residue count",
             ),
             (
-                stream_with_tail(false, 0, &[], 1, &[], 1, 0, &[], 0),
+                stream_with_tail(false, 0, &[], 1, &[], 1, 0, &[], 0, 0),
                 "submap floor >= floor count",
             ),
             (
-                stream_with_tail(false, 0, &[], 2, &[2, 0], 0, 0, &[], 0),
+                stream_with_tail(false, 0, &[], 2, &[2, 0], 0, 0, &[], 0, 0),
                 "mux >= num_submaps",
             ),
             (
-                stream_with_tail(false, 0, &[], 2, &[1, 0], 0, 0, &[], 0),
+                stream_with_tail(false, 0, &[], 2, &[1, 0], 0, 0, &[], 0, 0),
                 "clean 2-submap mux",
             ),
             (
-                stream_with_tail(false, 0, &[], 1, &[], 0, 0, &[(1, 1)], 0),
+                stream_with_tail(false, 0, &[], 1, &[], 0, 0, &[(1, 1)], 0, 0),
                 "coupling channels equal",
             ),
             (
-                stream_with_tail(false, 0, &[], 1, &[], 0, 0, &[], 1),
+                stream_with_tail(false, 0, &[], 1, &[], 0, 0, &[], 1, 0),
                 "mode mapping >= mapping count",
             ),
         ] {
@@ -6001,20 +6055,38 @@ mod tests {
             b.extend_from_slice(&0u32.to_le_bytes());
             b
         }
+        // symphonia's `fix_channel_mask` adjusts these mismatches
+        // shift-safely (too-few without the top bit, mask 0, too-many):
+        // all pass the gate.
         assert!(
-            declared_zero_sample_rate(&wav_extensible(2, 0b01)),
-            "popcount 1 != 2"
+            !declared_zero_sample_rate(&wav_extensible(2, 0b01)),
+            "popcount 1 < 2 without top bit: shift-safe adjustment"
         );
         assert!(
-            declared_zero_sample_rate(&wav_extensible(2, 0)),
-            "popcount 0 != 2"
+            !declared_zero_sample_rate(&wav_extensible(2, 0)),
+            "mask 0: shift-safe adjustment"
+        );
+        assert!(
+            !declared_zero_sample_rate(&wav_extensible(2, 0b111)),
+            "popcount 3 > 2: excess top bits stripped"
+        );
+        assert!(!declared_zero_sample_rate(&wav_extensible(2, 0b11)));
+        assert!(!declared_zero_sample_rate(&wav_extensible(1, 0b1)));
+        // Shift-overflow shapes still fail closed: a top-bit mask with
+        // too few ones (`<< 32` second shift) and a channel gap of
+        // >= 32 (`1 << channel_diff` first shift).
+        assert!(
+            declared_zero_sample_rate(&wav_extensible(2, 0x8000_0000)),
+            "top-bit mask, popcount 1 < 2 (fix_channel_mask shift-overflow shape)"
         );
         assert!(
             declared_zero_sample_rate(&wav_extensible(40, 0xFFFF_FFFF)),
             "popcount 32 != 40 (fix_channel_mask shift-overflow shape)"
         );
-        assert!(!declared_zero_sample_rate(&wav_extensible(2, 0b11)));
-        assert!(!declared_zero_sample_rate(&wav_extensible(1, 0b1)));
+        assert!(
+            declared_zero_sample_rate(&wav_extensible(40, 0)),
+            "mask 0 with channel_diff 40 >= 32 (fix_channel_mask shift-overflow shape)"
+        );
     }
 
     #[test]

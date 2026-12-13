@@ -7,7 +7,8 @@ import React, { useRef } from 'react';
 const defaultInvoke = async (cmd: string, _args?: unknown): Promise<unknown> =>
   cmd === 'steam_login_credentials' ? new Promise(() => {}) : null;
 const invokeMock = vi.fn(defaultInvoke);
-const saveMock = vi.fn(async (_opts: unknown): Promise<string | null> => '/tmp/playlists.json');
+const defaultSave = async (_opts: unknown): Promise<string | null> => '/tmp/playlists.json';
+const saveMock = vi.fn(defaultSave);
 vi.mock('@tauri-apps/api/core', () => ({
   invoke: (cmd: string, args?: unknown) => invokeMock(cmd, args),
   convertFileSrc: (p: string) => p,
@@ -30,7 +31,13 @@ beforeEach(() => {
   // implementation is restored explicitly.
   invokeMock.mockReset();
   invokeMock.mockImplementation(defaultInvoke);
-  saveMock.mockClear();
+  // Round-35: mockReset (not mockClear) for saveMock too — mockClear keeps
+  // queued mockResolvedValueOnce/mockImplementationOnce entries, so a Once
+  // impl armed by a failed/cancelled test would leak into the next one.
+  // Reset drops them; the default implementation is restored explicitly
+  // (mirrors the invokeMock pattern above).
+  saveMock.mockReset();
+  saveMock.mockImplementation(defaultSave);
   useAppStore.setState(initial, true);
   useFeedback.setState({ toasts: [] });
 });
@@ -199,6 +206,11 @@ describe('PresetBar', () => {
     // settle re-enable asserts at the end are only meaningful against
     // this mid-flight baseline.
     expect((screen.getByLabelText('Preset name') as HTMLInputElement).disabled).toBe(true);
+    // Round-35: the preset COMBO itself stays ENABLED mid-apply (A gated)
+    // — selecting B/C to queue behind A is the whole point of the chain
+    // below; a combo gated on applyPending would deadlock the queue (the
+    // settle asserts at the end cannot see that: it re-enables by then).
+    expect((combo() as HTMLButtonElement).disabled).toBe(false);
     await choose(/Bravo/);
     // Round-34: BETWEEN the chooses the combo shows Bravo as the current
     // selection (selected-not-applied: A's apply is still gated, so Bravo

@@ -384,12 +384,49 @@ pub fn migrate_photo_cache_default(conn: &Connection, s: &mut AppSettings) -> bo
 /// Longest accepted accelerator string.
 const MAX_HOTKEY_LEN: usize = 64;
 
+/// The stored settings blob as a JSON value, salvaged when it does
+/// not parse whole: an overflowing number literal or a >128-deep
+/// subtree makes `get_setting::<Value>` fail, which used to map to
+/// full defaults (a silent settings reset). The raw blob is read
+/// directly, overflow literals are neutralized (clamped) and the
+/// span salvage drops deep/malformed fields per-field, warned here;
+/// the per-field merge in [`load_settings`] then keeps each field
+/// that parses on its own. Absent (no row / no table) stays absent.
+fn stored_settings_value(conn: &Connection) -> Option<Value> {
+    let raw: Option<String> = match conn.query_row(
+        "SELECT value_json FROM settings WHERE key = ?1",
+        [SETTING_APP_SETTINGS],
+        |r| r.get(0),
+    ) {
+        Ok(value) => Some(value),
+        Err(rusqlite::Error::QueryReturnedNoRows) => None,
+        Err(_) => {
+            // No readable raw row (e.g. no settings table in a minimal
+            // database): keep the typed reader's verdict.
+            return get_setting::<Value>(conn, SETTING_APP_SETTINGS)
+                .ok()
+                .flatten();
+        }
+    };
+    let raw = raw?;
+    match serde_json::from_str::<Value>(&raw) {
+        Ok(value) => Some(value),
+        Err(err) => {
+            tracing::warn!(
+                "stored settings blob does not parse ({err}); \
+                 salvaging per-field (overflow/deep subtrees neutralized)"
+            );
+            crate::models::tolerant_json_value(&raw)
+        }
+    }
+}
+
 /// Loads [`AppSettings`] (stored blob merged over defaults), then overlays the photo keys that
 /// `photo_*` commands write directly.
 pub fn load_settings(conn: &Connection) -> AppSettings {
     let defaults = AppSettings::default();
-    let mut s = match get_setting::<Value>(conn, SETTING_APP_SETTINGS) {
-        Ok(Some(stored)) => match merge_settings_patch(&defaults, &stored) {
+    let mut s = match stored_settings_value(conn) {
+        Some(stored) => match merge_settings_patch(&defaults, &stored) {
             Ok(merged) => merged,
             Err(err) => {
                 // One wrongly-typed field must not discard every other stored setting:
@@ -787,6 +824,31 @@ mod tests {
         );
         // Playlists keep their own 10 s minimum.
         assert_eq!(crate::db::MIN_PLAYLIST_INTERVAL_SECONDS, 10);
+    }
+
+    #[test]
+    fn stored_blob_overflow_and_depth_salvage_per_field() {
+        // An overflowing literal or a >128-deep subtree makes the
+        // whole Value parse fail; load_settings must salvage the
+        // valid fields instead of resetting everything to defaults.
+        let conn = test_db();
+        let deep = "[".repeat(200) + &"]".repeat(200);
+        let raw = format!(
+            r#"{{"rotationIntervalSeconds":900,"transitionDurationSeconds":1e999,"unknownDeep":{deep}}}"#
+        );
+        set_setting(
+            &conn,
+            SETTING_APP_SETTINGS,
+            &json!({"rotationIntervalSeconds": 60}),
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE settings SET value_json = ?1 WHERE key = ?2",
+            rusqlite::params![raw, SETTING_APP_SETTINGS],
+        )
+        .unwrap();
+        let loaded = load_settings(&conn);
+        assert_eq!(loaded.rotation_interval_seconds, 900);
     }
 
     #[test]

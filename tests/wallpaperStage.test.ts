@@ -4,22 +4,40 @@ import { expect, it, vi } from 'vitest';
 
 const stage = readFileSync(new URL('../src-tauri/src/wallpaper-stage.js', import.meta.url), 'utf8');
 
-function page(opts: { nullRootAtLoad?: boolean; reducedMotion?: boolean; computedOpacity?: string; computedOpacityThrows?: boolean; throwingStyleGetter?: boolean; throwingDisplaySetter?: boolean; throwingDisabledSetter?: boolean; rafThrowsOnce?: boolean; timerThrows?: boolean; throwingEventConstructor?: boolean; throwingHrefSetter?: boolean } = {}) {
+function page(opts: { nullRootAtLoad?: boolean; reducedMotion?: boolean; computedOpacity?: string; computedOpacityThrows?: boolean; throwingStyleGetter?: boolean; throwingDisplaySetter?: boolean; throwingDisplayGetter?: boolean; throwingDisabledSetter?: boolean; throwingDisabledGetter?: boolean; rafThrowsOnce?: boolean; timerThrows?: boolean; throwingEventConstructor?: boolean; throwingHrefSetter?: boolean } = {}) {
   // Stateful cover presence (round-28 #3): the conceal CSS zeroes the
   // root's opacity while the cover is appended AND ACTIVE, so a
   // faithful getComputedStyle fake must return 0 in exactly that
   // window — a reveal reading under the active cover (the old
   // capture-after-append mutant) reads 0 where the natural value
   // belongs, and the fade pin below fails. Reveal's live read is only
-  // faithful while the cover is temporarily neutralized
-  // (sheet `disabled` AND `style.display = 'none'`), hence both checks
-  // (round-30 #19) — display alone is not the load-bearing leg.
+  // faithful while the cover sheet is DISABLED: `display:none` on a
+  // <style> element does NOT deactivate its sheet (a style element is
+  // display:none by default and still applies), so covered-ness keys
+  // on `disabled` ALONE (round-35) — the old fake also keyed on
+  // display, letting a display-only neutralization read as uncovered.
   let coverAppended = false;
   // Round-30 #19: the fake cover carries a `disabled` field like the real
   // <style> element — neutralizing a sheet is `disabled = true` on the
   // element (display:none alone does NOT deactivate its sheet), so a
   // display-only fake could not distinguish the load-bearing leg.
   const cover = { textContent: '', style: { display: '' }, disabled: false, remove: vi.fn(() => { coverAppended = false; }) };
+  // Round-35: `disabled` is a REAL accessor over an internal level (the
+  // sheet state the cascade sees), recording every landed write in
+  // disabledSets. The fault opts below redefine ONE side (throwing
+  // getter or setter) while the internal level keeps tracking what the
+  // sheet actually does — getComputedStyle reads the LEVEL, never the
+  // possibly-throwing JS getter, exactly like a real cascade ignores a
+  // throwing IDL getter on the element.
+  let disabledLevel = false;
+  const disabledSets: boolean[] = [];
+  const recordDisabledSet = (value: boolean) => { disabledSets.push(Boolean(value)); disabledLevel = Boolean(value); };
+  Object.defineProperty(cover, 'disabled', {
+    configurable: true,
+    enumerable: true,
+    get: () => disabledLevel,
+    set: recordDisabledSet,
+  });
   // Round-31 #26: a cover whose `style` GETTER throws (exotic fake/engine):
   // the stage's guarded captures must not let it abort the reveal before
   // the load-bearing `disabled` leg runs.
@@ -42,13 +60,36 @@ function page(opts: { nullRootAtLoad?: boolean; reducedMotion?: boolean; compute
   }
   // Round-33 twin: a cover whose `disabled` SETTER throws: the display
   // leg (and the reveal as a whole) must still proceed — each
-  // neutralization leg is guarded independently (round-30).
+  // neutralization leg is guarded independently (round-30). The sheet
+  // stays ENABLED (the refused write never lands in disabledLevel), so
+  // under round-35 covered semantics the live read yields 0 — pinned in
+  // that leg's fade-target assert.
   if (opts.throwingDisabledSetter) {
-    let disabledLevel = false;
     Object.defineProperty(cover, 'disabled', {
       configurable: true,
       get: () => disabledLevel,
       set: () => { throw new Error('disabled setter exploded'); },
+    });
+  }
+  // Round-35: a cover whose `disabled` GETTER throws (setter works): the
+  // stage's guarded prior-state CAPTURE must swallow the throw and still
+  // run the load-bearing neutralization + restore legs.
+  if (opts.throwingDisabledGetter) {
+    Object.defineProperty(cover, 'disabled', {
+      configurable: true,
+      get: () => { throw new Error('disabled getter exploded'); },
+      set: recordDisabledSet,
+    });
+  }
+  // Round-35: a cover whose style DISPLAY GETTER throws (setter works):
+  // the guarded display capture must swallow it and the reveal proceed.
+  if (opts.throwingDisplayGetter) {
+    Object.defineProperty(cover.style, 'display', {
+      configurable: true,
+      get: () => { throw new Error('display getter exploded'); },
+      // Writes land nowhere observable (the getter always throws) — the
+      // setter exists so the stage's neutralization/restore writes run.
+      set: () => {},
     });
   }
   // Round-33: mutable clock-fault toggles for the ready handshake —
@@ -114,16 +155,16 @@ function page(opts: { nullRootAtLoad?: boolean; reducedMotion?: boolean; compute
   const displayDuringReads: string[] = [];
   const getComputedStyle = vi.fn((_el: unknown) => {
     if (opts.computedOpacityThrows) throw new Error('getComputedStyle unavailable');
-    disabledDuringReads.push(cover.disabled);
-    try { displayDuringReads.push(cover.style.display); } catch { displayDuringReads.push('<style getter throws>'); }
-    // While the cover is appended and active the root computes to
-    // opacity 0 (`:root { opacity: 0 !important; }`) — keyed on cover
-    // presence + neutralization state: the cover is neutralized only
-    // when BOTH display:none AND the sheet disabled are in effect (a
-    // real <style> stays in the cascade under display:none alone).
-    let displayDuringRead = '';
-    try { displayDuringRead = cover.style.display; } catch { displayDuringRead = ''; }
-    const covered = coverAppended && displayDuringRead !== 'none' && !cover.disabled;
+    // Internal sheet level (never the JS getter, which may throw): this
+    // is the state the real cascade would see during the read.
+    disabledDuringReads.push(disabledLevel);
+    try { displayDuringReads.push(cover.style.display); } catch { displayDuringReads.push('<display getter throws>'); }
+    // While the cover is appended and its sheet is ENABLED the root
+    // computes to opacity 0 (`:root { opacity: 0 !important; }`).
+    // Round-35: covered keys on `disabled` ALONE — display:none on the
+    // style element does not deactivate its sheet, so a display-only
+    // "neutralization" leaves the page covered (opacity 0).
+    const covered = coverAppended && !disabledLevel;
     return { opacity: covered ? '0' : (opts.computedOpacity ?? '1') };
   });
   // Queued (NOT synchronous) frame/timer clocks: the ready handshake is a
@@ -156,7 +197,7 @@ function page(opts: { nullRootAtLoad?: boolean; reducedMotion?: boolean; compute
   const signalReady = win.__truongpaper_signal_ready as (() => void) | undefined;
   const stepRaf = () => { const cb = rafQueue.shift(); if (cb) cb(0); };
   const fireTimers = () => { for (const timer of timers.splice(0)) timer.cb(); };
-  return { cover, root, win, document, matchMedia, getComputedStyle, dispatched, reveal, observers, rafQueue, timers, signalReady, stepRaf, fireTimers, createdTags, disabledDuringReads, displayDuringReads, clockFaults, eventFaults, hrefFaults, readyHrefSets: () => hrefSets };
+  return { cover, root, win, document, matchMedia, getComputedStyle, dispatched, reveal, observers, rafQueue, timers, signalReady, stepRaf, fireTimers, createdTags, disabledDuringReads, displayDuringReads, disabledSets, clockFaults, eventFaults, hrefFaults, readyHrefSets: () => hrefSets };
 }
 
 it('round-26: normal load conceals IMMEDIATELY (cover appended before any reveal) as a <style> carrying the opacity CSS', () => {
@@ -412,6 +453,13 @@ it("round-25: reveal fade animates from 0 to the root's computed opacity with th
   // read with the cover neutralized, and a mutant reading under the
   // active cover (capture-after-append; reads this 0) fails the 0.42 pin.
   expect(p.getComputedStyle(p.root)).toEqual({ opacity: '0' });
+  // Round-35 covered semantics: display:none ALONE does not neutralize a
+  // real <style> sheet — with the sheet still enabled the root still
+  // computes to 0. (Only `disabled` uncovers it, asserted next via the
+  // reveal's own read.)
+  p.cover.style.display = 'none';
+  expect(p.getComputedStyle(p.root)).toEqual({ opacity: '0' });
+  p.cover.style.display = '';
   // Round-30 #19: isolate the reveal's OWN live read — it must run with
   // the sheet disabled (the load-bearing neutralization for a real
   // <style>; display:none alone leaves the !important rule live).
@@ -575,26 +623,71 @@ it('round-33: a THROWING cover.style display SETTER does not abort reveal — th
   expect(p.dispatched).toEqual(['truongpaper:revealed']);
 });
 
-it('round-33: a THROWING cover disabled SETTER does not abort reveal — the display leg carries and the reveal completes', () => {
+it('round-33: a THROWING cover disabled SETTER does not abort reveal — the display leg lands but does NOT neutralize (fade target 0), and the reveal completes', () => {
   const p = page({ throwingDisabledSetter: true });
   // Precondition: writing disabled really throws on this fake (reads work).
   expect(() => { p.cover.disabled = true; }).toThrow(/disabled setter exploded/);
   expect(p.cover.disabled).toBe(false); // the refused write never landed
   // The load-bearing leg is refused, but each leg is guarded
-  // independently: display:none still neutralizes on this fake, the
-  // live read + fade + remove + dispatch all run, and the restore's
-  // own refused write is swallowed too.
+  // independently: display:none lands, the live read + fade + remove +
+  // dispatch all run, and the restore's own refused write is swallowed
+  // too. Round-35 covered semantics: display:none alone leaves the
+  // sheet ENABLED in the cascade, so the read yields 0 and the fade
+  // target is '0' (0→0) — the old fake's display-keyed covered calc
+  // wrongly read '1' here and hid exactly this production truth.
   p.reveal();
   expect(p.disabledDuringReads).toEqual([false]); // setter refused: sheet stayed enabled during the read
   expect(p.displayDuringReads).toEqual(['none']); // the display leg landed
   expect(p.root.animate).toHaveBeenCalledTimes(1);
   expect(p.root.animate).toHaveBeenCalledWith(
-    [{ opacity: 0 }, { opacity: '1' }],
+    [{ opacity: 0 }, { opacity: '0' }],
     { id: 'truongpaper-reveal', duration: 180, easing: 'ease-out' },
   );
   expect(p.cover.remove).toHaveBeenCalledTimes(1);
   expect(p.dispatched).toEqual(['truongpaper:revealed']);
   expect(p.cover.disabled).toBe(false); // still false: every refused write stayed refused, none leaked
+});
+
+it('round-35: a THROWING cover disabled GETTER does not abort reveal — guarded capture, neutralization + restore land, and a throwing first attempt stays retryable', () => {
+  const p = page({ throwingDisabledGetter: true, computedOpacity: '0.42' });
+  // Precondition: reading disabled really throws on this fake (writes work).
+  expect(() => p.cover.disabled).toThrow(/disabled getter exploded/);
+  // First attempt ALSO throws at animate: the reveal must propagate with
+  // the cover restored (disabled write-back landed despite the unreadable
+  // getter), no dispatch, no latch — the host retry re-runs it whole.
+  p.root.animate.mockImplementationOnce(() => { throw new TypeError('animate unavailable'); });
+  expect(() => p.reveal()).toThrow(/animate unavailable/);
+  expect(p.dispatched).toEqual([]);
+  expect(p.cover.remove).not.toHaveBeenCalled();
+  expect(p.disabledSets).toEqual([true, false]); // neutralize, then restore-on-catch
+  // Retry succeeds: capture still guarded, sheet disabled during the read
+  // (internal level), fade to the natural target, remove + dispatch once.
+  p.reveal();
+  expect(p.disabledDuringReads).toEqual([true, true]);
+  expect(p.disabledSets).toEqual([true, false, true, false]);
+  expect(p.root.animate).toHaveBeenCalledTimes(2);
+  expect(p.root.animate).toHaveBeenLastCalledWith(
+    [{ opacity: 0 }, { opacity: '0.42' }],
+    { id: 'truongpaper-reveal', duration: 180, easing: 'ease-out' },
+  );
+  expect(p.cover.remove).toHaveBeenCalledTimes(1);
+  expect(p.dispatched).toEqual(['truongpaper:revealed']);
+});
+
+it('round-35: a THROWING style display GETTER does not abort reveal — guarded capture, disabled neutralization carries the read', () => {
+  const p = page({ throwingDisplayGetter: true, computedOpacity: '0.42' });
+  // Precondition: reading style.display really throws (writes work).
+  expect(() => p.cover.style.display).toThrow(/display getter exploded/);
+  p.reveal();
+  expect(p.disabledDuringReads).toEqual([true]); // sheet disabled during the live read
+  expect(p.displayDuringReads).toEqual(['<display getter throws>']);
+  expect(p.root.animate).toHaveBeenCalledWith(
+    [{ opacity: 0 }, { opacity: '0.42' }],
+    { id: 'truongpaper-reveal', duration: 180, easing: 'ease-out' },
+  );
+  expect(p.disabledSets).toEqual([true, false]); // neutralize + restore landed
+  expect(p.cover.remove).toHaveBeenCalledTimes(1);
+  expect(p.dispatched).toEqual(['truongpaper:revealed']);
 });
 
 it('round-33: reduced-motion reveal NEVER reads getComputedStyle — a throwing read cannot abort it', () => {

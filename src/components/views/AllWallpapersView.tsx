@@ -487,6 +487,37 @@ export const AllWallpapersView: React.FC<{
       const key = (event as KeyboardEvent).key;
       if (key !== 'ArrowLeft' && key !== 'ArrowRight' && key !== 'ArrowUp' && key !== 'ArrowDown'
         && key !== 'PageDown' && key !== 'PageUp' && key !== 'Home' && key !== 'End' && key !== ' ' && key !== 'Spacebar') return;
+      // Keyboard scroll is user scroll input, like wheel/touch above: bump
+      // the per-flight user-scroll seq so the scroll event it produces next
+      // cannot pass the focus-landing reveal test and delete the away
+      // record — for a flight card focused (or its scroller focused/
+      // receiving the key), and for the body-away path below (which sets
+      // away here but never bumped the seq, so the following scroll within
+      // 1s of a focus landing deleted it again).
+      const activeEl = document.activeElement;
+      const bodyAway = activeEl === document.body && event.target === document.body;
+      for (const id of downloadInFlightRef.current) {
+        if (!bodyAway) {
+          const activeCard = activeEl instanceof Element ? activeEl.closest?.('.wallpaper-card.is-downloading') : null;
+          const activeCardId = activeCard?.getAttribute('data-workshop-id') ?? null;
+          const thisCardFocused = !!activeCard && (activeCardId === id || activeCardId === null);
+          const targetInThisCard = insideCardFor(id, event.target);
+          let scrollerHasCard = false;
+          if (!thisCardFocused && !targetInThisCard) {
+            let cardEl = downloadCardElRef.current.get(id) ?? null;
+            if (!cardEl || !cardEl.isConnected) {
+              const escaped = id.replace(/["\\]/g, '\\$&');
+              cardEl = document.querySelector(`.wallpaper-card.is-downloading[data-workshop-id="${escaped}"]`);
+              if (cardEl) downloadCardElRef.current.set(id, cardEl);
+            }
+            const hasCard = (el: EventTarget | null): boolean =>
+              !!cardEl && el instanceof Node && el !== document.body && el.contains(cardEl);
+            scrollerHasCard = hasCard(event.target) || hasCard(activeEl);
+          }
+          if (!thisCardFocused && !targetInThisCard && !scrollerHasCard) continue;
+        }
+        downloadUserScrollSeqByIdRef.current.set(id, ++downloadRevealSeqRef.current);
+      }
       if (document.activeElement !== document.body && event.target !== document.body) return;
       clearIfOutside(event);
       awayIfOutside(event);

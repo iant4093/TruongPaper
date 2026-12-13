@@ -8,6 +8,15 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 // settings_get reads back) — the null mock would publish null settings
 // over the store on the updateSettings verification read.
 let backendSettings: Record<string, unknown> = {};
+// Round-35: the mock's trim must be the RUST trim set (Unicode
+// Pattern_White_Space, src/lib/format.ts rustTrim), not JS trim() — the
+// sets differ on U+0085 (NEL: Rust trims, JS does not) and U+FEFF (JS
+// trims, Rust does not), so a JS-trimmed mock canonicalized
+// '\uFEFFauto' to 'auto' and '\u0085#1e90ff' to '' where the backend
+// stores '' and '#1e90ff' respectively.
+const mockRustTrim = (s: string): string =>
+  s.replace(/^[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+/, '')
+    .replace(/[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+$/, '');
 const invokeMock = vi.fn(async (cmd: string, args?: { settings?: Record<string, unknown> }) => {
   if (cmd === 'settings_update') {
     const patch = { ...(args?.settings ?? {}) };
@@ -18,7 +27,7 @@ const invokeMock = vi.fn(async (cmd: string, args?: { settings?: Record<string, 
     // persistence asserts below could not tell wire value from the
     // backend's canonical stored value.
     if (typeof patch.photoSchemeColor === 'string') {
-      const raw = patch.photoSchemeColor.trim();
+      const raw = mockRustTrim(patch.photoSchemeColor);
       if (/^auto$/i.test(raw)) {
         patch.photoSchemeColor = 'auto';
       } else {
@@ -141,6 +150,33 @@ describe('PhotoSchemeColorControls', () => {
     } finally {
       stubPlatform(originalPlatform);
       useAppStore.setState(initial, true);
+      backendSettings = {};
+      invokeMock.mockClear();
+    }
+  });
+
+  it('round-35: mock trim = rustTrim parity — FEFF-padded auto stores Don’t-change, NEL-padded hex stores the custom color', async () => {
+    // The backend-settings mock above canonicalizes settings_update like
+    // PhotoSchemeColor::parse: driven directly here through the same
+    // invokeMock seam the host test uses, each padded wire value must land
+    // EXACTLY as the Rust-trim backend would store it. A JS-trimmed mock
+    // inverts both legs (FEFF trimmed → 'auto'; NEL kept → parse fails '').
+    backendSettings = {};
+    const stored = async (wire: string) => {
+      await invokeMock('settings_update', { settings: { photoSchemeColor: wire } });
+      return ((await invokeMock('settings_get')) as { photoSchemeColor?: string }).photoSchemeColor;
+    };
+    try {
+      // U+FEFF is NOT Rust whitespace: '\uFEFFauto' is neither 'auto' nor
+      // hex after a Rust trim ⇒ stored Don’t-change ('').
+      await expect(stored('\uFEFFauto')).resolves.toBe('');
+      await expect(stored('\uFEFF#1e90ff')).resolves.toBe('');
+      await expect(stored('#1e90ff\uFEFF')).resolves.toBe('');
+      // U+0085 NEL IS Rust whitespace: padded hex trims and stores custom.
+      await expect(stored('\u0085#1E90FF')).resolves.toBe('#1e90ff');
+      await expect(stored('#1e90ff\u0085')).resolves.toBe('#1e90ff');
+      await expect(stored('\u0085auto\u0085')).resolves.toBe('auto');
+    } finally {
       backendSettings = {};
       invokeMock.mockClear();
     }

@@ -7,6 +7,46 @@
 // fires again, even after vi.useRealTimers() — probed empirically): the
 // inspect-settle restore schedules via rAF and framer-motion's modal exit
 // loop captured the dead rAF at import, so neither can complete there.
+// Round-35: framer-motion CAPTURES the global rAF at import time (its
+// frameloop binds the function it finds then), so a stub installed
+// mid-test on window.requestAnimationFrame never freezes the exit
+// animations — the NOT-STEAL twin below raced intermediate asserts
+// against a live exit clock. Install a delegating stub BEFORE any src
+// import (vi.hoisted runs above the imports): unfrozen it forwards to
+// the real rAF untouched; frozen it queues callbacks until thaw()
+// replays them through the real clock. Framer captured THIS stub, so
+// freeze()/thaw() deterministically hold/release its frame loop.
+const rafControl = vi.hoisted(() => {
+  const realRaf = typeof globalThis.requestAnimationFrame === 'function'
+    ? globalThis.requestAnimationFrame.bind(globalThis) : null;
+  const realCancel = typeof globalThis.cancelAnimationFrame === 'function'
+    ? globalThis.cancelAnimationFrame.bind(globalThis) : null;
+  const queue = new Map<number, FrameRequestCallback>();
+  let seq = 0;
+  let frozen = false;
+  globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+    if (!frozen && realRaf) return realRaf(cb);
+    const id = ++seq;
+    queue.set(id, cb);
+    return id;
+  }) as typeof globalThis.requestAnimationFrame;
+  globalThis.cancelAnimationFrame = ((id: number) => {
+    if (queue.delete(id)) return;
+    realCancel?.(id);
+  }) as typeof globalThis.cancelAnimationFrame;
+  return {
+    freeze() { frozen = true; },
+    thaw() {
+      frozen = false;
+      const stranded = [...queue.values()];
+      queue.clear();
+      for (const cb of stranded) {
+        if (realRaf) realRaf(cb);
+        else cb(performance.now());
+      }
+    },
+  };
+});
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 const invokeMock = vi.fn();
@@ -28,7 +68,7 @@ beforeEach(() => {
   invokeMock.mockReset();
   invokeMock.mockImplementation(async (cmd: string, args?: { query?: { page: number }; urlOrId?: string }) => cmd === 'steam_browse_workshop' ? { ...page, page: args?.query?.page ?? 1 } : cmd === 'steam_inspect_url' ? { ...item, workshopId: args?.urlOrId ?? item.workshopId } : { residentBytes: 32 * 1024 * 1024 });
 });
-afterEach(() => { cleanup(); document.body.removeAttribute('tabindex'); });
+afterEach(() => { rafControl.thaw(); cleanup(); document.body.removeAttribute('tabindex'); });
 
 it('restores focus to the preview tile after an inspect FAILURE settles (tile disable dropped focus mid-flight)', async () => {
   let rejectInspect!: (err: Error) => void;
@@ -133,25 +173,18 @@ it('modal-close NOT-STEAL twin: focusing a real control during the dialog exit m
   }
   await act(async () => { releaseInspect(item); });
   expect(await screen.findByRole('dialog', { name: 'Workshop Preview' })).toBeTruthy();
-  // Round-34: FREEZE the frame clock BEFORE the async act close — the
-  // async act flushes frames, so without the stub the framer exit could
+  // Round-35: FREEZE the frame clock BEFORE the async act close — the
+  // async act flushes frames, so without the freeze the framer exit could
   // complete (dialog unmounting) before the search-box focus below,
   // racing the intermediate asserts and re-opening the not-steal window
-  // this twin exists to pin. Drain one real frame first (the inspect
-  // settle rAF queued on the real clock fires harmlessly while the
-  // preview is open), then stub, close, and focus inside the freeze.
+  // this twin exists to pin. The freeze now works because rafControl's
+  // stub (vi.hoisted, above) was installed before framer-motion captured
+  // rAF at import. Drain one real frame first (the inspect settle rAF
+  // queued on the real clock fires harmlessly while the preview is open),
+  // then freeze, close, and focus inside the freeze.
   await act(async () => { await new Promise<void>((resolve) => { requestAnimationFrame(() => resolve()); }); });
   expect(await screen.findByRole('dialog', { name: 'Workshop Preview' })).toBeTruthy();
-  const rafQueue = new Map<number, FrameRequestCallback>();
-  let rafSeq = 0;
-  const origRaf = window.requestAnimationFrame;
-  const origCancelRaf = window.cancelAnimationFrame;
-  window.requestAnimationFrame = ((cb: FrameRequestCallback) => {
-    const id = ++rafSeq;
-    rafQueue.set(id, cb);
-    return id;
-  }) as typeof window.requestAnimationFrame;
-  window.cancelAnimationFrame = ((id: number) => { rafQueue.delete(id); }) as typeof window.cancelAnimationFrame;
+  rafControl.freeze();
   try {
     await act(async () => { useAppStore.getState().closeWorkshopPreview(); });
     // Intermediate (frozen clock, deterministic): the dialog is still
@@ -165,14 +198,10 @@ it('modal-close NOT-STEAL twin: focusing a real control during the dialog exit m
     expect(document.activeElement).toBe(searchInput);
     expect(document.activeElement).not.toBe(tileDuringExit);
   } finally {
-    // Restore the real clock AND flush stub-queued callbacks through
-    // it — otherwise the exit/retry continuations never run and the
+    // Thaw: queued frame callbacks replay through the real clock —
+    // otherwise the exit/retry continuations never run and the
     // post-dialog asserts below would pass vacuously.
-    const stranded = [...rafQueue.values()];
-    rafQueue.clear();
-    window.requestAnimationFrame = origRaf;
-    window.cancelAnimationFrame = origCancelRaf;
-    for (const cb of stranded) origRaf(cb);
+    rafControl.thaw();
   }
   // After the exit completes (dialog gone), the tile restore retry must
   // still NOT fire: focus sits on a real control, not <body>.

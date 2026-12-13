@@ -22,6 +22,7 @@ import { WallpaperCard } from '../src/components/WallpaperCard';
 import { useAppStore } from '../src/store/useAppStore';
 import { confirmAction, toast, useFeedback } from '../src/store/feedback';
 import { setSettingsBusy } from '../src/components/settingsBusy';
+import { setPlaylistsBusy } from '../src/components/playlistsBusy';
 import { filterWorkshopItems, isLocalSteamItem } from '../src/components/views/SteamWorkshopView';
 
 /** Wallpaper tiles (focusable, not clickable: the highlight marks the current wallpaper). */
@@ -215,6 +216,57 @@ describe('toasts and confirmations', () => {
     await act(async () => { fireEvent.click(within(dialog2).getByRole('button', { name: 'Second yes' })); });
     expect(await second).toBe(true);
     expect(secondSettled).toBe(true);
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+  });
+
+  it('round-35: queue promotion via CANCEL and via ESCAPE — the queued ask is shown after answer(false), still unsettled (cancel/Escape twins of the confirm-promotion leg above)', async () => {
+    render(<FeedbackHost />);
+    const track = (p: Promise<boolean>) => {
+      const state: { settled: boolean | null } = { settled: null };
+      void p.then((v) => { state.settled = v; });
+      return state;
+    };
+    // Leg 1 — CANCEL promotion: first ask answered false via its Cancel
+    // button; the queued ask promotes visible with its own title/message
+    // and must NOT settle on promotion (only its own answer resolves it).
+    let first!: Promise<boolean>;
+    let second!: Promise<boolean>;
+    act(() => { first = confirmAction('Cancel first?', 'Yes first'); });
+    act(() => { second = confirmAction('Cancel second?', 'Yes second', 'Queued behind the cancel.'); });
+    const firstState = track(first);
+    const secondState = track(second);
+    const dialog1 = screen.getByRole('alertdialog', { name: 'Cancel first?' });
+    expect(screen.queryByRole('alertdialog', { name: 'Cancel second?' })).toBeNull();
+    await act(async () => { fireEvent.click(within(dialog1).getByRole('button', { name: 'Cancel' })); });
+    expect(await first).toBe(false);
+    expect(firstState.settled).toBe(false);
+    const dialog2 = screen.getByRole('alertdialog', { name: 'Cancel second?' });
+    expect(within(dialog2).getByText('Queued behind the cancel.')).toBeTruthy();
+    await act(async () => {});
+    expect(secondState.settled).toBeNull(); // promoted, not settled
+    await act(async () => { fireEvent.click(within(dialog2).getByRole('button', { name: 'Cancel' })); });
+    expect(await second).toBe(false);
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    // Leg 2 — ESCAPE promotion: Escape on the first ask resolves it false
+    // and promotes the queued ask, again unsettled until its own Escape.
+    let third!: Promise<boolean>;
+    let fourth!: Promise<boolean>;
+    act(() => { third = confirmAction('Escape first?', 'Yes third'); });
+    act(() => { fourth = confirmAction('Escape second?', 'Yes fourth', 'Queued behind the Escape.'); });
+    const thirdState = track(third);
+    const fourthState = track(fourth);
+    expect(screen.getByRole('alertdialog', { name: 'Escape first?' })).toBeTruthy();
+    expect(screen.queryByRole('alertdialog', { name: 'Escape second?' })).toBeNull();
+    await act(async () => { fireEvent.keyDown(document, { key: 'Escape' }); });
+    expect(await third).toBe(false);
+    expect(thirdState.settled).toBe(false);
+    const dialog4 = screen.getByRole('alertdialog', { name: 'Escape second?' });
+    expect(within(dialog4).getByText('Queued behind the Escape.')).toBeTruthy();
+    await act(async () => {});
+    expect(fourthState.settled).toBeNull(); // promoted, not settled
+    await act(async () => { fireEvent.keyDown(document, { key: 'Escape' }); });
+    expect(await fourth).toBe(false);
+    expect(fourthState.settled).toBe(false);
     expect(screen.queryByRole('alertdialog')).toBeNull();
   });
 });
@@ -1551,6 +1603,146 @@ describe('Settings: backup & restore', () => {
     }
   });
 
+  // Round-35 helper for the missing-reconciliation + Download-missing
+  // outcome legs below: stub importBackup to report the given missing ids,
+  // drive the real Restore button + confirm, and hand back the attempts log
+  // the stubbed downloadWorkshopItem records into.
+  const restoreWithMissingIds = async (missingWorkshopIds: string[], downloadImpl: (id: string) => Promise<void>) => {
+    const realImportBackup = useAppStore.getState().importBackup;
+    const realDownload = useAppStore.getState().downloadWorkshopItem;
+    const attempts: string[] = [];
+    await act(async () => {
+      useAppStore.setState({
+        importBackup: async () => ({
+          settings: true, hotkeysSkipped: false, autostartSkipped: false, refreshFailures: [],
+          playlists: 0, favorites: 0, wallpapers: 0, missingWorkshopIds,
+        } as never),
+        downloadWorkshopItem: async (id: string) => { attempts.push(id); await downloadImpl(id); },
+      });
+    });
+    const restoreReal = async () => {
+      await act(async () => {
+        useAppStore.setState({ importBackup: realImportBackup, downloadWorkshopItem: realDownload });
+      });
+    };
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Restore from backup/ })); });
+    await act(async () => { fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Restore' })); });
+    return { attempts, restoreReal };
+  };
+
+  it('round-35: backup missing RECONCILIATION — an already-in-library id in missingWorkshopIds is neither offered nor downloaded', async () => {
+    await openApp();
+    await goto('Settings', /^Settings$/);
+    // The in-library id, derived from the LIVE library (not a literal that
+    // could drift from the shared backend contents).
+    const inLibrary = useAppStore.getState().wallpapers.find((w) => w.workshopId || w.wallpaperId.startsWith('workshop:'))!;
+    const inLibraryId = inLibrary.workshopId ?? inLibrary.wallpaperId.replace(/^workshop:/, '');
+    expect(inLibraryId).toBeTruthy();
+    const { attempts, restoreReal } = await restoreWithMissingIds([inLibraryId, '3800000009'], async () => {});
+    try {
+      // Offered count EXCLUDES the in-library id: (1), never (2) — the
+      // summary's raw list still carries both, so the reconciliation
+      // filter against the current library is what this pins.
+      expect(await screen.findByRole('button', { name: 'Download missing (1)' })).toBeTruthy();
+      expect(screen.queryByRole('button', { name: 'Download missing (2)' })).toBeNull();
+      await act(async () => { useFeedback.setState({ toasts: [] }); });
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Download missing (1)' })); });
+      // Only the genuinely-missing id was downloaded.
+      expect(attempts).toEqual(['3800000009']);
+      await waitFor(() => expect(useFeedback.getState().toasts.some((t) =>
+        t.tone === 'success' && t.message === 'Downloaded 1 wallpaper')).toBe(true));
+    } finally {
+      await restoreReal();
+    }
+  });
+
+  it('round-35: Download-missing CANCEL leg — every id rejecting with a cancel message shows NO error toast and NO success toast; ids stay missing', async () => {
+    await openApp();
+    await goto('Settings', /^Settings$/);
+    const { attempts, restoreReal } = await restoreWithMissingIds(
+      ['3800000001', '3800000002'],
+      async () => { throw new Error('Download cancelled by user'); },
+    );
+    try {
+      const missingBtn = await screen.findByRole('button', { name: 'Download missing (2)' });
+      await act(async () => { useFeedback.setState({ toasts: [] }); });
+      await act(async () => { fireEvent.click(missingBtn); });
+      expect(attempts).toEqual(['3800000001', '3800000002']);
+      // Settle: the batch re-enables its button (downloadingMissing cleared).
+      await waitFor(() => expect((screen.getByRole('button', { name: 'Download missing (2)' }) as HTMLButtonElement).disabled).toBe(false));
+      const toasts = useFeedback.getState().toasts;
+      // isCancelMessage suppression: a cancelled download is the user
+      // stopping it, not a failure — no error toast may claim otherwise,
+      // and with done=0 no success toast either. (The informational
+      // "Downloading…" toast is the only toast allowed.)
+      expect(toasts.some((t) => t.tone === 'error')).toBe(false);
+      expect(toasts.some((t) => t.tone === 'success')).toBe(false);
+      expect(toasts.some((t) => t.message.includes('could not be downloaded'))).toBe(false);
+      // Nothing downloaded: both ids stay offered as missing.
+      expect(screen.getByRole('button', { name: 'Download missing (2)' })).toBeTruthy();
+    } finally {
+      await restoreReal();
+    }
+  });
+
+  it('round-35: Download-missing ALL-FAILED leg — the per-id error toast shows but NO success toast fires (done guard)', async () => {
+    await openApp();
+    await goto('Settings', /^Settings$/);
+    const { attempts, restoreReal } = await restoreWithMissingIds(
+      ['3800000001', '3800000002'],
+      async () => { throw new Error('download exploded both'); },
+    );
+    try {
+      const missingBtn = await screen.findByRole('button', { name: 'Download missing (2)' });
+      await act(async () => { useFeedback.setState({ toasts: [] }); });
+      await act(async () => { fireEvent.click(missingBtn); });
+      expect(attempts).toEqual(['3800000001', '3800000002']);
+      await waitFor(() => expect(useFeedback.getState().toasts.some((t) =>
+        t.tone === 'error' && t.message.includes('Some wallpapers could not be downloaded') && t.message.includes('download exploded both'))).toBe(true));
+      // done=0 ⇒ `if (done) toast.success(...)` must not fire — an
+      // unguarded success toast ("Downloaded 0 wallpapers") fails here.
+      expect(useFeedback.getState().toasts.some((t) => t.tone === 'success')).toBe(false);
+      expect(useFeedback.getState().toasts.some((t) => t.message.startsWith('Downloaded'))).toBe(false);
+      // All failed: both ids stay offered.
+      expect(await screen.findByRole('button', { name: 'Download missing (2)' })).toBeTruthy();
+    } finally {
+      await restoreReal();
+    }
+  });
+
+  it('round-35: playlistsBusy gate — Save/Restore backup are REFUSED while a playlist save is in flight (disabled, no backup invoke, no restore dialog)', async () => {
+    await openApp();
+    await goto('Settings', /^Settings$/);
+    const internals = (window as unknown as { __TAURI_INTERNALS__: { invoke: (cmd: string, args?: unknown) => Promise<unknown> } }).__TAURI_INTERNALS__;
+    const invokeSpy = vi.spyOn(internals, 'invoke');
+    const cmdCalls = (cmd: string) => invokeSpy.mock.calls.filter(([c]) => c === cmd).length;
+    const exportBefore = cmdCalls('backup_export');
+    const importBefore = cmdCalls('backup_import');
+    const toastsBefore = useFeedback.getState().toasts.length;
+    try {
+      await act(async () => { setPlaylistsBusy({ savingDraft: true }); });
+      const saveBtn = screen.getByRole('button', { name: /Save backup/ }) as HTMLButtonElement;
+      const restoreBtn = screen.getByRole('button', { name: /Restore from backup/ }) as HTMLButtonElement;
+      expect(saveBtn.disabled).toBe(true);
+      expect(restoreBtn.disabled).toBe(true);
+      // Attempts (however delivered) must be refused BEFORE any dialog or
+      // backend invoke: the doExport/doImport playlistsBusy guards return.
+      await act(async () => { fireEvent.click(saveBtn); });
+      await act(async () => { fireEvent.click(restoreBtn); });
+      await act(async () => {});
+      expect(cmdCalls('backup_export')).toBe(exportBefore);
+      expect(cmdCalls('backup_import')).toBe(importBefore);
+      expect(screen.queryByRole('alertdialog')).toBeNull(); // restore confirm never opened
+      expect(useFeedback.getState().toasts.length).toBe(toastsBefore); // refused silently, no toast spam
+    } finally {
+      invokeSpy.mockRestore();
+      await act(async () => { setPlaylistsBusy({ savingDraft: false }); });
+    }
+    // Gate cleared: both buttons live again (the busy flag was the only block).
+    await waitFor(() => expect((screen.getByRole('button', { name: /Save backup/ }) as HTMLButtonElement).disabled).toBe(false));
+    expect((screen.getByRole('button', { name: /Restore from backup/ }) as HTMLButtonElement).disabled).toBe(false);
+  });
+
   it('confirms before signing out of Steam and says when a setting was saved', async () => {
     await openApp();
     useAppStore.setState({ steamAccount: 'ian' });
@@ -1757,6 +1949,156 @@ describe('backup-import gate (round-27 #19)', () => {
     } finally {
       invokeSpy.mockRestore();
       await act(async () => { setSettingsBusy({ backupAction: null }); });
+    }
+  });
+
+  it('round-35 REAL export producer mid-flight: Save/Restore disabled (no double-submit invoke) and settings edits disabled, until the export settles', async () => {
+    await openApp();
+    await goto('Settings', /^Settings$/);
+    const saveBtn = screen.getByRole('button', { name: /Save backup/ }) as HTMLButtonElement;
+    const restoreBtn = screen.getByRole('button', { name: /Restore from backup/ }) as HTMLButtonElement;
+    const toggle = screen.getByRole('checkbox', { name: 'Pause when a fullscreen app or game is active' }) as HTMLInputElement;
+    const pauseBefore = useAppStore.getState().settings!.pauseOnFullscreen;
+    let releaseExport!: () => void;
+    const exportGate = new Promise<void>((resolve) => { releaseExport = resolve; });
+    const realInvoke = internalsOf().invoke;
+    const invokeSpy = vi.spyOn(internalsOf(), 'invoke').mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === 'backup_export') { await exportGate; return realInvoke(cmd, args); }
+      return realInvoke(cmd, args);
+    });
+    const exportCalls = () => invokeSpy.mock.calls.filter(([c]) => c === 'backup_export').length;
+    const updatesBefore = settingsUpdateCalls(invokeSpy);
+    try {
+      await act(async () => { fireEvent.click(saveBtn); });
+      // The REAL producer is mid-flight inside backup_export (gated).
+      await waitFor(() => expect(exportCalls()).toBe(1));
+      expect(saveBtn.disabled).toBe(true);
+      expect(saveBtn.textContent).toContain('Saving backup…');
+      expect(restoreBtn.disabled).toBe(true);
+      // backupBusy disjunct (backupAction='export') gates settings edits too.
+      expect(toggle.disabled).toBe(true);
+      // Double-submit attempts invoke nothing new. (The toggle is asserted
+      // via its disabled attribute only: a REAL user cannot click a
+      // disabled control, and fireEvent would synthetically bypass the
+      // attribute — the import-wrapper handler gate is pinned separately
+      // in the synthetic leg above.)
+      await act(async () => { fireEvent.click(saveBtn); });
+      await act(async () => { fireEvent.click(restoreBtn); });
+      await act(async () => {});
+      expect(exportCalls()).toBe(1);
+      expect(invokeSpy.mock.calls.filter(([c]) => c === 'backup_import')).toHaveLength(0);
+      expect(settingsUpdateCalls(invokeSpy)).toBe(updatesBefore);
+      expect(useAppStore.getState().settings!.pauseOnFullscreen).toBe(pauseBefore);
+      expect(screen.queryByRole('alertdialog')).toBeNull();
+      releaseExport();
+      expect(await screen.findByText('Backup saved')).toBeTruthy();
+      await waitFor(() => expect(saveBtn.disabled).toBe(false));
+      expect(restoreBtn.disabled).toBe(false);
+      expect(toggle.disabled).toBe(false);
+    } finally {
+      releaseExport();
+      invokeSpy.mockRestore();
+    }
+  });
+
+  it('round-35 REAL import producer mid-flight (restore confirm held open): Save/Restore disabled (no second import) and settings edits disabled, until the restore settles', async () => {
+    await openApp();
+    await goto('Settings', /^Settings$/);
+    const saveBtn = screen.getByRole('button', { name: /Save backup/ }) as HTMLButtonElement;
+    const restoreBtn = screen.getByRole('button', { name: /Restore from backup/ }) as HTMLButtonElement;
+    const toggle = screen.getByRole('checkbox', { name: 'Pause when a fullscreen app or game is active' }) as HTMLInputElement;
+    const pauseBefore = useAppStore.getState().settings!.pauseOnFullscreen;
+    const invokeSpy = vi.spyOn(internalsOf(), 'invoke');
+    const importCalls = () => invokeSpy.mock.calls.filter(([c]) => c === 'backup_import').length;
+    const exportCalls = () => invokeSpy.mock.calls.filter(([c]) => c === 'backup_export').length;
+    const updatesBefore = settingsUpdateCalls(invokeSpy);
+    const importsBefore = importCalls();
+    const exportsBefore = exportCalls();
+    try {
+      await act(async () => { fireEvent.click(restoreBtn); });
+      // The REAL producer holds backupAction='import' across the confirm
+      // dialog (dialog picked, invoke not yet issued).
+      const dialog = await screen.findByRole('alertdialog', { name: 'Restore from this backup?' });
+      expect(saveBtn.disabled).toBe(true);
+      expect(restoreBtn.disabled).toBe(true);
+      expect(restoreBtn.textContent).toContain('Restoring…');
+      expect(toggle.disabled).toBe(true);
+      await act(async () => { fireEvent.click(saveBtn); });
+      await act(async () => { fireEvent.click(restoreBtn); });
+      await act(async () => { fireEvent.click(toggle); });
+      await act(async () => {});
+      expect(importCalls()).toBe(importsBefore); // no second import started
+      expect(exportCalls()).toBe(exportsBefore);
+      expect(settingsUpdateCalls(invokeSpy)).toBe(updatesBefore);
+      expect(useAppStore.getState().settings!.pauseOnFullscreen).toBe(pauseBefore);
+      // Confirm THIS restore: exactly one import lands and the gates lift.
+      await act(async () => { fireEvent.click(within(dialog).getByRole('button', { name: 'Restore' })); });
+      await waitFor(() => expect(importCalls()).toBe(importsBefore + 1));
+      await waitFor(() => expect(saveBtn.disabled).toBe(false));
+      expect(toggle.disabled).toBe(false);
+      expect(await screen.findByText(/Restored/)).toBeTruthy();
+    } finally {
+      invokeSpy.mockRestore();
+    }
+  });
+
+  it('round-35 REAL download-missing producer mid-flight: Save/Restore disabled (no double-submit) and settings edits disabled, until the batch settles', async () => {
+    await openApp();
+    await goto('Settings', /^Settings$/);
+    const realImportBackup = useAppStore.getState().importBackup;
+    const realDownload = useAppStore.getState().downloadWorkshopItem;
+    const attempts: string[] = [];
+    let releaseDownload!: () => void;
+    const downloadGate = new Promise<void>((resolve) => { releaseDownload = resolve; });
+    await act(async () => {
+      useAppStore.setState({
+        importBackup: async () => ({
+          settings: true, hotkeysSkipped: false, autostartSkipped: false, refreshFailures: [],
+          playlists: 0, favorites: 0, wallpapers: 0, missingWorkshopIds: ['3800000001'],
+        } as never),
+        downloadWorkshopItem: async (id: string) => { attempts.push(id); await downloadGate; },
+      });
+    });
+    const saveBtn = screen.getByRole('button', { name: /Save backup/ }) as HTMLButtonElement;
+    const restoreBtn = screen.getByRole('button', { name: /Restore from backup/ }) as HTMLButtonElement;
+    const toggle = screen.getByRole('checkbox', { name: 'Pause when a fullscreen app or game is active' }) as HTMLInputElement;
+    const pauseBefore = useAppStore.getState().settings!.pauseOnFullscreen;
+    const invokeSpy = vi.spyOn(internalsOf(), 'invoke');
+    const updatesBefore = settingsUpdateCalls(invokeSpy);
+    try {
+      await act(async () => { fireEvent.click(restoreBtn); });
+      await act(async () => { fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Restore' })); });
+      const missingBtn = await screen.findByRole('button', { name: 'Download missing (1)' }) as HTMLButtonElement;
+      await act(async () => { fireEvent.click(missingBtn); });
+      // The REAL producer is mid-batch (download gated, downloadingMissing set).
+      await waitFor(() => expect(attempts).toEqual(['3800000001']));
+      expect(missingBtn.disabled).toBe(true);
+      expect(missingBtn.textContent).toContain('Downloading…');
+      expect(saveBtn.disabled).toBe(true);
+      expect(restoreBtn.disabled).toBe(true);
+      // backupBusy disjunct (downloadingMissing) gates settings edits too.
+      // (Toggle asserted via disabled only — see the export leg's comment
+      // on fireEvent bypassing the disabled attribute.)
+      expect(toggle.disabled).toBe(true);
+      await act(async () => { fireEvent.click(saveBtn); });
+      await act(async () => { fireEvent.click(restoreBtn); });
+      await act(async () => { fireEvent.click(missingBtn); });
+      await act(async () => {});
+      expect(attempts).toEqual(['3800000001']); // no double-submit re-download
+      expect(invokeSpy.mock.calls.filter(([c]) => c === 'backup_export')).toHaveLength(0);
+      expect(settingsUpdateCalls(invokeSpy)).toBe(updatesBefore);
+      expect(useAppStore.getState().settings!.pauseOnFullscreen).toBe(pauseBefore);
+      releaseDownload();
+      await waitFor(() => expect(useFeedback.getState().toasts.some((t) =>
+        t.tone === 'success' && t.message === 'Downloaded 1 wallpaper')).toBe(true));
+      await waitFor(() => expect(saveBtn.disabled).toBe(false));
+      expect(toggle.disabled).toBe(false);
+    } finally {
+      releaseDownload();
+      invokeSpy.mockRestore();
+      await act(async () => {
+        useAppStore.setState({ importBackup: realImportBackup, downloadWorkshopItem: realDownload });
+      });
     }
   });
 });

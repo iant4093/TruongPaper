@@ -142,7 +142,7 @@ impl Default for UniversalAdjustments {
 /// produce syntax-invalid tokens (`-`, `1.`, `1e+`, `01`); those are left
 /// for the document parse to reject as usual, so the overflow oracle below
 /// only ever sees tokens serde_json could otherwise parse or range-reject.
-fn is_json_number_syntax(token: &str) -> bool {
+pub(crate) fn is_json_number_syntax(token: &str) -> bool {
     let bytes = token.as_bytes();
     let mut i = 0;
     if i < bytes.len() && bytes[i] == b'-' {
@@ -282,6 +282,27 @@ fn null_overflowing_number_literals(raw: &str) -> String {
     out
 }
 
+/// Tolerant whole-value parse for stored JSON blobs (user properties,
+/// the settings blob): a plain parse first, then overflowing number
+/// literals clamped to a finite magnitude (the backup clamp, whose
+/// oracle is serde_json's own `Number` parser), then the backup
+/// salvage span parser, which drops members/elements that still do
+/// not parse — over-deep (>128) subtrees among them — so one bad
+/// field cannot sink its siblings. Returns `None` only when nothing
+/// salvageable remains; callers warn on the salvage path instead of
+/// silently treating the blob as empty.
+pub(crate) fn tolerant_json_value(raw: &str) -> Option<Value> {
+    if let Ok(value) = serde_json::from_str::<Value>(raw) {
+        return Some(value);
+    }
+    let (clamped, _) = crate::commands::backup::clamp_overflowing_number_literals(raw);
+    if let Ok(value) = serde_json::from_str::<Value>(&clamped) {
+        return Some(value);
+    }
+    let mut dropped = 0usize;
+    crate::commands::backup::salvage_json_span(&clamped, 32, &mut dropped)
+}
+
 fn clamp_or(v: f32, min: f32, max: f32, fallback: f32) -> f32 {
     if v.is_finite() {
         v.clamp(min, max)
@@ -323,8 +344,23 @@ impl UniversalAdjustments {
         // otherwise fail the whole `Value` parse here and reset every
         // stored adjustment, before the per-field filter below can run.
         let sanitized_raw = null_overflowing_number_literals(raw);
-        let mut value: Value =
-            serde_json::from_str(&sanitized_raw).unwrap_or(Value::Object(Map::new()));
+        // Depth salvage: a >128-deep subtree (in any field, known or
+        // unknown) makes serde_json reject the whole document, which
+        // used to reset every adjustment. The salvage span parser
+        // prunes the deep subtree per-field (warned here, once per
+        // blob), aligning with the per-field-drop contract below.
+        let mut value: Value = match serde_json::from_str(&sanitized_raw) {
+            Ok(value) => value,
+            Err(err) => {
+                tracing::warn!(
+                    "stored adjustments blob does not parse ({err}); \
+                     salvaging per-field (deep/malformed subtrees dropped)"
+                );
+                let mut dropped = 0usize;
+                crate::commands::backup::salvage_json_span(&sanitized_raw, 32, &mut dropped)
+                    .unwrap_or(Value::Object(Map::new()))
+            }
+        };
         if let Some(obj) = value.as_object_mut() {
             let fit_ok = obj.get("fitMode").is_some_and(|v| {
                 v.as_str()
@@ -767,6 +803,21 @@ mod tests {
         );
         assert_eq!(d.brightness, 0.25);
         assert_eq!(d.contrast, 2.0, "finite 1e30 parses, then clamps to range");
+    }
+
+    #[test]
+    fn adjustments_deep_subtree_drops_only_that_field() {
+        // A >128-deep value makes serde_json reject the whole blob;
+        // only the deep field may fall back, siblings survive.
+        let deep = "[".repeat(200) + &"]".repeat(200);
+        let raw = format!(r#"{{"contrast":1.5,"unknownDeep":{deep},"brightness":0.25}}"#);
+        let a = UniversalAdjustments::from_stored_json(&raw, IpcFitMode::Fill);
+        assert_eq!(a.contrast, 1.5);
+        assert_eq!(a.brightness, 0.25);
+        let raw2 = format!(r#"{{"zoom":{deep},"brightness":0.25}}"#);
+        let b = UniversalAdjustments::from_stored_json(&raw2, IpcFitMode::Fill);
+        assert_eq!(b.brightness, 0.25);
+        assert_eq!(b.zoom, 1.0, "the deep field takes its default");
     }
 
     #[test]

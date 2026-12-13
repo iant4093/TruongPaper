@@ -283,12 +283,19 @@ fn hoist_sampler_declarations(source: &str) -> String {
         // expansion land mid-declaration. The starter test accepts a
         // sampler type with no declarators yet on the first line.
         let is_sampler_start = depth == 0
-            && uniform_decl_rest(code).is_some_and(|rest| {
+            && (uniform_decl_rest(code).is_some_and(|rest| {
                 let ty = rest.split_whitespace().next().unwrap_or("");
                 (ty.starts_with("sampler") && ty != "sampler")
                     || ty.starts_with("isampler")
                     || ty.starts_with("usampler")
-            });
+            })
+            // Bare `uniform` starter (`uniform\nsampler2D …`): the keyword
+            // needs trailing whitespace `decl_keyword_rest` cannot see on
+            // the lone-keyword line, so probe with a trailing space — a
+            // rest that is then empty is the newline-split starter the
+            // block join below completes (like `joined_uniform_lines`).
+            || uniform_decl_rest(&format!("{code} "))
+                .is_some_and(|rest| rest.trim().is_empty()));
         if is_sampler_start && !code.contains(';') {
             let mut block: Vec<&str> = vec![line];
             let mut joined_code = code.to_string();
@@ -928,8 +935,11 @@ fn declared_vector_widths(src: &str) -> HashMap<String, usize> {
     };
     let joined_code = joined_declaration_code(src);
     for segment in joined_code.split([';', '{', '}']) {
+        // Strip `case …:`/`default:` (and brace-less) label prefixes so a
+        // declaration right behind a label (`case 1: vec4 v;`) reads its
+        // real type token instead of the label.
         let rest = strip_qualifier_words(
-            segment.trim(),
+            crate::shader_compat::strip_braceless_prefix(segment.trim()),
             &[
                 "const",
                 "static",
@@ -1129,8 +1139,10 @@ fn declared_array_names(src: &str) -> HashMap<String, usize> {
     // Statement-scoped declarations (grouped declarators included).
     let joined_code = joined_declaration_code(src);
     for segment in joined_code.split([';', '{', '}']) {
+        // Label prefixes (`case 1:` / `default:`) stripped like the
+        // width scan above so a labelled array declaration is seen.
         let rest = strip_qualifier_words(
-            segment.trim(),
+            crate::shader_compat::strip_braceless_prefix(segment.trim()),
             &[
                 "const",
                 "static",
@@ -1532,7 +1544,10 @@ fn declared_integer_names(src: &str) -> HashSet<String> {
     // Statement-scoped declarations.
     let joined_code = joined_declaration_code(src);
     for segment in joined_code.split([';', '{', '}']) {
-        let rest = strip_qualifiers(segment.trim());
+        // Label prefixes (`case 1:` / `default:`) stripped so a labelled
+        // integer declaration is seen (and a labelled non-integer shadow
+        // still drops the name).
+        let rest = strip_qualifiers(crate::shader_compat::strip_braceless_prefix(segment.trim()));
         let mut parts = rest.splitn(2, char::is_whitespace);
         let (Some(ty), Some(declarators)) = (parts.next(), parts.next()) else {
             continue;
@@ -3847,7 +3862,7 @@ impl PrefixTracker {
 fn truncate_arithmetic_texcoord(src: &str) -> String {
     const NAME: &str = "v_TexCoord";
     let is_ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
-    let is_op = |c: char| matches!(c, '*' | '/' | '+' | '-');
+    let is_op = |c: char| matches!(c, '*' | '/' | '+' | '-' | '%');
     // Helper functions declared in this shader, for truncating a bare
     // texcoord passed to a narrower parameter (`vec2 uvOf(vec2 uv)`).
     let param_widths = declared_function_param_widths(src);
@@ -5002,8 +5017,10 @@ fn declared_scalar_types(src: &str) -> HashMap<String, String> {
     };
     let joined_code = joined_declaration_code(src);
     for segment in joined_code.split([';', '{', '}']) {
+        // Label prefixes (`case 1:` / `default:`) stripped so a labelled
+        // declaration's type token is read, not the label.
         let rest = strip_qualifier_words(
-            segment.trim(),
+            crate::shader_compat::strip_braceless_prefix(segment.trim()),
             &[
                 "const",
                 "varying",
@@ -7872,31 +7889,47 @@ pub const WE_EXTRA_BINDING_STRIDE: u32 = 16;
 /// (`uniform\tsampler2D ...` and `uniform  vec4 ...` both parse). Shared by the UBO scan,
 /// the sampler hoisting and the comment-metadata parse so a tab-aligned declaration is
 /// seen by all three identically.
+/// Text after any balanced `layout(...)` prefixes on `s` (repeated,
+/// whitespace-flexible: `layout(location = 0) layout(binding = 1) …`).
+/// A `layout(...)` with no closing paren is left in place.
+fn skip_layout_prefix(s: &str) -> &str {
+    let mut rest = s.trim_start();
+    loop {
+        let Some(after_layout) = rest.strip_prefix("layout") else {
+            return rest;
+        };
+        let after = after_layout.trim_start();
+        if !after.starts_with('(') {
+            return rest;
+        }
+        let Some(close) = matching_close_after(after.as_bytes(), 0, b'(', b')') else {
+            return rest;
+        };
+        rest = after[close + 1..].trim_start();
+    }
+}
+
 fn uniform_decl_rest(trimmed: &str) -> Option<&str> {
     // A precision qualifier may precede the storage qualifier
     // (`highp uniform float …`) or sit between it and the type
     // (`uniform highp sampler2D …`); skip either spelling so the type token
-    // every caller splits on is the real type, not `highp`.
-    let mut rest = trimmed;
-    loop {
-        let first = rest.split_whitespace().next().unwrap_or("");
-        if matches!(first, "highp" | "mediump" | "lowp") && rest.len() > first.len() {
-            rest = rest[first.len()..].trim_start();
-        } else {
-            break;
+    // every caller splits on is the real type, not `highp`. A balanced
+    // `layout(...)` prefix may sit on either side of `uniform` too
+    // (`layout(binding = 0) uniform sampler2D …`,
+    // `uniform layout(binding = 0) sampler2D …`): skip it the same way so
+    // sampler-start consumers keying off the type token see the type.
+    fn skip_qualifiers(mut rest: &str) -> &str {
+        loop {
+            let next = skip_layout_prefix(strip_precision_qualifiers(rest.trim_start()));
+            if next.len() == rest.trim_start().len() {
+                return next;
+            }
+            rest = next;
         }
     }
+    let rest = skip_qualifiers(trimmed);
     let rest = decl_keyword_rest(rest, "uniform")?;
-    let mut rest = rest;
-    loop {
-        let first = rest.split_whitespace().next().unwrap_or("");
-        if matches!(first, "highp" | "mediump" | "lowp") && rest.len() > first.len() {
-            rest = rest[first.len()..].trim_start();
-        } else {
-            break;
-        }
-    }
-    Some(rest)
+    Some(skip_qualifiers(rest))
 }
 
 /// Whether comment-stripped `code` ends with an unterminated `uniform`
@@ -8446,10 +8479,39 @@ pub fn we_extra_sampler_slots(sources: &[&str]) -> HashMap<String, u32> {
 fn collect_int_defines(sources: &[&str]) -> HashMap<String, usize> {
     // Raw `#define NAME <expr>` bodies first (the whole remainder, not just the first
     // token — `(16 * 2)` used to record 16), then constant-fold simple arithmetic.
-    let mut raw: HashMap<String, String> = HashMap::new();
+    // Branch-aware, mirroring `collect_global_const_ints`: every expression
+    // declared for a name is kept, and a name resolves only when *every*
+    // expression folds to one distinct non-negative value — differing
+    // values under `#if`/`#else` branches are dropped as branch-varying
+    // instead of silently keeping the first branch's value. An
+    // unconditional (depth-0) redefinition replaces earlier expressions
+    // (last active definition wins, not first-wins), and an unconditional
+    // `#undef` clears the name; a conditional `#undef` marks it varying.
+    let mut raw: HashMap<String, Vec<String>> = HashMap::new();
+    let mut varying: std::collections::HashSet<String> = std::collections::HashSet::new();
     for src in sources {
+        let mut cond_depth = 0usize;
         for line in src.lines() {
-            let Some(rest) = directive_rest(line.trim(), "define") else {
+            let trimmed = line.trim();
+            match directive_keyword(trimmed) {
+                Some("if" | "ifdef" | "ifndef") => cond_depth += 1,
+                Some("endif") => cond_depth = cond_depth.saturating_sub(1),
+                _ => {}
+            }
+            if let Some(rest) = directive_rest(trimmed, "undef") {
+                if let Some(name) = rest.trim().split_whitespace().next() {
+                    if is_valid_define_name(name) {
+                        if cond_depth == 0 {
+                            raw.remove(name);
+                            varying.remove(name);
+                        } else {
+                            varying.insert(name.to_string());
+                        }
+                    }
+                }
+                continue;
+            }
+            let Some(rest) = directive_rest(trimmed, "define") else {
                 continue;
             };
             let trimmed = rest.trim_start();
@@ -8466,24 +8528,54 @@ fn collect_int_defines(sources: &[&str]) -> HashMap<String, usize> {
             // `strip_comments` blanks `//` tails as well.
             let no_comments = strip_comments(&trimmed[name.len()..]);
             let expr = no_comments.trim().trim_end_matches(';').trim();
-            if !expr.is_empty() {
-                raw.entry(name.to_string()).or_insert(expr.to_string());
+            if expr.is_empty() {
+                continue;
+            }
+            if cond_depth == 0 {
+                // Last active definition wins: an unconditional define
+                // supersedes every earlier (including conditional) one.
+                raw.insert(name.to_string(), vec![expr.to_string()]);
+                varying.remove(name);
+            } else {
+                let exprs = raw.entry(name.to_string()).or_default();
+                if !exprs.iter().any(|e| e == expr) {
+                    exprs.push(expr.to_string());
+                }
             }
         }
     }
     let mut out: HashMap<String, usize> = HashMap::new();
+    let mut dropped: std::collections::HashSet<String> = varying;
     // Iterate to a fixpoint so defines used before their own definition still resolve.
     for _ in 0..raw.len() {
         let mut progress = false;
-        for (name, expr) in &raw {
-            if out.contains_key(name) {
+        for (name, exprs) in &raw {
+            if out.contains_key(name) || dropped.contains(name) {
                 continue;
             }
-            if let Some(v) = eval_int_expr(expr, &out) {
-                if v >= 0 {
-                    out.insert(name.clone(), v as usize);
-                    progress = true;
+            let mut values: Vec<i64> = Vec::new();
+            let mut all_resolved = true;
+            for expr in exprs {
+                match eval_int_expr(expr, &out).filter(|v| *v >= 0) {
+                    Some(v) => {
+                        if !values.contains(&v) {
+                            values.push(v);
+                        }
+                    }
+                    None => {
+                        all_resolved = false;
+                        break;
+                    }
                 }
+            }
+            if !all_resolved {
+                continue;
+            }
+            progress = true;
+            if values.len() == 1 {
+                out.insert(name.clone(), values[0] as usize);
+            } else {
+                dropped.insert(name.clone());
             }
         }
         if !progress {
@@ -8823,9 +8915,22 @@ fn collect_global_const_ints(
                 li += 1;
             }
         }
+        // Comment-masked twin of the logical lines (block comments masked
+        // across lines via the whole-source strip): brace depth below is
+        // counted on the mask, so a `{`/`}` inside a `/* … */` spanning
+        // lines never moves the depth. `strip_comments` preserves byte
+        // length, so segment offsets in `code` index the mask directly.
+        let masked_logical = strip_comments(&logical.join("\n"));
+        let masked_lines: Vec<&str> = masked_logical.split('\n').collect();
         let mut depth = 0i32;
-        for line in &logical {
+        for (line_idx, line) in logical.iter().enumerate() {
             let code = line.split("//").next().unwrap_or(line);
+            let masked_code = masked_lines
+                .get(line_idx)
+                .copied()
+                .unwrap_or("")
+                .get(..code.len())
+                .unwrap_or("");
             // Segment on `}` boundaries too (treat `}` as a segment
             // terminator like `;`): a global const after a same-line
             // closing brace (`void f(){} const int N = 4;`) sat in a
@@ -8834,14 +8939,21 @@ fn collect_global_const_ints(
             // (depth 0 after the `}`), while a function-local shadow
             // (depth > 0 at its segment start) still does not.
             let mut seg_depth = depth;
+            let mut seg_offset = 0usize;
             for segment in code.split_inclusive([';', '}']) {
                 // Advance depth for this segment up front: the
                 // `continue`s in the const-acceptance path below must
                 // not skip the update (a skipped `{` would read the
-                // following function-local segment as global).
+                // following function-local segment as global). Braces
+                // are counted on the comment-masked segment, never the
+                // raw text.
                 let seg_depth_before = seg_depth;
-                seg_depth +=
-                    segment.matches('{').count() as i32 - segment.matches('}').count() as i32;
+                let masked_segment = masked_code
+                    .get(seg_offset..seg_offset + segment.len())
+                    .unwrap_or(segment);
+                seg_depth += masked_segment.matches('{').count() as i32
+                    - masked_segment.matches('}').count() as i32;
+                seg_offset += segment.len();
                 if seg_depth_before == 0 {
                     let seg_text = segment.trim().trim_end_matches([';', '}']).trim();
                     // `(precision)* const (precision)* int <declarators>`
@@ -9558,10 +9670,15 @@ fn upgrade_to_naga_glsl450(
         // function-local shadow of the same name.
         let mut depth_before: Vec<i32> = Vec::with_capacity(src_lines.len() + 1);
         {
+            // Depth counted on the comment-masked text (block comments
+            // masked across lines by the whole-source strip): braces
+            // inside a multi-line `/* … */` are comment text, not code.
+            let masked_src = strip_comments(src);
+            let masked_lines: Vec<&str> = masked_src.lines().collect();
             let mut d = 0i32;
-            for l in &src_lines {
+            for (idx, l) in src_lines.iter().enumerate() {
                 depth_before.push(d);
-                let code = l.split("//").next().unwrap_or(l);
+                let code = masked_lines.get(idx).copied().unwrap_or(l);
                 d += code.matches('{').count() as i32 - code.matches('}').count() as i32;
             }
             depth_before.push(d);
@@ -11124,6 +11241,66 @@ mod compat_tests {
         assert!(out.contains("float y = float(z);\n"), "{out}");
         // Grouped declarators: every initialiser is wrapped, uninitialised ones kept.
         assert!(out.contains("int a = int(1), b = int(2);"), "{out}");
+    }
+
+    #[test]
+    fn round35_int_defines_layout_texcoord_labels_brace_depth_and_hoist() {
+        // (1) Int defines: last active wins, branch-varying dropped,
+        // `#undef` tracked (unconditional clears, conditional varies).
+        let d = collect_int_defines(&["#define N 2\n#define N 4\n"]);
+        assert_eq!(d.get("N"), Some(&4), "{d:?}");
+        let d = collect_int_defines(&["#ifdef X\n#define M 2\n#else\n#define M 4\n#endif\n"]);
+        assert!(!d.contains_key("M"), "{d:?}");
+        let d = collect_int_defines(&["#ifdef X\n#define S 2\n#else\n#define S 2\n#endif\n"]);
+        assert_eq!(d.get("S"), Some(&2), "{d:?}");
+        let d = collect_int_defines(&["#define U 3\n#undef U\n"]);
+        assert!(!d.contains_key("U"), "{d:?}");
+        let d = collect_int_defines(&["#define U 3\n#undef U\n#define U 5\n"]);
+        assert_eq!(d.get("U"), Some(&5), "{d:?}");
+        let d = collect_int_defines(&["#define V 3\n#ifdef X\n#undef V\n#endif\n"]);
+        assert!(!d.contains_key("V"), "{d:?}");
+        // (2) `layout(...)` skipped by uniform_decl_rest on either side,
+        // so sampler consumers see the type token.
+        assert_eq!(
+            uniform_decl_rest("uniform layout(binding = 0) sampler2D g_T;"),
+            Some("sampler2D g_T;")
+        );
+        assert_eq!(
+            uniform_decl_rest("layout(binding=0) uniform vec4 g_X;"),
+            Some("vec4 g_X;")
+        );
+        assert_eq!(
+            sampler2d_declarator_names("layout(set = 1) uniform sampler2D g_T;"),
+            Some(vec!["g_T".to_string()])
+        );
+        assert_eq!(
+            sampler2d_declarator_names("uniform layout(binding = 0) sampler2D g_T;"),
+            Some(vec!["g_T".to_string()])
+        );
+        // (3) `%` is an arithmetic operator for texcoord truncation.
+        let out = truncate_arithmetic_texcoord("void main() { vec4 c = v_TexCoord % 2.0; }\n");
+        assert!(out.contains("v_TexCoord.xy %"), "{out}");
+        // (5) `case`/`default` labels stripped in declared-width scans.
+        let widths = declared_vector_widths(
+            "void main() { switch (x) { case 1: vec4 v_C; break; default: vec2 v_D; } }\n",
+        );
+        assert_eq!(widths.get("v_C"), Some(&4), "{widths:?}");
+        assert_eq!(widths.get("v_D"), Some(&2), "{widths:?}");
+        // (4) Brace depth ignores braces inside multi-line block comments.
+        let (consts, _) = collect_global_const_ints(
+            &["/* {\n*/\nconst int N = 4;\nvoid f() { /* } */ const int M = 9; }\nconst int K = 2;\n"],
+            &HashMap::new(),
+        );
+        assert_eq!(consts.get("N"), Some(&4), "{consts:?}");
+        assert!(!consts.contains_key("M"), "{consts:?}");
+        assert_eq!(consts.get("K"), Some(&2), "{consts:?}");
+        // (6) A newline-split `uniform\nsampler2D …` starter hoists whole.
+        let src = "#include \"hdr.h\"\nuniform\nsampler2D g_Texture0;\nvoid main() {}\n";
+        let out = hoist_sampler_declarations(src);
+        assert!(
+            out.find("g_Texture0;").expect("hoisted") < out.find("#include").expect("include"),
+            "{out}"
+        );
     }
 
     #[test]

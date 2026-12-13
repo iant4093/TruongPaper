@@ -126,36 +126,51 @@ fn remove_cached_photo_files_retry(path: &Path) -> bool {
     }
 }
 
-/// Lexical (no filesystem access) path equality with `.`/`..` resolved
-/// textually: `..` pops only a normal component, drops at an absolute
-/// root, and stacks on a relative path (`../b` never equals `b`).
-fn lexically_same_path(a: &Path, b: &Path) -> bool {
-    fn normalized(path: &Path) -> Vec<(std::ffi::OsString, bool)> {
-        use std::path::Component;
-        let mut out: Vec<(std::ffi::OsString, bool)> = Vec::new();
-        for component in path.components() {
-            match component {
-                Component::CurDir => {}
-                Component::ParentDir => {
-                    let top_is_dotdot = out
-                        .last()
-                        .is_some_and(|(part, _)| part == std::ffi::OsStr::new(".."));
-                    if out.last().is_some_and(|(_, normal)| *normal) {
-                        out.pop();
-                    } else if out.is_empty() || top_is_dotdot {
-                        out.push((std::ffi::OsString::from(".."), false));
+/// Canonicalizes the longest existing ancestor of `path` and appends
+/// the remaining tail with `.`/`..` resolved *physically* against that
+/// canonical prefix (a `..` after a symlink component pops the link
+/// target, not the lexical component). This is the confinement
+/// resolution for a missing-root parent: a purely lexical collapse
+/// (`<app>/wallpapers/link/../photos` == `<app>/wallpapers/photos`)
+/// lets a `..` through a swapped-in junction pass the root equality
+/// even though it physically resolves outside the cache root, and a
+/// missing-final delete would then remove siblings outside the root.
+/// With no existing ancestor at all the tail resolves lexically.
+fn canonicalish_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut existing = path.to_path_buf();
+    loop {
+        if let Ok(canon) = existing.canonicalize() {
+            let mut out = canon;
+            if let Ok(rest) = path.strip_prefix(&existing) {
+                for component in rest.components() {
+                    match component {
+                        Component::CurDir => {}
+                        Component::ParentDir => {
+                            out.pop();
+                        }
+                        other => out.push(other.as_os_str()),
                     }
-                    // Otherwise the top is a root/prefix: drop the `..`.
                 }
-                other => out.push((
-                    other.as_os_str().to_os_string(),
-                    matches!(other, Component::Normal(_)),
-                )),
             }
+            return out;
         }
-        out
+        match existing.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => existing = parent.to_path_buf(),
+            _ => break,
+        }
     }
-    normalized(a) == normalized(b)
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 
 /// Whether `path` may be deleted as a cached photo: it must be a direct
@@ -178,8 +193,10 @@ fn lexically_same_path(a: &Path, b: &Path) -> bool {
 /// success truthfully.
 ///
 /// When the photos root itself is missing, the canonical root cannot be
-/// built at all; a missing final whose parent is exactly the (lexical)
-/// photos root is then confined-empty (nothing exists to delete, so the
+/// built at all; a missing final whose parent is exactly the photos
+/// root under canonical-ish resolution (existing prefix canonicalized,
+/// `..` resolved physically — never a lexical collapse through a
+/// junction) is then confined-empty (nothing exists to delete, so the
 /// delete reports success instead of looping on a restore), while an
 /// escaping parent is still refused.
 fn confined_photo_delete(path: &Path, app_data_dir: &Path) -> bool {
@@ -240,12 +257,16 @@ fn confined_photo_delete(path: &Path, app_data_dir: &Path) -> bool {
         // The photos root itself is gone, so a confined final (and its
         // derived siblings) cannot exist either: deleting them is a
         // truthful no-op success instead of an endless restore loop.
-        // Only a path whose parent *is* the (lexical) photos root gets
-        // that treatment — an escaping path is still refused, exactly
-        // as when the root exists (a `..`-escaping parent normalizes
-        // away from the root here just as canonicalization refuses it
-        // there).
-        return lexically_same_path(parent, &root);
+        // Only a path whose parent *is* the photos root gets that
+        // treatment — an escaping path is still refused, exactly as
+        // when the root exists. The comparison is canonical-ish (the
+        // longest existing prefix canonicalized, the tail's `..`
+        // resolved physically against it), never purely lexical: a
+        // lexical `link/../photos` collapse would pass for a parent
+        // that physically resolves outside the root through a
+        // junction, and the missing-final delete would remove
+        // siblings outside the cache.
+        return canonicalish_path(parent) == canonicalish_path(&root);
     }
     let Some(canonical_root) = canonical_root else {
         return false;
@@ -722,12 +743,22 @@ impl PhotoServiceState {
         // period. The settings budget bump's own deferred clear still
         // governs entries stamped with `refill_generation`.
         if quiet_filter_clear_generation() == local_clear_generation {
-            if let Some(quiet) = outcome.as_ref().ok().and_then(quiet_period) {
-                self.quiet_filters
-                    .lock()
-                    .insert(key, (std::time::Instant::now() + quiet, refill_generation));
-            } else if outcome.is_ok() {
-                self.quiet_filters.lock().remove(&key);
+            // Re-check the generation *under* the lock at the insert:
+            // the check above and the insert below are not atomic, so
+            // a clear landing between them (bump + clear) would be
+            // resurrected by this insert. Holding the lock across the
+            // re-check serializes against the clear's lock acquisition
+            // (its generation bump precedes its lock attempt in
+            // `clear_quiet_filters`), so either the re-check sees the
+            // bump and skips, or the insert lands first and the clear
+            // then removes it.
+            let mut filters = self.quiet_filters.lock();
+            if quiet_filter_clear_generation() == local_clear_generation {
+                if let Some(quiet) = outcome.as_ref().ok().and_then(quiet_period) {
+                    filters.insert(key, (std::time::Instant::now() + quiet, refill_generation));
+                } else if outcome.is_ok() {
+                    filters.remove(&key);
+                }
             }
         }
         outcome
@@ -3738,14 +3769,49 @@ pub async fn photo_blacklist_and_skip(
                                     .is_some_and(|want| shows(&mid, want))));
                     let still_shows_blacklisted = routed_shows || own_shows;
                     if still_shows_blacklisted {
-                        // `Photo { path: None }`, not `None`: `empty_photo_displays` only finds
-                        // Photo-API displays still waiting for a photo, so an `ActiveRuntime::None`
-                        // clear would be invisible to the recovery refill forever.
-                        app_state.host.set_runtime(
+                        // Pair the source fields with the runtime install
+                        // (the `install_unshow_fallback_runtime` pattern
+                        // every other clear uses) instead of a bare
+                        // `set_runtime(&mid, Photo { path: None })`: a
+                        // bare install routes to the span source without
+                        // pairing, so the landing restore reverts the
+                        // span entry's source fields and the empty
+                        // runtime lands there unrecognized by
+                        // `empty_photo_displays` (no recovery refill).
+                        // The drawn entry's own source is the paired
+                        // source — the routed entry's when it shows the
+                        // blacklisted photo, the target's own entry's
+                        // for the own-entry case — and for a
+                        // photo-showing source the helper installs
+                        // `Photo { path: None }`, which
+                        // `empty_photo_displays` finds for recovery; a
+                        // Workshop/None source gets its proper
+                        // `ActiveRuntime::None` instead of being
+                        // misclassified as an empty photo display.
+                        let (drawn_entry, pair_source) = if routed_shows {
+                            (
+                                routed.clone(),
+                                app_state
+                                    .host
+                                    .monitor(&routed)
+                                    .map(|rt| rt.source)
+                                    .unwrap_or_default(),
+                            )
+                        } else {
+                            (
+                                mid.clone(),
+                                app_state
+                                    .host
+                                    .monitor(&mid)
+                                    .map(|rt| rt.source)
+                                    .unwrap_or_default(),
+                            )
+                        };
+                        install_unshow_fallback_runtime(
+                            &app_state.host,
                             &mid,
-                            crate::host::ActiveRuntime::Photo { path: None },
-                            crate::models::UniversalAdjustments::default(),
-                            false,
+                            &drawn_entry,
+                            &pair_source,
                         );
                         // Accent for the empty install: the accent API takes
                         // a `&Path` (no `None`-path variant), so the
@@ -4109,6 +4175,30 @@ mod tests {
         assert!(!confined_photo_delete(&escaping, &dir));
         let elsewhere = dir.join("elsewhere/gone.jpg");
         assert!(!confined_photo_delete(&elsewhere, &dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn confined_delete_refuses_dotdot_through_a_symlink_when_root_missing() {
+        // `<app>/wallpapers/link/../photos` collapses lexically to the
+        // photos root, but `link` is a symlink to a folder outside the
+        // app dir, so physically the parent is `<outside>/../photos` —
+        // outside the root. A missing-final delete there would remove
+        // siblings outside the cache, so it must be refused.
+        let dir = std::env::temp_dir().join(format!(
+            "truongpaper-photo-symlink-dotdot-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("wallpapers")).unwrap();
+        std::fs::create_dir_all(dir.join("outside")).unwrap();
+        std::os::unix::fs::symlink(dir.join("outside"), dir.join("wallpapers/link")).unwrap();
+        // No wallpapers/photos root: the canonical-ish branch applies.
+        let through_link = dir.join("wallpapers/link/../photos/gone.jpg");
+        assert!(!confined_photo_delete(&through_link, &dir));
+        let plain = dir.join("wallpapers/photos/gone.jpg");
+        assert!(confined_photo_delete(&plain, &dir));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

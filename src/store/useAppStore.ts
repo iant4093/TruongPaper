@@ -1192,8 +1192,23 @@ export const useAppStore = create<AppState>((set, get) => {
     albumMutationSeq += 1;
     for (const key of albumSlugStampKeys(albumSlug)) {
       albumMutationSeqBySlug.set(key, albumMutationSeq);
-      if (isRemove) albumRemoveSeqBySlug.set(key, albumMutationSeq);
-      if (isToggleOff) albumToggleOffSeqBySlug.set(key, albumMutationSeq);
+      // Per-slug latest-op wins: a re-add / toggle-ON (neither remove nor
+      // toggle-off) supersedes an earlier remove/toggle-off for this slug,
+      // and a remove/toggle-off supersedes the opposite stamp. Clearing
+      // the opposite stamp here (at both start and post-commit stamps)
+      // stops a migration recheck from acting on a stale remove/off after
+      // the user re-added / toggled back on during its flight. A failed
+      // op restores the cleared stamps via `clearAlbumMutationStart`.
+      if (isRemove) {
+        albumRemoveSeqBySlug.set(key, albumMutationSeq);
+        albumToggleOffSeqBySlug.delete(key);
+      } else if (isToggleOff) {
+        albumToggleOffSeqBySlug.set(key, albumMutationSeq);
+        albumRemoveSeqBySlug.delete(key);
+      } else {
+        albumRemoveSeqBySlug.delete(key);
+        albumToggleOffSeqBySlug.delete(key);
+      }
     }
     return albumMutationSeq;
   };
@@ -1217,7 +1232,13 @@ export const useAppStore = create<AppState>((set, get) => {
   };
   /** Undo a failed-before-commit op's START stamp: restore each key this
    *  op stamped to its pre-start value, but only while the map still holds
-   *  THIS op's seq (a newer concurrent op's stamp must survive). */
+   *  THIS op's seq (a newer concurrent op's stamp must survive). The
+   *  opposite remove/toggle-off stamp this op CLEARED (latest-op-wins in
+   *  `noteAlbumMutation`) is restored on the same terms: its map reads
+   *  `undefined` (cleared, not re-stamped) while the started stamp still
+   *  holds THIS op's seq — a newer op would have advanced the started
+   *  stamp (and possibly re-stamped the cleared map), so a cleared map
+   *  with a moved started stamp belongs to that newer op, not this one. */
   const clearAlbumMutationStart = (
     albumSlug: string,
     startedSeq: number,
@@ -1225,15 +1246,18 @@ export const useAppStore = create<AppState>((set, get) => {
   ): void => {
     if (!startedSeq) return;
     for (const key of albumSlugStampKeys(albumSlug)) {
-      if (albumMutationSeqBySlug.get(key) === startedSeq) {
+      const startedIsOurs = albumMutationSeqBySlug.get(key) === startedSeq;
+      if (startedIsOurs) {
         const prev = previous.started.get(key);
         if (prev === undefined) albumMutationSeqBySlug.delete(key); else albumMutationSeqBySlug.set(key, prev);
       }
-      if (albumRemoveSeqBySlug.get(key) === startedSeq) {
+      if (albumRemoveSeqBySlug.get(key) === startedSeq
+        || (startedIsOurs && albumRemoveSeqBySlug.get(key) === undefined)) {
         const prevRemove = previous.remove.get(key);
         if (prevRemove === undefined) albumRemoveSeqBySlug.delete(key); else albumRemoveSeqBySlug.set(key, prevRemove);
       }
-      if (albumToggleOffSeqBySlug.get(key) === startedSeq) {
+      if (albumToggleOffSeqBySlug.get(key) === startedSeq
+        || (startedIsOurs && albumToggleOffSeqBySlug.get(key) === undefined)) {
         const prevToggleOff = previous.toggleOff.get(key);
         if (prevToggleOff === undefined) albumToggleOffSeqBySlug.delete(key); else albumToggleOffSeqBySlug.set(key, prevToggleOff);
       }
@@ -1666,10 +1690,18 @@ export const useAppStore = create<AppState>((set, get) => {
           // THIS add was in flight must not be undone by the add landing
           // after it — remove the just-migrated album again so the user's
           // removal stands. (A remove that failed-and-cleared its stamp
-          // before this recheck does not trigger it.)
-          const removedDuringAdd = stampKeysForSlug(album.albumSlug).some(
-            (k) => (albumRemoveSeqBySlug.get(k) ?? 0) > (removeSeqAtAddStart.get(k) ?? 0),
+          // before this recheck does not trigger it.) Latest-op-wins: act
+          // only when the newest started stamp across this slug's keys is
+          // still that remove — a later re-add (which also clears the
+          // remove stamp in `noteAlbumMutation`, per key it stamps) must
+          // not be overwritten by a re-remove keyed on the older remove.
+          const stampKeys = stampKeysForSlug(album.albumSlug);
+          const latestStampSeqAcrossKeys = (bySlug: Map<string, number>): number => stampKeys.reduce(
+            (latest, k) => Math.max(latest, bySlug.get(k) ?? 0), 0,
           );
+          const removedDuringAdd = stampKeys.some(
+            (k) => (albumRemoveSeqBySlug.get(k) ?? 0) > (removeSeqAtAddStart.get(k) ?? 0),
+          ) && latestStampSeqAcrossKeys(albumMutationSeqBySlug) === latestStampSeqAcrossKeys(albumRemoveSeqBySlug);
           if (removedDuringAdd) {
             try {
               await get().removeAlbum(album.albumSlug);
@@ -1697,9 +1729,12 @@ export const useAppStore = create<AppState>((set, get) => {
           // toggle below (the mutated check) would preserve that wrong
           // enabled row, not the user's disabled intent. Re-disable now so
           // the user's toggle-off stands over the add's upsert.
-          const toggledOffDuringAdd = stampKeysForSlug(album.albumSlug).some(
+          // Latest-op-wins, as for the remove recheck above: a toggle-ON
+          // after the toggle-off supersedes it, so only re-disable when
+          // the toggle-off is still this slug's newest started stamp.
+          const toggledOffDuringAdd = stampKeys.some(
             (k) => (albumToggleOffSeqBySlug.get(k) ?? 0) > (toggleOffSeqAtAddStart.get(k) ?? 0),
-          );
+          ) && latestStampSeqAcrossKeys(albumMutationSeqBySlug) === latestStampSeqAcrossKeys(albumToggleOffSeqBySlug);
           if (toggledOffDuringAdd) {
             await invoke('photo_toggle_album', { albumSlug: album.albumSlug, enabled: false });
             return;
@@ -3296,16 +3331,22 @@ export const useAppStore = create<AppState>((set, get) => {
         // call (serialized behind this one) lands the final value, or its
         // error-path converge re-reads the backend value this call committed.
         if (seq === cacheLimitSeq) {
-          if (settingsSeq === settingsSeqAtInvokeStart
+          if (settingsInFlight === 0
+            && settingsSeq === settingsSeqAtInvokeStart
             && settingsLandedSeq === settingsLandedAtInvokeStart) {
             landPhotoCacheLimitMirror(maxBytes);
           } else {
-            // A settings write landed/started during the eviction flight:
-            // its cache field may be the backend-final one, so skip the
-            // stale mirror and converge via a fresh `settings_get` instead
-            // (deferred/requeued by the converge path while that write is
-            // still in flight, landing the backend-final value after it
-            // settles rather than overwriting it with this call's value).
+            // A settings write landed/started during the eviction flight,
+            // OR one started BEFORE this invoke is still in flight at
+            // mirror time (its seqs are already in the snapshot above, so
+            // the seq check alone cannot see it — its verification re-read
+            // / rollback may still publish or confirm a pre-commit limit
+            // over a mirror landing now): its cache field may be the
+            // backend-final one, so skip the stale mirror and converge via
+            // a fresh `settings_get` instead (deferred/requeued by the
+            // converge path while that write is still in flight, landing
+            // the backend-final value after it settles rather than
+            // overwriting it with this call's value).
             await convergeSettingsAfterCacheLimitError();
           }
         }

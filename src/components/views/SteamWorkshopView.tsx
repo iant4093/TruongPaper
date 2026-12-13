@@ -106,6 +106,15 @@ export const SteamStatusLine: React.FC = () => {
   );
 };
 
+/** Download flight generations in a module-level shared registry (like the
+ *  cancelling/retrying marks in WallpaperCard): this list unmounts when the
+ *  user leaves the Workshop tab, so a cancel/retry begun before leaving must
+ *  still recognize a dismiss (or a newer flight) begun after remounting —
+ *  per-instance refs would let its late settle toast and clear the shared
+ *  marks a newer flight owns. */
+const sharedDownloadFlightGen = new Map<string, number>();
+const sharedDownloadDismissHandledGen = new Map<string, number>();
+
 /** Retries in flight live in the shared registry from WallpaperCard
  *  (subscribed via useSyncExternalStore, like Settings' busy registry):
  *  this list unmounts when the user leaves the Workshop tab, and a
@@ -148,11 +157,11 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
   // it, so a late settle of an earlier flight (e.g. a cancel still pending
   // when the failed card is dismissed) can tell its flight was already
   // handled and suppress its duplicate toast/recovery.
-  const downloadFlightGenRef = useRef(new Map<string, number>());
+  const downloadFlightGenRef = useRef(sharedDownloadFlightGen);
   // The generation value a dismiss bumped to when it handled a shared
   // flight: that flight's late settle may still END the flight (no newer
   // flight has begun), but a begin after the dismiss supersedes it.
-  const downloadDismissHandledGenRef = useRef(new Map<string, number>());
+  const downloadDismissHandledGenRef = useRef(sharedDownloadDismissHandledGen);
   // Settle-time snapshot for recoverFocus's deferred frame, keyed by
   // workshop id (mirroring AllWallpapersView): minted when a settle
   // schedules its recovery and cleared by any away move after that
@@ -687,6 +696,10 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
   const syncing = useSharedSyncing();
   const setSyncing = setSharedSyncing;
   const [applyingId, setApplyingId] = useState<string | null>(null);
+  // Newest-click-wins apply seq: a click while another apply is in flight
+  // supersedes it (the store's per-monitor seq guards the landing), so only
+  // the newest click may toast — an older settle must not speak over it.
+  const applySeqRef = useRef(0);
   const searchRef = useRef<HTMLInputElement>(null);
   // Both tab contents stay mounted (hidden) once visited: while Installed is hidden its
   // search box must not answer "/" — pass an empty ref until this tab is the active one.
@@ -815,21 +828,26 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
     } finally { syncInFlightRef.current = false; setSyncing(false); }
   };
   const apply = useCallback((id: string) => {
-    if (!activeMonitorId || applyingId) return;
+    // No global in-flight block: a slow apply must not lock out the rest of
+    // Installed. The newest click supersedes via the store's per-monitor
+    // apply seq; only this card's own applying state disables it (below).
+    if (!activeMonitorId) return;
+    const seq = ++applySeqRef.current;
     const wallpaper = useAppStore.getState().wallpapers.find((w) => w.wallpaperId === id);
     const title = wallpaper?.title ?? 'Wallpaper';
     setApplyingId(id);
     void (async () => {
       if (wallpaper?.type === 'application' && !await ensureApplicationTrusted(wallpaper)) {
-        toast.info(`“${title}” was not run — it needs your trust first.`);
+        if (seq === applySeqRef.current) toast.info(`“${title}” was not run — it needs your trust first.`);
         return;
       }
+      if (seq !== applySeqRef.current) return;
       await applyMonitorSource(activeMonitorId, { kind: 'workshop', wallpaperId: id });
-      toast.success(`Now showing ${title}`);
+      if (seq === applySeqRef.current) toast.success(`Now showing ${title}`);
     })()
-      .catch((err) => toast.error(err, `Could not set ${title}`))
+      .catch((err) => { if (seq === applySeqRef.current) toast.error(err, `Could not set ${title}`); })
       .finally(() => setApplyingId((current) => (current === id ? null : current)));
-  }, [activeMonitorId, applyMonitorSource, applyingId]);
+  }, [activeMonitorId, applyMonitorSource]);
   const details = useCallback((id: string) => { selectWallpaper(id); onOpenDetails(); }, [selectWallpaper, onOpenDetails]);
   const favorite = useCallback((id: string, next: boolean) => {
     return setWallpaperFavorite(id, next).catch((err) => { toast.error(err, 'Could not update favorites'); });
@@ -943,7 +961,7 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
             audioReactive={w.audioReactive}
             active={activeSource?.kind === 'workshop' && activeSource.wallpaperId === w.wallpaperId}
             applying={applyingId === w.wallpaperId}
-            favorite={!!w.isFavorite} canApply={!!activeMonitorId && (applyingId === null || applyingId === w.wallpaperId)} tabIndex={cell.tabIndex}
+            favorite={!!w.isFavorite} canApply={!!activeMonitorId} tabIndex={cell.tabIndex}
             onApply={apply} onDetails={details} onFavorite={favorite} />
         )} />
       {items.length === 0 && !loaded && !loadFailed && (

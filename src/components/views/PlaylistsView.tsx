@@ -730,13 +730,60 @@ export const PlaylistsView: React.FC<{
       toast.error(new Error('Your playlists have not loaded yet — try exporting again in a moment.'));
       return;
     }
-    const referenced = new Set(
-      playlists.flatMap((p) => p.items.flatMap((i) => (i.kind === 'workshop' ? [i.wallpaperId] : [])))
-    );
-    const exportPresets = Object.entries(presetsByWallpaper)
-      .filter(([id]) => referenced.has(id))
-      .flatMap(([, list]) => list);
-    const exportAlbumSlugs = savedAlbums.map((a) => a.albumSlug);
+    // Whole preflight + serialize runs inside this try: a corrupt/foreign
+    // entry (null items, null preset/properties, a throwing getter) must
+    // surface as a named "Could not save" toast, never a silent TypeError
+    // no-op escaping the click handler. Shape guards below keep the caps
+    // from dereferencing p.items / preset.properties before the validity
+    // checks get to name the invalid entry.
+    let contents = '';
+    try {
+    const safePlaylistItems = (p: unknown): unknown[] => {
+      try {
+        const items = (p as { items?: unknown } | null)?.items;
+        return Array.isArray(items) ? items : [];
+      } catch { return []; }
+    };
+    const safePresetPropertyCount = (preset: unknown): number => {
+      try {
+        const props = (preset as { properties?: unknown } | null)?.properties;
+        return props !== null && typeof props === 'object' && !Array.isArray(props) ? Object.keys(props).length : 0;
+      } catch { return 0; }
+    };
+    if (!Array.isArray(playlists)) {
+      throw new Error('The playlists list itself is invalid, so no playlists file could be saved. Reload and try again.');
+    }
+    const referenced = new Set<string>();
+    for (const p of playlists) {
+      for (const i of safePlaylistItems(p)) {
+        try {
+          const rec = i as { kind?: unknown; wallpaperId?: unknown } | null;
+          if (rec && rec.kind === 'workshop' && typeof rec.wallpaperId === 'string') referenced.add(rec.wallpaperId);
+        } catch { /* item unreadable: validity below names its playlist */ }
+      }
+    }
+    if (!presetsByWallpaper || typeof presetsByWallpaper !== 'object' || Array.isArray(presetsByWallpaper)) {
+      throw new Error('The presets list is invalid, so no playlists file could be saved. Reload and try again.');
+    }
+    const exportPresets: WallpaperPreset[] = [];
+    for (const [id, list] of Object.entries(presetsByWallpaper)) {
+      if (!referenced.has(id)) continue;
+      // A non-array list is preserved as one (invalid) entry so the
+      // validity check below names it instead of silently dropping it.
+      if (Array.isArray(list)) exportPresets.push(...(list as WallpaperPreset[]));
+      else exportPresets.push(list as unknown as WallpaperPreset);
+    }
+    if (!Array.isArray(savedAlbums)) {
+      throw new Error('The albums list is invalid, so no playlists file could be saved. Reload and try again.');
+    }
+    const exportAlbumSlugs = savedAlbums.map((a, i) => {
+      let slug: unknown;
+      try { slug = (a as { albumSlug?: unknown } | null)?.albumSlug; } catch { slug = undefined; }
+      if (typeof slug !== 'string') {
+        throw new Error(`Album entry #${i + 1} is invalid, so it could not be saved to a file that can be loaded back. Fix or remove it first.`);
+      }
+      return slug;
+    });
     // Fail closed at the import caps (reused verbatim from parsePlaylistExport):
     // writing a full library past them would produce a file the import itself
     // rejects wholesale — a silent unimportable backup. Refuse with the reason
@@ -758,17 +805,17 @@ export const PlaylistsView: React.FC<{
     // cap, or presets whose properties together blow the aggregate budget
     // would each be rejected/dropped on re-import, so refuse the export
     // instead of toasting success over an unimportable file.
-    const overItemCap = playlists.find((p) => p.items.length > MAX_PLAYLIST_ITEMS);
+    const overItemCap = playlists.find((p) => safePlaylistItems(p).length > MAX_PLAYLIST_ITEMS);
     if (overItemCap) {
-      toast.error(new Error(`Playlist “${overItemCap.name}” has too many items to export (${overItemCap.items.length}, limit ${MAX_PLAYLIST_ITEMS}): this file could not be loaded back. Remove some items first.`), 'Could not save the playlists');
+      toast.error(new Error(`Playlist “${overItemCap.name}” has too many items to export (${safePlaylistItems(overItemCap).length}, limit ${MAX_PLAYLIST_ITEMS}): this file could not be loaded back. Remove some items first.`), 'Could not save the playlists');
       return;
     }
-    const overPropertyCap = exportPresets.find((preset) => Object.keys(preset.properties ?? {}).length > MAX_PRESET_PROPERTIES);
+    const overPropertyCap = exportPresets.find((preset) => safePresetPropertyCount(preset) > MAX_PRESET_PROPERTIES);
     if (overPropertyCap) {
-      toast.error(new Error(`Preset “${overPropertyCap.name}” has too many properties to export (${Object.keys(overPropertyCap.properties ?? {}).length}, limit ${MAX_PRESET_PROPERTIES}): this file could not be loaded back. Remove some preset properties first.`), 'Could not save the playlists');
+      toast.error(new Error(`Preset “${overPropertyCap.name}” has too many properties to export (${safePresetPropertyCount(overPropertyCap)}, limit ${MAX_PRESET_PROPERTIES}): this file could not be loaded back. Remove some preset properties first.`), 'Could not save the playlists');
       return;
     }
-    const totalPresetProperties = exportPresets.reduce((sum, preset) => sum + Object.keys(preset.properties ?? {}).length, 0);
+    const totalPresetProperties = exportPresets.reduce((sum, preset) => sum + safePresetPropertyCount(preset), 0);
     if (totalPresetProperties > MAX_IMPORT_PRESET_PROPERTIES_TOTAL) {
       toast.error(new Error(`The presets have too many properties in total to export (${totalPresetProperties}, limit ${MAX_IMPORT_PRESET_PROPERTIES_TOTAL}): this file could not be loaded back. Remove some presets first.`), 'Could not save the playlists');
       return;
@@ -778,10 +825,12 @@ export const PlaylistsView: React.FC<{
     // then silently dropped on re-import — refuse the export up front,
     // naming the offending entries, instead of backing up a lossy file.
     const invalidEntryLabel = (entry: Playlist | WallpaperPreset, index: number): string => {
-      const rec = entry as unknown as { name?: unknown; playlistId?: unknown; presetId?: unknown };
-      if (typeof rec?.name === 'string' && rustTrim(rec.name)) return rustTrim(rec.name);
-      if (typeof rec?.playlistId === 'string' && rustTrim(rec.playlistId)) return rustTrim(rec.playlistId);
-      if (typeof rec?.presetId === 'string' && rustTrim(rec.presetId)) return rustTrim(rec.presetId);
+      try {
+        const rec = entry as unknown as { name?: unknown; playlistId?: unknown; presetId?: unknown } | null;
+        if (typeof rec?.name === 'string' && rustTrim(rec.name)) return rustTrim(rec.name);
+        if (typeof rec?.playlistId === 'string' && rustTrim(rec.playlistId)) return rustTrim(rec.playlistId);
+        if (typeof rec?.presetId === 'string' && rustTrim(rec.presetId)) return rustTrim(rec.presetId);
+      } catch { /* unreadable entry: fall through to its index label */ }
       return `#${index + 1}`;
     };
     const invalidPlaylists = playlists.map((p, i) => ({ p, i })).filter(({ p }) => !isValidPlaylist(p));
@@ -798,6 +847,45 @@ export const PlaylistsView: React.FC<{
       toast.error(new Error(`${plural(invalidPresets.length, 'preset')} could not be saved to a file that can be loaded back (${shown}${extra}): ${invalidPresets.length === 1 ? 'it is' : 'they are'} invalid. Fix or remove ${invalidPresets.length === 1 ? 'it' : 'them'} first.`), 'Could not save the playlists');
       return;
     }
+    // Cross-entry duplicates the import would silently dedupe (losing
+    // data behind a success toast): playlists whose ids collide after
+    // trimming (parsePlaylistExport keeps the first) and presets sharing
+    // a trimmed name per wallpaper (restore skips later same-name ones).
+    // Refuse up front, naming them, instead of backing up a lossy file.
+    const seenPlaylistIds = new Set<string>();
+    const duplicatePlaylistLabels: string[] = [];
+    for (const p of playlists) {
+      const trimmedId = rustTrim(p.playlistId);
+      if (seenPlaylistIds.has(trimmedId)) {
+        const label = `“${rustTrim(p.name)}” (${trimmedId})`;
+        if (!duplicatePlaylistLabels.includes(label)) duplicatePlaylistLabels.push(label);
+      } else {
+        seenPlaylistIds.add(trimmedId);
+      }
+    }
+    if (duplicatePlaylistLabels.length > 0) {
+      const shown = duplicatePlaylistLabels.slice(0, 5).join(', ');
+      const extra = duplicatePlaylistLabels.length > 5 ? ` +${duplicatePlaylistLabels.length - 5} more` : '';
+      toast.error(new Error(`Duplicate playlist ids could not be saved to a file that can be loaded back (${shown}${extra}): playlists with the same id would be deduped on load, losing one. Remove or rename ${duplicatePlaylistLabels.length === 1 ? 'it' : 'them'} first.`), 'Could not save the playlists');
+      return;
+    }
+    const seenPresetNames = new Set<string>();
+    const duplicatePresetLabels: string[] = [];
+    for (const preset of exportPresets) {
+      const key = `${rustTrim(preset.wallpaperId)} ${rustTrim(preset.name)}`;
+      if (seenPresetNames.has(key)) {
+        const label = `“${rustTrim(preset.name)}”`;
+        if (!duplicatePresetLabels.includes(label)) duplicatePresetLabels.push(label);
+      } else {
+        seenPresetNames.add(key);
+      }
+    }
+    if (duplicatePresetLabels.length > 0) {
+      const shown = duplicatePresetLabels.slice(0, 5).join(', ');
+      const extra = duplicatePresetLabels.length > 5 ? ` +${duplicatePresetLabels.length - 5} more` : '';
+      toast.error(new Error(`Duplicate preset names could not be saved to a file that can be loaded back (${shown}${extra}): presets with the same name for the same wallpaper would be deduped on load, losing one. Rename ${duplicatePresetLabels.length === 1 ? 'it' : 'them'} first.`), 'Could not save the playlists');
+      return;
+    }
     const file: PlaylistExportFile = {
       format: 'truongpaper-playlists',
       version: 1,
@@ -811,12 +899,22 @@ export const PlaylistsView: React.FC<{
     // stringifying first and checking the byte length here (reusing this
     // exact string for the write) spares the user a completed save dialog
     // whose write the backend then rejects.
-    const contents = JSON.stringify(file, null, 2);
+    contents = JSON.stringify(file, null, 2);
     const byteLength = typeof TextEncoder !== 'undefined'
       ? new TextEncoder().encode(contents).length
       : contents.length;
     if (byteLength > MAX_PLAYLIST_IMPORT_BYTES) {
-      toast.error(new Error(`The playlists file would be too large to save (${Math.round(byteLength / (1024 * 1024))} MB, limit ${Math.round(MAX_PLAYLIST_IMPORT_BYTES / (1024 * 1024))} MB): this file could not be loaded back. Remove some playlists or presets first.`), 'Could not save the playlists');
+      // One-decimal MB (with the exact KB so a file just over the limit
+      // never reads as "5 MB, limit 5 MB").
+      const formatSize = (bytes: number): string =>
+        bytes < 1024 * 1024
+          ? `${Math.round(bytes / 1024)} KB`
+          : `${(bytes / (1024 * 1024)).toFixed(1)} MB (${Math.round(bytes / 1024)} KB)`;
+      toast.error(new Error(`The playlists file would be too large to save (${formatSize(byteLength)}, limit ${formatSize(MAX_PLAYLIST_IMPORT_BYTES)}): this file could not be loaded back. Remove some playlists or presets first.`), 'Could not save the playlists');
+      return;
+    }
+    } catch (err) {
+      toast.error(err, 'Could not save the playlists');
       return;
     }
     // Reserve the in-flight flag BEFORE the dialog await: the Export
@@ -1513,7 +1611,10 @@ export const PlaylistsView: React.FC<{
             </div>
           </div>
         )}
-        {!draft && playlistsLoaded && (
+        {/* Hidden while the empty state's Create affordance shows (same
+            action twice) and while a hard load failure is up (neither
+            create path may run over a failed load). */}
+        {!draft && playlistsLoaded && !loadFailed && !(playlists.length === 0 && loaded) && (
           <button type="button" className="button" style={{ alignSelf: 'flex-start' }} disabled={savingDraft || importingPlaylists || deletingPlaylist} onClick={startNewPlaylist}>
             <Plus size={14} /> New playlist
           </button>

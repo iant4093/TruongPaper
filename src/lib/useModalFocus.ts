@@ -41,6 +41,12 @@ function shadowRootOf(node: Node): ShadowRoot | null {
   } catch { return null; }
 }
 
+/** Depth cap for ancestor walks: a seen-set alone cannot stop a hostile
+ *  fixture whose parent/slot getters fabricate a fresh element per read
+ *  (never repeating identity), so every composed-ancestor walk also
+ *  stops after this many steps. Real trees are far shallower. */
+const MAX_ANCESTOR_WALK_DEPTH = 1000;
+
 /** Composed-tree parent: an assigned slot wins over the light parent, and a shadow
  *  root's host continues the walk — so shadow/slot boundaries are transparent. */
 function composedParent(node: Element): Element | null {
@@ -329,14 +335,213 @@ function hasAuthorRuleForProperty(el: Element, property: string): boolean {
         addSheets(root.styleSheets);
       }
     } catch { /* no tree-root sheets */ }
-    const visitRules = (rules: unknown): boolean => {
+    // The DECLARED value must parse to integer 0: any non-empty value
+    // (order: 5, a junk string) does not prove a cascaded 0, and a
+    // numeric 0 from a fixture getPropertyValue is falsy-but-zero.
+    const declaredValueIsZero = (raw: unknown): boolean => {
+      if (raw == null) return false;
+      const text = String(raw).trim().toLowerCase().replace(/\s*!\s*important\s*$/, '').trim();
+      return /^[+-]?\d+$/.test(text) && Number.parseInt(text, 10) === 0;
+    };
+    const ruleDeclaresZero = (style: unknown): boolean => {
+      if (!style || typeof style !== 'object') return false;
+      try {
+        const getVal = (style as { getPropertyValue?: unknown }).getPropertyValue;
+        if (typeof getVal === 'function' && declaredValueIsZero((getVal as (p: string) => unknown).call(style, property))) return true;
+      } catch { /* fall through to the direct read */ }
+      try {
+        const rec = style as Record<string, unknown>;
+        const camel = property.replace(/-([a-z])/g, (_m, c: string) => c.toUpperCase());
+        if (declaredValueIsZero(rec[property]) || declaredValueIsZero(rec[camel])) return true;
+      } catch { /* unreadable style */ }
+      return false;
+    };
+    const conditionTextOf = (rec: Record<string, unknown>): string | null => {
+      try {
+        const ct = rec.conditionText;
+        if (typeof ct === 'string' && ct.trim()) return ct;
+      } catch { /* keep looking */ }
+      try {
+        const c = rec.condition;
+        if (typeof c === 'string' && c.trim()) return c;
+      } catch { /* keep looking */ }
+      return null;
+    };
+    const mediaTextOf = (rec: Record<string, unknown>): string | null => {
+      try {
+        const direct = rec.mediaText;
+        if (typeof direct === 'string' && direct.trim()) return direct;
+      } catch { /* keep looking */ }
+      try {
+        const media = rec.media;
+        if (typeof media === 'string' && media.trim()) return media;
+        if (media && typeof media === 'object') {
+          const mt = (media as { mediaText?: unknown }).mediaText;
+          if (typeof mt === 'string' && mt.trim()) return mt;
+          try {
+            const first = (media as Record<number, unknown>)[0];
+            if (typeof first === 'string' && first.trim()) return first;
+          } catch { /* no indexed media */ }
+        }
+      } catch { /* no media condition */ }
+      return null;
+    };
+    // Minimal media evaluator for environments without matchMedia
+    // (jsdom): comma = OR, media type, min/max width/height and
+    // orientation features; unknown features stay permissive.
+    const simpleMediaMatches = (text: string): boolean => {
+      const px = (raw: string): number | null => {
+        const m = raw.trim().toLowerCase().match(/^([+-]?[\d.]+)(px|em|rem)?$/);
+        if (!m) return null;
+        const n = Number.parseFloat(m[1]);
+        return m[2] && m[2] !== 'px' ? n * 16 : n;
+      };
+      return text.split(',').some((part) => {
+        let t = part.trim().toLowerCase();
+        if (!t) return true;
+        let negate = false;
+        if (t.startsWith('not ')) { negate = true; t = t.slice(4).trim(); }
+        if (t.startsWith('only ')) t = t.slice(5).trim();
+        let result = true;
+        const typeMatch = t.match(/^(screen|print|all|speech)\b/);
+        if (typeMatch && (typeMatch[1] === 'print' || typeMatch[1] === 'speech')) result = false;
+        if (result) {
+          for (const m of t.matchAll(/\(([^)]*)\)/g)) {
+            const inner = (m[1] ?? '').trim();
+            const colon = inner.indexOf(':');
+            if (colon < 0) continue;
+            const feature = inner.slice(0, colon).trim();
+            const val = inner.slice(colon + 1).trim();
+            const w = typeof window !== 'undefined' ? window.innerWidth : 0;
+            const h = typeof window !== 'undefined' ? window.innerHeight : 0;
+            if (feature === 'min-width') { const n = px(val); if (n !== null && !(w >= n)) result = false; }
+            else if (feature === 'max-width') { const n = px(val); if (n !== null && !(w <= n)) result = false; }
+            else if (feature === 'width') { const n = px(val); if (n !== null && !(w === n)) result = false; }
+            else if (feature === 'min-height') { const n = px(val); if (n !== null && !(h >= n)) result = false; }
+            else if (feature === 'max-height') { const n = px(val); if (n !== null && !(h <= n)) result = false; }
+            else if (feature === 'height') { const n = px(val); if (n !== null && !(h === n)) result = false; }
+            else if (feature === 'orientation') {
+              if (val === 'portrait' && !(h >= w)) result = false;
+              if (val === 'landscape' && !(w > h)) result = false;
+            }
+            // unknown feature: permissive (keep result)
+          }
+        }
+        return negate ? !result : result;
+      });
+    };
+    const mediaMatches = (cond: string | null): boolean => {
+      if (cond === null) return true;
+      const text = cond.trim();
+      if (!text) return true;
+      try {
+        const mm = (typeof window !== 'undefined' ? (window as { matchMedia?: unknown }).matchMedia : undefined);
+        if (typeof mm === 'function') {
+          const r = (mm as (q: string) => { matches?: unknown }).call(window, text);
+          if (r && typeof r.matches === 'boolean') return r.matches;
+        }
+      } catch { /* fall through to the simple evaluator */ }
+      return simpleMediaMatches(text);
+    };
+    const supportsMatches = (rec: Record<string, unknown>): boolean => {
+      const cond = conditionTextOf(rec);
+      if (cond === null) return true;
+      try {
+        const cssObj = (typeof window !== 'undefined' ? (window as { CSS?: unknown }).CSS : undefined)
+          ?? (globalThis as { CSS?: unknown }).CSS;
+        const supports = cssObj && typeof cssObj === 'object' ? (cssObj as { supports?: unknown }).supports : undefined;
+        if (typeof supports === 'function') {
+          try {
+            const r = (supports as (c: string) => unknown).call(cssObj, cond);
+            if (typeof r === 'boolean') return r;
+          } catch { /* try the declaration form below */ }
+          const m = cond.match(/\(\s*([a-zA-Z-]+)\s*:\s*([^)]+)\)/);
+          if (m) {
+            try {
+              const r = (supports as (p: string, v: string) => unknown).call(cssObj, m[1], (m[2] ?? '').trim());
+              if (typeof r === 'boolean') return r;
+            } catch { /* fall through */ }
+          }
+        }
+      } catch { /* CSS.supports unavailable: simple fallback below */ }
+      // Fallback without CSS.supports: a declaration for an unknown
+      // property name cannot be supported; known properties (and
+      // non-declaration conditions) stay permissive.
+      const KNOWN_PROPS = new Set([
+        'display', 'order', 'reading-order', 'position', 'width', 'height', 'min-width', 'min-height', 'max-width', 'max-height',
+        'margin', 'padding', 'color', 'background', 'background-color', 'border', 'flex', 'flex-direction', 'flex-wrap', 'gap',
+        'grid', 'grid-template-columns', 'grid-template-rows', 'transform', 'transition', 'animation', 'opacity', 'visibility',
+        'overflow', 'overflow-x', 'overflow-y', 'content', 'aspect-ratio', 'object-fit', 'font-size', 'font-weight', 'font-family',
+        'line-height', 'text-align', 'vertical-align', 'z-index', 'top', 'left', 'right', 'bottom', 'inset', 'float', 'clear',
+        'box-sizing', 'box-shadow', 'border-radius', 'outline', 'cursor', 'pointer-events', 'user-select', 'resize',
+        'align-items', 'align-content', 'align-self', 'justify-content', 'justify-items', 'justify-self', 'place-items', 'place-content',
+        'white-space', 'word-break', 'overflow-wrap', 'text-overflow', 'text-transform', 'text-decoration', 'letter-spacing',
+        'list-style', 'table-layout', 'border-collapse', 'border-spacing', 'caption-side', 'empty-cells',
+        'scroll-behavior', 'scroll-margin', 'scroll-padding', 'accent-color', 'caret-color', 'color-scheme',
+        'filter', 'backdrop-filter', 'clip-path', 'mask', 'mix-blend-mode', 'object-position', 'image-rendering',
+        'transform-origin', 'transform-style', 'perspective', 'rotate', 'scale', 'translate', 'offset',
+        'contain', 'container', 'content-visibility', 'view-timeline', 'scroll-timeline', 'animation-timeline',
+        'inset-area', 'position-area', 'position-anchor', 'anchor-name', 'reading-flow',
+      ]);
+      let text = cond.trim().toLowerCase();
+      let negate = false;
+      if (text.startsWith('not ')) { negate = true; text = text.slice(4).trim(); }
+      const decls = [...text.matchAll(/\(\s*([a-zA-Z-]+)\s*:[^)]*\)/g)];
+      if (decls.length === 0) return true;
+      const allKnown = decls.every((m) => {
+        const p = (m[1] ?? '').toLowerCase();
+        return p.startsWith('-') || KNOWN_PROPS.has(p);
+      });
+      return negate ? !allKnown : allKnown;
+    };
+    const visitedImportSheets = new Set<unknown>(sheets);
+    const seenRuleLists = new Set<object>();
+    const visitRules = (rules: unknown, depth = 0): boolean => {
       try {
         if (!rules || typeof rules !== 'object') return false;
+        if (depth > 50 || seenRuleLists.has(rules as object)) return false;
+        seenRuleLists.add(rules as object);
         for (const rule of rules as Iterable<unknown>) {
           try {
-            const rec = rule as { style?: { getPropertyValue?: unknown }; selectorText?: unknown; cssRules?: unknown } | null;
-            if (rec && typeof rec.style?.getPropertyValue === 'function'
-              && (rec.style.getPropertyValue(property) as unknown)) {
+            const rec = rule as {
+              style?: unknown; selectorText?: unknown; cssRules?: unknown; styleSheet?: unknown;
+              type?: unknown; cssText?: unknown; media?: unknown; conditionText?: unknown;
+            } | null;
+            if (!rec || typeof rec !== 'object') continue;
+            const recObj = rec as unknown as Record<string, unknown>;
+            // @import: follow the linked sheet (guarded — cross-origin
+            // cssRules access throws and is skipped, cycles visited once),
+            // respecting the import's own media condition.
+            let importSheet: unknown;
+            try { importSheet = rec.styleSheet; } catch { importSheet = undefined; }
+            if (importSheet && typeof importSheet === 'object') {
+              if (!visitedImportSheets.has(importSheet) && mediaMatches(mediaTextOf(recObj) ?? conditionTextOf(recObj))) {
+                visitedImportSheets.add(importSheet);
+                let importRules: unknown;
+                try { importRules = (importSheet as { cssRules?: unknown }).cssRules; } catch { importRules = undefined; }
+                if (importRules && visitRules(importRules, depth + 1)) return true;
+              }
+              continue;
+            }
+            // Grouping rules: evaluate @media/@supports conditions
+            // before descending (a non-matching block's declarations
+            // are not cascaded for this element).
+            let cssRules: unknown;
+            try { cssRules = rec.cssRules; } catch { cssRules = undefined; }
+            if (cssRules) {
+              let applies = true;
+              try {
+                const cssTextStr = typeof rec.cssText === 'string' ? rec.cssText : '';
+                const isSupports = rec.type === 12 || cssTextStr.startsWith('@supports');
+                const isMedia = rec.type === 4 || cssTextStr.startsWith('@media')
+                  || !isSupports && (mediaTextOf(recObj) !== null || conditionTextOf(recObj) !== null);
+                if (isSupports) applies = supportsMatches(recObj);
+                else if (isMedia) applies = mediaMatches(mediaTextOf(recObj) ?? conditionTextOf(recObj));
+              } catch { applies = true; }
+              if (applies && visitRules(cssRules, depth + 1)) return true;
+              continue;
+            }
+            if (ruleDeclaresZero(rec.style)) {
               const selector = rec.selectorText;
               if (typeof selector === 'string' && selector) {
                 try {
@@ -344,7 +549,6 @@ function hasAuthorRuleForProperty(el: Element, property: string): boolean {
                 } catch { /* unmatchable selector: keep scanning */ }
               }
             }
-            if (rec?.cssRules && visitRules(rec.cssRules)) return true;
           } catch { /* keep scanning the rule list */ }
         }
       } catch { /* unreadable rule list */ }
@@ -971,9 +1175,18 @@ function hasInertAncestorOrSelf(el: Element): boolean {
       node = composedParent(node);
     }
     if (!walkFoundStop) {
-      const associated = modalStops.find((stop) => {
-        try { return composedContains(stop, stackTop) || composedContains(stackTop, stop); } catch { return false; }
-      });
+      // Associated stop = the OUTERMOST stop in the containment chain
+      // (modalStops is newest-first = nearest-first, so the LAST match
+      // wins), never the nearest nested stop a non-stop dialogRef
+      // wrapper merely contains: resolving to that nested stop let
+      // controls in an inert wrapper between the true top stop and the
+      // nested one wrongly escape that inert ancestor.
+      let associated: Element | undefined;
+      for (const stop of modalStops) {
+        try {
+          if (composedContains(stop, stackTop) || composedContains(stackTop, stop)) associated = stop;
+        } catch { /* keep scanning the chain */ }
+      }
       if (associated) resolvedTop = associated;
     }
     return modalStops[0] !== resolvedTop;
@@ -1024,8 +1237,14 @@ function isVisiblyRendered(el: Element): boolean {
 function referencingImgForArea(el: HTMLElement): HTMLElement | null {
   if (el.tagName !== 'AREA' || !el.hasAttribute('href')) return null;
   let mapNode: HTMLElement | null = el.parentElement;
-  while (mapNode && mapNode.tagName !== 'MAP') mapNode = mapNode.parentElement;
-  if (!mapNode) return null;
+  const seenMapWalk = new Set<Element>();
+  let mapWalkDepth = 0;
+  while (mapNode && mapNode.tagName !== 'MAP' && !seenMapWalk.has(mapNode) && mapWalkDepth < MAX_ANCESTOR_WALK_DEPTH) {
+    seenMapWalk.add(mapNode);
+    mapWalkDepth += 1;
+    mapNode = mapNode.parentElement;
+  }
+  if (!mapNode || mapNode.tagName !== 'MAP') return null;
   // Flat-tree search (shadow/slot imgs included): ANY visible referencing img
   // qualifies — return the first visible one, else the first referencing one so
   // the map still counts as referenced (its visibility decides in `isTabbable`).
@@ -1073,7 +1292,11 @@ function specifiedContentEditableState(el: HTMLElement): ContentEditableState | 
  *  specified state decides; invalid/missing values inherit past themselves. */
 function isEditingHost(el: HTMLElement): boolean {
   let node: HTMLElement | null = el;
-  while (node) {
+  const seen = new Set<Element>();
+  let depth = 0;
+  while (node && !seen.has(node) && depth < MAX_ANCESTOR_WALK_DEPTH) {
+    seen.add(node);
+    depth += 1;
     const state = specifiedContentEditableState(node);
     if (state) return state === 'host';
     // Composed walk: an editing host outside the shadow tree (or across a
@@ -1088,7 +1311,11 @@ function isEditingHost(el: HTMLElement): boolean {
  *  nearest-valid-state walk: a nearer `"false"` island breaks the host. */
 function hasEditingHostAncestor(el: HTMLElement): boolean {
   let node = composedParent(el) as HTMLElement | null;
-  while (node) {
+  const seen = new Set<Element>();
+  let depth = 0;
+  while (node && !seen.has(node) && depth < MAX_ANCESTOR_WALK_DEPTH) {
+    seen.add(node);
+    depth += 1;
     const state = specifiedContentEditableState(node);
     if (state) return state === 'host';
     node = composedParent(node) as HTMLElement | null;
@@ -1204,7 +1431,11 @@ function isTabbable(el: HTMLElement): boolean {
     if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
       let node: HTMLElement | null = visibilityEl;
       let childOnPath: HTMLElement | null = null;
-      while (node) {
+      const seenVisibilityWalk = new Set<Element>();
+      let visibilityWalkDepth = 0;
+      while (node && !seenVisibilityWalk.has(node) && visibilityWalkDepth < MAX_ANCESTOR_WALK_DEPTH) {
+        seenVisibilityWalk.add(node);
+        visibilityWalkDepth += 1;
         if (childOnPath && node.tagName === 'DETAILS' && !node.hasAttribute('open')) {
           const firstSummary = [...node.children].find((child) => child.tagName === 'SUMMARY');
           if (firstSummary !== childOnPath) return false;
@@ -1268,7 +1499,11 @@ function isTabbable(el: HTMLElement): boolean {
       // shown — only the first specified visibility (walking up from the element)
       // decides, and a hidden/collapse there hides the element.
       let visibilityDecided = false;
-      while (node) {
+      const seenFallbackWalk = new Set<Element>();
+      let fallbackWalkDepth = 0;
+      while (node && !seenFallbackWalk.has(node) && fallbackWalkDepth < MAX_ANCESTOR_WALK_DEPTH) {
+        seenFallbackWalk.add(node);
+        fallbackWalkDepth += 1;
         const style = window.getComputedStyle(node);
         if (style.display === 'none') return false;
         if (!visibilityDecided && style.visibility) {
@@ -2555,6 +2790,7 @@ export function useModalFocus(
     // at all — for those, the focus-boundary guard below is the containment.
     const iframeCleanups: Array<() => void> = [];
     const attachedIframeDocs = new Set<Document>();
+    const observedFrameShadowRoots = new Set<ShadowRoot>();
     const inaccessibleIframes = new Set<HTMLIFrameElement>();
     const loadWatchedFrames = new Set<HTMLIFrameElement>();
     const watchFrameLoad = (frame: HTMLIFrameElement) => {
@@ -2563,6 +2799,42 @@ export function useModalFocus(
       const onLoad = () => attachIframeListeners(frame);
       frame.addEventListener('load', onLoad);
       iframeCleanups.push(() => frame.removeEventListener('load', onLoad));
+    };
+    // Subframe discovery inside a frame document, shared by attach-time
+    // recursion and every mutation path: walks the frame's flat tree
+    // (shadow/slot transparent), observes each shadow root found so
+    // LATER insertions into frame-document shadow trees are seen too
+    // (the document observer cannot see inside a shadow root), and
+    // attaches (recursively) every subframe present.
+    const discoverSubframesInDoc = (doc: Document): void => {
+      try {
+        const subRoot = doc.documentElement;
+        if (!subRoot) return;
+        for (const el of flatElements(subRoot)) {
+          try {
+            const shadow = (el as HTMLElement).shadowRoot ?? null;
+            if (shadow) observeFrameShadowRoot(doc, shadow);
+          } catch { /* shadow unreadable: keep scanning */ }
+          if (!isIframeElement(el as HTMLElement)) continue;
+          const sub = el as HTMLIFrameElement;
+          watchFrameLoad(sub);
+          attachIframeListeners(sub);
+        }
+      } catch { /* cross-origin subframe tree: boundary guard covers it */ }
+    };
+    const observeFrameShadowRoot = (doc: Document, shadowRoot: ShadowRoot): void => {
+      if (observedFrameShadowRoots.has(shadowRoot) || typeof MutationObserver === 'undefined') return;
+      observedFrameShadowRoots.add(shadowRoot);
+      try {
+        const observer = new MutationObserver((mutations) => {
+          if (mutationAddsIframeOrPopover(mutations)) discoverSubframesInDoc(doc);
+        });
+        observer.observe(shadowRoot, { childList: true, subtree: true, attributes: true, attributeFilter: ['popover', 'popovertarget'] });
+        iframeCleanups.push(() => {
+          observer.disconnect();
+          observedFrameShadowRoots.delete(shadowRoot);
+        });
+      } catch { observedFrameShadowRoots.delete(shadowRoot); }
     };
     const attachIframeListeners = (iframe: HTMLIFrameElement) => {
       let doc: Document | null = null;
@@ -2585,16 +2857,7 @@ export function useModalFocus(
         if (typeof MutationObserver !== 'undefined') {
           const frameObserver = new MutationObserver((mutations) => {
             if (!mutationAddsIframeOrPopover(mutations)) return;
-            try {
-              const subRoot = doc.documentElement;
-              if (!subRoot) return;
-              for (const el of flatElements(subRoot)) {
-                if (!isIframeElement(el as HTMLElement)) continue;
-                const sub = el as HTMLIFrameElement;
-                watchFrameLoad(sub);
-                attachIframeListeners(sub);
-              }
-            } catch { /* cross-origin subframe tree: boundary guard covers it */ }
+            discoverSubframesInDoc(doc);
           });
           frameObserver.observe(doc, { childList: true, subtree: true, attributes: true, attributeFilter: ['popover', 'popovertarget'] });
           iframeCleanups.push(() => frameObserver.disconnect());
@@ -2605,17 +2868,10 @@ export function useModalFocus(
       // keydowns (Escape/Tab) need their own listener, attached the same
       // way (and load-watched for navigations). Cross-origin subdocs
       // throw on access and are skipped — the boundary guard covers them.
-      try {
-        const subRoot = doc.documentElement;
-        if (subRoot) {
-          for (const el of flatElements(subRoot)) {
-            if (!isIframeElement(el as HTMLElement)) continue;
-            const sub = el as HTMLIFrameElement;
-            watchFrameLoad(sub);
-            attachIframeListeners(sub);
-          }
-        }
-      } catch { /* cross-origin subframe tree: boundary guard covers it */ }
+      // discoverSubframesInDoc also observes this frame's shadow roots,
+      // so frames inserted into them later are found (their mutations
+      // never reach the document observer above).
+      discoverSubframesInDoc(doc);
     };
     // Shadow roots discovered by flat-tree scans are observed too (the dialog-root
     // observer cannot see inside them), so frames inserted into a shadow tree
@@ -2686,6 +2942,13 @@ export function useModalFocus(
                   progressed = true;
                   for (const el of allTreeElements(pop)) {
                     if (isIframeElement(el as HTMLElement)) frames.add(el as HTMLIFrameElement);
+                    // Observe shadow roots inside the portaled popover
+                    // too: a frame inserted into one later is invisible
+                    // to both the dialog and document observers.
+                    try {
+                      const popShadow = (el as HTMLElement).shadowRoot ?? null;
+                      if (popShadow) observeShadowRoot(popShadow);
+                    } catch { /* shadow unreadable: keep scanning */ }
                   }
                 }
               }
@@ -2706,6 +2969,36 @@ export function useModalFocus(
       });
       iframeObserver.observe(dialogRef.current, { childList: true, subtree: true, attributes: true, attributeFilter: ['popover', 'popovertarget'] });
     }
+    // Document-level trigger: a body-portaled popover (moved to <body>)
+    // is outside the dialog-root observer's subtree, so insertions into
+    // it — an iframe added later, a shadow host obtaining a shadow
+    // tree, a nested popover — never rescanned. Observe the whole
+    // document body (gated on iframe/popover additions exactly like
+    // the dialog observer; scanIframes itself filters to this scope's
+    // frames) and re-scan on popover toggle (an iframe inserted while
+    // the popover was closed, or a shadow attached while closed, is
+    // picked up when it actually opens).
+    let documentPopoverObserver: MutationObserver | null = null;
+    if (typeof MutationObserver !== 'undefined') {
+      try {
+        const docRoot: Node | null = dialogRef.current?.ownerDocument?.body
+          ?? dialogRef.current?.ownerDocument?.documentElement
+          ?? (typeof document !== 'undefined' ? document.body ?? document.documentElement : null);
+        if (docRoot) {
+          documentPopoverObserver = new MutationObserver((mutations) => {
+            if (mutationAddsIframeOrPopover(mutations)) scanIframes();
+          });
+          documentPopoverObserver.observe(docRoot, { childList: true, subtree: true, attributes: true, attributeFilter: ['popover', 'popovertarget'] });
+        }
+      } catch { documentPopoverObserver = null; }
+    }
+    const onPopoverToggleScan = (event: Event) => {
+      try {
+        const target = event.target as Element | null;
+        if (target && isPopoverElement(target)) scanIframes();
+      } catch { /* toggle scan is best-effort */ }
+    };
+    try { document.addEventListener('toggle', onPopoverToggleScan, true); } catch { /* no document: skip */ }
     // Focus-boundary guard for frames we cannot listen into: once focus has
     // entered an inaccessible frame, a focusin landing OUTSIDE the dialog is
     // an exit through the frame boundary — pull it back inside instead of
@@ -2888,8 +3181,15 @@ export function useModalFocus(
       document.removeEventListener('keydown', onKey, true);
       document.removeEventListener('focusin', onFocusInBoundary, true);
       document.removeEventListener('focusin', onScopeFocusIn, true);
-      iframeObserver?.disconnect();
-      for (const cleanup of iframeCleanups) cleanup();
+      try { iframeObserver?.disconnect(); } catch { /* teardown continues */ }
+      try { documentPopoverObserver?.disconnect(); } catch { /* teardown continues */ }
+      try { document.removeEventListener('toggle', onPopoverToggleScan, true); } catch { /* teardown continues */ }
+      // Each passive cleanup is guarded: one throwing cleanup (a stale
+      // frame document, a revoked proxy) must not abort the rest of
+      // teardown and leak the escape layer below.
+      for (const cleanup of iframeCleanups) {
+        try { cleanup(); } catch { /* continue teardown */ }
+      }
       // A newer dialog is still open on top of this one: it owns focus, so restoring
       // the pre-dialog element here would steal focus out from under it.
       const newerOpen = hasNewerEscapeLayer(layer);

@@ -149,7 +149,7 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
       // removal read absent and its throw wrongly survived.
       const prevNode = this.attrNodes.get(key) as { value?: string } | undefined;
       if (prevNode) nativeAttrValueSet(prevNode, value);
-      else this.attrNodes.set(key, { name: key, value: String(value), ownerElement: this });
+      else { const seededNode = new FakeAttr(key, String(value)); seededNode.ownerElement = this; this.attrNodes.set(key, seededNode); }
       this.attrs.set(key, String(value));
       if (key === 'src') this.srcLevel = String(value);
     }
@@ -246,7 +246,7 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
       const present = this.attrs.has(key);
       const want = force === undefined ? !present : Boolean(force);
       if (want && !present) {
-        this.attrNodes.set(key, { name: key, value: '', ownerElement: this });
+        { const seededNode = new FakeAttr(key, ''); seededNode.ownerElement = this; this.attrNodes.set(key, seededNode); }
         this.attrs.set(key, '');
         if (key === 'src') this.srcLevel = '';
       } else if (!want && present) {
@@ -286,6 +286,12 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
       if (attrNs !== ns) throw new Error(`Failed to execute 'setNamedItemNS' on 'Element': attribute namespace mismatch`);
       if (ns !== null) {
         const key = String(attr.name).toLowerCase().split(':').pop()!;
+        // Round-35: the foreign-ns branch checks in-use like the
+        // null-ns branch (_namedSetItem) — reusing an Attr owned by
+        // another element throws instead of silently re-attaching.
+        if (attr.ownerElement != null && attr.ownerElement !== this) {
+          throw new Error(`Failed to execute 'setNamedItemNS' on 'Element': attribute '${key}' is already in use`);
+        }
         const nsKey = `${ns}|${key}`;
         const prevNode = this.nsAttrNodes.get(nsKey);
         if (prevNode && prevNode !== attr) { try { (prevNode as { ownerElement?: unknown }).ownerElement = null; } catch {} }
@@ -334,21 +340,44 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
       if (ns !== null) {
         // Foreign-ns string set also updates an attached (ns,local) node
         // in place (identity retained), still without reflecting.
+        // Round-35: with NO node attached yet the string set CREATES an
+        // attached FakeAttr (real DOM associates one, carrying the
+        // namespace) — previously a foreign string-seed read ABSENT to
+        // the node probe (getAttributeNodeNS null) while present to
+        // getAttributeNS, inverting removeAttributeNodeNS legs.
         const prevNsNode = this.nsAttrNodes.get(`${ns}|${key}`) as { value?: string } | undefined;
         if (prevNsNode) nativeAttrValueSet(prevNsNode, value);
+        else {
+          const seededNode = new FakeAttr(String(name), String(value), ns);
+          seededNode.ownerElement = this;
+          this.nsAttrNodes.set(`${ns}|${key}`, seededNode);
+        }
         this.nsAttrs.set(`${ns}|${key}`, String(value));
         return;
       }
-      // Null-ns setAttributeNS is setAttribute: update the node in place.
+      // Null-ns setAttributeNS is setAttribute: update the node in place,
+      // CREATING an attached FakeAttr when none exists yet (the
+      // setAttribute twin — round-35; a first null-ns string set reads
+      // present to the node probe, like a first setAttribute).
       const prevNode = this.attrNodes.get(key) as { value?: string } | undefined;
       if (prevNode) nativeAttrValueSet(prevNode, value);
+      else { const seededNode = new FakeAttr(key, String(value)); seededNode.ownerElement = this; this.attrNodes.set(key, seededNode); }
       this.attrs.set(key, String(value));
       if (key === 'src') this.srcLevel = String(value);
     }
     removeAttributeNS(namespace: string | null, name: string) {
       const key = String(name).toLowerCase().split(':').pop()!;
       const ns = namespace ? String(namespace) : null;
-      if (ns !== null) { this.nsAttrs.delete(`${ns}|${key}`); return; }
+      if (ns !== null) {
+        // Round-35: a foreign string removal DETACHES the attached
+        // (ns,local) node too (ownerElement → null, node probe agrees
+        // with the value store) — previously the node lingered attached
+        // after its value was removed.
+        const prevNsNode = this.nsAttrNodes.get(`${ns}|${key}`);
+        if (prevNsNode) { try { (prevNsNode as { ownerElement?: unknown }).ownerElement = null; } catch {} this.nsAttrNodes.delete(`${ns}|${key}`); }
+        this.nsAttrs.delete(`${ns}|${key}`);
+        return;
+      }
       const prevNode = this.attrNodes.get(key);
       if (prevNode) { try { (prevNode as { ownerElement?: unknown }).ownerElement = null; } catch {} this.attrNodes.delete(key); }
       this.attrs.delete(key);
@@ -360,6 +389,12 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
       if (attrNs !== ns) throw new Error(`Failed to execute 'setAttributeNodeNS' on 'Element': attribute namespace mismatch`);
       if (ns !== null) {
         const key = String(attr.name).toLowerCase().split(':').pop()!;
+        // Round-35: the foreign-ns branch checks in-use like the null-ns
+        // branch below — reusing an Attr owned by another element throws
+        // ('already in use') instead of silently re-attaching it.
+        if (attr.ownerElement != null && attr.ownerElement !== this) {
+          throw new Error(`Failed to execute 'setAttributeNodeNS' on 'Element': attribute '${key}' is already in use`);
+        }
         const nsKey = `${ns}|${key}`;
         const prevNode = this.nsAttrNodes.get(nsKey);
         if (prevNode && prevNode !== attr) { try { (prevNode as { ownerElement?: unknown }).ownerElement = null; } catch {} }
@@ -725,7 +760,12 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
   class FakeAttr {
     ownerElement: unknown = null;
     private valueLevel: string;
-    constructor(readonly name: string, value = '') { this.valueLevel = String(value); }
+    // Round-35: an Attr CARRIES its namespace (null = no-namespace), like
+    // the real platform — foreign-ns seeded/attached nodes must read
+    // their namespace back, and the value-write reflection below keys
+    // off it (foreign writes land in the owner's (ns,local) store, never
+    // the reflected IDL attribute).
+    constructor(readonly name: string, value = '', readonly namespace: string | null = null) { this.valueLevel = String(value); }
     // Native-slot write bypassing the JS `value` setter (and therefore the
     // preload's wrapped Attr.prototype trap): used by the fakes' native
     // string-form setAttribute paths — see nativeAttrValueSet above.
@@ -739,9 +779,20 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
       // `owner.src =` would let the preload's src trap do the clear and
       // mask a deleted Attr.prototype trap). Detached (ownerless)
       // writes reflect nowhere, like the real DOM.
-      const owner = this.ownerElement as { attrs?: Map<string, string>; srcLevel?: string } | null;
+      const owner = this.ownerElement as { attrs?: Map<string, string>; nsAttrs?: Map<string, string>; srcLevel?: string } | null;
       if (owner && typeof owner === 'object') {
         const key = String(this.name).toLowerCase().split(':').pop()!;
+        // Round-35 namespace-aware reflection: a FOREIGN-ns Attr's value
+        // write updates only the owner's (ns, local) store — it must NOT
+        // reflect into the no-namespace attribute map or the src IDL
+        // level (the preload's value trap above is ns-blind and still
+        // discards deferred play on the local name; the FAKE's storage
+        // is not).
+        const ns = this.namespace ? String(this.namespace) : null;
+        if (ns !== null) {
+          try { owner.nsAttrs?.set?.(`${ns}|${key}`, String(value)); } catch {}
+          return;
+        }
         try { owner.attrs?.set?.(key, String(value)); } catch {}
         if (key === 'src' && 'srcLevel' in owner) {
           try { owner.srcLevel = String(value); } catch {}
@@ -771,7 +822,7 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
       // string-seeded <source> src reads present to the node probe.
       const prevNode = this.attrNodes.get(key) as { value?: string } | undefined;
       if (prevNode) nativeAttrValueSet(prevNode, value);
-      else this.attrNodes.set(key, { name: key, value: String(value), ownerElement: this });
+      else { const seededNode = new FakeAttr(key, String(value)); seededNode.ownerElement = this; this.attrNodes.set(key, seededNode); }
       this.attrs.set(key, String(value));
       if (key === 'src') this.srcLevel = String(value);
     }
@@ -859,7 +910,7 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
       const present = this.attrs.has(key);
       const want = force === undefined ? !present : Boolean(force);
       if (want && !present) {
-        this.attrNodes.set(key, { name: key, value: '', ownerElement: this });
+        { const seededNode = new FakeAttr(key, ''); seededNode.ownerElement = this; this.attrNodes.set(key, seededNode); }
         this.attrs.set(key, '');
         if (key === 'src') this.srcLevel = '';
       } else if (!want && present) {
@@ -899,6 +950,12 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
       if (attrNs !== ns) throw new Error(`Failed to execute 'setNamedItemNS' on 'Element': attribute namespace mismatch`);
       if (ns !== null) {
         const key = String(attr.name).toLowerCase().split(':').pop()!;
+        // Round-35: the foreign-ns branch checks in-use like the
+        // null-ns branch (_namedSetItem) — reusing an Attr owned by
+        // another element throws instead of silently re-attaching.
+        if (attr.ownerElement != null && attr.ownerElement !== this) {
+          throw new Error(`Failed to execute 'setNamedItemNS' on 'Element': attribute '${key}' is already in use`);
+        }
         const nsKey = `${ns}|${key}`;
         const prevNode = this.nsAttrNodes.get(nsKey);
         if (prevNode && prevNode !== attr) { try { (prevNode as { ownerElement?: unknown }).ownerElement = null; } catch {} }
@@ -944,21 +1001,44 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
       if (ns !== null) {
         // Foreign-ns string set also updates an attached (ns,local) node
         // in place (identity retained), still without reflecting.
+        // Round-35: with NO node attached yet the string set CREATES an
+        // attached FakeAttr (real DOM associates one, carrying the
+        // namespace) — previously a foreign string-seed read ABSENT to
+        // the node probe (getAttributeNodeNS null) while present to
+        // getAttributeNS, inverting removeAttributeNodeNS legs.
         const prevNsNode = this.nsAttrNodes.get(`${ns}|${key}`) as { value?: string } | undefined;
         if (prevNsNode) nativeAttrValueSet(prevNsNode, value);
+        else {
+          const seededNode = new FakeAttr(String(name), String(value), ns);
+          seededNode.ownerElement = this;
+          this.nsAttrNodes.set(`${ns}|${key}`, seededNode);
+        }
         this.nsAttrs.set(`${ns}|${key}`, String(value));
         return;
       }
-      // Null-ns setAttributeNS is setAttribute: update the node in place.
+      // Null-ns setAttributeNS is setAttribute: update the node in place,
+      // CREATING an attached FakeAttr when none exists yet (the
+      // setAttribute twin — round-35; a first null-ns string set reads
+      // present to the node probe, like a first setAttribute).
       const prevNode = this.attrNodes.get(key) as { value?: string } | undefined;
       if (prevNode) nativeAttrValueSet(prevNode, value);
+      else { const seededNode = new FakeAttr(key, String(value)); seededNode.ownerElement = this; this.attrNodes.set(key, seededNode); }
       this.attrs.set(key, String(value));
       if (key === 'src') this.srcLevel = String(value);
     }
     removeAttributeNS(namespace: string | null, name: string) {
       const key = String(name).toLowerCase().split(':').pop()!;
       const ns = namespace ? String(namespace) : null;
-      if (ns !== null) { this.nsAttrs.delete(`${ns}|${key}`); return; }
+      if (ns !== null) {
+        // Round-35: a foreign string removal DETACHES the attached
+        // (ns,local) node too (ownerElement → null, node probe agrees
+        // with the value store) — previously the node lingered attached
+        // after its value was removed.
+        const prevNsNode = this.nsAttrNodes.get(`${ns}|${key}`);
+        if (prevNsNode) { try { (prevNsNode as { ownerElement?: unknown }).ownerElement = null; } catch {} this.nsAttrNodes.delete(`${ns}|${key}`); }
+        this.nsAttrs.delete(`${ns}|${key}`);
+        return;
+      }
       const prevNode = this.attrNodes.get(key);
       if (prevNode) { try { (prevNode as { ownerElement?: unknown }).ownerElement = null; } catch {} this.attrNodes.delete(key); }
       this.attrs.delete(key);
@@ -970,6 +1050,12 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
       if (attrNs !== ns) throw new Error(`Failed to execute 'setAttributeNodeNS' on 'Element': attribute namespace mismatch`);
       if (ns !== null) {
         const key = String(attr.name).toLowerCase().split(':').pop()!;
+        // Round-35: the foreign-ns branch checks in-use like the null-ns
+        // branch below — reusing an Attr owned by another element throws
+        // ('already in use') instead of silently re-attaching it.
+        if (attr.ownerElement != null && attr.ownerElement !== this) {
+          throw new Error(`Failed to execute 'setAttributeNodeNS' on 'Element': attribute '${key}' is already in use`);
+        }
         const nsKey = `${ns}|${key}`;
         const prevNode = this.nsAttrNodes.get(nsKey);
         if (prevNode && prevNode !== attr) { try { (prevNode as { ownerElement?: unknown }).ownerElement = null; } catch {} }
@@ -1581,6 +1667,43 @@ it('rIC NATIVE path (sandbox pair exposed): options forward verbatim, the platfo
   expect(seenTimeout[0].didTimeout).toBe(true);
   expect(seenTimeout[0].timeStamp).toBe(777);
   expect(seenTimeout[0].timeRemaining()).toBe(0);
+});
+
+it('round-35: rIC native request THROWS → scheduleIdle falls back to the frame path (callback still delivered; cancel reaches the frame)', () => {
+  const p = page(true, { withIdleCallback: true });
+  const { win } = p;
+  const ric = (win as unknown as Record<string, unknown>).requestIdleCallback as (cb: (d: unknown) => void, o?: unknown) => number;
+  const cic = (win as unknown as Record<string, unknown>).cancelIdleCallback as (id: number) => void;
+  // The native platform pair EXISTS but its request throws (exotic
+  // engine): scheduleIdle's catch must re-schedule via frame instead of
+  // stranding the callback or propagating out of requestIdleCallback.
+  p.nativeIdleRequest.mockImplementationOnce(() => { throw new Error('native rIC unavailable'); });
+  const deadlines: Array<{ didTimeout: boolean }> = [];
+  const cb = vi.fn((d: unknown) => { deadlines.push(d as { didTimeout: boolean }); });
+  let id!: number;
+  expect(() => { id = ric(cb, { timeout: 123 }); }).not.toThrow();
+  expect(typeof id).toBe('number');
+  expect(p.nativeIdleRequest).toHaveBeenCalledTimes(1); // the throwing attempt
+  expect(p.pendingIdle.size).toBe(0); // native never registered it
+  expect(cb).not.toHaveBeenCalled();
+  expect(p.pendingFrames.size).toBeGreaterThan(0); // frame fallback armed
+  p.frame(100);
+  expect(cb).toHaveBeenCalledTimes(1);
+  expect(deadlines[0].didTimeout).toBe(false);
+  // A second throwing-native entry cancelled while frame-scheduled: the
+  // cancel reaches the FRAME handle (no native idle to cancel), and the
+  // callback never fires.
+  p.nativeIdleRequest.mockImplementationOnce(() => { throw new Error('native rIC unavailable'); });
+  const cb2 = vi.fn();
+  const id2 = ric(cb2);
+  expect(p.pendingFrames.size).toBeGreaterThan(0);
+  cic(id2);
+  expect(p.pendingFrames.size).toBe(0);
+  p.frame(200);
+  expect(cb2).not.toHaveBeenCalled();
+  // Once the Once-throws are consumed the native path works again.
+  ric(vi.fn());
+  expect(p.pendingIdle.size).toBe(1);
 });
 
 it('rIC FALLBACK path (no native pair): synthetic deadline counts down from the frame budget; options.timeout beats a throttled frame', () => {
@@ -6463,6 +6586,137 @@ it('round-24: FakeAttr value-write REFLECTION via real attach (owner src + getAt
   expect(source.getAttribute('src')).toBe('source-two.mp4');
 });
 
+it('round-35: setAttributeNS CREATES attached FakeAttr nodes (null + foreign, media + <source>); foreign removeAttributeNS detaches; NS-seeded present/absent removeAttributeNodeNS legs', async () => {
+  const p = page();
+  const { idle } = p;
+  const source = new p.FakeSourceElement();
+  source.parentNode = idle;
+  idle.children.push(source);
+  const FOREIGN = 'urn:foreign35';
+  // Leg 1 — seeded nodes are FakeAttr INSTANCES (string + toggle seeding):
+  // the node probe returns the attached node carrying namespace null.
+  idle.setAttribute('poster', 'seeded-poster.png');
+  const posterNode = idle.getAttributeNodeNS(null, 'poster') as InstanceType<typeof p.FakeAttr> | null;
+  expect(posterNode).toBeInstanceOf(p.FakeAttr);
+  expect(posterNode!.namespace).toBeNull();
+  expect(posterNode!.ownerElement).toBe(idle);
+  expect(posterNode!.value).toBe('seeded-poster.png');
+  idle.toggleAttribute('data-seeded-toggle');
+  const toggleNode = idle.getAttributeNodeNS(null, 'data-seeded-toggle');
+  expect(toggleNode).toBeInstanceOf(p.FakeAttr);
+  // Leg 2 — NULL-ns setAttributeNS first set creates the attached node and
+  // reflects like setAttribute.
+  idle.setAttributeNS(null, 'src', 'ns-null-seed.mp4');
+  const nullNode = idle.getAttributeNodeNS(null, 'src') as InstanceType<typeof p.FakeAttr> | null;
+  expect(nullNode).toBeInstanceOf(p.FakeAttr);
+  expect(nullNode!.namespace).toBeNull();
+  expect(nullNode!.ownerElement).toBe(idle);
+  expect(nullNode!.value).toBe('ns-null-seed.mp4');
+  expect(idle.src).toBe('ns-null-seed.mp4');
+  // Leg 3 — FOREIGN setAttributeNS first set creates an attached node
+  // CARRYING the namespace, without reflecting into src/getAttribute.
+  idle.setAttributeNS(FOREIGN, 'src', 'foreign-seed.mp4');
+  const foreignNode = idle.getAttributeNodeNS(FOREIGN, 'src') as InstanceType<typeof p.FakeAttr> | null;
+  expect(foreignNode).toBeInstanceOf(p.FakeAttr);
+  expect(foreignNode!.namespace).toBe(FOREIGN);
+  expect(foreignNode!.ownerElement).toBe(idle);
+  expect(foreignNode!.value).toBe('foreign-seed.mp4');
+  expect(idle.getAttributeNS(FOREIGN, 'src')).toBe('foreign-seed.mp4');
+  expect(idle.src).toBe('ns-null-seed.mp4'); // unchanged: foreign never reflects
+  expect(idle.getAttribute('src')).toBe('ns-null-seed.mp4');
+  // Leg 4 — <source> twins: null-ns seed reflects, foreign seed attaches
+  // namespace-carrying without reflecting.
+  source.setAttributeNS(null, 'src', 'source-ns-seed.mp4');
+  const sourceNullNode = source.getAttributeNodeNS(null, 'src') as InstanceType<typeof p.FakeAttr> | null;
+  expect(sourceNullNode).toBeInstanceOf(p.FakeAttr);
+  expect(sourceNullNode!.ownerElement).toBe(source);
+  expect(source.src).toBe('source-ns-seed.mp4');
+  source.setAttributeNS(FOREIGN, 'src', 'source-foreign-seed.mp4');
+  const sourceForeignNode = source.getAttributeNodeNS(FOREIGN, 'src') as InstanceType<typeof p.FakeAttr> | null;
+  expect(sourceForeignNode).toBeInstanceOf(p.FakeAttr);
+  expect(sourceForeignNode!.namespace).toBe(FOREIGN);
+  expect(sourceForeignNode!.ownerElement).toBe(source);
+  expect(source.src).toBe('source-ns-seed.mp4'); // unchanged
+  // Leg 5 — foreign removeAttributeNS DETACHES the seeded node (value and
+  // node probe agree afterwards); the null-ns node is untouched.
+  idle.removeAttributeNS(FOREIGN, 'src');
+  expect(foreignNode!.ownerElement).toBeNull();
+  expect(idle.getAttributeNodeNS(FOREIGN, 'src')).toBeNull();
+  expect(idle.hasAttributeNS(FOREIGN, 'src')).toBe(false);
+  expect(idle.getAttributeNodeNS(null, 'src')).toBe(nullNode);
+  // Leg 6 — NS-seeded PRESENT removeAttributeNodeNS returns the seeded
+  // node by identity and detaches it (media), then ABSENT throws.
+  idle.setAttributeNS(FOREIGN, 'src', 'foreign-reseed.mp4');
+  const reseeded = idle.getAttributeNodeNS(FOREIGN, 'src');
+  expect(reseeded).toBeInstanceOf(p.FakeAttr);
+  expect(idle.removeAttributeNodeNS(FOREIGN, 'src')).toBe(reseeded);
+  expect((reseeded as InstanceType<typeof p.FakeAttr>).ownerElement).toBeNull();
+  expect(() => idle.removeAttributeNodeNS(FOREIGN, 'src')).toThrow(/not associated/);
+  expect(() => idle.removeAttributeNodeNS(null, 'never-seeded-attr')).toThrow(/not associated/);
+  // Leg 7 — <source> present/absent twins.
+  expect(source.removeAttributeNodeNS(FOREIGN, 'src')).toBe(sourceForeignNode);
+  expect(sourceForeignNode!.ownerElement).toBeNull();
+  expect(() => source.removeAttributeNodeNS(FOREIGN, 'src')).toThrow(/not associated/);
+});
+
+it('round-35: foreign setAttributeNodeNS / setNamedItemNS in-use Attr THROWS like the non-NS forms; foreign Attr value-write trap discards deferred without reflecting', async () => {
+  const p = page();
+  const { win, idle, playing } = p;
+  const source = new p.FakeSourceElement();
+  source.parentNode = idle;
+  const otherSource = new p.FakeSourceElement();
+  otherSource.parentNode = playing;
+  const FOREIGN = 'urn:inuse35';
+  // Leg 1 — foreign setAttributeNodeNS in-use: an Attr already owned by
+  // idle cannot be attached to playing (throws, stays idle's).
+  const node = new p.FakeAttr('src', 'inuse-foreign.mp4', FOREIGN);
+  idle.setAttributeNodeNS(FOREIGN, node);
+  expect(node.ownerElement).toBe(idle);
+  expect(idle.src).toBe(''); // foreign attach does not reflect
+  expect(() => playing.setAttributeNodeNS(FOREIGN, node)).toThrow(/already in use/);
+  expect(node.ownerElement).toBe(idle);
+  expect(idle.getAttributeNodeNS(FOREIGN, 'src')).toBe(node);
+  expect(playing.getAttributeNodeNS(FOREIGN, 'src')).toBeNull();
+  // Leg 2 — foreign setNamedItemNS in-use twin (the attributes map path).
+  // A distinct local name ('poster') so this attach does not REPLACE the
+  // leg-1 (ns,'src') node the value-write trap leg below writes through.
+  const mapNode = new p.FakeAttr('poster', 'inuse-map-foreign.png', FOREIGN);
+  idle.attributes.setNamedItemNS(FOREIGN, mapNode);
+  expect(mapNode.ownerElement).toBe(idle);
+  expect(() => playing.attributes.setNamedItemNS(FOREIGN, mapNode)).toThrow(/already in use/);
+  expect(mapNode.ownerElement).toBe(idle);
+  // Leg 3 — <source> foreign in-use twin.
+  const sourceNode = new p.FakeAttr('src', 'source-inuse-foreign.mp4', FOREIGN);
+  source.setAttributeNodeNS(FOREIGN, sourceNode);
+  expect(sourceNode.ownerElement).toBe(source);
+  expect(() => otherSource.setAttributeNodeNS(FOREIGN, sourceNode)).toThrow(/already in use/);
+  expect(sourceNode.ownerElement).toBe(source);
+  // Leg 4 — foreign Attr VALUE-WRITE trap (media): writing the attached
+  // foreign node's value discards the owner's deferred play (the trap is
+  // local-name based, namespace-blind — cf. the prefixed-xlink leg) while
+  // the fake's storage keeps the write foreign: (ns,local) updated, the
+  // reflected src / no-namespace attribute untouched.
+  win.__truongpaper_set_paused(true);
+  await idle.play();
+  await playing.play();
+  node.value = 'foreign-changed.mp4';
+  expect(idle.getAttributeNS(FOREIGN, 'src')).toBe('foreign-changed.mp4');
+  expect(idle.src).toBe('');
+  expect(idle.getAttribute('src')).toBeNull();
+  win.__truongpaper_set_paused(false);
+  expect(idle.paused).toBe(true); // NOT replayed: trap discarded the deferred play
+  expect(playing.paused).toBe(false); // control replayed
+  // Leg 5 — <source> foreign value-write trap twin: the PARENT media's
+  // deferred play is discarded, source.src stays unreflected.
+  win.__truongpaper_set_paused(true);
+  await idle.play();
+  sourceNode.value = 'source-foreign-changed.mp4';
+  expect(source.getAttributeNS(FOREIGN, 'src')).toBe('source-foreign-changed.mp4');
+  expect(source.src).toBe('');
+  win.__truongpaper_set_paused(false);
+  expect(idle.paused).toBe(true); // NOT replayed
+});
+
 it('round-24: NS legs completion — <source> prefixed xlink:src (set+remove), media NodeNS srcObject (set+remove), <source> NodeNS mismatch throws after the pre-native parent clear', async () => {
   const p = page();
   const { win, idle, playing } = p;
@@ -7497,4 +7751,108 @@ it('round-33: pause-sweep THROW legs — a throwing document query / getAnimatio
   expect(p3.animation.playState).toBe('paused'); // CONTINUED past the throwing shadow root
   p3.win.__truongpaper_set_paused(false);
   expect(p3.animation.playState).toBe('running');
+  // Leg 4 (round-35) — a per-element pauseMedia THROW in the DOCUMENT-QUERY
+  // leg: a queried element whose `paused` GETTER throws must not skip the
+  // REMAINING queried media (per-element guard around pauseMedia). The
+  // throwing element is reached ONLY via the query (never tracked/played,
+  // so it is not in the unguarded activeMedia loop ahead of it), and a
+  // good queried element queued AFTER it must still be paused + replayed.
+  const p4 = page();
+  await p4.playing.play();
+  await p4.idle.play();
+  const throwingPaused = new p4.Media();
+  throwingPaused.tagName = 'VIDEO';
+  Object.defineProperty(throwingPaused, 'paused', {
+    configurable: true,
+    get: () => { throw new Error('paused getter exploded'); },
+  });
+  const remaining = new p4.Media();
+  remaining.tagName = 'VIDEO';
+  remaining.paused = false; // natively playing, reached only via the query
+  const realQuery4 = p4.document.querySelectorAll;
+  p4.document.querySelectorAll = (selector?: string) => {
+    if (selector === 'video, audio') return [throwingPaused, remaining, p4.playing, p4.idle];
+    return realQuery4(selector);
+  };
+  expect(() => p4.win.__truongpaper_set_paused(true)).not.toThrow();
+  expect(p4.playing.paused).toBe(true);
+  expect(p4.idle.paused).toBe(true);
+  expect(remaining.paused).toBe(true); // CONTINUED past the throwing queried element
+  expect(p4.animation.playState).toBe('paused'); // sweep still reached pauseAnimations
+  p4.document.querySelectorAll = realQuery4;
+  p4.win.__truongpaper_set_paused(false);
+  expect(remaining.paused).toBe(false); // replayed: its deferred intent was recorded in the query leg
+  expect(p4.playing.paused).toBe(false);
+  // Leg 5 (round-35) — DETACHED-parked getAnimations THROW: two was-playing
+  // elements parked in order; the FIRST parked element's getAnimations()
+  // throws during collectAnimations, the SECOND parked element's
+  // animation must still be collected (and frozen).
+  const p5 = page();
+  const firstParked = new p5.Media();
+  firstParked.tagName = 'VIDEO';
+  await firstParked.play();
+  expect(firstParked.paused).toBe(false);
+  firstParked.getAnimations = () => { throw new Error('parked getAnimations unavailable'); };
+  firstParked.isConnected = false;
+  p5.mutationObservers[0].cb([{ target: p5.root, removedNodes: [firstParked], addedNodes: [] }] as never);
+  const secondParked = new p5.Media();
+  secondParked.tagName = 'VIDEO';
+  await secondParked.play();
+  expect(secondParked.paused).toBe(false);
+  const parkedAnim = {
+    id: 'parked-throw-leg',
+    playState: 'running',
+    playbackRate: 1,
+    pause() { this.playState = 'paused'; },
+    play() { this.playState = 'running'; },
+  };
+  secondParked.animations.push(parkedAnim);
+  secondParked.isConnected = false;
+  p5.mutationObservers[0].cb([{ target: p5.root, removedNodes: [secondParked], addedNodes: [] }] as never);
+  expect(() => p5.win.__truongpaper_set_paused(true)).not.toThrow();
+  expect(parkedAnim.playState).toBe('paused'); // CONTINUED into the later parked element
+  expect(secondParked.paused).toBe(true); // detached pause leg reached it too
+  expect(firstParked.paused).toBe(true);
+  // Leg 6 (round-35) — DETACHED-parked querySelectorAll('*') THROW twin:
+  // the first parked element's subtree query throws during
+  // collectAnimations; the later parked element's animation (and its own
+  // first-parked control animation, collected before the throw) freeze.
+  const p6 = page();
+  const firstQ = new p6.Media();
+  firstQ.tagName = 'VIDEO';
+  await firstQ.play();
+  expect(firstQ.paused).toBe(false);
+  const firstQAnim = {
+    id: 'parked-qsa-first',
+    playState: 'running',
+    playbackRate: 1,
+    pause() { this.playState = 'paused'; },
+    play() { this.playState = 'running'; },
+  };
+  firstQ.animations.push(firstQAnim);
+  const realQsa = firstQ.querySelectorAll.bind(firstQ);
+  firstQ.querySelectorAll = (selector?: string) => {
+    if (selector === '*') throw new Error('parked querySelectorAll unavailable');
+    return realQsa(selector);
+  };
+  firstQ.isConnected = false;
+  p6.mutationObservers[0].cb([{ target: p6.root, removedNodes: [firstQ], addedNodes: [] }] as never);
+  const secondQ = new p6.Media();
+  secondQ.tagName = 'VIDEO';
+  await secondQ.play();
+  expect(secondQ.paused).toBe(false);
+  const secondQAnim = {
+    id: 'parked-qsa-second',
+    playState: 'running',
+    playbackRate: 1,
+    pause() { this.playState = 'paused'; },
+    play() { this.playState = 'running'; },
+  };
+  secondQ.animations.push(secondQAnim);
+  secondQ.isConnected = false;
+  p6.mutationObservers[0].cb([{ target: p6.root, removedNodes: [secondQ], addedNodes: [] }] as never);
+  expect(() => p6.win.__truongpaper_set_paused(true)).not.toThrow();
+  expect(firstQAnim.playState).toBe('paused'); // control: collected via its getAnimations before the throw
+  expect(secondQAnim.playState).toBe('paused'); // CONTINUED into the later parked element
+  expect(secondQ.paused).toBe(true);
 });

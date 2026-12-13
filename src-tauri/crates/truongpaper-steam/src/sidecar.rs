@@ -1046,7 +1046,10 @@ fn windows_cim_csv() -> Option<String> {
     use std::io::Read as _;
     const TIMEOUT: Duration = Duration::from_secs(5);
     const MAX_CIM_BYTES: u64 = 1024 * 1024;
+    #[cfg(windows)]
+    use std::os::windows::process::CommandExt as _;
     let mut child = std::process::Command::new("powershell")
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
         .args([
             "-NoProfile",
             "-NonInteractive",
@@ -1116,7 +1119,13 @@ fn run_bounded_command(
             "kill budget deadline exceeded before spawn",
         ));
     }
-    let mut child = std::process::Command::new(program).args(args).spawn()?;
+    #[cfg(windows)]
+    use std::os::windows::process::CommandExt as _;
+    let mut command = std::process::Command::new(program);
+    command.args(args);
+    #[cfg(windows)]
+    command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    let mut child = command.spawn()?;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return Ok(status),

@@ -615,6 +615,10 @@ fn install(staging: &Path, local_root: &Path, folder: &str) -> Result<Discovered
     let aside_tmp = local_root.join(format!(".{folder}.previous.tmp"));
     let aside_tmp2 = local_root.join(format!(".{folder}.previous.tmp2"));
     let mut stranded_aside: Option<PathBuf> = None;
+    // Unmarked `.previous` seen in the dest-absent branch below: not a
+    // rollback candidate (no marker proves it ours), but a successful
+    // install supersedes it, so it joins the success cleanup there.
+    let mut unmarked_previous: Option<PathBuf> = None;
     // Valid temp-slot copies preserved untouched until the new dest
     // validates (or a rollback consumes them).
     let mut preserved_asides: Vec<PathBuf> = Vec::new();
@@ -682,10 +686,24 @@ fn install(staging: &Path, local_root: &Path, folder: &str) -> Result<Discovered
         // being ignored here and deleted unseen on success.
         let aside = local_root.join(format!(".{folder}.previous"));
         let marker_present = fs::symlink_metadata(&marker).is_ok();
-        let pair_present = marker_present && fs::symlink_metadata(&aside).is_ok();
-        for slot in [&aside_new, &aside_tmp, &aside_tmp2] {
-            if fs::symlink_metadata(slot).is_ok() && finish(slot, folder).is_ok() {
-                preserved_asides.push((*slot).clone());
+        let aside_present = fs::symlink_metadata(&aside).is_ok();
+        let pair_present = marker_present && aside_present;
+        if !marker_present && aside_present {
+            // Unmarked aside: superseded by a successful install (below),
+            // but never a rollback candidate — without the marker there is
+            // no proof a crashed install of ours left it.
+            unmarked_previous = Some(aside.clone());
+        }
+        // Marker-gate the temp-slot preservation like the canonical aside
+        // above: without a marker, a valid temp copy is a superseded
+        // predecessor, not crash evidence — preserving it as a rollback
+        // candidate would resurrect it over a failed reimport. (On success
+        // the temp slots are deleted regardless, below.)
+        if marker_present {
+            for slot in [&aside_new, &aside_tmp, &aside_tmp2] {
+                if fs::symlink_metadata(slot).is_ok() && finish(slot, folder).is_ok() {
+                    preserved_asides.push((*slot).clone());
+                }
             }
         }
         if pair_present {
@@ -763,6 +781,11 @@ fn install(staging: &Path, local_root: &Path, folder: &str) -> Result<Discovered
             }
             if let Some(aside) = &stranded_aside {
                 superseded.push(aside.clone());
+            }
+            if let Some(aside) = &unmarked_previous {
+                if !superseded.contains(aside) {
+                    superseded.push(aside.clone());
+                }
             }
             for aside in preserved_asides.iter().cloned() {
                 if !superseded.contains(&aside) {
@@ -1844,6 +1867,89 @@ mod tests {
         fs::remove_dir_all(&dest).unwrap();
         assert!(scan_local_root(&root).is_empty());
         assert!(!aside.exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn install_dest_absent_unmarked_previous_cleanup_and_tmp_marker_gate() {
+        // Unmarked `.previous` + dest absent: not adopted as a rollback
+        // candidate, but a successful install supersedes it — it joins
+        // the success cleanup instead of being left behind to be
+        // resurrected by a later scan.
+        let base = tmp("unmarkedprev");
+        let root = base.join("local");
+        fs::create_dir_all(&root).unwrap();
+        let aside = root.join(".item-u.previous");
+        fs::create_dir_all(&aside).unwrap();
+        fs::write(
+            aside.join("project.json"),
+            r#"{"title":"Old","type":"scene"}"#,
+        )
+        .unwrap();
+        let staging = base.join("staging").join("item");
+        fs::create_dir_all(&staging).unwrap();
+        fs::write(
+            staging.join("project.json"),
+            r#"{"title":"New","type":"scene"}"#,
+        )
+        .unwrap();
+        let found = install(&staging, &root, "item-u").unwrap();
+        assert_eq!(found.title, "New");
+        assert!(
+            !aside.exists(),
+            "unmarked previous must be cleaned up on successful dest-absent install"
+        );
+        let _ = fs::remove_dir_all(&base);
+
+        // Unmarked valid temp copy + dest absent + failing install: the
+        // temp copy is a superseded predecessor, NOT a rollback
+        // candidate — it must not be resurrected onto dest.
+        let base = tmp("unmarkedtmp");
+        let root = base.join("local");
+        fs::create_dir_all(&root).unwrap();
+        let tmp_slot = root.join(".item-t.previous.new");
+        fs::create_dir_all(&tmp_slot).unwrap();
+        fs::write(
+            tmp_slot.join("project.json"),
+            r#"{"title":"Old","type":"scene"}"#,
+        )
+        .unwrap();
+        let staging = base.join("staging").join("item");
+        fs::create_dir_all(&staging).unwrap();
+        fs::write(staging.join("project.json"), "not json").unwrap();
+        assert!(install(&staging, &root, "item-t").is_err());
+        assert!(
+            !root.join("item-t").exists(),
+            "unmarked temp copy must not be resurrected on a failed reimport"
+        );
+        assert!(tmp_slot.exists(), "unmarked temp copy stays at its slot");
+        let _ = fs::remove_dir_all(&base);
+
+        // Marked valid temp copy + dest absent + failing install: the
+        // marker is crash evidence, so the temp copy IS the rollback
+        // candidate and is restored onto dest (marker cleared).
+        let base = tmp("markedtmp");
+        let root = base.join("local");
+        fs::create_dir_all(&root).unwrap();
+        let tmp_slot = root.join(".item-t.previous.new");
+        fs::create_dir_all(&tmp_slot).unwrap();
+        fs::write(
+            tmp_slot.join("project.json"),
+            r#"{"title":"Old","type":"scene"}"#,
+        )
+        .unwrap();
+        let marker = root.join(".item-t.installing");
+        fs::write(&marker, b"installing").unwrap();
+        let staging = base.join("staging").join("item");
+        fs::create_dir_all(&staging).unwrap();
+        fs::write(staging.join("project.json"), "not json").unwrap();
+        assert!(install(&staging, &root, "item-t").is_err());
+        let restored: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(root.join("item-t/project.json")).unwrap())
+                .unwrap();
+        assert_eq!(restored["title"], "Old", "marked temp copy restored");
+        assert!(!tmp_slot.exists(), "restored temp copy consumed");
+        assert!(!marker.exists(), "marker cleared after successful restore");
         let _ = fs::remove_dir_all(&base);
     }
 

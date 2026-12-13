@@ -291,6 +291,37 @@ const safeToastSnapshot = (entry: unknown): { toast: Toast; id: number; shapeVal
   return { toast: candidate, id, shapeValid, undo: hasUndo };
 };
 
+/** Identity set of every toast entry object the reset subscription below has
+ *  observed IN a published `toasts` list. `push`'s landed-verify consults it
+ *  to tell landed-then-gone from never-landed: an entry present in the
+ *  published snapshot a subscriber received, but synchronously dismissed /
+ *  evicted by a later subscriber in that same notification, is ABSENT from
+ *  the post-set state yet genuinely landed (return its id — retrying would
+ *  publish up to 10 duplicate toasts); an attempt whose merge threw before
+ *  any notification is never in this set (retry, never a phantom id).
+ *  Identity, never bare id: a foreign entry seeded with the same id cannot
+ *  lend its presence to this attempt's entry object. A WeakSet keyed by the
+ *  entry objects themselves, so membership dies with the entry. No entry
+ *  FIELDS are read here (array membership only), so per-read-varying getters
+ *  on entries see no extra reads from this scan. */
+const seenToastEntries = new WeakSet<object>();
+const noteSeenToastEntries = (state: FeedbackState, prev?: FeedbackState): void => {
+  try {
+    // Unchanged `toasts` reference: this exact list was already scanned when
+    // it published, so confirm-only notifications cost no toasts reads.
+    if (prev) {
+      let unchanged = false;
+      try { unchanged = state.toasts === prev.toasts; } catch { unchanged = false; }
+      if (unchanged) return;
+    }
+    for (const candidate of safeArraySnapshot(safeToastsOf(state))) {
+      try {
+        if (candidate && typeof candidate === 'object') seenToastEntries.add(candidate);
+      } catch { /* per-entry isolation: one hostile entry must not abort the scan */ }
+    }
+  } catch { /* a hostile toasts list must not abort the subscription pass */ }
+};
+
 /** A confirm entry snapshotted in ONE pass: id/title/message/confirmLabel are
  *  each read exactly once here, so the returned id and `shapeValid` always
  *  describe the same read (a per-read-varying getter can never pair one
@@ -849,12 +880,15 @@ export const useFeedback = create<FeedbackState>((set, get) => {
     // would return a phantom id for a toast that never landed. The
     // post-attempt verify below counts the push landed only when the
     // merge actually applied AND this attempt's entry object (with this
-    // attempt's id) is present in the CURRENT toasts. Reference movement
-    // alone never counts: a nested publish during the updater reads moves
-    // the state/toasts references even when our own merge then throws
-    // before applying, and treating that movement as "landed" returned a
-    // phantom id for a toast that never appeared. Absent entry: retry,
-    // and ultimately return 0 rather than a phantom id.
+    // attempt's id) was published: present in the CURRENT toasts, or in
+    // `seenToastEntries` (recorded by the reset subscription from the
+    // published snapshot) when a subscriber synchronously dismissed /
+    // evicted it during that same notification. Reference movement alone
+    // never counts: a nested publish during the updater reads moves the
+    // state/toasts references even when our own merge then throws before
+    // applying (no notification, so nothing is ever seen), and treating
+    // that movement as "landed" returned a phantom id for a toast that
+    // never appeared. Never-seen entry: retry, ultimately return 0.
     let committedToastId: number | null = null;
     for (let attempt = 0; attempt < 10 && committedToastId === null; attempt += 1) {
       const attemptEntryHolder: { entry: Toast | null; intendedToasts: Toast[] | null } = { entry: null, intendedToasts: null };
@@ -902,13 +936,17 @@ export const useFeedback = create<FeedbackState>((set, get) => {
         return { toasts };
       }));
       // The id is returned only when THIS attempt's entry actually landed:
-      // the entry OBJECT (and its id) present in the current toasts. No
-      // reference-movement fallback — a nested publish during the updater
-      // moves the state/toasts references even when our merge throws
-      // before applying, which previously satisfied a ref-based
-      // landed-check and returned a phantom id. Absent: retry instead.
+      // the entry OBJECT (and its id) present in the current toasts, or
+      // recorded as seen in a published snapshot by the reset subscription
+      // (landed-then-synchronously-dismissed/evicted during notification —
+      // absent now, but it DID land, so return its id instead of retrying
+      // up to 10 duplicate publishes). No reference-movement fallback — a
+      // nested publish during the updater moves the state/toasts
+      // references even when our merge throws before applying (never seen,
+      // no notification), which previously satisfied a ref-based
+      // landed-check and returned a phantom id. Never-seen: retry instead.
       const landedEntry = attemptEntryHolder.entry;
-      if (landedEntry && entryLanded(landedEntry)) {
+      if (landedEntry && (entryLanded(landedEntry) || seenToastEntries.has(landedEntry))) {
         committedToastId = landedEntry.id;
         return landedEntry.id;
       }
@@ -1257,6 +1295,13 @@ useFeedback.subscribe((state, prev) => {
   // landing during those reads registers its token afterwards and must never
   // be orphan-settled by this (older) notification's incomplete-snapshot rescue.
   const knownAtSubscriptionStart = [...knownUnsettledConfirmTokens.keys()];
+  // Record this published snapshot's toast entry OBJECTS before anything
+  // below can settle/promote (and before a later subscriber in this same
+  // notification can dismiss/evict them): `push`'s landed-verify reads this
+  // set from the `state` snapshot passed here, never from a fresh read, so
+  // landed-then-synchronously-gone still counts as landed. See
+  // `seenToastEntries`.
+  noteSeenToastEntries(state, prev);
   try {
     const present = new Set<number>();
     const presentTokens = new Set<object>();

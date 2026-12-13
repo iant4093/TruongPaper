@@ -3845,20 +3845,20 @@ fn collect_raw_bound_user_names(v: &Value, keys: &mut HashSet<String>, depth: us
         Value::Object(entries) => {
             for (key, val) in entries {
                 if key == "user" {
-                    match val {
-                        Value::String(name) => {
-                            keys.insert(name.clone());
-                        }
-                        Value::Object(user_entries) => {
-                            for (uk, uv) in user_entries {
-                                if uk == "name" {
-                                    if let Value::String(name) = uv {
-                                        keys.insert(name.clone());
-                                    }
+                    // Same forms as `condition_name_string` (wrapped
+                    // `{"value": …}`, numeric and bool scalars), not
+                    // bare strings only — a wrapped/numeric binding name
+                    // otherwise never bumped the render epoch.
+                    if let Some(name) = condition_name_string(val) {
+                        keys.insert(name);
+                    } else if let Value::Object(user_entries) = val {
+                        for (uk, uv) in user_entries {
+                            if uk == "name" {
+                                if let Some(name) = condition_name_string(uv) {
+                                    keys.insert(name);
                                 }
                             }
                         }
-                        _ => {}
                     }
                 }
                 collect_raw_bound_user_names(val, keys, depth + 1);

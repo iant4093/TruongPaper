@@ -204,6 +204,47 @@ export function VirtualGrid<T>({ items, getKey, renderItem, label, minColumn = 2
     return () => document.removeEventListener('focusin', onFocusIn);
   }, []);
 
+  // Pending-focus recovery expires on user scroll input (wheel/touch/
+  // scrollbar press, or a keyboard scroll with focus lost to <body>):
+  // the user has taken scrolling back, so a tile rendering later must
+  // not reclaim focus to the stale jump target. Tracked like
+  // WallpaperCard's had-focus away clears. A press INSIDE the grid is
+  // not a scrollbar away (tile focus capture clears pending itself);
+  // programmatic scroller scrolls from move() emit no wheel/touch/
+  // pointer input, so a jump's own scroll never expires it. Keyboard
+  // navigation on a tile (focus not on <body>) sets a fresh pending
+  // target via move() instead of clearing here.
+  useEffect(() => {
+    const onAwayInput = (event: Event) => {
+      if (!pendingFocus.current) return;
+      if (event.type === 'pointerdown') {
+        if (event.target instanceof Node && ref.current?.contains(event.target)) return;
+      } else if (event.type === 'keydown') {
+        const key = (event as KeyboardEvent).key;
+        if (key !== 'ArrowLeft' && key !== 'ArrowRight' && key !== 'ArrowUp' && key !== 'ArrowDown'
+          && key !== 'PageDown' && key !== 'PageUp' && key !== 'Home' && key !== 'End' && key !== ' ' && key !== 'Spacebar') return;
+        if (document.activeElement !== document.body) return;
+      }
+      clearPendingFocus();
+    };
+    document.addEventListener('wheel', onAwayInput, true);
+    document.addEventListener('touchmove', onAwayInput, true);
+    document.addEventListener('pointerdown', onAwayInput, true);
+    document.addEventListener('keydown', onAwayInput, true);
+    window.addEventListener('wheel', onAwayInput, true);
+    window.addEventListener('touchmove', onAwayInput, true);
+    window.addEventListener('pointerdown', onAwayInput, true);
+    return () => {
+      document.removeEventListener('wheel', onAwayInput, true);
+      document.removeEventListener('touchmove', onAwayInput, true);
+      document.removeEventListener('pointerdown', onAwayInput, true);
+      document.removeEventListener('keydown', onAwayInput, true);
+      window.removeEventListener('wheel', onAwayInput, true);
+      window.removeEventListener('touchmove', onAwayInput, true);
+      window.removeEventListener('pointerdown', onAwayInput, true);
+    };
+  }, []);
+
   // After a keyboard jump into an unrendered row, focus the tile once it exists.
   useEffect(() => {
     const wanted = pendingFocus.current;

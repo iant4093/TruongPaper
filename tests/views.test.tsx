@@ -162,19 +162,36 @@ describe('Main studio window', () => {
   it('saves scene framing from the wallpaper details without changing Photography fit', async () => {
     await act(async () => { render(<App />); });
     await act(async () => { fireEvent.click(await screen.findByRole('button', { name: 'Details for Neon Rain City' })); });
-    const { wallpapers, settings, updateWallpaperAdjustments } = useAppStore.getState();
+    const { wallpapers, settings, updateSettings, updateWallpaperAdjustments } = useAppStore.getState();
     const scene = wallpapers.find((wallpaper) => wallpaper.title === 'Neon Rain City')!;
     const photoFit = settings!.defaultFitMode;
     const fit = screen.getByRole('combobox', { name: 'Scene fit mode' });
-    fireEvent.click(fit);
     try {
+      // Round-35 seed guard: SEEDED Photography default != 'fit_black'
+      // before the scene pick, whatever the shared backend default is —
+      // otherwise a backend default of 'fit_black' would make the
+      // unchanged-default assert below pass vacuously (the scene pick and
+      // the photo default reporting the same value). The scene's current
+      // framing is likewise asserted != the option about to be picked, so
+      // the saved fit_black assert proves a CHANGE. Both are restored in
+      // the finally.
+      await act(async () => { await updateSettings({ defaultFitMode: 'fill' }); });
+      expect(useAppStore.getState().settings!.defaultFitMode).toBe('fill');
+      expect(useAppStore.getState().settings!.defaultFitMode).not.toBe('fit_black');
+      expect(scene.adjustments.fitMode).not.toBe('fit_black');
+      fireEvent.click(fit);
       await act(async () => { fireEvent.click(screen.getByRole('option', { name: 'Fit, black bars' })); });
       expect(fit.textContent).toBe('Fit, black bars');
       const saved = await invoke<typeof wallpapers>('library_list_wallpapers');
       expect(saved.find((wallpaper) => wallpaper.wallpaperId === scene.wallpaperId)?.adjustments.fitMode).toBe('fit_black');
-      expect(useAppStore.getState().settings!.defaultFitMode).toBe(photoFit);
+      // The scene pick changed the SCENE framing only: the (seeded)
+      // Photography default stands at 'fill', not fit_black.
+      expect(useAppStore.getState().settings!.defaultFitMode).toBe('fill');
     } finally {
-      await act(async () => { await updateWallpaperAdjustments(scene.wallpaperId, scene.adjustments); });
+      await act(async () => {
+        await updateWallpaperAdjustments(scene.wallpaperId, scene.adjustments);
+        await updateSettings({ defaultFitMode: photoFit });
+      });
     }
   });
 

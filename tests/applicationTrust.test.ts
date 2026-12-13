@@ -379,6 +379,26 @@ describe('applicationTrust (round-27 #20)', () => {
     expect(countCmd(calls, 'application_set_trusted')).toBe(0);
   });
 
+  it('round-35: the FINAL post-write verdict (3rd read) rejecting propagates — no success, no run (write landed, verdict unreadable)', async () => {
+    // Reads: 1 initial (false → prompt), 2 post-confirm recheck (false →
+    // write path), write lands, then the FINAL verdict read (3rd) rejects.
+    // The helper returns that verdict directly, so its rejection must
+    // propagate: a catch-and-default-true mutant would resolve "may run"
+    // with the verdict known-unreadable; a catch-and-false mutant would
+    // silently deny. Both are pinned out — the caller sees the backend error.
+    const calls = scriptBackend({
+      trusted: [false, false],
+      fingerprints: ['fp-final-reject'],
+      rejectTrustedReads: [3],
+    });
+    confirmMock.mockResolvedValue(true);
+    await expect(ensureApplicationTrusted(app('workshop:app-final-reject'))).rejects.toThrow('is_trusted backend down');
+    expect(confirmMock).toHaveBeenCalledTimes(1);
+    expect(countCmd(calls, 'application_is_trusted')).toBe(3); // initial + recheck + rejecting final verdict
+    expect(countCmd(calls, 'application_fingerprint')).toBe(2); // prompt capture + post-write re-read
+    expect(countCmd(calls, 'application_set_trusted')).toBe(1); // the write DID land before the verdict read
+  });
+
   it('round-33 settled-dedup leak: re-calling the SAME id after a DECLINED prompt starts a FRESH flight (settled entry cleared)', async () => {
     // Phase 1: prompt declined → resolves false. If the in-flight map
     // entry leaked past settle, phase 2 would return that settled false

@@ -206,6 +206,70 @@ pub fn hotplug_restore_ids(old: &[String], new: &[String]) -> Vec<String> {
     out
 }
 
+/// Geometries last announced to the frontend with [`EVENT_MONITORS_CHANGED`],
+/// persisted across renderer runs (the supervisor and every `run_renderer`
+/// share this thread/process). Updated *only* when that event is actually
+/// emitted (or seeded as the first baseline, which emits nothing): a change
+/// that was merely observed, consumed, or deferred by a dying run therefore
+/// stays announceable by the next supervisor/entry check, instead of being
+/// baselined away by the fresh query that starts the next run.
+static LAST_ANNOUNCED_MONITOR_GEOMETRIES: Mutex<Option<Vec<MonitorGeometry>>> = Mutex::new(None);
+
+/// Whether `current` differs from the last *announced* geometries, and the
+/// hotplug restore ids that announcement must carry. `None` last (nothing
+/// announced/seeded yet) and unchanged-current both announce nothing: the
+/// first baseline is seeded silently so startup does not fake a hotplug for
+/// every display. The baseline is deliberately the last announced set, not a
+/// fresh pre-sleep/pre-entry query — either query can already observe a
+/// change whose flag a dying run (or the backoff sleep itself) consumed, and
+/// diffing against it would report "unchanged" and never emit.
+pub fn monitors_change_announcement(
+    last_announced: Option<&[MonitorGeometry]>,
+    current: &[MonitorGeometry],
+) -> Option<Vec<String>> {
+    let last_announced = last_announced?;
+    let restore_ids = hotplug_restore_ids(
+        &last_announced
+            .iter()
+            .map(|g| g.id.clone())
+            .collect::<Vec<_>>(),
+        &current.iter().map(|g| g.id.clone()).collect::<Vec<_>>(),
+    );
+    (surface_geometry_changed(last_announced, current) || !restore_ids.is_empty())
+        .then_some(restore_ids)
+}
+
+/// Announces a monitor change iff `current` differs from the last announced
+/// geometries (see [`monitors_change_announcement`]): notes the hotplug
+/// restores, emits [`EVENT_MONITORS_CHANGED`], and records `current` as
+/// last-announced only on a successful emit. Called by the supervisor after
+/// every backoff sleep regardless of who consumed the display-change flag,
+/// at `run_renderer` entry (covering supervisor paths that restart without
+/// a sleep, e.g. a GPU change), and at the render loop's own emit sites.
+fn announce_monitors_changed(app: &AppHandle, current: &[MonitorGeometry]) -> bool {
+    let announcement = {
+        let last = LAST_ANNOUNCED_MONITOR_GEOMETRIES.lock();
+        monitors_change_announcement(last.as_deref(), current)
+    };
+    let Some(restore_ids) = announcement else {
+        // First baseline (seed silently) or already announced: nothing emits,
+        // so the recorded set must not move.
+        let mut last = LAST_ANNOUNCED_MONITOR_GEOMETRIES.lock();
+        if last.is_none() {
+            *last = Some(current.to_vec());
+        }
+        return false;
+    };
+    for id in &restore_ids {
+        crate::scheduler::note_monitor_disconnected(id);
+    }
+    if app.emit(EVENT_MONITORS_CHANGED, ()).is_err() {
+        return false;
+    }
+    *LAST_ANNOUNCED_MONITOR_GEOMETRIES.lock() = Some(current.to_vec());
+    true
+}
+
 /// Size of the union of `geoms` in logical points (one consistent space on every
 /// platform: macOS lays displays out in points, so a per-monitor-scaled physical
 /// rect mixes spaces — each origin is points × its own scale — and unions wrongly).
@@ -5461,11 +5525,15 @@ impl Drop for PollOnDrop {
 /// consume bypasses that path.
 ///
 /// Returns `true` when a display change was consumed during the sleep. The
-/// caller must then announce it (compare the post-sleep geometries against
-/// its pre-sleep baseline and emit `EVENT_MONITORS_CHANGED` plus the
-/// hotplug restores on a mismatch): the fresh `run_renderer` baselines on
-/// the *new* geometries, so its own change detection sees nothing differ
-/// and never emits — the frontend/tray/accent stayed stale.
+/// caller must not gate its announcement on this alone, though: it announces
+/// the post-sleep geometries against the *last announced* set regardless of
+/// who consumed the flag, because a dying run may already have consumed (or
+/// deferred) the change before the sleep started, and a fresh pre-sleep
+/// query may already observe a change this sleep then consumes — both read
+/// as "nothing new" against any fresh baseline, while the last-announced
+/// set (updated only on emit) still differs. The fresh `run_renderer`
+/// baselines on the *new* geometries either way, so its own change
+/// detection would never emit for such a change.
 fn sleep_unless_shutdown(
     host: &WallpaperHost,
     desktop: &mut platform::DesktopSurfaces,
@@ -5576,35 +5644,23 @@ fn render_main(app: AppHandle, host: Arc<WallpaperHost>, settings: Arc<Mutex<App
             backoff = INITIAL_BACKOFF;
         }
         tracing::info!("retrying the desktop renderer in {backoff:?}");
-        // Baseline for the display-change announcement below: the geometry
-        // set in effect before the sleep. Queried here (not carried over
-        // from the run that just ended, whose geometries died with it).
-        let pre_sleep_geoms = monitor_geometries(&app);
-        let display_changed = sleep_unless_shutdown(&host, &mut desktop, backoff);
-        if display_changed {
-            // The sleep consumed the platform change, so the fresh
-            // `run_renderer` baselines on the new geometries and its own
-            // detection would never emit `EVENT_MONITORS_CHANGED` (nor
-            // re-restore appeared/vanished displays): announce the change
-            // here, comparing against the pre-sleep baseline. A consumed
-            // notification that changed no geometry (a mode/work-area
-            // notice) emits nothing, mirroring the render loop's
-            // unchanged-geometry path. The sleep already invalidated the
-            // shared monitor cache, so this query is the new set.
+        // Whether the sleep itself consumed a fresh flag must not gate the
+        // announcement: a dying run may already have consumed (or, on a
+        // refresh-only pass, deferred) the change before the sleep started,
+        // so the sleep sees nothing new — and a fresh pre-sleep query may
+        // already observe a change the sleep then consumes. Either way the
+        // fresh `run_renderer` baselines on the new geometries and its own
+        // detection would never emit `EVENT_MONITORS_CHANGED` (nor
+        // re-restore appeared/vanished displays). Diffing the post-sleep
+        // geometries against the last *announced* set instead (updated only
+        // on emit) announces both cases, and a consumed notification that
+        // changed no geometry still emits nothing. The sleep/the dying run
+        // already invalidated the shared monitor cache on consuming a
+        // change, so this query is the new set when one was consumed.
+        let _display_changed = sleep_unless_shutdown(&host, &mut desktop, backoff);
+        if !host.is_shutting_down() {
             let next_geoms = monitor_geometries(&app);
-            let restore_ids = hotplug_restore_ids(
-                &pre_sleep_geoms
-                    .iter()
-                    .map(|g| g.id.clone())
-                    .collect::<Vec<_>>(),
-                &next_geoms.iter().map(|g| g.id.clone()).collect::<Vec<_>>(),
-            );
-            if surface_geometry_changed(&pre_sleep_geoms, &next_geoms) || !restore_ids.is_empty() {
-                for id in &restore_ids {
-                    crate::scheduler::note_monitor_disconnected(id);
-                }
-                let _ = app.emit(EVENT_MONITORS_CHANGED, ());
-            }
+            announce_monitors_changed(&app, &next_geoms);
         }
         backoff = next_backoff(backoff);
     }
@@ -5624,6 +5680,11 @@ fn run_renderer(
     instance: &Arc<wgpu::Instance>,
     desktop: &mut platform::DesktopSurfaces,
 ) -> RunEnd {
+    // Clear the fault ledger's current scene at entry, not only at the loop
+    // top: a panic during setup below (before the first iteration) must not
+    // be blamed on the previous run's last scene by the supervisor's
+    // `note_panic`, blocking an innocent scene for the block window.
+    with_faults(|l| l.set_current(None));
     // Pin the photos cache root for EXIF-caption confinement from the state's
     // real app-data dir (first pin wins; the preview server pins the same root).
     {
@@ -5635,6 +5696,13 @@ fn run_renderer(
         }
     }
     let mut geoms = monitor_geometries(app);
+    // Announce any geometry change a previous run consumed/deferred but died
+    // before announcing, diffed against the last *announced* set (seeded
+    // silently on the very first run): this run baselines on `geoms`, so its
+    // own detection would never emit for a pre-entry change. This also
+    // covers supervisor restarts that skip the backoff sleep entirely
+    // (GPU change), where the post-sleep announcement never runs.
+    announce_monitors_changed(app, &geoms);
     let mut geoms_at = Instant::now();
     // Actual primary-display refresh rate for the `display_native` fps cap (refreshed with the
     // geometry; `None` falls back to `DEFAULT_FPS`).
@@ -5856,6 +5924,17 @@ fn run_renderer(
                 // instead of retrying only the missing one.
                 let present_mode_class_unchanged =
                     !present_class_changed && (geoms.len() > 1) == (next.len() > 1);
+                // The keep decision diffs the previous *target* set against
+                // the new target set, not the surface subset (`diff`): a
+                // display whose surface never came up is absent from
+                // `surface_geoms`, so the subset diff misclassifies it as
+                // newly added on any geometry change and `windows_to_keep`
+                // tears down every window (full flash) despite the same
+                // target count/class. In the target diff it is simply
+                // changed/unchanged, and an unchanged survivor keeps its
+                // window; the never-up display has no live renderer below
+                // either way and is filtered out of `kept`.
+                let target_diff = GeometryDiff::between(&geoms, &next);
                 let keep = if present_class_changed {
                     // Recreate every surface in the new present-mode class (the
                     // survivor's content still carries over below when unchanged).
@@ -5869,7 +5948,7 @@ fn run_renderer(
                     windows_to_keep(
                         platform::DesktopSurfaces::KEEPS_UNCHANGED_WINDOWS,
                         rebuild_all,
-                        &diff,
+                        &target_diff,
                     )
                 };
                 tracing::info!(
@@ -5880,13 +5959,12 @@ fn run_renderer(
                     keep
                 );
                 // Unchanged displays keep their loaded scene / photo; only their surface is new.
-                // Diffed against the last *target* set (`geoms`), not the success subset
-                // (`surface_geoms`): a perpetually failing display is in both target sets,
-                // so it is not re-restored (scheduler re-apply churn) on every retry.
-                let restore_ids = hotplug_restore_ids(
-                    &geoms.iter().map(|g| g.id.clone()).collect::<Vec<_>>(),
-                    &next.iter().map(|g| g.id.clone()).collect::<Vec<_>>(),
-                );
+                // The announcement below diffs against the last *announced* set
+                // (which tracks the last target set: entry seeding and every
+                // emit update it together), not the success subset
+                // (`surface_geoms`): a perpetually failing display is in both
+                // announced and new sets, so it is not re-restored (scheduler
+                // re-apply churn) on every retry.
                 // Monitors known before this rebuild (target set, surface
                 // subset, or live surfaces): an empty new geometry (the last
                 // display removed) must still retain with the empty set
@@ -6087,15 +6165,14 @@ fn run_renderer(
                     host.retain_monitors(&ids);
                     scene_worker.retain_monitors(&ids);
                 }
-                // Displays that came back (or are new) lost their runtime: have the scheduler
-                // re-apply their persisted source so they are not left black.
-                for id in &restore_ids {
-                    crate::scheduler::note_monitor_disconnected(id);
-                }
                 // Only a real geometry change is a monitors change for the frontend: a
                 // partial-retry recreation at unchanged geometry must not flicker it.
+                // The announcer notes the hotplug restores (displays that came
+                // back or are new lost their runtime, so the scheduler must
+                // re-apply their persisted source) and records the new set as
+                // last-announced only on emit.
                 if geometry_differs {
-                    let _ = app.emit(EVENT_MONITORS_CHANGED, ());
+                    announce_monitors_changed(app, &geoms);
                 }
                 host.set_live_renderer_attached(!monitors.is_empty());
                 crate::wallpaper_webview::reattach_all();
@@ -6132,7 +6209,10 @@ fn run_renderer(
                 // target set and the vanished/appeared display was never
                 // announced or restored. Preserving the old target set lets
                 // the retry-due pass re-query, recompute this diff, and emit
-                // it then; the backoff due time stays intact below.
+                // it then; the backoff due time stays intact below. The
+                // last-announced set likewise stays at the old set here, so
+                // if this run dies before the retry-due pass, the
+                // supervisor/entry announcement still diffs against it.
                 if !refresh_only {
                     geoms = next;
                 }
@@ -6145,15 +6225,17 @@ fn run_renderer(
                     // is still a platform event: without it the idle-pass skip
                     // below can step over the new target set entirely.
                     platform_event = true;
-                    for id in &target_restore_ids {
-                        crate::scheduler::note_monitor_disconnected(id);
-                    }
                     if !geoms.is_empty() || monitors_previously_known {
                         let ids: Vec<String> = geoms.iter().map(|g| g.id.clone()).collect();
                         host.retain_monitors(&ids);
                         scene_worker.retain_monitors(&ids);
                     }
-                    let _ = app.emit(EVENT_MONITORS_CHANGED, ());
+                    // Notes the hotplug restores and records the new set as
+                    // last-announced only on emit. Refresh-only passes never
+                    // reach here, so a deferred change stays unannounced
+                    // (and the old target set above stays preserved) until
+                    // the retry-due pass announces it.
+                    announce_monitors_changed(app, &geoms);
                 }
                 if !geoms.is_empty() && !refresh_only {
                     // Surfaces cover the target set: no partial retry pending.
@@ -7271,6 +7353,19 @@ mod tests {
     }
 
     #[test]
+    fn clearing_current_at_run_entry_keeps_a_setup_panic_from_blaming_the_previous_scene() {
+        // `run_renderer` clears `current` at entry (not only at its loop
+        // top): a panic during setup, before the first iteration sets a new
+        // current scene, must blame nobody instead of the previous run's
+        // last scene.
+        let mut l = FaultLedger::default();
+        l.set_current(Some("previous"));
+        l.set_current(None);
+        assert_eq!(l.note_panic(), None);
+        assert!(!l.is_blocked("previous"));
+    }
+
+    #[test]
     fn backoff_doubles_up_to_thirty_seconds() {
         let mut d = INITIAL_BACKOFF;
         let mut seen = vec![d.as_secs()];
@@ -7661,6 +7756,30 @@ mod tests {
     }
 
     #[test]
+    fn target_diff_keeps_survivor_when_a_never_up_display_changes() {
+        // Target set [A, B], but only A's surface ever came up. B's geometry
+        // then changes: the surface-subset diff misclassifies B as newly
+        // added (forcing a full teardown of A's window), while the
+        // target-to-target diff sees B merely changed at the same
+        // count/class and A unchanged, so A keeps its window.
+        let target = [
+            geom("A", 0.0, 0.0, 1920.0, 1080.0, 1.0),
+            geom("B", 1920.0, 0.0, 1920.0, 1080.0, 1.0),
+        ];
+        let surface_subset = [target[0].clone()];
+        let next = [
+            target[0].clone(),
+            geom("B", 1920.0, 100.0, 1920.0, 1080.0, 1.0),
+        ];
+        let surface_diff = GeometryDiff::between(&surface_subset, &next);
+        assert_eq!(surface_diff.added, vec!["B"]);
+        assert!(windows_to_keep(true, false, &surface_diff).is_empty());
+        let target_diff = GeometryDiff::between(&target, &next);
+        assert_eq!(target_diff.changed, vec!["B"]);
+        assert_eq!(windows_to_keep(true, false, &target_diff), vec!["A"]);
+    }
+
+    #[test]
     fn caption_clock_ticks_once_a_minute_only_while_shown() {
         use chrono::TimeZone;
         let at = |h, m, sec| {
@@ -7710,6 +7829,45 @@ mod tests {
         let new = vec!["A".to_string(), "C".to_string()];
         assert_eq!(hotplug_restore_ids(&old, &new), vec!["C", "B"]);
         assert!(hotplug_restore_ids(&old, &old).is_empty());
+    }
+
+    #[test]
+    fn monitors_announcement_diffs_against_last_announced_not_a_fresh_query() {
+        // `last_announced` is updated only on emit, so it still differs from
+        // `current` in both stranded cases, regardless of who consumed the
+        // display-change flag or when `current` was queried: a dying run
+        // consumed/deferred the change before the backoff sleep (the sleep
+        // sees nothing new), or a fresh pre-sleep query already observed the
+        // change the sleep then consumed. Diffing `current` against a fresh
+        // query baseline instead would read "unchanged" in both.
+        let announced = [
+            geom("A", 0.0, 0.0, 1920.0, 1080.0, 1.0),
+            geom("B", 1920.0, 0.0, 1920.0, 1080.0, 1.0),
+        ];
+        let appeared = [
+            geom("A", 0.0, 0.0, 1920.0, 1080.0, 1.0),
+            geom("C", 1920.0, 0.0, 1920.0, 1080.0, 1.0),
+        ];
+        assert_eq!(
+            monitors_change_announcement(Some(&announced), &appeared),
+            Some(vec!["C".to_string(), "B".to_string()])
+        );
+        // A consumed notification that changed no geometry announces nothing.
+        assert_eq!(
+            monitors_change_announcement(Some(&announced), &announced),
+            None
+        );
+        // No baseline yet: the first set seeds silently, faking no hotplug.
+        assert_eq!(monitors_change_announcement(None, &appeared), None);
+        // A pure geometry change announces with no restore ids.
+        let resized = [
+            geom("A", 0.0, 0.0, 1280.0, 720.0, 1.0),
+            geom("B", 1920.0, 0.0, 1920.0, 1080.0, 1.0),
+        ];
+        assert_eq!(
+            monitors_change_announcement(Some(&announced), &resized),
+            Some(Vec::<String>::new())
+        );
     }
 
     #[test]

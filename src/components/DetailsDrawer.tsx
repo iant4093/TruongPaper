@@ -80,6 +80,11 @@ export const DetailsDrawer: React.FC<{
       : monitor.sourceKind === 'workshop' && monitor.sourceWallpaperId === selected?.wallpaperId;
   const prevCurrentRef = useRef<{ key: string; monitorId: string | undefined; current: boolean }>({ key: selectionKey, monitorId: monitor.id, current });
   const externalCurrentRef = useRef(false);
+  // Selection/monitor the external flip was RECORDED under: consumption
+  // (possibly deferred across a modal/selection/monitor change, during
+  // which the stale-clear effect preserves the records expecting this
+  // check) may only refocus when that recorded context is still current.
+  const externalCurrentContextRef = useRef<{ key: string; monitorId: string | undefined } | null>(null);
   const applyContextRef = useRef<{ key: string; monitorId: string | undefined } | null>(null);
   // Remove settle is likewise keyed (captured wallpaper) + away-aware.
   const removeAwayRef = useRef(false);
@@ -99,8 +104,9 @@ export const DetailsDrawer: React.FC<{
     // monitor for the fallback display that ALREADY shows this selection,
     // flipping current across the monitor change — the Apply unmounts
     // either way and its focus recovery must still fire.
-    if (prevCurrent.key === selectionKey && !prevCurrent.current && current) {
+    if (prevCurrent.key === selectionKey && !prevCurrent.current && current && !externalCurrentRef.current) {
       externalCurrentRef.current = true;
+      externalCurrentContextRef.current = { key: selectionKey, monitorId: monitor.id };
     }
     prevCurrentRef.current = { key: selectionKey, monitorId: monitor.id, current };
     if (modalOpenPresentApply || anyModalOpenInDom()) {
@@ -112,13 +118,23 @@ export const DetailsDrawer: React.FC<{
     // <body> — only when focus was actually lost there and not moved away.
     if (externalCurrentRef.current) {
       externalCurrentRef.current = false;
-      if (applyHadFocusRef.current && document.activeElement === document.body && !applyAwayRef.current) {
+      const flipCtx = externalCurrentContextRef.current;
+      externalCurrentContextRef.current = null;
+      // Recorded-context check (the settle branch's key/monitor check,
+      // for flips): a flip recorded under another selection/monitor —
+      // preserved across the change by the stale-clear effect below —
+      // must drop the records instead of refocusing this selection.
+      if (flipCtx && (flipCtx.key !== selectionKey || flipCtx.monitorId !== monitor.id)) {
+        applyHadFocusRef.current = false;
+        applyAwayRef.current = false;
+      } else if (applyHadFocusRef.current && document.activeElement === document.body && !applyAwayRef.current) {
         applyHadFocusRef.current = false;
         applyAwayRef.current = false;
         (closeRef.current ?? document.querySelector<HTMLElement>('.view-content h2[tabindex="-1"]'))?.focus();
         return;
+      } else if (applyHadFocusRef.current && document.activeElement !== document.body) {
+        applyHadFocusRef.current = false;
       }
-      if (applyHadFocusRef.current && document.activeElement !== document.body) applyHadFocusRef.current = false;
     }
     const due = settled || applyModalSuppressedRef.current;
     applyModalSuppressedRef.current = false;
@@ -131,15 +147,20 @@ export const DetailsDrawer: React.FC<{
     if (!applyHadFocusRef.current && removeHadFocusRef.current) {
       // Keyed settle (mirrors the Apply branch below): a selection/monitor
       // change mid-flight must not pair this settle with the new Remove.
+      // The focus record itself is wallpaper-keyed too.
+      if (removeHadFocusRef.current !== (selected?.wallpaperId ?? '')) {
+        removeHadFocusRef.current = null;
+        return;
+      }
       const removeCtx = applyContextRef.current;
       if (removeCtx && (removeCtx.key !== selectionKey || removeCtx.monitorId !== monitor.id)) {
-        removeHadFocusRef.current = false;
+        removeHadFocusRef.current = null;
         return;
       }
       if (document.activeElement === document.body && !applyAwayRef.current && !removeAwayRef.current) {
         const removeBtn = removeBtnRef.current;
         if (removeBtn && !removeBtn.disabled) {
-          removeHadFocusRef.current = false;
+          removeHadFocusRef.current = null;
           applyAwayRef.current = false;
           removeBtn.focus();
           return;
@@ -150,7 +171,7 @@ export const DetailsDrawer: React.FC<{
         // must clear it, or a stale pair steals focus at a later settle.
         if (removeBtn && removeBtn.disabled) return;
       }
-      removeHadFocusRef.current = false;
+      removeHadFocusRef.current = null;
       return;
     }
     if (!applyHadFocusRef.current) return;
@@ -232,7 +253,7 @@ export const DetailsDrawer: React.FC<{
       if (!inModal(target)) {
         favHadFocusRef.current = false; favAwayRef.current = false;
         applyHadFocusRef.current = false; applyAwayRef.current = false;
-        removeHadFocusRef.current = false; removeAwayRef.current = false;
+        removeHadFocusRef.current = null; removeAwayRef.current = false;
       }
     };
     const onPointerDown = (event: Event) => {
@@ -288,7 +309,7 @@ export const DetailsDrawer: React.FC<{
     if (cycleStart) favAwayRef.current = false;
     // Selection reset: the previous wallpaper's had-focus/away records must
     // not pair with the new wallpaper's settle.
-    if (!sameId) { favModalSuppressedRef.current = false; favHadFocusRef.current = false; favAwayRef.current = false; }
+    if (!sameId) { favModalSuppressedRef.current = false; favHadFocusRef.current = false; favAwayRef.current = false; removeHadFocusRef.current = null; }
     if (modalOpenPresent || anyModalOpenInDom()) {
       if (settled) favModalSuppressedRef.current = true;
       return;
@@ -301,10 +322,17 @@ export const DetailsDrawer: React.FC<{
     // focus back to Remove when it held focus (leaving the record if an
     // apply flight still disables it, for that settle to consume).
     if (!favHadFocusRef.current && removeHadFocusRef.current) {
+      // Selection-keyed (see removeHadFocusRef): a record keyed to another
+      // wallpaper must not pair with this settle and yank focus to the
+      // new selection's Remove button.
+      if (removeHadFocusRef.current !== currentId) {
+        removeHadFocusRef.current = null;
+        return;
+      }
       if (document.activeElement === document.body && !favAwayRef.current && !removeAwayRef.current) {
         const removeBtn = removeBtnRef.current;
         if (removeBtn && !removeBtn.disabled) {
-          removeHadFocusRef.current = false;
+          removeHadFocusRef.current = null;
           favAwayRef.current = false;
           removeBtn.focus();
           return;
@@ -314,7 +342,7 @@ export const DetailsDrawer: React.FC<{
         // so no stale pair survives into a later settle.
         if (removeBtn && removeBtn.disabled) return;
       }
-      removeHadFocusRef.current = false;
+      removeHadFocusRef.current = null;
       return;
     }
     if (!favHadFocusRef.current) return;
@@ -329,7 +357,11 @@ export const DetailsDrawer: React.FC<{
   // Remove settle refocus: cancel/failure → the Remove button; success →
   // the drawer close button (or view heading when the drawer is gone).
   const removeBtnRef = useRef<HTMLButtonElement>(null);
-  const removeHadFocusRef = useRef(false);
+  // Keyed by wallpaper id (null = no record): a plain boolean for
+  // wallpaper A survived a selection switch and let B's favorite/apply
+  // settle yank focus to B's Remove. Only a record for the CURRENT
+  // wallpaper may pair with a settle.
+  const removeHadFocusRef = useRef<string | null>(null);
   const removingRenderRef = useRef(false);
   removingRenderRef.current = removing;
   const removeOutcomeRef = useRef<'cancel' | 'failure' | 'success' | null>(null);
@@ -357,12 +389,12 @@ export const DetailsDrawer: React.FC<{
     if (!due) return;
     const outcome = removeOutcomeRef.current;
     removeOutcomeRef.current = null;
-    if (document.activeElement !== document.body) { removeHadFocusRef.current = false; removeAwayRef.current = false; removePreFocusRef.current = null; return; }
+    if (document.activeElement !== document.body) { removeHadFocusRef.current = null; removeAwayRef.current = false; removePreFocusRef.current = null; return; }
     // Away-aware: a click/scroll away during the remove flight cancels the
     // refocus (success included — App's drawer-close restore owns that path).
-    if (removeAwayRef.current) { removeAwayRef.current = false; removeHadFocusRef.current = false; removePreFocusRef.current = null; return; }
+    if (removeAwayRef.current) { removeAwayRef.current = false; removeHadFocusRef.current = null; removePreFocusRef.current = null; return; }
     if (outcome === 'success') {
-      removeHadFocusRef.current = false;
+      removeHadFocusRef.current = null;
       removePreFocusRef.current = null;
       // Same context check as the cancel/failure branch below (:378
       // pattern), widened to the live selection: a selection switch
@@ -396,7 +428,7 @@ export const DetailsDrawer: React.FC<{
       (closeRef.current ?? document.querySelector<HTMLElement>('.view-content h2[tabindex="-1"]'))?.focus();
       return;
     }
-    removeHadFocusRef.current = false;
+    removeHadFocusRef.current = null;
     removePreFocusRef.current = null;
     // Keyed settle: selection changed mid-flight — drop instead of focusing
     // the new wallpaper's Remove button.
@@ -539,7 +571,7 @@ export const DetailsDrawer: React.FC<{
             <span className="inspector-current"><Check size={14} /> Current on this display</span>
           ) : (
             <button type="button" ref={applyBtnRef} className="button button-primary" disabled={!monitor.id || applying || removing}
-              onFocus={() => { applyHadFocusRef.current = true; favHadFocusRef.current = false; removeHadFocusRef.current = false; }}
+              onFocus={() => { applyHadFocusRef.current = true; favHadFocusRef.current = false; removeHadFocusRef.current = null; }}
               onBlur={(event) => {
                 if (applyingRenderRef.current) return;
                 // Blur to <body> (relatedTarget null) is focus LOST to a
@@ -555,7 +587,7 @@ export const DetailsDrawer: React.FC<{
           )}
           {selected && (
             <button type="button" ref={favoriteBtnRef} className="button" aria-pressed={!!selected.isFavorite} disabled={favPending || removing} aria-busy={favPending || undefined}
-              onFocus={() => { favHadFocusRef.current = true; favAwayRef.current = false; applyHadFocusRef.current = false; removeHadFocusRef.current = false; }}
+              onFocus={() => { favHadFocusRef.current = true; favAwayRef.current = false; applyHadFocusRef.current = false; removeHadFocusRef.current = null; }}
               onBlur={(event) => {
                 if (favPendingRenderRef.current) return;
                 if (!(event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget))) favHadFocusRef.current = false;
@@ -593,14 +625,14 @@ export const DetailsDrawer: React.FC<{
             onAdjustmentChange={(next) => setLocalWallpaperAdjustments(selected.wallpaperId, next)} />
           <div className="inspector-danger">
             <button type="button" ref={removeBtnRef} className="button button-danger-quiet" disabled={removing || favPending || applying} aria-busy={removing}
-              onFocus={() => { removeHadFocusRef.current = true; applyHadFocusRef.current = false; favHadFocusRef.current = false; }}
+              onFocus={() => { removeHadFocusRef.current = selected?.wallpaperId ?? null; applyHadFocusRef.current = false; favHadFocusRef.current = false; }}
               onBlur={(event) => {
                 // Disable-blurs from ANY flight that disables Remove
                 // (removing, applying, favPending — e.g. a WKWebView mouse
                 // Apply/Fav click that left focus here) must keep the
                 // record: those settles refocus Remove above.
                 if (removingRenderRef.current || applyingRenderRef.current || favPendingRenderRef.current) return;
-                if (!(event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget))) removeHadFocusRef.current = false;
+                if (!(event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget))) removeHadFocusRef.current = null;
               }}
               onClick={() => void remove()}>
               <Trash2 size={14} /> {removing ? 'Removing…' : 'Remove from library…'}

@@ -50,7 +50,28 @@ pub struct WallpaperRow {
 
 impl WallpaperRow {
     pub fn user_properties(&self) -> Map<String, Value> {
-        serde_json::from_str(&self.user_properties_json).unwrap_or_default()
+        match serde_json::from_str(&self.user_properties_json) {
+            Ok(props) => props,
+            Err(err) => {
+                // Never silently empty: the next property write merges
+                // into this map and overwrites the blob, so returning
+                // an empty map on a parse failure would permanently
+                // lose every stored property. Salvage per-field like
+                // adjustments (overflow literals clamped, deep/malformed
+                // subtrees dropped by the span salvage) and warn, so
+                // the surviving fields are what the next write keeps.
+                tracing::warn!(
+                    wallpaper_id = %self.wallpaper_id,
+                    "stored user_properties for {} do not parse ({err}); \
+                     salvaging per-field",
+                    self.wallpaper_id
+                );
+                match crate::models::tolerant_json_value(&self.user_properties_json) {
+                    Some(Value::Object(props)) => props,
+                    _ => Map::new(),
+                }
+            }
+        }
     }
 
     pub fn adjustments(&self, default_fit: IpcFitMode) -> UniversalAdjustments {
@@ -1017,6 +1038,36 @@ mod tests {
             .unwrap();
         assert_eq!(n, 0);
         assert!(monitor_sources(&conn).unwrap().is_empty());
+    }
+
+    #[test]
+    fn user_properties_salvage_per_field_instead_of_silent_empty() {
+        let conn = test_db();
+        let dir = TempDir::new("propssalvage");
+        upsert_discovered(&conn, &discovered("9", &dir.0)).unwrap();
+        let deep = "[".repeat(200) + &"]".repeat(200);
+        conn.execute(
+            "UPDATE wallpaper_configs SET user_properties_json = ?1 WHERE wallpaper_id = 'workshop:9'",
+            [format!(
+                r#"{{"speed":1e999,"color":"1 0 0","deep":{deep}}}"#
+            )],
+        )
+        .unwrap();
+        let row = get_wallpaper(&conn, "workshop:9").unwrap().unwrap();
+        let props = row.user_properties();
+        assert_eq!(props["color"], json!("1 0 0"), "valid sibling survives");
+        assert_eq!(
+            props["speed"].as_f64(),
+            Some(1e308),
+            "overflow literal is clamped, not fatal to the map"
+        );
+        // The next write merges over the salvaged map instead of
+        // overwriting the whole blob with a single-property map.
+        set_user_property(&conn, "workshop:9", "volume", &json!(0.5)).unwrap();
+        let row = get_wallpaper(&conn, "workshop:9").unwrap().unwrap();
+        assert_eq!(row.user_properties()["color"], json!("1 0 0"));
+        assert_eq!(row.user_properties()["volume"], json!(0.5));
+        let _ = std::fs::remove_dir_all(&dir.0);
     }
 
     #[test]

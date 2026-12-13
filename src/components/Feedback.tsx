@@ -109,16 +109,19 @@ const snapshotPending = (entry: unknown): PendingUntrustedApplication | null => 
     if (typeof wallpaperId !== 'string' || !wallpaperId.trim() || typeof monitorId !== 'string' || !monitorId.trim()) return null;
     const sourceRaw = p.source as { kind?: unknown; wallpaperId?: unknown; playlistId?: unknown } | null | undefined;
     if (!sourceRaw || typeof sourceRaw !== 'object') return null;
+    // Read kind ONCE: a varying getter must not validate one kind and
+    // snapshot another (workshop branch taken, playlist fields read).
+    const kind = sourceRaw.kind;
     let source: WallpaperSource;
-    if (sourceRaw.kind === 'workshop') {
+    if (kind === 'workshop') {
       const sid = sourceRaw.wallpaperId;
       if (typeof sid !== 'string' || !sid.trim() || sid !== wallpaperId) return null;
       source = { kind: 'workshop', wallpaperId: sid };
-    } else if (sourceRaw.kind === 'playlist') {
+    } else if (kind === 'playlist') {
       const sid = sourceRaw.playlistId;
       if (typeof sid !== 'string' || !sid.trim()) return null;
       source = { kind: 'playlist', playlistId: sid };
-    } else if (sourceRaw.kind === 'photo_api') {
+    } else if (kind === 'photo_api') {
       source = { kind: 'photo_api' };
     } else {
       return null;
@@ -427,6 +430,19 @@ const ConfirmDialogContent: React.FC<{ request: ConfirmRequest }> = ({ request }
   const requestRef = useRef(request);
   requestRef.current = request;
   const answer = useCallback((ok: boolean, id: number) => {
+    // Token captured BEFORE dispatch: the raw occupant object and the
+    // rendered request's resolve function identify THIS ask. A foreign
+    // answer that evicts it and promotes a successor reusing the same
+    // numeric id must not let the fallback below settle (or clear) that
+    // unseen successor by bare id — only a token match may.
+    let tokenResolveAtStart: unknown;
+    try { tokenResolveAtStart = requestRef.current?.resolve; } catch { tokenResolveAtStart = undefined; }
+    const occupantAtStart = capturedConfirmOccupant();
+    const matchesStartToken = (raw: unknown, snapId: number | null, snapResolve: unknown): boolean => {
+      if (snapId !== id) return false;
+      try { if (occupantAtStart !== undefined && raw != null && raw === occupantAtStart) return true; } catch { /* keep checking resolve */ }
+      try { return typeof snapResolve === 'function' && snapResolve === tokenResolveAtStart; } catch { return false; }
+    };
     let dispatched = false;
     try {
       const fresh = safeFeedbackState()?.answer;
@@ -457,7 +473,8 @@ const ConfirmDialogContent: React.FC<{ request: ConfirmRequest }> = ({ request }
     let settledViaOccupant = false;
     try {
       const occupantSnapshot = snapshotConfirmEntry(capturedOccupant);
-      if (occupantSnapshot.id === id && occupantSnapshot.snapshot) {
+      if (occupantSnapshot.id === id && occupantSnapshot.snapshot
+        && matchesStartToken(capturedOccupant, occupantSnapshot.id, occupantSnapshot.snapshot.resolve)) {
         occupantSnapshot.snapshot.resolve(ok);
         settledViaOccupant = true;
       }
@@ -465,13 +482,26 @@ const ConfirmDialogContent: React.FC<{ request: ConfirmRequest }> = ({ request }
     if (!settledViaOccupant) {
       try {
         const req = requestRef.current;
-        if (req && req.id === id && typeof req.resolve === 'function') req.resolve(ok);
+        if (req && req.id === id && typeof req.resolve === 'function') {
+          // Settle only the prompt this click started on: a rerender that
+          // already swapped in a successor (different resolve token) must
+          // not be settled through the ref either.
+          let reqResolve: unknown;
+          try { reqResolve = req.resolve; } catch { reqResolve = undefined; }
+          if (tokenResolveAtStart === undefined || reqResolve === tokenResolveAtStart) req.resolve(ok);
+        }
       } catch { /* resolve guarded */ }
     }
     try {
       useFeedback.setState((state) => {
         try {
-          if (snapshotConfirmEntry(state.confirm).id !== id) return state;
+          const curSnap = snapshotConfirmEntry(state.confirm);
+          if (curSnap.id !== id) return state;
+          // Token check (see matchesStartToken): a same-id successor
+          // promoted during dispatch is not this prompt to clear.
+          let curRaw: unknown;
+          try { curRaw = state.confirm; } catch { curRaw = undefined; }
+          if (!matchesStartToken(curRaw, curSnap.id, curSnap.snapshot?.resolve)) return state;
           let queue: unknown;
           try { queue = state.confirmQueue; } catch { queue = capturedQueue; }
           return confirmPromotionFromQueue(queue) ?? { confirm: null };
@@ -481,6 +511,11 @@ const ConfirmDialogContent: React.FC<{ request: ConfirmRequest }> = ({ request }
           // (taken before the attempt) decides whether this prompt is
           // still the occupant, and the captured queue drives promotion.
           if (capturedOccupant !== undefined && snapshotConfirmEntry(capturedOccupant).id !== id) return state;
+          try {
+            const capSnap = snapshotConfirmEntry(capturedOccupant);
+            if (occupantAtStart !== undefined && capturedOccupant !== undefined && capSnap.id === id
+              && !matchesStartToken(capturedOccupant, capSnap.id, capSnap.snapshot?.resolve)) return state;
+          } catch { /* token recheck guarded: legacy captured-id path stands */ }
           return confirmPromotionFromQueue(capturedQueue) ?? { confirm: null };
         }
       });
@@ -802,8 +837,29 @@ const UntrustedApplicationPromptContent: React.FC<{
         // behind a success message for an apply that never landed. Treat a
         // still-parked same item as the failure it is (the catch below keeps
         // the prompt held with its inline error for a retry).
-        const slotAfter = safePendingSlot();
-        if (slotAfter && trustIdentity(slotAfter) === trustIdentity(pending)) {
+        // Verify the slot REALLY emptied (or changed to a different item):
+        // a null snapshot alone proves nothing — it also results from a
+        // malformed occupant still squatting in the slot or an unreadable
+        // slot getter — and a same-core re-park with a refreshed
+        // fingerprint differs in full identity while still being this
+        // wallpaper waiting again. Both remain failure; only a verified
+        // empty slot (raw null) or a different-core occupant is success.
+        let slotVerifiedGone = false;
+        try {
+          const stateAfter = safeAppState();
+          if (stateAfter) {
+            const rawAfter = stateAfter.pendingUntrustedApplication;
+            if (rawAfter == null) {
+              slotVerifiedGone = true;
+            } else {
+              const occupantAfter = snapshotPending(rawAfter);
+              if (occupantAfter && trustCoreIdentity(occupantAfter) !== trustCoreIdentity(pending)) {
+                slotVerifiedGone = true;
+              }
+            }
+          }
+        } catch { slotVerifiedGone = false; }
+        if (!slotVerifiedGone) {
           throw new Error('This wallpaper is still waiting to be trusted — it was not run.');
         }
         safeToastSuccess(`Now showing ${name}`);
@@ -1042,7 +1098,21 @@ export const FeedbackHost: React.FC<{ floatingToasts?: boolean }> = ({ floatingT
  * shows; it fades on its own (errors stay a little longer).
  */
 export const StatusBanner: React.FC = () => {
-  const toastsRaw = useFeedback(selectFeedback((s) => s.toasts, EMPTY_TOASTS));
+  // Track readability explicitly: the EMPTY_TOASTS fallback sentinel is
+  // indistinguishable from a legitimately empty list by shape alone, and
+  // treating it as readable-empty pruned every locally-dismissed id
+  // (resurrecting dismissed toasts when the getter recovered).
+  const toastsReadFailedRef = useRef(false);
+  const toastsRaw = useFeedback((s) => {
+    try {
+      const value = s.toasts;
+      toastsReadFailedRef.current = false;
+      return value;
+    } catch {
+      toastsReadFailedRef.current = true;
+      return EMPTY_TOASTS;
+    }
+  });
   // Locally dismissed ids (identity fallback when the store dismiss is
   // missing/throws/no-ops): filtered out of every derived list below so a
   // banner the store refuses to drop still leaves, its timer re-arms
@@ -1059,6 +1129,9 @@ export const StatusBanner: React.FC = () => {
   // changes only, and only for a readable array (an unreadable/non-array
   // list proves nothing about presence, so prune nothing then).
   useEffect(() => {
+    // Skip when the list is the unreadable fallback sentinel (getter
+    // threw): an empty present-set would prune every dismissed id.
+    if (toastsReadFailedRef.current || toastsRaw === EMPTY_TOASTS) return;
     if (!Array.isArray(toastsRaw)) return;
     const presentIds = new Set<number>();
     for (const entry of toastsRaw) {
@@ -1265,21 +1338,35 @@ export const StatusBanner: React.FC = () => {
   // from the last pointer position (elementFromPoint / bounds) and the
   // enter/leave record, and likewise for focus actually inside the new
   // banner, instead of losing a still-valid pause.
+  // Hover re-sample shared by the shown-effect and the banner's
+  // animationend handler: validates the enter/leave record against the
+  // last pointer position instead of trusting it (a prior banner's
+  // mouseleave may never have fired, leaving a stale "inside" for a
+  // banner the pointer is not over). pointerInsideElement decides via
+  // elementFromPoint first, and only null/html/body/ancestor hits fall
+  // through to the all-edges bounds check (rounded corners included),
+  // so a corner/ancestor hit cannot leave a stale "inside" stuck true.
+  const resampleBannerHover = useCallback(() => {
+    const el = bannerElRef.current;
+    if (!el || !(lastPointerRef.current ?? lastKnownPointer)) return;
+    const hover = pointerInsideElement(el, lastPointerRef.current ?? lastKnownPointer, pointerInsideBannerRef.current);
+    pointerInsideBannerRef.current = hover;
+    hoverPausedRef.current = hover;
+  }, []);
   useEffect(() => {
     const el = bannerElRef.current;
     let hover = pointerInsideBannerRef.current;
     if (el && (lastPointerRef.current ?? lastKnownPointer)) {
-      // Validate the enter/leave record against the last pointer position
-      // instead of trusting it: a prior banner's mouseleave may never have
-      // fired, leaving a stale "inside" for a banner the pointer is not over.
-      // pointerInsideElement decides via elementFromPoint first, and only
-      // null/html/body/ancestor hits fall through to the all-edges bounds
-      // check (rounded corners included), so a corner/ancestor hit cannot
-      // leave a stale "inside" stuck true.
       hover = pointerInsideElement(el, lastPointerRef.current ?? lastKnownPointer, hover);
       pointerInsideBannerRef.current = hover;
     }
     hoverPausedRef.current = hover;
+    // The entrance animation (status-in, 140ms) still has the banner
+    // shifted at mount, so a stationary cursor over its settled spot
+    // misses the first sample above: re-sample once it has settled
+    // (ToastItem parity). The element's animationend handler does the
+    // same when the animation actually runs.
+    const settleTimer = window.setTimeout(resampleBannerHover, 140);
     focusPausedRef.current = !!(el && document.activeElement && el.contains(document.activeElement));
     // Supersession remount: if the predecessor held focus (shared ref above),
     // its Undo/Close unmounted and focus fell to <body> — hand focus to the
@@ -1298,7 +1385,8 @@ export const StatusBanner: React.FC = () => {
       // (listeners above), on dismiss/undo (the dismiss wrapper), or when
       // the slot empties entirely (effect below).
     }
-  }, [shown?.id]);
+    return () => window.clearTimeout(settleTimer);
+  }, [shown?.id, resampleBannerHover]);
   useEffect(() => {
     // Pause dismissal while an Undo is in flight (see ToastItem), while hovered,
     // or while keyboard focus is inside the banner (focus sits on Undo/Dismiss).
@@ -1320,6 +1408,14 @@ export const StatusBanner: React.FC = () => {
         <div key={shown.id} ref={bannerElRef} className={`status-banner status-${shown.tone}`} role={shown.tone === 'error' ? 'alert' : 'status'}
           title={shown.message}
           onMouseMove={(event) => { lastPointerRef.current = { x: event.clientX, y: event.clientY }; }}
+          onAnimationEnd={(event) => {
+            // Entrance (status-in) settled: re-sample hover for a
+            // stationary cursor the mount-time sample missed (140ms
+            // timer in the shown-effect covers the no-animation case).
+            if (event.animationName && !event.animationName.includes('status-in')) return;
+            if (event.target !== event.currentTarget) return;
+            resampleBannerHover();
+          }}
           onMouseEnter={() => { hoverPausedRef.current = true; pointerInsideBannerRef.current = true; }}
           onMouseLeave={() => { hoverPausedRef.current = false; pointerInsideBannerRef.current = false; }}
           onFocusCapture={() => { focusPausedRef.current = true; }}

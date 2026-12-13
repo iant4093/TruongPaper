@@ -169,9 +169,12 @@ pub(crate) fn scene_content_revision(roots: &[PathBuf]) -> std::io::Result<u64> 
             };
             // Resolve symlinks (the path itself or through a symlinked parent) to the
             // canonical target the OS would open: its identity is hashed below, and a
-            // directory target is traversed. An unresolvable link (broken or looping)
-            // contributes its own link metadata as a plain file instead of failing the
-            // revision (or looping the walk). A directory symlink resolving *outside*
+            // directory target is traversed. An unresolvable non-root link (broken or
+            // looping) contributes its own link metadata as a plain file instead of
+            // failing the revision (or looping the walk); an unresolvable *root*
+            // aborts like every other depth-0 stat failure below, since the target
+            // the caller must load through that root does not exist. A directory
+            // symlink resolving *outside*
             // the roots is not traversed (the link itself contributes as a file): the
             // external tree behind it is never stat-walked.
             let (resolved, metadata) = if link_metadata.file_type().is_symlink() {
@@ -189,7 +192,10 @@ pub(crate) fn scene_content_revision(roots: &[PathBuf]) -> std::io::Result<u64> 
                         }
                         (canon, metadata)
                     }
-                    Err(_) => {
+                    Err(err) => {
+                        if depth == 0 {
+                            return Err(err);
+                        }
                         push_revision_entry!(
                             path,
                             link_metadata.len(),
@@ -277,9 +283,15 @@ pub(crate) fn scene_content_revision(roots: &[PathBuf]) -> std::io::Result<u64> 
         // the root path as linked): root-level edits still bump the
         // revision coarsely, and the walk terminates.
         for root in roots {
-            if let Ok(metadata) = std::fs::symlink_metadata(root) {
-                files.push((root.clone(), metadata.len(), metadata.modified().ok()));
+            // Every root is stat-checked here even when the cap stopped the
+            // walk before later roots were seeded: a missing root (or a
+            // broken/looping symlink root) must abort, not be silently
+            // skipped into an `Ok` hash over the surviving roots.
+            let metadata = std::fs::symlink_metadata(root)?;
+            if metadata.file_type().is_symlink() {
+                std::fs::canonicalize(root)?;
             }
+            files.push((root.clone(), metadata.len(), metadata.modified().ok()));
         }
         files.push((PathBuf::from("<revision-cap>"), visited as u64, None));
     }
@@ -3975,6 +3987,64 @@ mod tests {
             scene_content_revision(&[present.clone(), missing]).is_err(),
             "a missing later root aborts too, not just the first"
         );
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scene_revision_broken_or_looping_symlink_root_aborts() {
+        use std::os::unix::fs::symlink;
+        let base = std::env::temp_dir().join(format!(
+            "truongpaper-revision-broken-root-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let broken = base.join("broken-root");
+        symlink(base.join("nonexistent-target"), &broken).unwrap();
+        assert!(
+            scene_content_revision(std::slice::from_ref(&broken)).is_err(),
+            "a broken symlink root aborts like a missing root, not a plain-file hash"
+        );
+        let looping = base.join("looping-root");
+        symlink(&looping, &looping).unwrap();
+        assert!(
+            scene_content_revision(std::slice::from_ref(&looping)).is_err(),
+            "a looping symlink root aborts like a missing root"
+        );
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn scene_revision_capped_walk_still_aborts_on_missing_later_root() {
+        // The first root saturates the entry cap, so the walk breaks before
+        // the later root is ever seeded: the capped metadata loop must still
+        // stat-check it and abort instead of hashing only the survivors.
+        let base = std::env::temp_dir().join(format!(
+            "truongpaper-revision-capped-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let big = base.join("big");
+        std::fs::create_dir_all(&big).unwrap();
+        for i in 0..8300 {
+            std::fs::write(big.join(format!("f{i:05}.txt")), b"x").unwrap();
+        }
+        let missing = base.join("gone");
+        assert!(
+            scene_content_revision(&[big.clone(), missing]).is_err(),
+            "a missing later root aborts even when an earlier root caps the walk"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let broken = base.join("broken-root");
+            symlink(base.join("nonexistent-target"), &broken).unwrap();
+            assert!(
+                scene_content_revision(&[big, broken]).is_err(),
+                "a broken symlink later root aborts even when an earlier root caps the walk"
+            );
+        }
         std::fs::remove_dir_all(&base).unwrap();
     }
 

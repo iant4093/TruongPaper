@@ -676,16 +676,21 @@ export function createMockBackend(
   /** Bumped on every login start and every settle (cancel/logout), so scheduled
    *  QR/2FA/finish callbacks from a dead attempt never fire into a later one. */
   let steamLoginGeneration = 0;
-  /** Reject every pending sign-in as superseded by a newer sign-in (backend
-   *  account-generation rejection): a second login start must settle the first
-   *  attempt's promise instead of overwriting its rejecter/finisher and orphaning it. */
+  /** Reject every pending sign-in as superseded by a newer sign-in: a second
+   *  login start must settle the first attempt's promise instead of
+   *  overwriting its rejecter/finisher and orphaning it. The rejection text
+   *  is the backend's task-cancellation text (`SIGN_IN_CANCELLED`): the
+   *  newer sign-in cancelling the previous sign-in's sidecar task rejects
+   *  its login that way. (The save-generation "superseded by a newer
+   *  sign-in" wording is only for an attempt already past its task into
+   *  `save_signed_in_account` when the generation moves.) */
   const supersedePendingSteamLogins = () => {
     const rejectQr = rejectQrLogin;
     rejectQrLogin = null;
     finishSteamLogin = null;
     const rejectCredentials = cancelCredentialsLogin;
     cancelCredentialsLogin = null;
-    const superseded = () => new Error('Steam sign-in was superseded by a newer sign-in or signing out; please sign in again');
+    const superseded = () => new Error('Steam sign-in was cancelled.');
     rejectQr?.(superseded());
     rejectCredentials?.(superseded());
   };
@@ -2204,7 +2209,17 @@ export function createMockBackend(
   const handlers: Record<Exclude<IpcCommand, ExtraCommand>, (args: Args) => unknown> = {
     // --- Photo API & Cache ---
     photo_get_status: () => photoStatus(),
-    photo_fetch_public_catalog: () => catalog,
+    photo_fetch_public_catalog: () => {
+      // Backend parity: `photo_fetch_public_catalog` runs
+      // `remember_album_titles`, which stores the catalog titles and then
+      // UNCONDITIONALLY emits status (`photo.emit_status`) so the frontend's
+      // `albumTitles` picks them up — emit here too, after the titles are
+      // the ones `photoStatus()` derives from this catalog. (The mock seeds
+      // those titles from the start, so the payload is unchanged; the emit
+      // itself is the observable backend behavior.)
+      emitEvent('photo-queue://updated', photoStatus());
+      return catalog;
+    },
     photo_rotate_next: (args) => {
       // `monitor_id: Option<String>`: a function/symbol value JSON-drops to
       // absent (None = rotate every live Photos-API monitor), never a

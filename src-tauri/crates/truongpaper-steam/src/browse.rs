@@ -773,6 +773,64 @@ impl ForeignHtmlStack {
         self.seqs.truncate(new_len);
     }
 
+    /// Remove exactly the entry at `idx`, leaving every entry above it
+    /// in place (the in-body `</form>` rule removes the form node from
+    /// the stack of open elements without popping its children). All
+    /// position indexes are shifted down above `idx`; entries above
+    /// keep their stamps/seqs/depths.
+    fn remove_entry(&mut self, idx: usize) {
+        if idx >= self.open.len() {
+            return;
+        }
+        let name = self.open[idx].clone();
+        let depth = self.depths[idx];
+        let elem_len = self.elem_lens[idx];
+        Self::uncount_in(&mut self.counts, &mut self.depth_totals, &name, depth);
+        Self::uncount_elem_len(&mut self.elem_len_counts, elem_len);
+        // Shift every recorded position above `idx` down by one and
+        // drop `idx` itself from the lists that held it.
+        let adjust = |list: &mut Vec<usize>| {
+            let at = list.partition_point(|&p| p < idx);
+            if list.get(at) == Some(&idx) {
+                list.remove(at);
+            }
+            let from = list.partition_point(|&p| p <= idx);
+            for p in &mut list[from..] {
+                *p -= 1;
+            }
+        };
+        let mut name_list_empty = false;
+        if let Some(list) = self.positions.get_mut(&name) {
+            let at = list.partition_point(|&p| p < idx);
+            if list.get(at) == Some(&idx) {
+                list.remove(at);
+            }
+            name_list_empty = list.is_empty();
+        }
+        if name_list_empty {
+            self.positions.remove(&name);
+        }
+        for list in self.positions.values_mut() {
+            let from = list.partition_point(|&p| p <= idx);
+            for p in &mut list[from..] {
+                *p -= 1;
+            }
+        }
+        adjust(&mut self.scope_stop_positions);
+        adjust(&mut self.button_scope_positions);
+        adjust(&mut self.list_scope_positions);
+        adjust(&mut self.table_scope_positions);
+        self.open.remove(idx);
+        self.depths.remove(idx);
+        self.stamps.remove(idx);
+        self.elem_lens.remove(idx);
+        self.seqs.remove(idx);
+        // Cached special-blocked verdicts quote (index, stamp) pairs
+        // whose indices just shifted — drop the cache rather than
+        // re-keying every entry.
+        self.special_blocked.clear();
+    }
+
     /// Start index of the contiguous suffix segment at `depth` (the
     /// original `foreign_html_segment_start` semantics): `open.len()`
     /// when the top entry is not at `depth` (empty segment).
@@ -912,7 +970,9 @@ impl ForeignHtmlStack {
         match tag {
             "p" | "button" => self.has_scope_stop_above(idx) || above(&self.button_scope_positions),
             "li" => self.has_scope_stop_above(idx) || above(&self.list_scope_positions),
-            "table" => above(&self.table_scope_positions),
+            // Table scope also bounds `td`/`th` searches (the in-cell
+            // end-tag rule): `html`/`table`/`template` only.
+            "table" | "td" | "th" => above(&self.table_scope_positions),
             _ => self.has_scope_stop_above(idx),
         }
     }
@@ -926,7 +986,7 @@ impl ForeignHtmlStack {
                 self.has_scope_stop_seq_gt(seq) || seq_gt(&self.button_scope_positions)
             }
             "li" => self.has_scope_stop_seq_gt(seq) || seq_gt(&self.list_scope_positions),
-            "table" => seq_gt(&self.table_scope_positions),
+            "table" | "td" | "th" => seq_gt(&self.table_scope_positions),
             _ => self.has_scope_stop_seq_gt(seq),
         }
     }
@@ -1018,6 +1078,35 @@ impl NameIndex {
         self.positions
             .get(name)
             .and_then(|list| list.last().copied())
+    }
+
+    /// Remove exactly the occurrence at `pos` (the `</form>` rule:
+    /// remove the form node only, entries above it stay), shifting
+    /// positions above `pos` down by one in every list.
+    fn remove_at(&mut self, name: &str, pos: usize) {
+        if let Some(count) = self.counts.get_mut(name) {
+            *count -= 1;
+            if *count == 0 {
+                self.counts.remove(name);
+            }
+        }
+        let mut name_list_empty = false;
+        if let Some(list) = self.positions.get_mut(name) {
+            let at = list.partition_point(|&p| p < pos);
+            if list.get(at) == Some(&pos) {
+                list.remove(at);
+            }
+            name_list_empty = list.is_empty();
+        }
+        if name_list_empty {
+            self.positions.remove(name);
+        }
+        for list in self.positions.values_mut() {
+            let from = list.partition_point(|&p| p <= pos);
+            for p in &mut list[from..] {
+                *p -= 1;
+            }
+        }
     }
 
     /// Index of the nearest occurrence of `name` at or after `base`
@@ -1821,7 +1910,10 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                 return false;
             }
             let is_heading = matches!(tag, "h1" | "h2" | "h3" | "h4" | "h5" | "h6");
-            if SPECIFIC.contains(&tag) || is_heading || tag == "dt" {
+            // `td`/`th` join the specific branch via the in-cell rule:
+            // they pop through intervening SPECIAL elements (below)
+            // instead of taking the any-other SPECIAL-blocked walk.
+            if SPECIFIC.contains(&tag) || is_heading || tag == "dt" || matches!(tag, "td" | "th") {
                 let exclude = if matches!(tag, "li" | "dd" | "dt" | "p" | "button") {
                     Some(tag)
                 } else {
@@ -1876,6 +1968,13 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                 };
                 if stack.scope_stop_above_for(tag, pos) {
                     return false;
+                }
+                if tag == "form" {
+                    // In-body `</form>` removes the form node from the
+                    // stack only (children above it stay open) — never
+                    // a pop-through truncation here either.
+                    stack.remove_entry(pos);
+                    return true;
                 }
                 stack.truncate(pos);
                 return true;
@@ -1973,13 +2072,15 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
             "ol", "ul",
         ];
         // Table scope (`html`/`table`/`template` only): bounds a `table`
-        // in-scope search (`td`/`th` above a table do not block `</table>`).
+        // in-scope search (`td`/`th` above a table do not block `</table>`),
+        // and is likewise the scope list for `td`/`th` searches themselves
+        // (the in-cell end-tag rule looks the cell up in table scope).
         const TABLE_SCOPE_STOP_TAGS: [&str; 3] = ["html", "table", "template"];
         fn scope_stop_tags_for(tag: &str) -> &'static [&'static str] {
             match tag {
                 "p" | "button" => &BUTTON_SCOPE_STOP_TAGS,
                 "li" => &LIST_ITEM_SCOPE_STOP_TAGS,
-                "table" => &TABLE_SCOPE_STOP_TAGS,
+                "table" | "td" | "th" => &TABLE_SCOPE_STOP_TAGS,
                 _ => &HTML_SCOPE_STOP_TAGS,
             }
         }
@@ -2064,6 +2165,19 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
         ) {
             foreign_stack_truncate(stack, counts, new_len);
             seqs.truncate(new_len);
+        }
+        // Remove exactly the entry at `pos` (the `</form>` rule), leaving
+        // entries above it — and their seqs — in place.
+        fn html_ancestor_remove(
+            stack: &mut Vec<String>,
+            counts: &mut NameIndex,
+            seqs: &mut Vec<u64>,
+            pos: usize,
+        ) {
+            let name = stack[pos].clone();
+            counts.remove_at(&name, pos);
+            stack.remove(pos);
+            seqs.remove(pos);
         }
         fn html_ancestor_pop_implied(
             stack: &mut Vec<String>,
@@ -2363,7 +2477,9 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
             }
             let is_heading = matches!(tag, "h1" | "h2" | "h3" | "h4" | "h5" | "h6");
             let rpos_fresh = |counts: &NameIndex, name: &str| counts.rposition_from(name, base);
-            if SPECIFIC.contains(&tag) || is_heading || tag == "dt" {
+            // `td`/`th` join via the in-cell rule (table scope, pop
+            // through SPECIAL elements), not the any-other walk below.
+            if SPECIFIC.contains(&tag) || is_heading || tag == "dt" || matches!(tag, "td" | "th") {
                 let scope_blocked = |counts: &NameIndex, pos: usize| {
                     scope_stop_tags_for(tag)
                         .iter()
@@ -2410,6 +2526,12 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                 };
                 if scope_blocked(counts, pos) {
                     return false;
+                }
+                if tag == "form" {
+                    // In-body `</form>` removes the form node only
+                    // (elements above it stay open) — no truncation.
+                    html_ancestor_remove(stack, counts, seqs, pos);
+                    return true;
                 }
                 html_ancestor_truncate(stack, counts, seqs, pos);
                 return true;
@@ -2519,7 +2641,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                 // those blockers entirely.
                 // Foreign scope stops (default list) block every scope
                 // except table scope, whose list has no foreign stops.
-                let integration_above = tag != "table"
+                let integration_above = !matches!(tag, "table" | "td" | "th")
                     && foreign_elem_integration.partition_point(|&p| p < elem_base)
                         < foreign_elem_integration.len();
                 let target_seq = foreign_html_stack.seq_at(idx);
@@ -2545,6 +2667,13 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                     || foreign_html_stack.scope_stop_above_for(tag, idx)
                     || ordinary_stop_above;
                 if !foreign_above && !scope_stopped && !special_blocked {
+                    if tag == "form" {
+                        // `</form>` removes the form node only: foreign
+                        // content (and everything above the form) stays
+                        // open — no pop-through truncation in this branch.
+                        foreign_html_stack.remove_entry(idx);
+                        return true;
+                    }
                     let ancestor_depth = foreign_html_stack.depths[idx];
                     // Cross-stack truncation BY SEQ: entries in either
                     // HTML stack inserted after the target (seq >
@@ -2621,7 +2750,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                     .iter()
                     .any(|name| html_ancestor_counts.rposition_from(name, pos + 1).is_some()));
             if special_blocked
-                || (tag != "table" && !foreign_elem_integration.is_empty())
+                || (!matches!(tag, "table" | "td" | "th") && !foreign_elem_integration.is_empty())
                 || foreign_html_stack.has_scope_stop_seq_gt_for(tag, target_seq)
                 || scope_stop_tags_for(tag)
                     .iter()
@@ -2629,6 +2758,19 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                     .any(|stop_pos| stop_pos > pos)
             {
                 return false;
+            }
+            if tag == "form" {
+                // `</form>` removes the form node only: the foreign
+                // content above it (roots and elements) stays open —
+                // truncating here would wrongly strand the scanner on
+                // an HTML current node for the following marker.
+                html_ancestor_remove(
+                    html_ancestor_stack,
+                    html_ancestor_counts,
+                    html_ancestor_seqs,
+                    pos,
+                );
+                return true;
             }
             html_ancestor_truncate(
                 html_ancestor_stack,
@@ -2992,6 +3134,15 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                     break;
                 }
                 let name_start = i;
+                // Before-attribute-name state: a leading `=` (parse
+                // error) STARTS the attribute name — it becomes the
+                // name's first character instead of an empty name whose
+                // "value" assignment would swallow the next attribute
+                // (`<font = color=…>` keeps `color` parseable). A
+                // following `=` still ends the name and opens the value.
+                if seg.get(i) == Some(&b'=') {
+                    i += 1;
+                }
                 while i < seg.len()
                     && !is_ws(seg[i])
                     && seg[i] != b'='
@@ -3787,12 +3938,30 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                                 &mut foreign_html_stack,
                                             );
                                             if tname == "p" {
-                                                handle_foreign_html_end_tag(
+                                                let matched = handle_foreign_html_end_tag(
                                                     &mut foreign_html_stack,
                                                     foreign_stack.len(),
                                                     &tname,
                                                     &SPECIAL_HTML_TAGS,
                                                 );
+                                                if !matched {
+                                                    // Template twin of the main
+                                                    // scanner: close an ordinary
+                                                    // `p` below the popped roots
+                                                    // (bounded by the template
+                                                    // base) instead of leaving
+                                                    // it as a phantom ancestor.
+                                                    let anc_base = template_html_base
+                                                        .min(html_ancestor_stack.len());
+                                                    handle_ordinary_html_end_tag(
+                                                        &mut html_ancestor_stack,
+                                                        &mut html_ancestor_counts,
+                                                        &mut html_ancestor_seqs,
+                                                        anc_base,
+                                                        &tname,
+                                                        &SPECIAL_HTML_TAGS,
+                                                    );
+                                                }
                                             }
                                         } else {
                                             let matched = handle_foreign_html_end_tag(
@@ -4162,12 +4331,29 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                     &mut foreign_html_stack,
                                 );
                                 if tag_name == "p" {
-                                    handle_foreign_html_end_tag(
+                                    let matched = handle_foreign_html_end_tag(
                                         &mut foreign_html_stack,
                                         foreign_stack.len(),
                                         &tag_name,
                                         &SPECIAL_HTML_TAGS,
                                     );
+                                    if !matched {
+                                        // The open `p` may live in the
+                                        // ORDINARY ancestor stack below
+                                        // the foreign root(s) just popped
+                                        // (`<p><svg><g></p>`): close it
+                                        // there too, or it lingers as a
+                                        // phantom ancestor for every
+                                        // later auto-close/scope search.
+                                        handle_ordinary_html_end_tag(
+                                            &mut html_ancestor_stack,
+                                            &mut html_ancestor_counts,
+                                            &mut html_ancestor_seqs,
+                                            0,
+                                            &tag_name,
+                                            &SPECIAL_HTML_TAGS,
+                                        );
+                                    }
                                 }
                             } else {
                                 let matched = handle_foreign_html_end_tag(
@@ -6016,6 +6202,57 @@ mod tests {
             started.elapsed() < std::time::Duration::from_secs(10),
             "{:?}",
             started.elapsed()
+        );
+    }
+
+    #[test]
+    fn round35_form_remove_only_td_table_scope_and_leading_equals_cases() {
+        let real = fixture(json!([
+            {"publishedfileid":"1234567890","consumer_appid":431960,"title":"Ocean"}
+        ]));
+        let decoy = "<script id=\"valve-ssr-data\">{}</script>";
+        // `</form>` below a foreign root removes the FORM NODE ONLY:
+        // the svg stays open, so the decoy script inside it is inert
+        // foreign content and the real marker after `</svg>` counts.
+        // (Pop-through truncation would strand the decoy on an HTML
+        // current node and it would be taken as the marker.)
+        let form_below_svg = format!("<form><svg><g></form>{decoy}</g></svg>{real}");
+        let page = parse_browse_page(&form_below_svg).expect("form remove-only parses via real");
+        assert_eq!(page.items[0].preview.title, "Ocean");
+        // Segment twin: `</form>` inside a foreignObject segment removes
+        // only the form, leaving the `div` above it open as a SPECIAL
+        // blocker — the later `</span>`/`</foreignObject>`/`</svg>` are
+        // all ignored through it, so the decoy script below the div is
+        // on an HTML current node and IS taken as the marker (whose
+        // `{}` payload then fails extraction).
+        let form_segment = format!(
+            "<svg><foreignObject><span><form><div></form></span></foreignObject>{decoy}</svg>{real}"
+        );
+        assert!(
+            parse_browse_page(&form_segment).is_err(),
+            "segment form removal leaves div blocker, decoy is the marker"
+        );
+        // Ordinary `</form>` (no foreign content): form node removed,
+        // the div above it stays and is then closed by its own end tag.
+        let form_ordinary = format!("<form><div></form></div>{real}");
+        let page = parse_browse_page(&form_ordinary).expect("ordinary form remove-only parses");
+        assert_eq!(page.items[0].preview.title, "Ocean");
+        // `td` searches use TABLE scope: an `object` (a default-scope
+        // stop) inside the cell does not bound the in-cell `</td>`
+        // search, so it pops through object+svg and the real marker
+        // lands on an HTML current node.
+        let td_object = format!("<table><td><object><svg><g></td>{real}");
+        let page = parse_browse_page(&td_object).expect("td table-scope pop-through parses");
+        assert_eq!(page.items[0].preview.title, "Ocean");
+        // Leading `=` in tag_attrs: `<font = color="red">` — the `=` is
+        // an attribute NAME (before-attribute-name state), so `color`
+        // is still parsed and the font breaks out of the svg; the
+        // decoy on the resulting HTML current node is the marker and
+        // its `{}` payload fails extraction.
+        let font_eq = format!("<svg><g><font = color=\"red\"></font>{decoy}</g></svg>{real}");
+        assert!(
+            parse_browse_page(&font_eq).is_err(),
+            "leading-= font breakout makes the decoy the marker"
         );
     }
 

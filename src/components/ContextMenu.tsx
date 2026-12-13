@@ -148,6 +148,18 @@ function insertText(field: Editable, text: string) {
     const descriptor = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(field), 'value')
       ?? Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
     const truncated = truncateToMaxLength(text, null);
+    // Number inputs sanitize invalid float text to '' in the native
+    // setter: writing non-float text would CLEAR the field (and fire the
+    // input event below as a change to empty). Native filtering instead:
+    // write only when the whole text is a valid float (HTML grammar:
+    // optional '-', digits/fraction, optional exponent) — '' stays
+    // allowed for the Cut-clear path — otherwise no-op entirely.
+    try {
+      if (field instanceof HTMLInputElement && field.type === 'number'
+        && truncated !== '' && !/^-?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(truncated)) {
+        return;
+      }
+    } catch { /* type unreadable: fall through to the write */ }
     if (descriptor?.set) descriptor.set.call(field, truncated);
     else field.value = truncated;
   }
@@ -339,7 +351,22 @@ export function contextMenuItems(
         try {
           if (typeof navigator.clipboard?.writeText !== 'function') throw new Error('Clipboard is unavailable');
           await navigator.clipboard.writeText(selected);
-        } catch (err) { toast.error(err, 'Could not copy'); }
+        } catch (err) {
+          // Legacy fallback (field-path parity): older WebViews without
+          // the async clipboard (or a denied writeText) can still copy
+          // the verified selection via execCommand. Re-verify the
+          // selection first — it may have drifted during the await.
+          let copied = false;
+          try {
+            if (buildSelectionSnap) {
+              if (!windowSelectionMatches(buildSelectionSnap)) return;
+            } else if ((window.getSelection()?.toString() ?? '') !== selected) {
+              return;
+            }
+            if (typeof document.execCommand === 'function') copied = document.execCommand('copy') === true;
+          } catch { copied = false; }
+          if (!copied) toast.error(err, 'Could not copy');
+        }
       },
     });
   }
@@ -696,9 +723,31 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
           // double-advanced by this menu.
           const claim = tryBeginPlaybackNext(monitor.monitorId);
           if (claim === null) return;
-          s.playbackNext(monitor.monitorId)
-            .catch((err) => toast.error(err, 'Could not go to the next one'))
-            .finally(() => endPlaybackNext(monitor.monitorId, claim));
+          // 8s failsafe release (other claim holders' parity): a hung
+          // playbackNext invoke must not wedge the shared claim forever
+          // (every surface's Next disabled for the session). Cleared on
+          // settle; token-guarded so a late settle after the failsafe
+          // cannot release a NEWER claim for this monitor.
+          let failsafeReleased = false;
+          const failsafeTimer = window.setTimeout(() => {
+            failsafeReleased = true;
+            endPlaybackNext(monitor.monitorId, claim);
+          }, 8000);
+          let nextResult: Promise<void>;
+          try {
+            nextResult = s.playbackNext(monitor.monitorId);
+          } catch (err) {
+            window.clearTimeout(failsafeTimer);
+            endPlaybackNext(monitor.monitorId, claim);
+            toast.error(err, 'Could not go to the next one');
+            return;
+          }
+          Promise.resolve(nextResult)
+            .catch((err) => { if (!failsafeReleased) toast.error(err, 'Could not go to the next one'); })
+            .finally(() => {
+              window.clearTimeout(failsafeTimer);
+              endPlaybackNext(monitor.monitorId, claim);
+            });
         },
         paused,
         togglePause: () => { s.setPlaybackPaused(!paused).catch((err) => toast.error(err, 'Could not change playback')); },

@@ -305,9 +305,27 @@ impl ModelMaterial {
     pub fn from_pass(pass: &MaterialPassSpec) -> Self {
         let c = &pass.constantshadervalues;
         let get = |keys: &[&str]| {
-            keys.iter()
-                .find_map(|k| c.iter().find(|(n, _)| n.eq_ignore_ascii_case(k)))
-                .and_then(|(_, v)| floats(v))
+            // Deterministic resolution over the HashMap's case-duplicate
+            // names: exact-case match first, then case-insensitive
+            // candidates in sorted name order (never HashMap iteration
+            // order). An unparseable match does not shadow a valid later
+            // candidate — every candidate is scanned, first parseable wins.
+            for k in keys {
+                if let Some(f) = c.get(*k).and_then(floats) {
+                    return Some(f);
+                }
+                let mut candidates: Vec<&String> = c
+                    .keys()
+                    .filter(|n| n.eq_ignore_ascii_case(k) && n.as_str() != *k)
+                    .collect();
+                candidates.sort();
+                for name in candidates {
+                    if let Some(f) = c.get(name.as_str()).and_then(floats) {
+                        return Some(f);
+                    }
+                }
+            }
+            None
         };
         let scalar = |k: &str, d: f32| get(&[k]).and_then(|v| v.first().copied()).unwrap_or(d);
         let vec3 = |k: &str, d: Vec3| {
@@ -1659,5 +1677,27 @@ mod tests {
         assert!(!capture_is_mirrored(&Mat4::from_scale(Vec3::new(
             2.0, 3.0, 1.0
         ))));
+    }
+
+    #[test]
+    fn round35_material_const_lookup_is_deterministic_across_case_duplicates() {
+        // Exact-case match wins over case variants.
+        let m = ModelMaterial::from_pass(&pass(
+            r#"{"shader":"s","constantshadervalues":{"COLOR":"not-a-number","Color":"0.5 0.25 1.0","color":"1 0 0"}}"#,
+        ));
+        assert_eq!(m.color, Vec3::new(1.0, 0.0, 0.0));
+        // Without an exact match, candidates scan in sorted order and
+        // an unparseable one does not shadow a valid later candidate.
+        for _ in 0..8 {
+            let m = ModelMaterial::from_pass(&pass(
+                r#"{"shader":"s","constantshadervalues":{"COLOR":"not-a-number","Color":"0.5 0.25 1.0"}}"#,
+            ));
+            assert_eq!(m.color, Vec3::new(0.5, 0.25, 1.0));
+        }
+        // No parseable candidate: the default stands.
+        let m = ModelMaterial::from_pass(&pass(
+            r#"{"shader":"s","constantshadervalues":{"COLOR":"not-a-number"}}"#,
+        ));
+        assert_eq!(m.color, Vec3::ONE);
     }
 }

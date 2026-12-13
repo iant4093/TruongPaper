@@ -779,8 +779,9 @@ pub fn build_backup(conn: &Connection, settings: Value) -> Result<Backup, String
     // machine exist only in the pending record: union them into the export
     // (like the pending photo favorites above), or a re-export before the
     // download lands would lose them permanently. Live rows/values already
-    // exported win per field; pending entries fill only the gaps (plus
-    // pending monitor sources for monitors with no live exported source).
+    // exported win per field; pending entries fill only the gaps — except
+    // pending monitor sources, which win over the live assignment
+    // whenever an entry exists (see below).
     let pending_customizations = load_pending_wallpaper_customizations(conn)?;
     if !pending_customizations.wallpapers.is_empty()
         || !pending_customizations.monitor_sources.is_empty()
@@ -831,10 +832,16 @@ pub fn build_backup(conn: &Connection, settings: Value) -> Result<Backup, String
             }
         }
         for (monitor_id, pending_source) in &pending_customizations.monitor_sources {
+            // The deferred intended source wins over the live assignment
+            // whenever a pending entry exists: when the live source still
+            // equals the entry's import-time snapshot (`expected_current`)
+            // it is the *old* source the deferred source is meant to
+            // replace, so exporting it would lose the intended source on
+            // re-export (`or_insert` did exactly that: pending only
+            // filled monitors with no live assignment at all).
             backup
                 .monitor_sources
-                .entry(monitor_id.clone())
-                .or_insert_with(|| pending_source.source.clone());
+                .insert(monitor_id.clone(), pending_source.source.clone());
         }
     }
     Ok(backup)
@@ -927,7 +934,7 @@ fn tolerant_entry_map<T: serde::de::DeserializeOwned>(
 /// clamped. `serde_json` rejects the whole document for one such
 /// literal; clamping keeps every other entry parseable (the clamped
 /// entry then flows through the usual per-entry validation/caps).
-fn clamp_overflowing_number_literals(text: &str) -> (String, usize) {
+pub(crate) fn clamp_overflowing_number_literals(text: &str) -> (String, usize) {
     let bytes = text.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut clamped = 0usize;
@@ -964,10 +971,20 @@ fn clamp_overflowing_number_literals(text: &str) -> (String, usize) {
                 i += 1;
             }
             let token = &text[start..i];
-            let overflow = token
-                .parse::<f64>()
-                .map(|v| !v.is_finite())
-                .unwrap_or(false);
+            // Overflow oracle is serde_json's own `Number` parser, not
+            // std's: std parses correctly rounded, so a near-`f64::MAX`
+            // literal (e.g. `17976931348623156225e289`) is finite via
+            // std but rejected by serde_json's significand×10^exp
+            // arithmetic — and it is serde_json that parses the whole
+            // document, so a std-based check left such a literal
+            // unclamped and the entry holding it was dropped whole.
+            // Syntax-invalid tokens are left for the document parse to
+            // reject (the salvage span parser drops those members).
+            let overflow = crate::models::is_json_number_syntax(token)
+                && match serde_json::from_str::<serde_json::Number>(token) {
+                    Ok(number) => !number.as_f64().is_some_and(|v| v.is_finite()),
+                    Err(_) => true,
+                };
             if overflow {
                 clamped += 1;
                 out.extend_from_slice(if token.starts_with('-') {
@@ -1062,7 +1079,7 @@ fn split_object_member(member: &str) -> Option<(&str, &str)> {
 /// bounds the recursion — a >budget-deep subtree is dropped whole
 /// rather than recursed into. Legitimate backup nesting (root →
 /// collection → entry → preset → properties) is far below it.
-fn salvage_json_span(text: &str, depth: usize, dropped: &mut usize) -> Option<Value> {
+pub(crate) fn salvage_json_span(text: &str, depth: usize, dropped: &mut usize) -> Option<Value> {
     let text = text.trim();
     if text.is_empty() {
         return None;
@@ -2019,13 +2036,23 @@ pub fn apply_backup(
     // meanwhile were already consumed at the top of this apply). Saved
     // inside the caller's transaction, so a rolled-back import records no
     // deferrals either.
+    // The merge/trim below also runs when this import staged no
+    // deferrals at all (every deferral refused at the staging caps
+    // above) but the loaded record is already over a cap: gating the
+    // trim backstop on non-empty staging made it unreachable in
+    // exactly that case, leaving an over-cap record stored forever.
+    let loaded_pending = load_pending_wallpaper_customizations(conn)?;
+    let loaded_over_cap = loaded_pending.wallpapers.len() > MAX_PENDING_WALLPAPER_CUSTOMIZATIONS
+        || loaded_pending.monitor_sources.len() > MAX_PENDING_WALLPAPER_CUSTOMIZATIONS
+        || json_blob_len(&loaded_pending) > MAX_PENDING_SETTINGS_BLOB_BYTES;
     if !deferred_favorites.is_empty()
         || !deferred_properties.is_empty()
         || !deferred_adjustments.is_empty()
         || !deferred_presets.is_empty()
         || !deferred_monitor_sources.is_empty()
+        || loaded_over_cap
     {
-        let mut pending = load_pending_wallpaper_customizations(conn)?;
+        let mut pending = loaded_pending;
         // Enforce MAX_PENDING_WALLPAPER_CUSTOMIZATIONS on the merged record:
         // each deferred collection is capped separately above, so their
         // union (plus any loaded record) could exceed the distinct-wallpaper
@@ -3214,6 +3241,67 @@ mod tests {
         assert!(trim_pending_blob_to_cap(&mut pending));
         assert!(pending.wallpapers.is_empty());
         assert!(json_blob_len(&pending) <= MAX_PENDING_SETTINGS_BLOB_BYTES);
+    }
+
+    #[test]
+    fn pending_monitor_source_wins_over_live_on_export() {
+        // Live source still equals the pending entry's import-time
+        // snapshot: exporting the live (old) source would lose the
+        // deferred intended source on re-export.
+        let src = test_db();
+        db::set_monitor_source(&src, "M1", &WallpaperSource::PhotoApi).unwrap();
+        let mut pending = PendingWallpaperCustomizations::default();
+        pending.monitor_sources.insert(
+            "M1".into(),
+            PendingMonitorSource {
+                source: WallpaperSource::Workshop {
+                    wallpaper_id: "workshop:100002".into(),
+                },
+                expected_current: Some(WallpaperSource::PhotoApi),
+            },
+        );
+        save_pending_wallpaper_customizations(&src, &pending).unwrap();
+        let backup = build_backup(&src, json!({})).unwrap();
+        assert_eq!(
+            backup.monitor_sources.get("M1"),
+            Some(&WallpaperSource::Workshop {
+                wallpaper_id: "workshop:100002".into()
+            })
+        );
+    }
+
+    #[test]
+    fn near_max_literal_is_clamped_by_the_serde_number_oracle() {
+        // std's f64 parser accepts this literal as finite; serde_json
+        // rejects it. The clamp oracle must follow serde_json.
+        let (clamped, count) =
+            clamp_overflowing_number_literals(r#"{"x":17976931348623156225e289}"#);
+        assert_eq!(count, 1);
+        assert!(serde_json::from_str::<Value>(&clamped).is_ok(), "{clamped}");
+    }
+
+    #[test]
+    fn over_cap_loaded_pending_record_trims_even_with_no_staged_deferrals() {
+        let dst = test_db();
+        let mut pending = PendingWallpaperCustomizations::default();
+        for n in 0..(MAX_PENDING_WALLPAPER_CUSTOMIZATIONS + 5) {
+            pending
+                .wallpapers
+                .insert(format!("workshop:{n}"), Default::default());
+        }
+        save_pending_wallpaper_customizations(&dst, &pending).unwrap();
+        // An import staging no deferrals at all must still run the
+        // trim backstop on the loaded over-cap record.
+        let b = parse_backup(r#"{"format":"truongpaper-backup","version":1}"#).unwrap();
+        apply_backup(&dst, &b).unwrap();
+        let stored: PendingWallpaperCustomizations =
+            truongpaper_core::get_setting(&dst, SETTING_PENDING_WALLPAPER_CUSTOMIZATIONS)
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            stored.wallpapers.len(),
+            MAX_PENDING_WALLPAPER_CUSTOMIZATIONS
+        );
     }
 
     #[test]

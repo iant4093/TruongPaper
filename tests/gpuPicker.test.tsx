@@ -13,6 +13,7 @@ import { GpuPicker, SettingsView } from '../src/components/views/SettingsView';
 import { useAppStore } from '../src/store/useAppStore';
 import { Dropdown } from '../src/components/Dropdown';
 import { popEscapeLayer, pushEscapeLayer } from '../src/lib/escapeStack';
+import { setSettingsBusy } from '../src/components/settingsBusy';
 
 afterEach(() => { cleanup(); invokeMock.mockReset(); vi.useRealTimers(); });
 
@@ -27,6 +28,51 @@ describe('GpuPicker', () => {
     await act(async () => { render(<GpuPicker value="auto" onChange={vi.fn()} />); });
     expect(screen.getByRole('combobox', { name: 'Graphics card' }).textContent).toContain('NVIDIA GeForce RTX 4080 (dedicated, recommended)');
     expect(screen.getByRole('status').textContent).toBe('In use: NVIDIA GeForce RTX 4080');
+  });
+
+  it('round-35: in-use != recommended fixtures — the auto mapping follows RECOMMENDED, the status line follows IN-USE (both directions)', async () => {
+    // The shared twoGpus fixture conflates the flags (NVIDIA is both), so
+    // an implementation keying either surface off the wrong flag passed.
+    // Leg 1: integrated RECOMMENDED but not in use; dedicated IN USE but
+    // not recommended. 'auto' must land on the recommended integrated,
+    // only IT carries the ', recommended' label suffix, and the status
+    // line names the dedicated in-use GPU.
+    const onChange = vi.fn();
+    invokeMock.mockResolvedValue([
+      { name: 'Integrated Recommended', kind: 'integrated', inUse: false, recommended: true },
+      { name: 'Dedicated In Use', kind: 'dedicated', inUse: true, recommended: false },
+    ]);
+    await act(async () => { render(<GpuPicker value="auto" onChange={onChange} />); });
+    const combo = screen.getByRole('combobox', { name: 'Graphics card' });
+    expect(combo.textContent).toContain('Integrated Recommended (integrated, recommended)');
+    expect(combo.textContent).not.toContain('Dedicated In Use');
+    expect(screen.getByRole('status').textContent).toBe('In use: Dedicated In Use');
+    await act(async () => { fireEvent.click(combo); });
+    expect(screen.getAllByRole('option').map((o) => o.textContent)).toEqual([
+      'Integrated Recommended (integrated, recommended)',
+      'Dedicated In Use (dedicated)', // in-use carries NO recommended suffix
+    ]);
+    // Picking the in-use (non-recommended) GPU emits its adapter key, not auto.
+    await act(async () => { fireEvent.click(screen.getByRole('option', { name: 'Dedicated In Use (dedicated)' })); });
+    expect(onChange).toHaveBeenCalledWith('adapter:Dedicated In Use');
+    cleanup();
+    // Leg 2 (reverse split): recommended+in-use on the DEDICATED entry,
+    // plain integrated neither. Auto maps by the recommended FLAG — the
+    // integrated entry must not steal 'auto' via the kind fallback, and
+    // only the recommended entry carries the suffix.
+    invokeMock.mockResolvedValue([
+      { name: 'Plain Integrated', kind: 'integrated', inUse: false, recommended: false },
+      { name: 'Recommended Dedicated', kind: 'dedicated', inUse: true, recommended: true },
+    ]);
+    await act(async () => { render(<GpuPicker value="auto" onChange={onChange} />); });
+    const combo2 = screen.getByRole('combobox', { name: 'Graphics card' });
+    expect(combo2.textContent).toContain('Recommended Dedicated (dedicated, recommended)');
+    expect(screen.getByRole('status').textContent).toBe('In use: Recommended Dedicated');
+    await act(async () => { fireEvent.click(combo2); });
+    expect(screen.getAllByRole('option').map((o) => o.textContent)).toEqual([
+      'Plain Integrated (integrated)',
+      'Recommended Dedicated (dedicated, recommended)',
+    ]);
   });
 
   it('lists each GPU once', async () => {
@@ -1406,6 +1452,38 @@ describe('GpuPicker', () => {
     expect(combo.getAttribute('aria-expanded')).toBe('false');
   });
 
+  it('round-35: settle-refocus — a GPU save disabling then re-enabling the picker hands focus BACK to the trigger (not stranded on <body>)', async () => {
+    invokeMock.mockResolvedValue(twoGpus);
+    const onChange = vi.fn();
+    const { rerender } = render(<GpuPicker value="auto" onChange={onChange} />);
+    const combo = screen.getByRole('combobox', { name: 'Graphics card' }) as HTMLButtonElement;
+    await act(async () => { combo.focus(); });
+    expect(document.activeElement).toBe(combo);
+    // The save disables the trigger. jsdom KEEPS focus on the now-disabled
+    // button (asserted precondition), so replay the real-browser drop
+    // exactly as localImport does: temporarily un-disable, blur (no
+    // focusin — a body.focus() would trip the away-tracker and cancel the
+    // very recovery under test), then restore the disabled attribute.
+    await act(async () => { rerender(<GpuPicker value="auto" onChange={onChange} disabled />); });
+    expect(combo.disabled).toBe(true);
+    expect(document.activeElement).toBe(combo);
+    document.body.tabIndex = -1;
+    try {
+      await act(async () => {
+        combo.removeAttribute('disabled');
+        combo.blur();
+        combo.setAttribute('disabled', '');
+      });
+      expect(document.activeElement).toBe(document.body);
+    } finally {
+      document.body.removeAttribute('tabindex');
+    }
+    // Re-enable on settle: the recorded trigger focus is handed back.
+    await act(async () => { rerender(<GpuPicker value="auto" onChange={onChange} disabled={false} />); });
+    await waitFor(() => expect(document.activeElement).toBe(combo));
+    expect(document.activeElement).not.toBe(document.body);
+  });
+
   it('Escape closes the dropdown at window capture before a document-capture competitor sees it', async () => {
     invokeMock.mockResolvedValue(twoGpus);
     const onChange = vi.fn();
@@ -1786,6 +1864,22 @@ describe('GpuPicker', () => {
       );
       expect(backendSettings.renderGpu).toBe('adapter:AMD Radeon(TM) Graphics');
       expect(screen.getByRole('combobox', { name: 'Graphics card' }).textContent).toContain('AMD Radeon(TM) Graphics');
+      // Round-35 HOST-disabled leg: during a backup import the SettingsView
+      // host gates the picker via controlsDisabled (backupBusy) — the
+      // combo is disabled, opens nothing, and writes nothing to settings.
+      const updatesBeforeBusy = invokeMock.mock.calls.filter(([cmd]) => cmd === 'settings_update').length;
+      try {
+        await act(async () => { setSettingsBusy({ backupAction: 'import' }); });
+        const busyCombo = screen.getByRole('combobox', { name: 'Graphics card' }) as HTMLButtonElement;
+        expect(busyCombo.disabled).toBe(true);
+        await act(async () => { fireEvent.click(busyCombo); });
+        expect(screen.queryByRole('listbox')).toBeNull();
+        expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'settings_update')).toHaveLength(updatesBeforeBusy);
+        expect(backendSettings.renderGpu).toBe('adapter:AMD Radeon(TM) Graphics');
+      } finally {
+        await act(async () => { setSettingsBusy({ backupAction: null }); });
+      }
+      expect((screen.getByRole('combobox', { name: 'Graphics card' }) as HTMLButtonElement).disabled).toBe(false);
     } finally {
       useAppStore.setState(initial, true);
     }

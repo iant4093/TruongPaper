@@ -339,15 +339,49 @@ fn should_prevent_exit_for_startup_failure(startup_failure_pending: bool) -> boo
 /// process driven by the dialog's own callback, not a fixed timer from queueing:
 /// the grace clock starts only when the show callback fires (see below), bounded
 /// before that by a presentation cap, and exits(1) when the grace runs out.
-fn startup_fail(app: &tauri::App, what: &str, err: impl std::fmt::Display) {
-    startup_fail_with_handle(app.handle().clone(), what, err);
+/// Which class a startup failure belongs to, for the advice sentence the
+/// startup-failure dialog appends: storage failures get the free-space /
+/// permissions advice, while an HTTP-client (TLS) init failure must not tell
+/// the user to free disk space, and other failures get a generic retry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StartupFailKind {
+    /// Finding/creating the data folder, or opening its database.
+    Storage,
+    /// Building the HTTP client (TLS backend init).
+    ClientInit,
+    /// Anything else (e.g. building the Tauri application).
+    Other,
+}
+
+/// The advice sentence for a [`StartupFailKind`]. Pure; unit tested.
+fn startup_fail_advice(kind: StartupFailKind) -> &'static str {
+    match kind {
+        StartupFailKind::Storage => {
+            "Please free up space / check permissions for its data folder, then try again."
+        }
+        StartupFailKind::ClientInit => {
+            "Please check your network and TLS settings (certificates, proxy, or security software), then try again."
+        }
+        StartupFailKind::Other => {
+            "Please try again; if it keeps happening, reinstall TruongPaper."
+        }
+    }
+}
+
+fn startup_fail(app: &tauri::App, what: &str, kind: StartupFailKind, err: impl std::fmt::Display) {
+    startup_fail_with_handle(app.handle().clone(), what, kind, err);
 }
 
 /// [`startup_fail`] from an [`tauri::AppHandle`] directly: the `Builder::build`
 /// failure path in [`run`] has no `App` (build returned `Err`), so it routes
 /// through this same dialog path with the handle stashed during setup (see
 /// [`STARTUP_APP_HANDLE`]) before exiting.
-fn startup_fail_with_handle(handle: tauri::AppHandle, what: &str, err: impl std::fmt::Display) {
+fn startup_fail_with_handle(
+    handle: tauri::AppHandle,
+    what: &str,
+    kind: StartupFailKind,
+    err: impl std::fmt::Display,
+) {
     tracing::error!("startup failed while {what}: {err}");
     eprintln!("TruongPaper could not start ({what}): {err}");
     // Latched before the dialog thread spawns (and before setup returns
@@ -374,6 +408,16 @@ fn startup_fail_with_handle(handle: tauri::AppHandle, what: &str, err: impl std:
             // guard below). The callback is now the only sender and the
             // grace clock starts at it, unconditionally.
             let (presented_tx, presented_rx) = std::sync::mpsc::channel::<()>();
+            // Keep a sender clone alive in this thread for the whole grace
+            // loop below: the closure owns the original and drops it right
+            // after sending, so without this clone the channel reads
+            // `Disconnected` on the very next `recv_timeout` after the
+            // dismissal signal and the loop breaks instantly — the grace
+            // never elapses (the process exits the moment the dialog is
+            // dismissed instead of `STARTUP_DIALOG_GRACE` later). With the
+            // clone held, the post-signal receives time out until the grace
+            // deadline (or the presentation cap) governs the exit.
+            let _presented_tx_live = presented_tx.clone();
             let queued_at = std::time::Instant::now();
             {
                 use tauri_plugin_dialog::DialogExt;
@@ -383,7 +427,8 @@ fn startup_fail_with_handle(handle: tauri::AppHandle, what: &str, err: impl std:
                 handle
                     .dialog()
                     .message(format!(
-                        "TruongPaper could not start because it could not {what}:\n\n{err}\n\nPlease free up space / check permissions for its data folder, then try again."
+                        "TruongPaper could not start because it could not {what}:\n\n{err}\n\n{}",
+                        startup_fail_advice(kind)
                     ))
                     .title("TruongPaper")
                     .show(move |_| {
@@ -412,9 +457,7 @@ fn startup_fail_with_handle(handle: tauri::AppHandle, what: &str, err: impl std:
                 if grace_deadline.is_some_and(|deadline| now >= deadline) {
                     break;
                 }
-                if grace_deadline.is_none()
-                    && now >= queued_at + STARTUP_DIALOG_PRESENTATION_CAP
-                {
+                if grace_deadline.is_none() && now >= queued_at + STARTUP_DIALOG_PRESENTATION_CAP {
                     break;
                 }
                 match presented_rx.recv_timeout(std::time::Duration::from_millis(50)) {
@@ -459,18 +502,18 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let (app_data_dir, moved_from) = match data_dir(app) {
         Ok(dirs) => dirs,
         Err(err) => {
-            startup_fail(app, "find its data folder", err);
+            startup_fail(app, "find its data folder", StartupFailKind::Storage, err);
             return Ok(());
         }
     };
     if let Err(err) = std::fs::create_dir_all(&app_data_dir) {
-        startup_fail(app, "create its data folder", err);
+        startup_fail(app, "create its data folder", StartupFailKind::Storage, err);
         return Ok(());
     }
     let conn = match truongpaper_core::open_and_initialize_db(&app_data_dir.join(DB_FILE_NAME)) {
         Ok(conn) => conn,
         Err(err) => {
-            startup_fail(app, "open its database", err);
+            startup_fail(app, "open its database", StartupFailKind::Storage, err);
             return Ok(());
         }
     };
@@ -522,7 +565,12 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let http = match http {
         Ok(client) => client,
         Err(err) => {
-            startup_fail(app, "build its HTTP client", err);
+            startup_fail(
+                app,
+                "build its HTTP client",
+                StartupFailKind::ClientInit,
+                err,
+            );
             return Ok(());
         }
     };
@@ -904,7 +952,12 @@ pub fn run() {
             // so with no stashed handle no dialog can be presented —
             // log, print for console builds, and exit(1) directly.
             if let Some(handle) = STARTUP_APP_HANDLE.get().cloned() {
-                startup_fail_with_handle(handle, "build its application", err);
+                startup_fail_with_handle(
+                    handle,
+                    "build its application",
+                    StartupFailKind::Other,
+                    err,
+                );
                 // The dialog thread owns the exit (grace/cap above);
                 // park this thread until it exits the process rather
                 // than returning from `run` half-initialized.
@@ -1016,7 +1069,7 @@ mod tests {
         // dialog thread itself only runs inside a GUI process).
         let src = include_str!("lib.rs");
         assert!(
-            src.contains("startup_fail_with_handle(handle, \"build its application\", err)"),
+            src.contains("\"build its application\""),
             "build failure must route through the startup-fail dialog path"
         );
         // Assembled at runtime so this test's own source does not trip them.
@@ -1030,6 +1083,22 @@ mod tests {
             !src.contains(first_signal_guard),
             "the presented signal sets the grace deadline unconditionally"
         );
+    }
+
+    #[test]
+    fn startup_fail_advice_matches_the_failure_class() {
+        // Storage failures keep the free-space/permissions advice...
+        assert!(
+            super::startup_fail_advice(super::StartupFailKind::Storage).contains("free up space")
+        );
+        // ...an HTTP-client/TLS init failure must not blame the data folder...
+        let client_advice = super::startup_fail_advice(super::StartupFailKind::ClientInit);
+        assert!(client_advice.contains("TLS"), "{client_advice}");
+        assert!(!client_advice.contains("free up space"), "{client_advice}");
+        // ...and other failures get the generic retry/reinstall advice.
+        let other_advice = super::startup_fail_advice(super::StartupFailKind::Other);
+        assert!(!other_advice.contains("free up space"), "{other_advice}");
+        assert!(other_advice.contains("try again"), "{other_advice}");
     }
 
     #[test]

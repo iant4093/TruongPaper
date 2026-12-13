@@ -505,18 +505,53 @@ mod tests {
         // only after the settings lock released above, unlike the sibling
         // effects that recheck the latch under the lock. Its call site must
         // therefore recheck `updater_shutdown()` at the entry itself.
+        // Exact-line pins (not substring finds): a comment or a differently
+        // gated look-alike line must not satisfy this pin.
         let src = include_str!("settings.rs");
         let prod = src.split("#[cfg(test)]").next().unwrap();
-        let gate = prod
-            .find("if overlay_applied && !updater_shutdown()")
+        let lines: Vec<&str> = prod.lines().collect();
+        let gate = lines
+            .iter()
+            .position(|l| l.trim() == "if overlay_applied && !updater_shutdown() {")
             .expect("caption refresh gated on the updater latch after lock release");
-        let refresh = prod[gate..]
-            .find("crate::commands::photo::refresh_photo_captions(&app)")
+        let refresh = lines[gate..]
+            .iter()
+            .position(|l| l.trim() == "crate::commands::photo::refresh_photo_captions(&app);")
             .expect("the gated call is the caption refresh");
-        let gated_block = &prod[gate..gate + refresh];
+        let gated_block = &lines[gate..gate + refresh];
         assert!(
-            !gated_block.contains("\n    }\n"),
+            !gated_block.contains(&"    }"),
             "the refresh call sits inside the gated block, before its close"
+        );
+    }
+
+    #[test]
+    fn launch_at_login_writes_are_gated_on_updater_shutdown() {
+        // Both the forward OS login-item write and its rollback restore
+        // must be skipped while the updater install window is open (the
+        // persisted setting reconciles at the next launch's startup sync).
+        // Exact-line pins, like the caption pin above.
+        let src = include_str!("settings.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap();
+        let lines: Vec<&str> = prod.lines().collect();
+        let gate = lines
+            .iter()
+            .position(|l| {
+                l.trim()
+                    == "if launch_changed && !crate::commands::updater::updater_shutdown_requested() {"
+            })
+            .expect("forward launch-at-login write gated on the updater latch");
+        let window = &lines[gate..(gate + 40).min(lines.len())];
+        assert!(
+            window.iter().any(|l| l.trim()
+                == "if let Err(err) = apply_launch_at_login(&app, after.launch_at_login) {"),
+            "the gated line guards the forward apply_launch_at_login call"
+        );
+        assert!(
+            window.iter().any(|l| {
+                l.trim() == "if !crate::commands::updater::updater_shutdown_requested() {"
+            }),
+            "the rollback OS restore is likewise gated on the updater latch"
         );
     }
 

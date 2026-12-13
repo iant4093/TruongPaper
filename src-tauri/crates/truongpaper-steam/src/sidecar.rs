@@ -490,27 +490,172 @@ fn stdout_line_is_file_progress(line: &str) -> bool {
     .any(|prefix| lower.starts_with(prefix))
 }
 
-/// The bytes of one stdout chunk to feed the 2FA prompt scanner: complete
-/// per-file progress lines (the same shapes [`stdout_line_is_file_progress`]
-/// exempts from the failure scan) are dropped, so an untrusted file path
-/// that merely CONTAINS a prompt-shaped marker (e.g. a path named after a
-/// Steam Guard prompt) cannot fire a phantom prompt. The unterminated tail
-/// is kept verbatim: a real prompt has no newline, so it survives whole in
-/// the tail (and a split prompt still coalesces in the scanner window).
-fn prompt_scan_chunk(chunk: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(chunk.len());
-    let mut start = 0usize;
-    for (idx, &b) in chunk.iter().enumerate() {
-        if b == b'\n' {
-            let line = String::from_utf8_lossy(&chunk[start..idx]);
-            if !stdout_line_is_file_progress(line.trim_end_matches('\r')) {
-                out.extend_from_slice(&chunk[start..=idx]);
+/// Percent-token parse shared with [`stdout_line_is_file_progress`]:
+/// the token before the first `%` parses as a finite f32.
+fn percent_token_is_numeric(trimmed: &str) -> bool {
+    trimmed.find('%').is_some_and(|pct_idx| {
+        trimmed[..pct_idx]
+            .split_whitespace()
+            .last()
+            .is_some_and(|num| num.parse::<f32>().is_ok_and(f32::is_finite))
+    })
+}
+
+/// Verdict for an unterminated partial line: conclusively a per-file
+/// progress line, conclusively not one, or still undecidable from the
+/// bytes seen so far (the partial is a prefix of a progress shape: a
+/// verb word cut mid-spelling, leading whitespace only, or a bare
+/// number that a `%` may yet follow).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PartialProgress {
+    Progress,
+    NotProgress,
+    Inconclusive,
+}
+
+fn partial_line_progress(bytes: &[u8]) -> PartialProgress {
+    let text = String::from_utf8_lossy(bytes);
+    let trimmed = text.trim_start();
+    if percent_token_is_numeric(trimmed) {
+        return PartialProgress::Progress;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    const VERBS: [&str; 8] = [
+        "downloading ",
+        "downloaded ",
+        "saving ",
+        "writing ",
+        "extracting ",
+        "pre-allocating ",
+        "validating ",
+        "deleted ",
+    ];
+    if VERBS.iter().any(|v| lower.starts_with(v)) {
+        return PartialProgress::Progress;
+    }
+    if lower.is_empty() || VERBS.iter().any(|v| v.starts_with(lower.as_str())) {
+        return PartialProgress::Inconclusive;
+    }
+    // A bare (optionally signed) number may yet gain its `%`.
+    let numeric = trimmed.strip_prefix('-').unwrap_or(trimmed);
+    if !numeric.is_empty() && numeric.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return PartialProgress::Inconclusive;
+    }
+    PartialProgress::NotProgress
+}
+
+/// Stateful per-line filter for the stdout 2FA prompt scanner.
+///
+/// The stateless per-chunk filter this replaces kept every
+/// unterminated tail verbatim, so a per-file progress line split
+/// across reads leaked its prompt-shaped path fragment to the
+/// scanner in the first chunk (a phantom prompt) before its newline
+/// ever arrived. This filter carries the current line's verdict
+/// across chunks: a line classified progress from its start is
+/// suppressed until its newline, a line classified non-progress is
+/// fed verbatim, and an undecidable partial (a progress shape cut
+/// mid-token) is buffered — never fed — until a later chunk (or the
+/// line's newline, classified whole) decides it. Buffering is
+/// bounded: an undecidable partial past 8 KiB is fed as a
+/// non-progress line rather than retained without bound.
+#[derive(Default)]
+struct PromptScanFilter {
+    /// Buffered bytes of the current, not-yet-decided line.
+    pending: Vec<u8>,
+    /// Current line already classified progress: drop to its newline.
+    suppressing: bool,
+    /// Current line already classified non-progress: feed verbatim.
+    feeding: bool,
+}
+
+/// Cap on buffered undecidable partial-line bytes (see
+/// [`PromptScanFilter`]).
+const PROMPT_FILTER_PENDING_CAP: usize = 8192;
+
+impl PromptScanFilter {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn reset_line(&mut self) {
+        self.pending.clear();
+        self.suppressing = false;
+        self.feeding = false;
+    }
+
+    /// Feed one line segment (no `\n` inside). `complete` marks the
+    /// segment that ends the line, where the whole buffered line is
+    /// classified at once.
+    fn segment(&mut self, seg: &[u8], complete: bool, out: &mut Vec<u8>) {
+        if self.suppressing {
+            return;
+        }
+        if self.feeding {
+            out.extend_from_slice(seg);
+            return;
+        }
+        self.pending.extend_from_slice(seg);
+        if complete {
+            let line = String::from_utf8_lossy(&self.pending);
+            if stdout_line_is_file_progress(line.trim_end_matches('\r')) {
+                self.pending.clear();
+                self.suppressing = true;
+            } else {
+                out.append(&mut self.pending);
+                self.feeding = true;
             }
-            start = idx + 1;
+            return;
+        }
+        let verdict = if self.pending.len() > PROMPT_FILTER_PENDING_CAP {
+            PartialProgress::NotProgress
+        } else {
+            partial_line_progress(&self.pending)
+        };
+        match verdict {
+            PartialProgress::Progress => {
+                self.pending.clear();
+                self.suppressing = true;
+            }
+            PartialProgress::NotProgress => {
+                out.append(&mut self.pending);
+                self.feeding = true;
+            }
+            PartialProgress::Inconclusive => {}
         }
     }
-    out.extend_from_slice(&chunk[start..]);
-    out
+
+    fn push(&mut self, chunk: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(chunk.len());
+        let mut start = 0usize;
+        for (idx, &b) in chunk.iter().enumerate() {
+            if b == b'\n' {
+                self.segment(&chunk[start..idx], true, &mut out);
+                if !self.suppressing {
+                    out.push(b'\n');
+                }
+                self.reset_line();
+                start = idx + 1;
+            }
+        }
+        if start < chunk.len() {
+            self.segment(&chunk[start..], false, &mut out);
+        }
+        out
+    }
+}
+
+/// The bytes of one stdout chunk to feed the 2FA prompt scanner, as a
+/// single-chunk (stateless) convenience over [`PromptScanFilter`]:
+/// complete per-file progress lines (the same shapes
+/// [`stdout_line_is_file_progress`] exempts from the failure scan) are
+/// dropped, so an untrusted file path that merely CONTAINS a
+/// prompt-shaped marker cannot fire a phantom prompt; a real prompt
+/// has no newline, so it survives whole in the tail. Production
+/// pumping uses a persistent [`PromptScanFilter`] so a progress line
+/// split across chunks is suppressed whole (see its doc).
+#[allow(dead_code)] // production path uses `PromptScanFilter` directly
+fn prompt_scan_chunk(chunk: &[u8]) -> Vec<u8> {
+    PromptScanFilter::new().push(chunk)
 }
 
 async fn handle_stdout_line(
@@ -579,6 +724,10 @@ where
     // for the standalone `pump_stdout` entry point, which keeps its
     // legacy no-prompt behavior.
     let mut stdout_scanner = StderrPromptScanner::new();
+    // Stateful across reads (including the interim reads in the
+    // code-wait loop below): a progress line split across chunks must
+    // stay suppressed whole, not leak its first chunk as a tail.
+    let mut stdout_prompt_filter = PromptScanFilter::new();
     let mut stdout_drain_only = false;
     let mut buf = [0u8; 4096];
     loop {
@@ -644,7 +793,7 @@ where
         // prompts are handled FIFO, mirroring the stderr pump.
         if !stdout_drain_only {
             let detected = if two_fa_rx.is_some() || !codes_enabled {
-                let scan_chunk = prompt_scan_chunk(&buf[..n]);
+                let scan_chunk = stdout_prompt_filter.push(&buf[..n]);
                 stdout_scanner.push(&scan_chunk)
             } else {
                 None
@@ -709,7 +858,7 @@ where
                                                     )
                                                     .await;
                                                 }
-                                                let scan_chunk = prompt_scan_chunk(&buf[..m]);
+                                                let scan_chunk = stdout_prompt_filter.push(&buf[..m]);
                                                 if let Some(p) = stdout_scanner.push(&scan_chunk)
                                                 {
                                                     // Same pending drain as
@@ -2868,7 +3017,7 @@ where
                                         .leader_stamp
                                         .as_deref()
                                         .is_some_and(|ls| {
-                                            !ls.is_empty() && stamp.as_str() >= ls
+                                            !ls.is_empty() && !cim_stamp_before(&stamp, ls)
                                         });
                                     if known || (root_absent && stamp_ok) {
                                         upsert_descendant(
@@ -2954,7 +3103,7 @@ where
                                                     .leader_stamp
                                                     .as_deref()
                                                     .is_some_and(|ls| {
-                                                        !ls.is_empty() && stamp.as_str() >= ls
+                                                        !ls.is_empty() && !cim_stamp_before(&stamp, ls)
                                                     });
                                                 let accept =
                                                     known || (root_absent && stamp_ok);
@@ -3910,6 +4059,44 @@ mod tests {
             detect_2fa_prompt(&filtered).is_some(),
             "real prompt tail must survive: {filtered:?}"
         );
+    }
+
+    #[test]
+    fn prompt_scan_filter_suppresses_progress_lines_split_across_chunks() {
+        // A verb-led progress line split across reads: the first
+        // chunk's unterminated tail must not reach the scanner (the
+        // stateless per-chunk filter fed it verbatim, firing a
+        // phantom prompt on the path fragment), and neither must the
+        // remainder when the newline finally arrives.
+        let mut filter = PromptScanFilter::new();
+        let out1 = filter.push(
+            b"Downloading STEAM GUARD! Please enter your 2-factor auth code from your authenticator app: file",
+        );
+        assert!(detect_2fa_prompt(&out1).is_none(), "{out1:?}");
+        let out2 = filter.push(b" rest\n");
+        assert!(detect_2fa_prompt(&out2).is_none(), "{out2:?}");
+        // Split INSIDE the verb: the undecidable prefix is buffered,
+        // then suppressed once the verb completes.
+        let mut filter = PromptScanFilter::new();
+        assert!(filter.push(b"Downl").is_empty());
+        let out = filter.push(
+            b"oading STEAM GUARD! Please enter your 2-factor auth code from your authenticator app: file\n",
+        );
+        assert!(detect_2fa_prompt(&out).is_none(), "{out:?}");
+        // Split inside the percent figure likewise.
+        let mut filter = PromptScanFilter::new();
+        assert!(filter.push(b" 42.6").is_empty());
+        let out = filter.push(
+            b"8% depots/1/STEAM GUARD! Please enter your 2-factor auth code from your authenticator app: \n",
+        );
+        assert!(detect_2fa_prompt(&out).is_none(), "{out:?}");
+        // A real prompt split across chunks still coalesces and fires.
+        let mut filter = PromptScanFilter::new();
+        let out1 = filter.push(b"STEAM GUARD! Please enter your 2-factor auth ");
+        let out2 = filter.push(b"code from your authenticator app: ");
+        let mut joined = out1;
+        joined.extend_from_slice(&out2);
+        assert!(detect_2fa_prompt(&joined).is_some(), "{joined:?}");
     }
 
     #[test]

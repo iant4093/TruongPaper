@@ -1893,22 +1893,20 @@ async fn rotate_photo_targets(
     // disconnected when it is simply absent from the post-decode live
     // list too. Capturing it here instead would miss a disconnect
     // that landed during the caller's routed-lock wait.
-    let (_, mut base_filter, max_cache_bytes, mut displayed_ids) =
+    let (_, _entry_filter, _entry_max_cache_bytes, mut displayed_ids) =
         match state.load_active_filter(None) {
             Ok(loaded) => loaded,
             Err(err) => return (Err(err), Vec::new()),
         };
-    base_filter.image_width = Some(photo_width_for_displays(app, state));
     let host = app.try_state::<AppState>().map(|s| Arc::clone(&s.host));
     // Every display draws its own photo; "span" is a presentation mode handled by the renderer
     // (the source display's runtime is stretched), so there is no clone branch here.
-    let skip_mismatched: bool = {
-        let conn = state.db.lock();
-        match get_setting(&conn, SETTING_SKIP_MISMATCHED_ORIENTATION).map_err(e) {
-            Ok(setting) => setting.unwrap_or(true),
-            Err(err) => return (Err(err), Vec::new()),
-        }
-    };
+    // Filter/limit/skip-mismatched are (re)loaded per group at the top of
+    // the loop below (before any use), so the entry-time values are not
+    // carried across groups.
+    let mut base_filter: PhotoFilter;
+    let mut max_cache_bytes: u64;
+    let mut skip_mismatched: bool;
     let mut last_applied_item: Option<PhotoItem> = None;
     let mut applied_monitors: Vec<String> = Vec::new();
     let mut refill_needed = false;
@@ -1979,6 +1977,44 @@ async fn rotate_photo_targets(
         let _photo_guard = PhotoApplyGuard::new();
         if let Some(host) = host.as_ref() {
             host.wake();
+        }
+        // Reload filter/limit/skip-mismatched/displayed set per group:
+        // earlier groups' refill/decode awaits can span a settings edit,
+        // and carrying the entry-time snapshot across every group would
+        // refill/pick/evict later monitors with a stale filter and limit
+        // (the in-loop reload below only re-read at pick time, after the
+        // refill had already downloaded for the stale filter).
+        match state.load_active_filter(None) {
+            Ok((_, fresh_filter, fresh_max_cache_bytes, fresh_displayed)) => {
+                base_filter = fresh_filter;
+                base_filter.image_width = Some(photo_width_for_displays(app, state));
+                max_cache_bytes = fresh_max_cache_bytes;
+                for id in fresh_displayed {
+                    if !displayed_ids.contains(&id) {
+                        displayed_ids.push(id);
+                    }
+                }
+                let conn = state.db.lock();
+                match get_setting(&conn, SETTING_SKIP_MISMATCHED_ORIENTATION).map_err(e) {
+                    Ok(setting) => skip_mismatched = setting.unwrap_or(true),
+                    Err(err) => {
+                        tracing::warn!(
+                            "photo rotation for {mid} failed to reload skip-mismatched: {err}"
+                        );
+                        if first_recording_error.is_none() {
+                            first_recording_error = Some(err);
+                        }
+                        continue;
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::warn!("photo rotation for {mid} failed to reload its filter: {err}");
+                if first_recording_error.is_none() {
+                    first_recording_error = Some(err);
+                }
+                continue;
+            }
         }
         base_filter.required_orientation =
             skip_mismatched.then(|| display_orientation(*is_portrait).as_str().into());
@@ -2633,6 +2669,28 @@ pub(crate) async fn trigger_refill(
                 .map_err(e)?;
             first = false;
         }
+        // Flip-off during the FINAL (portrait) pass: the loop above already
+        // ended, so no iteration ever observed `skip_mismatched` off and
+        // the unfiltered pass never ran. If orientation filtering is off
+        // now and no unfiltered pass ran, run exactly one here (filter,
+        // limit and displayed set reloaded fresh, like every pass).
+        if !unfiltered_done && !state.settings.lock().skip_mismatched_orientation {
+            crate::commands::updater::ensure_not_updater_shutdown()?;
+            let (_, mut filter, max_cache_bytes, displayed_ids) = state.load_active_filter(None)?;
+            filter.image_width = Some(photo_width_for_displays(app, state));
+            filter.required_orientation = None;
+            state
+                .refill(
+                    &filter,
+                    max_cache_bytes,
+                    &displayed_ids,
+                    force_deck_refresh && first,
+                )
+                .await
+                .map_err(e)?;
+            first = false;
+        }
+        let _ = first;
         Ok(())
     }
     .await;
@@ -2812,10 +2870,24 @@ fn retry_empty_displays_with_budget(
 ) {
     static RUNNING: AtomicBool = AtomicBool::new(false);
     static RUN_TOKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    // Publish the token BEFORE claiming `RUNNING`: the previous task's
+    // guard-drop checks `RUN_TOKEN == own` before clearing `RUNNING`, and
+    // with swap-then-increment a successor that had swapped `RUNNING=true`
+    // but not yet bumped the token could have its flag cleared by the
+    // predecessor's guard drop (letting a third task run concurrently).
+    // Publishing first makes the predecessor's check fail closed. A caller
+    // that loses the swap race restores the token publication when it is
+    // still the latest value, so the running task's guard still matches.
+    let token = RUN_TOKEN.fetch_add(1, Ordering::AcqRel) + 1;
     if RUNNING.swap(true, Ordering::AcqRel) {
+        let _ = RUN_TOKEN.compare_exchange(
+            token,
+            token.wrapping_sub(1),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
         return;
     }
-    let token = RUN_TOKEN.fetch_add(1, Ordering::AcqRel) + 1;
     // RAII (mirrors `RefillingGuard`): reset the flag on drop too, so a panic or an aborted
     // retry task cannot leave `RUNNING` stuck true and disable retries for the whole run.
     // The token keeps this task's guard from clearing a *successor* task's flag (the
@@ -2946,7 +3018,7 @@ pub async fn photo_add_album(
     });
     let mut title = explicit_title
         .clone()
-        .or_else(|| catalog_title)
+        .or_else(|| catalog_title.clone())
         .unwrap_or_else(|| slug.replace('-', " "));
     // A disallowed (or empty) catalog cover falls back to the sample image;
     // a disallowed fallback yields `None` (the UI's own fallback), never
@@ -2993,23 +3065,82 @@ pub async fn photo_add_album(
         // exists, else the oldest equivalent legacy row — see
         // `preservation_album_row`. The rows vec is kept alive for the
         // borrow; its fields are cloned/copied into the locals below.
-        let existing_rows = list_saved_albums(&conn).unwrap_or_default();
+        // Fail closed on a list error: `unwrap_or_default` treated an
+        // unreadable albums table as "no existing album" and the upsert
+        // below then overwrote any stored metadata with slug/sample/`NULL`
+        // fallbacks. Treat the existing row as unknown instead: retry with
+        // a targeted single-album read (same columns, this slug only); if
+        // that also fails, abort WITHOUT upserting so stored metadata is
+        // never overwritten on the strength of an unreadable snapshot.
+        let existing_rows = match list_saved_albums(&conn) {
+            Ok(rows) => rows,
+            Err(list_err) => {
+                tracing::warn!(
+                    "photo_add_album: saved-albums list failed ({list_err}); \
+                     falling back to a targeted read for {slug}"
+                );
+                match conn.query_row(
+                    "SELECT album_slug, title, description, category, album_url, \
+                            cover_thumbnail_url, cover_blurhash, image_count, \
+                            is_enabled, added_at \
+                     FROM saved_albums WHERE album_slug = ?1 \
+                     ORDER BY added_at, album_slug LIMIT 1",
+                    [&slug],
+                    |r| {
+                        Ok(SavedAlbumRow {
+                            album_slug: r.get(0)?,
+                            title: r.get(1)?,
+                            description: r.get(2)?,
+                            category: r.get(3)?,
+                            album_url: r.get(4)?,
+                            cover_thumbnail_url: r.get(5)?,
+                            cover_blurhash: r.get(6)?,
+                            image_count: r.get::<_, Option<i64>>(7)?.map(|n| n.max(0) as u32),
+                            is_enabled: r.get::<_, i64>(8)? != 0,
+                            added_at: r.get(9)?,
+                        })
+                    },
+                ) {
+                    Ok(row) => vec![row],
+                    Err(rusqlite::Error::QueryReturnedNoRows) => Vec::new(),
+                    Err(targeted_err) => {
+                        return Err(format!(
+                            "could not read stored album {slug} before re-adding it \
+                             ({targeted_err}); leaving stored metadata untouched"
+                        ));
+                    }
+                }
+            }
+        };
         let existing = preservation_album_row(&existing_rows, &slug);
         if let Some(existing) = &existing {
             enabled_set_changed = !existing.is_enabled;
-            if catalog_entry.is_none() {
-                if explicit_title.is_none() && !existing.title.trim().is_empty() {
-                    title = existing.title.clone();
-                }
-                if description.is_none() {
-                    description = existing.description.clone();
-                }
-                if category.is_none() {
-                    category = existing.category.clone();
-                }
-                // Preserve the stored cover (and its blurhash, which belongs
-                // to that cover) over the sample-image fallback; pairing the
-                // stored blurhash with the sample would be wrong.
+            // Per-field preservation whenever the catalog value is empty —
+            // not only on a wholesale catalog miss: a catalog HIT carrying
+            // a blank title/description/category (or a zero count) must not
+            // overwrite the stored field with the slug/sample fallback.
+            // Only non-empty catalog values overwrite stored ones (an
+            // explicit display name still wins for the title).
+            if explicit_title.is_none()
+                && catalog_title.is_none()
+                && !existing.title.trim().is_empty()
+            {
+                title = existing.title.clone();
+            }
+            if description.as_deref().is_none_or(|d| d.trim().is_empty()) {
+                description = existing.description.clone();
+            }
+            if category.as_deref().is_none_or(|c| c.trim().is_empty()) {
+                category = existing.category.clone();
+            }
+            if image_count.is_none_or(|n| n == 0) {
+                image_count = existing.image_count;
+            }
+            // Preserve the stored cover (and its blurhash, which belongs
+            // to that cover) over the sample-image fallback whenever the
+            // catalog cover was not used; pairing the stored blurhash with
+            // the sample would be wrong.
+            if !catalog_cover_used {
                 if let Some(stored_cover) = existing
                     .cover_thumbnail_url
                     .clone()
@@ -3019,9 +3150,6 @@ pub async fn photo_add_album(
                     if cover_blurhash.is_none() {
                         cover_blurhash = existing.cover_blurhash.clone();
                     }
-                }
-                if image_count.is_none() {
-                    image_count = existing.image_count;
                 }
             }
             // The upsert's conflict path preserves the stored `added_at`;

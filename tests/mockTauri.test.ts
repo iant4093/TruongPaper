@@ -1176,20 +1176,21 @@ describe('createMockBackend (browser preview)', () => {
     update({ maxPhotoCacheBytes: 2 ** 53 });
     expect(get().maxPhotoCacheBytes).toBe(10 * 1024 * 1024 * 1024);
     // Caption cap: at most 64 entries survive (Rust
-    // MAX_PHOTO_CAPTION_MONITORS), keeping the lexicographically
-    // (code-point) FIRST keys — the backend store is a BTreeMap, so the
-    // cap keeps sorted-first keys, NOT the first-inserted ones. Insert in
-    // REVERSE order to prove the sort: MON-00..MON-63 stay, MON-64..69 go.
+    // MAX_PHOTO_CAPTION_MONITORS), keeping the first-64-valid in WIRE
+    // order (the deserializer caps during parse, before BTreeMap sorting). Insert in
+    // REVERSE wire order: the deserializer caps first-64-valid in WIRE order
+    // (MON-69..MON-06 stay, MON-05..MON-00 go), like the real backend.
     {
       const reversed: Record<string, { time: boolean }> = {};
       for (let i = 69; i >= 0; i -= 1) reversed[`MON-${String(i).padStart(2, '0')}`] = { time: true };
       update({ photoCaptionByMonitor: reversed });
       expect(Object.keys(get().photoCaptionByMonitor)).toEqual(
-        Array.from({ length: 64 }, (_, i) => `MON-${String(i).padStart(2, '0')}`),
+        Array.from({ length: 64 }, (_, i) => `MON-${String(69 - i).padStart(2, '0')}`),
       );
-      expect(get().photoCaptionByMonitor['MON-00']).toEqual({ time: true, album: false, exif: false });
-      expect(get().photoCaptionByMonitor['MON-63']).toEqual({ time: true, album: false, exif: false });
-      expect(get().photoCaptionByMonitor['MON-64']).toBeUndefined();
+      expect(get().photoCaptionByMonitor['MON-69']).toEqual({ time: true, album: false, exif: false });
+      expect(get().photoCaptionByMonitor['MON-06']).toEqual({ time: true, album: false, exif: false });
+      expect(get().photoCaptionByMonitor['MON-05']).toBeUndefined();
+      expect(get().photoCaptionByMonitor['MON-00']).toBeUndefined();
     }
     // Whitespace-only keys are excluded BEFORE the cap counts: they sort
     // before every real key (space/tab), so if they crowded the 64 slots

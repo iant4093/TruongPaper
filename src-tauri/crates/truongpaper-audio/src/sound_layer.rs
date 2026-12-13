@@ -780,13 +780,18 @@ fn wav_decoded_bound(bytes: &[u8]) -> Option<u64> {
                 // `RIFF_MAX_FRAMES_PER_PACKET` blocks per packet
                 // (`1152 × block_align` bytes, uncharged until now — at
                 // the u16 max that is ~75 MiB of transient allocation
-                // beside the decoded output). The packet actually read
-                // can never exceed the available data bytes, so the
-                // charge is capped there.
+                // beside the decoded output). The charge is based on the
+                // DECLARED chunk length, not the bytes actually present:
+                // symphonia's packetizer allocates `blocks × block_align`
+                // from the declared `data` length even when the file is
+                // truncated past EOF, so capping at `avail` undercharged
+                // exactly the crafted case. Capped by the declared length
+                // (and the per-packet max above) so a sane declaration
+                // never overcharges.
                 let packet_charge = if block_align > 0 {
                     RIFF_MAX_FRAMES_PER_PACKET
                         .saturating_mul(block_align)
-                        .min(avail)
+                        .min(chunk_len as u64)
                 } else {
                     0
                 };
@@ -2343,19 +2348,29 @@ fn vorbis_ilog(x: u32) -> u32 {
 }
 
 /// Symphonia's lookup-1 multiplicand count, with its two asserts
-/// evaluated in checked `u128` arithmetic: `None` means symphonia's
-/// `value.pow(dims)` asserts would fire (or overflow) — a panic in
-/// `codecs.make()` / the Ogg mapper's setup skip — so the stream is
-/// dangerous. Dimensions 0 (1/0 = inf in their float root) lands in
-/// the checked-add overflow below, also `None`.
+/// evaluated in `u32` arithmetic mirroring symphonia's own types:
+/// symphonia computes `value.pow(dims)` in `u32`, whose `pow` wraps
+/// modulo 2^32 in release builds — so for `dims >= 32` the upper power
+/// (`(value + 1)^dims`, at least `2^dims`) wraps to a small value (for
+/// entries = 1, `value = 1` and `2^dims` wraps to 0) and their
+/// `hi > entries` assert panics in `codecs.make()` / the Ogg mapper's
+/// setup skip. Mirroring with a wider (`u128`) pow passed that gate
+/// (`Some(1)` for entries = 1 at dims 32..=127) while symphonia panicked.
+/// `None` therefore means dangerous: dims ≥ 32 rejected outright, and any
+/// power that does not fit `u32` (`checked_pow`) likewise. Dimensions 0
+/// (1/0 = inf in their float root) lands in the checked-add overflow
+/// below, also `None`.
 fn vorbis_lookup1_values_checked(entries: u32, dimensions: u16) -> Option<u32> {
     let value = (entries as f32)
         .powf(1.0f32 / f32::from(dimensions))
         .floor() as u32;
     let dims = u32::from(dimensions);
-    let lo = u128::from(value).checked_pow(dims)?;
-    let hi = u128::from(value.checked_add(1)?).checked_pow(dims)?;
-    (lo <= u128::from(entries) && hi > u128::from(entries)).then_some(value)
+    if dims >= 32 {
+        return None;
+    }
+    let lo = value.checked_pow(dims)?;
+    let hi = value.checked_add(1)?.checked_pow(dims)?;
+    (lo <= entries && hi > entries).then_some(value)
 }
 
 /// Whether ANY reassembled Ogg packet starting with the Vorbis setup
@@ -5298,6 +5313,59 @@ mod tests {
             decoded_size_bound(&wav_with_block_align(4, 4000)),
             1000 * 8 + 4000
         );
+    }
+
+    #[test]
+    fn wav_packet_charge_uses_declared_chunk_len_past_eof() {
+        // Declared data length (100_000) far past the bytes present
+        // (4_000): frames still come from the bytes present (1000 spec
+        // frames), but symphonia allocates its packet buffer from the
+        // DECLARED length, so the charge is min(1152 × align, declared)
+        // — not min(..., avail) which undercharged the truncation.
+        fn wav_truncated(block_align: u16, declared: u32, actual: usize) -> Vec<u8> {
+            let mut b = Vec::new();
+            b.extend_from_slice(b"RIFF");
+            b.extend((36 + declared).to_le_bytes());
+            b.extend_from_slice(b"WAVEfmt ");
+            b.extend(16u32.to_le_bytes());
+            b.extend(1u16.to_le_bytes()); // PCM
+            b.extend(2u16.to_le_bytes()); // stereo
+            b.extend(8000u32.to_le_bytes());
+            b.extend(32000u32.to_le_bytes());
+            b.extend(block_align.to_le_bytes());
+            b.extend(16u16.to_le_bytes());
+            b.extend_from_slice(b"data");
+            b.extend(declared.to_le_bytes());
+            b.extend(vec![0u8; actual]);
+            b
+        }
+        assert_eq!(
+            decoded_size_bound(&wav_truncated(4, 100_000, 4000)),
+            1000 * 8 + 1152 * 4,
+            "packet charge must come from the declared chunk length past EOF"
+        );
+        // A declaration smaller than the bytes present still caps the charge.
+        assert_eq!(
+            decoded_size_bound(&wav_truncated(4, 2000, 4000)),
+            500 * 8 + 2000
+        );
+    }
+
+    #[test]
+    fn vorbis_lookup1_mirrors_symphonia_u32_pow() {
+        // Entries = 1: value = 1, hi = 2^dims. Dims 31 fits u32; dims
+        // 32..=127 wraps symphonia's u32 pow to 0 and panics its assert,
+        // so the gate must reject every dims >= 32 (the old u128 mirror
+        // wrongly passed with Some(1)).
+        assert_eq!(vorbis_lookup1_values_checked(1, 31), Some(1));
+        assert_eq!(vorbis_lookup1_values_checked(1, 32), None);
+        assert_eq!(vorbis_lookup1_values_checked(1, 127), None);
+        // A hi power overflowing u32 is rejected even at small dims:
+        // sqrt(u32::MAX) -> 65535, 65536^2 = 2^32 does not fit.
+        assert_eq!(vorbis_lookup1_values_checked(u32::MAX, 2), None);
+        // Ordinary benign codebooks still pass.
+        assert_eq!(vorbis_lookup1_values_checked(4, 2), Some(2));
+        assert_eq!(vorbis_lookup1_values_checked(1, 0), None);
     }
 
     #[test]

@@ -622,7 +622,11 @@ export function createMockBackend(
       && FIT_MODES.includes(stored as UniversalAdjustments['fitMode'])
       ? stored as UniversalAdjustments['fitMode']
       : currentDefaultFitMode();
-    return fitMode === stored ? w : { ...w, adjustments: { ...w.adjustments, fitMode } };
+    const resolved = fitMode === stored ? w : { ...w, adjustments: { ...w.adjustments, fitMode } };
+    // IPC-style copy: callers must never alias (and mutate) the stored row
+    // through a read result. Uncloneable test-double payloads fall back to
+    // the resolved object rather than breaking the read.
+    try { return structuredClone(resolved); } catch { return resolved; }
   };
   /** SQLite `COLLATE NOCASE` ordering (db.rs list queries): case folding is
    *  ASCII-only (A–Z), then everything compares by UTF-8 byte order (SQLite
@@ -795,6 +799,16 @@ export function createMockBackend(
     },
   ];
   const playlistsForRead = (): Playlist[] => [...playlists].sort(comparePlaylistsForRead);
+  /** Canonical playlist-id resolution (Rust db `resolve_stored_playlist_id` /
+   *  `stored_playlist_ids_trim_eq`): trim the input id, prefer the exact
+   *  stored spelling, else the first stored row whose trimmed id matches —
+   *  a padded apply/delete id resolves the stored playlist instead of
+   *  missing it (and a padded stored spelling resolves a clean input). */
+  const findPlaylistByTrimmedId = (playlistId: string): Playlist | undefined => {
+    const trimmed = rustTrim(playlistId);
+    return playlists.find((p) => p.playlistId === trimmed)
+      ?? playlists.find((p) => rustTrim(p.playlistId) === trimmed);
+  };
   const presets: WallpaperPreset[] = [];
   /** Save time per preset id (the wire type carries no `createdAt`): the
    *  backend lists presets `ORDER BY created_at, preset_id`, so same-ms
@@ -997,7 +1011,11 @@ export function createMockBackend(
     // fixtures' differing rates (DISPLAY-2's 75) must normalize to the
     // primary's (60) on read — the internal fixture values stay untouched.
     const primaryRefreshRateHz = (monitors.find((m) => m.isPrimary) ?? monitors[0])?.refreshRateHz;
-    const spanSourceId = monitors.map((m) => routedDrawId(m.monitorId)).find((id) => id !== undefined && monitors.some((x) => x.monitorId === id && routedDrawId(x.monitorId) === x.monitorId && monitors.some((y) => y.monitorId !== x.monitorId && routedDrawId(y.monitorId) === x.monitorId)));
+    // Rust stamps the host span source UNCONDITIONALLY whenever span mode
+    // is on with more than one display (`host.span_source()` — primary):
+    // a pinned/`none` source or a secondary routed nowhere does not omit
+    // it. Mirror that here instead of deriving it from routed eligibility.
+    const spanSourceId = monitors.length > 1 ? spanSourceMonitor()?.monitorId : undefined;
     return monitors.map((m) => {
       const base0 = primaryRefreshRateHz !== undefined && m.refreshRateHz !== primaryRefreshRateHz
         ? { ...m, refreshRateHz: primaryRefreshRateHz }
@@ -1059,7 +1077,9 @@ export function createMockBackend(
     featured_only_persisted: featuredOnly,
     unusedQueue: queue.filter(matchesActivePhotoFilter),
     favoritePhotos: [...favorites.values()].sort(compareFavoritePhotos),
-    currentPhotoByMonitor: currentByMonitor,
+    // IPC-style copy: mutating the returned status (or its per-monitor
+    // photos) must never alias the live assignment map.
+    currentPhotoByMonitor: structuredClone(currentByMonitor),
     cachedBytes,
     maxCacheBytes: settings.maxPhotoCacheBytes,
     historyCount: totalHistory(),
@@ -1298,9 +1318,9 @@ export function createMockBackend(
   const drawOnEmptyPhotoDisplays = () => {
     for (const monitor of monitors) {
       const hasEmptyHostRuntime = emptyPhotoRuntimeEntries.has(monitor.monitorId);
-      const drawnPhotoPresent = (currentByMonitor[monitor.monitorId] ?? null) !== null
+      const drawnPhotoPresent = currentPhotoForMonitor(monitor.monitorId) !== null
         || monitors.some((m) => routedDrawId(m.monitorId) === monitor.monitorId
-          && (currentByMonitor[m.monitorId] ?? null) !== null);
+          && currentPhotoForMonitor(m.monitorId) !== null);
       const isEmptyPhotoDisplay = (monitor.activeSource.kind === 'photo_api' || monitor.activeSource.kind === 'playlist')
         && monitor.activeWallpaperId === null
         && (hasEmptyHostRuntime || !drawnPhotoPresent);
@@ -1522,7 +1542,7 @@ export function createMockBackend(
       const pickReusableFromPool = (pool: Iterable<PhotoItem>): PhotoItem | undefined => {
         const eligible = [...pool].filter(matchesPhotoFilter);
         if (eligible.length === 0) return undefined;
-        const currentId = currentByMonitor[monitorId]?.id;
+        const currentId = currentPhotoForMonitor(monitorId)?.id;
         const notExcluded = (p: PhotoItem): boolean =>
           !displayedIds.has(p.id) && p.id !== currentId;
         const byLeastRecent = (a: PhotoItem, b: PhotoItem): number => {
@@ -1629,7 +1649,11 @@ export function createMockBackend(
   const parseAlbumSlug = (input: string): string | null => {
     const path = rustTrim(input).split(/[?#]/)[0].replace(/\/+$/, '');
     if (!path) return null;
-    const afterAlbum = path.indexOf('/album/');
+    // Backend marker search is ASCII-case-insensitive (`eq_ignore_ascii_case`
+    // on `/album/`): an `/ALBUM/` marker also names the slug (and an extra
+    // segment after it still rejects), while the slug slice is taken from
+    // the path AS SPELLED — ASCII-fold a copy only for the search.
+    const afterAlbum = path.replace(/[A-Z]/g, (c) => c.toLowerCase()).indexOf('/album/');
     let tail: string;
     if (afterAlbum >= 0) {
       const after = path.slice(afterAlbum + '/album/'.length);
@@ -1811,7 +1835,7 @@ export function createMockBackend(
    *  other source reports the global one. */
   const transitionForSource = (source: WallpaperSource): string =>
     source.kind === 'playlist'
-      ? playlists.find((p) => p.playlistId === source.playlistId)?.transition?.type ?? settings.transitionType
+      ? findPlaylistByTrimmedId(source.playlistId)?.transition?.type ?? settings.transitionType
       : settings.transitionType;
 
   /** Mirror backend `show_photo` (draw_new=false) for a display whose source is
@@ -1831,7 +1855,7 @@ export function createMockBackend(
     // `current_photo_by_monitor[monitor_id]`); the drawn runtime installs
     // on the routed entry.
     const landedId = routedApplyId(monitorId, true);
-    const current = currentByMonitor[monitorId] ?? null;
+    const current = currentPhotoForMonitor(monitorId);
     const transitionUsed = transitionForSource(source);
     if (photoMatchesMonitorOrientation(current, monitorId)) {
       emitEvent('wallpaper://changed', { monitorId, source, currentItem: current, transitionUsed });
@@ -1973,14 +1997,14 @@ export function createMockBackend(
           clearEmptyPhotoRuntimes(landedId, monitorId);
           if (playlistIndexBeforeShow === undefined) playlistIndexByMonitor.delete(monitorId);
           else playlistIndexByMonitor.set(monitorId, playlistIndexBeforeShow);
-          return currentByMonitor[monitorId] ?? null;
+          return currentPhotoForMonitor(monitorId);
         }
         // No drawable photo: Rust's forced-Next simulation queues the
         // advance and returns Ok — the scheduler's show then falls back
         // to the previous photo (or an empty Photo{None} change) instead
         // of throwing. Mirror that here: never throw out of a photo-draw
         // advance, emit the prev/empty fallback change.
-        const prev = currentByMonitor[monitorId] ?? null;
+        const prev = currentPhotoForMonitor(monitorId);
         if (prev) clearEmptyPhotoRuntime(landedId);
         else markEmptyPhotoRuntime(landedId);
         emitEvent('wallpaper://changed', { monitorId, source, currentItem: prev, transitionUsed: playlist.transition?.type ?? settings.transitionType });
@@ -2164,33 +2188,26 @@ export function createMockBackend(
       }
     }
     if (s.photoCaptionByMonitor) {
-      // Mirror backend sanitize + the capped deserializer: drop empty/Rust-
-      // whitespace-only, overlong (>256 chars) or control-character (C0/C1:
-      // U+0000–U+001F and U+007F–U+009F only, Rust `char::is_control`)
-      // monitor ids, keep at most 64 entries, and default missing caption
-      // parts to false.
-      // Backend storage is a BTreeMap: the 64-entry cap keeps the
-      // lexicographically (code-point) first valid keys, not enumeration order.
-      const compareCodePoints = (a: string, b: string): number => {
-        const aa = [...a];
-        const bb = [...b];
-        const n = Math.min(aa.length, bb.length);
-        for (let i = 0; i < n; i += 1) {
-          const diff = (aa[i].codePointAt(0) ?? 0) - (bb[i].codePointAt(0) ?? 0);
-          if (diff !== 0) return diff;
-        }
-        return aa.length - bb.length;
-      };
-      const entries = Object.entries(s.photoCaptionByMonitor)
-        .filter(([k]) => rustTrim(k).length > 0 && [...k].length <= 256 && !/[\u0000-\u001f\u007f-\u009f]/.test(k))
-        .sort(([a], [b]) => compareCodePoints(a, b))
-        .slice(0, 64)
-        .map(([k, parts]): [string, typeof parts] => [k, {
+      // Mirror backend sanitize + the capped deserializer in WIRE order:
+      // Rust-trim each key first, then drop keys that are blank after
+      // trimming, overlong (>256 code points after trimming) or carrying a
+      // control character (C0/C1: U+0000–U+001F and U+007F–U+009F only,
+      // Rust `char::is_control`) after trimming. Trimmed duplicates dedupe
+      // to one entry — the later duplicate overwrites the value but keeps
+      // the FIRST position (Map#set semantics) — and the 64 cap counts
+      // DISTINCT valid trimmed keys in wire order. Missing caption parts
+      // default to false.
+      const byTrimmedKey = new Map<string, { time: boolean; album: boolean; exif: boolean }>();
+      for (const [k, parts] of Object.entries(s.photoCaptionByMonitor)) {
+        const trimmedKey = rustTrim(k);
+        if (!trimmedKey || [...trimmedKey].length > 256 || /[\u0000-\u001f\u007f-\u009f]/.test(trimmedKey)) continue;
+        if (!byTrimmedKey.has(trimmedKey)) byTrimmedKey.set(trimmedKey, {
           time: parts?.time === true,
           album: parts?.album === true,
           exif: parts?.exif === true,
-        }]);
-      s.photoCaptionByMonitor = Object.fromEntries(entries);
+        });
+      }
+      s.photoCaptionByMonitor = Object.fromEntries([...byTrimmedKey.entries()].slice(0, 64));
     }
     return s;
   };
@@ -2432,7 +2449,7 @@ export function createMockBackend(
       if (!existingAlbum || !existingAlbum.isEnabled) {
         runAwaitedActiveFilterRefill();
       }
-      return stored;
+      return structuredClone(stored);
     },
     // Backend `list_saved_albums`: `ORDER BY added_at, album_slug` (oldest
     // first) — same-millisecond adds order by slug, not insertion order.
@@ -2630,6 +2647,10 @@ export function createMockBackend(
       // spanned carrier drawing that entry carries it; every presenting
       // monitor of such an entry (source + spanned secondaries) is a holder.
       const assignmentAtBlacklistEntry = { ...currentByMonitor };
+      // Own-property read of the snapshot: absent ids read null, never an
+      // inherited member (`__proto__`/`constructor`/`toString`).
+      const assignmentAtBlacklist = (mid: string): PhotoItem | null =>
+        (Object.hasOwn(assignmentAtBlacklistEntry, mid) ? assignmentAtBlacklistEntry[mid] : null) ?? null;
       const holderMonitorIds = Object.entries(assignmentAtBlacklistEntry)
         .filter(([, p]) => p?.id === id)
         .map(([mid]) => mid);
@@ -2637,9 +2658,9 @@ export function createMockBackend(
         if (!holderMonitorIds.includes(mid)) holderMonitorIds.push(mid);
       };
       for (const entry of monitors) {
-        const entryShowsBlacklisted = assignmentAtBlacklistEntry[entry.monitorId]?.id === id
+        const entryShowsBlacklisted = assignmentAtBlacklist(entry.monitorId)?.id === id
           || monitors.some((m) => routedDrawId(m.monitorId) === entry.monitorId
-            && assignmentAtBlacklistEntry[m.monitorId]?.id === id);
+            && assignmentAtBlacklist(m.monitorId)?.id === id);
         if (!entryShowsBlacklisted) continue;
         addHolderMonitorId(entry.monitorId);
         for (const m of monitors) {
@@ -2655,7 +2676,7 @@ export function createMockBackend(
       }
       const carriers = routedGroups.map((g) => g.members.find((m) => m === g.routedId) ?? g.members[0]);
       for (const mid of holderMonitorIds) {
-        if (!carriers.includes(mid) && currentByMonitor[mid]?.id === id) {
+        if (!carriers.includes(mid) && currentPhotoForMonitor(mid)?.id === id) {
           currentByMonitor = { ...currentByMonitor, [mid]: null };
         }
       }
@@ -2669,12 +2690,12 @@ export function createMockBackend(
         // assignment need not be the blacklisted photo — gating the draw on
         // it would skip the span source entirely (leaving the replacement
         // on the secondary / the blacklisted runtime drawn).
-        const groupShowedBlacklisted = group.members.some((m) => assignmentAtBlacklistEntry[m]?.id === id)
-          || assignmentAtBlacklistEntry[group.routedId]?.id === id
+        const groupShowedBlacklisted = group.members.some((m) => assignmentAtBlacklist(m)?.id === id)
+          || assignmentAtBlacklist(group.routedId)?.id === id
           || monitors.some((m) => routedDrawId(m.monitorId) === group.routedId
-            && assignmentAtBlacklistEntry[m.monitorId]?.id === id);
+            && assignmentAtBlacklist(m.monitorId)?.id === id);
         if (!groupShowedBlacklisted) continue;
-        const p = currentByMonitor[monitorId];
+        const p = currentPhotoForMonitor(monitorId);
         const showing = monitors.find((m) => m.monitorId === monitorId);
         if (showing && showing.activeSource.kind !== 'workshop' && showing.activeSource.kind !== 'none') {
           // A replacement may be impossible (e.g. a playlist now showing a Workshop
@@ -2688,7 +2709,7 @@ export function createMockBackend(
             // photo (a stale different assignment on the span source stays,
             // like Rust's DB assignment row); the empty host runtime is
             // installed on the DRAWN entry either way.
-            if (currentByMonitor[monitorId]?.id === id) {
+            if (currentPhotoForMonitor(monitorId)?.id === id) {
               currentByMonitor = { ...currentByMonitor, [monitorId]: null };
             }
             markEmptyPhotoRuntime(routedDrawId(monitorId));
@@ -3394,7 +3415,7 @@ export function createMockBackend(
         const monitorNow = monitors.find((m) => m.monitorId === monitorId);
         const sourceNow = monitorNow?.activeSource;
         if (!monitorNow || !sourceNow || sourceNow.kind !== 'playlist') continue;
-        const playlist = playlists.find((p) => p.playlistId === sourceNow.playlistId);
+        const playlist = findPlaylistByTrimmedId(sourceNow.playlistId);
         const index = playlist ? firstPlayablePlaylistIndex(playlist) : -1;
         if (playlist && index >= 0) {
           // Spawn-point gated, failures swallowed (see the photo fallback above).
@@ -3417,7 +3438,9 @@ export function createMockBackend(
       return null;
     },
     // --- Monitor, Playback & Property Customization ---
-    monitors_list: () => monitorsForRead(),
+    // IPC-style copies: entries (and their nested sources) must not alias
+    // the live monitor rows.
+    monitors_list: () => monitorsForRead().map((m) => structuredClone(m)),
     monitor_apply_wallpaper: (args) => {
       // Serde type/shape checks (monitorId type + source enum below) run
       // BEFORE the updater gate, like Rust deserialization precedes the
@@ -3522,7 +3545,7 @@ export function createMockBackend(
         return null;
       }
       if (source.kind === 'playlist') {
-        const playlist = playlists.find((p) => p.playlistId === source.playlistId);
+        const playlist = findPlaylistByTrimmedId(source.playlistId);
         if (!playlist) throw new Error(`Playlist '${source.playlistId}' not found`);
         if (playlist.items.length === 0) throw new Error(`Playlist '${playlist.name}' has no items`);
         const index = firstPlayablePlaylistIndex(playlist);
@@ -3587,10 +3610,10 @@ export function createMockBackend(
       // orientation (skipping on), a photo_api apply draws a matching one instead
       // of leaving the display empty / mismatched. The assignment keys on the
       // requested (carrier) monitor; orientation keys on the logical display.
-      if (source.kind === 'photo_api' && !photoMatchesMonitorOrientation(currentByMonitor[monitorId] ?? null, monitorId)) {
+      if (source.kind === 'photo_api' && !photoMatchesMonitorOrientation(currentPhotoForMonitor(monitorId), monitorId)) {
         // The rollback previous was captured before the source record above.
         const previous = previousBeforeApply;
-        const currentAny = currentByMonitor[monitorId] ?? null;
+        const currentAny = currentPhotoForMonitor(monitorId);
         try {
           rotate(monitorId, true); // lands routed; emits changed + loaded itself (requested id)
           return null;
@@ -3625,7 +3648,7 @@ export function createMockBackend(
           return null;
         }
       }
-      const item = source.kind === 'photo_api' ? currentByMonitor[monitorId] ?? null : null;
+      const item = source.kind === 'photo_api' ? currentPhotoForMonitor(monitorId) : null;
       // Rust `show_no_wallpaper` always reports `crossfade` as the transition
       // used (it hands the display back to the system wallpaper); only the
       // photo_api fall-through uses the global setting. The changed payload
@@ -3667,11 +3690,11 @@ export function createMockBackend(
       // Capture from the requested carrier first, then the drawn entry's
       // own carrier, then any other carrier sharing this drawn entry.
       const drawnCarriers = [
-        currentByMonitor[monitorId],
-        currentByMonitor[captureId],
+        currentPhotoForMonitor(monitorId),
+        currentPhotoForMonitor(captureId),
         ...monitors
           .filter((m) => routedDrawId(m.monitorId) === captureId)
-          .map((m) => currentByMonitor[m.monitorId]),
+          .map((m) => currentPhotoForMonitor(m.monitorId)),
       ];
       const stillPath = activeWallpaper
         ? activeWallpaper.previewPath || null
@@ -3731,7 +3754,7 @@ export function createMockBackend(
       };
       presets.push(preset);
       presetCreatedAtById.set(preset.presetId, Date.now());
-      return preset;
+      return structuredClone(preset);
     },
     wallpaper_list_presets: () => {
       // Backend `list_presets`: `ORDER BY created_at, preset_id` (BINARY id
@@ -3808,7 +3831,7 @@ export function createMockBackend(
       // Playlist: advance to the next playable item (wrapping), like the backend —
       // never a silent no-op success.
       const playlistId = monitor.activeSource.playlistId;
-      const playlist = playlists.find((p) => p.playlistId === playlistId);
+      const playlist = findPlaylistByTrimmedId(playlistId);
       if (!playlist) throw new Error(`Playlist '${playlistId}' not found`);
       const len = playlist.items.length;
       const stored = playlistIndexByMonitor.get(monitor.monitorId);
@@ -4066,9 +4089,9 @@ export function createMockBackend(
       // Keep the stored list in backend read order (`name COLLATE NOCASE,
       // playlist_id`): re-sorting here preserves the saved playlist's sorted
       // position instead of moving an updated playlist to the end.
-      playlists = [...playlists.filter((p) => p.playlistId !== playlist.playlistId), playlist]
+      playlists = [...playlists.filter((p) => rustTrim(p.playlistId) !== playlist.playlistId), playlist]
         .sort(comparePlaylistsForRead);
-      return playlist;
+      return structuredClone(playlist);
     },
     // IPC-style copy: callers must never alias (and mutate) the live
     // backend settings object through the returned reference.
@@ -4106,47 +4129,41 @@ export function createMockBackend(
           // Backend `PhotoCaptionParts` fields are `#[serde(default)]`: a missing part
           // defaults to false (unknown parts are dropped); a present non-boolean
           // still rejects the whole update, like the serde type error would.
-          const normalized: Record<string, { time: boolean; album: boolean; exif: boolean }> = {};
+          const normalizedByKey = new Map<string, { time: boolean; album: boolean; exif: boolean }>();
           const captionEntries = Object.entries(value as Record<string, unknown>);
           // The Rust deserializer (`de_photo_caption_by_monitor`) reads each
           // KEY first and parses the value only for keys that pass the
           // sanitize rules; invalid-key entries are skipped via `IgnoredAny`,
           // so bogus parts under them cannot reject the whole update. Mirror
-          // that pre-filter here: Rust-whitespace-only/empty keys, keys with
-          // control characters (Rust `char::is_control`: C0/C1 only), keys
-          // over 256 CODE POINTS, and keys past the 64-entry cap in sorted
-          // (code-point) order — the order the sanitizer's cap keeps — all
-          // skip WITHOUT validating their parts. Entries whose parts
-          // JSON-drop (undefined/function/symbol) never reach the wire, so
-          // they do not consume a cap slot either. Valid-key entries keep
-          // the full part validation below.
-          const isValidCaptionKey = (k: string): boolean =>
-            rustTrim(k).length > 0 && [...k].length <= 256 && !/[\u0000-\u001f\u007f-\u009f]/.test(k);
-          const compareCaptionKeys = (a: string, b: string): number => {
-            const aa = [...a];
-            const bb = [...b];
-            const n = Math.min(aa.length, bb.length);
-            for (let i = 0; i < n; i += 1) {
-              const diff = (aa[i].codePointAt(0) ?? 0) - (bb[i].codePointAt(0) ?? 0);
-              if (diff !== 0) return diff;
-            }
-            return aa.length - bb.length;
+          // that pre-filter here, in WIRE order: Rust-trim the key, then skip
+          // keys blank after trimming, keys with control characters (Rust
+          // `char::is_control`: C0/C1 only) after trimming, and keys over
+          // 256 CODE POINTS after trimming — all WITHOUT validating their
+          // parts. Trimmed duplicates dedupe to one entry: the later
+          // duplicate overwrites the value but keeps the FIRST position
+          // (Map#set semantics). The 64 cap counts DISTINCT valid trimmed
+          // keys in wire order; a NEW distinct key past the cap skips
+          // WITHOUT validating its parts. Entries whose parts JSON-drop
+          // (undefined/function/symbol) never reach the wire, so they do
+          // not consume a cap slot either. Valid in-cap entries keep the
+          // full part validation below.
+          const trimmedCaptionKey = (k: string): string | null => {
+            const trimmed = rustTrim(k);
+            return trimmed && [...trimmed].length <= 256 && !/[\u0000-\u001f\u007f-\u009f]/.test(trimmed)
+              ? trimmed : null;
           };
-          const withinCaptionCap = new Set(
-            captionEntries
-              .filter(([, p]) => p !== undefined && typeof p !== 'function' && typeof p !== 'symbol')
-              .map(([k]) => k)
-              .filter(isValidCaptionKey)
-              .sort(compareCaptionKeys)
-              .slice(0, 64),
-          );
           for (const [monitorId, parts] of captionEntries) {
-            if (!isValidCaptionKey(monitorId) || !withinCaptionCap.has(monitorId)) continue;
+            const trimmedKey = trimmedCaptionKey(monitorId);
+            if (!trimmedKey) continue;
             // JSON semantics: an undefined caption entry serializes away (key
             // dropped), so the monitor simply has no caption entry after the merge.
             // A function/symbol ENTRY value drops the same way (entry-level,
             // before the must-be-object validation below).
             if (parts === undefined || typeof parts === 'function' || typeof parts === 'symbol') continue;
+            // Rust deserializer: trimmed duplicates are skipped via IgnoredAny
+            // (first valid occurrence wins, value unvalidated).
+            if (normalizedByKey.has(trimmedKey)) continue;
+            if (normalizedByKey.size >= 64) continue;
             let normalizedParts: { time: boolean; album: boolean; exif: boolean };
             if (Array.isArray(parts)) {
               // Serde seq form: `[time?, album?, exif?]` in field order, missing
@@ -4192,9 +4209,15 @@ export function createMockBackend(
               }
               normalizedParts = { time: timeValue === true, album: albumValue === true, exif: exifValue === true };
             }
+            // Map#set on the TRIMMED key: a later duplicate spelling
+            // overwrites the value but keeps the first position.
+            normalizedByKey.set(trimmedKey, normalizedParts); // first-wins (dupes skipped above)
+          }
+          const normalized: Record<string, { time: boolean; album: boolean; exif: boolean }> = {};
+          for (const [trimmedKey, normalizedParts] of normalizedByKey) {
             // defineProperty, not assignment: a `__proto__` monitor id must land as an
             // OWN entry, not mutate the normalized object's prototype and vanish.
-            Object.defineProperty(normalized, monitorId, {
+            Object.defineProperty(normalized, trimmedKey, {
               value: normalizedParts,
               enumerable: true, writable: true, configurable: true,
             });
@@ -4238,7 +4261,7 @@ export function createMockBackend(
       // source entry restores its previous fields (the target entry keeps
       // the applied source it recorded at apply time).
       if ((spanSourceMonitor()?.monitorId ?? null) !== spanSourceBefore) drainClobberedSpanSources();
-      emitEvent('settings://changed', settings);
+      emitEvent('settings://changed', structuredClone(settings));
       // Switching TO span (Rust render loop): every already-installed
       // Web/Video/Application runtime now needs its once-per-generation
       // span-unsupported notice.
@@ -4353,6 +4376,11 @@ export function createMockBackend(
       // updater gate, like every other command's argument checks.
       if (typeof args.playlistId !== 'string') throw new Error('playlist_delete: playlistId must be a string');
       ensureNotUpdaterShutdown();
+      // Canonical-equivalent resolution (Rust db::delete_playlist): trim the
+      // input id and match trimmed stored spellings in the row, the monitor
+      // sources, and positions — a padded delete id resolves the playlist.
+      const trimmedDeleteId = rustTrim(args.playlistId);
+      const deleteIdMatches = (storedId: string): boolean => rustTrim(storedId) === trimmedDeleteId;
       // Backend db::delete_playlist: deleting an unknown id is a success no-op
       // (zero rows), except displays still sourced to that id fall back to Photos.
       // Capture each affected display's pre-delete state first: Rust's
@@ -4364,7 +4392,7 @@ export function createMockBackend(
       // `Playlist deleted, but a display could not switch to photos: …`
       // (the playlist ROW stays deleted; the monitor source ends PhotoApi).
       const affectedMonitors = monitors
-        .filter((m) => m.activeSource.kind === 'playlist' && m.activeSource.playlistId === args.playlistId);
+        .filter((m) => m.activeSource.kind === 'playlist' && deleteIdMatches(m.activeSource.playlistId));
       const affectedMonitorIds = affectedMonitors.map((m) => m.monitorId);
       const wasShowingWorkshop = new Map(affectedMonitors.map((m) => [m.monitorId, m.activeWallpaperId !== null]));
       // Pinned-draw refusals captured BEFORE the PhotoApi rewrite below:
@@ -4378,10 +4406,10 @@ export function createMockBackend(
         const refusal = pinnedDrawRefusal(monitorId, routedApplyId(monitorId, true));
         if (refusal) pinnedRefusalsByMonitor.set(monitorId, refusal);
       }
-      playlists = playlists.filter((p) => p.playlistId !== args.playlistId);
+      playlists = playlists.filter((p) => !deleteIdMatches(p.playlistId));
       // Displays that played it go back to photos — applied for real like the
       // backend (`apply_source` -> `show_photo`): draw + emit, not just a rewrite.
-      monitors = monitors.map((m) => m.activeSource.kind === 'playlist' && m.activeSource.playlistId === args.playlistId
+      monitors = monitors.map((m) => m.activeSource.kind === 'playlist' && deleteIdMatches(m.activeSource.playlistId)
         ? { ...m, activeSource: { kind: 'photo_api' }, activeWallpaperId: null } : m);
       let firstError: string | null = null;
       for (const monitorId of affectedMonitorIds) {
@@ -4405,7 +4433,7 @@ export function createMockBackend(
           continue;
         }
         if (routedDrawId(monitorId) !== monitorId) continue;
-        const current = currentByMonitor[monitorId] ?? null;
+        const current = currentPhotoForMonitor(monitorId);
         if (photoMatchesMonitorOrientation(current, monitorId)) {
           drawPhotoForMonitor(monitorId);
           continue;

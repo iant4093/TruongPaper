@@ -104,9 +104,9 @@ export function isSpanEligibleMonitor(
   if (!source) return false;
   if (source.activeSource.kind === 'photo_api') return true;
   const { wallpaper: item, photo: itemPhoto } = currentWallpaperForMonitor(source, wallpapers, photoStatus);
-  if (item) return item.type === 'scene';
+  if (item) return item.type === 'scene' || item.type === 'photo';
   if (itemPhoto) return true;
-  // A scene stretches; a playlist photo-draw (no workshop item) is a photo —
+  // A scene stretches and a photo stretches (backend Photo|Scene); a playlist photo-draw (no workshop item) is a photo —
   // including one whose photoStatus entry is keyed by the routed target.
   return routedSpanPhoto(source, monitors, wallpapers, photoStatus) !== null;
 }
@@ -116,13 +116,16 @@ export function isSpanEligibleMonitor(
  * The typed `MonitorInfo` (ipc.ts) and the Rust struct carry NO x/y/origin
  * fields today, so this normally finds none — but if a backend/test payload
  * ever supplies them (`x`/`y`, `originX`/`originY`, `origin.{x,y}`, and
- * snake_case spellings), the geometry-origin monitor (min (x, then y)) IS
- * the span source regardless of eligibility (callers still gate drawing on
- * span eligibility). Reading them defensively from the runtime object
- * keeps the typed surface unchanged while trusting real geometry when it
- * exists.
+ * snake_case spellings), the geometry-origin monitor IS the span source
+ * regardless of eligibility (callers still gate drawing on span
+ * eligibility). Mirrors the backend rule (`span_source_monitor` in
+ * desktop_host.rs) exactly: the monitor at logical (0, 0) (±0.5) if one
+ * is present, else the FIRST geometry-bearing monitor in list order —
+ * coord-less monitors never block. Reading them defensively from the
+ * runtime object keeps the typed surface unchanged while trusting real
+ * geometry when it exists. Exported for PlaybackBar's evidence-tier check.
  */
-function geometryOriginMonitor(monitors: MonitorInfo[]): MonitorInfo | null {
+export function geometryOriginMonitor(monitors: MonitorInfo[]): MonitorInfo | null {
   const finite = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
   const pair = (x: unknown, y: unknown): readonly [number, number] | null => {
     const nx = finite(x);
@@ -141,17 +144,15 @@ function geometryOriginMonitor(monitors: MonitorInfo[]): MonitorInfo | null {
       ?? (origin ? pair(origin.x, origin.y) : null)
       ?? (position ? pair(position.x, position.y) : null);
   };
-  let best: MonitorInfo | null = null;
-  let bestCoords: readonly [number, number] | null = null;
+  const withCoords: Array<{ monitor: MonitorInfo; coords: readonly [number, number] }> = [];
   for (const m of monitors) {
     const coords = coordsOf(m);
-    if (!coords) continue;
-    if (!bestCoords || coords[0] < bestCoords[0] || (coords[0] === bestCoords[0] && coords[1] < bestCoords[1])) {
-      best = m;
-      bestCoords = coords;
-    }
+    if (coords) withCoords.push({ monitor: m, coords });
   }
-  return best;
+  // Backend rule: logical (0,0)±0.5 wins; otherwise first with coords.
+  return withCoords.find(({ coords }) => Math.abs(coords[0]) < 0.5 && Math.abs(coords[1]) < 0.5)?.monitor
+    ?? withCoords[0]?.monitor
+    ?? null;
 }
 
 /**
@@ -160,7 +161,8 @@ function geometryOriginMonitor(monitors: MonitorInfo[]): MonitorInfo | null {
  * shared source. Two evidence kinds count:
  *
  * 1. Geometry origin (above), when the payload carries coordinates: the
- *    min-(x,y) monitor is the span source regardless of eligibility.
+ *    backend-rule origin monitor ((0,0)±0.5, else first with coords) is
+ *    the span source regardless of eligibility.
  * 2. A routed group for a NON-DEFAULT source: while the span source is
  *    span-eligible, `monitors_list` reports the DRAWN entry's source on
  *    every spanned display (the backend masks secondaries to the routed

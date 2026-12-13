@@ -50,9 +50,27 @@ import { PhotoSchemeColorControls, PhotosApiView } from '../src/components/views
 import { normalizeHex } from '../src/components/ColorPicker';
 import { isWindowsPlatform } from '../src/components/WindowControls';
 import { useAppStore } from '../src/store/useAppStore';
+import { useFeedback } from '../src/store/feedback';
+import { getSettingsBusyState, setSettingsBusy } from '../src/components/settingsBusy';
 import type { AppSettings } from '../src/types/ipc';
 
-afterEach(cleanup);
+const initialAppState = useAppStore.getState();
+const initialBusyState = getSettingsBusyState();
+
+// Round-41 #59: full harness reset mirroring photoCaption.test.tsx
+// (round-40 #41) — store + feedback (incl. confirmQueue) + settingsBusy
+// + localStorage + this file's mock backend, so a seeded setting,
+// queued confirm, busy flag, or storage leak from one test cannot
+// strand the next.
+afterEach(() => {
+  cleanup();
+  localStorage.clear();
+  useFeedback.setState({ toasts: [], confirm: null, confirmQueue: [] });
+  useAppStore.setState(initialAppState, true);
+  setSettingsBusy({ ...initialBusyState });
+  backendSettings = {};
+  invokeMock.mockClear();
+});
 
 const settings = (extra: Partial<AppSettings> = {}) => ({ adjustWindowsColor: true, ...extra }) as AppSettings;
 const pick = async (name: string) => {

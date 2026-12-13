@@ -623,7 +623,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // still exceed the f16 range and store infinity into the HDR target;
     // a NaN result (clamp propagates it) selects to 0 like the other shaders.
     let rgb_clamped = clamp(rgb, vec3<f32>(TP_BLEND_SRC_MIN), vec3<f32>(TP_BLEND_SRC_MAX));
-    let rgb_safe = select(vec3<f32>(0.0), rgb_clamped, rgb_clamped == rgb_clamped);
+    let rgb_safe = select(vec3<f32>(0.0), rgb_clamped, rgb == rgb);
     return vec4<f32>(rgb_safe, a);
 }
 "#;

@@ -57,7 +57,7 @@ use crate::puppet::{
 };
 use crate::scene_assets::{material_texture_path, shader_stage_paths, MaterialFile};
 use crate::scene_graph::{CameraState, SceneGraph, SceneLayer, SceneLayerKind};
-use crate::scene_math::PassMatrices;
+use crate::scene_math::{finite_inverse, mat4_mul_sane, PassMatrices};
 use crate::shader_preprocessor::{
     attribute_declarations, compile_we_shader_pair, joined_uniform_lines, parse_matrix_dims,
     parse_uniform_comment_metadata, preprocess_we_shader_pair, sampler2d_declarator_names,
@@ -244,16 +244,6 @@ pub fn layer_local_projection(size: Vec2) -> Mat4 {
     Mat4::orthographic_rh(-hw, hw, -hh, hh, -1.0, 1.0)
 }
 
-/// `m.inverse()` when finite, else identity.
-fn finite_inverse(m: &Mat4) -> Mat4 {
-    let inv = m.inverse();
-    if inv.is_finite() {
-        inv
-    } else {
-        Mat4::IDENTITY
-    }
-}
-
 /// `colorBlendMode` values composited with the backdrop-reading blend shader (Wallpaper
 /// Engine's blend list: 1 darken, 2 multiply, 3 colour burn, 4 linear burn, 5 darker colour,
 /// 6 lighten, 7 screen, 8 colour dodge, 9 linear dodge / add, 10 lighter colour, 11 overlay,
@@ -287,7 +277,7 @@ pub fn composition_capture_matrix(fullscreen: bool, local: Mat4, layer_mvp: Mat4
     if !flat.determinant().is_finite() || flat.determinant().abs() <= f32::EPSILON * f32::EPSILON {
         return Mat4::IDENTITY;
     }
-    let captured = local * finite_inverse(&flat);
+    let captured = mat4_mul_sane(local, finite_inverse(&flat));
     if !captured.is_finite() {
         return Mat4::IDENTITY;
     }
@@ -1246,7 +1236,7 @@ impl Default for FrameUniformInputs {
 }
 
 /// Format of uploaded assets and per-layer effect FBOs.
-const FBO_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+pub const FBO_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 /// Format of the scene accumulation target, `_rt_FullFrameBuffer` and bloom targets. Half-float
 /// so bright (HDR) values survive until bloom; the final blit converts to the output format.
 pub const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -6584,6 +6574,21 @@ impl SceneRenderer {
                             break;
                         }
                     }
+                    // Model members bind `_rt_FullFrameBuffer` through a
+                    // per-slot texture source (diffuse/mask), which the
+                    // Effects/Particles checks above never see: a group
+                    // containing only such a model skipped the
+                    // full-frame copy its draw reads.
+                    if let Some(Some(GpuLayer::Model(model))) = self.layers.get(mi) {
+                        if model
+                            .texture_sources()
+                            .iter()
+                            .any(|s| matches!(s, Some(ModelTextureSource::FullFrame)))
+                        {
+                            need = true;
+                            break;
+                        }
+                    }
                 }
                 need
             })
@@ -7341,19 +7346,23 @@ impl SceneRenderer {
         }
         if processed {
             t.last_input = Some((text.to_string(), style.clone(), layer_size));
+            // Only a processed rasterize may replace the quad layout:
+            // on an over-budget rejection the previous bitmap stays on
+            // screen, and recomputing quad_size/offset for the NEW
+            // text stretched that old bitmap to the new box.
+            let valid = |v: f32| v.is_finite() && v >= 1.0;
+            (t.quad_size, t.quad_offset) = if valid(layer_size.x) && valid(layer_size.y) {
+                let ((gw, gh), (dx, dy)) = grow_text_box(
+                    &FontMetrics::new(&t.font, style.pointsize),
+                    text,
+                    style,
+                    (layer_size.x, layer_size.y),
+                );
+                (Vec2::new(gw, gh), Vec2::new(dx, dy))
+            } else {
+                (Vec2::new(w as f32, h as f32), Vec2::ZERO)
+            };
         }
-        let valid = |v: f32| v.is_finite() && v >= 1.0;
-        (t.quad_size, t.quad_offset) = if valid(layer_size.x) && valid(layer_size.y) {
-            let ((gw, gh), (dx, dy)) = grow_text_box(
-                &FontMetrics::new(&t.font, style.pointsize),
-                text,
-                style,
-                (layer_size.x, layer_size.y),
-            );
-            (Vec2::new(gw, gh), Vec2::new(dx, dy))
-        } else {
-            (Vec2::new(w as f32, h as f32), Vec2::ZERO)
-        };
     }
 
     fn load_puppet(
@@ -8165,10 +8174,10 @@ impl SceneRenderer {
         // MVP below would map the backdrop through the outer group's space instead.
         let scene_mvp = matrices.model_view_projection;
         if pre != Mat4::IDENTITY {
-            matrices.model_view_projection = pre * matrices.model_view_projection;
+            matrices.model_view_projection = mat4_mul_sane(pre, matrices.model_view_projection);
             matrices.model_view_projection_inverse =
                 finite_inverse(&matrices.model_view_projection);
-            matrices.view_projection = pre * matrices.view_projection;
+            matrices.view_projection = mat4_mul_sane(pre, matrices.view_projection);
             // Record the premultiply itself: model draws key their
             // front-face flip to det(model)*det(view)*det(capture), and
             // folding `pre` into the MVP alone flipped winding under a

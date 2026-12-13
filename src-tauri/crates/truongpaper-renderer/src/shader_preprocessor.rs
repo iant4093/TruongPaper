@@ -460,14 +460,22 @@ fn expand_includes_recursive(
             "shader #include nesting exceeds 16 levels",
         ));
     }
-    for line in source.lines() {
+    // Comment-masked twin (whole-source block-comment state, byte/line
+    // aligned): an `#include` inside a (possibly multi-line) block
+    // comment is comment text, not a directive — expanding it spliced
+    // the included file into the shader at a comment position (and a
+    // second expansion of the same commented include re-read it).
+    // Detection/parsing runs on the masked line; the ORIGINAL line is
+    // what gets emitted for non-includes.
+    let masked_source = strip_comments(source);
+    for (line, masked_line) in source.lines().zip(masked_source.lines()) {
         if result.len() > MAX_EXPANDED_SHADER_BYTES {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "shader is too large after #include expansion",
             ));
         }
-        let trimmed = line.trim();
+        let trimmed = masked_line.trim();
         if let Some(rest) = directive_rest(trimmed, "include") {
             // Parse the quoted token itself: trimming quotes from the whole remainder glued a
             // trailing comment (or a second token) onto the path and the include never resolved.
@@ -667,6 +675,10 @@ fn joined_varying_decl_lines(src: &str) -> Vec<String> {
             })
     }
     let lines: Vec<&str> = src.lines().collect();
+    // Comment-masked twin (aligned 1:1) for directive detection while
+    // joining: a `#…` inside a block comment is not a directive break.
+    let masked_src = strip_comments(src);
+    let masked_lines: Vec<&str> = masked_src.lines().collect();
     let mut out = Vec::with_capacity(lines.len());
     let mut i = 0usize;
     while i < lines.len() {
@@ -682,7 +694,7 @@ fn joined_varying_decl_lines(src: &str) -> Vec<String> {
         let tail = &first_code[tail_start..];
         if is_starter_segment(tail) {
             let indent_len = first.len() - first.trim_start().len();
-            let mut acc = format!("{}{}", &first[..indent_len], first_code);
+            let acc = format!("{}{}", &first[..indent_len], first_code);
             let decl_start = indent_len + tail_start;
             let mut comments: Vec<&str> = Vec::new();
             if let Some((_, c)) = first.split_once("//") {
@@ -691,23 +703,114 @@ fn joined_varying_decl_lines(src: &str) -> Vec<String> {
                 }
             }
             let mut j = i + 1;
-            while j < lines.len() && !acc[decl_start..].contains(';') {
+            // Directive break+resume with conditional collection, like
+            // `joined_uniform_lines`: a `#…` line never folds into the
+            // declarator list. Non-conditional directives at depth 0
+            // defer and joining resumes on the same logical line;
+            // conditional directives break segments, and branch /
+            // post-`#endif` declarators resume with the type prefix as
+            // separate logical lines (instead of orphaning them bare).
+            let mut segments: Vec<(String, bool)> = Vec::new();
+            let mut deferred: Vec<String> = Vec::new();
+            let mut cur: Option<String> = Some(acc);
+            let mut cur_decl_start = decl_start;
+            let mut resume_prefix: Option<String> = None;
+            let mut cond_depth = 0i32;
+            let mut await_resume = true;
+            loop {
+                if let Some(c) = &cur {
+                    if c[cur_decl_start..].contains(';') {
+                        if cond_depth == 0 {
+                            break;
+                        }
+                        segments.push((cur.take().unwrap(), true));
+                        await_resume = false;
+                        continue;
+                    }
+                }
+                if j >= lines.len() {
+                    break;
+                }
+                let cont_masked = masked_lines.get(j).copied().unwrap_or(lines[j]);
+                if cont_masked.trim().starts_with('#') {
+                    let kw = directive_keyword(cont_masked.trim());
+                    let depth_before = cond_depth;
+                    let segment_break = depth_before > 0
+                        || matches!(kw, Some("if" | "ifdef" | "ifndef" | "elif" | "else"));
+                    if cur.is_some() && segment_break {
+                        let emitted = cur.take().unwrap();
+                        if resume_prefix.is_none() {
+                            let full = resumed_decl_prefix(&strip_comments(&emitted))
+                                .unwrap_or_else(|| emitted.clone());
+                            let seg_start = full.rfind([';', '}']).map_or(0, |at| at + 1);
+                            resume_prefix = Some(full[seg_start..].to_string());
+                        }
+                        segments.push((emitted, true));
+                        segments.push((lines[j].to_string(), false));
+                        await_resume = true;
+                    } else if cur.is_some() {
+                        deferred.push(lines[j].to_string());
+                    } else {
+                        segments.push((lines[j].to_string(), false));
+                    }
+                    match kw {
+                        Some("if" | "ifdef" | "ifndef") => cond_depth += 1,
+                        Some("endif") => {
+                            if cond_depth > 0 {
+                                cond_depth -= 1;
+                            }
+                        }
+                        _ => {}
+                    }
+                    if cur.is_none()
+                        && (matches!(kw, Some("elif" | "else"))
+                            || (kw == Some("endif") && cond_depth == 0))
+                    {
+                        await_resume = true;
+                    }
+                    j += 1;
+                    continue;
+                }
                 let cont = lines[j];
                 let cont_code = cont.split("//").next().unwrap_or(cont).trim();
-                acc.push(' ');
-                acc.push_str(cont_code);
-                if let Some((_, c)) = cont.split_once("//") {
-                    if !c.trim().is_empty() {
-                        comments.push(c.trim());
+                match &mut cur {
+                    Some(c) => {
+                        c.push(' ');
+                        c.push_str(cont_code);
+                        if let Some((_, cm)) = cont.split_once("//") {
+                            if !cm.trim().is_empty() {
+                                comments.push(cm.trim());
+                            }
+                        }
+                    }
+                    None => {
+                        if await_resume {
+                            let prefix = resume_prefix.clone().unwrap_or_default();
+                            cur = Some(format!("{prefix}{cont_code}"));
+                            cur_decl_start = 0;
+                            if let Some((_, cm)) = cont.split_once("//") {
+                                if !cm.trim().is_empty() {
+                                    comments.push(cm.trim());
+                                }
+                            }
+                        } else {
+                            segments.push((lines[j].to_string(), false));
+                        }
                     }
                 }
                 j += 1;
             }
-            if !comments.is_empty() {
-                acc.push_str(" // ");
-                acc.push_str(&comments.join(" "));
+            if let Some(c) = cur {
+                segments.push((c, true));
             }
-            out.push(acc);
+            for (segment, is_decl) in segments {
+                if is_decl && !comments.is_empty() {
+                    out.push(format!("{segment} // {}", comments.join(" ")));
+                } else {
+                    out.push(segment);
+                }
+            }
+            out.extend(deferred);
             i = j;
         } else {
             out.push(first.to_string());
@@ -1391,7 +1494,19 @@ fn declared_array_names(src: &str) -> HashMap<String, usize> {
     };
     // Statement-scoped declarations (grouped declarators included).
     let joined_code = joined_declaration_code(src);
+    // Struct fields are not variables (mirroring `declared_vector_widths`):
+    // a field array declaration must not record (or conflict-cancel) a
+    // same-named real variable's shape.
+    let struct_spans = struct_body_spans(&joined_code);
+    let in_struct_body = |pos: usize| struct_spans.iter().any(|&(a, b)| pos >= a && pos < b);
+    let mut seg_offset = 0usize;
     for segment in joined_code.split([';', '{', '}']) {
+        let cur_seg_start = seg_offset;
+        seg_offset += segment.len() + 1;
+        let first_pos = cur_seg_start + (segment.len() - segment.trim_start().len());
+        if in_struct_body(first_pos) {
+            continue;
+        }
         // Label prefixes (`case 1:` / `default:`) stripped like the
         // width scan above so a labelled array declaration is seen.
         let rest = strip_qualifier_words(
@@ -1436,7 +1551,7 @@ fn declared_array_names(src: &str) -> HashMap<String, usize> {
         let bytes = code.as_bytes();
         let mut i = 0;
         while i < bytes.len() {
-            if bytes[i] != b'(' {
+            if bytes[i] != b'(' || in_struct_body(i) {
                 i += 1;
                 continue;
             }
@@ -1534,7 +1649,20 @@ fn declared_array_element_widths(src: &str) -> HashMap<String, (usize, usize)> {
     let mut seen: HashMap<String, Option<(usize, usize)>> =
         base.into_iter().map(|(k, v)| (k, Some(v))).collect();
     let joined_code = joined_declaration_code(src);
+    // Struct fields are not variables (see `declared_array_names`): a
+    // field array must not record (or conflict-cancel) a real variable.
+    let struct_spans = struct_body_spans(&joined_code);
+    let mut seg_offset = 0usize;
     for segment in joined_code.split([';', '{', '}']) {
+        let cur_seg_start = seg_offset;
+        seg_offset += segment.len() + 1;
+        let first_pos = cur_seg_start + (segment.len() - segment.trim_start().len());
+        if struct_spans
+            .iter()
+            .any(|&(a, b)| first_pos >= a && first_pos < b)
+        {
+            continue;
+        }
         let mut rest = crate::shader_compat::strip_braceless_prefix(segment.trim()).trim();
         for _ in 0..8 {
             let prev_len = rest.len();
@@ -1915,7 +2043,18 @@ fn declared_integer_names(src: &str) -> HashSet<String> {
     };
     // Statement-scoped declarations.
     let joined_code = joined_declaration_code(src);
+    // Struct fields are not variables (mirroring `declared_vector_widths`):
+    // a field `int v;` must not record (or shadow-cancel) a real variable.
+    let struct_spans = struct_body_spans(&joined_code);
+    let in_struct_body = |pos: usize| struct_spans.iter().any(|&(a, b)| pos >= a && pos < b);
+    let mut seg_offset = 0usize;
     for segment in joined_code.split([';', '{', '}']) {
+        let cur_seg_start = seg_offset;
+        seg_offset += segment.len() + 1;
+        let first_pos = cur_seg_start + (segment.len() - segment.trim_start().len());
+        if in_struct_body(first_pos) {
+            continue;
+        }
         // Label prefixes (`case 1:` / `default:`) stripped so a labelled
         // integer declaration is seen (and a labelled non-integer shadow
         // still drops the name).
@@ -1946,7 +2085,7 @@ fn declared_integer_names(src: &str) -> HashSet<String> {
         let bytes = code.as_bytes();
         let mut i = 0usize;
         while i < bytes.len() {
-            if bytes[i] != b'(' {
+            if bytes[i] != b'(' || in_struct_body(i) {
                 i += 1;
                 continue;
             }
@@ -5566,7 +5705,18 @@ fn declared_scalar_types(src: &str) -> HashMap<String, String> {
         }
     };
     let joined_code = joined_declaration_code(src);
+    // Struct fields are not variables (mirroring `declared_vector_widths`):
+    // a field `vec4 c;` must not record (or conflict-cancel) a real `c`.
+    let struct_spans = struct_body_spans(&joined_code);
+    let in_struct_body = |pos: usize| struct_spans.iter().any(|&(a, b)| pos >= a && pos < b);
+    let mut seg_offset = 0usize;
     for segment in joined_code.split([';', '{', '}']) {
+        let cur_seg_start = seg_offset;
+        seg_offset += segment.len() + 1;
+        let first_pos = cur_seg_start + (segment.len() - segment.trim_start().len());
+        if in_struct_body(first_pos) {
+            continue;
+        }
         // Label prefixes (`case 1:` / `default:`) stripped so a labelled
         // declaration's type token is read, not the label.
         let rest = strip_qualifier_words(
@@ -5615,7 +5765,7 @@ fn declared_scalar_types(src: &str) -> HashMap<String, String> {
         let bytes = code.as_bytes();
         let mut i = 0usize;
         while i < bytes.len() {
-            if bytes[i] != b'(' {
+            if bytes[i] != b'(' || in_struct_body(i) {
                 i += 1;
                 continue;
             }
@@ -8896,6 +9046,17 @@ pub(crate) fn attribute_declarations(src: &str) -> Vec<(u32, String, String)> {
     let mut out: Vec<(u32, String, String)> = Vec::new();
     let mut attr_loc = 0u32;
     let mut pending: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+    // Directive-break resume (like the 450 rewrite's `join_resume`): a
+    // wrapped attribute declaration interrupted by a `#…` line stops
+    // joining at the directive (the directive text must never fold
+    // into the declarator list), and the first fresh line after the
+    // directive (or after the `#endif` closing an intervening
+    // conditional) resumes with the type-only prefix prepended, so
+    // post-directive declarators keep their reflected locations.
+    let mut resume_prefix: Option<String> = None;
+    let mut resume_armed = false;
+    let mut resume_suspended = false;
+    let mut resume_cond_depth = 0i32;
     // Scan the comment-stripped source: the per-line `//` split below
     // missed declarations led by a `/* … */` block comment (the
     // comment text read as the line head and the starter test failed).
@@ -8904,6 +9065,46 @@ pub(crate) fn attribute_declarations(src: &str) -> Vec<(u32, String, String)> {
     while let Some(line) = lines.next() {
         pending.push_back(line.to_string());
         while let Some(text) = pending.pop_front() {
+            let mut text = text;
+            // Directive-break resume state (see `resume_prefix` above):
+            // a directive line advances the resume state; the first
+            // fresh line once armed (after a non-conditional directive
+            // or the `#endif` closing an intervening conditional)
+            // resumes the broken declaration with its type prefix.
+            if resume_prefix.is_some() && text.trim_start().starts_with('#') {
+                match directive_keyword(text.trim()) {
+                    Some("if" | "ifdef" | "ifndef") => {
+                        resume_cond_depth += 1;
+                        resume_armed = false;
+                        resume_suspended = true;
+                    }
+                    Some("elif" | "else") => {
+                        resume_armed = false;
+                        resume_suspended = true;
+                    }
+                    Some("endif") => {
+                        if resume_cond_depth > 0 {
+                            resume_cond_depth -= 1;
+                        }
+                        if resume_cond_depth == 0 {
+                            resume_armed = true;
+                            resume_suspended = false;
+                        }
+                    }
+                    _ => {
+                        if resume_cond_depth == 0 {
+                            resume_armed = true;
+                            resume_suspended = false;
+                        }
+                    }
+                }
+            } else if resume_prefix.is_some() && resume_armed && !resume_suspended {
+                if let Some(prefix) = resume_prefix.take() {
+                    text = format!("{prefix}{text}");
+                    resume_armed = false;
+                    resume_cond_depth = 0;
+                }
+            }
             // Wrapped attribute declarations (`attribute vec4 a_P,\n
             // a_T;`) join their continuation lines here exactly like
             // the 450 rewrite, so continuation declarators get slots
@@ -8928,9 +9129,29 @@ pub(crate) fn attribute_declarations(src: &str) -> Vec<(u32, String, String)> {
                 if balanced
                     && wrapped_decl_starter(joined_text[tail_start..].trim(), &["attribute", "in"])
                 {
-                    while !joined_text[tail_start..].contains(';') {
+                    // Directive break: a `#…` continuation line never
+                    // folds into the declarator list. Stop joining here
+                    // (the pre-directive declarators still declare
+                    // below), hand the directive back to the queue in
+                    // source order, and arm the resume prefix for the
+                    // first line after it. While a resume is pending,
+                    // same-line chunks of THIS text must not pull fresh
+                    // physical lines either (the directive sits ahead
+                    // of them in the queue).
+                    while resume_prefix.is_none() && !joined_text[tail_start..].contains(';') {
                         match lines.next() {
                             Some(cont) => {
+                                if cont.trim_start().starts_with('#') {
+                                    resume_prefix = Some(
+                                        resumed_decl_prefix(&joined_text)
+                                            .unwrap_or_else(|| joined_text.clone()),
+                                    );
+                                    resume_armed = false;
+                                    resume_suspended = false;
+                                    resume_cond_depth = 0;
+                                    pending.push_back(cont.to_string());
+                                    break;
+                                }
                                 joined_text.push(' ');
                                 joined_text
                                     .push_str(cont.split("//").next().unwrap_or(cont).trim());
@@ -9121,6 +9342,13 @@ pub(crate) fn attribute_declarations(src: &str) -> Vec<(u32, String, String)> {
             let cols = matrix_columns(ty);
             let declarators = parts.next().unwrap_or("").trim_end_matches(';');
             for segment in split_top_level_commas(declarators) {
+                // Empty trailing segment (a directive-broken declarator
+                // list ends in a comma): no declarator, no slot — the
+                // resumed declarators continue at the next location
+                // (mirroring the varying branch's empty-skip).
+                if segment.trim().is_empty() {
+                    continue;
+                }
                 let len = bracket_total_count_u32(segment, &int_defines).max(1);
                 let slots = len.saturating_mul(cols).max(1);
                 let name = segment
@@ -9508,55 +9736,104 @@ pub(crate) fn joined_uniform_lines(src: &str) -> Vec<String> {
         // g_A,`): the segment after the last `;` is the starter, and
         // joining runs until that segment terminates.
         if unterminated_uniform_start(first) {
-            let mut acc = first.to_string();
             let mut j = i + 1;
-            // Directive break+resume: a `#…` line never folds into the
-            // declarator list, but joining resumes after it (after a
-            // `#define`, or the `#endif` closing an intervening
-            // conditional — lines inside the conditional stay their own
-            // lines, like the 450 rewrite path). Deferred directive
-            // lines are emitted as their own lines after the joined
-            // logical line.
+            // Directive break+resume with conditional collection: a
+            // `#…` line never folds into the declarator list. A
+            // non-conditional directive at depth 0 (or an `#endif`
+            // closing a conditional opened before this declaration)
+            // defers and joining resumes on the SAME logical line. A
+            // conditional directive instead breaks the current segment
+            // as its own logical line, and declarators inside each
+            // branch (and after the `#endif`) resume with the type
+            // prefix as separate logical lines — the old break-and-drop
+            // lost every conditional/post-`#endif` declarator from the
+            // collection scans. A segment that terminates inside a
+            // branch ends that branch's collection (following branch
+            // lines pass through verbatim until the next branch
+            // directive resumes collection for the alternative).
+            let mut segments: Vec<String> = Vec::new();
             let mut deferred: Vec<String> = Vec::new();
+            let mut cur: Option<String> = Some(first.to_string());
+            let mut resume_prefix: Option<String> = None;
             let mut cond_depth = 0i32;
-            let mut suspended = false;
-            let mut saw_directive = false;
-            while j < lines.len() && unterminated_uniform_start(&strip_comments(&acc)) {
+            // `cur.is_none()` awaiting mode: resume-with-prefix at the
+            // next non-directive line (true) vs pass branch lines
+            // through verbatim until a branch directive (false).
+            let mut await_resume = true;
+            loop {
+                if let Some(c) = &cur {
+                    if !unterminated_uniform_start(&strip_comments(c)) {
+                        if cond_depth == 0 {
+                            break;
+                        }
+                        segments.push(cur.take().unwrap());
+                        await_resume = false;
+                        continue;
+                    }
+                }
+                if j >= lines.len() {
+                    break;
+                }
                 let cont_masked = lines[j].trim();
                 if cont_masked.starts_with('#') {
-                    deferred.push(lines[j].to_string());
-                    saw_directive = true;
-                    match directive_keyword(cont_masked) {
-                        Some("if" | "ifdef" | "ifndef") => {
-                            cond_depth += 1;
-                            suspended = true;
+                    let kw = directive_keyword(cont_masked);
+                    let depth_before = cond_depth;
+                    let segment_break = depth_before > 0
+                        || matches!(kw, Some("if" | "ifdef" | "ifndef" | "elif" | "else"));
+                    if cur.is_some() && segment_break {
+                        let emitted = cur.take().unwrap();
+                        if resume_prefix.is_none() {
+                            let full =
+                                resumed_decl_prefix(&emitted).unwrap_or_else(|| emitted.clone());
+                            let seg_start = full.rfind([';', '}']).map_or(0, |at| at + 1);
+                            resume_prefix = Some(full[seg_start..].to_string());
                         }
-                        Some("elif" | "else") => suspended = true,
+                        segments.push(emitted);
+                        segments.push(lines[j].to_string());
+                        await_resume = true;
+                    } else if cur.is_some() {
+                        deferred.push(lines[j].to_string());
+                    } else {
+                        segments.push(lines[j].to_string());
+                    }
+                    match kw {
+                        Some("if" | "ifdef" | "ifndef") => cond_depth += 1,
                         Some("endif") => {
                             if cond_depth > 0 {
                                 cond_depth -= 1;
                             }
-                            if cond_depth == 0 {
-                                suspended = false;
-                            }
                         }
-                        _ => {
-                            if cond_depth == 0 {
-                                suspended = false;
-                            }
-                        }
+                        _ => {}
+                    }
+                    if cur.is_none()
+                        && (matches!(kw, Some("elif" | "else"))
+                            || (kw == Some("endif") && cond_depth == 0))
+                    {
+                        await_resume = true;
                     }
                     j += 1;
                     continue;
                 }
-                if saw_directive && suspended {
-                    break;
+                match &mut cur {
+                    Some(c) => {
+                        c.push(' ');
+                        c.push_str(cont_masked);
+                    }
+                    None => {
+                        if await_resume {
+                            let prefix = resume_prefix.clone().unwrap_or_default();
+                            cur = Some(format!("{prefix}{cont_masked}"));
+                        } else {
+                            segments.push(lines[j].to_string());
+                        }
+                    }
                 }
-                acc.push(' ');
-                acc.push_str(cont_masked);
                 j += 1;
             }
-            out.push(acc);
+            if let Some(c) = cur {
+                segments.push(c);
+            }
+            out.extend(segments);
             out.extend(deferred);
             i = j;
         } else {
@@ -9644,7 +9921,6 @@ fn joined_uniform_lines_with_comments(src: &str) -> Vec<String> {
             None => (first, None),
         };
         if unterminated_uniform_start(&strip_comments(first_code)) {
-            let mut acc = first_code.to_string();
             let mut comments: Vec<&str> = Vec::new();
             if let Some(c) = first_comment {
                 if !c.is_empty() {
@@ -9652,61 +9928,115 @@ fn joined_uniform_lines_with_comments(src: &str) -> Vec<String> {
                 }
             }
             let mut j = i + 1;
-            // Directive break+resume, consistent with
-            // `joined_uniform_lines` and the 450 rewrite below.
+            // Directive break+resume with conditional collection, like
+            // `joined_uniform_lines`: non-conditional directives at
+            // depth 0 defer and joining resumes on the same logical
+            // line; conditional directives break segments, and branch
+            // / post-`#endif` declarators resume with the type prefix
+            // as separate logical lines. Every `//` comment gathered
+            // across the block is carried onto each declaration segment
+            // (the metadata mapping needs it on the segment holding
+            // its declarators).
+            let mut segments: Vec<(String, bool)> = Vec::new();
             let mut deferred: Vec<String> = Vec::new();
+            let mut cur: Option<String> = Some(first_code.to_string());
+            let mut resume_prefix: Option<String> = None;
             let mut cond_depth = 0i32;
-            let mut suspended = false;
-            let mut saw_directive = false;
-            while j < lines.len() && unterminated_uniform_start(&strip_comments(&acc)) {
+            let mut await_resume = true;
+            loop {
+                if let Some(c) = &cur {
+                    if !unterminated_uniform_start(&strip_comments(c)) {
+                        if cond_depth == 0 {
+                            break;
+                        }
+                        segments.push((cur.take().unwrap(), true));
+                        await_resume = false;
+                        continue;
+                    }
+                }
+                if j >= lines.len() {
+                    break;
+                }
                 let cont_masked = lines[j].trim();
                 if cont_masked.starts_with('#') {
-                    deferred.push(lines[j].to_string());
-                    saw_directive = true;
-                    match directive_keyword(cont_masked) {
-                        Some("if" | "ifdef" | "ifndef") => {
-                            cond_depth += 1;
-                            suspended = true;
+                    let kw = directive_keyword(cont_masked);
+                    let depth_before = cond_depth;
+                    let segment_break = depth_before > 0
+                        || matches!(kw, Some("if" | "ifdef" | "ifndef" | "elif" | "else"));
+                    if cur.is_some() && segment_break {
+                        let emitted = cur.take().unwrap();
+                        if resume_prefix.is_none() {
+                            let full =
+                                resumed_decl_prefix(&emitted).unwrap_or_else(|| emitted.clone());
+                            let seg_start = full.rfind([';', '}']).map_or(0, |at| at + 1);
+                            resume_prefix = Some(full[seg_start..].to_string());
                         }
-                        Some("elif" | "else") => suspended = true,
+                        segments.push((emitted, true));
+                        segments.push((lines[j].to_string(), false));
+                        await_resume = true;
+                    } else if cur.is_some() {
+                        deferred.push(lines[j].to_string());
+                    } else {
+                        segments.push((lines[j].to_string(), false));
+                    }
+                    match kw {
+                        Some("if" | "ifdef" | "ifndef") => cond_depth += 1,
                         Some("endif") => {
                             if cond_depth > 0 {
                                 cond_depth -= 1;
                             }
-                            if cond_depth == 0 {
-                                suspended = false;
-                            }
                         }
-                        _ => {
-                            if cond_depth == 0 {
-                                suspended = false;
-                            }
-                        }
+                        _ => {}
+                    }
+                    if cur.is_none()
+                        && (matches!(kw, Some("elif" | "else"))
+                            || (kw == Some("endif") && cond_depth == 0))
+                    {
+                        await_resume = true;
                     }
                     j += 1;
                     continue;
-                }
-                if saw_directive && suspended {
-                    break;
                 }
                 let (cont_code, cont_comment) = match cont_masked.split_once("//") {
                     Some((code, comment)) => (code.trim(), Some(comment.trim())),
                     None => (cont_masked, None),
                 };
-                acc.push(' ');
-                acc.push_str(cont_code);
-                if let Some(c) = cont_comment {
-                    if !c.is_empty() {
-                        comments.push(c);
+                match &mut cur {
+                    Some(c) => {
+                        c.push(' ');
+                        c.push_str(cont_code);
+                        if let Some(cm) = cont_comment {
+                            if !cm.is_empty() {
+                                comments.push(cm);
+                            }
+                        }
+                    }
+                    None => {
+                        if await_resume {
+                            let prefix = resume_prefix.clone().unwrap_or_default();
+                            cur = Some(format!("{prefix}{cont_code}"));
+                            if let Some(cm) = cont_comment {
+                                if !cm.is_empty() {
+                                    comments.push(cm);
+                                }
+                            }
+                        } else {
+                            segments.push((lines[j].to_string(), false));
+                        }
                     }
                 }
                 j += 1;
             }
-            if !comments.is_empty() {
-                acc.push_str(" // ");
-                acc.push_str(&comments.join(" "));
+            if let Some(c) = cur {
+                segments.push((c, true));
             }
-            out.push(acc);
+            for (segment, is_decl) in segments {
+                if is_decl && !comments.is_empty() {
+                    out.push(format!("{segment} // {}", comments.join(" ")));
+                } else {
+                    out.push(segment);
+                }
+            }
             out.extend(deferred);
             i = j;
         } else {
@@ -9790,10 +10120,74 @@ fn collect_global_const_ints(
         // was never collected per-physical-line, so the UBO emitted
         // ahead of the body sized/declared without it.
         let physical: Vec<&str> = src.lines().collect();
+        // Whole-source masked twin (aligned 1:1) for directive detection
+        // while joining: a `#…` inside a block comment is not a break.
+        let masked_physical_src = strip_comments(src);
+        let masked_physical: Vec<&str> = masked_physical_src.lines().collect();
         let mut logical: Vec<String> = Vec::with_capacity(physical.len());
         let mut li = 0usize;
+        // Directive-break resume (like the uniform/attribute joins): a
+        // wrapped `const int` interrupted by a `#…` line stops joining
+        // at the directive instead of folding it into the declarator
+        // list, and the first line after the directive (or after the
+        // `#endif` closing an intervening conditional) resumes with
+        // the type-only prefix prepended.
+        let mut resume_prefix: Option<String> = None;
+        let mut resume_armed = false;
+        let mut resume_suspended = false;
+        let mut resume_cond_depth = 0i32;
         while li < physical.len() {
-            let code_i = physical[li].split("//").next().unwrap_or(physical[li]);
+            let masked_line_i = masked_physical.get(li).copied().unwrap_or(physical[li]);
+            if masked_line_i.trim().starts_with('#') {
+                if resume_prefix.is_some() {
+                    match directive_keyword(masked_line_i.trim()) {
+                        Some("if" | "ifdef" | "ifndef") => {
+                            resume_cond_depth += 1;
+                            resume_armed = false;
+                            resume_suspended = true;
+                        }
+                        Some("elif" | "else") => {
+                            resume_armed = false;
+                            resume_suspended = true;
+                        }
+                        Some("endif") => {
+                            if resume_cond_depth > 0 {
+                                resume_cond_depth -= 1;
+                            }
+                            if resume_cond_depth == 0 {
+                                resume_armed = true;
+                                resume_suspended = false;
+                            }
+                        }
+                        _ => {
+                            if resume_cond_depth == 0 {
+                                resume_armed = true;
+                                resume_suspended = false;
+                            }
+                        }
+                    }
+                }
+                logical.push(physical[li].to_string());
+                li += 1;
+                continue;
+            }
+            let code_i_owned: String =
+                if resume_prefix.is_some() && resume_armed && !resume_suspended {
+                    let prefix = resume_prefix.take().unwrap();
+                    resume_armed = false;
+                    resume_cond_depth = 0;
+                    format!(
+                        "{prefix}{}",
+                        physical[li].split("//").next().unwrap_or(physical[li])
+                    )
+                } else {
+                    physical[li]
+                        .split("//")
+                        .next()
+                        .unwrap_or(physical[li])
+                        .to_string()
+                };
+            let code_i = code_i_owned.as_str();
             // Masked starter segment: a block-comment-led wrapped `const`
             // (`/*c*/ const int A = 1,`) read `/*c*/` as the first token
             // under the `//`-only strip and never joined.
@@ -9807,6 +10201,41 @@ fn collect_global_const_ints(
                 let mut acc = code_i.to_string();
                 let mut j = li + 1;
                 while j < physical.len() {
+                    // Directive break (masked detection): never fold a
+                    // `#…` line into the declarator list — stop here
+                    // and let the outer loop's resume arm the prefix
+                    // for the first line after the directive.
+                    let cont_masked = masked_physical.get(j).copied().unwrap_or(physical[j]);
+                    if cont_masked.trim().starts_with('#') {
+                        // Resume prefix through the `int` token:
+                        // `resumed_decl_prefix` is shaped for storage
+                        // heads (`uniform vec4 …`) and would read the
+                        // first declarator as the type after `const`.
+                        let masked_acc = strip_comments(&acc);
+                        let seg_start = masked_acc.rfind([';', '}']).map_or(0, |at| at + 1);
+                        let raw_tail = &masked_acc[seg_start..];
+                        let lead = raw_tail.len() - raw_tail.trim_start().len();
+                        let tail = raw_tail.trim_start();
+                        resume_prefix = Some(match const_int_decl_rest(tail) {
+                            Some(rest) => {
+                                let mut p = masked_acc
+                                    [seg_start..seg_start + lead + (tail.len() - rest.len())]
+                                    .to_string();
+                                p.push(' ');
+                                p
+                            }
+                            None => {
+                                let full = resumed_decl_prefix(&masked_acc)
+                                    .unwrap_or_else(|| masked_acc.clone());
+                                let s = full.rfind([';', '}']).map_or(0, |at| at + 1);
+                                full[s..].to_string()
+                            }
+                        });
+                        resume_armed = false;
+                        resume_suspended = false;
+                        resume_cond_depth = 0;
+                        break;
+                    }
                     let cont_code = physical[j].split("//").next().unwrap_or(physical[j]);
                     let terminated = strip_comments(cont_code).contains(';');
                     acc.push(' ');
@@ -9819,7 +10248,10 @@ fn collect_global_const_ints(
                 logical.push(acc);
                 li = j;
             } else {
-                logical.push(physical[li].to_string());
+                // `code_i` (not the raw physical line): a resumed line
+                // carries its type prefix there, and the segment scan
+                // below strips `//` comments from logical lines anyway.
+                logical.push(code_i.to_string());
                 li += 1;
             }
         }
@@ -10841,7 +11273,13 @@ fn upgrade_to_naga_glsl450(
             // it (mismatched zero-init). Unprovable conditions stay
             // active (the old behaviour).
             let mut inactive_branch = cond_frames.iter().any(|f| !f.1);
-            if let Some(directive) = t.strip_prefix('#') {
+            // Directive tracking (`cond_frames`/`defined_macros` activity
+            // plus the resume state below) runs on the comment/string-
+            // MASKED line: a `#if`/`#define`/`#endif` inside a block
+            // comment (or a `#` in a string) must not push/pop activity
+            // frames or register macros — the raw `t` read it as a real
+            // directive and corrupted every later location allocation.
+            if let Some(directive) = masked_t.strip_prefix('#') {
                 let directive = directive.trim_start();
                 let kw_end = directive
                     .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
@@ -11268,6 +11706,13 @@ fn upgrade_to_naga_glsl450(
                 let declarators = parts.next().unwrap_or("").trim_end_matches(';');
                 let mut slots: u32 = 0;
                 for segment in split_top_level_commas(declarators) {
+                    // Empty trailing segment at a directive break (the
+                    // declarator list ends in a comma): no slot —
+                    // resumed declarators stay dense (mirrors the
+                    // varying branch and `attribute_declarations`).
+                    if segment.trim().is_empty() {
+                        continue;
+                    }
                     // Full multi-dimensional element count: an
                     // `a[2][3]` attribute occupies 6 locations.
                     let len = bracket_total_count_u32(segment, stage_int_defines).max(1);
@@ -14194,5 +14639,102 @@ mod compat_tests {
         // (8) Struct fields are not variables in declared widths.
         let widths = declared_vector_widths("struct S { vec4 v; };\nvec2 v;\n");
         assert_eq!(widths.get("v"), Some(&2), "{widths:?}");
+    }
+
+    #[test]
+    fn round41_struct_exclusions_directive_joins_and_commented_include() {
+        // (1) Struct-body exclusion in the sibling declared-* scans:
+        // a field must not record (or conflict-cancel) a real variable.
+        assert_eq!(
+            declared_array_names("struct S { vec4 v; };\nvec4 v[4];\n").get("v"),
+            Some(&1)
+        );
+        assert_eq!(
+            declared_array_element_widths("struct S { vec4 v; };\nvec4 v[2];\n").get("v"),
+            Some(&(1, 4))
+        );
+        assert!(declared_integer_names("struct S { float v; };\nint v;\n").contains("v"));
+        assert_eq!(
+            declared_scalar_types("struct S { vec2 c; };\nvec4 c;\n")
+                .get("c")
+                .map(|s| s.as_str()),
+            Some("vec4")
+        );
+        // (3) A commented-out #include is not expanded.
+        let dir = std::env::temp_dir().join(format!(
+            "truongpaper-round41-include-{}",
+            std::process::id()
+        ));
+        let shaders = dir.join("shaders");
+        std::fs::create_dir_all(&shaders).unwrap();
+        std::fs::create_dir_all(dir.join("core")).unwrap();
+        std::fs::write(shaders.join("h.h"), "INCLUDED_MARKER\n").unwrap();
+        let vfs =
+            truongpaper_we_formats::vfs::WeVirtualFileSystem::mount(dir.clone(), dir.join("core"));
+        let out = expand_includes(&vfs, "/*\n#include \"h.h\"\n*/\n#include \"h.h\"\n").unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            out.matches("INCLUDED_MARKER").count(),
+            1,
+            "commented include must not expand: {out}"
+        );
+        assert!(out.contains("#include \"h.h\""), "{out}");
+        // (4) Attribute reflection breaks at directives and resumes.
+        let decls = attribute_declarations("attribute vec4 a_P,\n#define FOO 1\na_T;\n");
+        assert_eq!(decls.len(), 2, "{decls:?}");
+        assert_eq!(decls[0], (0, "vec4".to_string(), "a_P".to_string()));
+        assert_eq!(decls[1], (1, "vec4".to_string(), "a_T".to_string()));
+        let decls = attribute_declarations("attribute vec4 a_P,\n#ifdef X\n#endif\na_T;\n");
+        assert_eq!(decls.len(), 2, "{decls:?}");
+        assert_eq!(decls[1].0, 1, "{decls:?}");
+        // (5) Conditional/post-endif uniform declarators collect.
+        let joined =
+            joined_uniform_lines("uniform vec4 g_A,\n#ifdef X\ng_B,\n#else\ng_C,\n#endif\ng_D;\n");
+        for name in ["g_B", "g_C", "g_D"] {
+            assert!(
+                joined
+                    .iter()
+                    .any(|l| l.contains("uniform") && l.contains(name)),
+                "{name} missing in {joined:?}"
+            );
+        }
+        let meta_src = "uniform float g_A, // {\"default\": 1}\n#ifdef X\ng_B,\n#endif\ng_C;\n";
+        let names: Vec<String> = parse_uniform_comment_metadata(meta_src)
+            .into_iter()
+            .map(|m| m.name)
+            .collect();
+        assert!(names.iter().any(|n| n == "g_B"), "{names:?}");
+        assert!(names.iter().any(|n| n == "g_C"), "{names:?}");
+        // (6) Varying joins break at directives and resume.
+        let joined = joined_varying_decl_lines("varying vec4 v_A,\n#define FOO 1\nv_B;\n");
+        assert!(
+            joined
+                .iter()
+                .any(|l| l.contains("v_A") && l.contains("v_B")),
+            "{joined:?}"
+        );
+        let joined = joined_varying_decl_lines("varying vec4 v_A,\n#ifdef X\nv_B,\n#endif\nv_C;\n");
+        for name in ["v_B", "v_C"] {
+            assert!(
+                joined
+                    .iter()
+                    .any(|l| l.contains("varying") && l.contains(name)),
+                "{name} missing in {joined:?}"
+            );
+        }
+        // (7) Global const ints break at directives and resume.
+        let (consts, _) = collect_global_const_ints(
+            &["const int A = 1,\n#define FOO 1\nB = 2;\n"],
+            &HashMap::new(),
+        );
+        assert_eq!(consts.get("A"), Some(&1), "{consts:?}");
+        assert_eq!(consts.get("B"), Some(&2), "{consts:?}");
+        // (2) 450 rewrite directive tracking on the MASKED line: a
+        // commented-out #define must not activate its #ifdef branch.
+        let (_, frag, _, _) = upgrade_to_naga_glsl450(
+            "varying vec4 v_X;\n",
+            "/*\n#define TP99 1\n*/\nvarying vec4 v_A;\n#ifdef TP99\nvarying vec4 v_B;\n#endif\n",
+        );
+        assert_eq!(frag.matches("layout(location").count(), 1, "{frag}");
     }
 }

@@ -813,7 +813,17 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
                 // can already draw on the fetched pages.
                 if !partial_entries.is_empty() {
                     let mut conn = db.lock();
-                    sync_photo_deck_partial(&mut conn, &deck_key, &partial_entries)?;
+                    // A sync failure must not replace the deferred
+                    // throttle outcome with a DB error: log and let the
+                    // deferred outcome below stand (mirrors the Failed
+                    // arm).
+                    if let Err(sync_err) =
+                        sync_photo_deck_partial(&mut conn, &deck_key, &partial_entries)
+                    {
+                        tracing::warn!(
+                            "could not partial-sync deck pages after a throttled fetch: {sync_err}"
+                        );
+                    }
                 }
                 if pending_network_outcome.is_none() {
                     pending_network_outcome = Some(RefillOutcome::RateLimitedOrBackedOff);
@@ -828,7 +838,15 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
                 // from an empty deck.
                 if !partial_entries.is_empty() {
                     let mut conn = db.lock();
-                    sync_photo_deck_partial(&mut conn, &deck_key, &partial_entries)?;
+                    // As in the throttled arm: log a sync failure and
+                    // keep the deferred offline outcome.
+                    if let Err(sync_err) =
+                        sync_photo_deck_partial(&mut conn, &deck_key, &partial_entries)
+                    {
+                        tracing::warn!(
+                            "could not partial-sync deck pages after an offline fetch: {sync_err}"
+                        );
+                    }
                 }
                 if pending_network_outcome.is_none() {
                     pending_network_outcome = Some(RefillOutcome::Offline);
@@ -842,7 +860,16 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
                 // end / truncation never discards pages already fetched.
                 if !partial_entries.is_empty() {
                     let mut conn = db.lock();
-                    sync_photo_deck_partial(&mut conn, &deck_key, &partial_entries)?;
+                    // Log-and-continue like the Failed arm: the
+                    // rejection below is the outcome the caller acts
+                    // on, not an unrelated DB sync error.
+                    if let Err(sync_err) =
+                        sync_photo_deck_partial(&mut conn, &deck_key, &partial_entries)
+                    {
+                        tracing::warn!(
+                            "could not partial-sync deck pages after a rejected fetch: {sync_err}"
+                        );
+                    }
                 }
                 return Err(PhotoApiError::Rejected(message));
             }

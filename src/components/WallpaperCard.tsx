@@ -166,6 +166,21 @@ export const endWallpaperRemoving = (wallpaperId: string): void => {
 /** Whether any modal is open in the DOM right now (shared, observed once). */
 export const anyModalOpenInDom = (): boolean =>
   typeof document !== 'undefined' && !!document.querySelector('[aria-modal="true"], .modal-backdrop');
+/** Per-tick cached modal query for per-card event handlers: dozens of cards
+ *  each ran a full-document querySelector on every wheel/scroll/focus event.
+ *  The first caller in a frame computes it; later callers in the same frame
+ *  reuse it, and the next frame recomputes. */
+let anyModalOpenCache: boolean | null = null;
+const anyModalOpenInDomCached = (): boolean => {
+  if (anyModalOpenCache !== null) return anyModalOpenCache;
+  anyModalOpenCache = anyModalOpenInDom();
+  if (typeof requestAnimationFrame === 'function') {
+    requestAnimationFrame(() => { anyModalOpenCache = null; });
+  } else {
+    anyModalOpenCache = null;
+  }
+  return anyModalOpenCache ?? anyModalOpenInDom();
+};
 let anyModalOpenSnapshot = false;
 const anyModalListeners = new Set<() => void>();
 let anyModalObserver: MutationObserver | null = null;
@@ -310,8 +325,15 @@ const WallpaperCardBase: React.FC<WallpaperCardProps> = ({
   // is modal-owned, not a user move away: recovery rights survive it and
   // are merely suppressed while the modal is open. DOM presence of any
   // open modal counts, not only the focused element being inside it.
-  const inModal = (node: Node | null | undefined): boolean =>
-    anyModalOpenInDom() || (node instanceof Element && !!node.closest?.('[aria-modal="true"], .modal-backdrop'));
+  const inModal = (node: Node | null | undefined): boolean => {
+    // Early-out before the document query: focus inside THIS card means no
+    // modal owns focus, so only the node's own modal ancestry can count.
+    const activeEl = document.activeElement;
+    if (activeEl instanceof Node && cardRef.current?.contains(activeEl)) {
+      return node instanceof Element && !!node.closest?.('[aria-modal="true"], .modal-backdrop');
+    }
+    return anyModalOpenInDomCached() || (node instanceof Element && !!node.closest?.('[aria-modal="true"], .modal-backdrop'));
+  };
   // Recovery rights end when focus leaves this card entirely for a real
   // control: Apply's own blur only sees the first hop (often to an in-card
   // control), so listen at the document level for focus landing outside.
@@ -342,15 +364,23 @@ const WallpaperCardBase: React.FC<WallpaperCardProps> = ({
       }
     };
     const onPointerUp = () => { pointerAwayRef.current = false; };
+    // In-flight gate (mirror the keydown handler below): wheel/touch/scroll
+    // away records only count while an apply/favorite flight is running.
+    // Unconditional pre-flight records poisoned the NEXT flight's cycle —
+    // a scroll before any flight set the away flags, and cycle-start
+    // clearing keyed on effect transitions missed remount/in-flight starts.
+    const inFlight = () => !!applyingRef.current || isWallpaperFavoritePending(idRef.current);
     // Wheel-away cancels focus recovery like pointer-away: scrolling outside
     // the card during an apply is a deliberate move away, so the settle must
     // not reclaim focus to the tile.
     const onWheel = (event: Event) => {
+      if (!inFlight()) return;
       const target = event.target;
       if (target instanceof Node && cardRef.current && !cardRef.current.contains(target) && !inModal(target)) { applyAwayRef.current = true; starAwayRef.current = true; }
     };
     // Touch-scroll / page-scroll away tracking, same rule as wheel-away.
     const onTouchScroll = (event: Event) => {
+      if (!inFlight()) return;
       const target = event.target;
       if (target instanceof Node && cardRef.current && !cardRef.current.contains(target) && !inModal(target)) { applyAwayRef.current = true; starAwayRef.current = true; }
     };
@@ -515,7 +545,8 @@ const WallpaperCardBase: React.FC<WallpaperCardProps> = ({
             // initial Enter/Space press activates the tile.
             if (event.repeat) return;
             if (removing || isWallpaperRemoving(id)) return;
-            if (canApply && !active && !applying) onApply(id);
+            // Flight begin: clear this cycle's away record always.
+            if (canApply && !active && !applying) { applyAwayRef.current = false; onApply(id); }
           }}>
           {thumb}{chips}
         </div>
@@ -531,6 +562,10 @@ const WallpaperCardBase: React.FC<WallpaperCardProps> = ({
             onClick={async () => {
               if (removing || isWallpaperRemoving(id)) return;
               if (!beginWallpaperFavorite(id)) return;
+              // Flight begin: clear this cycle's away record always (not
+              // only on the effect's pending transition, which a remount
+              // mid-flight or a same-tick modal toggle can miss).
+              starAwayRef.current = false;
               try { await onFavorite(id, !favorite); }
               catch { /* the parent surfaces the failure */ }
               finally { endWallpaperFavorite(id); }
@@ -552,7 +587,12 @@ const WallpaperCardBase: React.FC<WallpaperCardProps> = ({
               const next = event.relatedTarget as Node | null;
               if (next && !event.currentTarget.closest('.wallpaper-card')?.contains(next) && !inModal(next)) applyHadFocusRef.current = false;
             }}
-            onClick={() => { if (removing || isWallpaperRemoving(id)) return; onApply(id); }}>
+            onClick={() => {
+              if (removing || isWallpaperRemoving(id)) return;
+              // Flight begin: clear this cycle's away record always.
+              applyAwayRef.current = false;
+              onApply(id);
+            }}>
             {active ? <><Check size={13} />Current</> : applying ? 'Applying…' : 'Set as wallpaper'}
           </button>
           {onDetails && (

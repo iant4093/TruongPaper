@@ -293,6 +293,44 @@ describe('load', () => {
     expect(adds.map((c) => (c[1] as { urlOrSlug: string }).urlOrSlug)).toEqual(['gone', 'ok']); // exactly one migration, no double-write
     expect(localStorage.getItem('truongpaper.savedAlbums')).toBeNull();
   });
+
+  it('round-41 #33: TRANSIENT 404 twin — "endpoint not found (HTTP 404)" is retryable: flag NOT written, legacy keys kept verbatim, retry succeeds', async () => {
+    // Negative twin of the permanent "Album '<slug>' not found or has no
+    // public photos" shape above: a loose /not found/i classification
+    // would also exempt this TRANSIENT endpoint error, write the
+    // migrated flag, and DELETE the legacy keys — losing every saved
+    // album permanently instead of retrying next launch.
+    const legacyAlbums = JSON.stringify([{ albumSlug: 'transient-album', displayName: 'Transient', albumUrl: '', isEnabled: true, addedAt: 1 }]);
+    const legacyPresets = JSON.stringify([{ presetId: 'legacy-p404' }]);
+    localStorage.setItem('truongpaper.savedAlbums', legacyAlbums);
+    localStorage.setItem('truongpaper.presets', legacyPresets);
+    let endpointDown = true;
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'photo_list_albums') return [];
+      if (cmd === 'photo_add_album') {
+        if (endpointDown) throw new Error('endpoint not found (HTTP 404)');
+        return {};
+      }
+      return [];
+    });
+    await useAppStore.getState().refreshAll();
+    // Flag NOT written; BOTH legacy keys kept byte-identical for retry.
+    expect(localStorage.getItem('truongpaper.backendListsMigrated')).toBeNull();
+    expect(localStorage.getItem('truongpaper.savedAlbums')).toBe(legacyAlbums);
+    expect(localStorage.getItem('truongpaper.presets')).toBe(legacyPresets);
+    expect(invokeMock.mock.calls.filter((c) => c[0] === 'photo_add_album').map((c) => (c[1] as { urlOrSlug: string }).urlOrSlug))
+      .toEqual(['transient-album']);
+    // Retry next launch (endpoint healed): migration runs again from the
+    // KEPT legacy keys, writes the flag, and removes them.
+    endpointDown = false;
+    invokeMock.mockClear();
+    await useAppStore.getState().refreshAll();
+    expect(invokeMock.mock.calls.filter((c) => c[0] === 'photo_add_album').map((c) => (c[1] as { urlOrSlug: string }).urlOrSlug))
+      .toEqual(['transient-album']);
+    expect(localStorage.getItem('truongpaper.backendListsMigrated')).toBe('true');
+    expect(localStorage.getItem('truongpaper.savedAlbums')).toBeNull();
+    expect(localStorage.getItem('truongpaper.presets')).toBeNull();
+  });
 });
 
 describe('VirtualGrid first render', () => {

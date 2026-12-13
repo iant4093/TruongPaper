@@ -522,6 +522,66 @@ const PREAMBLE_NAMES: &[&str] = &[
     "log10", "saturate", "fmod", "mul", "ddx", "ddy", "atan2", "frac", "lerp",
 ];
 
+/// Joins wrapped `const` declarations onto their first physical line
+/// (continuation lines blanked, line count preserved) for the main
+/// fixup loop below: its const conversion regexes are same-line only
+/// (`[^;]+?;` per segment), so `const float k =\n u_x;` escaped
+/// conversion entirely — a global non-constant `const` at depth 0
+/// then reached naga verbatim. Joining runs until the terminating
+/// `;` (masked detection) or a `#directive` line (never folded);
+/// joined text is the comment-masked code of the span (a `//` on the
+/// starter line would otherwise swallow the joined continuations).
+fn join_wrapped_const_decls(body: &str) -> String {
+    let masked = strip_comments(body);
+    let physical: Vec<&str> = body.lines().collect();
+    let masked_lines: Vec<&str> = masked.lines().collect();
+    if physical.len() != masked_lines.len() {
+        return body.to_string();
+    }
+    let const_head_wrapped = |line: &str| -> bool {
+        let anchored = re!(r"^\s*(?:(?:static|highp|mediump|lowp)\s+)*const\s+(?:(?:static|highp|mediump|lowp)\s+)*\w+\s*")
+            .find(line)
+            .map(|m| m.end());
+        let prefixed = re!(r"^(?:.*?[;{})]|\s*.*?\b(?:else|do)\b|\s*case\b[^;{}]*?:|\s*default\s*:)(?:\s*)(?:(?:static|highp|mediump|lowp)\s+)*const\s+(?:(?:static|highp|mediump|lowp)\s+)*\w+\s*")
+            .find(line)
+            .map(|m| m.end());
+        [anchored, prefixed]
+            .into_iter()
+            .flatten()
+            .any(|end| !line[end..].contains(';'))
+    };
+    let mut out_lines: Vec<String> = Vec::with_capacity(physical.len());
+    let mut i = 0usize;
+    while i < physical.len() {
+        if const_head_wrapped(masked_lines[i]) {
+            let mut acc = masked_lines[i].trim_end().to_string();
+            let mut j = i + 1;
+            while j < physical.len() {
+                let cont_masked = masked_lines[j];
+                if cont_masked.trim().starts_with('#') {
+                    break;
+                }
+                let terminated = cont_masked.contains(';');
+                acc.push(' ');
+                acc.push_str(cont_masked.trim());
+                j += 1;
+                if terminated {
+                    break;
+                }
+            }
+            out_lines.push(acc);
+            for _ in i + 1..j {
+                out_lines.push(String::new());
+            }
+            i = j;
+        } else {
+            out_lines.push(physical[i].to_string());
+            i += 1;
+        }
+    }
+    out_lines.join("\n")
+}
+
 /// Applies every source-level fix to an include-expanded shader body.
 pub fn fixup_hlsl_source(body: &str) -> String {
     let uniforms: HashSet<String> = uniform_names(body);
@@ -1175,9 +1235,18 @@ pub fn fixup_hlsl_source(body: &str) -> String {
             }
         }
         let struct_joined: String = comment_stripped_body.clone();
-        // Struct definitions: field name -> raw field type.
-        for c in re!(r"\bstruct\s+(\w+)\s*\{").captures_iter(&struct_joined) {
+        // Struct definitions: field name -> raw field type. The name is
+        // OPTIONAL (`struct { … } s;`): anonymous definitions record
+        // under a synthetic key derived from the `{` offset (the same
+        // key the fields loop derives for a nested anonymous field
+        // type, so `o.inner.valid` resolves through both).
+        for c in re!(r"\bstruct\s+(?:(\w+)\s*)?\{").captures_iter(&struct_joined) {
             let open = c.get(0).map(|m| m.end()).unwrap_or(0).saturating_sub(1);
+            let match_start = c.get(0).map(|m| m.start()).unwrap_or(0);
+            let name_key = match c.get(1) {
+                Some(m) => m.as_str().to_string(),
+                None => format!("__anon_struct_{open}"),
+            };
             let mut depth = 0i32;
             let mut close = None;
             for (i, ch) in struct_joined[open..].char_indices() {
@@ -1196,23 +1265,91 @@ pub fn fixup_hlsl_source(body: &str) -> String {
             let Some(close) = close else {
                 continue;
             };
-            let inner = &struct_joined[open + 1..close];
+            let inner_start = open + 1;
+            let inner = &struct_joined[inner_start..close];
+            let matching_close = |s: &str, from: usize| -> Option<usize> {
+                let mut d = 0i32;
+                for (i, ch) in s[from..].char_indices() {
+                    match ch {
+                        '{' => d += 1,
+                        '}' => {
+                            d -= 1;
+                            if d == 0 {
+                                return Some(from + i);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                None
+            };
+            // Field declarations split at `;` on the TOP level only: a
+            // nested struct field (`struct Inner { bool v; } inner;`)
+            // previously fragmented at its inner `;`s, losing the
+            // field (and inventing a bogus `}`-typed field).
+            let mut chunks: Vec<(usize, &str)> = Vec::new();
+            {
+                let mut d = 0i32;
+                let mut start = 0usize;
+                for (i, ch) in inner.char_indices() {
+                    match ch {
+                        '{' => d += 1,
+                        '}' => d -= 1,
+                        ';' if d == 0 => {
+                            chunks.push((start, &inner[start..i]));
+                            start = i + 1;
+                        }
+                        _ => {}
+                    }
+                }
+                chunks.push((start, &inner[start..]));
+            }
             let mut fields: HashMap<String, String> = HashMap::new();
-            for field_decl in inner.split(';') {
+            for (chunk_off, field_decl) in chunks {
                 let rest = strip_q(field_decl).trim();
                 if rest.is_empty() {
                     continue;
                 }
-                let Some((first, after_first)) = rest.split_once(char::is_whitespace) else {
-                    continue;
-                };
-                let (raw_ty, declarators) = if first == "struct" {
-                    let after_first = after_first.trim_start();
-                    match after_first.split_once(char::is_whitespace) {
-                        Some((ty, decls)) => (ty.to_string(), decls),
-                        None => continue,
+                let struct_after = rest.strip_prefix("struct").filter(|after| {
+                    after.is_empty()
+                        || after.starts_with(|ch: char| ch.is_whitespace() || ch == '{')
+                });
+                let (raw_ty, declarators): (String, &str) = if let Some(after) = struct_after {
+                    let after = after.trim_start();
+                    if after.starts_with('{') {
+                        // Anonymous nested struct type: synthetic key
+                        // from the absolute `{` offset (field_decl's
+                        // first `{` is this nested open — qualifiers
+                        // carry no braces).
+                        let brace_abs = inner_start + chunk_off + field_decl.find('{').unwrap_or(0);
+                        let brace_in_rest = rest.find('{').unwrap_or(0);
+                        let Some(close_in_rest) = matching_close(rest, brace_in_rest) else {
+                            continue;
+                        };
+                        (
+                            format!("__anon_struct_{brace_abs}"),
+                            rest[close_in_rest + 1..].trim(),
+                        )
+                    } else if let Some(brace_at) = after.find('{') {
+                        let ty_name = after[..brace_at].trim();
+                        if !is_sv_ident(ty_name) {
+                            continue;
+                        }
+                        let brace_in_rest = rest.find('{').unwrap_or(0);
+                        let Some(close_in_rest) = matching_close(rest, brace_in_rest) else {
+                            continue;
+                        };
+                        (ty_name.to_string(), rest[close_in_rest + 1..].trim())
+                    } else {
+                        match after.split_once(char::is_whitespace) {
+                            Some((ty, decls)) if is_sv_ident(ty) => (ty.to_string(), decls),
+                            _ => continue,
+                        }
                     }
                 } else {
+                    let Some((first, after_first)) = rest.split_once(char::is_whitespace) else {
+                        continue;
+                    };
                     (first.to_string(), after_first)
                 };
                 for declarator in split_top_level(declarators.trim()) {
@@ -1222,7 +1359,51 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                     }
                 }
             }
-            struct_fields.insert(c[1].to_string(), fields);
+            struct_fields.insert(name_key.clone(), fields);
+            // Instances declared AT the definition (`struct S { … } s;`,
+            // `struct { … } a, b;`): the post-`}` segment is a bare
+            // declarator list with no type token, so the statement
+            // segment scan below never recorded it — member writes on
+            // such instances read as unknown-field targets. Nested
+            // definitions (a struct type declared as a FIELD of another
+            // struct) are fields, not variables, and a `typedef` name
+            // is a type alias, not an instance: both are skipped here
+            // (the outer fields loop above recorded the field type).
+            let nested_def = struct_body_ranges
+                .iter()
+                .any(|&(a, b)| match_start >= a && match_start < b);
+            if !nested_def {
+                let seg_start = struct_joined[..match_start]
+                    .rfind([';', '{', '}'])
+                    .map_or(0, |p| p + 1);
+                let before = &struct_joined[seg_start..match_start];
+                if !re!(r"\btypedef\b").is_match(before) {
+                    if let Some(semi_rel) = struct_joined[close + 1..].find(';') {
+                        let post = struct_joined[close + 1..close + 1 + semi_rel].trim();
+                        if !post.is_empty() {
+                            let parts = split_top_level(post);
+                            let is_fn_decl = parts.first().is_some_and(|d| {
+                                let p = d.find('(');
+                                let e = d.find('=');
+                                p.is_some_and(|pp| e.is_none_or(|ee| pp < ee))
+                            });
+                            if !is_fn_decl {
+                                for declarator in parts {
+                                    let name = clean_sv_name(declarator);
+                                    if is_sv_ident(name) {
+                                        record_sv(
+                                            &mut struct_var_types,
+                                            &mut struct_var_conflicts,
+                                            name,
+                                            &name_key,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
         // Struct-typed variables from statement segments (`S s;`,
         // `struct S a, b;` — continuators inherit the struct type).
@@ -1934,6 +2115,14 @@ pub fn fixup_hlsl_source(body: &str) -> String {
     // `float`), so `!h` in a `return` is typed by its function, not by syntax.
     let mut fn_stack: Vec<(i32, bool, &'static str)> = Vec::new();
     let mut pending_fn_is_bool: Option<(bool, &'static str)> = None;
+    // Split function headers: a return type (and optionally the name)
+    // seen at a statement boundary with no `(` yet, carried across
+    // lines until the name/`(` completes it (`float\nfoo() { … }`,
+    // `float foo\n() { … }`). The per-line header regex needs type +
+    // name + `(` on ONE line and missed both shapes, typing the
+    // body's returns by the OUTER function (or float default).
+    let mut pending_header_ret: Option<(bool, &'static str)> = None;
+    let mut pending_header_name = false;
     let mut conditionals = 0i32;
     // Names turned into `#define`s by this pass (`const float k = ...` at global scope, the
     // unsized-array alias below). A later `const` initializer mentioning one expands to the
@@ -1946,7 +2135,16 @@ pub fn fixup_hlsl_source(body: &str) -> String {
     // below (its `.main` accesses were already preserved, so
     // renaming the declaration broke the pair).
     let mut struct_field_depth: Option<i32> = None;
-    for (line_idx, line) in body.lines().enumerate() {
+    // Wrapped `const` declarations joined onto their first line (same
+    // line count, continuations blanked) so the same-line const
+    // conversion below sees them — see `join_wrapped_const_decls`.
+    let joined_const_body = join_wrapped_const_decls(body);
+    for (line_idx, line) in joined_const_body.lines().enumerate() {
+        // Pending split-header state at this line's start, for the
+        // per-segment `fn_header_types` synthesis below (the tracking
+        // block further down consumes it while updating `fn_stack`).
+        let pending_ret_at_line_start =
+            pending_header_ret.map(|(b, c)| (b, c, pending_header_name));
         let trimmed = line.trim_start();
         // A stray `#endif` / `#else` (the shader author's typo) is ignored by Wallpaper Engine.
         if re!(r"^#\s*if").is_match(trimmed) {
@@ -1984,6 +2182,10 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                 .captures_iter(&masked_line)
                 .last();
             if let Some(h) = header {
+                // A complete same-line header supersedes any split
+                // pending return type from earlier lines.
+                pending_header_ret = None;
+                pending_header_name = false;
                 let ty = h.get(1).map(|m| m.as_str()).unwrap_or("");
                 let is_bool_ret = is_bool_type_name(ty);
                 let ret_conv = conv_of_type(ty);
@@ -2013,6 +2215,137 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                     pending_fn_is_bool = None;
                 } else if masked_line.contains(';') {
                     pending_fn_is_bool = None;
+                }
+            } else if pending_header_ret.is_some() {
+                // Complete (or drop) a split header carried from
+                // earlier lines: the name/`(` may land here, the name
+                // may stand alone awaiting its `(`, or anything else
+                // (`;`, a stray `{`, a longer segment) proves the lone
+                // type token was not a header after all.
+                let (ret_bool, ret_conv) = pending_header_ret.unwrap();
+                let tail_start = masked_line.rfind([';', '{', '}']).map_or(0, |at| at + 1);
+                let tail_raw = &masked_line[tail_start..];
+                let tail = tail_raw.trim_start();
+                let tail_off = tail_start + (tail_raw.len() - tail.len());
+                let paren_end = if pending_header_name {
+                    tail.starts_with('(').then_some(tail_off + 1)
+                } else {
+                    re!(r"^(\w+)\s*\(")
+                        .captures(tail)
+                        .map(|m| tail_off + m.get(0).map(|x| x.end()).unwrap_or(0))
+                };
+                if let Some(paren_end) = paren_end {
+                    pending_header_ret = None;
+                    pending_header_name = false;
+                    let after = &masked_line[paren_end..];
+                    let brace_at = after.find('{');
+                    let semi_at = after.find(';');
+                    if brace_at.is_some_and(|b| semi_at.is_none_or(|s| b < s)) {
+                        let before = &masked_line[..tail_off];
+                        let entry = depth + before.matches('{').count() as i32
+                            - before.matches('}').count() as i32;
+                        fn_stack.push((entry, ret_bool, ret_conv));
+                        pending_fn_is_bool = None;
+                    } else if semi_at.is_some() {
+                        pending_fn_is_bool = None;
+                    } else {
+                        pending_fn_is_bool = Some((ret_bool, ret_conv));
+                    }
+                } else if !pending_header_name
+                    && !tail.is_empty()
+                    && tail
+                        .chars()
+                        .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+                    && tail
+                        .chars()
+                        .next()
+                        .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_')
+                {
+                    pending_header_name = true;
+                } else if masked_line.contains(';') || masked_line.contains('{') {
+                    pending_header_ret = None;
+                    pending_header_name = false;
+                }
+            } else {
+                // Start split-header tracking: the statement-boundary
+                // tail segment is exactly [qualifiers] <type> (name
+                // pending) or [qualifiers] <type> <name> (`(` pending)
+                // with no `(` on the line. A lone type token as a whole
+                // segment is not a valid statement otherwise, so this
+                // cannot misfire on ordinary code.
+                let tail_start = masked_line.rfind([';', '{', '}']).map_or(0, |at| at + 1);
+                let tail = masked_line[tail_start..].trim();
+                if !tail.contains('(') {
+                    let mut toks: Vec<&str> = tail.split_whitespace().collect();
+                    while toks.len() > 1
+                        && matches!(
+                            toks[0],
+                            "static"
+                                | "const"
+                                | "highp"
+                                | "mediump"
+                                | "lowp"
+                                | "flat"
+                                | "smooth"
+                                | "inline"
+                                | "extern"
+                        )
+                    {
+                        toks.remove(0);
+                    }
+                    let is_ret_type = |t: &str| {
+                        matches!(
+                            t,
+                            "bool"
+                                | "bool2"
+                                | "bool3"
+                                | "bool4"
+                                | "bvec2"
+                                | "bvec3"
+                                | "bvec4"
+                                | "float"
+                                | "int"
+                                | "uint"
+                                | "vec2"
+                                | "vec3"
+                                | "vec4"
+                                | "ivec2"
+                                | "ivec3"
+                                | "ivec4"
+                                | "uvec2"
+                                | "uvec3"
+                                | "uvec4"
+                                | "float2"
+                                | "float3"
+                                | "float4"
+                                | "int2"
+                                | "int3"
+                                | "int4"
+                                | "uint2"
+                                | "uint3"
+                                | "uint4"
+                                | "mat2"
+                                | "mat3"
+                                | "mat4"
+                                | "void"
+                        )
+                    };
+                    let is_ident_tok = |t: &str| {
+                        !t.is_empty()
+                            && t.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+                            && t.chars()
+                                .next()
+                                .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_')
+                    };
+                    if toks.len() == 1 && is_ret_type(toks[0]) {
+                        pending_header_ret =
+                            Some((is_bool_type_name(toks[0]), conv_of_type(toks[0])));
+                        pending_header_name = false;
+                    } else if toks.len() == 2 && is_ret_type(toks[0]) && is_ident_tok(toks[1]) {
+                        pending_header_ret =
+                            Some((is_bool_type_name(toks[0]), conv_of_type(toks[0])));
+                        pending_header_name = true;
+                    }
                 }
             }
         }
@@ -2612,7 +2945,7 @@ pub fn fixup_hlsl_source(body: &str) -> String {
             }
         }
         if !l.trim_start().starts_with('#') {
-            let fn_headers = fn_header_types(&l);
+            let fn_headers = fn_header_types(&l, pending_ret_at_line_start);
             l = bool_rvalue_conversion_typed(
                 &l,
                 &bools,
@@ -2728,6 +3061,18 @@ fn type_width(ty: &str) -> usize {
     }
 }
 
+/// Width an INDEXED operand of a `ty` declarator carries: a vector's
+/// width, or a matrix's ROW count (one column of `m[i]` is a
+/// `vec{rows}` — `mat4 m` indexes to a vec4 column). Matrix types
+/// record 0 in [`type_width`] (no vector width for the bare matrix),
+/// which made indexed matrix operands read width 0 in the truncation
+/// scans and never truncate (`float x = m[i];` stayed a vec4 store).
+fn decl_indexed_width(ty: &str) -> usize {
+    crate::shader_preprocessor::parse_matrix_dims(ty)
+        .map(|(_, rows)| rows)
+        .unwrap_or_else(|| type_width(ty))
+}
+
 /// Width of every vector variable declared in the shader; names declared with two different
 /// widths (shadowing) are left out.
 fn vector_widths(body: &str) -> HashMap<String, usize> {
@@ -2787,7 +3132,7 @@ fn vector_widths(body: &str) -> HashMap<String, usize> {
         // Scalars and matrices are recorded too so a shadowing declaration cancels the entry.
         // Every `*vecN`/`floatN` type takes its width from the trailing digit; the previous
         // match only recognised float vectors, leaving ivec/bvec/uvec at width 0.
-        let width = type_width(&c[1]);
+        let width = decl_indexed_width(&c[1]);
         record(&c[2], width, &mut widths);
     }
     // Grouped declarators (`vec2 a = x, b = y;`): record every name, not just the first.
@@ -2800,7 +3145,7 @@ fn vector_widths(body: &str) -> HashMap<String, usize> {
         {
             continue;
         }
-        let width = type_width(&c[1]);
+        let width = decl_indexed_width(&c[1]);
         for declarator in split_top_level(&c[2]) {
             let declarator = declarator.trim();
             // A `(` before any `=`/`[` is a function declarator, not a variable.
@@ -2965,7 +3310,7 @@ fn vector_widths(body: &str) -> HashMap<String, usize> {
             if in_struct_body(ty_pos) {
                 continue;
             }
-            let width = type_width(ty);
+            let width = decl_indexed_width(ty);
             for declarator in split_top_level(declarators) {
                 let cut = declarator.find(['=', '[', '(']).unwrap_or(declarator.len());
                 if declarator[..cut].contains('(') || declarator[cut..].starts_with('(') {
@@ -3077,7 +3422,11 @@ fn vector_widths(body: &str) -> HashMap<String, usize> {
                         | "uint3"
                         | "uint4"
                 );
-                let width = if first_is_type { type_width(first) } else { 0 };
+                let width = if first_is_type {
+                    decl_indexed_width(first)
+                } else {
+                    0
+                };
                 if first_is_type {
                     // Validate the segment is a declaration (a real name
                     // token follows the type) BEFORE inheriting its
@@ -3853,8 +4202,11 @@ fn is_bool_type_name(ty: &str) -> bool {
     ty == "bool" || ty.starts_with("bvec") || (ty.starts_with("bool") && ty.len() > 4)
 }
 
-fn fn_header_types(line: &str) -> Vec<(usize, bool, &'static str)> {
-    re!(r"(?:^|[;{}])\s*(?:(?:static|const|highp|mediump|lowp|flat|smooth|inline|extern)\s+)*(bool[234]|bvec[234]|bool|float|int|uint|vec[234]|ivec[234]|uvec[234]|float[234]|int[234]|uint[234]|mat[234]|void)\s+\w+\s*\(")
+fn fn_header_types(
+    line: &str,
+    pending_ret: Option<(bool, &'static str, bool)>,
+) -> Vec<(usize, bool, &'static str)> {
+    let mut found: Vec<(usize, bool, &'static str)> = re!(r"(?:^|[;{}])\s*(?:(?:static|const|highp|mediump|lowp|flat|smooth|inline|extern)\s+)*(bool[234]|bvec[234]|bool|float|int|uint|vec[234]|ivec[234]|uvec[234]|float[234]|int[234]|uint[234]|mat[234]|void)\s+\w+\s*\(")
         .captures_iter(line)
         .map(|h| {
             let ty = h.get(1).map(|m| m.as_str()).unwrap_or("");
@@ -3904,7 +4256,28 @@ fn fn_header_types(line: &str) -> Vec<(usize, bool, &'static str)> {
                 conv,
             )
         })
-        .collect()
+        .collect();
+    // Split-header completion synthesized from the pending return type
+    // carried over from earlier lines (`float\nfoo()…`,
+    // `float foo\n()…`): the tail segment completing it (bare name +
+    // `(`, or a bare `(` when the name was already seen) contributes
+    // a header entry at its position, inserted in offset order.
+    if let Some((is_bool, conv, name_seen)) = pending_ret {
+        let tail_start = line.rfind([';', '{', '}']).map_or(0, |at| at + 1);
+        let tail_raw = &line[tail_start..];
+        let tail = tail_raw.trim_start();
+        let tail_off = tail_start + (tail_raw.len() - tail.len());
+        let completes = if name_seen {
+            tail.starts_with('(')
+        } else {
+            re!(r"^(\w+)\s*\(").is_match(tail)
+        };
+        if completes {
+            let at = found.partition_point(|&(pos, _, _)| pos <= tail_off);
+            found.insert(at, (tail_off, is_bool, conv));
+        }
+    }
+    found
 }
 
 /// Struct name -> (field name -> raw field type spelling), recorded from
@@ -6515,7 +6888,24 @@ fn for_loop_int_bounds_typed_depth(
                                 extra_vars.push(name_raw.trim().to_string());
                                 format!("{} = {}", name_raw.trim(), wrap(rhs_raw))
                             }
-                            _ => p.to_string(),
+                            _ => {
+                                // Later declarator with NO initializer
+                                // (`int i = lo, j;`): verbatim in the
+                                // rebuilt init, but its name must still
+                                // join the condition comparison wrapping
+                                // below — otherwise `j <= hi` kept a
+                                // float bound against the int variable.
+                                let name = p.trim();
+                                if !p.contains('=')
+                                    && !name.is_empty()
+                                    && name
+                                        .chars()
+                                        .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+                                {
+                                    extra_vars.push(name.to_string());
+                                }
+                                p.to_string()
+                            }
                         }
                     })
                     .collect();
@@ -9512,7 +9902,21 @@ fn truncate_operands_typed(
                                 let last = segs.last().copied().unwrap();
                                 match last.kind {
                                     SegKind::Index => {
-                                        pending_insert.insert(chain_end, format!(".{swz}"));
+                                        // Exactly one index: the operand
+                                        // is an element/column at the
+                                        // recorded width (a matrix column
+                                        // is `vec{rows}`). A second index
+                                        // already selects a scalar
+                                        // (`m[i][j]`, `arr[i][j]`), which
+                                        // fits any target width — appending
+                                        // a swizzle there broke it.
+                                        let index_count = segs
+                                            .iter()
+                                            .filter(|s| s.kind == SegKind::Index)
+                                            .count();
+                                        if index_count == 1 {
+                                            pending_insert.insert(chain_end, format!(".{swz}"));
+                                        }
                                     }
                                     SegKind::Member => {
                                         let run = &expr[last.name_start..last.name_end];
@@ -13655,5 +14059,64 @@ mod tests {
         );
         assert!(out.contains("layout(location = FOO)"), "{out}");
         assert!(out.contains("v_A, v_B"), "{out}");
+    }
+
+    #[test]
+    fn round41_wrapped_const_split_headers_struct_instances_matrix_for() {
+        // (9) Wrapped const declarations convert like same-line ones.
+        let out = fixup_hlsl_source("uniform float u_x;\nconst float k =\n u_x;\nfloat y = k;\n");
+        assert!(out.contains("#define k (u_x)"), "{out}");
+        assert!(!out.contains("const float k"), "{out}");
+        let out = fixup_hlsl_source(
+            "uniform float u_x;\nvoid main() { const float k =\n u_x; float y = k; }\n",
+        );
+        assert!(out.contains("float k = u_x;"), "{out}");
+        assert!(!out.contains("#define k"), "{out}");
+        // (10) Split function headers type returns like same-line ones.
+        let same = fixup_hlsl_source("float getW() { vec4 h; return !h; }\n");
+        for src in [
+            "float\ngetW()\n{\n vec4 h;\n return !h;\n}\n",
+            "float getW\n()\n{\n vec4 h;\n return !h;\n}\n",
+            "float getW(\n)\n{\n vec4 h;\n return !h;\n}\n",
+        ] {
+            let out = fixup_hlsl_source(src);
+            assert!(out.contains("return float(!bool(h));"), "{src:?} -> {out}");
+        }
+        assert!(same.contains("return float(!bool(h));"), "{same}");
+        // Bool split header: `return !h` converts bool-typed (negation
+        // through `bool(...)` only, never the float family wrap).
+        let out = fixup_hlsl_source("bool\ngetF()\n{\n vec4 h;\n return !h;\n}\n");
+        assert!(out.contains("return !bool(h);"), "{out}");
+        assert!(!out.contains("float(!bool(h))"), "{out}");
+        // (11) Instances at the definition (named + anonymous) record
+        // their struct type; nested anonymous fields resolve.
+        let out = fixup_hlsl_source(
+            "bool flag;\nstruct S { bool valid; float v; } s;\nvoid main() { s.v = flag; s.valid = flag; }\n",
+        );
+        assert!(out.contains("s.v = float(flag);"), "{out}");
+        assert!(out.contains("s.valid = flag;"), "{out}");
+        let out = fixup_hlsl_source(
+            "bool flag;\nstruct { bool valid; float v; } a;\nvoid main() { a.v = flag; a.valid = flag; }\n",
+        );
+        assert!(out.contains("a.v = float(flag);"), "{out}");
+        assert!(out.contains("a.valid = flag;"), "{out}");
+        let out = fixup_hlsl_source(
+            "bool flag;\nstruct S { struct { bool valid; float v; } inner; } s;\nvoid main() { s.inner.v = flag; s.inner.valid = flag; }\n",
+        );
+        assert!(out.contains("s.inner.v = float(flag);"), "{out}");
+        assert!(out.contains("s.inner.valid = flag;"), "{out}");
+        // (12) Matrix indexed columns truncate at the column width.
+        let out = fixup_hlsl_source(
+            "mat4 m;\nvoid main() { vec2 v = m[1]; float x = m[2]; vec4 w = m[0]; float y = m[1][2]; }\n",
+        );
+        assert!(out.contains("m[1].xy"), "{out}");
+        assert!(out.contains("m[2].x"), "{out}");
+        assert!(out.contains("w = m[0];"), "{out}");
+        assert!(out.contains("y = m[1][2];"), "{out}");
+        // (13) Grouped for-init later declarator without initializer
+        // still joins the condition wrapping.
+        let out = for_loop_int_bounds("for (int i = lo, j; i <= hi && j <= hj; i++) {}");
+        assert!(out.contains("j <= int(hj)"), "{out}");
+        assert!(out.contains("int i = int(lo), j;"), "{out}");
     }
 }

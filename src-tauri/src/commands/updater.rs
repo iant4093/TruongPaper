@@ -217,24 +217,67 @@ pub async fn update_feed_status(app: tauri::AppHandle) -> String {
     for url_template in &endpoints {
         let url = substitute_updater_endpoint(url_template, &app);
         match client.get(&url).send().await {
-            Ok(res) if res.status().is_success() => return "ok".into(),
+            Ok(mut res) if res.status().is_success() => {
+                // A 200 alone is not a healthy feed: a captive portal / wrong
+                // endpoint can answer 200 with an HTML or empty body that the
+                // updater would reject as an unparseable manifest. Read the
+                // body (bounded) and require it to parse as JSON before
+                // reporting `ok`; a parse failure is a diagnostic, and the
+                // next endpoint still gets its turn.
+                const MAX_FEED_BODY_BYTES: usize = 1024 * 1024;
+                let mut body: Vec<u8> = Vec::new();
+                let mut body_ok = true;
+                loop {
+                    match res.chunk().await {
+                        Ok(Some(chunk)) => {
+                            if body.len() + chunk.len() > MAX_FEED_BODY_BYTES {
+                                body_ok = false;
+                                break;
+                            }
+                            body.extend_from_slice(&chunk);
+                        }
+                        Ok(None) => break,
+                        Err(_) => {
+                            body_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if body_ok
+                    && !body.is_empty()
+                    && serde_json::from_slice::<serde_json::Value>(&body).is_ok()
+                {
+                    return "ok".into();
+                }
+                if first_failure.is_none() {
+                    first_failure = Some(
+                        "update feed endpoint answered 200 with an unparseable manifest".into(),
+                    );
+                }
+            }
             Ok(res) if res.status() == reqwest::StatusCode::NOT_FOUND => {
                 not_found_count += 1;
             }
             Ok(res) => {
                 if first_failure.is_none() {
-                    first_failure = Some(format!("GitHub answered HTTP {}", res.status()));
+                    first_failure = Some(format!(
+                        "update feed endpoint answered HTTP {}",
+                        res.status()
+                    ));
                 }
             }
             Err(e) if e.is_timeout() => {
                 if first_failure.is_none() {
-                    first_failure = Some("GitHub didn’t answer within 15 seconds".into());
+                    first_failure =
+                        Some("update feed endpoint didn’t answer within 15 seconds".into());
                 }
             }
             Err(e) if e.is_connect() => {
                 if first_failure.is_none() {
-                    first_failure =
-                        Some("couldn’t connect to GitHub (offline, VPN or firewall?)".into());
+                    first_failure = Some(
+                        "couldn’t connect to the update feed endpoint (offline, VPN or firewall?)"
+                            .into(),
+                    );
                 }
             }
             Err(e) => {
@@ -471,8 +514,18 @@ fn relaunch_after_update(app: &tauri::AppHandle) -> ! {
                                         nohup \"$exe\" >> \"$log\" 2>&1 & \
                                       fi; \
                                       child=$!; \
-                                      sleep 2; \
-                                      if kill -0 \"$child\" 2>/dev/null; then break; fi; \
+                                      i=0; \
+                                      while [ \"$i\" -lt 200 ] && kill -0 \"$child\" 2>/dev/null; do \
+                                        sleep 0.05; i=$((i + 1)); \
+                                      done; \
+                                      if kill -0 \"$child\" 2>/dev/null; then \
+                                        if ! kill -0 \"$pid\" 2>/dev/null; then break; fi; \
+                                        i=0; \
+                                        while [ \"$i\" -lt 600 ] && kill -0 \"$pid\" 2>/dev/null; do \
+                                          sleep 0.05; i=$((i + 1)); \
+                                        done; \
+                                        if kill -0 \"$child\" 2>/dev/null; then break; fi; \
+                                      fi; \
                                     done; \
                                   fi; \
                                   rm -f \"$status\"; exit \"$rc\"";
@@ -631,8 +684,14 @@ fn rotate_relaunch_log(path: &std::path::Path) {
         Ok(file) => file,
         Err(_) => return,
     };
+    // Re-stat at read time (the sampled `meta.len()` above can be stale by
+    // now): seek from the handle's current length, never the sample.
+    let current_len = match file.metadata() {
+        Ok(m) if m.len() > RELAUNCH_LOG_MAX_BYTES => m.len(),
+        _ => return,
+    };
     if file
-        .seek(SeekFrom::Start(meta.len() - RELAUNCH_LOG_KEEP_BYTES))
+        .seek(SeekFrom::Start(current_len - RELAUNCH_LOG_KEEP_BYTES))
         .is_err()
     {
         return;
@@ -641,12 +700,32 @@ fn rotate_relaunch_log(path: &std::path::Path) {
     if file.read_to_end(&mut tail).is_err() {
         return;
     }
-    if let Ok(mut out) = std::fs::OpenOptions::new()
-        .write(true)
-        .truncate(true)
-        .open(path)
-    {
-        let _ = out.write_all(&tail);
+    drop(file);
+    // Atomic replace: write the tail to a sibling temp file and rename it
+    // over the log, instead of truncating the live log in place (a crash
+    // mid truncate+rewrite lost the whole tail, and a helper appending
+    // during the rewrite raced the truncate). A failed rename leaves the
+    // original log untouched; the temp is cleaned up.
+    let tmp_path = {
+        let mut name = path.as_os_str().to_owned();
+        name.push(".rotate-tmp");
+        std::path::PathBuf::from(name)
+    };
+    let write_tmp = (|| -> std::io::Result<()> {
+        let mut out = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp_path)?;
+        out.write_all(&tail)?;
+        out.sync_all()
+    })();
+    if write_tmp.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+        return;
+    }
+    if std::fs::rename(&tmp_path, path).is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
     }
 }
 

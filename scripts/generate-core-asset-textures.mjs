@@ -6,7 +6,7 @@
 // and written as uncompressed RGBA8888 TEXV0005 / TEXB0003 files.
 //
 // Usage: node scripts/generate-core-asset-textures.mjs
-import { mkdirSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -717,6 +717,21 @@ const patternFiles = {};
   files['uniform_256.tex'] = texFile(size, size, toRgba(size, [ch(), ch(), ch()]));
 }
 
+// Sweep stale `*.tex.tmp-*` siblings left by interrupted earlier runs
+// (recursively under a destination dir) so they cannot accumulate or be
+// mistaken for assets; withFileTypes keeps this off symlink targets.
+function sweepStaleTemps(dir) {
+  if (!existsSync(dir)) return;
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      sweepStaleTemps(full);
+    } else if (entry.isFile() && /\.tex\.tmp-\d+$/.test(entry.name)) {
+      try { unlinkSync(full); } catch { /* best effort: the write below overwrites its own temp */ }
+    }
+  }
+}
+
 for (const [dir, entries] of [
   [join(outDir, '../gradient'), gradientFiles],
   [join(outDir, '../pattern'), patternFiles],
@@ -725,14 +740,25 @@ for (const [dir, entries] of [
   [join(outDir, '../particle'), particleFiles],
 ]) {
   mkdirSync(dir, { recursive: true });
+  sweepStaleTemps(dir);
   for (const [name, bytes] of Object.entries(entries)) {
     mkdirSync(dirname(join(dir, name)), { recursive: true });
     // Write via a sibling temp file + rename so an interrupted run cannot
     // leave a truncated .tex that a later run mistakes for the complete asset.
+    // Any failure before the rename completes removes the sibling temp
+    // (finally), so no orphan `.tex.tmp-*` survives a failed write.
     const dest = join(dir, name);
     const tmp = `${dest}.tmp-${process.pid}`;
-    writeFileSync(tmp, bytes);
-    renameSync(tmp, dest);
+    let renamed = false;
+    try {
+      writeFileSync(tmp, bytes);
+      renameSync(tmp, dest);
+      renamed = true;
+    } finally {
+      if (!renamed) {
+        try { unlinkSync(tmp); } catch { /* temp may not have been created */ }
+      }
+    }
     console.log(`wrote ${name} (${bytes.length} bytes)`);
   }
 }

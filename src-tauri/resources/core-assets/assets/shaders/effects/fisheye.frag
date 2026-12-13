@@ -12,7 +12,7 @@ uniform vec2 g_Center; // {"material":"center","label":"ui_editor_properties_cen
 void main() {
 	float aspect = g_Texture0Resolution.z / max(g_Texture0Resolution.w, 1.0);
 	vec2 d = (v_TexCoord - g_Center) * vec2(aspect, 1.0);
-	float k = saturate(length(d) / g_Size);
+	float k = saturate(length(d) / max(g_Size, 1e-4));
 	float scale = mix(1.0, k, g_Strength * (1.0 - k * k) * texSample2D(g_Texture1, v_TexCoord).r);
 	vec2 uv = g_Center + d * scale / vec2(aspect, 1.0);
 	gl_FragColor = texSample2D(g_Texture0, uv);

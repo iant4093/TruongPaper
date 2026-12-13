@@ -21,6 +21,13 @@ use std::path::{Path, PathBuf};
 /// pending. Its first line is the old folder the stored paths still point at.
 const MIGRATION_MARKER: &str = ".truongpaper-data-migration";
 
+/// Persisted pre-move interior-link snapshot (folded rel segments as JSON)
+/// written under the new root before any entry is renamed (see
+/// `persist_premove_link_manifest`): the in-process snapshot alone is lost
+/// on a crash-restart after the move, and the resumed rewrite then
+/// collapses `link\..\` tails it can no longer see under the old root.
+const LINK_RELS_MANIFEST: &str = ".truongpaper-data-migration-link-rels";
+
 /// `<app_data_dir>/wallpapers/photos`: the Photos API cache root every consumer
 /// (preview server, EXIF captions) confines its opens to.
 pub fn photos_root(app_data_dir: &Path) -> PathBuf {
@@ -144,6 +151,11 @@ fn write_marker(new_dir: &Path, old_dir: &Path) -> std::io::Result<()> {
 
 fn clear_marker(new_dir: &Path) {
     let _ = std::fs::remove_file(marker_path(new_dir));
+    // The persisted pre-move link snapshot (see
+    // `persist_premove_link_manifest`) is only needed while the migration
+    // is pending; clear it with the marker so a later, unrelated move
+    // never inherits a stale snapshot from a completed one.
+    let _ = std::fs::remove_file(new_dir.join(LINK_RELS_MANIFEST));
 }
 
 /// Folds one char for case-insensitive comparison the way Unicode case folding
@@ -310,6 +322,35 @@ fn lexical_normalize_dir(value: &str) -> String {
     format!("{prefix}{}", components.join("\\"))
 }
 
+/// Lexically normalizes a dir spelling like [`lexical_normalize_dir`] but
+/// WITHOUT collapsing `..` components: only `.` components and duplicate
+/// separators are dropped, and every `..` stays as its own segment. This
+/// is the key form for suffix-variant grouping: collapsing `..` would
+/// conflate `<root>\link\..\w` (physically the link target's parent `w`)
+/// with plain `<root>\w`, grouping unrelated marker rows together.
+fn uncollapsed_dir_key(value: &str) -> String {
+    let unified = strip_verbatim_prefix(value);
+    let trimmed = unified.trim_end_matches(['\\', '/']);
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let (prefix, rest): (String, &str) = if trimmed.starts_with(r"\\") {
+        (r"\\".to_string(), &trimmed[2..])
+    } else if trimmed.len() >= 2 && trimmed.as_bytes()[1] == b':' {
+        let (drive, after) = trimmed.split_at(2);
+        (format!("{drive}\\"), after)
+    } else if trimmed.starts_with('\\') {
+        ("\\".to_string(), trimmed)
+    } else {
+        (String::new(), trimmed)
+    };
+    let components: Vec<&str> = rest
+        .split('\\')
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect();
+    format!("{prefix}{}", components.join("\\"))
+}
+
 /// Whether two embedded dir suffixes denote the same folder under any
 /// spelling (verbatim prefix, separator style, repeated separators,
 /// `.`/`..` components, trailing separator, case).
@@ -344,15 +385,31 @@ fn same_dir_suffix_canonical(a: &str, b: &str) -> bool {
 /// (filesystem scans) every suffix against every candidate.
 fn suffix_variant_keys(value: &str) -> Vec<String> {
     fn suffix_variants(value: &str) -> Vec<String> {
-        let lex = lexical_normalize_dir(value);
+        // Uncollapsed lexical form (see `uncollapsed_dir_key`): feeding the
+        // `..`-collapsing lexical form into variant expansion would
+        // manufacture a collapsed variant whose key conflates
+        // `link\..\w` with `\w`.
+        let lex = uncollapsed_dir_key(value);
         let os_form = lex.replace('\\', &std::path::MAIN_SEPARATOR.to_string());
         let mut variants = expanded_dir_variants(&[lex, os_form]);
         variants.push(canonical_dir_string(Path::new(value)));
         variants
     }
+    // Drop purely-collapsed variants: expansion helpers canonicalize with
+    // `..` popping, which manufactures a variant whose key is the lexical
+    // collapse of the input (`link\..\w` -> `\w`). When collapsing would
+    // change the key, that collapsed key must not group this suffix with
+    // the plain collapsed spelling — keys stay on the uncollapsed segment
+    // list (`..` preserved). Physical variants resolving elsewhere keep
+    // their (different) keys.
+    let raw_key = fold_case(&uncollapsed_dir_key(value));
+    let collapsed_key = fold_case(&uncollapsed_dir_key(&lexical_normalize_dir(value)));
     let mut keys: Vec<String> = Vec::new();
     for variant in suffix_variants(value) {
-        let key = fold_case(&lexical_normalize_dir(&variant));
+        let key = fold_case(&uncollapsed_dir_key(&variant));
+        if key == collapsed_key && collapsed_key != raw_key {
+            continue;
+        }
         if !keys.contains(&key) {
             keys.push(key);
         }
@@ -605,6 +662,24 @@ fn segments_start_with(segments: &[&str], prefix: &[&str]) -> bool {
             .all(|(a, b)| fold_case(a) == fold_case(b))
 }
 
+/// Detection-only normalized segments of a dir spelling: verbatim prefix
+/// stripped (`\\?\C:\…`, `//?/UNC/…`), separators unified, duplicate
+/// separators and `.` segments dropped. `..` segments are preserved as
+/// segments (never collapsed — collapsing across a link component is
+/// exactly the misread the moved-link detection exists to prevent).
+/// Raw prefix matching on the unnormalized spelling missed verbatim- or
+/// junk-prefixed values entirely, so the link-rel prefix match runs on
+/// these segments for both the value and the root variants. The tail
+/// itself is re-joined from these segments by the caller.
+fn detection_segments(value: &str) -> Vec<String> {
+    let stripped = strip_verbatim_prefix(value);
+    dir_segments(&stripped)
+        .into_iter()
+        .filter(|seg| !seg.is_empty() && *seg != ".")
+        .map(str::to_string)
+        .collect()
+}
+
 /// When `value` runs through a *moved interior link* followed by `..`
 /// under one of `root_variants` (`<root>\link\..\w`, also the
 /// `link\sub\..\..\w` / `link\.\..\w` spellings whose link-relative
@@ -626,19 +701,26 @@ fn moved_link_old_prefix_len(
     if link_rels.is_empty() {
         return None;
     }
-    let segments = dir_segments(value);
+    // Detection-normalized segments (verbatim/junk prefixes stripped,
+    // duplicate separators and `.` dropped) for both sides: a raw prefix
+    // match missed `\\?\C:\old\link\..\w` or `C:\old\\.\link\..\w`
+    // spellings of the very same moved-link path.
+    let segments = detection_segments(value);
+    let segment_refs: Vec<&str> = segments.iter().map(String::as_str).collect();
     for variant in root_variants {
-        let mut vsegs = dir_segments(variant);
-        while vsegs.len() > 1 && vsegs.last().is_some_and(|s| s.is_empty()) {
-            vsegs.pop();
-        }
-        if vsegs.is_empty() || !segments_start_with(&segments, &vsegs) {
+        let vsegs_owned = detection_segments(variant);
+        let vsegs: Vec<&str> = vsegs_owned.iter().map(String::as_str).collect();
+        if vsegs.is_empty() || !segments_start_with(&segment_refs, &vsegs) {
             continue;
         }
         let rest = &segments[vsegs.len()..];
+        let rest_refs: Vec<&str> = rest.iter().map(String::as_str).collect();
         for rel in link_rels {
             if rel.len() >= rest.len()
-                || !segments_start_with(rest, &rel.iter().map(String::as_str).collect::<Vec<_>>())
+                || !segments_start_with(
+                    &rest_refs,
+                    &rel.iter().map(String::as_str).collect::<Vec<_>>(),
+                )
             {
                 continue;
             }
@@ -655,9 +737,17 @@ fn moved_link_old_prefix_len(
                 if segment.is_empty() || *segment == "." {
                     continue;
                 } else if *segment == ".." {
-                    if normalized.pop().is_none() {
+                    // Resolve the link rel FIRST, then `..`: a `..` that
+                    // pops at or below the link-rel depth leaves the link
+                    // (physically: into the link target's parent chain),
+                    // and that escape STICKS even if a later segment
+                    // re-enters a same-named component (`link\..\link\w`
+                    // is NOT inside the link — checking only the final
+                    // normalized prefix misread it as still inside).
+                    if normalized.len() <= rel.len() {
                         escaped_link = true;
                     }
+                    normalized.pop();
                 } else {
                     normalized.push(segment.to_string());
                 }
@@ -689,7 +779,11 @@ fn rewrite_dir_prefix_expanded(
     // preserve the tail verbatim under the new root instead of letting
     // any candidate collapse `link\..` against the old root.
     if let Some(old_seg_count) = moved_link_old_prefix_len(value, expanded_olds, link_rels) {
-        let segments = dir_segments(value);
+        // `old_seg_count` counts detection-normalized segments (see
+        // `detection_segments`); join the tail from the same normalized
+        // segment list so the slice index stays aligned for
+        // verbatim/junk-prefixed spellings.
+        let segments = detection_segments(value);
         let tail = segments[old_seg_count..].join("\\");
         let new_trimmed = new.trim_end_matches(['\\', '/']);
         return if tail.is_empty() {
@@ -1847,14 +1941,78 @@ static PREMOVE_LINK_RELS: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<String, Vec<Vec<String>>>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
-fn snapshot_premove_links(root: &Path) {
+/// Persists the pre-move snapshot to [`LINK_RELS_MANIFEST`] under `new_dir`
+/// (temp file + rename, like the migration marker): a crash after the move
+/// but before the rewrite loses the process-local snapshot, and the
+/// restarted rewrite must still preserve `link\..\` tails from rels that
+/// no longer exist under the old root. Returns the snapshot it persisted.
+fn persist_premove_link_manifest(root: &Path, new_dir: &Path) -> std::io::Result<Vec<Vec<String>>> {
     let rels: Vec<Vec<String>> = capture_interior_links(root)
         .iter()
         .filter_map(|(link, _)| link_rel_segments(root, link))
         .collect();
     if let Ok(mut guard) = PREMOVE_LINK_RELS.lock() {
-        guard.insert(root.display().to_string(), rels);
+        guard.insert(root.display().to_string(), rels.clone());
     }
+    let text = serde_json::to_string(&rels)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+    std::fs::create_dir_all(new_dir)?;
+    let tmp = new_dir.join(format!("{LINK_RELS_MANIFEST}.tmp-{}", std::process::id()));
+    // `create_new` (O_EXCL) like the marker temp: never write through a
+    // pre-planted symlink at the predictable temp name; reclaim one stale
+    // regular leftover from a pid-reused crash, fail closed otherwise.
+    let create_tmp = || {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+    };
+    let mut file = match create_tmp() {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            let meta = std::fs::symlink_metadata(&tmp)?;
+            if !meta.file_type().is_file() {
+                return Err(err);
+            }
+            std::fs::remove_file(&tmp)?;
+            create_tmp()?
+        }
+        Err(err) => return Err(err),
+    };
+    use std::io::Write as _;
+    let written = file
+        .write_all(text.as_bytes())
+        .and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(err) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if std::fs::rename(&tmp, new_dir.join(LINK_RELS_MANIFEST)).is_err() {
+        let _ = std::fs::remove_file(new_dir.join(LINK_RELS_MANIFEST));
+        std::fs::rename(&tmp, new_dir.join(LINK_RELS_MANIFEST))?;
+    }
+    #[cfg(unix)]
+    {
+        std::fs::File::open(new_dir)?.sync_all()?;
+    }
+    Ok(rels)
+}
+
+/// Reads the persisted pre-move snapshot under `new_dir` (empty when
+/// absent/unreadable/oversized — the in-process snapshot and live captures
+/// still apply).
+fn read_persisted_link_manifest(new_dir: &Path) -> Vec<Vec<String>> {
+    const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
+    let path = new_dir.join(LINK_RELS_MANIFEST);
+    match std::fs::metadata(&path) {
+        Ok(meta) if meta.is_file() && meta.len() <= MAX_MANIFEST_BYTES => {}
+        _ => return Vec::new(),
+    }
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<Vec<String>>>(&text).unwrap_or_default()
 }
 
 /// The rewrite's link-relative context: the pre-move snapshot, plus
@@ -1868,11 +2026,20 @@ fn snapshot_premove_links(root: &Path) {
 /// snapshot after a restart; whatever links remain under the old root
 /// are by construction pre-move links).
 fn rewrite_link_rels(old_dir: &Path, new_dir: &Path) -> Vec<Vec<String>> {
-    let snapshot: Vec<Vec<String>> = PREMOVE_LINK_RELS
+    // In-process snapshot first, then the persisted manifest from a
+    // previous (crashed) process: on a crash-restart resume the
+    // process-local snapshot is gone, but the manifest written before
+    // the move still records every pre-move link rel.
+    let mut snapshot: Vec<Vec<String>> = PREMOVE_LINK_RELS
         .lock()
         .ok()
         .and_then(|guard| guard.get(&old_dir.display().to_string()).cloned())
         .unwrap_or_default();
+    for rel in read_persisted_link_manifest(new_dir) {
+        if !snapshot.contains(&rel) {
+            snapshot.push(rel);
+        }
+    }
     let mut rels: Vec<Vec<String>> = snapshot.clone();
     for (link, _) in capture_interior_links(old_dir) {
         if let Some(rel) = link_rel_segments(old_dir, &link) {
@@ -1911,9 +2078,12 @@ fn move_contents(old_dir: &Path, new_dir: &Path, db_name: &str) -> std::io::Resu
     // Snapshot interior link targets BEFORE anything is renamed: after
     // the move the old root no longer has these components, and the
     // post-move rewrite (see `rewrite_link_rels`) needs their relative
-    // paths to preserve `link\..\` tails verbatim.
-    snapshot_premove_links(old_dir);
+    // paths to preserve `link\..\` tails verbatim. The snapshot is
+    // persisted under the new root (not only process-local) so a
+    // crash-restart resume still has it; nothing has been renamed yet,
+    // so a persist failure aborts cleanly with the marker kept.
     std::fs::create_dir_all(new_dir)?;
+    persist_premove_link_manifest(old_dir, new_dir)?;
     // Fold the WAL into the main file while it is still in the old folder, so the database
     // rename below moves a complete file and the (now empty) sidecars can be dropped. A
     // crash after this point just re-checkpoints on the next launch.
@@ -1981,7 +2151,9 @@ fn move_contents(old_dir: &Path, new_dir: &Path, db_name: &str) -> std::io::Resu
                 // recursively, moving only entries that do not exist yet,
                 // instead of skipping the whole subtree in the old folder.
                 let mut visited = std::collections::HashSet::new();
-                if let Err(err) = merge_dir_recursive(&from, &to, &mut done, &mut visited) {
+                if let Err(err) =
+                    merge_dir_recursive(&from, &to, &mut done, &mut visited, 0, old_dir, new_dir)
+                {
                     rollback(&done);
                     return Err(std::io::Error::new(
                         err.kind(),
@@ -2026,7 +2198,7 @@ fn move_contents(old_dir: &Path, new_dir: &Path, db_name: &str) -> std::io::Resu
             }
             continue;
         }
-        if let Err(err) = std::fs::rename(&from, &to) {
+        if let Err(err) = rename_entry_maybe_remap_link(&from, &to, old_dir, new_dir) {
             rollback(&done);
             return Err(std::io::Error::new(
                 err.kind(),
@@ -2041,12 +2213,118 @@ fn move_contents(old_dir: &Path, new_dir: &Path, db_name: &str) -> std::io::Resu
 /// Moves every entry of `from` that does not exist in `to` into `to`, recursing
 /// into subdirectories present on both sides. Moved pairs are recorded in `done`
 /// so a later failure rolls the merge back like the top-level moves.
+/// Renames `from` to `to`, remapping an absolute symlink/junction target
+/// that pointed into `old_root` onto its `new_root` counterpart: a plain
+/// rename preserves the link's target text verbatim, so an absolute
+/// interior link would keep dangling at the old root after the move.
+/// Relative targets resolve identically under the new root and are left
+/// untouched. The link is recreated with the mapped target when (and only
+/// when) the mapping changes it.
+fn rename_entry_maybe_remap_link(
+    from: &Path,
+    to: &Path,
+    old_root: &Path,
+    new_root: &Path,
+) -> std::io::Result<()> {
+    // Capture the link target (and its dir-ness for Windows recreation)
+    // BEFORE the rename replaces the path.
+    let link_target: Option<(PathBuf, bool)> = match std::fs::symlink_metadata(from) {
+        Ok(meta) if meta.file_type().is_symlink() => std::fs::read_link(from).ok().map(|target| {
+            let is_dir = std::fs::metadata(&target)
+                .map(|m| m.is_dir())
+                .unwrap_or(false);
+            (target, is_dir)
+        }),
+        _ => None,
+    };
+    std::fs::rename(from, to)?;
+    let Some((target, target_is_dir)) = link_target else {
+        return Ok(());
+    };
+    #[cfg(unix)]
+    let _ = target_is_dir; // only the Windows recreation below needs it
+    if !target.is_absolute() {
+        return Ok(());
+    }
+    let target_text = target.to_string_lossy();
+    let mapped = [
+        old_root.display().to_string(),
+        canonical_dir_string(old_root),
+    ]
+    .iter()
+    .find_map(|old_variant| {
+        let rewritten =
+            path_with_new_prefix(&target_text, old_variant, &new_root.display().to_string());
+        (rewritten != target_text).then_some(PathBuf::from(rewritten))
+    });
+    let Some(mapped) = mapped else {
+        return Ok(());
+    };
+    // Recreate the link at `to` with the mapped target. On failure,
+    // restore the original target text so the entry is never lost.
+    let remove_link = |path: &Path| -> std::io::Result<()> {
+        #[cfg(windows)]
+        {
+            if target_is_dir {
+                return std::fs::remove_dir(path);
+            }
+        }
+        std::fs::remove_file(path)
+    };
+    let create_link = |target: &Path, link: &Path| -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link)
+        }
+        #[cfg(windows)]
+        {
+            if target_is_dir {
+                std::os::windows::fs::symlink_dir(target, link)
+            } else {
+                std::os::windows::fs::symlink_file(target, link)
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (target, link);
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "symlink recreation unsupported on this platform",
+            ))
+        }
+    };
+    remove_link(to)?;
+    if let Err(err) = create_link(&mapped, to) {
+        // Best-effort restore of the original link text.
+        let _ = create_link(&target, to);
+        return Err(err);
+    }
+    Ok(())
+}
+
 fn merge_dir_recursive(
     from: &Path,
     to: &Path,
     done: &mut Vec<(PathBuf, PathBuf)>,
     visited: &mut std::collections::HashSet<PathBuf>,
+    depth: usize,
+    old_root: &Path,
+    new_root: &Path,
 ) -> std::io::Result<()> {
+    // Depth cap: a pathological directory nesting (or a bind-mount cycle
+    // the visited set cannot see through differing canonical forms) must
+    // fail the merge with an error instead of overflowing the stack.
+    const MAX_MERGE_DEPTH: usize = 64;
+    if depth > MAX_MERGE_DEPTH {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "directory nesting exceeds {MAX_MERGE_DEPTH} levels at {}; \
+                 refusing to merge deeper",
+                from.display()
+            ),
+        ));
+    }
     // Cycle safety: never merge the same canonical directory twice (bind mounts
     // or junctions below it could otherwise loop forever). Symlinked dirs are
     // excluded by the `symlink_metadata` checks below, so this is belt-and-braces
@@ -2070,11 +2348,11 @@ fn merge_dir_recursive(
             let src_real_dir = is_real_dir(&src);
             let dst_real_dir = is_real_dir(&dst);
             if src_real_dir && dst_real_dir {
-                merge_dir_recursive(&src, &dst, done, visited)?;
+                merge_dir_recursive(&src, &dst, done, visited, depth + 1, old_root, new_root)?;
             }
             continue;
         }
-        std::fs::rename(&src, &dst)?;
+        rename_entry_maybe_remap_link(&src, &dst, old_root, new_root)?;
         done.push((src, dst));
     }
     Ok(())
@@ -3780,6 +4058,105 @@ mod tests {
                 "{value} does not escape the link"
             );
         }
+    }
+
+    #[test]
+    fn moved_link_detection_normalizes_verbatim_and_junk_prefixes() {
+        let olds = vec![r"C:\old".to_string()];
+        let rels = vec![vec!["link".to_string()]];
+        // Verbatim prefix, duplicate separators and `.` junk in the root
+        // prefix must not defeat the link-rel prefix match (detection is
+        // normalized; `..` stays a segment).
+        for value in [
+            r"\\?\C:\old\link\..\w",
+            r"C:\old\\.\link\..\w",
+            r"\\?\UNC\old\link\..\w",
+        ] {
+            let is_unc = value.contains("UNC");
+            let matched = moved_link_old_prefix_len(
+                value,
+                &if is_unc {
+                    vec![r"\\old".to_string()]
+                } else {
+                    olds.clone()
+                },
+                &rels,
+            );
+            assert!(matched.is_some(), "{value} must be detected as moved-link");
+        }
+        // Escape-then-reenter: `link\..\link\w` pops the link rel itself,
+        // so it escapes even though the final normalized prefix reads
+        // `link` again.
+        assert!(
+            moved_link_old_prefix_len(r"C:\old\link\..\link\w", &olds, &rels).is_some(),
+            "escape-then-reenter must count as escaped"
+        );
+        // Staying inside the link never matches.
+        assert!(
+            moved_link_old_prefix_len(r"C:\old\link\sub\..\w", &olds, &rels).is_none(),
+            "sub\\.. stays inside the link"
+        );
+    }
+
+    #[test]
+    fn suffix_variant_keys_do_not_collapse_dotdot_after_link() {
+        // `link\..\w` and plain `\w` must not share a suffix-variant key:
+        // the former names the link target's parent, not the root's `w`.
+        let with_link = suffix_variant_keys(r"C:\root\link\..\w");
+        let plain = suffix_variant_keys(r"C:\root\w");
+        assert!(
+            !with_link.iter().any(|k| plain.contains(k)),
+            "link\\..\\w keys {with_link:?} must not intersect plain \\w keys {plain:?}"
+        );
+        assert!(
+            with_link.iter().any(|k| k.contains("..")),
+            "uncollapsed key keeps the .. segment: {with_link:?}"
+        );
+    }
+
+    #[test]
+    fn premove_link_manifest_survives_in_process_snapshot_loss() {
+        let root = temp("link-manifest");
+        let old = root.join("old");
+        let new = root.join("new");
+        std::fs::create_dir_all(old.join("w")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(old.join("w"), old.join("link")).unwrap();
+        #[cfg(unix)]
+        {
+            let rels = persist_premove_link_manifest(&old, &new).unwrap();
+            assert_eq!(rels, vec![vec!["link".to_string()]]);
+            // Simulate the crash-restart: drop the process-local snapshot,
+            // the persisted manifest alone must rebuild the rels.
+            if let Ok(mut guard) = PREMOVE_LINK_RELS.lock() {
+                guard.remove(&old.display().to_string());
+            }
+            let rebuilt = rewrite_link_rels(&old, &new);
+            assert!(
+                rebuilt.contains(&vec!["link".to_string()]),
+                "persisted manifest rels survive restart: {rebuilt:?}"
+            );
+            assert!(new.join(LINK_RELS_MANIFEST).is_file());
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn absolute_interior_link_targets_remap_to_new_root_on_move() {
+        let root = temp("absolute-link-remap");
+        let old = root.join("old");
+        let new = root.join("new");
+        std::fs::create_dir_all(old.join("wallpaper")).unwrap();
+        std::os::unix::fs::symlink(old.join("wallpaper"), old.join("link")).unwrap();
+        move_contents(&old, &new, "truongpaper.db").unwrap();
+        let target = std::fs::read_link(new.join("link")).unwrap();
+        assert_eq!(
+            target.to_string_lossy().replace('\\', "/"),
+            new.join("wallpaper").to_string_lossy().replace('\\', "/"),
+            "absolute interior link must point at the new-root counterpart after the move"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

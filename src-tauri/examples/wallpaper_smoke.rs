@@ -500,6 +500,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 HDR_FORMAT,
                 wgpu::PrimitiveState::default(),
             );
+            // Production also builds the Normal composite at the
+            // (8-bit) FBO format (`ensure_composite_pipeline(device,
+            // FBO_FORMAT, BlendMode::Normal)` at load): validate that
+            // format pairing too, not only the HDR one.
+            if matches!(blend, truongpaper_renderer::BlendMode::Normal) {
+                build(
+                    "scene_composite bounded Normal fs_main @FBO".into(),
+                    &modules[composite_bounded].1,
+                    "vs_main",
+                    "fs_main",
+                    &[composite_layout.clone()],
+                    Some(&simple_pipeline_layout),
+                    blend.to_wgpu_blend(),
+                    None,
+                    truongpaper_renderer::scene_renderer::FBO_FORMAT,
+                    wgpu::PrimitiveState::default(),
+                );
+            }
             build(
                 format!("scene_particle bounded {blend:?}"),
                 &modules[particle_bounded].1,
@@ -584,6 +602,45 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     ..Default::default()
                 },
             );
+        }
+        // Production `ensure_pipeline` also keys pipelines by material
+        // blend (Opaque = no blend state, Alpha = ALPHA_BLENDING) and
+        // cull mode (None/Back/Front): validate every Opaque/Alpha ×
+        // cull pairing on the same bounded model module, not only the
+        // additive/back-cull variant built above.
+        for (blend_label, blend_state) in [
+            ("opaque", None),
+            ("alpha", Some(wgpu::BlendState::ALPHA_BLENDING)),
+        ] {
+            for (cull_label, cull_mode) in [
+                ("none", None),
+                ("back", Some(wgpu::Face::Back)),
+                ("front", Some(wgpu::Face::Front)),
+            ] {
+                build(
+                    format!("model3d {blend_label} cull_{cull_label}"),
+                    &modules[model3d].1,
+                    "vs_main",
+                    "fs_main",
+                    &[model_layout.clone()],
+                    Some(&model_pipeline_layout),
+                    blend_state,
+                    Some(wgpu::DepthStencilState {
+                        format: truongpaper_renderer::model3d::DEPTH_FORMAT,
+                        depth_write_enabled: true,
+                        depth_compare: wgpu::CompareFunction::LessEqual,
+                        stencil: wgpu::StencilState::default(),
+                        bias: Default::default(),
+                    }),
+                    HDR_FORMAT,
+                    wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::TriangleList,
+                        front_face: wgpu::FrontFace::Cw,
+                        cull_mode,
+                        ..Default::default()
+                    },
+                );
+            }
         }
         drop(pipelines);
 

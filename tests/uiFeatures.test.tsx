@@ -48,6 +48,13 @@ afterEach(() => {
   // previous test would otherwise leak (and orphan-promote) into the next.
   useFeedback.setState({ toasts: [], confirm: null, confirmQueue: [] });
   useAppStore.setState(initial, true);
+  // Round-41 #24 (slice96): reset the settingsBusy registry's busy flags
+  // too — a downloadMissing/export/import batch left gated by a failed
+  // leg (gate never released) would otherwise hold `downloadingMissing`
+  // /`backupAction` across tests and disable every later Settings leg.
+  // The cap leg also releases its gate in its own finally (below); this
+  // is the belt-and-braces reset for any other gated batch.
+  setSettingsBusy({ backupAction: null, downloadingMissing: false, installing: false, savingCount: 0 });
 });
 
 const NEON = 'workshop:2841928371';
@@ -248,10 +255,16 @@ describe('toasts and confirmations', () => {
     // successor banner mounts/layout-shifts out from under a stationary
     // cursor with NO pointermove dispatched (layout shift only).
     const bannerShifted = { current: false };
+    // Round-41 #21 (slice93): rect-throw rig — while flipped on, every
+    // toast/banner rect read THROWS (hostile geometry accessor).
+    const rectThrows = { current: false };
     const surfaceRect = (settled: boolean) => (settled
       ? { x: 0, y: 0, left: 0, top: 0, right: 100, bottom: 50, width: 100, height: 50, toJSON: () => ({}) }
       : { x: 0, y: 500, left: 0, top: 500, right: 100, bottom: 550, width: 100, height: 50, toJSON: () => ({}) });
     HTMLElement.prototype.getBoundingClientRect = function (this: HTMLElement) {
+      if (rectThrows.current && (this.classList?.contains('toast') || this.classList?.contains('status-banner'))) {
+        throw new Error('getBoundingClientRect exploded (rect-throw rig41)');
+      }
       if (this.classList?.contains('toast') || this.classList?.contains('status-banner')) {
         if (bannerShifted.current && this.classList?.contains('status-banner')) {
           return surfaceRect(false) as DOMRect;
@@ -440,6 +453,34 @@ describe('toasts and confirmations', () => {
       await act(async () => { useFeedback.getState().dismiss(shiftFirstId); });
       expect(useFeedback.getState().toasts).toEqual([]);
       bannerShifted.current = false;
+      // Leg I — round-41 #21 (slice93) RECT-THROW leg: every toast rect
+      // read throws. The mount sample, the entrance-settle re-sample,
+      // and a pointermove re-sample must all be SAFE (guarded read →
+      // not hovered): no throw escapes the handlers, and the toast
+      // expires on schedule instead of pinning or crashing the sweep.
+      cleanup();
+      render(<FeedbackHost />);
+      rectThrows.current = true;
+      try {
+        moveWindowPointer(50, 25);
+        act(() => { toast.success('Rect throw toast41'); });
+        expect(screen.getByText('Rect throw toast41')).toBeTruthy();
+        await act(async () => { await vi.advanceTimersByTimeAsync(200); }); // settle sample throws → guarded
+        await act(async () => {
+          document.dispatchEvent(new MouseEvent('pointermove', { clientX: 50, clientY: 25, bubbles: true }));
+        }); // pointermove sample throws → guarded, no escape
+        // Banner twin under the same rig: mount + settle samples safe.
+        act(() => { toast.success('Rect throw banner41'); });
+        await act(async () => { await vi.advanceTimersByTimeAsync(200); });
+      } finally {
+        rectThrows.current = false;
+      }
+      // Both toasts expire on their normal schedules (toast41 at its
+      // t=4000 — the rect throws never recorded hover, so no pin).
+      await act(async () => { await vi.advanceTimersByTimeAsync(3800); });
+      expect(screen.queryByText('Rect throw toast41')).toBeNull();
+      expect(screen.queryByText('Rect throw banner41')).toBeNull();
+      expect(useFeedback.getState().toasts).toEqual([]);
     } finally {
       HTMLElement.prototype.getBoundingClientRect = realRect;
       if (hadOwnElementFromPoint) {
@@ -616,6 +657,17 @@ describe('toasts and confirmations', () => {
     expect(pendingHeldBtn.disabled).toBe(true);
     // The drop is still in effect WHILE disabled mid-flight:
     expect(document.activeElement).toBe(document.body);
+    // Round-41 #11: EXPLICIT focus manipulation WHILE DISABLED — blur
+    // the disabled Undo itself (jsdom: a no-op call on a disabled
+    // button, but the manipulation is performed and its outcome
+    // RECORDED here, before the failure below) so the stranded-on-body
+    // precondition the rAF recapture keys off is established while the
+    // button sits disabled, not merely in the synchronous pre-render
+    // window. The drop recorded here is asserted BEFORE releaseHeld()
+    // rejects the flight.
+    pendingHeldBtn.blur();
+    const droppedWhileDisabledExplicit = document.activeElement === document.body;
+    expect(droppedWhileDisabledExplicit).toBe(true);
     await act(async () => { releaseHeld(); });
     await act(async () => {});
     expect(screen.getByText('Deleted heldfocus40')).toBeTruthy();
@@ -788,6 +840,48 @@ describe('toasts and confirmations', () => {
     // The swapped-out first occupant was orphan-settled false by the
     // store reset subscription, never confirmed true.
     expect(resolveFirst).not.toHaveBeenCalledWith(true);
+    // Round-41 #18 REAL-TOKEN leg: the foreign-seeded leg above can only
+    // assert "not called with true" (a mock resolve has no token to
+    // settle). Drive the SAME swap through a REAL confirmAction promise:
+    // ask #1 (real token), then a successor reusing its id with a
+    // different resolve — ask #1's promise must settle FALSE (orphan
+    // settle-after-swap, verified by token), the successor's Cancel is
+    // refocused on its fresh mount, and its backdrop-press record is
+    // reset (panel-press on #1 must not swallow #2's bare backdrop
+    // click — the successor is evicted, its mock resolve never called).
+    const resolveSuccessor = vi.fn();
+    let realFirst!: Promise<boolean>;
+    act(() => { realFirst = confirmAction('Real token first41?', 'Yes real41', 'Panel body real41'); });
+    const realDialog1 = screen.getByRole('alertdialog', { name: 'Real token first41?' });
+    const realFirstId = useFeedback.getState().confirm!.id;
+    const realCancel1 = within(realDialog1).getByRole('button', { name: 'Cancel' });
+    expect(document.activeElement).toBe(realCancel1);
+    // Panel-origin press recorded on the REAL instance (#1)...
+    fireEvent.pointerDown(within(realDialog1).getByText('Panel body real41'));
+    const realConfirm1 = within(realDialog1).getByRole('button', { name: 'Yes real41' });
+    await act(async () => { (realConfirm1 as HTMLElement).focus(); });
+    expect(document.activeElement).toBe(realConfirm1);
+    // ...then the successor swaps in under the SAME id, different resolve.
+    await act(async () => {
+      useFeedback.setState({
+        confirm: { id: realFirstId, title: 'Real token second41?', confirmLabel: 'Yes real41', message: 'Panel body real41', resolve: resolveSuccessor } as never,
+      });
+    });
+    // Orphan settle with the REAL token promise: ask #1 resolves false.
+    await expect(realFirst).resolves.toBe(false);
+    const realDialog2 = screen.getByRole('alertdialog', { name: 'Real token second41?' });
+    const realCancel2 = within(realDialog2).getByRole('button', { name: 'Cancel' });
+    // Successor remounted under its new token: fresh Cancel node, refocused.
+    expect(realCancel2).not.toBe(realCancel1);
+    expect(document.activeElement).toBe(realCancel2);
+    // Backdrop record RESET: a bare backdrop click (no fresh press)
+    // evicts the successor despite #1's recorded panel-origin press.
+    const realBackdrop2 = realDialog2.closest('.modal-backdrop') as HTMLElement;
+    expect(realBackdrop2).toBeTruthy();
+    await act(async () => { fireEvent.click(realBackdrop2); });
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(useFeedback.getState().confirm).toBeNull();
+    expect(resolveSuccessor).not.toHaveBeenCalled();
   });
 
   it('round-36 #16: backdrop-click CANCELS (resolves false) while panel click is stopPropagation-held (does not cancel/close)', async () => {
@@ -872,6 +966,61 @@ describe('toasts and confirmations', () => {
       await act(async () => { pressDown(kind, backdrop); fireEvent.click(backdrop); });
       await vi.waitFor(() => expect(screen.queryByRole('alertdialog', { name: /Run “Press Origin App39”\?/ })).toBeNull());
       expect(useAppStore.getState().pendingUntrustedApplication).toBeNull();
+    }
+  });
+
+  it('round-41 #20 (slice93): double-click guard — detail>=2 second landing on the SUCCESSOR is blocked (successor unanswered); burst-tail third landing within the sliding window is blocked (anchor refreshed on blocked attempts)', async () => {
+    render(<FeedbackHost />);
+    // Controllable clock: the module-level guard keys off Date.now().
+    let nowMs = 1_000_000;
+    const dateSpy = vi.spyOn(Date, 'now').mockImplementation(() => nowMs);
+    try {
+      let first!: Promise<boolean>;
+      let second!: Promise<boolean>;
+      act(() => { first = confirmAction('Guard first41?', 'Yes guard41'); });
+      act(() => { second = confirmAction('Guard successor41?', 'Yes successor41', 'Successor body41'); });
+      let firstSettled: boolean | null = null;
+      let secondSettled: boolean | null = null;
+      void first.then((v) => { firstSettled = v; });
+      void second.then((v) => { secondSettled = v; });
+      const dialog1 = screen.getByRole('alertdialog', { name: 'Guard first41?' });
+      // Answer #1 deliberately (detail 1) at T: allowed, #1 settles true,
+      // the successor promotes unsettled.
+      await act(async () => { fireEvent.click(within(dialog1).getByRole('button', { name: 'Yes guard41' }), { detail: 1 }); });
+      expect(await first).toBe(true);
+      const dialog2 = screen.getByRole('alertdialog', { name: 'Guard successor41?' });
+      expect(dialog2).toBeTruthy();
+      await act(async () => {});
+      expect(firstSettled).toBe(true);
+      expect(secondSettled).toBeNull();
+      const successorBtn = within(dialog2).getByRole('button', { name: 'Yes successor41' });
+      // Second landing of the same physical double-click (detail>=2)
+      // at T+500 — inside the window: BLOCKED. The successor must stay
+      // visible and UNANSWERED (a guard-less handler answers it unseen).
+      nowMs += 500;
+      await act(async () => { fireEvent.click(successorBtn, { detail: 2 }); });
+      await act(async () => {});
+      expect(secondSettled).toBeNull();
+      expect(screen.getByRole('alertdialog', { name: 'Guard successor41?' })).toBeTruthy();
+      // Burst-tail THIRD landing at T+1000 (detail 3): still blocked —
+      // but ONLY because the blocked attempt at T+500 refreshed the
+      // window anchor (T+1000 is OUTSIDE any 600ms window from the
+      // allowed answer at T). A non-refreshing guard answers here.
+      nowMs += 500;
+      await act(async () => { fireEvent.click(successorBtn, { detail: 3 }); });
+      await act(async () => {});
+      expect(secondSettled).toBeNull();
+      expect(screen.getByRole('alertdialog', { name: 'Guard successor41?' })).toBeTruthy();
+      // Deliberate answer after the burst (detail 1, past the window
+      // measured from the last blocked attempt): LANDS — the guard is
+      // evidence-gated, not a freeze.
+      nowMs += 700;
+      await act(async () => { fireEvent.click(successorBtn, { detail: 1 }); });
+      expect(await second).toBe(true);
+      expect(secondSettled).toBe(true);
+      expect(screen.queryByRole('alertdialog')).toBeNull();
+    } finally {
+      dateSpy.mockRestore();
     }
   });
 
@@ -1001,6 +1150,62 @@ describe('toasts and confirmations', () => {
     expect(order).toEqual(['A:true', 'B:false', 'C:false']);
     expect(screen.queryByRole('alertdialog')).toBeNull();
     expect(useFeedback.getState().confirmQueue).toEqual([]);
+  });
+
+  it('round-41 #23 (slice93): HOSTILE confirmQueue seed — throwing iterator queue preserves the prefix unsettled and settles the suffix false only after a fresh verify proves it absent', async () => {
+    render(<FeedbackHost />);
+    const track = (p: Promise<boolean>) => {
+      const state: { settled: boolean | null } = { settled: null };
+      void p.then((v) => { state.settled = v; });
+      return state;
+    };
+    let first!: Promise<boolean>;
+    let second!: Promise<boolean>;
+    let third!: Promise<boolean>;
+    act(() => { first = confirmAction('Hostile head A41?', 'Yes hostile41'); });
+    act(() => { second = confirmAction('Hostile prefix B41?', 'Yes hostile41', 'Prefix body41'); });
+    act(() => { third = confirmAction('Hostile suffix C41?', 'Yes hostile41', 'Suffix body41'); });
+    const firstState = track(first);
+    const secondState = track(second);
+    const thirdState = track(third);
+    expect(screen.getByRole('alertdialog', { name: 'Hostile head A41?' })).toBeTruthy();
+    // The REAL published queue entries (token-bearing objects).
+    const realQueue = useFeedback.getState().confirmQueue;
+    expect(realQueue).toHaveLength(2);
+    const prefixEntry = realQueue[0];
+    // Seed a HOSTILE queue: iteration yields ONLY the prefix entry (B)
+    // and then THROWS. The snapshot must preserve that prefix (never
+    // discard the whole queue to empty), and the suffix (C — known to
+    // the store but absent from the partial snapshot) settles false
+    // only via the settle-after-verify path (a fresh version-stable
+    // read proves C absent while B is present in the prefix).
+    const hostileQueue = {
+      [Symbol.iterator]: function* iterator() {
+        yield prefixEntry;
+        throw new Error('confirmQueue iterator exploded41');
+      },
+    };
+    await act(async () => { useFeedback.setState({ confirmQueue: hostileQueue as never }); });
+    await act(async () => {});
+    // Head + prefix survive UNSETTLED behind the live prompt...
+    expect(firstState.settled).toBeNull();
+    expect(secondState.settled).toBeNull();
+    expect(screen.getByRole('alertdialog', { name: 'Hostile head A41?' })).toBeTruthy();
+    // ...while the suffix (never yielded) settled FALSE after verify —
+    // a whole-queue discard would settle B too; a hang-forever rescue
+    // would leave C pending. Both failures are pinned away.
+    expect(thirdState.settled).toBe(false);
+    await expect(third).resolves.toBe(false);
+    // Cleanup: answering the head promotes the preserved prefix (read
+    // through the hostile snapshot), which then answers normally.
+    const dialogA = screen.getByRole('alertdialog', { name: 'Hostile head A41?' });
+    await act(async () => { fireEvent.click(within(dialogA).getByRole('button', { name: 'Yes hostile41' })); });
+    expect(await first).toBe(true);
+    const dialogB = screen.getByRole('alertdialog', { name: 'Hostile prefix B41?' });
+    expect(within(dialogB).getByText('Prefix body41')).toBeTruthy();
+    await act(async () => { fireEvent.click(within(dialogB).getByRole('button', { name: 'Cancel' })); });
+    expect(await second).toBe(false);
+    expect(screen.queryByRole('alertdialog')).toBeNull();
   });
 });
 
@@ -2452,6 +2657,10 @@ describe('Settings: backup & restore', () => {
       expect(maxInFlight).toBeLessThanOrEqual(6);
       expect(screen.queryByRole('button', { name: /Download missing/ })).toBeNull();
     } finally {
+      // Round-41 #24 (slice96): release the gate in FINALLY — a failed
+      // mid-leg assert above must never strand the 6 in-flight downloads
+      // (and with them the downloadingMissing gate) into later tests.
+      releaseGate();
       await restoreReal();
     }
   });
@@ -2505,7 +2714,76 @@ describe('Settings: backup & restore', () => {
         t.tone === 'success' && t.message === 'Downloaded 3 wallpapers')).toBe(true));
       expect(attempts).toHaveLength(3);
     } finally {
+      // Round-41 #24 (slice96) twin: the same-tick leg's gate releases in
+      // finally too, never stranding the batch (and its busy gate).
+      releaseGate();
       await restoreReal();
+    }
+  });
+
+  it('round-41 #25 (slice96): Save/Restore in the SAME tick as the Download-missing claim are refused by the live recheck (rendered disabled flags still lag)', async () => {
+    await openApp();
+    await goto('Settings', /^Settings$/);
+    // Backend-invoke spy (pattern of the playlistsBusy gate leg): a
+    // refused Save/Restore must never reach backup_export/backup_import.
+    const internals = (window as unknown as { __TAURI_INTERNALS__: { invoke: (cmd: string, args?: unknown) => Promise<unknown> } }).__TAURI_INTERNALS__;
+    const invokeSpy = vi.spyOn(internals, 'invoke');
+    const cmdCalls = (cmd: string) => invokeSpy.mock.calls.filter(([c]) => c === cmd).length;
+    let releaseGate!: () => void;
+    const gate = new Promise<void>((resolve) => { releaseGate = resolve; });
+    const realImportBackup = useAppStore.getState().importBackup;
+    const realDownload = useAppStore.getState().downloadWorkshopItem;
+    const attempts: string[] = [];
+    await act(async () => {
+      useAppStore.setState({
+        importBackup: async () => ({
+          settings: true, hotkeysSkipped: false, autostartSkipped: false, refreshFailures: [],
+          playlists: 0, favorites: 0, wallpapers: 0,
+          missingWorkshopIds: ['3800003001', '3800003002'],
+        } as never),
+        downloadWorkshopItem: async (id: string) => { attempts.push(id); await gate; },
+      });
+    });
+    const restoreReal = async () => {
+      await act(async () => {
+        useAppStore.setState({ importBackup: realImportBackup, downloadWorkshopItem: realDownload });
+      });
+    };
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Restore from backup/ })); });
+    const confirmDialog = await screen.findByRole('alertdialog', {}, { timeout: 10000 });
+    await act(async () => { fireEvent.click(within(confirmDialog).getByRole('button', { name: 'Restore' })); });
+    const exportBefore = cmdCalls('backup_export');
+    const importBefore = cmdCalls('backup_import');
+    try {
+      const missingBtn = await screen.findByRole('button', { name: 'Download missing (2)' }, { timeout: 10000 });
+      const saveBtn = screen.getByRole('button', { name: /Save backup/ });
+      const restoreBtn = screen.getByRole('button', { name: /Restore from backup/ });
+      await act(async () => { useFeedback.setState({ toasts: [] }); });
+      // ONE tick/batch: claim the downloadMissing gate, THEN activate
+      // Save + Restore before any re-render can disable them. Their
+      // rendered closures still read downloadingMissing=false, so ONLY
+      // the synchronous live-registry recheck (getSettingsBusyState)
+      // in doExport/doImport can refuse them here.
+      await act(async () => {
+        fireEvent.click(missingBtn);
+        fireEvent.click(saveBtn);
+        fireEvent.click(restoreBtn);
+      });
+      // The single download batch claimed exactly its two ids once...
+      expect(attempts).toEqual(['3800003001', '3800003002']);
+      // ...and neither Save nor Restore got through: no backend invoke,
+      // no restore confirmation dialog.
+      expect(cmdCalls('backup_export')).toBe(exportBefore);
+      expect(cmdCalls('backup_import')).toBe(importBefore);
+      expect(screen.queryByRole('alertdialog')).toBeNull();
+      await act(async () => { releaseGate(); });
+      await waitFor(() => expect(useFeedback.getState().toasts.some((t) =>
+        t.tone === 'success' && t.message === 'Downloaded 2 wallpapers')).toBe(true));
+      expect(attempts).toHaveLength(2);
+    } finally {
+      releaseGate();
+      await restoreReal();
+      invokeSpy.mockRestore();
     }
   });
 
@@ -3766,6 +4044,22 @@ describe('status banner and photo timer', () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(2499); });
     expect(bannerText()).toContain('Banner plain36');
     await act(async () => { await vi.advanceTimersByTimeAsync(2); });
+    expect(bannerText()).toBeNull();
+    expect(useFeedback.getState().toasts).toEqual([]);
+    // Round-41 #22 (slice93) PRIMITIVE-DEPS churn leg: recreate the SAME
+    // banner snapshot as a fresh object (same id/tone, no undo) midway —
+    // the primitive-deps timer effect must NOT re-arm: expiry still
+    // lands at the ORIGINAL t=2500, not 2500ms after the churn clone.
+    // A whole-object dep would re-arm on the clone and keep it alive.
+    act(() => { toast.success('Banner churn41'); });
+    expect(bannerText()).toContain('Banner churn41');
+    await act(async () => { await vi.advanceTimersByTimeAsync(2000); }); // t=2000 of 2500
+    const churnSnapshot = useFeedback.getState().toasts[0];
+    await act(async () => { useFeedback.setState({ toasts: [{ ...churnSnapshot }] }); });
+    expect(bannerText()).toContain('Banner churn41');
+    await act(async () => { await vi.advanceTimersByTimeAsync(499); }); // t=2499: still up
+    expect(bannerText()).toContain('Banner churn41');
+    await act(async () => { await vi.advanceTimersByTimeAsync(2); }); // t=2501: ORIGINAL deadline
     expect(bannerText()).toBeNull();
     expect(useFeedback.getState().toasts).toEqual([]);
     // Error: TOAST_ERROR_MS 8000.

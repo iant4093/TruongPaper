@@ -305,10 +305,13 @@ export function VirtualGrid<T>({ items, getKey, renderItem, label, minColumn = 2
     // mounted): clear it on the filter change instead of letting it linger
     // as the roving tab stop or resurrect on a later rewindow.
     if (focusKey && !items.some((item) => getKey(item) === focusKey)) {
-      if (pendingFocus.current === focusKey) pendingFocus.current = null;
+      // clearPendingFocus also drops jumpTopRef — a stale no-scroller jump
+      // target must not survive the stale-key clear and rewindow the grid
+      // back to the abandoned row on the next measure.
+      if (pendingFocus.current === focusKey) clearPendingFocus();
       setFocusKey(null);
     } else if (focusKey && prevVisibleKeysRef.current.has(focusKey) && !nowKeys.has(focusKey) && !rewindowed) {
-      if (pendingFocus.current === focusKey) pendingFocus.current = null;
+      if (pendingFocus.current === focusKey) clearPendingFocus();
       setFocusKey(null);
     }
     prevVisibleKeysRef.current = nowKeys;

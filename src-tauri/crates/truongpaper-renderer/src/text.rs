@@ -368,10 +368,21 @@ fn cmap_scan_cost(data: &[u8]) -> u64 {
 /// font: regions × axes (one tuple-variation region per glyph tuple,
 /// each evaluated over every axis), plus the delta-set identity
 /// `(gvar table offset, glyph-variation range start)` glyphs sharing
-/// an evaluated set charge against. `(0, None)` for static faces /
-/// tuple-free glyphs (the flat charge applies then).
-fn glyph_delta_set_work(data: &[u8], glyph_id: u32) -> (u64, Option<(usize, usize)>) {
-    for &(off, len) in gvar_table_ranges(data).iter() {
+/// an evaluated set charge against. `(0, None, ranges)` for static
+/// faces / tuple-free glyphs (the flat charge applies then).
+///
+/// Duplicate `gvar` directory records resolve LAST-wins, mirroring
+/// ttf-parser's table selection (the last record per tag is the one
+/// `h_advance` reads): the scan therefore walks EVERY range and
+/// keeps the last qualifying one, instead of returning the first —
+/// and reports the ranges scanned so the caller can charge the
+/// directory/range walk itself per glyph (previously uncharged:
+/// a crafted face with tens of thousands of `gvar` records paid the
+/// full walk per glyph against a flat charge).
+fn glyph_delta_set_work(data: &[u8], glyph_id: u32) -> (u64, Option<(usize, usize)>, u64) {
+    let ranges = gvar_table_ranges(data);
+    let mut result: (u64, Option<(usize, usize)>) = (0, None);
+    for &(off, len) in ranges.iter() {
         let Some(gvar) = data.get(off..off + len) else {
             continue;
         };
@@ -395,9 +406,9 @@ fn glyph_delta_set_work(data: &[u8], glyph_id: u32) -> (u64, Option<(usize, usiz
         // a crafted gvar header claiming more axes than the parsed
         // fvar coordinate count can never drive that many evaluations.
         let axes = (info.axis_count.min(64)).max(1) as u64;
-        return (tuples.saturating_mul(axes), Some((off, ds)));
+        result = (tuples.saturating_mul(axes), Some((off, ds)));
     }
-    (0, None)
+    (result.0, result.1, ranges.len() as u64)
 }
 
 /// Number of legacy `kern` subtables in the primary face: the
@@ -637,9 +648,14 @@ impl<'a> FontMetrics<'a> {
             self.charge_scan(64);
             return;
         }
-        let (work, set_id) = glyph_delta_set_work(data, glyph_id);
+        let (work, set_id, ranges_scanned) = glyph_delta_set_work(data, glyph_id);
+        // The range walk itself (one directory record + header parse
+        // per `gvar` range) is charged per glyph at 16/record (the
+        // `kern` subtable unit) on top of the evaluated work — a
+        // crafted multi-record directory previously walked it free.
+        let scan_cost = ranges_scanned.saturating_mul(16);
         let Some((table_off, range_start)) = set_id.filter(|_| work > 0) else {
-            self.charge_scan(64);
+            self.charge_scan(64u64.saturating_add(scan_cost));
             return;
         };
         let key = (data.as_ptr() as usize, data.len(), table_off, range_start);
@@ -653,7 +669,7 @@ impl<'a> FontMetrics<'a> {
             }
             charged.insert(key);
         }
-        self.charge_scan(work.max(64));
+        self.charge_scan(work.max(64).saturating_add(scan_cost));
     }
 
     /// Per-pair scan charge for `kern`: a flat base plus a per-subtable
@@ -1399,8 +1415,9 @@ fn gvar_table_ranges(data: &[u8]) -> Rc<Vec<(usize, usize)>> {
 /// `gvar` reads advances straight from `hmtx`). Header-only: parse
 /// the `gvar` header, read the glyph's variation-data range and its
 /// tuple count — no INDEX/charset materialisation, no simulation.
-fn data_has_gvar_tuples_for_glyph(data: &[u8], glyph_id: u32) -> bool {
-    for &(off, len) in gvar_table_ranges(data).iter() {
+fn data_has_gvar_tuples_for_glyph(data: &[u8], glyph_id: u32) -> (bool, u64) {
+    let ranges = gvar_table_ranges(data);
+    for (idx, &(off, len)) in ranges.iter().enumerate() {
         let gvar = &data[off..off + len];
         let Some(info) = gvar_parse(gvar) else {
             continue;
@@ -1409,10 +1426,10 @@ fn data_has_gvar_tuples_for_glyph(data: &[u8], glyph_id: u32) -> bool {
             continue;
         };
         if ds < de && sfnt_be_u16(gvar, ds).is_some_and(|raw| raw & 0x0fff > 0) {
-            return true;
+            return (true, idx as u64 + 1);
         }
     }
-    false
+    (false, ranges.len() as u64)
 }
 
 /// Memoised, gate-first form of the `gvar` work precheck described
@@ -1453,7 +1470,8 @@ fn glyph_gvar_work_over_budget_with_hash<F: Font>(
 /// instance parses once, and the returned work (directory parse on a
 /// memo miss, simulation estimate) is charged to that instance's
 /// `scan_work`. Work is `0` on a memoised-verdict hit (already charged
-/// by whichever instance computed it) and when the gate declines.
+/// by whichever instance computed it); a gate decline charges the
+/// ranges it scanned (16 per record).
 fn glyph_gvar_work_estimate_with_hash_memo<F: Font>(
     font: &F,
     glyph_id: u32,
@@ -1471,8 +1489,17 @@ fn glyph_gvar_work_estimate_with_hash_memo<F: Font>(
     // Gate first: no `gvar` tuples for this glyph means `h_advance`
     // cannot pay the phantom work, so the charged expansion (CFF
     // INDEX parse, charset map, charstring simulation) never runs.
-    let (verdict, work) = if !data_has_gvar_tuples_for_glyph(data, glyph_id) {
-        (false, 0)
+    let (has_tuples, ranges_scanned) = data_has_gvar_tuples_for_glyph(data, glyph_id);
+    let (verdict, work) = if !has_tuples {
+        // Gate decline still walked every `gvar` range (header parse
+        // per record): charge the walk (16/record, the kern-subtable
+        // unit) instead of returning free — a many-record crafted
+        // face otherwise declined per glyph at zero charge and never
+        // exhausted the scan budget. (The ranges vec itself is
+        // memoised per face and its one-time directory scan is
+        // charged once per instance via `font_dir_records_bytes` in
+        // `gvar_over_budget_charged`.)
+        (false, ranges_scanned.saturating_mul(16))
     } else {
         let (exceeds, work) = glyph_expansion_exceeds_cap_charged_memo(data, glyph_id, memo);
         (exceeds && work > MAX_GVAR_WORK, work)

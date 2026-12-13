@@ -247,7 +247,23 @@ fn open_project_json_no_follow(path: &Path, install_dir: &Path) -> Option<std::f
                 .ok()?
         }
     };
-    #[cfg(not(unix))]
+    // Windows: open with `FILE_FLAG_OPEN_REPARSE_POINT` so a swapped-in
+    // symlink/junction is opened *as the link itself* (never followed to
+    // its target): the handle check below then refuses it by type, and
+    // the post-open `symlink_metadata` recheck is the final-path fallback.
+    // Identity still comes from the opened handle
+    // (`GetFileInformationByHandle`, see `project_file_identity`).
+    #[cfg(all(not(unix), windows))]
+    let file = {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .ok()?
+    };
+    #[cfg(all(not(unix), not(windows)))]
     let file = std::fs::File::open(path).ok()?;
     let handle_meta = file.metadata().ok()?;
     if !handle_meta.is_file() || handle_meta.file_type().is_symlink() {
@@ -522,10 +538,11 @@ pub fn delete_wallpaper(conn: &Connection, wallpaper_id: &str) -> DbResult<Optio
     .map_err(e)?;
     // Match the parsed source rather than the exact stored JSON text: an assignment stored
     // with different key order/spacing (older build, manual edit) must still be cleaned up,
-    // just like `monitor_sources` readers see it.
-    let target = WallpaperSource::Workshop {
-        wallpaper_id: wallpaper_id.to_string(),
-    };
+    // just like `monitor_sources` readers see it. The comparison trims both
+    // sides (Rust `str::trim`, Unicode): a source persisted with a padded
+    // workshop id (`" workshop:1 "`) must not survive the delete just
+    // because the exact id spelling differs.
+    let target_id = wallpaper_id.trim();
     let stale: Vec<String> = {
         let mut stmt = tx
             .prepare("SELECT monitor_id, source_json FROM monitor_assignments")
@@ -536,7 +553,13 @@ pub fn delete_wallpaper(conn: &Connection, wallpaper_id: &str) -> DbResult<Optio
             .collect::<Result<Vec<_>, _>>()
             .map_err(e)?;
         rows.into_iter()
-            .filter(|(_, json)| WallpaperSource::from_stored_json(json) == target)
+            .filter(|(_, json)| {
+                matches!(
+                    WallpaperSource::from_stored_json(json),
+                    WallpaperSource::Workshop { wallpaper_id: ref id }
+                        if id.trim() == target_id
+                )
+            })
             .map(|(id, _)| id)
             .collect()
     };
@@ -713,24 +736,62 @@ pub const MAX_PLAYLIST_ID_LEN: usize = 512;
 /// must resolve through this canonical-equivalent scan instead of an
 /// exact `playlist_id = ?` — a legacy padded row (`'  pl-1  '`) otherwise
 /// stayed invisible to get/save/delete while the editor showed its
-/// trimmed id. SQLite's `trim(x, chars)` folds the ASCII whitespace a
-/// padded row can carry; ordering prefers the exact stored spelling when
-/// both an exact and a padded row exist.
-fn stored_playlist_ids_trim_eq(conn: &Connection, trimmed: &str) -> DbResult<Vec<String>> {
+/// trimmed id.
+///
+/// The scan loads candidate ids and filter-matches them in Rust
+/// (`str::trim`, full Unicode whitespace) instead of SQL `trim(x, chars)`:
+/// SQLite's `trim` only folds the ASCII set it is handed, so a row padded
+/// with a non-ASCII space (U+00A0, U+2003, …) — which the Rust
+/// read-sanitizer trims away — stayed invisible to every SQL-trim path
+/// while the editor showed its trimmed id. Ordering prefers the exact
+/// stored spelling when both an exact and a padded row exist, then the
+/// shorter, then lexicographic (mirroring the old SQL ordering).
+fn resolve_playlist_pk_rows(conn: &Connection, trimmed: &str) -> DbResult<Vec<String>> {
     let mut stmt = conn
-        .prepare(
-            "SELECT playlist_id FROM playlists
-             WHERE trim(playlist_id, char(9, 10, 11, 12, 13, 32)) = ?1
-             ORDER BY CASE WHEN playlist_id = ?1 THEN 0 ELSE 1 END,
-                      LENGTH(playlist_id), playlist_id",
-        )
+        .prepare("SELECT playlist_id FROM playlists")
         .map_err(e)?;
     let ids = stmt
-        .query_map(params![trimmed], |r| r.get::<_, String>(0))
+        .query_map([], |r| r.get::<_, String>(0))
         .map_err(e)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(e)?;
-    Ok(ids)
+    Ok(sorted_trim_eq_ids(ids, trimmed))
+}
+
+/// Stored `playlist_positions.playlist_id` spellings trim-equivalent to
+/// `trimmed` (same Rust-trim scan as [`resolve_playlist_pk_rows`], over the
+/// positions table): position rows keyed by a padded spelling must migrate
+/// or delete with their playlist exactly like the playlist row itself.
+fn resolve_playlist_position_ids(conn: &Connection, trimmed: &str) -> DbResult<Vec<String>> {
+    let mut stmt = conn
+        .prepare("SELECT DISTINCT playlist_id FROM playlist_positions")
+        .map_err(e)?;
+    let ids = stmt
+        .query_map([], |r| r.get::<_, String>(0))
+        .map_err(e)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(e)?;
+    Ok(sorted_trim_eq_ids(ids, trimmed))
+}
+
+/// Filters `ids` to those Rust-trim-equivalent to `trimmed` and orders them
+/// exact-spelling first, then by length, then lexicographically.
+fn sorted_trim_eq_ids(mut ids: Vec<String>, trimmed: &str) -> Vec<String> {
+    ids.retain(|id| id.trim() == trimmed);
+    ids.sort_by(|a, b| {
+        let exact = |id: &String| if id == trimmed { 0 } else { 1 };
+        exact(a)
+            .cmp(&exact(b))
+            .then_with(|| a.len().cmp(&b.len()))
+            .then_with(|| a.cmp(b))
+    });
+    ids.dedup();
+    ids
+}
+
+/// [`resolve_playlist_pk_rows`] under its historical name.
+fn stored_playlist_ids_trim_eq(conn: &Connection, trimmed: &str) -> DbResult<Vec<String>> {
+    resolve_playlist_pk_rows(conn, trimmed)
 }
 
 /// The stored spelling `playlist_id` resolves to (trimmed input,
@@ -1072,13 +1133,15 @@ pub fn save_playlist(conn: &Connection, mut playlist: Playlist) -> DbResult<Play
                 .map_err(e)?;
             }
         }
-        conn.execute(
-            "UPDATE playlist_positions
-             SET playlist_id = ?1
-             WHERE trim(playlist_id, char(9, 10, 11, 12, 13, 32)) = ?1",
-            params![playlist.playlist_id],
-        )
-        .map_err(e)?;
+        for stored_id in resolve_playlist_position_ids(conn, &playlist.playlist_id)? {
+            conn.execute(
+                "UPDATE playlist_positions
+                 SET playlist_id = ?1
+                 WHERE playlist_id = ?2",
+                params![playlist.playlist_id, stored_id],
+            )
+            .map_err(e)?;
+        }
         conn.execute(
             "INSERT INTO playlists (playlist_id, name, mode, interval_seconds, items_json, updated_at, transition_json)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -1169,29 +1232,30 @@ pub fn scrub_wallpaper_from_playlists(
                     set_monitor_source(&tx, monitor_id, &WallpaperSource::PhotoApi)?;
                 }
             }
-            tx.execute(
-                "DELETE FROM playlist_positions
-                 WHERE trim(playlist_id, char(9, 10, 11, 12, 13, 32)) = ?1",
-                params![playlist.playlist_id],
-            )
-            .map_err(e)?;
-            tx.execute(
-                "DELETE FROM playlists
-                 WHERE trim(playlist_id, char(9, 10, 11, 12, 13, 32)) = ?1",
-                params![playlist.playlist_id],
-            )
-            .map_err(e)?;
+            for stored_id in resolve_playlist_position_ids(&tx, &playlist.playlist_id)? {
+                tx.execute(
+                    "DELETE FROM playlist_positions WHERE playlist_id = ?1",
+                    params![stored_id],
+                )
+                .map_err(e)?;
+            }
+            for stored_id in resolve_playlist_pk_rows(&tx, &playlist.playlist_id)? {
+                tx.execute(
+                    "DELETE FROM playlists WHERE playlist_id = ?1",
+                    params![stored_id],
+                )
+                .map_err(e)?;
+            }
         } else {
-            tx.execute(
-                "UPDATE playlists SET items_json = ?1, updated_at = ?2
-                 WHERE trim(playlist_id, char(9, 10, 11, 12, 13, 32)) = ?3",
-                params![
-                    serde_json::to_string(&playlist.items).map_err(e)?,
-                    now_ms(),
-                    playlist.playlist_id,
-                ],
-            )
-            .map_err(e)?;
+            let items_json = serde_json::to_string(&playlist.items).map_err(e)?;
+            for stored_id in resolve_playlist_pk_rows(&tx, &playlist.playlist_id)? {
+                tx.execute(
+                    "UPDATE playlists SET items_json = ?1, updated_at = ?2
+                     WHERE playlist_id = ?3",
+                    params![items_json, now_ms(), stored_id],
+                )
+                .map_err(e)?;
+            }
         }
     }
     tx.commit().map_err(e)?;
@@ -1221,18 +1285,20 @@ pub fn delete_playlist(conn: &Connection, playlist_id: &str) -> DbResult<Vec<Str
     for id in &affected {
         set_monitor_source(&tx, id, &WallpaperSource::PhotoApi)?;
     }
-    tx.execute(
-        "DELETE FROM playlist_positions
-         WHERE trim(playlist_id, char(9, 10, 11, 12, 13, 32)) = ?1",
-        params![playlist_id],
-    )
-    .map_err(e)?;
-    tx.execute(
-        "DELETE FROM playlists
-         WHERE trim(playlist_id, char(9, 10, 11, 12, 13, 32)) = ?1",
-        params![playlist_id],
-    )
-    .map_err(e)?;
+    for stored_id in resolve_playlist_position_ids(&tx, playlist_id)? {
+        tx.execute(
+            "DELETE FROM playlist_positions WHERE playlist_id = ?1",
+            params![stored_id],
+        )
+        .map_err(e)?;
+    }
+    for stored_id in resolve_playlist_pk_rows(&tx, playlist_id)? {
+        tx.execute(
+            "DELETE FROM playlists WHERE playlist_id = ?1",
+            params![stored_id],
+        )
+        .map_err(e)?;
+    }
     tx.commit().map_err(e)?;
     Ok(affected)
 }
@@ -1295,6 +1361,23 @@ pub fn save_playlist_position(
 // monitor_assignments
 // ---------------------------------------------------------------------------------------------
 
+/// The canonical (trimmed) form of a monitor source: playlist and workshop
+/// ids persisted verbatim with padding (`" pl-1 "`) are unmatchable by the
+/// trimmed lookups the scheduler/editor use, so both the read
+/// ([`monitor_sources`]) and the write ([`set_monitor_source`]) paths in
+/// this layer trim the id fields.
+fn canonical_wallpaper_source(source: &WallpaperSource) -> WallpaperSource {
+    match source {
+        WallpaperSource::Workshop { wallpaper_id } => WallpaperSource::Workshop {
+            wallpaper_id: wallpaper_id.trim().to_string(),
+        },
+        WallpaperSource::Playlist { playlist_id } => WallpaperSource::Playlist {
+            playlist_id: playlist_id.trim().to_string(),
+        },
+        WallpaperSource::PhotoApi | WallpaperSource::None => source.clone(),
+    }
+}
+
 /// `monitor_id -> source` for every assigned monitor.
 pub fn monitor_sources(conn: &Connection) -> DbResult<HashMap<String, WallpaperSource>> {
     let mut stmt = conn
@@ -1307,7 +1390,12 @@ pub fn monitor_sources(conn: &Connection) -> DbResult<HashMap<String, WallpaperS
         .map_err(e)?;
     Ok(rows
         .into_iter()
-        .map(|(id, json)| (id, WallpaperSource::from_stored_json(&json)))
+        .map(|(id, json)| {
+            (
+                id,
+                canonical_wallpaper_source(&WallpaperSource::from_stored_json(&json)),
+            )
+        })
         .collect())
 }
 
@@ -1318,7 +1406,8 @@ pub fn set_monitor_source(
     monitor_id: &str,
     source: &WallpaperSource,
 ) -> DbResult<()> {
-    let json = serde_json::to_string(source).map_err(e)?;
+    let source = canonical_wallpaper_source(source);
+    let json = serde_json::to_string(&source).map_err(e)?;
     let sql = if matches!(source, WallpaperSource::PhotoApi) {
         "INSERT INTO monitor_assignments (monitor_id, source_json, current_photo_id, updated_at)
          VALUES (?1, ?2, NULL, ?3)
@@ -2029,6 +2118,81 @@ mod tests {
         let t = rows[0].transition.clone().unwrap();
         assert_eq!(t.transition_type, "liquid_glass");
         assert_eq!(t.duration_seconds, 3.0);
+    }
+
+    #[test]
+    fn unicode_padded_playlist_row_resolves_by_rust_trim() {
+        // SQLite `trim(x, chars)` only folds ASCII whitespace; a row padded
+        // with U+2003/U+00A0 must still resolve (get + delete) through the
+        // Rust-trim scan, because the read-sanitizer trims with `str::trim`.
+        let conn = test_db();
+        let padded = "\u{2003}\u{00a0}pl-uni\u{2003}";
+        conn.execute(
+            "INSERT INTO playlist_positions (monitor_id, playlist_id, item_index, updated_at)
+             VALUES ('M1', ?1, 0, 1)",
+            [padded],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO playlists (playlist_id, name, mode, interval_seconds, items_json, updated_at, transition_json)
+             VALUES (?1, 'Uni', 'mixed', 60, '[]', 1, '')",
+            [padded],
+        )
+        .unwrap();
+        let got = get_playlist(&conn, "pl-uni").unwrap();
+        assert_eq!(got.map(|p| p.playlist_id), Some("pl-uni".to_string()));
+        delete_playlist(&conn, "pl-uni").unwrap();
+        assert!(get_playlist(&conn, "pl-uni").unwrap().is_none());
+        let positions = load_playlist_positions(&conn).unwrap();
+        assert!(positions.is_empty(), "padded position row deleted with it");
+    }
+
+    #[test]
+    fn monitor_source_ids_trimmed_on_read_and_write() {
+        let conn = test_db();
+        set_monitor_source(
+            &conn,
+            "M1",
+            &WallpaperSource::Workshop {
+                wallpaper_id: "  workshop:1  ".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            monitor_sources(&conn).unwrap()["M1"],
+            WallpaperSource::Workshop {
+                wallpaper_id: "workshop:1".into()
+            }
+        );
+        // A verbatim padded legacy row reads back trimmed too.
+        conn.execute(
+            "UPDATE monitor_assignments SET source_json = ?1 WHERE monitor_id = 'M1'",
+            [r#"{"kind":"playlist","playlistId":"  pl-1 "}"#],
+        )
+        .unwrap();
+        assert_eq!(
+            monitor_sources(&conn).unwrap()["M1"],
+            WallpaperSource::Playlist {
+                playlist_id: "pl-1".into()
+            }
+        );
+    }
+
+    #[test]
+    fn delete_wallpaper_matches_padded_assignment_source_id() {
+        let conn = test_db();
+        add_row(&conn, "workshop:1");
+        conn.execute(
+            "INSERT INTO monitor_assignments (monitor_id, source_json, updated_at)
+             VALUES ('A', ?1, 1)",
+            [r#"{"kind":"workshop","wallpaperId":"  workshop:1 "}"#],
+        )
+        .unwrap();
+        delete_wallpaper(&conn, "workshop:1").unwrap();
+        assert!(
+            !monitor_sources(&conn).unwrap().contains_key("A"),
+            "padded-id assignment must be cleaned up with the wallpaper"
+        );
     }
 
     #[test]

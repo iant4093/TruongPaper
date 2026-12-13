@@ -61,6 +61,15 @@ pub const SCRIPT_STACK_SIZE: usize = 16 * 1024 * 1024;
 pub const IDLE_WAIT: Duration = Duration::from_millis(250);
 /// Retry delay after a frame could not be drawn (surface lost / timeout).
 const RETRY_WAIT: Duration = Duration::from_millis(50);
+/// How long a `sync_content` pass treats a webview-preview label with no
+/// registered window yet as "insert pending" rather than vanished: the
+/// build registers its `WINDOWS` entry only after the load gate (up to
+/// ~12 s), and a pass landing between `set_runtime` and that insert must
+/// defer (retry next pass without recording the generation or clearing
+/// retry state) instead of reading the label as gone for good. Past this
+/// grace with still no window, the label really has vanished and the
+/// vanished clears apply so the loop cannot spin on it forever.
+const PREVIEW_INSERT_GRACE: Duration = Duration::from_secs(20);
 /// Safety-net refresh of the shared monitor geometry; real changes arrive as display
 /// notifications (`take_changed`) which invalidate the cache immediately.
 const GEOMETRY_REFRESH: Duration = Duration::from_secs(15);
@@ -87,6 +96,37 @@ fn photo_retry_delay(attempt: u32) -> Duration {
         delay = next_partial_retry_delay(delay);
     }
     delay
+}
+
+/// Whether a `sync_content` resubmit starts a fresh photo-decode chain for
+/// `generation`: only a genuinely different previously-synced generation
+/// resets the failure counter. A same-generation resync (span/cap change or
+/// a stale-canvas fall-through, which reaches the reset below with the
+/// synced generation still recorded) must keep the counter escalating, and
+/// so must a backoff retry, which forgets the synced generation as `None`
+/// before resubmitting. Pure; unit tested.
+fn photo_retry_reset_for_sync(previous_generation: Option<u64>, generation: u64) -> bool {
+    matches!(previous_generation, Some(previous) if previous != generation)
+}
+
+/// Whether a webview-preview label with no registered window may still be an
+/// in-flight build's not-yet-inserted window: the renderer has not recorded
+/// this generation yet (`set_runtime` landed, the sync pass ran before the
+/// build's `WINDOWS` insert) and the label has been missing for less than
+/// [`PREVIEW_INSERT_GRACE`]. Past the grace — or once this generation was
+/// already synced (its window existed, then vanished) — the label reads as
+/// vanished as before. Pure; unit tested.
+fn preview_unregistered_deferrable(
+    recorded_generation: Option<u64>,
+    generation: u64,
+    wait_since: Option<(u64, Instant)>,
+    now: Instant,
+) -> bool {
+    recorded_generation != Some(generation)
+        && wait_since.is_some_and(|(seen_generation, since)| {
+            seen_generation == generation
+                && now.saturating_duration_since(since) < PREVIEW_INSERT_GRACE
+        })
 }
 /// Age after which other threads re-query the shared monitor list.
 const LIVE_MONITORS_TTL: Duration = Duration::from_secs(5);
@@ -4010,6 +4050,10 @@ struct MonitorRenderer {
     /// window (see `IdleState::preview_retry_pending`): keeps the loop
     /// retrying until `sync_content` can submit it.
     preview_retry_pending: bool,
+    /// First sync pass that saw the current generation's preview label with
+    /// no registered window yet: `(generation, since)`, bounded by
+    /// [`PREVIEW_INSERT_GRACE`] (see `preview_unregistered_deferrable`).
+    preview_insert_wait_since: Option<(u64, Instant)>,
     /// A photo decode failed for the current generation (`finish_photo`):
     /// when this comes due the sync pass forgets the synced generation so
     /// `sync_content` re-submits the decode (paced, with exponential backoff
@@ -4059,6 +4103,9 @@ struct Carry {
     /// A deferred webview-preview decode (see `MonitorRenderer`): a surface
     /// rebuild must not drop the retry or the preview strands idle-skipped.
     preview_retry_pending: bool,
+    /// The unregistered-label wait carried across the rebuild (see
+    /// `MonitorRenderer::preview_insert_wait_since`).
+    preview_insert_wait_since: Option<(u64, Instant)>,
     /// A failed photo decode's paced retry (see `MonitorRenderer`): a
     /// rebuild must not drop it or the failure strands until a generation
     /// change.
@@ -4188,6 +4235,7 @@ impl MonitorRenderer {
             overlay: None,
             overlay_text: None,
             preview_retry_pending: false,
+            preview_insert_wait_since: None,
             photo_retry_at: None,
             photo_retry_attempt: 0,
         })
@@ -4214,6 +4262,7 @@ impl MonitorRenderer {
             hidden,
             load_failed,
             preview_retry_pending,
+            preview_insert_wait_since,
             photo_retry_at,
             photo_retry_attempt,
             ..
@@ -4236,6 +4285,7 @@ impl MonitorRenderer {
             hidden,
             load_failed,
             preview_retry_pending,
+            preview_insert_wait_since,
             photo_retry_at,
             photo_retry_attempt,
         }
@@ -4259,6 +4309,7 @@ impl MonitorRenderer {
         self.hidden = carry.hidden;
         self.load_failed = carry.load_failed;
         self.preview_retry_pending = carry.preview_retry_pending;
+        self.preview_insert_wait_since = carry.preview_insert_wait_since;
         self.photo_retry_at = carry.photo_retry_at;
         self.photo_retry_attempt = carry.photo_retry_attempt;
         self.dirty = true;
@@ -4583,7 +4634,45 @@ impl MonitorRenderer {
                 // become ready, and retrying for it would spin the loop.
                 self.preview_retry_pending =
                     crate::wallpaper_webview::preview_reveal_pending(label);
-                if !self.preview_retry_pending {
+                if self.preview_retry_pending {
+                    self.preview_insert_wait_since = None;
+                    return;
+                }
+                // No registered window carries the label at all (a registered
+                // one would be reveal-pending or showable). Between
+                // `set_runtime` and the build's `WINDOWS` insert — which
+                // happens only after the load gate and does not itself
+                // reopen this pass — that is "not yet inserted", not
+                // "vanished", while the generation was just set (not yet
+                // recorded here): defer without recording the generation or
+                // clearing the failure/retry state, explicitly re-queued via
+                // `preview_retry_pending` so the loop retries next pass
+                // instead of idle-skipping past the insert. Bounded by
+                // `PREVIEW_INSERT_GRACE`: a build that never inserts falls
+                // through to the vanished clears below instead of retrying
+                // at `RETRY_WAIT` forever.
+                let now = Instant::now();
+                let wait_since = match self.preview_insert_wait_since {
+                    Some((seen_generation, since)) if seen_generation == generation => {
+                        (generation, since)
+                    }
+                    _ => (generation, now),
+                };
+                self.preview_insert_wait_since = Some(wait_since);
+                if !crate::wallpaper_webview::preview_label_registered(label)
+                    && preview_unregistered_deferrable(
+                        self.generation,
+                        generation,
+                        Some(wait_since),
+                        now,
+                    )
+                {
+                    self.preview_retry_pending = true;
+                    return;
+                }
+                self.preview_insert_wait_since = None;
+                self.preview_retry_pending = false;
+                {
                     // The reveal window is gone for good (the label can never
                     // become ready): clear the failure/retry state here too.
                     // The clears below this early return are unreachable on
@@ -4599,11 +4688,15 @@ impl MonitorRenderer {
             }
         }
         self.preview_retry_pending = false;
+        self.preview_insert_wait_since = None;
         // A genuinely new generation (a previous synced generation is being
-        // replaced, as opposed to a backoff retry, which forgot it as `None`)
-        // starts a fresh decode chain: reset the failure counter. A retry
-        // forgets the generation, so it must keep the counter escalating.
-        if self.generation.is_some() {
+        // replaced) starts a fresh decode chain: reset the failure counter.
+        // A same-generation resync (span/cap change, stale-canvas
+        // fall-through) must not: it reaches here with the synced generation
+        // still recorded, and resetting would restart the backoff (and
+        // re-emit the error card) mid-chain. A backoff retry forgets the
+        // generation as `None`, so it must keep the counter escalating too.
+        if photo_retry_reset_for_sync(self.generation, generation) {
             self.photo_retry_attempt = 0;
         }
         self.generation = Some(generation);
@@ -7705,6 +7798,69 @@ mod tests {
             PARTIAL_RETRY_MAX,
             "huge attempt counts stay capped without iterating"
         );
+    }
+
+    #[test]
+    fn photo_retry_reset_only_on_a_genuinely_new_generation() {
+        // A different previously-synced generation: fresh chain.
+        assert!(photo_retry_reset_for_sync(Some(3), 4));
+        // Same-generation resync (span/cap/stale-canvas): keep escalating.
+        assert!(!photo_retry_reset_for_sync(Some(4), 4));
+        // Backoff retry (generation forgotten as `None`): keep escalating.
+        assert!(!photo_retry_reset_for_sync(None, 4));
+        // First sync ever: nothing to reset, counter already zero.
+        assert!(!photo_retry_reset_for_sync(None, 0));
+    }
+
+    #[test]
+    fn preview_unregistered_defers_only_just_set_generation_within_grace() {
+        let now = Instant::now();
+        let just_set = (7, now);
+        // First sync (recorded None): the insert is still pending.
+        assert!(preview_unregistered_deferrable(
+            None,
+            7,
+            Some(just_set),
+            now
+        ));
+        // Previous generation recorded, this one just set: defer.
+        assert!(preview_unregistered_deferrable(
+            Some(6),
+            7,
+            Some(just_set),
+            now
+        ));
+        // This generation already synced and the window vanished: no defer.
+        assert!(!preview_unregistered_deferrable(
+            Some(7),
+            7,
+            Some(just_set),
+            now
+        ));
+        // Wait started for a different generation: not this one's insert.
+        assert!(!preview_unregistered_deferrable(
+            None,
+            7,
+            Some((6, now)),
+            now
+        ));
+        // No wait recorded yet: caller records it first, so no defer here.
+        assert!(!preview_unregistered_deferrable(None, 7, None, now));
+        // Past the grace a never-inserted label reads as vanished.
+        let later = now + PREVIEW_INSERT_GRACE;
+        assert!(!preview_unregistered_deferrable(
+            None,
+            7,
+            Some(just_set),
+            later
+        ));
+        let within = now + PREVIEW_INSERT_GRACE - Duration::from_secs(1);
+        assert!(preview_unregistered_deferrable(
+            None,
+            7,
+            Some(just_set),
+            within
+        ));
     }
 
     #[test]

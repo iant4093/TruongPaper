@@ -873,11 +873,16 @@
   // parked element: without this, a reset while detached-parked left
   // the park in place and a reinsertion replayed the new resource.
   function ensureMediaEventListeners(element) {
+    // One named handler per element (round-41): a listener-loop throw
+    // after some events registered must be able to unregister exactly
+    // those registrations, and the `trackedMedia` mark is taken only
+    // after the whole loop succeeds — marking first (the old order)
+    // made a mid-loop throw permanent, so no retry ever re-attempted
+    // the missing listeners.
+    let mediaEventHandler = null;
     try {
       if (!element || trackedMedia.has(element)) return;
-      trackedMedia.add(element);
-      for (const event of ['pause', 'ended', 'emptied']) {
-        element.addEventListener(event, (ev) => {
+      mediaEventHandler = (ev) => {
           // Per-read guards (round-39): a throwing `paused` (or `ended`)
           // getter must not skip the other read, the `activeMedia`
           // cleanup, or the `emptied` leg below — unknown reads count as
@@ -900,7 +905,21 @@
           // fires it right after recording the intent. The page's pause
           // wrapper below clears intent instead.)
           if (ev && ev.type === 'emptied') scheduleAsyncResetClear(element);
-        });
+        };
+      try {
+        for (const event of ['pause', 'ended', 'emptied']) {
+          element.addEventListener(event, mediaEventHandler);
+        }
+        // Mark only after every listener registered (round-41): a
+        // throw above leaves the element unmarked so the next
+        // ensure retries, and the catch below unregisters whatever
+        // did register so the retry cannot double-deliver.
+        trackedMedia.add(element);
+      } catch {
+        for (const event of ['pause', 'ended', 'emptied']) {
+          try { element.removeEventListener(event, mediaEventHandler); } catch {}
+        }
+        try { trackedMedia.delete(element); } catch {}
       }
     } catch {}
   }
@@ -1864,21 +1883,41 @@
   }
   function scheduleIdleViaFrame(id, entry) {
     if (entry.scheduled || paused) return;
-    entry.scheduled = true;
     entry.viaFrame = true;
-    entry.handle = requestFrame((time) => {
+    // `scheduled` is set only AFTER the frame request succeeds
+    // (round-41): setting it first stranded the entry forever when
+    // `requestFrame` threw — every later schedule (thaw included)
+    // no-opped behind `entry.scheduled`, and the timeout arming
+    // below never ran. On a throw, clear the latch and fall through
+    // to arm the timeout fallback (mirroring `scheduleIdle`'s native
+    // catch, which clears the latch and re-schedules via frame).
+    let frameRequested = false;
+    try {
+      entry.handle = requestFrame((time) => {
+        entry.scheduled = false;
+        entry.handle = null;
+        clearIdleTimeout(entry); // the frame won the race with the timeout
+        if (paused) return; // stale delivery: stay queued for the thaw
+        if (!idleCallbacks.delete(id)) return;
+        entry.callback.call(window, makeIdleDeadline(time, false));
+      });
+      entry.scheduled = true;
+      frameRequested = true;
+    } catch {
       entry.scheduled = false;
       entry.handle = null;
-      clearIdleTimeout(entry); // the frame won the race with the timeout
-      if (paused) return; // stale delivery: stay queued for the thaw
-      if (!idleCallbacks.delete(id)) return;
-      entry.callback.call(window, makeIdleDeadline(time, false));
-    });
+    }
     let timeoutMs = null;
     try {
       const t = entry.options ? Number(entry.options.timeout) : NaN;
       if (Number.isFinite(t) && t >= 0) timeoutMs = t;
     } catch {}
+    // Timeout fallback: the explicit `options.timeout` when given,
+    // else — only when the frame leg failed, so a healthy frame
+    // schedule keeps its exact no-timer shape — a 50ms fallback
+    // (the synthetic frame budget) so the entry still delivers
+    // instead of stranding queued with nothing armed.
+    if (!frameRequested && timeoutMs === null) timeoutMs = 50;
     let hasRealTimer = false;
     try { hasRealTimer = typeof realSetTimeout === 'function'; } catch {}
     if (timeoutMs !== null && hasRealTimer) {
@@ -1896,8 +1935,14 @@
           if (!idleCallbacks.delete(id)) return;
           entry.callback.call(window, makeIdleDeadline(undefined, true));
         }, timeoutMs);
+        // The timeout leg is armed: latch `scheduled` for it too
+        // (round-41 — load-bearing only on the frame-failed path,
+        // where the frame never set it), so a thaw/cancel sees the
+        // same pending shape as a frame-scheduled entry.
+        entry.scheduled = true;
       } catch {
         entry.timeoutHandle = null;
+        if (!frameRequested) entry.scheduled = false;
       }
     }
   }
@@ -2809,12 +2854,18 @@
   let scanForShadowRootsFn = null;
   function wireShadowRoot(root) {
     if (!root || typeof root.addEventListener !== 'function' || wiredShadowRoots.has(root)) return;
-    wiredShadowRoots.add(root);
     try {
       wiredShadowHosts.set(root, root.host ?? null);
       if (root.host) closedShadowRoots.set(root.host, root);
     } catch {}
-    root.addEventListener('play', onPlay, true);
+    // Per-listener guarded installs (round-41): a throwing
+    // `addEventListener` for one event must not skip the remaining
+    // listeners, the handler registry, or escape into the page
+    // (via the `attachShadow` wrap below) / the scan caller. The
+    // wired mark is taken only after every install was ATTEMPTED
+    // (below), never before — marking first made a first-listener
+    // throw permanent with nothing registered at all.
+    try { root.addEventListener('play', onPlay, true); } catch {}
     // Animation/transition starts inside a shadow tree do not reliably
     // compose out to the document listeners above: sweep this root's
     // animations (pause while paused, current rate otherwise) directly.
@@ -2826,10 +2877,16 @@
         }
       }
     };
-    root.addEventListener('animationstart', onShadowAnimation, true);
-    root.addEventListener('transitionrun', onShadowAnimation, true);
+    try { root.addEventListener('animationstart', onShadowAnimation, true); } catch {}
+    try { root.addEventListener('transitionrun', onShadowAnimation, true); } catch {}
     // Stable refs for the prune path's removeEventListener (above).
-    wiredShadowHandlers.set(root, { onPlay, onShadowAnimation });
+    try { wiredShadowHandlers.set(root, { onPlay, onShadowAnimation }); } catch {}
+    // Mark wired only now that every install was attempted
+    // (round-41, see above): a throw at any single install no
+    // longer strands the root marked-but-unwired — and roots whose
+    // installs all threw are still marked, so the scan does not
+    // retry a permanently refusing root on every batch.
+    try { wiredShadowRoots.add(root); } catch {}
     // A document-level observer cannot see insertions inside a shadow tree:
     // observe this root too (its callback rescans recursively, below).
     try { shadowObserver?.observe(root, { childList: true, subtree: true }); } catch {}
@@ -2838,7 +2895,11 @@
     const attachShadow = Element.prototype.attachShadow;
     Element.prototype.attachShadow = function (init) {
       const root = attachShadow.call(this, init);
-      wireShadowRoot(root);
+      // Wiring is best-effort (round-41): a throw here must never
+      // escape into the page's own `attachShadow` call (losing the
+      // root the page is about to use) — the root is returned
+      // either way and the scan/observer legs can still wire it.
+      try { wireShadowRoot(root); } catch {}
       return root;
     };
   }
@@ -3267,15 +3328,46 @@
   }
   defineHostControl('__truongpaper_apply_web_adjustments', (token, adj) => {
     if (!hostToken || token !== hostToken) return;
-    lastAdjustments = adj;
+    // Guarded clocks BEFORE committing `lastAdjustments` (round-41,
+    // mirroring `__truongpaper_set_paused`): the old order committed
+    // the adjustment, then read `realPerfNow()`/`realDateNow()`
+    // unguarded — a throw there escaped with `lastAdjustments`
+    // already set, skipping every rate/style/subframe sync below,
+    // and the host's retry re-applied the same poisoned adjustment.
+    // Compute both clock legs up front instead; a throwing or
+    // non-finite read falls back to that leg's LAST base values
+    // (bases unchanged), and every sync below still runs.
     const next = Math.min(3, Math.max(0.1, Number(adj?.playbackSpeed ?? 1) || 1));
+    let pendingClockBase = clockBase;
+    let pendingRealBase = realBase;
+    let pendingDateBase = dateBase;
+    let pendingDateRealBase = dateRealBase;
     if (next !== rate) {
-      const now = realPerfNow();
-      const dateNow = realDateNow();
-      clockBase = pageClock(now);
-      realBase = effectivePerf(now);
-      dateBase = dateBase + (effectiveDate(dateNow) - dateRealBase) * rate;
-      dateRealBase = effectiveDate(dateNow);
+      try {
+        const now = realPerfNow();
+        if (typeof now === 'number' && Number.isFinite(now)) {
+          const computedClockBase = pageClock(now);
+          const computedRealBase = effectivePerf(now);
+          pendingClockBase = computedClockBase;
+          pendingRealBase = computedRealBase;
+        }
+      } catch {}
+      try {
+        const dateNow = realDateNow();
+        if (typeof dateNow === 'number' && Number.isFinite(dateNow)) {
+          const computedDateBase = dateBase + (effectiveDate(dateNow) - dateRealBase) * rate;
+          const computedDateRealBase = effectiveDate(dateNow);
+          pendingDateBase = computedDateBase;
+          pendingDateRealBase = computedDateRealBase;
+        }
+      } catch {}
+    }
+    lastAdjustments = adj;
+    if (next !== rate) {
+      clockBase = pendingClockBase;
+      realBase = pendingRealBase;
+      dateBase = pendingDateBase;
+      dateRealBase = pendingDateRealBase;
       rate = next;
       // Guarded sweeps (round-37, mirroring the pause sweep): a throwing
       // `querySelectorAll` or element must not abort the animation

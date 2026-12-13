@@ -1,8 +1,8 @@
 import React, { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { Images, Search, X } from 'lucide-react';
-import { compareWallpapers, isCancelMessage, useAppStore, type SteamDownloadProgress } from '../../store/useAppStore';
+import { compareWallpapers, isApplicationWallpaperType, isCancelMessage, useAppStore, type SteamDownloadProgress } from '../../store/useAppStore';
 import { toast } from '../../store/feedback';
-import { WALLPAPER_TYPE_LABEL, OFFLINE_NOTICE, offlinePhotosForDisplay, photoPreviewSrc, plural, wallpaperPreviewSrc } from '../../lib/format';
+import { WALLPAPER_TYPE_LABEL, OFFLINE_NOTICE, offlinePhotosForDisplay, photoPreviewSrc, plural, rustTrim, wallpaperPreviewSrc } from '../../lib/format';
 import { useSlashToFocus } from '../../lib/hooks';
 import type { Playlist, WallpaperItem, WallpaperSource, WallpaperType } from '../../types/ipc';
 import { Dropdown } from '../Dropdown';
@@ -56,12 +56,28 @@ function loadPrefs(): LibraryPrefs {
   }
 }
 
+/** Canonical wallpaper-type key: Rust-trimmed and case-folded. Stored types
+ *  can arrive padded/cased (' Scene ', 'VIDEO') — raw equality/label lookups
+ *  on them miss (and an unknown key made the label undefined, crashing
+ *  search/sort on mount). */
+export const canonicalWallpaperType = (type: unknown): string =>
+  typeof type === 'string' ? rustTrim(type).toLowerCase() : '';
+
+/** Display label for a (possibly padded/cased/unknown) stored type: the
+ *  known label for its canonical key, else the raw type string itself. */
+export const wallpaperTypeLabel = (type: unknown): string => {
+  const key = canonicalWallpaperType(type);
+  if (key && Object.hasOwn(WALLPAPER_TYPE_LABEL, key)) return WALLPAPER_TYPE_LABEL[key as WallpaperType];
+  return typeof type === 'string' && type ? type : key;
+};
+
 /** Match against title, type (id and label, singular and plural) and Workshop id. */
 export function matchesLibrarySearch(w: WallpaperItem, search: string): boolean {
   if (!search) return true;
-  const label = WALLPAPER_TYPE_LABEL[w.type];
-  return [w.title, w.type, `${w.type}s`, label, `${label}s`, w.workshopId ?? '', w.wallpaperId]
-    .some((field) => field.toLowerCase().includes(search));
+  const label = wallpaperTypeLabel(w.type);
+  const canonical = canonicalWallpaperType(w.type);
+  return [w.title, w.type, canonical, `${canonical}s`, label, `${label}s`, w.workshopId ?? '', w.wallpaperId]
+    .some((field) => String(field ?? '').toLowerCase().includes(search));
 }
 
 /** No timestamp exists on library items, so the default order is honestly title Z–A:
@@ -72,8 +88,8 @@ export function sortLibrary(items: WallpaperItem[], sort: LibrarySort): Wallpape
   // fold puts elsewhere and breaks the A–Z/Z–A exact-reverse guarantee.
   const byName = compareWallpapers;
   const byTypeLabel = (a: WallpaperItem, b: WallpaperItem): number => {
-    const aa = WALLPAPER_TYPE_LABEL[a.type].replace(/[A-Z]/g, (c) => c.toLowerCase());
-    const bb = WALLPAPER_TYPE_LABEL[b.type].replace(/[A-Z]/g, (c) => c.toLowerCase());
+    const aa = wallpaperTypeLabel(a.type).replace(/[A-Z]/g, (c) => c.toLowerCase());
+    const bb = wallpaperTypeLabel(b.type).replace(/[A-Z]/g, (c) => c.toLowerCase());
     return aa < bb ? -1 : aa > bb ? 1 : 0;
   };
   switch (sort) {
@@ -169,13 +185,16 @@ export const AllWallpapersView: React.FC<{
     }
     return map;
   }, [playlists, wallpapers, photoPreview]);
-  const installedTypes = useMemo(() => new Set(wallpapers.map((w) => w.type)), [wallpapers]);
+  const installedTypes = useMemo(() => new Set(wallpapers.map((w) => canonicalWallpaperType(w.type))), [wallpapers]);
   // Segmented options include the STORED filter value even when no entry
   // matches it right now (a type not installed yet, playlists not loaded):
   // a missing option would leave NO button pressed while the stored
   // selection says otherwise. The stored type joins in canonical order.
-  const filters = useMemo(() => TYPE_FILTERS.filter(([type]) => installedTypes.has(type) || type === selectedFilter), [installedTypes, selectedFilter]);
-  const filter = selectedFilter === 'all' || selectedFilter === 'favorites' || (selectedFilter === 'playlists' && playlists.length > 0) || installedTypes.has(selectedFilter as WallpaperType) ? selectedFilter : 'all';
+  const filters = useMemo(() => TYPE_FILTERS.filter(([type]) => installedTypes.has(type) || type === canonicalWallpaperType(selectedFilter)), [installedTypes, selectedFilter]);
+  // Selection normalized through the same canonical key as installed types,
+  // so a padded/cased stored selection still matches its installed entries.
+  const normalizedSelectedFilter = canonicalWallpaperType(selectedFilter) as LibraryFilter;
+  const filter = normalizedSelectedFilter === 'all' || normalizedSelectedFilter === 'favorites' || (normalizedSelectedFilter === 'playlists' && playlists.length > 0) || installedTypes.has(normalizedSelectedFilter as WallpaperType) ? normalizedSelectedFilter : 'all';
   // Mirror for async settles: a favorite write settling after a filter
   // switch must judge the CURRENT filter, not the click-time one.
   const filterRef = useRef(filter);
@@ -359,7 +378,7 @@ export const AllWallpapersView: React.FC<{
   // they are memoized separately from the downloads overlay (which changes every percent).
   const baseEntries = useMemo<Entry[]>(() => {
     const matching = filter === 'playlists' ? [] : wallpapers.filter((w) =>
-      (filter === 'all' || (filter === 'favorites' ? w.isFavorite : w.type === filter)) && matchesLibrarySearch(w, search));
+      (filter === 'all' || (filter === 'favorites' ? w.isFavorite : canonicalWallpaperType(w.type) === filter)) && matchesLibrarySearch(w, search));
     const list: Entry[] = sortLibrary(matching, sort).map((item) => ({ id: item.wallpaperId, kind: 'wallpaper', item }));
     // Playlists sit right after Photography, so they are easy to set like any wallpaper.
     if (filter === 'all' || filter === 'playlists') {
@@ -1003,7 +1022,7 @@ export const AllWallpapersView: React.FC<{
       : playlistId ? { kind: 'playlist', playlistId } : { kind: 'workshop', wallpaperId: id };
     try {
       const wallpaper = st.wallpapers.find((w) => w.wallpaperId === id);
-      if (wallpaper?.type === 'application' && !await ensureApplicationTrusted(wallpaper)) {
+      if (wallpaper && isApplicationWallpaperType(wallpaper.type) && !await ensureApplicationTrusted(wallpaper)) {
         if (seq === applySeq.current) toast.info(`“${wallpaper.title}” was not run — it needs your trust first.`);
         return;
       }
@@ -1449,7 +1468,7 @@ export const AllWallpapersView: React.FC<{
       tabIndex={cell.tabIndex} onApply={apply} onDetails={details} />
   ) : (
     <WallpaperCard id={entry.id} title={entry.item.title} preview={wallpaperPreviewSrc(entry.item)}
-      kind={WALLPAPER_TYPE_LABEL[entry.item.type]} badge={entry.item.windowsOnly ? 'Windows only' : undefined}
+      kind={wallpaperTypeLabel(entry.item.type)} badge={entry.item.windowsOnly ? 'Windows only' : undefined}
       audioReactive={entry.item.audioReactive} favorite={!!entry.item.isFavorite}
       active={activeSource?.kind === 'workshop' && activeSource.wallpaperId === entry.id}
       canApply={canApply} applying={applying === entry.id} tabIndex={cell.tabIndex}

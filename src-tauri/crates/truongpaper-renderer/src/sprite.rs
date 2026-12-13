@@ -102,22 +102,32 @@ impl SpriteSheet {
                         Vec2::X,
                         Vec2::Y,
                         Vec2::new(-u_axis_raw.y, u_axis_raw.x),
-                        Vec2::new(-v_axis_raw.x, v_axis_raw.y),
+                        // V-edge normal is (-v.y, v.x) — perpendicular
+                        // to the v axis. The old (-v.x, v.y) is not an
+                        // edge normal at all (it is the v axis with x
+                        // negated), so the SAT test along it separated
+                        // on a wrong axis and could both miss a truly
+                        // outside sliver and condemn an inside frame.
+                        Vec2::new(-v_axis_raw.y, v_axis_raw.x),
                     ] {
                         if axis == Vec2::ZERO {
                             continue;
                         }
-                        let proj = |p: Vec2| p.x * axis.x + p.y * axis.y;
-                        let q_min = corners.iter().map(|&c| proj(c)).fold(f32::MAX, f32::min);
-                        let q_max = corners.iter().map(|&c| proj(c)).fold(f32::MIN, f32::max);
+                        // Projections in f64: huge-but-finite frame
+                        // components (1e30+) overflowed f32 products
+                        // to ±inf, collapsing every comparison.
+                        let proj =
+                            |p: Vec2| p.x as f64 * axis.x as f64 + p.y as f64 * axis.y as f64;
+                        let q_min = corners.iter().map(|&c| proj(c)).fold(f64::MAX, f64::min);
+                        let q_max = corners.iter().map(|&c| proj(c)).fold(f64::MIN, f64::max);
                         let r_min = rect_corners
                             .iter()
                             .map(|&c| proj(c))
-                            .fold(f32::MAX, f32::min);
+                            .fold(f64::MAX, f64::min);
                         let r_max = rect_corners
                             .iter()
                             .map(|&c| proj(c))
-                            .fold(f32::MIN, f32::max);
+                            .fold(f64::MIN, f64::max);
                         if q_max <= r_min || r_max <= q_min {
                             outside = true;
                             break;
@@ -441,14 +451,43 @@ impl AtlasPacker {
             // origin): clamping it to the boundary line left a degenerate
             // rect on the slot edge sampling the neighbouring slot.
             {
+                // Separating-axis test of the mapped parallelogram vs
+                // the slot rect (f64 throughout), mirroring
+                // `SpriteSheet::new`: the old bbox-only test let a
+                // diagonal sliver past a slot corner (bbox still
+                // overlapping, parallelogram fully outside) slip
+                // through and sample the neighbouring slot. Axes are
+                // x, y, and both edge normals of the mapped frame
+                // (U = (width, width_y), V = (height_x, height)).
                 let (sw0, sh0) = (self.sw as f64, self.sh as f64);
-                let xs = [nx64, nx64 + width, nx64 + height_x, nx64 + width + height_x];
-                let ys = [ny64, ny64 + height, ny64 + width_y, ny64 + height + width_y];
-                let outside_x = xs.iter().copied().fold(f64::MIN, f64::max) <= 0.0
-                    || xs.iter().copied().fold(f64::MAX, f64::min) >= sw0;
-                let outside_y = ys.iter().copied().fold(f64::MIN, f64::max) <= 0.0
-                    || ys.iter().copied().fold(f64::MAX, f64::min) >= sh0;
-                if outside_x || outside_y {
+                let corners = [
+                    (nx64, ny64),
+                    (nx64 + height_x, ny64 + height),
+                    (nx64 + width, ny64 + width_y),
+                    (nx64 + width + height_x, ny64 + height + width_y),
+                ];
+                let rect = [(0.0, 0.0), (sw0, 0.0), (0.0, sh0), (sw0, sh0)];
+                let mut outside = false;
+                for (ax, ay) in [
+                    (1.0f64, 0.0f64),
+                    (0.0, 1.0),
+                    (-width_y, width),
+                    (-height, height_x),
+                ] {
+                    if ax == 0.0 && ay == 0.0 {
+                        continue;
+                    }
+                    let proj = |p: (f64, f64)| p.0 * ax + p.1 * ay;
+                    let q_min = corners.iter().map(|&c| proj(c)).fold(f64::MAX, f64::min);
+                    let q_max = corners.iter().map(|&c| proj(c)).fold(f64::MIN, f64::max);
+                    let r_min = rect.iter().map(|&c| proj(c)).fold(f64::MAX, f64::min);
+                    let r_max = rect.iter().map(|&c| proj(c)).fold(f64::MIN, f64::max);
+                    if q_max <= r_min || r_max <= q_min {
+                        outside = true;
+                        break;
+                    }
+                }
+                if outside {
                     f.x = clamp_f32((id % self.cols * self.sw) as f64);
                     f.y = clamp_f32((id / self.cols * self.sh) as f64);
                     f.width = 0.0;
@@ -664,6 +703,72 @@ mod tests {
         let (rot, tr) = s.frame_uniforms(0);
         assert_eq!(rot, Vec4::ZERO);
         assert_eq!(tr, Vec2::ZERO);
+    }
+
+    #[test]
+    fn round41_v_edge_axis_and_packer_diagonal_collapse() {
+        // Parallelogram wholly past the top-right corner along the
+        // V-edge normal (-v.y, v.x) = (30, 10): every corner projects
+        // past the rect's (100, 100) corner (4050 > 4000), while the
+        // bounding box still overlaps and neither the U-normal nor
+        // the old wrong V axis (-v.x, v.y) separates. Only the true
+        // V-edge normal collapses it.
+        let sliver = TexFrameInfo {
+            image_id: 0,
+            frametime: 1.0,
+            x: 95.0,
+            y: 120.0,
+            width: 35.0,
+            width_y: -10.0,
+            height_x: 10.0,
+            height: -30.0,
+        };
+        let s =
+            SpriteSheet::new(&[sliver.clone(), frame(0.0, 0.0, 4.0, 4.0, 1.0)], 100, 100).unwrap();
+        let (rot, tr) = s.frame_uniforms(0);
+        assert_eq!(rot, Vec4::ZERO, "V-normal-separated frame must collapse");
+        assert_eq!(tr, Vec2::ZERO);
+        // Huge components: projections in f64 separate where f32
+        // products overflowed to infinities (same geometry × 1e30).
+        let huge = TexFrameInfo {
+            x: 95.0e30,
+            y: 120.0e30,
+            width: 35.0e30,
+            width_y: -10.0e30,
+            height_x: 10.0e30,
+            height: -30.0e30,
+            ..sliver.clone()
+        };
+        let s = SpriteSheet::new(&[huge, frame(0.0, 0.0, 4.0, 4.0, 1.0)], 100, 100).unwrap();
+        let (rot, tr) = s.frame_uniforms(0);
+        assert_eq!(rot, Vec4::ZERO, "huge-component frame must collapse");
+        assert_eq!(tr, Vec2::ZERO);
+        // AtlasPacker finish: same diagonal slip through a slot
+        // collapses to the slot origin instead of sampling the
+        // neighbouring slot.
+        let packer = AtlasPacker::new(100, 100, 1).unwrap();
+        let mut frames = [TexFrameInfo {
+            x: 95.0,
+            y: 120.0,
+            width: 35.0,
+            width_y: -10.0,
+            height_x: 10.0,
+            height: -30.0,
+            ..frame(0.0, 0.0, 4.0, 4.0, 1.0)
+        }];
+        packer.finish(&mut frames);
+        assert_eq!(
+            (
+                frames[0].x,
+                frames[0].y,
+                frames[0].width,
+                frames[0].width_y,
+                frames[0].height_x,
+                frames[0].height
+            ),
+            (0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+            "diagonal slot slip must collapse"
+        );
     }
 
     #[test]

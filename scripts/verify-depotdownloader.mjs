@@ -73,7 +73,7 @@ const isWindows = process.platform === 'win32';
 if (!isMac && !isWindows) {
   throw new Error(`[depotdownloader] Unsupported platform for packaged sidecar check: ${process.platform}`);
 }
-const envTriple = process.env.TAURI_ENV_TARGET_TRIPLE || undefined;
+const envTriple = process.env.TAURI_ENV_TARGET_TRIPLE?.trim() || undefined;
 const target = envTriple ?? hostTargetTriple();
 const pin = pinForTarget(target); // throws on unknown target — fail closed
 

@@ -509,16 +509,26 @@
   // dispatch currently in progress, not by an earlier dispatch that happens
   // to reuse the same payload object.
   const deliveredMatchesSince = (listener, name, fn, payload, sinceSeq) => {
-    const entries = deliveredEntries(listener, name, fn);
-    if (!entries) return false;
-    if (entries.some((e) => e.payload === payload && e.seq > sinceSeq
-      && (name !== 'setPaused' || e.gen === payloadGeneration(name)))) return true;
-    // Zero-key in-dispatch replay (round-29): the replay recorded the
-    // merged buffered `{}` under a different identity than this
-    // dispatch's `{}` delta; the current-generation empty record made
-    // during this dispatch is the match.
-    return isZeroKeyPayload(payload) && entries.some((e) =>
-      e.seq > sinceSeq && e.gen === payloadGeneration(name) && isZeroKeyPayload(e.payload));
+    // Whole-body guard (round-41), mirroring `deliveredMatches`
+    // (round-40): a Proxy payload whose traps throw (e.g. in
+    // `isZeroKeyPayload`/`payloadGeneration`) must read as "not
+    // delivered since" so delivery proceeds — unguarded, the throw
+    // escaped the dispatch after the payload was recorded
+    // attempted, and it was lost on every later tick too.
+    try {
+      const entries = deliveredEntries(listener, name, fn);
+      if (!entries) return false;
+      if (entries.some((e) => e.payload === payload && e.seq > sinceSeq
+        && (name !== 'setPaused' || e.gen === payloadGeneration(name)))) return true;
+      // Zero-key in-dispatch replay (round-29): the replay recorded the
+      // merged buffered `{}` under a different identity than this
+      // dispatch's `{}` delta; the current-generation empty record made
+      // during this dispatch is the match.
+      return isZeroKeyPayload(payload) && entries.some((e) =>
+        e.seq > sinceSeq && e.gen === payloadGeneration(name) && isZeroKeyPayload(e.payload));
+    } catch (err) {
+      return false;
+    }
   };
   // Payloads recorded per listener+method (bounded list), regardless of the
   // function identity they replayed to. A getter that returns a fresh bound
@@ -1021,21 +1031,28 @@
       }
       if (!ownDesc.get) return undefined;
     }
-    let proto = Object.getPrototypeOf(listener);
-    // Capped walk (round-37): see `findPrototypeGetter` — a hostile
-    // Proxy prototype chain must terminate as "unresolvable", not hang.
-    for (let hops = 0; proto && hops < 32; hops++) {
-      const desc = Object.getOwnPropertyDescriptor(proto, name);
-      if (desc) {
-        if ('value' in desc) return unwrapFallbackWrapper(desc.value);
-        if (desc.get) {
-          try { return unwrapFallbackWrapper(desc.get.call(listener)); }
-          catch (err) { return undefined; }
+    // Guarded walk (round-41), mirroring `findPrototypeGetter` /
+    // `findPrototypeSetter` below: a throwing `getPrototypeOf` /
+    // descriptor trap on a hostile Proxy must read as "no method",
+    // never escape — escaping skipped the fallback-wrapper unwrap
+    // at the callers, so the wrapper's target was never invoked.
+    try {
+      let proto = Object.getPrototypeOf(listener);
+      // Capped walk (round-37): see `findPrototypeGetter` — a hostile
+      // Proxy prototype chain must terminate as "unresolvable", not hang.
+      for (let hops = 0; proto && hops < 32; hops++) {
+        const desc = Object.getOwnPropertyDescriptor(proto, name);
+        if (desc) {
+          if ('value' in desc) return unwrapFallbackWrapper(desc.value);
+          if (desc.get) {
+            try { return unwrapFallbackWrapper(desc.get.call(listener)); }
+            catch (err) { return undefined; }
+          }
+          return undefined;
         }
-        return undefined;
+        proto = Object.getPrototypeOf(proto);
       }
-      proto = Object.getPrototypeOf(proto);
-    }
+    } catch (err) { /* exotic prototype chain: unresolvable */ }
     return undefined;
   };
   // The setter a plain assignment on this listener would invoke from the
@@ -1251,7 +1268,17 @@
     return map;
   };
   const readFilesByPropSource = () => {
-    try { return window.__truongpaper_files_by_prop; } catch (err) { return undefined; }
+    // Deliberately UNGUARDED (round-41): a throwing getter is
+    // UNKNOWN, and every caller already handles that — the watcher
+    // start/tick catch below (`hasLastSource`/`sourceReadable`),
+    // and `snapshotFromLiveDirectorySource`'s caller catching the
+    // throw and returning before any reconcile. Swallowing the
+    // throw into `undefined` here (the old shape) conflated a
+    // transient getter failure with a genuine empty snapshot: the
+    // reconcile then fired spurious Removed deliveries for every
+    // known file and wiped the delivered sets. A genuine
+    // `undefined` value still reads as the empty snapshot.
+    return window.__truongpaper_files_by_prop;
   };
   const snapshotFromLiveDirectorySource = () => {
     const source = readFilesByPropSource();
@@ -1471,7 +1498,16 @@
           let source;
           let sourceReadable = true;
           try { source = readFilesByPropSource(); } catch (err) { sourceReadable = false; }
-          const sourceChanged = sourceReadable && (!hasLastSource || source !== lastSource);
+          // Unreadable source = UNKNOWN snapshot (round-41): skip
+          // this tick's reconcile entirely and advance NOTHING
+          // (`lastAdded`/`lastRemoved`/`lastSource` keep their last
+          // readable values, delivered sets untouched), so the next
+          // readable tick re-detects the pending change instead of
+          // the old shape — advance-then-abort inside the reconcile
+          // — losing it, or worse, reconciling against a conflated
+          // empty snapshot (spurious Removed + wiped delivered sets).
+          if (!sourceReadable) return;
+          const sourceChanged = !hasLastSource || source !== lastSource;
           const addedChanged = currentAdded !== lastAdded;
           const removedChanged = currentRemoved !== lastRemoved;
           if (sourceChanged) {

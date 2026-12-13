@@ -86,6 +86,13 @@ export function safeErrorText(error: unknown): string {
   } catch { return 'Unknown error'; }
 }
 
+/** Guarded `console.error` for boundary catches: a throwing console (spy,
+ *  revoked proxy, hostile getter on an argument) must never escape a
+ *  `componentDidCatch` into the root. */
+export function safeConsoleError(...args: unknown[]): void {
+  try { console.error(...args); } catch { /* logging never breaks the boundary */ }
+}
+
 export class ModalErrorBoundary extends React.Component<{ children: React.ReactNode; onError?: (error: unknown) => void }, { message: string; hasError: boolean }> {
   state: { message: string; hasError: boolean } = { message: '', hasError: false };
 
@@ -100,7 +107,7 @@ export class ModalErrorBoundary extends React.Component<{ children: React.ReactN
   private reported = false;
 
   componentDidCatch(error: unknown): void {
-    console.error('A modal failed to load', error);
+    safeConsoleError('A modal failed to load', error);
     // The parent clears the modal-open store flag (so a stale open modal cannot
     // re-render into this boundary forever) and surfaces the failure; the boundary
     // itself is keyed by that open state at the call site, so reopening remounts
@@ -159,7 +166,7 @@ export class ErrorBoundary extends React.Component<{ children: React.ReactNode; 
   }
 
   componentDidCatch(error: unknown): void {
-    console.error('TruongPaper hit a render error', error);
+    safeConsoleError('TruongPaper hit a render error', error);
     // The parent records the failure (failed-only lazy-nonce rotation); a
     // throwing parent handler must never escape the boundary's catch.
     try { this.props.onError?.(error); } catch { /* the latch above already stands */ }
@@ -206,7 +213,7 @@ export class ShellFeedbackErrorBoundary extends React.Component<
   }
 
   componentDidCatch(error: unknown): void {
-    console.error('A TruongPaper feedback surface failed', error);
+    safeConsoleError('A TruongPaper feedback surface failed', error);
   }
 
   // Reset (mirroring the tray's `StatusBannerErrorBoundary`): a transient
@@ -320,7 +327,8 @@ export const App: React.FC = () => {
     return () => window.clearTimeout(timer);
   }, [pageVisible]);
   // A primitive key keeps this from re-rendering on unrelated display changes (pause, volume, ...).
-  const monitorKey = useAppStore((s) => s.monitors.map((m) => `${m.monitorId}\u0000${m.name}`).join('\u0001'));
+  const monitorKey = useAppStore((s) => (Array.isArray(s.monitors) ? s.monitors : [])
+    .map((m) => `${m?.monitorId ?? ''}\u0000${m?.name ?? ''}`).join('\u0001'));
   const monitors = useMemo(
     () => (monitorKey ? monitorKey.split('\u0001').map((entry) => entry.split('\u0000') as [string, string]) : []),
     [monitorKey],
@@ -330,8 +338,8 @@ export const App: React.FC = () => {
   const writeError = useAppStore((s) => s.writeError);
   const dismissWriteError = useAppStore((s) => s.dismissWriteError);
   const photoSourceSelected = useAppStore((s) => s.selectedPhotoSource);
-  const wallpaperSelected = useAppStore((s) => s.wallpapers.some((w) => w.wallpaperId === s.selectedWallpaperId));
-  const playlistSelected = useAppStore((s) => s.playlists.some((p) => p.playlistId === s.selectedPlaylistId));
+  const wallpaperSelected = useAppStore((s) => (Array.isArray(s.wallpapers) ? s.wallpapers : []).some((w) => w?.wallpaperId === s.selectedWallpaperId));
+  const playlistSelected = useAppStore((s) => (Array.isArray(s.playlists) ? s.playlists : []).some((p) => p?.playlistId === s.selectedPlaylistId));
   const cachedBytes = useAppStore((s) => s.photoStatus?.cachedBytes ?? 0);
   const authOpen = useEverTrue(useAppStore((s) => s.authModalOpen));
   const previewOpen = useEverTrue(useAppStore((s) => !!s.inspectedWorkshop));
@@ -407,10 +415,24 @@ export const App: React.FC = () => {
     let cancelled = false;
     let cleanup: (() => void) | undefined;
     setLoadError(null);
-    initAppListeners()
+    // Guarded init call: a SYNCHRONOUS throw from `initAppListeners` (or a
+    // non-promise return whose `.then` access throws) must land on the
+    // loadError path below, never escape the effect into the root boundary.
+    let initPromise: Promise<unknown>;
+    try {
+      initPromise = Promise.resolve(initAppListeners());
+    } catch (err) {
+      initPromise = Promise.reject(err);
+    }
+    initPromise
       .then((fn) => {
-        if (cancelled) { fn(); return; }
-        cleanup = fn;
+        if (cancelled) {
+          // Guarded: a cleanup that throws (or is not a function) on the
+          // already-unmounted path must never escape either.
+          try { if (typeof fn === 'function') (fn as () => void)(); } catch { /* already gone */ }
+          return;
+        }
+        cleanup = fn as (() => void) | undefined;
         // Success settle: Retry replacement does not exist — refocus heading.
         if (loadRetryHadFocusRef.current && loadFocusStranded()) focusViewHeadingEarly();
         loadRetryHadFocusRef.current = false;
@@ -421,7 +443,10 @@ export const App: React.FC = () => {
       // throw would set `loadError('')`, failing the truthiness-gated
       // banner — `safeErrorText` always yields a non-empty fallback.
       .catch((err) => { if (!cancelled) setLoadError(safeErrorText(err)); });
-    return () => { cancelled = true; cleanup?.(); };
+    return () => {
+      cancelled = true;
+      try { if (typeof cleanup === 'function') cleanup(); } catch { /* already gone */ }
+    };
   }, [initAppListeners, loadAttempt, focusViewHeadingEarly]);
 
   // Warm the other views once the first screen is up, so switching tabs is instant.
@@ -466,12 +491,15 @@ export const App: React.FC = () => {
   const openDetails = useCallback(() => setDetailsOpen(true), []);
   // The top-right button always shows the wallpaper on screen for the chosen display.
   const showingCurrent = useAppStore((s) => {
-    const m = s.monitors.find((x) => x.monitorId === s.selectedMonitorId) ?? s.monitors[0];
+    const list = Array.isArray(s.monitors) ? s.monitors : [];
+    const m = list.find((x) => x?.monitorId === s.selectedMonitorId) ?? list[0];
     if (!m) return false;
-    if (m.activeSource.kind === 'playlist') return s.selectedPlaylistId === m.activeSource.playlistId;
-    if (m.activeSource.kind === 'workshop') return s.selectedWallpaperId === m.activeSource.wallpaperId;
+    const source = m.activeSource;
+    if (!source) return false;
+    if (source.kind === 'playlist') return s.selectedPlaylistId === source.playlistId;
+    if (source.kind === 'workshop') return s.selectedWallpaperId === source.wallpaperId;
     // 'none' shows the system wallpaper: neither the photo source nor any selection is current.
-    return m.activeSource.kind === 'photo_api' ? s.selectedPhotoSource : false;
+    return source.kind === 'photo_api' ? s.selectedPhotoSource : false;
   });
   const steamModalOpen = useAppStore((s) => s.authModalOpen);
   // Steam-modal lazy-retry nonce, failed-only like the views: the boundary
@@ -592,7 +620,8 @@ export const App: React.FC = () => {
   }, []);
   const openCurrentDetails = useCallback(() => {
     const s = useAppStore.getState();
-    const m = s.monitors.find((x) => x.monitorId === s.selectedMonitorId) ?? s.monitors[0];
+    const monitorList = Array.isArray(s.monitors) ? s.monitors : [];
+    const m = monitorList.find((x) => x?.monitorId === s.selectedMonitorId) ?? monitorList[0];
     const source = m?.activeSource;
     // No monitor at all: clear any latched drawer instead of leaving it open.
     if (!source) { setDetailsOpen(false); return; }
@@ -603,8 +632,8 @@ export const App: React.FC = () => {
     // (loaded): selecting first would destroy the prior selection for an
     // unloaded id that selects nothing showable. Checking first keeps it.
     const inspectable = source.kind === 'photo_api'
-      || (source.kind === 'workshop' && s.wallpapers.some((w) => w.wallpaperId === source.wallpaperId))
-      || (source.kind === 'playlist' && s.playlists.some((p) => p.playlistId === source.playlistId));
+      || (source.kind === 'workshop' && (Array.isArray(s.wallpapers) ? s.wallpapers : []).some((w) => w?.wallpaperId === source.wallpaperId))
+      || (source.kind === 'playlist' && (Array.isArray(s.playlists) ? s.playlists : []).some((p) => p?.playlistId === source.playlistId));
     if (!inspectable) { setDetailsOpen(false); return; }
     if (source.kind === 'workshop') s.selectWallpaper(source.wallpaperId);
     else if (source.kind === 'playlist') s.selectPlaylist(source.playlistId);
@@ -726,12 +755,13 @@ export const App: React.FC = () => {
   // The selected/first display's source can be inspected only when it is not
   // 'none' and (for workshop/playlist) actually loaded.
   const currentInspectable = useAppStore((s) => {
-    const m = s.monitors.find((x) => x.monitorId === s.selectedMonitorId) ?? s.monitors[0];
+    const list = Array.isArray(s.monitors) ? s.monitors : [];
+    const m = list.find((x) => x?.monitorId === s.selectedMonitorId) ?? list[0];
     const source = m?.activeSource;
     if (!source) return false;
     if (source.kind === 'photo_api') return true;
-    if (source.kind === 'workshop') return s.wallpapers.some((w) => w.wallpaperId === source.wallpaperId);
-    if (source.kind === 'playlist') return s.playlists.some((p) => p.playlistId === source.playlistId);
+    if (source.kind === 'workshop') return (Array.isArray(s.wallpapers) ? s.wallpapers : []).some((w) => w?.wallpaperId === source.wallpaperId);
+    if (source.kind === 'playlist') return (Array.isArray(s.playlists) ? s.playlists : []).some((p) => p?.playlistId === source.playlistId);
     return false;
   });
   const activeId = monitors.find(([id]) => id === selectedMonitorId)?.[0] ?? monitors[0]?.[0] ?? '';

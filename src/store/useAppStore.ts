@@ -274,7 +274,7 @@ function cancelSteamLoginBackend(): Promise<void> {
  *  together. Comparing bare hex alone would treat a swapped companion DLL (or a
  *  different executable path) at the same exe bytes as the reviewed program. */
 function fingerprintMatches(captured: string, other: string): boolean {
-  return captured.trim() === other.trim();
+  return rustTrim(captured) === rustTrim(other);
 }
 
 /** Canonical Application-type classifier, mirroring the backend: Rust-trim
@@ -596,42 +596,37 @@ function canonicalizeSettingsPatchValue(key: string, value: unknown): unknown {
       // wire form, whose caption arms likewise read as `{}`.
       if (!wireValue || typeof wireValue !== 'object' || Array.isArray(wireValue)) return {};
       const wireEntries = Object.entries(wireValue as Record<string, unknown>);
-      // Core sanitize: drop empty/whitespace-only/overlong (>256 chars)/
-      // control-char keys, keep the first 64 (BTreeMap = code-point order),
-      // and default missing caption parts to false. Entries whose value
-      // JSON-drops on the wire (`undefined`/function/symbol) never reach the
-      // backend map at all, so they must not count toward the 64 cap —
-      // counting them falsely rejects a landed write (a surviving 65th
-      // entry the backend kept looks truncated) and poisons the
-      // synthesized `confirmedSettings` with the truncated map.
-      const compareCodePoints = (a: string, b: string): number => {
-        const aa = [...a];
-        const bb = [...b];
-        const n = Math.min(aa.length, bb.length);
-        for (let i = 0; i < n; i += 1) {
-          const diff = (aa[i].codePointAt(0) ?? 0) - (bb[i].codePointAt(0) ?? 0);
-          if (diff !== 0) return diff;
-        }
-        return aa.length - bb.length;
-      };
-      return Object.fromEntries(
-        wireEntries
-          .filter(([, parts]) => parts !== undefined && typeof parts !== 'function' && typeof parts !== 'symbol')
-          .filter(([k]) => rustTrim(k).length > 0 && [...k].length <= 256 && !/[\u0000-\u001f\u007f-\u009f]/.test(k))
-          .sort(([a], [b]) => compareCodePoints(a, b))
-          .slice(0, 64)
-          .map(([k, parts]): [string, unknown] => {
-            // Seq-form parts (`[time, album, exif]`, the backend tuple
-            // spelling) map by index; object-form parts by field name.
-            // Mapping an array through the object fields alone read every
-            // part as all-false, falsely rejecting the landed write.
-            if (Array.isArray(parts)) {
-              return [k, { time: parts[0] === true, album: parts[1] === true, exif: parts[2] === true }];
-            }
+      // Core sanitize/deserialize order: iterate the WIRE entries in order,
+      // Rust-trim each key, and drop keys that are blank after trimming,
+      // overlong (>256 code points after trimming), or carry a control
+      // character after trimming. Trimmed duplicates dedupe to one entry:
+      // the FIRST valid occurrence wins (core deserializer `contains_key`
+      // guard) — and the 64 cap counts DISTINCT
+      // valid trimmed keys in wire order. Entries whose value JSON-drops
+      // on the wire (`undefined`/function/symbol) never reach the backend
+      // map at all, so they must not count toward the 64 cap — counting
+      // them falsely rejects a landed write (a surviving 65th entry the
+      // backend kept looks truncated) and poisons the synthesized
+      // `confirmedSettings` with the truncated map. Missing caption parts
+      // default to false.
+      const byTrimmedKey = new Map<string, unknown>();
+      for (const [k, parts] of wireEntries) {
+        if (parts === undefined || typeof parts === 'function' || typeof parts === 'symbol') continue;
+        const trimmedKey = rustTrim(k);
+        if (!trimmedKey || [...trimmedKey].length > 256 || /[\u0000-\u001f\u007f-\u009f]/.test(trimmedKey)) continue;
+        // Seq-form parts (`[time, album, exif]`, the backend tuple
+        // spelling) map by index; object-form parts by field name.
+        // Mapping an array through the object fields alone read every
+        // part as all-false, falsely rejecting the landed write.
+        const mapped = Array.isArray(parts)
+          ? { time: parts[0] === true, album: parts[1] === true, exif: parts[2] === true }
+          : (() => {
             const p = parts && typeof parts === 'object' ? parts as Record<string, unknown> : {};
-            return [k, { time: p.time === true, album: p.album === true, exif: p.exif === true }];
-          }),
-      );
+            return { time: p.time === true, album: p.album === true, exif: p.exif === true };
+          })();
+        if (!byTrimmedKey.has(trimmedKey)) byTrimmedKey.set(trimmedKey, mapped);
+      }
+      return Object.fromEntries([...byTrimmedKey.entries()].slice(0, 64));
     }
     default:
       return value;
@@ -703,7 +698,11 @@ function rustTrimAlbumSlugInput(value: string): string {
 export function parseCanonicalAlbumSlug(input: string): string | null {
   const path = rustTrimAlbumSlugInput(input).split(/[?#]/)[0].replace(/\/+$/, '');
   if (!path) return null;
-  const afterAlbum = path.indexOf('/album/');
+  // Backend marker search is ASCII-case-insensitive (`eq_ignore_ascii_case`
+  // on `/album/`): an `/ALBUM/` marker also names the slug (and an extra
+  // segment after it still rejects), while the slug slice is taken from the
+  // path AS SPELLED — ASCII-fold a copy only for the search.
+  const afterAlbum = path.replace(/[A-Z]/g, (c) => c.toLowerCase()).indexOf('/album/');
   let rawSlug: string;
   if (afterAlbum >= 0) {
     const after = path.slice(afterAlbum + '/album/'.length);
@@ -3258,18 +3257,18 @@ export const useAppStore = create<AppState>((set, get) => {
             }
             settingsLandedSeq += 1;
             publishedSettingsSeq = Math.max(publishedSettingsSeq, arrivalSeq);
-            // Deferred landing: NEVER merge the cache mirror into this
-            // payload. `arrivalSeq` is a FRONTEND arrival sequence, not a
-            // backend generation: a payload generated pre-commit can be
-            // delivered (deferred) after a mirror commit began, and the
-            // arrival-domain compare would misclassify that mirror as
-            // newer than the payload and republish its stale limit over
-            // the payload's fresher one. Without a backend generation on
-            // the payload the comparison cannot prove the mirror newer, so
-            // the deferred path drops the merge entirely — the first
-            // successful settings read converges the limit on its own
-            // guarded landings (`withLatestCacheLimit` there).
-            const landedPayload = payload;
+            // Deferred/direct landing gate (like the queued-consumption
+            // fallback in `updateSettings`): a cache mirror that landed
+            // AFTER this payload's arrival (`settingsCacheLandedSeq`
+            // advanced past `cacheLandedSeqAtArrival`) committed a newer
+            // limit than the payload (generated before that commit) — merge
+            // the latest confirmed limit in before noting/publishing, or
+            // the verbatim landing regresses the cache limit and poisons
+            // the confirmed rollback target. A mirror that had already
+            // landed by arrival is included in the captured seq, so no
+            // merge runs and the payload's own limit stands.
+            const landedPayload = settingsCacheLandedSeq !== cacheLandedSeqAtArrival
+              ? withLatestCacheLimit(payload) : payload;
             noteConfirmedSettings(seqAtArrival, landedPayload);
             set({ settings: landedPayload });
           });

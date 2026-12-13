@@ -33,6 +33,13 @@ export function safeErrorText(error: unknown): string {
   } catch { return 'Unknown error'; }
 }
 
+/** Guarded `console.error` for boundary catches: a throwing console (spy,
+ *  revoked proxy, hostile getter on an argument) must never escape a
+ *  `componentDidCatch` into the popover root. */
+export function safeConsoleError(...args: unknown[]): void {
+  try { console.error(...args); } catch { /* logging never breaks the boundary */ }
+}
+
 /** Last-resort boot UI (plain DOM) when even mounting React fails — never a blank popover. */
 function showBootError(error: unknown): void {
   const message = safeErrorText(error) || 'Unknown error';
@@ -76,7 +83,7 @@ export class TrayErrorBoundary extends React.Component<{ children: React.ReactNo
   }
 
   componentDidCatch(error: unknown): void {
-    console.error('TruongPaper tray hit a render error', error);
+    safeConsoleError('TruongPaper tray hit a render error', error);
   }
 
   private reload = (): void => {
@@ -128,7 +135,7 @@ export class StatusBannerErrorBoundary extends React.Component<
   }
 
   componentDidCatch(error: unknown): void {
-    console.error('TruongPaper tray status banner failed', error);
+    safeConsoleError('TruongPaper tray status banner failed', error);
   }
 
   componentDidUpdate(prevProps: { resetKey?: unknown; toasts?: unknown }): void {

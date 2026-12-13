@@ -1755,8 +1755,10 @@ fn is_executable_companion_name(name: &str) -> bool {
         || lower.ends_with(".htm")
         || lower.ends_with(".xhtml")
         || lower.ends_with(".shtml")
+        || lower.ends_with(".shtm")
         || lower.ends_with(".mht")
         || lower.ends_with(".mhtml")
+        || lower.ends_with(".mhtm")
         || lower.ends_with(".svg")
         // Server-page templates a web host compiles/executes by path:
         // ASP classic/ASP.NET (`.asp`/`.aspx`/`.ascx`/`.ashx`/`.asax`),
@@ -1766,6 +1768,23 @@ fn is_executable_companion_name(name: &str) -> bool {
         || lower.ends_with(".ascx")
         || lower.ends_with(".ashx")
         || lower.ends_with(".asax")
+        // ASP.NET web-service/handler/master-page and classic-ASP global
+        // files (`.asmx`/`.svc` handlers a web host compiles/executes by
+        // path, `.master` master pages, `.asa` global.asa application
+        // files), ColdFusion (`.cfm`/`.cfc`) and JSP fragments/tags
+        // (`.jspf`/`.tag`) — the server-page template family above.
+        || lower.ends_with(".asmx")
+        || lower.ends_with(".svc")
+        || lower.ends_with(".master")
+        || lower.ends_with(".asa")
+        || lower.ends_with(".cfm")
+        || lower.ends_with(".cfc")
+        || lower.ends_with(".jspf")
+        || lower.ends_with(".tag")
+        // XSLT stylesheets (`.xsl`/`.xslt`): a host transforms/loads by
+        // path and can include further transforms/documents by URI.
+        || lower.ends_with(".xsl")
+        || lower.ends_with(".xslt")
         || lower.ends_with(".cshtml")
         || lower.ends_with(".razor")
         || lower.ends_with(".jsp")
@@ -1833,6 +1852,12 @@ fn is_executable_companion_name(name: &str) -> bool {
         || lower.ends_with(".rb")
         || lower.ends_with(".pl")
         || lower.ends_with(".php")
+        // Legacy PHP spellings (`.php3`/`.php4`/`.php5`) and PHP-template
+        // HTML (`.phtml`): a PHP host executes these by path like `.php`.
+        || lower.ends_with(".php3")
+        || lower.ends_with(".php4")
+        || lower.ends_with(".php5")
+        || lower.ends_with(".phtml")
         // PHP Archives (`.phar`): an executable PHP archive a PHP host
         // loads/runs by path, like a script.
         || lower.ends_with(".phar")
@@ -1856,11 +1881,14 @@ fn is_executable_companion_name(name: &str) -> bool {
         // JVM scripting languages a host runs by path: Kotlin scripts
         // (`.kts`), Groovy (`.groovy`, also the Grape/`@Grab` loader
         // form), Clojure (`.clj`), Scala scripts (`.sc`) and BeanShell
-        // (`.bsh`).
+        // (`.bsh`), plus plain JVM sources (`.java`/`.scala`) a `java`
+        // single-file-source launcher compiles/runs by path.
         || lower.ends_with(".kts")
         || lower.ends_with(".groovy")
         || lower.ends_with(".clj")
         || lower.ends_with(".sc")
+        || lower.ends_with(".scala")
+        || lower.ends_with(".java")
         || lower.ends_with(".bsh")
         // Squirrel (`.nut`, embedded scripting hosts) and
         // AngelScript/ActionScript (`.as`) a host loads by path.
@@ -1945,6 +1973,28 @@ fn is_executable_companion_name(name: &str) -> bool {
         // packaged code/data from these beside the executable.
         || lower.ends_with(".vpk")
         || lower.ends_with(".bsa")
+        // Bethesda plugin/resource payloads: BA2 archives (`.ba2`),
+        // plugin files (`.esp`/`.esm`/`.esl`, `TES4` magic) and compiled
+        // Papyrus scripts/sources (`.pex`/`.psc`) the engine loads by path.
+        || lower.ends_with(".ba2")
+        || lower.ends_with(".esp")
+        || lower.ends_with(".esm")
+        || lower.ends_with(".esl")
+        || lower.ends_with(".pex")
+        || lower.ends_with(".psc")
+        // Disk images a host can mount/boot/attach by path: ISO images
+        // (`.iso`), VHD/VHDX virtual disks (`.vhd`/`.vhdx`), raw images
+        // (`.img`), qcow2 (`.qcow2`) and VMDK (`.vmdk`) — bound by
+        // extension (their start magics are also probed in
+        // `bytes_have_loadable_magic` for renamed copies; the ISO
+        // `CD001` signature sits at offset 32769, outside the 512-byte
+        // probe window, so extension binding is its enforcement).
+        || lower.ends_with(".iso")
+        || lower.ends_with(".vhd")
+        || lower.ends_with(".vhdx")
+        || lower.ends_with(".img")
+        || lower.ends_with(".qcow2")
+        || lower.ends_with(".vmdk")
         // 7z / CAB installer archives (their magics are probed in
         // `bytes_have_loadable_magic`) and MSI packages. MSI binds by
         // extension only: its OLE compound magic (`D0CF11E0`) is
@@ -2062,6 +2112,14 @@ fn is_executable_companion_name(name: &str) -> bool {
         // loads from that directory, so its text redirects loading —
         // exact basename only, like `package.json`/`qt.conf` above.
         || lower == "qmldir"
+        // Server configuration files a web host applies by exact name
+        // beside the code it serves: Apache `.htaccess` (per-directory
+        // handler/config overrides) and PHP `php.ini`/`.user.ini`
+        // (interpreter configuration, including `auto_prepend_file`
+        // style redirects) — exact basename only, like `package.json`.
+        || lower == ".htaccess"
+        || lower == "php.ini"
+        || lower == ".user.ini"
 }
 
 /// The file name a symlink at `path` resolves to (its canonical target's
@@ -2165,9 +2223,29 @@ fn bytes_have_loadable_magic(bytes: &[u8]) -> bool {
     if bytes.get(257..262).is_some_and(|magic| magic == b"ustar") {
         return true;
     }
-    // Game archives regardless of name: Valve Pak (`PACK`) and Bethesda
-    // Softworks archives (`BSA`).
-    if bytes.starts_with(b"PACK") || bytes.starts_with(b"BSA") {
+    // Game archives regardless of name: Quake Pak (`PACK`), Valve Pak
+    // (`0x55AA1234` little-endian on disk: `34 12 AA 55` — `PACK` is
+    // *not* the Valve signature, despite the near-identical name) and
+    // Bethesda archives/plugins (`BSA`, BA2 `BTDX`, plugin `TES4`).
+    if bytes.starts_with(b"PACK")
+        || bytes.starts_with(&[0x34, 0x12, 0xaa, 0x55])
+        || bytes.starts_with(b"BSA")
+        || bytes.starts_with(b"BTDX")
+        || bytes.starts_with(b"TES4")
+    {
+        return true;
+    }
+    // Disk images regardless of name, by their start-of-file magics:
+    // VHDX (`vhdxfile` file-type identifier), VHD (`QFB` signature),
+    // qcow2 (`QFI\xfb`) and VMDK (`KDMV`). ISO's `CD001` signature sits at
+    // offset 32769 — outside the 512-byte probe window — so renamed
+    // ISOs are not magic-bound here; the `.iso` extension binding in
+    // `is_executable_companion_name` is its enforcement.
+    if bytes.starts_with(b"vhdxfile")
+        || bytes.starts_with(b"QFB")
+        || bytes.starts_with(&[b'Q', b'F', b'I', 0xfb])
+        || bytes.starts_with(b"KDMV")
+    {
         return true;
     }
     // Godot binary scenes/resources (`RSCC` compressed / `RSRC` plain
@@ -5903,6 +5981,43 @@ mod tests {
         assert!(!bytes_have_loadable_magic(b"PKplain text"));
         assert!(!bytes_have_loadable_magic(b"RENPY RPC1"));
         assert!(!bytes_have_loadable_magic(b"just some text"));
+        // Valve Pak signature is `0x55AA1234` LE (`34 12 AA 55`), not
+        // `PACK` (Quake); Bethesda BA2/plugin magics bind likewise.
+        assert!(bytes_have_loadable_magic(&[0x34, 0x12, 0xaa, 0x55, 0x00]));
+        assert!(bytes_have_loadable_magic(b"BTDXrest"));
+        assert!(bytes_have_loadable_magic(b"TES4rest"));
+        assert!(bytes_have_loadable_magic(b"PACKrest")); // Quake Pak
+                                                         // Disk-image start magics bind renamed copies.
+        assert!(bytes_have_loadable_magic(b"vhdxfile"));
+        assert!(bytes_have_loadable_magic(b"QFBarest"));
+        assert!(bytes_have_loadable_magic(&[b'Q', b'F', b'I', 0xfb, 0x00]));
+        assert!(bytes_have_loadable_magic(b"KDMVrest"));
+    }
+
+    #[test]
+    fn round41_companion_bindings_cover_new_extensions_and_configs() {
+        for ext in [
+            "shtm", "mhtm", "phtml", "php3", "php4", "php5", "asmx", "svc", "master", "asa", "cfm",
+            "cfc", "jspf", "tag", "xsl", "xslt", "iso", "vhd", "vhdx", "img", "qcow2", "vmdk",
+            "ba2", "esp", "esm", "esl", "pex", "psc", "java", "scala",
+        ] {
+            assert!(
+                is_executable_companion_name(&format!("payload.{ext}")),
+                ".{ext} must bind"
+            );
+            assert!(
+                is_executable_companion_name(&format!("PAYLOAD.{}", ext.to_uppercase())),
+                ".{} must bind case-insensitively",
+                ext.to_uppercase()
+            );
+        }
+        // Exact-basename server configs bind; near misses do not.
+        assert!(is_executable_companion_name(".htaccess"));
+        assert!(is_executable_companion_name("php.ini"));
+        assert!(is_executable_companion_name(".user.ini"));
+        assert!(!is_executable_companion_name("x.htaccess"));
+        assert!(!is_executable_companion_name("myphp.ini"));
+        assert!(!is_executable_companion_name("user.ini"));
     }
 
     #[test]

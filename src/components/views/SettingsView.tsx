@@ -254,7 +254,9 @@ const GlobalShortcuts: React.FC<{ nextHotkey: string; pauseHotkey: string; disab
   }, [nextHotkey, pauseHotkey]);
   const save = async (event: React.FormEvent) => {
     event.preventDefault();
-    if (saving || disabled) return;
+    // Live recheck at entry (sync claim below): the rendered `saving` can
+    // lag a same-tick claim from a remounted/other instance of this form.
+    if (saving || disabled || getSettingsBusyState().hotkeySaving) return;
     setSettingsBusy({ hotkeyStatus: null, hotkeySaving: true });
     // Route through the parent's ordinary-save counter too: while a hotkey save
     // is in flight every other settings control (backup included) stays gated,
@@ -599,7 +601,7 @@ const BackupSection: React.FC<{ disabled?: boolean }> = ({ disabled = false }) =
     // has already claimed an action in the same tick, and a second
     // activation in that window must not start a duplicate export.
     const liveBusyExport = getSettingsBusyState();
-    if (downloadingMissing || disabled || playlistsBusyAny || isAnyPlaylistsBusy() || liveBusyExport.downloadingMissing || liveBusyExport.backupAction !== null) return;
+    if (downloadingMissing || disabled || playlistsBusyAny || isAnyPlaylistsBusy() || liveBusyExport.downloadingMissing || liveBusyExport.backupAction !== null || liveBusyExport.installing || liveBusyExport.savingCount > 0) return;
     setBusyAction('export');
     // Hold the shared playlists-busy registry for the whole export (dialog +
     // write), like a restore: a playlist save/import/delete started mid-export
@@ -622,7 +624,7 @@ const BackupSection: React.FC<{ disabled?: boolean }> = ({ disabled = false }) =
     // downloadMissing): a same-tick second activation whose rendered flags
     // still lag the first claim must not start a duplicate restore.
     const liveBusyImport = getSettingsBusyState();
-    if (downloadingMissing || disabled || playlistsBusyAny || isAnyPlaylistsBusy() || liveBusyImport.downloadingMissing || liveBusyImport.backupAction !== null) return;
+    if (downloadingMissing || disabled || playlistsBusyAny || isAnyPlaylistsBusy() || liveBusyImport.downloadingMissing || liveBusyImport.backupAction !== null || liveBusyImport.installing || liveBusyImport.savingCount > 0) return;
     setBusyAction('import');
     setPlaylistsBusy({ importingPlaylists: true });
     try {
@@ -873,6 +875,11 @@ export const SettingsView: React.FC = () => {
   // in-flight check and clears checking itself.
   const updateCheckSeqRef = useRef(0);
   const runCheck = async () => {
+    // Live entry guard (mirror runInstall's quiet refuse): a check already
+    // running, or an install/download in flight, owns the update state —
+    // a stale-render activation must not start a competing check.
+    const liveBusyCheck = getSettingsBusyState();
+    if (liveBusyCheck.checking || liveBusyCheck.installing) return;
     const seq = ++updateCheckSeqRef.current;
     setSettingsBusy({ checking: true, updateMsg: null });
     try {
@@ -1046,7 +1053,7 @@ export const SettingsView: React.FC = () => {
             <RefreshCw size={14} /> {checking ? 'Checking…' : 'Check for Updates'}
           </button>
           {update && (
-            <button type="button" ref={installBtnRef} className="button button-primary" disabled={checking || !!progress || backupBusy || installing}
+            <button type="button" ref={installBtnRef} className="button button-primary" disabled={checking || !!progress || backupBusy || installing || saving}
               onFocus={() => { updateFocusKindRef.current = 'install'; }} onBlur={updateBtnBlur('install')}
               onClick={() => { updateFocusKindRef.current = 'install'; void runInstall(); }}>
               <Download size={14} /> Install {update.version} & Restart

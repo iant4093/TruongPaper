@@ -2071,39 +2071,61 @@ pub fn evict_old_cached_files_preserving_history_unlocked(
                 }
             };
             if claimed {
-                // Re-check the favorite flag before deleting: the claim
-                // flipped `file_present` under the lock, but the removal
-                // runs outside it, so a favorite landing in the
-                // claim→remove window must still spare the file. Restore
-                // the row (unless blacklisted meanwhile, mirroring the
+                // Re-check the favorite flag AND the displayed set before
+                // deleting: the claim flipped `file_present` under the lock
+                // and checked displayed at claim time, but the removal runs
+                // outside it, so a favorite OR a display assignment landing
+                // in the claim→remove window must still spare the file.
+                // Both checks run under this one lock scope. Restore the
+                // row (unless blacklisted meanwhile, mirroring the
                 // failure-path restore below) and exclude the id.
-                let favorited_before_delete = {
+                let pre_delete_recheck: Result<(bool, bool), String> = {
                     let conn = db.lock();
-                    conn.query_row(
-                        "SELECT is_favorite FROM photos_cache WHERE id = ?1",
-                        params![id],
-                        |r| r.get::<_, i64>(0),
-                    )
-                    .optional()
-                    .map(|opt| opt.is_some_and(|fav| fav != 0))
+                    let favorited = conn
+                        .query_row(
+                            "SELECT is_favorite FROM photos_cache WHERE id = ?1",
+                            params![id],
+                            |r| r.get::<_, i64>(0),
+                        )
+                        .optional()
+                        .map(|opt| opt.is_some_and(|fav| fav != 0))
+                        .map_err(|e| e.to_string());
+                    let displayed = list_displayed_photo_ids(&conn)
+                        .map(|ids| {
+                            ids.iter().any(|d| d == &id)
+                                || currently_displayed_ids.iter().any(|d| d == &id)
+                        })
+                        .map_err(|e| e.to_string());
+                    match (favorited, displayed) {
+                        (Ok(fav), Ok(disp)) => Ok((fav, disp)),
+                        (Err(e), _) => Err(e),
+                        (Ok(_), Err(e)) => Err(e),
+                    }
                 };
-                let favorited_before_delete = match favorited_before_delete {
-                    Ok(fav) => fav,
+                let (favorited_before_delete, displayed_before_delete) = match pre_delete_recheck {
+                    Ok(pair) => pair,
                     Err(err) => {
                         // Fail closed: a transient DB error must not be read
-                        // as "not favorited" and delete a just-favorited
-                        // file. Abort this eviction, restore the claim.
+                        // as "not favorited/displayed" and delete a
+                        // just-favorited/shown file. Abort, restore claim.
                         tracing::warn!(
-                            "photo cache eviction favorite re-check failed for {id} ({}): {err}; \
-                             aborting eviction and restoring its row",
-                            path.display()
-                        );
+                                "photo cache eviction pre-delete re-check failed for {id} ({}): {err}; \
+                                 aborting eviction and restoring its row",
+                                path.display()
+                            );
                         restore_eviction_claim(db, &id, &path);
                         excluded_ids.push(id);
                         continue;
                     }
                 };
-                if favorited_before_delete {
+                if favorited_before_delete || displayed_before_delete {
+                    if displayed_before_delete {
+                        tracing::warn!(
+                            "photo cache eviction re-check found {id} displayed again; \
+                             restoring its row instead of deleting {}",
+                            path.display()
+                        );
+                    }
                     restore_eviction_claim(db, &id, &path);
                     excluded_ids.push(id);
                     continue;

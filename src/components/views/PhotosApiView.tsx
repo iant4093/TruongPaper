@@ -56,6 +56,15 @@ const localDayStamp = (): string => {
 const photoDims = (p: PhotoItem) =>
   p.width && p.height ? `${p.width} × ${p.height}` : 'High-quality JPEG';
 
+/** Canonical key for album-slug identity (merge dedupe + tombstones): the
+ *  backend canonicalizes slugs (case/whitespace/URL spellings), so both
+ *  sides must be canonicalized before comparing — an exact-string match
+ *  lets a load snapshot resurrect a removed album stored under a different
+ *  spelling, or duplicate one the store already has. Unparseable slugs
+ *  keep their raw string as the key. */
+const canonicalAlbumSlugKey = (slug: unknown): string =>
+  typeof slug === 'string' ? parseCanonicalAlbumSlug(slug) ?? slug : String(slug ?? '');
+
 /** Album titles from the latest photo status (read where a tile renders). */
 const photoAlbumName = (photo: PhotoItem) => photoAlbumTitle(photo, useAppStore.getState().photoStatus?.albumTitles);
 
@@ -541,11 +550,19 @@ export const PhotosApiView: React.FC = () => {
         // this snapshot); only albums the store doesn't have yet (and that were not
         // removed during this flight) are added from it.
         useAppStore.setState((state) => {
-          const have = new Set(state.savedAlbums.map((a) => a.albumSlug));
+          // Canonicalize BOTH sides (store rows, snapshot rows and the
+          // tombstone set): a removed album stored as e.g. "Nature" must
+          // still match a snapshot slug "nature" (and vice versa), or the
+          // merge resurrects/duplicates it.
+          const have = new Set(state.savedAlbums.map((a) => canonicalAlbumSlugKey(a.albumSlug)));
+          const tombstoned = new Set([...tombstonedAlbumsRef.current].map(canonicalAlbumSlugKey));
           // Merge result in BACKEND order (addedAt, slug code-unit): newly
           // appended albums must slot into place and existing entries
           // reorder accordingly, not sit after them until the next reload.
-          const merged = [...state.savedAlbums, ...list.filter((a) => !have.has(a.albumSlug) && !tombstonedAlbumsRef.current.has(a.albumSlug))];
+          const merged = [...state.savedAlbums, ...list.filter((a) => {
+            const key = canonicalAlbumSlugKey(a.albumSlug);
+            return !have.has(key) && !tombstoned.has(key);
+          })];
           merged.sort(compareSavedAlbums);
           return { savedAlbums: merged };
         });
@@ -565,7 +582,10 @@ export const PhotosApiView: React.FC = () => {
   const rotationOptions = PHOTO_ROTATION_INTERVALS.some((r) => r.seconds === rotationSeconds)
     ? PHOTO_ROTATION_INTERVALS.map((r) => [r.seconds, r.label] as const)
     : [...PHOTO_ROTATION_INTERVALS.map((r) => [r.seconds, r.label] as const), [rotationSeconds, `${rotationSeconds}s`] as const];
-  const fitMode = settings?.defaultFitMode && FIT_MODE_LABEL[settings.defaultFitMode] ? settings.defaultFitMode : 'fill';
+  // hasOwn, not truthiness: a prototype key ('toString', 'constructor', …)
+  // stored as defaultFitMode would otherwise pass the label lookup and pose
+  // as a known fit mode in the picker.
+  const fitMode = settings?.defaultFitMode && Object.hasOwn(FIT_MODE_LABEL, settings.defaultFitMode) ? settings.defaultFitMode : 'fill';
   const downloadsPerDay = settings?.photoDownloadsPerDay ?? DEFAULT_PHOTO_DOWNLOADS_PER_DAY;
   const downloadsOptions = DOWNLOADS_PER_DAY.some(([value]) => value === downloadsPerDay)
     ? DOWNLOADS_PER_DAY
@@ -612,8 +632,15 @@ export const PhotosApiView: React.FC = () => {
   const storageLoading = settings === null || photoStatus === null;
   const activeMonitor = monitors.find((monitor) => monitor.monitorId === selectedMonitorId) ?? monitors[0];
   const activeMonitorId = activeMonitor?.monitorId;
+  // Own-entry reads only: a monitor id like '__proto__'/'constructor'/
+  // 'toString' must not resolve through Object.prototype to a non-photo
+  // inherited member.
+  const ownCurrentPhotoFor = (monitorId: string): PhotoItem | null => {
+    const byMonitor = photoStatus?.currentPhotoByMonitor;
+    return byMonitor && Object.hasOwn(byMonitor, monitorId) ? byMonitor[monitorId] ?? null : null;
+  };
   const directCurrentPhoto =
-    (activeMonitorId ? photoStatus?.currentPhotoByMonitor?.[activeMonitorId] : null) ?? null;
+    (activeMonitorId ? ownCurrentPhotoFor(activeMonitorId) : null) ?? null;
   // Span routing: a photo/playlist applied via a secondary carrier lands its
   // runtime on the span source, but its photoStatus assignment stays keyed by
   // that carrier — selecting the span source then misses the on-screen photo
@@ -692,7 +719,7 @@ export const PhotosApiView: React.FC = () => {
     // display's current one (Hide would blacklist it).
     const partnerPhotos = (partners: MonitorInfo[]): Array<PhotoItem | null> => partners.flatMap((partner) => [
       currentWallpaperForMonitor(partner, wallpapers, photoStatus).photo ?? null,
-      isPhotoSource(partner) && !drawnIsNonPhoto(partner) ? photoStatus.currentPhotoByMonitor?.[partner.monitorId] ?? null : null,
+      isPhotoSource(partner) && !drawnIsNonPhoto(partner) ? ownCurrentPhotoFor(partner.monitorId) : null,
     ]);
     const others = monitors.filter((m) => m.monitorId !== activeMonitor.monitorId);
     // Direct branch, under the same gates: the entry keyed by THIS display
@@ -758,7 +785,7 @@ export const PhotosApiView: React.FC = () => {
     if (drawnIsNonPhoto(spanSource)) return null;
     const spanRoutedPhoto = latestPhoto([
       currentWallpaperForMonitor(spanSource, wallpapers, photoStatus).photo ?? null,
-      isPhotoSource(spanSource) ? photoStatus.currentPhotoByMonitor?.[spanSource.monitorId] ?? null : null,
+      isPhotoSource(spanSource) ? ownCurrentPhotoFor(spanSource.monitorId) : null,
       ...partnerPhotos(others.filter((m) => m.monitorId !== spanSource.monitorId && sourceKey(m.activeSource) === sourceKey(spanSource.activeSource))),
     ]);
     if (!spanRoutedPhoto) return null;
@@ -1080,7 +1107,7 @@ export const PhotosApiView: React.FC = () => {
     let discarded = false;
     const ok = await runPhotoAction(async () => {
       discarded = albumsLoadInFlightRef.current;
-      tombstonedAlbumsRef.current.add(slug);
+      tombstonedAlbumsRef.current.add(canonicalAlbumSlugKey(slug));
       albumsSeq.current += 1;
       await removeAlbum(slug);
     }, `Removed ${name}`);
@@ -1125,6 +1152,7 @@ export const PhotosApiView: React.FC = () => {
     albumsSeq.current += 1;
     try {
       const saved = await addAlbum(parsed.albumSlug);
+      tombstonedAlbumsRef.current.delete(canonicalAlbumSlugKey(saved.albumSlug));
       tombstonedAlbumsRef.current.delete(saved.albumSlug);
       setAlbumMsg(null);
       settleAlbumsAfterMutation(loadDiscarded);
@@ -1307,13 +1335,33 @@ export const PhotosApiView: React.FC = () => {
                 // rollback is now visible (checked binds the optimistic
                 // value) and runPhotoAction toasts the failure.
                 const previous = albumsFeaturedOnly;
+                // Status snapshot at send: a status landing DURING this
+                // flight (a later object) with a differing preference wins
+                // over this send (SourceDetails' landedWins rule) — an
+                // unconditional remember(next) here overwrote the landed
+                // mirror the shared tracker had just adopted.
+                const statusAtSend = useAppStore.getState().photoStatus;
                 albumsFeaturedOnlyFlightRef.current += 1;
                 setAlbumsFeaturedOnly(next);
                 void runPhotoAction(() => setPhotoFilter('albums', next))
                   .then((ok) => {
                     albumsFeaturedOnlyFlightRef.current = Math.max(0, albumsFeaturedOnlyFlightRef.current - 1);
-                    if (ok) rememberAlbumsFeaturedOnly(next);
-                    else setAlbumsFeaturedOnly(previous);
+                    if (!ok) { setAlbumsFeaturedOnly(previous); return; }
+                    const landedStatus = useAppStore.getState().photoStatus;
+                    const landedValue = landedStatus && landedStatus !== statusAtSend
+                      ? persistedAlbumsFeaturedOnly(landedStatus)
+                        ?? (landedStatus.filterMode === 'albums' ? landedStatus.featuredOnly : null)
+                        ?? storedAlbumsFeaturedOnly()
+                      : null;
+                    if (landedValue !== null && landedValue !== next) {
+                      // Landed during flight with a different preference:
+                      // adopt the landed value locally (and in the mirror)
+                      // instead of overwriting it with this send's value.
+                      rememberAlbumsFeaturedOnly(landedValue);
+                      setAlbumsFeaturedOnly(landedValue);
+                    } else {
+                      rememberAlbumsFeaturedOnly(next);
+                    }
                   });
               }}
             />
@@ -1423,6 +1471,7 @@ export const PhotosApiView: React.FC = () => {
                       albumsSeq.current += 1;
                       try {
                         const saved = await addAlbum(album.slug, album.title);
+                        tombstonedAlbumsRef.current.delete(canonicalAlbumSlugKey(saved.albumSlug));
                         tombstonedAlbumsRef.current.delete(saved.albumSlug);
                         settleAlbumsAfterMutation(loadDiscarded);
                       } catch (err) {

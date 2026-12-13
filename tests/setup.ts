@@ -36,12 +36,29 @@
 const g = globalThis as unknown as Record<string, unknown>;
 if (typeof (g as { window?: unknown }).window === 'undefined' && !('sessionStorage' in g)) {
   const data = new Map<string, string>();
+  // Round-41 #61: Storage key/value COERCION parity — every method
+  // String()-coerces its key (and setItem its value), like the real
+  // Web Storage: a numeric key written via setItem(123, …) must read
+  // back via getItem('123') AND getItem(123), and removeItem(123)
+  // must remove it. `key(index)` truncates/coerces its index the
+  // WebIDL way (Number → truncate toward zero, NaN → 0; negative/
+  // out-of-range → null), never indexing the array with the raw value.
   const sessionStorageStub = {
-    getItem: (key: string) => (data.has(key) ? (data.get(key) as string) : null),
+    getItem: (key: string) => {
+      const k = String(key);
+      return data.has(k) ? (data.get(k) as string) : null;
+    },
     setItem: (key: string, value: string) => { data.set(String(key), String(value)); },
-    removeItem: (key: string) => { data.delete(key); },
+    removeItem: (key: string) => { data.delete(String(key)); },
     clear: () => { data.clear(); },
-    key: (index: number) => ([...data.keys()][index] ?? null),
+    key: (index: number) => {
+      // WebIDL unsigned-long conversion: Number → truncate toward
+      // zero (NaN becomes 0); a negative result wraps huge → out of
+      // range → null, exactly like the native Storage.
+      const i = Math.trunc(Number(index)) || 0;
+      if (i < 0) return null;
+      return [...data.keys()][i] ?? null;
+    },
     get length() { return data.size; },
   };
   Object.defineProperty(g, 'sessionStorage', {

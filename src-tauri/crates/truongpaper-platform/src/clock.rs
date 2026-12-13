@@ -194,7 +194,10 @@ fn unicode_extension_value(locale: &str, key: &str) -> Option<String> {
     // Split on both separators: locales reach this function in mixed
     // forms (`en_US-u-hc-h23`, `en-US_u_hc_h23`) where `-`-only splitting
     // leaves the `u` singleton glued to a neighbouring subtag.
-    let subtags: Vec<&str> = base.split(['-', '_']).collect();
+    // Empty subtags from leading/duplicate/trailing separators are
+    // filtered (round-41): they are not keys, values or singletons,
+    // and counting them shifts every index-based read below.
+    let subtags: Vec<&str> = base.split(['-', '_']).filter(|s| !s.is_empty()).collect();
     let mut u_at = None;
     for (idx, s) in subtags.iter().enumerate() {
         if s.len() == 1 && s.eq_ignore_ascii_case("x") {
@@ -241,7 +244,7 @@ fn unicode_extension_value(locale: &str, key: &str) -> Option<String> {
 /// (`GBZZ`/`gbzzzz`); the remainder (`ZZ`/`zzzz`) is discarded.
 fn region_prefix(value: &str) -> Option<String> {
     let value = value.trim();
-    if value.len() >= 3 && value.as_bytes()[..3].iter().all(|b| b.is_ascii_digit()) {
+    let prefix = if value.len() >= 3 && value.as_bytes()[..3].iter().all(|b| b.is_ascii_digit()) {
         Some(value[..3].to_ascii_uppercase())
     } else if value.len() >= 2
         && value.as_bytes()[..2]
@@ -251,6 +254,16 @@ fn region_prefix(value: &str) -> Option<String> {
         Some(value[..2].to_ascii_uppercase())
     } else {
         None
+    };
+    // `ZZ` is the unknown-region sentinel (BCP47 `ZZ`, and an
+    // all-`Z` `rg` value such as `ZZZZ`/`zzzz` — `GBZZ`/`gbzzzz`
+    // keep their real `GB` prefix and are unaffected): strip it so
+    // the caller falls through to the subtag/likely-region logic
+    // instead of treating `ZZ` as a real (24-hour) region
+    // (round-41).
+    match prefix {
+        Some(p) if p == "ZZ" => None,
+        other => other,
     }
 }
 
@@ -769,7 +782,12 @@ pub fn locale_defaults_to_12_hour(locale: &str) -> bool {
     // Strip it before splitting; `@`-variant keywords are parsed from the
     // full locale separately and are unaffected.
     let base = base.split('.').next().unwrap_or_default();
-    let subtags: Vec<&str> = base.split(['_', '-']).collect();
+    // Empty subtags from leading/duplicate/trailing separators are
+    // filtered (round-41): `-en_US`, `en__US`, `en_US_` must read
+    // exactly like `en_US` — an empty first/second subtag otherwise
+    // becomes the language (unknown → US fallback) or displaces the
+    // real region/script read below.
+    let subtags: Vec<&str> = base.split(['_', '-']).filter(|s| !s.is_empty()).collect();
     let first_lower = subtags
         .first()
         .copied()
@@ -1079,9 +1097,14 @@ pub fn locale_defaults_to_12_hour(locale: &str) -> bool {
     let rest = subtags
         .get(language_start..extension_at.max(language_start))
         .unwrap_or_default();
+    // `ZZ` is the unknown-region sentinel (round-41, mirroring
+    // `region_prefix`): skip it so an `en_ZZ` locale falls through to
+    // the likely-region fallback instead of a literal `ZZ` (24-hour)
+    // region. A later real region subtag, if any, still wins.
     let region_from_subtag = rest.iter().copied().find(|sub| {
-        (sub.len() == 2 && sub.bytes().all(|b| b.is_ascii_alphabetic()))
-            || (sub.len() == 3 && sub.bytes().all(|b| b.is_ascii_digit()))
+        !sub.eq_ignore_ascii_case("ZZ")
+            && ((sub.len() == 2 && sub.bytes().all(|b| b.is_ascii_alphabetic()))
+                || (sub.len() == 3 && sub.bytes().all(|b| b.is_ascii_digit())))
     });
     let script_from_subtag = rest
         .iter()
@@ -1320,6 +1343,45 @@ mod tests {
         assert!(!locale_defaults_to_12_hour("de_DE.ISO8859-1"));
         assert!(!locale_defaults_to_12_hour("en_US.UTF-8@rg=GBZZ"));
         assert!(locale_defaults_to_12_hour("fr_FR.UTF-8@hc=h12"));
+    }
+
+    #[test]
+    fn zz_sentinel_region_is_unknown_and_empty_subtags_are_filtered() {
+        // `ZZ` is not a real region: it must fall through to the
+        // likely-region fallback (en -> US 12-hour, fr -> FR 24-hour),
+        // never short-circuit to a literal `ZZ` (24-hour) region.
+        assert!(locale_defaults_to_12_hour("en_ZZ"));
+        assert!(locale_defaults_to_12_hour("en-zz"));
+        assert!(!locale_defaults_to_12_hour("fr_ZZ"));
+        assert_eq!(region_override("en_US@rg=ZZZZ"), None);
+        assert_eq!(region_override("en_US@rg=zzzz"), None);
+        assert_eq!(region_override("en-US-u-rg-zzzz"), None);
+        // A sentinel `rg=` override falls through to the locale's
+        // own region subtag (GB -> 24-hour), then to likely-region.
+        assert!(!locale_defaults_to_12_hour("en_GB@rg=ZZZZ"));
+        // Real prefixes keep working: `GBZZ` is `GB`, not the sentinel.
+        assert_eq!(region_override("en_US@rg=GBZZ").as_deref(), Some("GB"));
+        assert!(!locale_defaults_to_12_hour("en_US@rg=GBZZ"));
+        // Empty subtags from leading/duplicate/trailing separators
+        // must not displace the language/region/value reads.
+        assert!(locale_defaults_to_12_hour("-en_US"));
+        assert!(locale_defaults_to_12_hour("_en_US"));
+        assert!(locale_defaults_to_12_hour("en__US"));
+        assert!(locale_defaults_to_12_hour("en--US"));
+        assert!(locale_defaults_to_12_hour("en_US_"));
+        assert!(!locale_defaults_to_12_hour("en__GB"));
+        assert!(!locale_defaults_to_12_hour("de_DE_"));
+        assert!(!locale_defaults_to_12_hour("-de_DE"));
+        assert_eq!(
+            unicode_extension_value("en--US-u--hc--h23", "hc").as_deref(),
+            Some("h23")
+        );
+        assert_eq!(
+            unicode_extension_value("-en_US_u_hc_h23", "hc").as_deref(),
+            Some("h23")
+        );
+        assert!(!locale_defaults_to_12_hour("en--US--u--hc--h23"));
+        assert!(!locale_defaults_to_12_hour("en_US__u__hc__h23"));
     }
 
     #[test]

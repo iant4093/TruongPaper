@@ -191,12 +191,12 @@ export const SteamAuthModal: React.FC = () => {
     // signing-in start while the dialog is open — not only when the Show
     // QR button had keyboard focus (a WKWebView mouse click never focuses
     // it, so the had-focus gate left focus stranded on <body>).
-    if (authModalOpen && tab === 'qr' && steamSigningIn && !qrMatrix && document.activeElement === document.body) {
+    if (authModalOpen && tab === 'qr' && tabsDisabled && !qrMatrix && document.activeElement === document.body) {
       qrButtonHadFocusRef.current = false;
       headingLandedRef.current = true;
       titleRef.current?.focus();
     }
-  }, [steamSigningIn, qrMatrix, tab, authModalOpen]);
+  }, [steamSigningIn, startingAttempt, qrMatrix, tab, authModalOpen]);
   // Password mid-flight heading fallback (mirror of the QR effect above):
   // submitting disables the password form at signing-in START, dropping
   // its focused control to <body> for the whole flight — land on the
@@ -205,12 +205,12 @@ export const SteamAuthModal: React.FC = () => {
     // Same unconditional park as the QR effect (autofilled credentials +
     // mouse submit never focus a form control, so a had-focus gate missed
     // exactly that flight): focus on <body> at signing-in start → heading.
-    if (authModalOpen && tab === 'password' && steamSigningIn && !need2Fa && document.activeElement === document.body) {
+    if (authModalOpen && tab === 'password' && tabsDisabled && !need2Fa && document.activeElement === document.body) {
       passwordHadFocusRef.current = false;
       headingLandedRef.current = true;
       titleRef.current?.focus();
     }
-  }, [steamSigningIn, need2Fa, tab, authModalOpen]);
+  }, [steamSigningIn, startingAttempt, need2Fa, tab, authModalOpen]);
   // 2FA acked/cleared while the dialog stays open: the 2FA form unmounts,
   // dropping its focused input to <body>. Re-park on the heading (and keep
   // the heading record armed) when focus was in that form — or already

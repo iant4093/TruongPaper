@@ -1147,6 +1147,17 @@ impl SteamSession {
         self.working_dir.join(ACCOUNT_FILE)
     }
 
+    /// The account-file name re-read under `account_write_lock` (the same
+    /// recheck the `Some` migration branch performs): a sign-in that landed
+    /// while the vault read above ran — racing a vault clear — must be
+    /// reported, not masked by the vault's stale `None`.
+    fn account_file_name(&self) -> Option<String> {
+        let _write_guard = self.account_write_lock.lock();
+        let name = std::fs::read_to_string(self.account_path()).ok()?;
+        let name = name.trim();
+        (!name.is_empty()).then(|| name.to_string())
+    }
+
     /// Saved account name. Older builds kept it in the keychain; it is moved once.
     pub fn account(&self) -> Option<String> {
         // Fast-path read under `account_write_lock` (the lock every account-file
@@ -1183,16 +1194,20 @@ impl SteamSession {
             // first", and would delete the new login's account name).
             let generation = self.account_generation.load(Ordering::SeqCst);
             match VAULT.get(SECRET_STEAM_USERNAME) {
-                Err(_) => return None,
+                // Each `None` verdict below re-reads the account file
+                // under `account_write_lock` first (mirroring the `Some`
+                // branch's recheck): a sign-in landing during the vault
+                // read/clear race must not be reported as signed-out.
+                Err(_) => return self.account_file_name(),
                 Ok(None) => {
                     self.legacy_checked.store(true, Ordering::Relaxed);
-                    return None;
+                    return self.account_file_name();
                 }
                 Ok(Some(raw_name)) => {
                     let name = raw_name.trim().to_string();
                     if name.is_empty() {
                         self.legacy_checked.store(true, Ordering::Relaxed);
-                        return None;
+                        return self.account_file_name();
                     }
                     if self.account_generation.load(Ordering::SeqCst) != generation {
                         return None;
@@ -1524,6 +1539,20 @@ fn recover_install_leftovers<F: Fn(&str) -> bool>(
                 // it may be the last good copy. Replace the invalid
                 // target with the backup instead; a failed replace
                 // keeps the backup at its path for the next pass.
+                // Validate the backup FIRST: deleting the target to
+                // restore an unreadable backup would destroy the only
+                // (invalid-looking but maybe merely misread) target copy
+                // and strand nothing to recover from. An unreadable
+                // backup aborts the restore with both copies kept.
+                if truongpaper_steam::local_sync::read_item_dir(path, &name).is_none() {
+                    tracing::warn!(
+                        "backup {} is not a readable item either; keeping both it \
+                         and invalid target {} untouched for the next pass",
+                        path.display(),
+                        target.display()
+                    );
+                    return;
+                }
                 let removed = match std::fs::symlink_metadata(&target) {
                     Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(&target),
                     Ok(_) => std::fs::remove_file(&target),
@@ -1531,6 +1560,21 @@ fn recover_install_leftovers<F: Fn(&str) -> bool>(
                 };
                 match removed {
                     Ok(()) => {
+                        // Recheck user-deleted after the removal, before the
+                        // rename: a delete that registered/completed while
+                        // the invalid target was being removed must not be
+                        // undone by resurrecting the backup over it. The
+                        // backup stays at its path (kept, not discarded)
+                        // for the caller's normal user-deleted handling.
+                        if user_deleted(&target, path) {
+                            tracing::warn!(
+                                "user deleted {} while its invalid target was being \
+                                 removed; keeping backup {} instead of restoring it",
+                                target.display(),
+                                path.display()
+                            );
+                            return;
+                        }
                         let _ = std::fs::create_dir_all(workshop_root);
                         if let Err(err) = std::fs::rename(path, &target) {
                             tracing::warn!(
@@ -1697,7 +1741,7 @@ fn remove_backup_generation_marker(backup: &Path) {
 fn restore_stale_backup_marker(stale: &Path, backup: &Path) {
     let stale_marker = backup_generation_marker_path(stale);
     if std::fs::symlink_metadata(&stale_marker).is_ok() {
-        let _ = std::fs::rename(&stale_marker, backup_generation_marker_path(backup));
+        let _ = rename_with_retry(&stale_marker, &backup_generation_marker_path(backup));
     }
 }
 
@@ -1933,7 +1977,7 @@ fn install_staged(staged: &Path, target: &Path, backup: &Path) -> std::io::Resul
         let marker = backup_generation_marker_path(backup);
         if std::fs::symlink_metadata(&marker).is_ok() {
             let stale_marker = backup_generation_marker_path(&stale);
-            let _ = std::fs::rename(&marker, &stale_marker);
+            let _ = rename_with_retry(&marker, &stale_marker);
         }
         Some(stale)
     } else {
@@ -3929,7 +3973,18 @@ mod tests {
             root.join("lost").is_dir(),
             "a backup whose item vanished comes back"
         );
-        assert!(!base.join("workshop-backup/kept").exists());
+        // Both target and backup are empty shells (no readable
+        // `project.json` on either side): the backup is validated BEFORE
+        // the invalid target is deleted, and an unreadable backup aborts
+        // the restore with both copies kept for the next pass.
+        assert!(
+            base.join("workshop-backup/kept").is_dir(),
+            "an unreadable backup is kept rather than restoring over the target"
+        );
+        assert!(
+            root.join("kept").is_dir(),
+            "the invalid target is not deleted for an unreadable backup"
+        );
         assert!(!base.join("workshop-staging/old").exists());
         assert!(
             base.join("workshop-staging/live").is_dir(),

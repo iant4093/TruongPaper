@@ -356,6 +356,34 @@ pub(crate) fn note_wallpaper_completed_delete(
             .max()
             .unwrap_or(0);
         if let Some(conn) = conn {
+            // Persisted equivalents that never entered this process's
+            // in-memory map (written by an earlier process under a
+            // different spelling of the same folder) must join the bump:
+            // fold their persisted generations into the max AND persist
+            // max+1 back to each spelling below, so no stale lower
+            // persisted row survives for a later seed to resurrect.
+            if let Ok(mut stmt) =
+                conn.prepare("SELECT key FROM settings WHERE substr(key, 1, length(?1)) = ?1")
+            {
+                let persisted_keys: Vec<String> = stmt
+                    .query_map([COMPLETED_DELETE_GENERATION_PREFIX], |r| {
+                        r.get::<_, String>(0)
+                    })
+                    .map(|rows| rows.flatten().collect())
+                    .unwrap_or_default();
+                for persisted_key in persisted_keys {
+                    let Some(persisted_dir) =
+                        persisted_key.strip_prefix(COMPLETED_DELETE_GENERATION_PREFIX)
+                    else {
+                        continue;
+                    };
+                    if same_install_dir(persisted_dir, dir)
+                        && !equivalent_keys.iter().any(|e| e == persisted_dir)
+                    {
+                        equivalent_keys.push(persisted_dir.to_string());
+                    }
+                }
+            }
             for equiv in &equivalent_keys {
                 if let Ok(Some(persisted)) = truongpaper_core::get_setting::<u64>(
                     conn,
@@ -383,11 +411,15 @@ pub(crate) fn note_wallpaper_completed_delete(
     // fall back to the generation this call inserted rather than panicking if
     // the entry is somehow gone (the map never removes entries today, but
     // this path must not `expect` on any input-derived state).
-    let generation = DELETE_GENERATIONS
-        .lock()
-        .get(&key)
-        .copied()
-        .unwrap_or(inserted);
+    let generation = {
+        let generations = DELETE_GENERATIONS.lock();
+        equivalent_keys
+            .iter()
+            .filter_map(|equiv| generations.get(equiv).copied())
+            .max()
+            .unwrap_or(inserted)
+    };
+    let _ = &key;
     // Explicit completed-delete record for this folder, independent of the
     // generation value (which may wrap to 0): presence here — not
     // `generation != 0` — is what later proves the folder was deleted.
@@ -1068,6 +1100,30 @@ pub async fn list_items(
                     .iter()
                     .any(|dir| same_install_dir(dir, &item.install_dir)))
     });
+    // Final tombstone re-snapshot immediately before returning: a delete
+    // that recorded its tombstone in the window after the snapshot above
+    // (while the retain's canonicalized comparisons ran) must still hide
+    // the folder from this listing. Snapshot under the lock, filter after
+    // releasing it (same discipline as the pass above).
+    {
+        let (live_final, pending_final, override_final) = {
+            let conn = state.db.lock();
+            let live_final: HashMap<String, String> = db::list_wallpapers(&conn)?
+                .into_iter()
+                .map(|row| (row.wallpaper_id, row.install_dir))
+                .collect();
+            let pending_final = db::pending_delete_dirs(&conn)?;
+            let override_final = live_row_override_dirs_snapshot(&conn);
+            (live_final, pending_final, override_final)
+        };
+        items.retain(|item| {
+            live_final.get(&item.wallpaper_id) == Some(&item.install_dir)
+                && (!tombstone_covers(&pending_final, &item.install_dir)
+                    || override_final
+                        .iter()
+                        .any(|dir| same_install_dir(dir, &item.install_dir)))
+        });
+    }
     Ok(items)
 }
 

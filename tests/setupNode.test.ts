@@ -58,22 +58,71 @@ describe('node-env storage globals (no jsdom window)', () => {
   });
 
   it('localStorage is NOT stubbed in node suites: absent, or Node-native functional when present', () => {
-    // setup.ts deliberately defines no localStorage stub (src guards
-    // `typeof localStorage !== 'undefined'`; a fabricated global would
-    // flip those guarded paths in node suites). So the pin is: EITHER
-    // the key is absent (Node 22 / Node without --localstorage-file —
-    // the supported CI shape), OR Node itself provides a functional
-    // native Storage (newer Node with the flag/file configured). A
-    // present-but-broken (throwing/placeholder) value fails here.
-    if (!('localStorage' in nodeGlobal) || typeof nodeGlobal.localStorage === 'undefined') {
+    // Round-41 #60: Node 25+ localStorage SHAPE tolerance — every shape
+    // Node/vitest may present must be tolerated WITHOUT calling methods
+    // on a non-functional shape: absent key, present-but-undefined,
+    // a native functional Storage, an empty-object placeholder ({}
+    // with no Storage methods — calling setItem on it would throw),
+    // and an accessor whose READ throws (Node's warning-emitting
+    // accessor on some builds). Only a fully functional shape (all
+    // three methods are functions) is exercised.
+    if (!('localStorage' in nodeGlobal)) {
+      // Absent entirely (supported Node 22 CI shape).
       expect(nodeGlobal.localStorage).toBeUndefined();
       return;
     }
-    const s = nodeGlobal.localStorage as StorageLike;
-    expect(s).toBeTypeOf('object');
-    s.setItem('probe-key', 'probe-value');
-    expect(s.getItem('probe-key')).toBe('probe-value');
-    s.removeItem('probe-key');
-    expect(s.getItem('probe-key')).toBeNull();
+    let shape: unknown;
+    try {
+      shape = nodeGlobal.localStorage;
+    } catch {
+      // Access-throws shape: tolerated (the `in` probe above never
+      // invoked the getter; src guards read it the same safe way).
+      return;
+    }
+    if (shape === undefined || shape === null) return; // present-but-undefined
+    const s = shape as Partial<StorageLike>;
+    const functional = typeof s.getItem === 'function'
+      && typeof s.setItem === 'function'
+      && typeof s.removeItem === 'function';
+    if (!functional) {
+      // Empty-object / partial placeholder shape: tolerated as-is —
+      // no method calls on a non-functional shape.
+      expect(shape).toBeTypeOf('object');
+      return;
+    }
+    const storage = s as StorageLike;
+    storage.setItem('probe-key', 'probe-value');
+    expect(storage.getItem('probe-key')).toBe('probe-value');
+    storage.removeItem('probe-key');
+    expect(storage.getItem('probe-key')).toBeNull();
+  });
+
+  it('round-41 #61: sessionStorage stub key coercion parity — String(key) on every method, key(index) truncates/coerces', () => {
+    // Holds for BOTH providers (setup.ts stub on Node 22, native
+    // Storage on Node 25+): Web Storage coerces keys/values to
+    // strings and truncates the key() index.
+    const s = nodeGlobal.sessionStorage as StorageLike;
+    s.clear();
+    // Numeric key/value coercion across methods.
+    (s.setItem as (k: unknown, v: unknown) => void)(123, 456);
+    expect(s.getItem('123')).toBe('456');
+    expect((s.getItem as (k: unknown) => string | null)(123)).toBe('456');
+    expect(s.length).toBe(1);
+    (s.setItem as (k: unknown, v: unknown) => void)('probe-b', '2');
+    // key(index): truncation toward zero + coercion; negative/NaN → null.
+    expect(s.key(0)).toBe('123');
+    expect(s.key(0.9)).toBe('123'); // truncates to 0
+    expect(s.key(1.9)).toBe('probe-b'); // truncates to 1
+    expect((s.key as (i: unknown) => string | null)('1')).toBe('probe-b');
+    expect(s.key(-1)).toBeNull();
+    // WebIDL coercion: NaN truncates to 0 (the first key), like native.
+    expect((s.key as (i: unknown) => string | null)(Number.NaN)).toBe('123');
+    expect(s.key(99)).toBeNull();
+    // removeItem coerces its key too.
+    (s.removeItem as (k: unknown) => void)(123);
+    expect(s.getItem('123')).toBeNull();
+    expect(s.length).toBe(1);
+    s.clear();
+    expect(s.length).toBe(0);
   });
 });

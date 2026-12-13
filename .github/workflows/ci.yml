@@ -183,6 +183,13 @@ jobs:
             fi
           else
             installers=("$b"/nsis/*-setup.exe)
+            # Round-41 #62: EXACTLY-ONE match hard fail — zero matches
+            # (glob left literal) or multiple setup.exes must fail HERE,
+            # not silently collect an arbitrary/first artifact.
+            if [ "${#installers[@]}" -ne 1 ] || [ ! -f "${installers[0]}" ]; then
+              echo "::error::Expected exactly one Windows installer matching $b/nsis/*-setup.exe, found ${#installers[@]} (${installers[*]}); refusing to collect an arbitrary artifact."
+              exit 1
+            fi
             setup="${installers[0]}"
             cp "$setup" release-assets/TruongPaper-Windows-Setup.exe
             if [ -s "$setup.sig" ]; then

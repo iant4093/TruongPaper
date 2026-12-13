@@ -191,9 +191,62 @@ fn load_pending_wallpaper_customizations(
         "stored pending wallpaper customizations do not parse strictly; \
          salvaging per entry"
     );
-    let Some(Value::Object(obj)) = crate::models::tolerant_json_value(&raw) else {
+    let Some(Value::Object(mut obj)) = crate::models::tolerant_json_value(&raw) else {
         return Ok(PendingWallpaperCustomizations::default());
     };
+    // Per-field adjustment salvage (before the per-entry parse below): a
+    // legacy blob whose adjustment numerics were serialized as `null`
+    // (non-finite values round-tripped through JSON) fails the strict
+    // `f32` fields and used to drop the WHOLE wallpaper entry — favorite,
+    // properties and every sibling preset with it. Strip only the bad
+    // adjustment fields (null numerics/bools/enums, or wrong-typed known
+    // fields) so serde's per-field defaults fill just those, and the entry
+    // survives on its remaining fields. Preset adjustments get the same
+    // treatment per preset.
+    fn salvage_adjustment_fields(adjustments: Option<&mut Value>) {
+        const NUMERIC_FIELDS: [&str; 10] = [
+            "volume",
+            "audioSensitivity",
+            "playbackSpeed",
+            "zoom",
+            "offsetX",
+            "offsetY",
+            "brightness",
+            "contrast",
+            "saturation",
+            "hueShift",
+        ];
+        if let Some(Value::Object(fields)) = adjustments {
+            fields.retain(|key, value| {
+                if value.is_null() {
+                    return false;
+                }
+                if NUMERIC_FIELDS.contains(&key.as_str()) {
+                    value.is_number()
+                } else if key == "muted" {
+                    value.is_boolean()
+                } else if key == "fitMode" {
+                    value.is_string()
+                } else {
+                    true
+                }
+            });
+        }
+    }
+    if let Some(wallpapers) = obj.get_mut("wallpapers").and_then(Value::as_object_mut) {
+        for entry in wallpapers.values_mut() {
+            if let Some(entry_obj) = entry.as_object_mut() {
+                salvage_adjustment_fields(entry_obj.get_mut("adjustments"));
+                if let Some(presets) = entry_obj.get_mut("presets").and_then(Value::as_array_mut) {
+                    for preset in presets.iter_mut() {
+                        if let Some(preset_obj) = preset.as_object_mut() {
+                            salvage_adjustment_fields(preset_obj.get_mut("adjustments"));
+                        }
+                    }
+                }
+            }
+        }
+    }
     let (wallpapers, dropped_wallpapers) =
         tolerant_entry_map::<PendingWallpaperCustomization>(obj.get("wallpapers"));
     let (monitor_sources, dropped_monitors) =
@@ -387,6 +440,13 @@ pub(crate) fn apply_pending_wallpaper_customizations_with_sources(
         }
         // Same per-preset validation/caps as the direct import path.
         let mut stored_presets = 0usize;
+        // Presets skipped solely because the aggregate total cap is spent
+        // stay PENDING (like over-cap monitor sources below): the entry
+        // was already removed from the pending record at loop entry, so
+        // without this remainder they would be consumed and lost even
+        // though a later pass (after earlier entries are consumed) could
+        // apply them under the cap.
+        let mut pending_preset_remainder: Vec<WallpaperPreset> = Vec::new();
         for p in &entry.presets {
             let name = p.name.trim();
             let preset_id = p.preset_id.trim();
@@ -404,6 +464,7 @@ pub(crate) fn apply_pending_wallpaper_customizations_with_sources(
             }
             if applied_presets_total >= MAX_IMPORT_PRESETS_TOTAL {
                 dropped_excess_presets_total += 1;
+                pending_preset_remainder.push(p.clone());
                 continue;
             }
             let mut clean_props: Map<String, Value> = Map::new();
@@ -446,6 +507,21 @@ pub(crate) fn apply_pending_wallpaper_customizations_with_sources(
                 stored_presets += 1;
                 applied_presets_total += 1;
             }
+        }
+        if !pending_preset_remainder.is_empty() {
+            // Retain only the over-cap presets as a fresh pending entry:
+            // favorite/properties/adjustments above were already applied
+            // this pass and must not replay (they are idempotent, but
+            // re-crediting `applied` for them would misreport).
+            pending.wallpapers.insert(
+                id.clone(),
+                PendingWallpaperCustomization {
+                    favorite: false,
+                    properties: None,
+                    adjustments: None,
+                    presets: pending_preset_remainder,
+                },
+            );
         }
         applied += 1;
     }
@@ -495,8 +571,8 @@ pub(crate) fn apply_pending_wallpaper_customizations_with_sources(
     }
     if dropped_excess_presets_total > 0 {
         tracing::warn!(
-            "backup pending reapply: dropped {dropped_excess_presets_total} presets over the \
-             {MAX_IMPORT_PRESETS_TOTAL}-preset total cap"
+            "backup pending reapply: {dropped_excess_presets_total} presets over the \
+             {MAX_IMPORT_PRESETS_TOTAL}-preset total cap kept pending"
         );
     }
     let mut materialized_sources: Vec<(String, WallpaperSource)> = Vec::new();
@@ -1729,8 +1805,12 @@ pub fn apply_backup(
                 continue;
             }
             if summary.favorites >= MAX_IMPORT_FAVORITES {
+                // Over-cap direct-apply entries are skipped, but scanning
+                // CONTINUES: a later not-yet-present wallpaper must still
+                // get its deferred staging above instead of being lost
+                // behind the direct-apply cap (`break` here dropped it).
                 favorites_truncated = true;
-                break;
+                continue;
             }
             db::set_wallpaper_favorite(conn, id, true)?;
             summary.favorites += 1;
@@ -1802,8 +1882,10 @@ pub fn apply_backup(
             continue;
         }
         if stored_property_wallpapers >= MAX_IMPORT_WALLPAPER_PROPERTIES {
+            // Skip this direct apply but keep scanning (see the favorites
+            // pass): later not-present wallpapers still defer above.
             property_cap_reached = true;
-            break;
+            continue;
         }
         // Same scalar validation as the live property command: non-scalar values and
         // oversized keys from a crafted backup are dropped per entry (counted
@@ -1907,8 +1989,11 @@ pub fn apply_backup(
                 continue;
             }
             if stored_adjustments >= MAX_IMPORT_WALLPAPER_PROPERTIES {
+                // Skip this direct apply but keep scanning (see the
+                // favorites pass): later not-present wallpapers still
+                // defer above.
                 adjustments_truncated = true;
-                break;
+                continue;
             }
             db::set_adjustments(conn, id, &adj.sanitized())?;
             touched.insert(id.to_string());
@@ -1943,7 +2028,7 @@ pub fn apply_backup(
     // the property cleaning/serialization below. Ids dropped by the caps or
     // by the blob check are not marked seen (see at the insert point).
     let mut seen_preset_ids: BTreeSet<String> = BTreeSet::new();
-    'preset_wallpapers: for (raw_id, presets) in &backup.wallpaper_presets {
+    for (raw_id, presets) in &backup.wallpaper_presets {
         let id = raw_id.trim();
         if !existing.contains(id) {
             // Defer raw (validation/caps re-run at reapply time); first
@@ -2012,8 +2097,13 @@ pub fn apply_backup(
                 continue;
             }
             if presets_total >= MAX_IMPORT_PRESETS_TOTAL {
+                // Stop applying THIS wallpaper's presets but keep scanning
+                // the remaining wallpapers (see the favorites pass): a
+                // later not-present wallpaper must still get its deferred
+                // presets staged above instead of being lost behind the
+                // direct-apply total cap.
                 preset_total_cap_reached = true;
-                break 'preset_wallpapers;
+                break;
             }
             let inserted_for_wallpaper = preset_counts.get(id).copied().unwrap_or(0);
             if inserted_for_wallpaper >= MAX_IMPORT_PRESETS_PER_WALLPAPER {
@@ -2229,8 +2319,11 @@ pub fn apply_backup(
             continue;
         }
         if applied_sources.len() + deferred_monitor_sources.len() >= MAX_IMPORT_SOURCES {
+            // Skip this direct apply but keep scanning (see the favorites
+            // pass): later entries still tally/defer-skip correctly
+            // instead of vanishing unscanned behind the cap.
             sources_truncated = true;
-            break;
+            continue;
         }
         db::set_monitor_source(conn, monitor_id, &clean_source)?;
         applied_sources.push((monitor_id.to_string(), clean_source));
@@ -3769,6 +3862,34 @@ mod tests {
             loaded.monitor_sources.keys().collect::<Vec<_>>()
         );
         assert!(!loaded.monitor_sources.contains_key("M2"));
+    }
+
+    #[test]
+    fn pending_load_salvages_null_adjustment_fields_per_field() {
+        // A legacy blob whose adjustment numerics serialized as `null`
+        // (non-finite round-trip) must not drop the whole wallpaper entry:
+        // only the bad fields default, favorite/properties/presets survive.
+        let src = test_db();
+        let raw = r#"{"wallpapers":{"workshop:1":{"favorite":true,"properties":{"speed":1},"adjustments":{"volume":null,"zoom":1.5,"muted":null,"fitMode":null},"presets":[{"presetId":"p1","wallpaperId":"workshop:1","name":"P","properties":{},"adjustments":{"contrast":null,"saturation":1.25}}]}}}"#;
+        src.execute(
+            "INSERT INTO settings (key, value_json) VALUES (?1, ?2)",
+            rusqlite::params![SETTING_PENDING_WALLPAPER_CUSTOMIZATIONS, raw],
+        )
+        .unwrap();
+        let loaded = load_pending_wallpaper_customizations(&src).unwrap();
+        let entry = &loaded.wallpapers["workshop:1"];
+        assert!(
+            entry.favorite,
+            "favorite survives the null-poisoned adjustments"
+        );
+        assert_eq!(entry.properties.as_ref().unwrap().len(), 1);
+        let adj = entry.adjustments.unwrap();
+        assert_eq!(adj.volume, 1.0, "null volume defaults per-field");
+        assert_eq!(adj.zoom, 1.5, "valid zoom is kept");
+        assert!(!adj.muted, "null muted defaults per-field");
+        assert_eq!(entry.presets.len(), 1, "preset survives");
+        assert_eq!(entry.presets[0].adjustments.contrast, 1.0);
+        assert_eq!(entry.presets[0].adjustments.saturation, 1.25);
     }
 
     #[test]

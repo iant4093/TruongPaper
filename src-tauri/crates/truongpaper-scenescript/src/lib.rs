@@ -3625,6 +3625,23 @@ globalThis.__WEColor = {
         if (typeof __origStrLastIndexOf35 === 'function') __installStrMethod35('lastIndexOf', __wrapStrSearch35(__origStrLastIndexOf35));
         const __origStrIncludes35 = String.prototype.includes;
         if (typeof __origStrIncludes35 === 'function') __installStrMethod35('includes', __wrapStrIncludes35(__origStrIncludes35));
+        // Round-41 #5: normalize's libunicode canonical ordering is an
+        // insertion sort over combining marks, so a <=65536-char subject
+        // packed with marks still paid marks^2 native work with no
+        // interrupt poll. The wrapper below counts Unicode category-M
+        // marks in the measured subject (linear regex scan via the
+        // captured exec, early-out past the cap; subjects of <=4096
+        // code units cannot exceed it and skip the scan) and rejects
+        // past 4096 marks (4096^2 moves is ~16M — trivial) with
+        // RangeError before delegating. localeCompare keeps its plain
+        // 65536 caps (no quadratic mark phase). The \p{M} pattern is
+        // built via the captured RegExp constructor inside try/catch
+        // so an engine without property escapes falls back to explicit
+        // BMP combining ranges instead of failing bootstrap parsing.
+        let __markRe41 = null;
+        try { __markRe41 = __reflectConstruct(__origReCtor, ['\\p{M}', 'gu'], __origReCtor); } catch {
+            try { __markRe41 = __reflectConstruct(__origReCtor, ['[\\u0300-\\u036F\\u0483-\\u0489\\u0591-\\u05BD\\u05BF\\u05C1-\\u05C2\\u05C4-\\u05C7\\u0610-\\u061A\\u064B-\\u065F\\u0670\\u06D6-\\u06ED\\u0711\\u0730-\\u074A\\u07A6-\\u07B0\\u0816-\\u0823\\u0859-\\u085B\\u093A-\\u094D\\u0951-\\u0957\\u0962-\\u0963\\u0981\\u09BC\\u09C1-\\u09CD\\u09E2-\\u09E3\\u0A01-\\u0A51\\u0A70-\\u0A82\\u0ABC\\u0AC1-\\u0ACD\\u0AE2-\\u0AE3\\u0B01\\u0B3C\\u0B41-\\u0B4D\\u0B56\\u0B62-\\u0B63\\u0BC0\\u0BCD\\u0C3E-\\u0C4D\\u0C55-\\u0C63\\u0C81\\u0CBC\\u0CBF\\u0CC6\\u0CCC-\\u0CCD\\u0CE2-\\u0CE3\\u0D01\\u0D41-\\u0D4D\\u0DCA\\u0DD2-\\u0DD6\\u0E31\\u0E34-\\u0E4E\\u0EB1\\u0EB4-\\u0EBC\\u0EC8-\\u0ECD\\u0F18-\\u0F19\\u0F35\\u0F39\\u0F71-\\u0FBC\\u102D-\\u103E\\u1058-\\u1060\\u1071-\\u109D\\u135D-\\u135F\\u1712-\\u1773\\u17B4-\\u17DD\\u180B-\\u180E\\u18A9\\u1920-\\u193B\\u1A17-\\u1A2E\\u1AB0-\\u1AC0\\u1B00-\\u1B81\\u1BA2-\\u1BAB\\u1BE6-\\u1BF3\\u1C2C-\\u1C37\\u1CD0-\\u1CED\\u1CF4-\\u1CF8\\u1DC0-\\u1DFF\\u200C-\\u200D\\u20D0-\\u20F0\\uFE00-\\uFE0F\\uFE20-\\uFE2F]', 'gu'], __origReCtor); } catch { __markRe41 = null; }
+        }
         // Round-36 #3: String.prototype.normalize (libunicode insertion
         // sort, quadratic on a 200 KB input) and localeCompare (native
         // collation over both strings) ran unwrapped in C with no
@@ -3643,6 +3660,19 @@ globalThis.__WEColor = {
                 const subject = typeof self === 'string' ? self : __reToStringOnce(self);
                 if (subject.length > __MAX_STR_SEARCH35) throw new RangeError('String input too large');
                 const formStr = form === undefined ? undefined : __reToStringOnce(form);
+                // Round-41 #5 (see the __markRe41 note above): reject
+                // mark-heavy subjects before the native insertion sort.
+                // Conversions above already ran in spec order; the scan
+                // itself invokes no user code (captured exec on a
+                // genuine RegExp over a measured primitive string).
+                if (__markRe41 !== null && subject.length > 4096) {
+                    try { __markRe41.lastIndex = 0; } catch {}
+                    let __marks41 = 0;
+                    while (__callVia(__origReExec, __markRe41, [subject]) !== null) {
+                        __marks41++;
+                        if (__marks41 > 4096) throw new RangeError('String input too large');
+                    }
+                }
                 return __callVia(orig, subject, [formStr]);
             };
             try { __objDefineProperty(wrapped, 'name', { value: orig.name }); } catch {}
@@ -3668,6 +3698,50 @@ globalThis.__WEColor = {
         };
         const __origStrLocaleCompare36 = String.prototype.localeCompare;
         if (typeof __origStrLocaleCompare36 === 'function') __installStrMethod35('localeCompare', __wrapStrLocaleCompare36(__origStrLocaleCompare36));
+        // Round-41 #1: String.prototype.concat ran unwrapped in C:
+        // JS_ConcatString recopied the accumulator for every argument,
+        // so total work grew with (result length x argument count)
+        // with no interrupt poll. The wrapper converts the receiver
+        // and each argument exactly once (spec ToString order via
+        // __reToStringOnce, symbols/bigints included), accumulating
+        // the measured lengths and rejecting past 4Mi code units total
+        // (4MiB–8MiB copied — trivial, and far above the 65536 search
+        // caps, so ordinary multi-part concatenation is unaffected),
+        // then builds the result with the captured intrinsic
+        // Array.prototype.join('') over the measured primitives —
+        // a single allocation copying each part once (linear) instead
+        // of the intrinsic concat's per-argument recopy. Join's
+        // element conversion is the identity on already-measured
+        // primitive strings, so no conversion runs twice. The
+        // captured join is the original intrinsic, taken here before
+        // the runtime lockdown wraps Array.prototype.join.
+        const __MAX_STR_CONCAT41 = 1 << 22;
+        const __arrJoinForConcat41 = Array.prototype.join;
+        const __wrapStrConcat41 = (orig) => {
+            const wrapped = function () {
+                'use strict';
+                const self = this;
+                if (self === null || self === undefined) throw new TypeError('String method called on null or undefined');
+                const subject = typeof self === 'string' ? self : __reToStringOnce(self);
+                let total41 = subject.length;
+                if (total41 > __MAX_STR_CONCAT41) throw new RangeError('String concat too large');
+                const parts41 = [subject];
+                for (let ai41 = 0; ai41 < arguments.length; ai41++) {
+                    const a41 = arguments[ai41];
+                    const s41 = typeof a41 === 'string' ? a41 : __reToStringOnce(a41);
+                    total41 += s41.length;
+                    if (total41 > __MAX_STR_CONCAT41) throw new RangeError('String concat too large');
+                    parts41.push(s41);
+                }
+                if (typeof __arrJoinForConcat41 === 'function') return __callVia(__arrJoinForConcat41, parts41, ['']);
+                return __applyVia(orig, subject, parts41.slice(1));
+            };
+            try { __objDefineProperty(wrapped, 'name', { value: orig.name }); } catch {}
+            try { __objDefineProperty(wrapped, 'length', { value: orig.length }); } catch {}
+            return wrapped;
+        };
+        const __origStrConcat41 = String.prototype.concat;
+        if (typeof __origStrConcat41 === 'function') __installStrMethod35('concat', __wrapStrConcat41(__origStrConcat41));
         // Round-36 #4: String.raw looped natively over a fake
         // `raw.length` (2^32-1 with no elements) emitting "undefined"
         // per index. The wrapper replicates the spec reads exactly
@@ -8018,6 +8092,11 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
     // captured originals and are unaffected. Residual: a Proxy `this`
     // whose descriptor traps lie about `length` being stable data.
     const MAX_ARRAY_METHOD_LEN = 1 << 20;
+    // Round-41 #4: default-sort string-byte budget for the snapshot
+    // path in __wrapArrayMethod (see the sort/toSorted branch there).
+    const MAX_SORT_STR_BYTES41 = 1 << 20;
+    const __ReflectSetCap41 = g.Reflect && typeof g.Reflect.set === 'function' ? g.Reflect.set : undefined;
+    const __ReflectDeleteCap41 = g.Reflect && typeof g.Reflect.deleteProperty === 'function' ? g.Reflect.deleteProperty : undefined;
     const __symbolIsConcatSpreadableCap = g.Symbol ? g.Symbol.isConcatSpreadable : undefined;
     const __arrayIsView = g.ArrayBuffer && typeof g.ArrayBuffer.isView === 'function' ? g.ArrayBuffer.isView : undefined;
     const __ProxyCtorCap = g.Proxy;
@@ -8041,6 +8120,29 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         if (!(n > 0)) return 0;
         if (n > MAX_ARRAY_METHOD_LEN) throw new RangeError('Array length too large');
         return n | 0;
+    };
+    // Round-41 #3: single-read ToIntegerOrInfinity for the JS-loop
+    // indexOf/includes/lastIndexOf below (spec order: after the
+    // pinned length read, before any element read). BigInt throws
+    // the native ToNumber TypeError; Number() performs the one
+    // number-hint ToPrimitive for objects (and throws for symbols),
+    // NaN folds to 0, infinities pass through, else truncate.
+    const __toIntegerOrInfinity41 = (v) => {
+        if (typeof v === 'bigint') throw new TypeError('Cannot convert a BigInt value to a number');
+        const n = __NumberFn(v);
+        if (n !== n) return 0;
+        if (n === Infinity || n === -Infinity) return n;
+        return n < 0 ? __MathCeilCap35(n) : __MathFloorCap35(n);
+    };
+    // Round-41 #4: default-sort comparison key (spec ToString of the
+    // element): primitive symbols throw the native TypeError (the
+    // captured String constructor alone would return "Symbol()"),
+    // everything else goes through the captured (round-40-wrapped)
+    // String constructor exactly once per comparison.
+    const __sortKey41 = (v) => {
+        if (typeof v === 'string') return v;
+        if (typeof v === 'symbol') throw new TypeError('Cannot convert a Symbol value to a string');
+        return __StringFn(v);
     };
     const __arrayLengthDescriptor = (self) => {
         try {
@@ -8101,6 +8203,12 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
             // Non-spreadable arguments are never length-read here (the
             // native append-as-one-element path does not read it either).
             const __concatRestore36 = [];
+            // Round-41 #2: the per-argument cap below bounded each
+            // spreadable argument separately, so the SUM over all
+            // arguments (the native loop's actual traversal) stayed
+            // unbounded. Accumulate the single-read pinned lengths
+            // and reject past MAX_ARRAY_METHOD_LEN total.
+            let __concatTotal41 = 0;
             if (methodName === 'concat' && __symbolIsConcatSpreadableCap !== undefined) {
                 try {
                     for (let __ai36 = 0; __ai36 < args.length; __ai36++) {
@@ -8119,6 +8227,8 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
                                 const __n36 = __NumberFn(__argRawLen36);
                                 if (__n36 > MAX_ARRAY_METHOD_LEN) throw new RangeError('Array length too large');
                                 __argLen36 = __n36 > 0 ? __MathFloorCap35(__n36) : 0;
+                                __concatTotal41 += __argLen36;
+                                if (__concatTotal41 > MAX_ARRAY_METHOD_LEN) throw new RangeError('Array length too large');
                             }
                         }
                         let __pinnedOk36 = true;
@@ -8305,6 +8415,111 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
                         }
                     }
                     return out35;
+                } else if (methodName === 'indexOf' || methodName === 'includes' || methodName === 'lastIndexOf') {
+                    // Round-41 #3: the native search loop ran in C over
+                    // the pinned receiver, so a receiver full of huge
+                    // strings paid one native memcmp per element with
+                    // no interrupt poll in between — the length cap
+                    // bounded element COUNT, not compared bytes. The
+                    // search now runs as a JS loop over the pinned
+                    // receiver (`target`, pinned/proxy-surrogate exactly
+                    // as before): length was single-read above, the
+                    // fromIndex is converted once here (spec order,
+                    // before any element read), and each visited
+                    // element is read exactly once in search order —
+                    // `indexOf`/`lastIndexOf` keep the native Has check
+                    // (holes skipped), `includes` reads holes as
+                    // undefined and uses SameValueZero (NaN matches).
+                    // The VM polls the interrupt deadline at loop
+                    // branches between elements, so overshoot is
+                    // bounded by one element comparison. Early exit
+                    // preserves native getter order/counts.
+                    const recv41 = ((typeof target === 'object' && target !== null) || typeof target === 'function') ? target : __ObjectCtorCap35(target);
+                    const search41 = args[0];
+                    if (methodName === 'lastIndexOf') {
+                        let k41 = (args.length < 2 || args[1] === undefined) ? len - 1 : __toIntegerOrInfinity41(args[1]);
+                        if (k41 >= 0) k41 = k41 < len ? k41 : len - 1;
+                        else k41 = len + k41;
+                        for (; k41 >= 0; k41--) {
+                            if (!(k41 in recv41)) continue;
+                            if (recv41[k41] === search41) return k41;
+                        }
+                        return -1;
+                    }
+                    const from41 = (args.length < 2 || args[1] === undefined) ? 0 : __toIntegerOrInfinity41(args[1]);
+                    if (from41 >= len) return methodName === 'includes' ? false : -1;
+                    const start41 = from41 >= 0 ? from41 : (len + from41 > 0 ? len + from41 : 0);
+                    if (methodName === 'includes') {
+                        for (let k41 = start41; k41 < len; k41++) {
+                            const el41 = recv41[k41];
+                            if (el41 === search41 || (el41 !== el41 && search41 !== search41)) return true;
+                        }
+                        return false;
+                    }
+                    for (let k41 = start41; k41 < len; k41++) {
+                        if (!(k41 in recv41)) continue;
+                        if (recv41[k41] === search41) return k41;
+                    }
+                    return -1;
+                } else if ((methodName === 'sort' || methodName === 'toSorted') && (args.length === 0 || args[0] === undefined) && ((typeof target === 'object' && target !== null) || typeof target === 'function')) {
+                    // Round-41 #4: a comparator-less sort compared
+                    // elements (stringified) entirely in C — total
+                    // compared bytes unbounded by the length cap. The
+                    // receiver is materialized into a plain snapshot
+                    // once (JS loop: Has/Get per index, holes
+                    // preserved, pollable between elements; native
+                    // sort reads every element once anyway, so getter
+                    // counts are unchanged) while summing the length
+                    // of string elements (String objects included via
+                    // their intrinsic length). At/under 1Mi code
+                    // units of string data — including the common
+                    // all-numbers case (0) — the captured intrinsic
+                    // sorts the snapshot natively at full speed. Far
+                    // beyond it, the intrinsic sorts the snapshot with
+                    // a JS comparator that stringifies each side once
+                    // per comparison (the spec default key, symbols
+                    // throwing as native) and compares with `<`, so
+                    // the VM polls between comparisons and overshoot
+                    // is one memcmp. `sort` writes the permuted
+                    // snapshot back (Reflect.set/delete with Throw
+                    // semantics, holes deleted at the tail, length
+                    // unchanged) and returns the receiver; `toSorted`
+                    // returns the intrinsic's fresh sorted array and
+                    // never writes back. Comparator sorts keep the
+                    // plain delegation below (already pollable through
+                    // the user's callback). Residual: only string /
+                    // String-object elements are measured — objects
+                    // whose custom toString yields huge strings take
+                    // the native path (their conversions stay native,
+                    // as before).
+                    const snapshot41 = [];
+                    snapshot41.length = len;
+                    let totalStr41 = 0;
+                    for (let si41 = 0; si41 < len; si41++) {
+                        if (!(si41 in target)) continue;
+                        const el41 = target[si41];
+                        snapshot41[si41] = el41;
+                        if (typeof el41 === 'string') totalStr41 += el41.length;
+                        else if (el41 !== null && typeof el41 === 'object') { try { if (el41 instanceof __StringFn) totalStr41 += el41.length; } catch {} }
+                    }
+                    let sorted41;
+                    if (totalStr41 > MAX_SORT_STR_BYTES41) {
+                        const cmp41 = (a41, b41) => { const sa41 = __sortKey41(a41); const sb41 = __sortKey41(b41); return sa41 < sb41 ? -1 : sa41 > sb41 ? 1 : 0; };
+                        sorted41 = __applyVia(orig, snapshot41, [cmp41]);
+                    } else {
+                        sorted41 = __applyVia(orig, snapshot41, []);
+                    }
+                    if (methodName === 'toSorted') return sorted41;
+                    for (let wi41 = 0; wi41 < len; wi41++) {
+                        if (wi41 in sorted41) {
+                            const setOk41 = __ReflectSetCap41 ? __reflectApply(__ReflectSetCap41, undefined, [target, __StringFn(wi41), sorted41[wi41], target]) : (target[wi41] = sorted41[wi41], true);
+                            if (!setOk41) throw new TypeError('Cannot assign to read only property');
+                        } else {
+                            const delOk41 = __ReflectDeleteCap41 ? __reflectApply(__ReflectDeleteCap41, undefined, [target, __StringFn(wi41)]) : delete target[wi41];
+                            if (!delOk41) throw new TypeError('Cannot delete property');
+                        }
+                    }
+                    return target;
                 }
                 return __applyVia(orig, target, args);
             } finally {
@@ -9060,6 +9275,141 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         // String/Proxy bindings by the time this block runs, so a
         // replacement attempted here would silently fail. See the
         // bootstrap round-40 comment there.
+    }
+    // Round-41 #6/#7: Object.assign and Math.min/max ran unwrapped
+    // (frozen below), looping natively in C. #6: assign traversed
+    // every own key of every source with no total bound — a target
+    // plus many sources each carrying up to the memory limit in
+    // keys made the C loop unbounded (per-source work also rides
+    // the round-40 proxy ownKeys shim only for script-created
+    // proxies; plain objects were uncapped). #7: min/max performed
+    // ToNumber per argument in C, so many multi-MB digit-string
+    // arguments paid unbounded native parsing with no poll. Both
+    // are wrapped HERE, before the constructor freezes below.
+    //
+    // assign (#6) pre-counts: a nullish target delegates immediately
+    // (native TypeError before any source is touched, spec order);
+    // otherwise each non-nullish source is ToObject'd (captured
+    // Object constructor) and its Reflect.ownKeys list measured in
+    // this JS loop (pollable between sources; the snapshot reads no
+    // values, so value getters still run exactly once, inside the
+    // delegated intrinsic). The summed own-key count (enumerable or
+    // not — a conservative proxy for native work) past 1<<20 throws
+    // RangeError before the intrinsic runs at all (so no partial
+    // assignment precedes the cap). Residuals, as with the other
+    // prescans: ownKeys traps run once here and once inside the
+    // delegation (a flipping trap could expand on the second read —
+    // script-created proxies are additionally bounded by the
+    // round-40 4096-key shim on both reads), and a source whose
+    // enumeration throws in the prescan throws before earlier
+    // sources were assigned (native interleaves).
+    //
+    // min/max (#7) convert in JS, one argument at a time: a first
+    // pass sums direct string lengths (`.length` is O(1), no user
+    // code runs) rejecting past 4Mi code units total; the conversion
+    // pass then performs a single spec ToNumber per argument
+    // (number-hint ToPrimitive for objects, BigInt primaries
+    // rejected) through the helper below, counting stringified
+    // operands against the same budget before parsing them (so
+    // objects converting to huge digit strings are bounded too),
+    // returning NaN at the first NaN operand exactly as spec (later
+    // arguments never convert). The measured numeric primitives are
+    // delegated to the captured intrinsic via apply. The VM polls
+    // between arguments in both passes.
+    {
+        const __origOf41 = (target41, name41) => { try { const d = target41 ? __objGetOwnPropertyDescriptor(target41, name41) : undefined; return d ? d.value : undefined; } catch { return undefined; } };
+        const __install41 = (target41, name41, orig41, wrapped41) => {
+            try { __objDefineProperty(wrapped41, 'name', { value: orig41.name }); } catch {}
+            try { __objDefineProperty(wrapped41, 'length', { value: orig41.length }); } catch {}
+            try { __objDefineProperty(target41, name41, { value: wrapped41, writable: true, configurable: true, enumerable: false }); } catch {}
+        };
+        const __MAX_ASSIGN_KEYS41 = 1 << 20;
+        const __MAX_MATH_STR41 = 1 << 22;
+        const __isObject41 = (v41) => v41 !== null && (typeof v41 === 'object' || typeof v41 === 'function');
+        const __reflectOwnKeys41 = g.Reflect && typeof g.Reflect.ownKeys === 'function' ? g.Reflect.ownKeys : undefined;
+        const __objectCtor41 = g.Object;
+        const __origAssign41 = __origOf41(g.Object, 'assign');
+        if (typeof __origAssign41 === 'function' && __reflectOwnKeys41 && __objectCtor41) {
+            const __wrappedAssign41 = function (...args41) {
+                const target41 = args41[0];
+                if (target41 === null || target41 === undefined) return __applyVia(__origAssign41, undefined, args41);
+                let total41 = 0;
+                for (let si41 = 1; si41 < args41.length; si41++) {
+                    const src41 = args41[si41];
+                    if (src41 === null || src41 === undefined) continue;
+                    const srcObj41 = __isObject41(src41) ? src41 : __objectCtor41(src41);
+                    const keys41 = __reflectApply(__reflectOwnKeys41, undefined, [srcObj41]);
+                    total41 += keys41.length;
+                    if (total41 > __MAX_ASSIGN_KEYS41) throw new RangeError('Object.assign source keys too large');
+                }
+                return __applyVia(__origAssign41, undefined, args41);
+            };
+            __install41(g.Object, 'assign', __origAssign41, __wrappedAssign41);
+        }
+        const __symToPrim41 = g.Symbol ? g.Symbol.toPrimitive : undefined;
+        const __mathArgToNumber41 = (v41, state41) => {
+            const tv41 = typeof v41;
+            if (tv41 === 'number') return v41;
+            if (tv41 === 'string') {
+                state41.strTotal41 += v41.length;
+                if (state41.strTotal41 > __MAX_MATH_STR41) throw new RangeError('Math argument too large');
+                return __NumberFn(v41);
+            }
+            if (tv41 === 'bigint' || tv41 === 'symbol') throw new TypeError(tv41 === 'bigint' ? 'Cannot convert a BigInt value to a number' : 'Cannot convert a Symbol value to a number');
+            if (v41 === null) return 0;
+            if (tv41 === 'undefined') return NaN;
+            if (tv41 === 'boolean') return v41 ? 1 : 0;
+            let prim41;
+            let found41 = false;
+            const exotic41 = __symToPrim41 !== undefined ? v41[__symToPrim41] : undefined;
+            if (exotic41 !== undefined && exotic41 !== null) {
+                if (typeof exotic41 !== 'function') throw new TypeError('Cannot convert object to primitive value');
+                prim41 = __callVia(exotic41, v41, ['number']);
+                if (__isObject41(prim41)) throw new TypeError('Cannot convert object to primitive value');
+                found41 = true;
+            } else {
+                for (const m41 of ['valueOf', 'toString']) {
+                    const fn41 = v41[m41];
+                    if (typeof fn41 !== 'function') continue;
+                    const r41 = __callVia(fn41, v41, []);
+                    if (!__isObject41(r41)) { prim41 = r41; found41 = true; break; }
+                }
+            }
+            if (!found41) throw new TypeError('Cannot convert object to primitive value');
+            if (typeof prim41 === 'string') {
+                state41.strTotal41 += prim41.length;
+                if (state41.strTotal41 > __MAX_MATH_STR41) throw new RangeError('Math argument too large');
+                return __NumberFn(prim41);
+            }
+            if (typeof prim41 === 'bigint' || typeof prim41 === 'symbol') throw new TypeError(typeof prim41 === 'bigint' ? 'Cannot convert a BigInt value to a number' : 'Cannot convert a Symbol value to a number');
+            return __NumberFn(prim41);
+        };
+        const __wrapMathMinMax41 = (orig41) => {
+            const wrapped41 = function (...args41) {
+                let direct41 = 0;
+                for (const a41 of args41) {
+                    if (typeof a41 === 'string') {
+                        direct41 += a41.length;
+                        if (direct41 > __MAX_MATH_STR41) throw new RangeError('Math argument too large');
+                    }
+                }
+                const state41 = { strTotal41: 0 };
+                const nums41 = [];
+                for (const a41 of args41) {
+                    const n41 = __mathArgToNumber41(a41, state41);
+                    if (n41 !== n41) return NaN;
+                    nums41.push(n41);
+                }
+                return __applyVia(orig41, undefined, nums41);
+            };
+            return wrapped41;
+        };
+        if (g.Math) {
+            const __origMathMin41 = __origOf41(g.Math, 'min');
+            if (typeof __origMathMin41 === 'function') __install41(g.Math, 'min', __origMathMin41, __wrapMathMinMax41(__origMathMin41));
+            const __origMathMax41 = __origOf41(g.Math, 'max');
+            if (typeof __origMathMax41 === 'function') __install41(g.Math, 'max', __origMathMax41, __wrapMathMinMax41(__origMathMax41));
+        }
     }
     // Freeze the intrinsic prototypes (captured at runtime start, before
     // any script ran): their methods — `Object.prototype.*`,
@@ -19377,6 +19727,154 @@ export function update(v) { return v; }",
         assert_eq!(
             out,
             r#"3,4|2,4|1,10,2,20|2,4,6|1,2|6,8|0:4:4|gc=5|XRangeError|XRangeError|XRangeError|XTypeError|XTypeError|XTypeError|XTypeError|XTypeError|limit,next,limit,next|yes:XTypeError|yes:XTypeError|yes:XTypeError|2|true|true|3:vc=3|5,7:5:0,6:1,7:2|5,5,6,6:5:0,6:1|a,b|1,2|XError:nx=2:ret=1|XError:nx=1:ret=1:{"done":true}|XRangeError:nx=1048577:ret=1|XRangeError:nx=1048577:ret=1:cb=1048576|XRangeError:nx=1048577:ret=1:cb=1048576|1,2,3|XRangeError:nx=1048577:ret=1|1,2:nx=2:ret=1|true:nx=0:ret=1|{"done":true,"value":99}:nx=2:ret=1:args=0:{"done":true}:{"done":true,"value":7}|{"done":true,"value":5}:inner,outer|1,2,true:iret=1:oret=0|TypeError:1|XTypeError|XTypeError|XTypeError|true:[object Iterator Helper]:true|drop:1,filter:1,flatMap:1,map:1,take:1|XRangeError|XRangeError|eq|42|true:true:42:2|XRangeError|ctorEq|A:String:1|XRangeError|XRangeError|<unprintable>|b,a|b,a|1:2|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|4096|x,y|XRangeError|XTypeError|XTypeError|XTypeError|a,b|a,b:lc=1|a:XRangeError|2|a:XTypeError|XTypeError|1|Proxy:2:undefined|{"a":1}|99|41|7|a=5:5"#
+        );
+    }
+
+    #[test]
+    fn round41_string_concat_array_search_sort_assign_math_caps_preserve_legit() {
+        // Round-41: #1 String.prototype.concat converts receiver+args
+        // once, sums measured lengths past 4Mi -> RangeError, builds
+        // linearly (no per-arg recopy). #2 Array.concat sums pinned
+        // spreadable arg lengths past 1<<20 -> RangeError. #3
+        // indexOf/includes/lastIndexOf run as JS loops over the
+        // pinned receiver (one read per visited element, native
+        // Has/SameValueZero/fromIndex order), so huge-string compares
+        // poll the interrupt deadline between elements. #4
+        // comparator-less sort/toSorted snapshot the receiver once
+        // (JS loop), delegate natively at/under 1Mi total string
+        // bytes, and beyond that sort the snapshot with a pollable
+        // JS key comparator; sort writes the permutation back. #5
+        // normalize rejects subjects with >4096 combining marks
+        // (insertion-sort quadratic). #6 Object.assign pre-counts
+        // total own keys across sources past 1<<20 -> RangeError
+        // before the intrinsic runs (value getters once, inside it).
+        // #7 Math.min/max convert each argument once in a JS loop
+        // (direct + object-derived string lengths capped at 4Mi
+        // total, NaN short-circuit in spec order) and delegate the
+        // measured numbers.
+        let e = engine();
+        e.set_frame_budget(Duration::from_secs(60));
+        let out = run(
+            &e,
+            "r",
+            "L",
+            r#"export function update(v) {
+                 const parts = [];
+                 const att = (f) => { try { return f(); } catch (err) { return 'X' + err.name; } };
+                 // #1 concat
+                 parts.push('a'.concat('b', 'c'));
+                 parts.push('a'.concat(1, null, undefined, true));
+                 { let cc = 0; const co = { toString() { cc++; return 'X'; } }; parts.push('a'.concat(co) + ':' + cc); }
+                 parts.push(String.prototype.concat.call({ toString() { return 'R'; } }, 'b'));
+                 parts.push(att(() => String.prototype.concat.call(null, 'a')));
+                 parts.push(att(() => 'a'.concat(Symbol('s'))));
+                 parts.push(att(() => String.prototype.concat.call(Symbol('s'), 'a')));
+                 parts.push(att(() => 'a'.repeat(3000000).concat('b'.repeat(3000000))));
+                 parts.push(att(() => ''.concat('a'.repeat(2000000), 'b'.repeat(2000000), 'c'.repeat(300000))));
+                 parts.push(String('a'.repeat(100000).concat('b'.repeat(100000)).length));
+                 parts.push(String('x'.concat(...new Array(20000).fill('')).length));
+                 parts.push(String.prototype.concat.name + ':' + String.prototype.concat.length);
+                 // #2 Array.concat sum cap
+                 parts.push([1].concat([2, 3], 4).join(','));
+                 { const s1 = []; s1.length = 600000; const s2 = []; s2.length = 600000;
+                   parts.push(att(() => String([].concat(s1, s2).length))); }
+                 { const s3 = []; s3.length = 524288; const s4 = []; s4.length = 524288;
+                   parts.push(String([].concat(s3, s4).length)); }
+                 { const ns = []; ns.length = 4294967295; ns[Symbol.isConcatSpreadable] = false;
+                   const cc2 = [].concat(ns, [1]); parts.push(String(cc2.length === 2 && cc2[0] === ns)); }
+                 // #3 search JS loops
+                 parts.push(String([1, 2, 3, 2].indexOf(2)));
+                 parts.push(String([1, 2, 3, 2].indexOf(2, 2)));
+                 parts.push(String([1, 2, 3, 2].lastIndexOf(2)));
+                 parts.push(String([1, 2, 3, 2].lastIndexOf(2, 1)));
+                 parts.push(String([NaN].includes(NaN)) + ':' + String([NaN].indexOf(NaN)));
+                 { const sparse3 = [1, , 3]; parts.push(String(sparse3.indexOf(undefined)) + ':' + String(sparse3.includes(undefined))); }
+                 parts.push(String([0].indexOf(-0)) + ':' + String([-0].includes(0)));
+                 { let fc = 0; parts.push(String([10, 20, 30].indexOf(20, { valueOf() { fc++; return 1; } })) + ':' + fc); }
+                 parts.push(String([1, 2, 3, 2].indexOf(2, -2)));
+                 parts.push(String([1, 2, 3, 2].lastIndexOf(2, -2)));
+                 parts.push(String([5, 6].indexOf(6, NaN)) + ':' + String([5, 6].indexOf(6, Infinity)) + ':' + String([5, 6].includes(6, -Infinity)));
+                 parts.push(att(() => String([1].indexOf(1, 1n))));
+                 { let gc = 0; const ga = [1, 2, 3]; Object.defineProperty(ga, '2', { configurable: true, get() { gc++; return 3; } });
+                   parts.push(String(ga.indexOf(2)) + ':' + gc);
+                   parts.push(String(ga.indexOf(3)) + ':' + gc); }
+                 { const gb = [1, 2, 3]; Object.defineProperty(gb, '2', { configurable: true, get() { throw new Error('boom'); } });
+                   parts.push(String(gb.indexOf(2)) + ':' + String(gb.includes(2))); }
+                 { const hs = 'x'.repeat(100000) + 'Z'; const arrHs = ['a'.repeat(100000), hs, 'b'.repeat(100000)];
+                   const deepMiss = 'x'.repeat(99999) + 'Y';
+                   parts.push(String(arrHs.indexOf(hs)) + ':' + String(arrHs.lastIndexOf(hs)) + ':' + String(arrHs.includes(deepMiss)) + ':' + String(arrHs.indexOf(deepMiss))); }
+                 parts.push(String(Array.prototype.includes.call({ 0: 'a', 1: 'b', length: 2 }, 'b')));
+                 parts.push(String(Array.prototype.indexOf.call('abc', 'b')) + ':' + String(Array.prototype.includes.call('abc', 'c')));
+                 { const sym = Symbol('s'); parts.push(String([sym].indexOf(sym)) + ':' + String([sym].includes(sym))); }
+                 parts.push([Array.prototype.indexOf.name, Array.prototype.indexOf.length, Array.prototype.includes.name, Array.prototype.includes.length, Array.prototype.lastIndexOf.name, Array.prototype.lastIndexOf.length].join(':'));
+                 // #4 default sort snapshot / JS comparator
+                 parts.push([10, 9, 1, 20].sort().join(','));
+                 { const sa = [3, 1, 2]; parts.push(String(sa.sort() === sa) + ':' + sa.join(',')); }
+                 { const sh = [3, , 1].sort(); parts.push(sh.join(',') + ':' + sh.length + ':' + (2 in sh)); }
+                 { const un = [3, undefined, 1]; un.sort(); parts.push(un.join(',') + ':' + String(2 in un) + ':' + String(un[2] === undefined)); }
+                 parts.push([3, 1, 2].sort((a, b) => b - a).join(','));
+                 { const ts0 = [3, 1, 2]; const tsr = ts0.toSorted(); parts.push(tsr.join(',') + ':' + ts0.join(',') + ':' + String(tsr === ts0)); }
+                 { const th = [3, , 1].toSorted(); parts.push(th.join(',') + ':' + th.length + ':' + (2 in th)); }
+                 { const big1 = 'b' + 'x'.repeat(700000); const big2 = 'a' + 'x'.repeat(700000); const big3 = 'c' + 'x'.repeat(700000);
+                   const bs = [big3, big1, big2]; bs.sort();
+                   parts.push(String(bs[0] === big2 && bs[1] === big1 && bs[2] === big3)); }
+                 { const big1 = 'b' + 'x'.repeat(700000); const big2 = 'a' + 'x'.repeat(700000); const big3 = 'c' + 'x'.repeat(700000);
+                   const bs = [big3, big1, big2]; const out2 = bs.toSorted();
+                   parts.push(String(out2[0] === big2 && out2[2] === big3 && bs[0] === big3)); }
+                 { const bigA = 'a' + 'x'.repeat(700000); const bigB = 'b' + 'x'.repeat(700000);
+                   const mx = [bigB, 10, 2, bigA]; mx.sort();
+                   parts.push(String(mx[0] === 10 && mx[1] === 2 && mx[2] === bigA && mx[3] === bigB)); }
+                 parts.push(att(() => { const a = [Symbol('s'), 'a']; a.sort(); return 'sorted'; }));
+                 parts.push(att(() => { const a = Object.freeze([2, 1]); a.sort(); return 'sorted'; }));
+                 { let gc2 = 0; let stored = 3; const go = [3, 1, 2];
+                   Object.defineProperty(go, '0', { configurable: true, get() { gc2++; return stored; }, set(v) { stored = v; } });
+                   go.sort(); parts.push(String(stored) + ':' + gc2 + ':' + go[1] + ',' + go[2]); }
+                 { const like2 = { 0: 'b', 1: 'a', length: 2 }; const rr = Array.prototype.sort.call(like2); parts.push(String(rr === like2) + ':' + like2[0] + like2[1]); }
+                 parts.push(Array.prototype.sort.name + ':' + Array.prototype.sort.length + ':' + Array.prototype.toSorted.name + ':' + Array.prototype.toSorted.length);
+                 // #5 normalize combining-mark guard
+                 parts.push(String('e\u0301'.normalize('NFC').length) + ':' + String('e\u0301'.normalize('NFD').length));
+                 parts.push(String(('e\u0301'.repeat(2000)).normalize('NFC').length));
+                 parts.push(String(('e\u0301'.repeat(4096)).normalize('NFC').length));
+                 parts.push(att(() => ('e\u0301'.repeat(5000)).normalize()));
+                 parts.push(att(() => ('\u0915\u093E'.repeat(5000)).normalize()));
+                 parts.push(String('a'.repeat(65536).normalize().length));
+                 parts.push(att(() => 'x'.normalize('bogus')));
+                 // #6 Object.assign total-key prescan
+                 { const at = Object.assign({ a: 1 }, { b: 2 }, { b: 3, c: 4 }); parts.push(at.a + ',' + at.b + ',' + at.c); }
+                 parts.push(String(Object.assign({}, null, undefined, { x: 1 }).x));
+                 parts.push(att(() => Object.assign(null, { a: 1 })));
+                 { const pt = Object.assign(5, { a: 1 }); parts.push(String(typeof pt === 'object' && pt.a === 1 && pt.valueOf() === 5)); }
+                 { const sr = Object.assign({}, 'ab'); parts.push(sr[0] + sr[1]); }
+                 { const sk = Symbol('k'); parts.push(String(Object.assign({}, { [sk]: 7 })[sk] === 7)); }
+                 { let gc3 = 0; const gs = {}; Object.defineProperty(gs, 'v', { enumerable: true, configurable: true, get() { gc3++; return 9; } });
+                   const gr = Object.assign({}, gs); parts.push(String(gr.v) + ':' + gc3); }
+                 { const tt = {}; parts.push(String(Object.assign(tt, { a: 1 }) === tt)); }
+                 { const srcs41 = []; for (let i41 = 0; i41 < 11; i41++) srcs41.push(new Array(100000).fill(0));
+                   parts.push(att(() => String(Object.keys(Object.assign({}, ...srcs41)).length))); }
+                 parts.push(String(Object.assign({}, new Array(1000).fill(7))[999]));
+                 parts.push(Object.assign.name + ':' + Object.assign.length);
+                 // #7 Math.min/max counted conversions
+                 parts.push(String(Math.min(3, 1, 2)) + ':' + String(Math.max(3, 1, 2)));
+                 parts.push(String(Math.min()) + ':' + String(Math.max()));
+                 parts.push(String(Math.min('10', '2')) + ':' + String(Math.max('10', 2)));
+                 { let vc = 0; parts.push(String(Math.min({ valueOf() { vc++; return 5; } }, 3)) + ':' + vc); }
+                 { let hint = ''; const mo = { [Symbol.toPrimitive](h) { hint = h; return '7'; } }; parts.push(String(Math.max(mo, 2)) + ':' + hint); }
+                 { let after = 0; const nr = Math.min(NaN, { valueOf() { after++; return 1; } }); parts.push(String(nr) + ':' + after); }
+                 parts.push(att(() => Math.min(1n)));
+                 parts.push(att(() => Math.min({ valueOf() { return 1n; } })));
+                 parts.push(att(() => Math.max(Symbol('s'))));
+                 parts.push(att(() => Math.min('9'.repeat(5000000))));
+                 parts.push(att(() => Math.min({ valueOf() { return '9'.repeat(3000000); } }, { valueOf() { return '9'.repeat(3000000); } })));
+                 parts.push(String(Math.min('9'.repeat(4000000), 5)));
+                 parts.push(String(Object.is(Math.min(0, -0), -0)) + ':' + String(Object.is(Math.max(-0, 0), -0)));
+                 parts.push(String(Math.min(' 12 ', 20)));
+                 parts.push(Math.min.name + ':' + Math.min.length + ':' + Math.max.name + ':' + Math.max.length);
+                 return parts.join('|');
+               }"#,
+        );
+        assert_eq!(
+            out,
+            "abc|a1nullundefinedtrue|aX:1|Rb|XTypeError|XTypeError|XTypeError|XRangeError|XRangeError|200000|1|concat:1|1,2,3,4|XRangeError|1048576|true|1|3|3|1|true:-1|-1:true|0:true|1:1|3|1|1:-1:true|XTypeError|1:0|2:1|1:true|1:1:false:-1|true|1:true|0:true|indexOf:1:includes:1:lastIndexOf:1|1,10,20,9|true:1,2,3|1,3,:3:false|1,3,:true:true|3,2,1|1,2,3:3,1,2:false|1,3,:3:true|true|true|true|XTypeError|XTypeError|1:1:2,3|true:ab|sort:1:toSorted:1|1:2|2000|4096|XRangeError|XRangeError|65536|XRangeError|1,3,4|1|XTypeError|true|ab|true|9:1|true|XRangeError|7|assign:2|1:3|Infinity:-Infinity|2:10|3:1|7:number|NaN:0|XTypeError|XTypeError|XTypeError|XRangeError|XRangeError|5|true:false|12|min:2:max:2"
         );
     }
 }

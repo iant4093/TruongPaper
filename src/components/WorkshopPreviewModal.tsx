@@ -10,7 +10,7 @@ import { Badge, Thumb } from './ui';
 import { useModalFocus } from '../lib/useModalFocus';
 import { toast } from '../store/feedback';
 import { ensureApplicationTrusted } from './applicationTrust';
-import { clearDownloadRetrying, getRetryingDownloadsSnapshot, isDownloadRetrying, markDownloadRetrying, subscribeRetryingDownloads, useRetryingDownloads } from './WallpaperCard';
+import { clearDownloadCancelling, clearDownloadRetrying, getRetryingDownloadsSnapshot, isDownloadCancelling, isDownloadRetrying, markDownloadCancelling, markDownloadRetrying, subscribeRetryingDownloads, useCancellingDownloads, useRetryingDownloads } from './WallpaperCard';
 import { invoke } from '@tauri-apps/api/core';
 import type { GuestAvailability, WorkshopDownloadSource } from '../types/ipc';
 
@@ -220,17 +220,31 @@ const latestProbeByWorkshop = new Map<string, { token: number; settled: boolean 
  *  source in the retrying registry or the progress entry, so label it by
  *  the source its previous attempt actually used instead of assuming Steam. */
 const lastStartSourceByWorkshop = new Map<string, WorkshopDownloadSource>();
+/** Sources recorded from EXTERNAL download calls (through the tracking
+ *  wrapper, not this modal's own starts), keyed by workshop id. Kept
+ *  separate from `lastStartSourceByWorkshop`: a FAILED modal start also
+ *  lands there, and consulting it for an external attempt's settle
+ *  refocus locked that refocus to the dead attempt's button. The wrapper
+ *  records here only when the call is not this modal's own in-flight
+ *  start (see `modalOwnedStartId`, set by startDownload around its
+ *  download call) — an external source-less retry still resolves its
+ *  replayed source through `lastStartSourceByWorkshop` first, so it is
+ *  recorded here with the source it actually replays. */
+const externalStartSourceByWorkshop = new Map<string, WorkshopDownloadSource>();
+let modalOwnedStartId: string | null = null;
 
 /**
- * The store's own last-source record (`downloadSources` in useAppStore,
- * written by every `downloadWorkshopItem` call): an external
- * Library-started GG attempt whose start this modal never recorded
- * still has its gg record there, and must label GG, not fall back to
- * Steam. The record is read defensively from store state (Map or plain
- * record) when exposed; the tracking wrapper below additionally
- * records every store download call's resolved source into
- * `lastStartSourceByWorkshop`, so external starts made after this
- * module loads are captured the same way modal starts are.
+ * The actual last-source record for a workshop id. The store's own
+ * `downloadSources` map is module-private to useAppStore (not in state,
+ * no exported getter), so a state read of it is always empty and every
+ * external attempt fell through to the hardcoded Steam refocus. The
+ * record that IS reachable: this module's `externalStartSourceByWorkshop`,
+ * fed by the tracking wrapper below for external store download calls
+ * (which resolves explicit sources and source-less retries from the
+ * previous recorded source — exactly the store's own chosen-source
+ * semantics for its private map; this modal's own starts are excluded
+ * so a failed modal start cannot pose as an external attempt). A store
+ * state record, if the store ever exposes one, still wins when present.
  */
 const storeDownloadSourceFor = (workshopId: string, rawSources?: unknown): WorkshopDownloadSource | null => {
   let sources = rawSources;
@@ -241,8 +255,11 @@ const storeDownloadSourceFor = (workshopId: string, rawSources?: unknown): Works
     let value: unknown;
     if (sources instanceof Map) value = sources.get(workshopId);
     else if (sources && typeof sources === 'object') value = (sources as Record<string, unknown>)[workshopId];
-    else return null;
-    return value === 'ggnetwork' || value === 'steam' ? value : null;
+    if (value === 'ggnetwork' || value === 'steam') return value;
+  } catch { /* fall through to the local record */ }
+  try {
+    const local = externalStartSourceByWorkshop.get(workshopId);
+    return local === 'ggnetwork' || local === 'steam' ? local : null;
   } catch { return null; }
 };
 const recordDownloadActionSource = (urlOrId: string, source: WorkshopDownloadSource | null): void => {
@@ -272,6 +289,13 @@ const ensureDownloadSourceTracking = (): void => {
         ?? lastStartSourceByWorkshop.get(urlOrId)
         ?? null;
       recordDownloadActionSource(urlOrId, resolved);
+      // External-call record for the settle refocus chain: skip this
+      // modal's own in-flight start (its source is already in
+      // lastStartSourceByWorkshop / the focus origin).
+      if (resolved && modalOwnedStartId !== lookupId && modalOwnedStartId !== urlOrId) {
+        externalStartSourceByWorkshop.set(lookupId, resolved);
+        externalStartSourceByWorkshop.set(urlOrId, resolved);
+      }
       // Preserve the caller's arity (a source-less retry must stay a
       // one-argument call, exactly as the store action was invoked).
       if (source === undefined) await current(urlOrId);
@@ -407,7 +431,11 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
   // (possibly remounted) instance derives what it shows from them.
   const cancellingById = useCancellingById();
   const downloadErrorsById = useDownloadErrorsById();
-  const cancelling = preview ? cancellingById.has(preview.workshopId) : false;
+  // Shared WallpaperCard cancelling registry: a cancel begun from the
+  // Library/Workshop cards (this modal's local registry never saw it)
+  // must also show here, and vice versa (requestCancel marks both).
+  const sharedCancelling = useCancellingDownloads();
+  const cancelling = preview ? cancellingById.has(preview.workshopId) || sharedCancelling.has(preview.workshopId) : false;
   const downloadError = preview ? downloadErrorsById.get(preview.workshopId) ?? null : null;
   const applyingById = useApplyingById();
   const applying = preview ? applyingById.has(preview.workshopId) : false;
@@ -657,7 +685,7 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
   // transitions globally, so a remount seeding a finished state still
   // clears a preserved mark when the transition already happened.
   const requestCancel = (sourceEl?: HTMLElement) => {
-    if (!preview || cancelling) return;
+    if (!preview || cancelling || isDownloadCancelling(preview.workshopId)) return;
     const hadFocus = !!sourceEl && document.activeElement === sourceEl;
     const cancellingFor = preview.workshopId;
     const attempt = nextAttemptToken(cancellingFor, 'cancel');
@@ -666,6 +694,10 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
     const stillCurrent = () => isCurrentAttempt(cancellingFor, 'cancel', attempt)
       && useAppStore.getState().inspectedWorkshop?.workshopId === cancellingFor;
     setCancellingEntry(cancellingFor, true);
+    // Mark the shared registry too: the Library/Workshop download cards
+    // must show Cancelling… (and disable their duplicate cancel) for a
+    // cancel begun here, just as this modal now honors theirs.
+    markDownloadCancelling(cancellingFor);
     // The Cancelling mark clears ONLY on the downloading→finished
     // transition (module subscriber above) — not on this RPC acking
     // `found`: the download is still running until that transition lands,
@@ -680,7 +712,10 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
       .then((found) => {
         // Attempt-token guarded: a superseded cancel settling late must not
         // clear a newer attempt's Cancelling mark (<= like start/apply).
-        if (!found && attemptsFor(cancellingFor).cancel <= attempt) setCancellingEntry(cancellingFor, false);
+        if (!found && attemptsFor(cancellingFor).cancel <= attempt) {
+          setCancellingEntry(cancellingFor, false);
+          clearDownloadCancelling(cancellingFor);
+        }
         if (!stillCurrent()) return;
         // Successor handoff consumes the cancel had-focus record: leaving
         // it set would let the downloading→finished effect steal focus
@@ -693,7 +728,10 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
         else refocusAfterModalSettle(hadFocus, stillCurrent, sourceEl);
       })
       .catch((e) => {
-        if (attemptsFor(cancellingFor).cancel <= attempt) setCancellingEntry(cancellingFor, false);
+        if (attemptsFor(cancellingFor).cancel <= attempt) {
+          setCancellingEntry(cancellingFor, false);
+          clearDownloadCancelling(cancellingFor);
+        }
         if (!stillCurrent()) return;
         cancelHadFocusRef.current = false;
         toast.error(e, 'Could not cancel the download'); refocusAfterModalSettle(hadFocus, stillCurrent, sourceEl);
@@ -726,6 +764,10 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
     });
     setCancellingEntry(startedFor, false);
     let succeeded = false;
+    // Mark this call as modal-owned so the tracking wrapper does not
+    // record it as an EXTERNAL attempt source (see
+    // externalStartSourceByWorkshop above).
+    modalOwnedStartId = startedFor;
     try { await download(preview.workshopId, source); succeeded = true; }
     catch (err) {
       if (isCancelMessage(err)) return; // the user stopped it
@@ -737,6 +779,7 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
       if (!stillCurrent()) return;
       if (source === 'steam' && /^(sign in to steam|steam login required)/i.test(message)) openAuth();
     } finally {
+      if (modalOwnedStartId === startedFor) modalOwnedStartId = null;
       // Deleting/clearing through the external stores rerenders whichever
       // instance is live now, even if this starter instance has since
       // unmounted. The Cancelling clear is keyed to this starter's id, so
@@ -884,9 +927,12 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
         // its starting record, the store's per-id source record, or the
         // progress payload's own source), then Steam — never a bare
         // hardcoded 'steam' that refocused the wrong download button.
-        // `lastStartSourceByWorkshop` is deliberately NOT consulted: it
-        // also holds a FAILED modal start's source, which would pose
-        // as the external attempt's source after that start settled.
+        // (storeDownloadSourceFor consults the wrapper-fed
+        // `externalStartSourceByWorkshop` when no store record exists —
+        // it mirrors the store's own chosen-source-for-retry record for
+        // external calls, so a source-less external retry labels by the
+        // source it actually replays instead of defaulting to Steam
+        // here, while a failed MODAL start never poses as external.)
         const externalLiveSource = (previewWorkshopId ? startingById.get(previewWorkshopId) : undefined)
           ?? (previewWorkshopId ? storeDownloadSourceFor(previewWorkshopId, storeDownloadSources) : null)
           ?? entrySource

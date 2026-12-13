@@ -2258,6 +2258,15 @@ pub fn preview_reveal_pending(label: &str) -> bool {
         .any(|window| window.label == label && Instant::now() < window.preview_ready_at)
 }
 
+/// Whether any registered window carries `label` at all. The build inserts
+/// its `WINDOWS` entry only after the load gate, so between `set_runtime`
+/// and that insert a lookup finds nothing: the desktop renderer reads that
+/// as "insert pending" (bounded, see `PREVIEW_INSERT_GRACE` there), not as
+/// a vanished label.
+pub fn preview_label_registered(label: &str) -> bool {
+    WINDOWS.lock().values().any(|window| window.label == label)
+}
+
 /// Moves the window behind the desktop icons (main thread). Returns whether the
 /// attach closure itself succeeded (not merely whether the dispatch queued):
 /// the closure records its outcome in a flag the caller reads after dispatch.
@@ -2592,7 +2601,18 @@ fn attached_to_desktop(hwnd: windows::Win32::Foundation::HWND) -> bool {
         let Ok(reprogman) = reprogman else {
             return false;
         };
-        return reprogman == progman && window_class_is(progman, "Progman");
+        if reprogman != progman || !window_class_is(progman, "Progman") {
+            return false;
+        }
+        // Re-read the bit on the revalidated handle (the platform twin's
+        // cached-handle path re-reads too): a Progman recycled at the same
+        // HWND value between the first read and this re-find would pass
+        // both checks above on the *new* window while the bit came from
+        // the dead one.
+        match window_exstyle(progman) {
+            Some(style) => style & WS_EX_NOREDIRECTIONBITMAP.0 == 0,
+            None => false,
+        }
     }
     if !window_class_is(parent, "Progman") {
         return false;
@@ -3055,8 +3075,24 @@ fn bridge_main(app: AppHandle, host: Arc<WallpaperHost>) {
                     || w.home_queued_at
                         .is_some_and(|at| at.elapsed() >= HOME_LOAD_GRACE))
         });
-        let changed =
-            epoch != last_epoch || suspended != last_suspended || dispatch_dirty || home_due;
+        // Loaded-crash candidates (step 1c) must also reopen the gated block:
+        // a dead content process produces no host change, and the step-4
+        // audio/cursor evals that keep failing on it run outside the gate —
+        // without this term (and the step-4 dirtying below) the streak could
+        // cross the threshold with no pass ever probing it.
+        let crash_due = WINDOWS.lock().values().any(|w| {
+            loaded_eval_crash_candidate(
+                w.loaded,
+                w.eval_failure_generation,
+                w.load_generation,
+                w.eval_failures,
+            )
+        });
+        let changed = epoch != last_epoch
+            || suspended != last_suspended
+            || dispatch_dirty
+            || home_due
+            || crash_due;
         dispatch_dirty = false;
         last_epoch = epoch;
         last_suspended = suspended;
@@ -3580,7 +3616,15 @@ fn bridge_main(app: AppHandle, host: Arc<WallpaperHost>) {
                     let js =
                         audio_dispatch_js(&pack_web_audio_frame(&frame.left_64, &frame.right_64));
                     for page in live.iter().filter(|p| p.audio_reactive) {
-                        eval(&app, &page.label, &js);
+                        // A failed frame eval counts toward the loaded-crash
+                        // streak in `eval`; dirty the next pass so the gated
+                        // crash probe (step 1c) actually runs at threshold —
+                        // step 4 executes outside the gate, so without this
+                        // nothing reopens it for a page whose only failing
+                        // evals are audio frames.
+                        if !eval(&app, &page.label, &js) {
+                            dispatch_dirty = true;
+                        }
                     }
                 }
             }
@@ -3605,6 +3649,12 @@ fn bridge_main(app: AppHandle, host: Arc<WallpaperHost>) {
                             all_dispatched = false;
                         }
                     }
+                }
+                if !all_dispatched {
+                    // Same crash-probe reopening as the audio frames above: a
+                    // cursor-only page's failures must dirty the next pass so
+                    // step 1c probes it instead of stranding it loaded-but-dead.
+                    dispatch_dirty = true;
                 }
                 if all_dispatched {
                     // Key by label + the snapshot's host token, not the monitor id:

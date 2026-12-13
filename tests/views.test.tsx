@@ -434,6 +434,43 @@ describe('Main studio window', () => {
     expect(useAppStore.getState().loadFailed).toBe(false);
     expect(await BODY_MARKERS.settings()).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
+    // Round-41 #28: RETRY-FAILED twin — clicking Retry when the load
+    // rejects AGAIN must leave Retry (not a Loading strand): settings
+    // stay null, loadFailed stays true, the error + Retry remain, and
+    // no "Loading settings…" text strands the view. Stub refreshAll to
+    // the failed-load shape (recorded, asserted after the click) — the
+    // same store-action stubbing pattern this file uses elsewhere.
+    const realRefreshAll = useAppStore.getState().refreshAll;
+    let failedRetryAttempts = 0;
+    try {
+      await act(async () => { useAppStore.setState({ settings: null, loadFailed: true }); });
+      await act(async () => {
+        useAppStore.setState({
+          refreshAll: async () => {
+            failedRetryAttempts += 1;
+            useAppStore.setState({ settings: null, loadFailed: true });
+            throw new Error('settings load exploded again');
+          },
+        });
+      });
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Retry' })); });
+      await vi.waitFor(() => expect(failedRetryAttempts).toBe(1));
+      expect(screen.getByRole('button', { name: 'Retry' })).toBeTruthy();
+      expect(screen.getByText(/Could not load your settings/)).toBeTruthy();
+      expect(screen.queryByText(/Loading settings/)).toBeNull();
+      expect(useAppStore.getState().settings).toBeNull();
+      expect(useAppStore.getState().loadFailed).toBe(true);
+    } finally {
+      await restoreEachInOwnTry([
+        async () => { useAppStore.setState({ refreshAll: realRefreshAll }); },
+      ]);
+    }
+    // Recovery: with the real refreshAll restored, Retry succeeds — the
+    // failed twin above did not strand the view.
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Retry' })); });
+    await vi.waitFor(() => expect(useAppStore.getState().settings).not.toBeNull());
+    expect(useAppStore.getState().loadFailed).toBe(false);
+    expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
   });
 
   it('shows the offline queue only in Photography and filters Library by installed wallpaper types', async () => {
@@ -519,6 +556,24 @@ describe('Main studio window', () => {
     expect(screen.getByRole('button', { name: 'Details for Audio Orb Visualizer' })).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Details for Neon Rain City' })).toBeNull();
     expect(screen.queryByRole('button', { name: 'Details for Lo-fi Train Window' })).toBeNull();
+    // Round-41 #8: the Applications chip POSITIVE leg — mirror of the Web
+    // leg above (previously Applications was only asserted present as a
+    // tile under All, so a dead Applications chip/filter would pass).
+    // In the FULL library the mock carries an application wallpaper
+    // (Desktop Aquarium (EXE)), so the Applications button must EXIST and
+    // DRIVING it must filter the grid to application tiles only.
+    expect(wallpapers.some((w) => w.type === 'application')).toBe(true);
+    expect(screen.getByRole('button', { name: 'Applications' })).toBeTruthy();
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Applications' })); });
+    await vi.waitFor(() => {
+      const types = visibleTypes();
+      expect(types.length).toBeGreaterThan(0);
+      expect(types.every((type) => type === 'application')).toBe(true);
+    });
+    expect(visibleTypes().every((type) => type === 'application')).toBe(true);
+    expect(screen.getByRole('button', { name: 'Details for Desktop Aquarium (EXE)' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Details for Audio Orb Visualizer' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Details for Lo-fi Train Window' })).toBeNull();
     // Back to All so the Photography offline leg below starts unfiltered.
     // Round-27 #5: Lo-fi alone only proves we LEFT Scenes (Lo-fi is also
     // under Videos) — Neon (a scene, absent under Videos per :282 above)
@@ -540,6 +595,36 @@ describe('Main studio window', () => {
     expect(await screen.findByText('8 photos ready offline')).toBeTruthy();
     expect(screen.getAllByRole('img', { name: 'offline landscape' })).toHaveLength(8);
     expect(screen.queryByRole('img', { name: 'portrait only' })).toBeNull();
+    // Round-41 #9: orientation-flag FALSE twin — seed
+    // skipMismatchedOrientation=false BACKEND-verified, then the portrait
+    // member of the SAME 9-photo queue (8 landscape + 1 portrait) must
+    // APPEAR (count 9 total: 8 landscape + portrait-only), proving the
+    // true-leg exclusion above was the flag's filter and not a portrait
+    // that never renders. Restore true afterwards so the shared backend
+    // keeps the seeded-true baseline later tests assume.
+    try {
+      await act(async () => { await useAppStore.getState().updateSettings({ skipMismatchedOrientation: false }); });
+      await vi.waitFor(async () => {
+        const saved = await invoke<{ skipMismatchedOrientation: boolean }>('settings_get');
+        expect(saved.skipMismatchedOrientation).toBe(false);
+        expect(useAppStore.getState().settings!.skipMismatchedOrientation).toBe(false);
+      });
+      await vi.waitFor(() => {
+        expect(screen.getAllByRole('img', { name: 'portrait only' })).toHaveLength(1);
+        expect(screen.getAllByRole('img', { name: 'offline landscape' })).toHaveLength(8);
+      });
+      expect(screen.getByText('9 photos ready offline')).toBeTruthy();
+      expect(screen.getAllByRole('img', { name: 'offline landscape' }).length
+        + screen.getAllByRole('img', { name: 'portrait only' }).length).toBe(9);
+    } finally {
+      await restoreEachInOwnTry([
+        async () => { await useAppStore.getState().updateSettings({ skipMismatchedOrientation: true }); },
+      ]);
+      await vi.waitFor(async () => {
+        const saved = await invoke<{ skipMismatchedOrientation: boolean }>('settings_get');
+        expect(saved.skipMismatchedOrientation).toBe(true);
+      }).catch(() => {});
+    }
   });
 
   it('applies the inspected wallpaper and keeps Studio and tray pause controls in sync', async () => {
@@ -606,6 +691,25 @@ describe('Main studio window', () => {
       await act(async () => { await emit('playback://pause-changed', { monitorId: 'DISPLAY-1', paused: true }); });
       expect(trayUi.getByRole('button', { name: 'Resume this display' })).toBeTruthy();
       expect(useAppStore.getState().monitors[1].userPaused).toBe(false);
+      // Round-41 #10: pause-changed FALSE-direction emit leg (the leg
+      // above is true-only; a handler that only ever pauses would pass
+      // it). Seed DISPLAY-2 LOCALLY paused (distinct from DISPLAY-1) so
+      // the emit's DISPLAY-1 isolation is observable: emitting
+      // paused:false for DISPLAY-1 must unpause DISPLAY-1 while
+      // DISPLAY-2 stays paused. Then re-emit paused:true for DISPLAY-1
+      // to restore the pre-state the tray-Resume journey below drives.
+      await act(async () => {
+        useAppStore.setState((s) => ({ monitors: s.monitors.map((m) => (m.monitorId === 'DISPLAY-2' ? { ...m, userPaused: true } : m)) }));
+      });
+      await act(async () => { await emit('playback://pause-changed', { monitorId: 'DISPLAY-1', paused: false }); });
+      expect(trayUi.getByRole('button', { name: 'Pause this display' })).toBeTruthy();
+      expect(useAppStore.getState().monitors.find((m) => m.monitorId === 'DISPLAY-1')?.userPaused).toBe(false);
+      // DISPLAY-2 isolation: untouched by DISPLAY-1's unpause emit.
+      expect(useAppStore.getState().monitors.find((m) => m.monitorId === 'DISPLAY-2')?.userPaused).toBe(true);
+      await act(async () => { await emit('playback://pause-changed', { monitorId: 'DISPLAY-1', paused: true }); });
+      expect(trayUi.getByRole('button', { name: 'Resume this display' })).toBeTruthy();
+      expect(useAppStore.getState().monitors.find((m) => m.monitorId === 'DISPLAY-1')?.userPaused).toBe(true);
+      expect(useAppStore.getState().monitors.find((m) => m.monitorId === 'DISPLAY-2')?.userPaused).toBe(true);
       // Round-31 #5: seed DISPLAY-2 PAUSED in the backend before the tray
       // resume, so a resume-all regression (dropped monitorId) would flip
       // it too and fail the backend still-paused pin below — with

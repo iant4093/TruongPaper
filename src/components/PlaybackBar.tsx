@@ -1,15 +1,23 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { MonitorOff, Pause, Play, SkipForward } from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
+import { listen } from '@tauri-apps/api/event';
 import { currentWallpaperForMonitor, useAppStore } from '../store/useAppStore';
 import { toast } from '../store/feedback';
-import { photoAlbumTitle, photoPreviewSrc, wallpaperPreviewSrc } from '../lib/format';
+import { photoAlbumTitle, photoPreviewSrc, sourceKey, wallpaperPreviewSrc } from '../lib/format';
+import type { WallpaperChangedPayload } from '../types/ipc';
 import { LoadErrorCard } from './LoadErrorCard';
 import { Thumb } from './ui';
 import { endPlaybackNext, isPlaybackNextPending, tryBeginPlaybackNext, usePlaybackNextPending } from './SourceDetails';
-import { isSpanEligibleMonitor, routedSpanPhoto, spanSourceMonitor } from './views/MonitorsView';
+import { geometryOriginMonitor, isSpanEligibleMonitor, routedSpanPhoto, spanSourceMonitor } from './views/MonitorsView';
 
 type PlaybackState = ReturnType<typeof useAppStore.getState>;
+
+/** JSON.stringify that never throws: a circular/throwing-getter monitor
+ *  entry yields null, and callers fall back to identity comparison. */
+const safeJsonStringify = (value: unknown): string | null => {
+  try { return JSON.stringify(value) ?? null; } catch { return null; }
+};
 
 /** The entry a display actually DRAWS, for the now-playing line: itself,
  *  or — in span mode, when the evidence-derived span source
@@ -30,7 +38,20 @@ function drawnPlaybackFor(state: PlaybackState, monitorId: string | undefined) {
   let drawsSpan = false;
   if (state.settings?.multiMonitorMode === 'span') {
     const spanSource = spanSourceMonitor(state.monitors, state.wallpapers, state.photoStatus, state.settings?.multiMonitorMode === 'span');
-    if (spanSource) {
+    // Evidence-tier gate: spanSourceMonitor's primary return is a
+    // last-resort fallback (no backend/geometry/group evidence landed
+    // yet). Switching the drawn entry on that fallback alone would
+    // present the primary's picture on a display that may draw its own
+    // runtime — switch only on strong evidence: a backend spanSourceId,
+    // the geometry origin, or a routed group (≥2 displays on the span
+    // source's exact source, none excluded).
+    const hasStrongSpanEvidence = !!spanSource && (
+      state.monitors.some((m) => !!m.spanSourceId)
+      || geometryOriginMonitor(state.monitors)?.monitorId === spanSource.monitorId
+      || (spanSource.activeSource.kind !== 'none'
+        && state.monitors.filter((m) => sourceKey(m.activeSource) === sourceKey(spanSource.activeSource)).length >= 2)
+    );
+    if (spanSource && hasStrongSpanEvidence) {
       if (spanSource.monitorId === monitor.monitorId) {
         drawn = spanSource;
         drawsSpan = true;
@@ -75,16 +96,23 @@ type NextSnapshot = {
  *  id under the CAPTURED drawsSpan flag) — current routing is never
  *  recomputed. */
 function capturedDrawnItemId(state: PlaybackState, snap: NextSnapshot): string | null {
-  const entry = snap.drawnMonitorId ? state.monitors.find((m) => m.monitorId === snap.drawnMonitorId) : undefined;
-  if (!entry) return null;
-  if (entry.activeWallpaperId) return entry.activeWallpaperId;
-  const resolved = currentWallpaperForMonitor(entry, state.wallpapers, state.photoStatus);
-  if (resolved.photo) return resolved.photo.id;
-  if (snap.drawsSpan && !resolved.wallpaper) {
-    const routed = routedSpanPhoto(entry, state.monitors, state.wallpapers, state.photoStatus);
-    if (routed) return routed.id;
+  // Guarded reads: a foreign/throwing store entry must not crash the
+  // clearance checks — on any throw, report the captured identity
+  // unchanged (no false clear of a pending Next).
+  try {
+    const entry = snap.drawnMonitorId ? state.monitors.find((m) => m.monitorId === snap.drawnMonitorId) : undefined;
+    if (!entry) return null;
+    if (entry.activeWallpaperId) return entry.activeWallpaperId;
+    const resolved = currentWallpaperForMonitor(entry, state.wallpapers, state.photoStatus);
+    if (resolved.photo) return resolved.photo.id;
+    if (snap.drawsSpan && !resolved.wallpaper) {
+      const routed = routedSpanPhoto(entry, state.monitors, state.wallpapers, state.photoStatus);
+      if (routed) return routed.id;
+    }
+    return null;
+  } catch {
+    return snap.itemId;
   }
-  return null;
 }
 
 /** Everything the bar shows, derived to primitives so unrelated store updates do not re-render it. */
@@ -136,12 +164,18 @@ function usePlaybackInfo() {
 const refreshLiveLanded = async (monitorId: string): Promise<boolean> => {
   const before = useAppStore.getState();
   const beforeMonitor = before.monitors.find((m) => m.monitorId === monitorId);
-  const beforeTuple = beforeMonitor ? JSON.stringify(beforeMonitor) : null;
+  const beforeTuple = beforeMonitor ? safeJsonStringify(beforeMonitor) : null;
   try { await before.refreshLive(); } catch { return false; }
   const after = useAppStore.getState();
   const afterMonitor = after.monitors.find((m) => m.monitorId === monitorId);
   if (!afterMonitor) return true; // disconnect: conclusive gone
-  return JSON.stringify(afterMonitor) !== beforeTuple;
+  const afterTuple = safeJsonStringify(afterMonitor);
+  // Unguardable entries (stringify threw): fall back to identity — a
+  // replaced entry object counts as landed, the same object does not.
+  if (beforeTuple === null || afterTuple === null) {
+    return beforeMonitor !== afterMonitor;
+  }
+  return afterTuple !== beforeTuple;
 };
 
 const LoadErrorEntry: React.FC<{
@@ -198,6 +232,28 @@ export const PlaybackBar: React.FC = () => {
   // a footer action in flight disables the retries. Retries are per-monitor.
   const [retryingIds, setRetryingIds] = useState<ReadonlySet<string>>(new Set());
   const removalSeqRef = useRef(0);
+  // wallpaper://changed receipts carrying a 'none' source, per monitor:
+  // for a spanned secondary the monitors_list entry stays masked to the
+  // span source (its own tuple reads identical after a landed removal),
+  // but the changed EVENT payload carries the TARGET entry's source —
+  // a 'none' receipt for that monitor during the removal attempt window
+  // is the conclusive landing evidence instead of the masked tuple.
+  const changedNoneSeqRef = useRef(0);
+  const changedNoneSeqByMonitorRef = useRef(new Map<string, number>());
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    let cancelled = false;
+    try {
+      void listen<WallpaperChangedPayload>('wallpaper://changed', ({ payload }) => {
+        if (payload?.source?.kind !== 'none' || typeof payload.monitorId !== 'string') return;
+        changedNoneSeqByMonitorRef.current.set(payload.monitorId, ++changedNoneSeqRef.current);
+      }).then((fn) => {
+        if (cancelled) fn();
+        else unlisten = fn;
+      }).catch(() => { /* event bridge unavailable: tuple evidence still applies */ });
+    } catch { /* event bridge unavailable: tuple evidence still applies */ }
+    return () => { cancelled = true; unlisten?.(); };
+  }, []);
   const nextPendingRef = useRef(false);
   const applyMonitorSourceForRetry = useAppStore((s) => s.applyMonitorSource);
   const dismissWallpaperError = useAppStore((s) => s.dismissWallpaperError);
@@ -214,7 +270,10 @@ export const PlaybackBar: React.FC = () => {
     const source = monitor.activeSource;
     const removalSeq = removalSeqRef.current;
     setRetryingIds((set) => new Set(set).add(monitorId));
-    applyMonitorSourceForRetry(monitorId, source)
+    // Deferred invocation: a synchronous throw from the apply call must
+    // route into the catch below (and the finally) instead of escaping
+    // before either attaches and stranding the retrying mark.
+    void Promise.resolve().then(() => applyMonitorSourceForRetry(monitorId, source))
       .then(() => {
         // Dismiss only the error instance captured at retry start, and only if no
         // removal superseded this retry meanwhile.
@@ -245,7 +304,10 @@ export const PlaybackBar: React.FC = () => {
   const runOnce = (action: () => Promise<unknown>) => {
     if (pending || nextPendingRef.current || sharedNextPending || retryingIds.size > 0) return;
     setPending(true);
-    void Promise.resolve(action()).finally(() => setPending(false));
+    // Deferred invocation: a synchronous throw from action() must still
+    // reach the finally (Promise.resolve(action()) evaluated action()
+    // first, escaping before any finally could clear pending).
+    void Promise.resolve().then(action).finally(() => setPending(false));
   };
   // "Next" stays pending until the display's item actually changes (the store's
   // wallpaper://changed handling updates the item identity), not merely until
@@ -305,32 +367,54 @@ export const PlaybackBar: React.FC = () => {
   }), []);
   const runNext = () => {
     if (!info.monitorId || pending || nextPending || sharedNextPending || retryingIds.size > 0) return;
-    const claimToken = tryBeginPlaybackNext(info.monitorId);
-    if (claimToken === null) return;
-    nextClaimRef.current = { monitorId: info.monitorId, token: claimToken };
-    // Snapshot identity + routing at CLAIM time (not the render-time info,
-    // and never recomputed mid-flight): the drawn entry this display routes
-    // to right now, its span-routing flag, and a routing epoch for it.
-    const stateAtClaim = useAppStore.getState();
-    const drawnAtClaim = drawnPlaybackFor(stateAtClaim, info.monitorId);
-    const snap: NextSnapshot = {
-      monitorId: info.monitorId,
-      drawnMonitorId: drawnAtClaim.monitor?.monitorId,
-      drawsSpan: drawnAtClaim.drawsSpan,
-      routingEpoch: `${drawnAtClaim.monitor?.monitorId ?? ''}:${JSON.stringify(drawnAtClaim.monitor?.activeSource ?? null)}`,
-      itemId: drawnAtClaim.monitor?.activeWallpaperId ?? drawnAtClaim.photo?.id ?? null,
-    };
-    const attempt = ++nextAttemptRef.current;
-    nextSnapshotRef.current = snap;
-    setNextPending(true);
-    playbackNext(info.monitorId)
+    const clickedMonitorId = info.monitorId;
+    let snap: NextSnapshot | null = null;
+    let claimed = false;
+    try {
+      // Snapshot identity + routing at CLAIM time (not the render-time info,
+      // and never recomputed mid-flight): the drawn entry this display routes
+      // to right now, its span-routing flag, and a routing epoch for it.
+      // The shared Next claim is keyed by the DRAWN source monitor (the
+      // span source when spanning), not the clicked carrier: a Next from
+      // another surface for the drawn source must disable this bar too
+      // (and vice versa), and keying the clicked carrier let both fire.
+      const stateAtClaim = useAppStore.getState();
+      const drawnAtClaim = drawnPlaybackFor(stateAtClaim, clickedMonitorId);
+      const claimMonitorId = drawnAtClaim.monitor?.monitorId ?? clickedMonitorId;
+      const claimToken = tryBeginPlaybackNext(claimMonitorId);
+      if (claimToken === null) return;
+      claimed = true;
+      nextClaimRef.current = { monitorId: claimMonitorId, token: claimToken };
+      const attempt = ++nextAttemptRef.current;
+      // Failsafe scheduled BEFORE snapshot construction and invoke: if the
+      // next item is identical (same title/preview/id), change detection
+      // can never fire — don't strand the button disabled forever. A
+      // synchronous throw below is caught and releases the claim instead.
+      window.setTimeout(() => {
+        if (snap && nextSnapshotRef.current === snap) {
+          nextSnapshotRef.current = null; setNextPending(false); releaseNextClaim();
+          // Invalidate the still-in-flight attempt's catch (token check below).
+          nextAttemptRef.current += 1;
+        }
+      }, 8000);
+      snap = {
+        monitorId: clickedMonitorId,
+        drawnMonitorId: drawnAtClaim.monitor?.monitorId,
+        drawsSpan: drawnAtClaim.drawsSpan,
+        routingEpoch: `${drawnAtClaim.monitor?.monitorId ?? ''}:${safeJsonStringify(drawnAtClaim.monitor?.activeSource ?? null) ?? ''}`,
+        itemId: drawnAtClaim.monitor?.activeWallpaperId ?? drawnAtClaim.photo?.id ?? null,
+      };
+      const flightSnap = snap;
+      nextSnapshotRef.current = snap;
+      setNextPending(true);
+      playbackNext(clickedMonitorId)
       .catch(async (err) => {
         // Attempt-token check: the failsafe (below) or a newer Next attempt
         // superseding this one during the awaits makes this catch stale —
         // it must neither toast over the newer attempt nor clear its state.
         if (attempt !== nextAttemptRef.current) return;
         const clearIfSnap = () => {
-          if (nextSnapshotRef.current === snap) { nextSnapshotRef.current = null; setNextPending(false); releaseNextClaim(); }
+          if (nextSnapshotRef.current === flightSnap) { nextSnapshotRef.current = null; setNextPending(false); releaseNextClaim(); }
         };
         // Photo rotation awaits a status refresh after the rotate itself,
         // and non-photo advances can land before the enqueue reports
@@ -343,17 +427,17 @@ export const PlaybackBar: React.FC = () => {
         // snapshot missing the monitor is a disconnect (suppress the toast).
         // Attempts exhausted without landing falls through to the error.
         for (let refreshAttempt = 0; refreshAttempt < 3; refreshAttempt += 1) {
-          const landed = await refreshLiveLanded(snap.monitorId!);
+          const landed = await refreshLiveLanded(flightSnap.monitorId!);
           if (attempt !== nextAttemptRef.current) return;
           const fresh = useAppStore.getState();
-          const freshMonitor = fresh.monitors.find((m) => m.monitorId === snap.monitorId);
+          const freshMonitor = fresh.monitors.find((m) => m.monitorId === flightSnap.monitorId);
           if (!freshMonitor) {
             if (landed) { clearIfSnap(); return; }
             continue;
           }
           // Captured-routing identity only (see the subscription clearance):
           // recomputing drawn routing here could switch entries mid-flight.
-          if (capturedDrawnItemId(fresh, snap) !== snap.itemId) {
+          if (capturedDrawnItemId(fresh, flightSnap) !== flightSnap.itemId) {
             console.warn('Advanced but the next-item report failed', err);
             clearIfSnap();
             return;
@@ -363,15 +447,16 @@ export const PlaybackBar: React.FC = () => {
         toast.error(err, 'Could not go to the next one');
         clearIfSnap();
       });
-    // Failsafe: if the next item is identical (same title/preview/id), the change
-    // detection above can never fire — don't strand the button disabled forever.
-    window.setTimeout(() => {
-      if (nextSnapshotRef.current === snap) {
-        nextSnapshotRef.current = null; setNextPending(false); releaseNextClaim();
-        // Invalidate the still-in-flight attempt's catch (token check above).
-        nextAttemptRef.current += 1;
-      }
-    }, 8000);
+    } catch (err) {
+      // Synchronous throw from snapshot construction or the invoke itself
+      // (before any promise exists to attach to): release this attempt's
+      // claim/pending instead of stranding the button until… forever —
+      // the failsafe above only fires for a snapshot that was assigned.
+      if (snap && nextSnapshotRef.current === snap) nextSnapshotRef.current = null;
+      setNextPending(false);
+      if (claimed) releaseNextClaim();
+      toast.error(err, 'Could not go to the next one');
+    }
   };
   const applyMonitorSource = useAppStore((s) => s.applyMonitorSource);
   const none = info.kind === 'none';
@@ -392,11 +477,24 @@ export const PlaybackBar: React.FC = () => {
     // verification evidence for that case instead.
     const stateAtRemoval = useAppStore.getState();
     const ownEntryAtRemoval = stateAtRemoval.monitors.find((m) => m.monitorId === monitorId);
-    const ownTupleAtRemoval = ownEntryAtRemoval ? JSON.stringify(ownEntryAtRemoval) : null;
+    const ownTupleAtRemoval = ownEntryAtRemoval ? safeJsonStringify(ownEntryAtRemoval) : null;
     const drawnAtRemoval = drawnPlaybackFor(stateAtRemoval, monitorId);
     const spannedSecondaryAtRemoval = !!drawnAtRemoval.monitor && drawnAtRemoval.monitor.monitorId !== monitorId;
-    const ownTupleChangedFromRemoval = (entry: typeof ownEntryAtRemoval): boolean =>
-      !!entry && ownTupleAtRemoval !== null && JSON.stringify(entry) !== ownTupleAtRemoval;
+    const ownTupleChangedFromRemoval = (entry: typeof ownEntryAtRemoval): boolean => {
+      if (!entry) return false;
+      const tuple = safeJsonStringify(entry);
+      // Unguardable entries: identity fallback (a replaced entry object
+      // counts as changed; the same object does not).
+      if (ownTupleAtRemoval === null || tuple === null) return entry !== ownEntryAtRemoval;
+      return tuple !== ownTupleAtRemoval;
+    };
+    // Changed-event receipt baseline for this attempt window (see the
+    // listener above): a 'none' receipt for this monitor arriving after
+    // this seq proves the spanned-secondary removal landed even though
+    // the masked own-entry tuple reads identical.
+    const changedNoneSeqAtRemoval = changedNoneSeqByMonitorRef.current.get(monitorId) ?? 0;
+    const changedNoneDuringRemoval = (): boolean =>
+      (changedNoneSeqByMonitorRef.current.get(monitorId) ?? 0) > changedNoneSeqAtRemoval;
     runOnce(() => applyMonitorSource(monitorId, { kind: 'none' }).then(
       async () => {
         // Only claim the system wallpaper once this display has actually
@@ -430,7 +528,7 @@ export const PlaybackBar: React.FC = () => {
         // the own-entry tuple, or a tuple change since click time) is the
         // conclusive landing evidence there instead of the kind check.
         if (freshMonitor?.activeSource.kind === 'none'
-          || (spannedSecondaryAtRemoval && freshMonitor && (refreshOk || ownTupleChangedFromRemoval(freshMonitor)))) {
+          || (spannedSecondaryAtRemoval && freshMonitor && (refreshOk || ownTupleChangedFromRemoval(freshMonitor) || changedNoneDuringRemoval()))) {
           toast.success(`${info.monitorName ?? 'This display'} now shows the system wallpaper`);
         } else if (freshMonitor && refreshOk) {
           toast.error(new Error(`${info.monitorName ?? 'This display'} did not change`), 'Could not remove the wallpaper');
@@ -449,7 +547,7 @@ export const PlaybackBar: React.FC = () => {
           // Spanned secondary: the drawn/reported kind stays the span
           // source's while the backend records 'none' on the target entry —
           // a landed own-entry tuple change proves the removal landed.
-          if (spannedSecondaryAtRemoval && ownTupleChangedFromRemoval(freshMonitor)) return;
+          if (spannedSecondaryAtRemoval && (ownTupleChangedFromRemoval(freshMonitor) || changedNoneDuringRemoval())) return;
           if (landed && !freshMonitor) return;
           if (landed) break;
         }

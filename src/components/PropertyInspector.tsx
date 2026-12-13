@@ -633,7 +633,17 @@ function tokenizeCondition(condition: string): ConditionToken[] | null {
     // Numbers support exponent notation, but a digit-led token that continues with
     // identifier characters is an identifier (3d_mode), not a number prefix: the
     // exponent form must end at a non-identifier character to count as a number.
-    const num = /^(?:0[xX][0-9a-fA-F](?:_?[0-9a-fA-F])*|0[bB][01](?:_?[01])*|0[oO][0-7](?:_?[0-7])*|(?:\d(?:_?\d)*(?:\.(?:\d(?:_?\d)*)?)?|\.\d(?:_?\d)*)(?:[eE][+-]?\d(?:_?\d)*)?)(?![A-Za-z0-9_])/.exec(condition.slice(i));
+    const numMatch = /^(?:0[xX][0-9a-fA-F](?:_?[0-9a-fA-F])*|0[bB][01](?:_?[01])*|0[oO][0-7](?:_?[0-7])*|(?:\d(?:_?\d)*(?:\.(?:\d(?:_?\d)*)?)?|\.\d(?:_?\d)*)(?:[eE][+-]?\d(?:_?\d)*)?)(?![A-Za-z0-9_])/.exec(condition.slice(i));
+    // The ASCII lookahead above is not the whole identifier boundary: a
+    // digit-led token continuing with `$` or a Unicode ID_Continue char
+    // (`3$mode`, `3é…`) is a digit-led IDENTIFIER (the word branch below
+    // owns it), not a number prefix — preempting it here misread the
+    // number and stranded the rest as a lex error. Mirror the identifier
+    // continue set (buildIdentifierRegexes: $ _ ZWNJ ZWJ ID_Continue).
+    const numNextCp = numMatch ? condition.codePointAt(i + numMatch[0].length) : undefined;
+    const numBlockedByIdentContinue = numNextCp !== undefined
+      && /[$_\u200C\u200D\p{ID_Continue}]/u.test(String.fromCodePoint(numNextCp));
+    const num = numBlockedByIdentContinue ? null : numMatch;
     if (num) {
       let numText = num[0];
       // A trailing dot is not consumed when followed by space+member/`value`:

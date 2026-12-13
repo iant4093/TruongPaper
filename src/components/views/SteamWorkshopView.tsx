@@ -7,7 +7,7 @@ import { WorkshopImport } from '../WorkshopImport';
 import { WallpaperCard, clearDownloadCancelling, clearDownloadRetrying, getCancellingDownloadsSnapshot, isDownloadCancelling, isDownloadRetrying, markDownloadCancelling, markDownloadRetrying, useCancellingDownloads, useRetryingDownloads } from '../WallpaperCard';
 import { sharedDownloadDismissHandledGen, sharedDownloadFlightGen, sharedDownloadInFlight, sharedDownloadRetryOwnerGen } from '../downloadFlightRegistry';
 import { VirtualGrid } from '../VirtualGrid';
-import { isCancelMessage, useAppStore } from '../../store/useAppStore';
+import { isApplicationWallpaperType, isCancelMessage, useAppStore } from '../../store/useAppStore';
 import { toast } from '../../store/feedback';
 import { WALLPAPER_TYPE_LABEL, wallpaperPreviewSrc } from '../../lib/format';
 import { useSlashToFocus } from '../../lib/hooks';
@@ -311,8 +311,13 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
           if (live) downloadCardElRef.current.set(id, live);
           return false;
         }
-        // An ID-LESS card cannot be attributed to a flight: inside only
-        // under the null-initiation fallback (no card captured).
+        // An ID-LESS card cannot be attributed by dataset: live-resolve
+        // this flight's own card first — when one exists on this surface
+        // the id-less event card is a different card, never inside; only
+        // when no live card for this id exists at all does the
+        // null-initiation fallback (no card captured) count it inside.
+        const live = liveCardForId(id);
+        if (live) { downloadCardElRef.current.set(id, live); return false; }
         return downloadCardElRef.current.get(id) == null;
       }
       let cardEl = downloadCardElRef.current.get(id);
@@ -976,7 +981,7 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
     applyingSeqByIdRef.current.set(id, seq);
     setApplyingId(id);
     void (async () => {
-      if (wallpaper?.type === 'application' && !await ensureApplicationTrusted(wallpaper)) {
+      if (wallpaper && isApplicationWallpaperType(wallpaper.type) && !await ensureApplicationTrusted(wallpaper)) {
         if (seq === applySeqRef.current) toast.info(`“${title}” was not run — it needs your trust first.`);
         return;
       }

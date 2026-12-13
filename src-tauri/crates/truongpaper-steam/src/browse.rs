@@ -2275,6 +2275,19 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                         stack.pop_entry();
                     }
                 }
+                "hr" => {
+                    // In-select `hr` (spec: the token pops through the
+                    // open select and is then handled): close the
+                    // SELECT only. The generic P_CLOSER arm below would
+                    // close a `p` BELOW the select, truncating through
+                    // the select (and everything between) — the select
+                    // stays open here and the `p` underneath survives.
+                    if stack.seg_has(depth, "select") {
+                        foreign_html_close_in_segment(stack, depth, "select");
+                    } else {
+                        foreign_html_close_in_segment(stack, depth, "p");
+                    }
+                }
                 _ if P_CLOSERS.contains(&eff) => {
                     foreign_html_close_in_segment(stack, depth, "p");
                 }
@@ -2346,6 +2359,20 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                 return false;
             }
             let is_heading = matches!(tag, "h1" | "h2" | "h3" | "h4" | "h5" | "h6");
+            // In-select stop (mirrors `handle_ordinary_html_end_tag`):
+            // an end tag naming an element BELOW an open `select` in
+            // this segment must not pop through the select.
+            // `</select>` itself is exempt (it closes the select);
+            // `</script>` is exempt too — a script end tag pops the
+            // script element even in-select (see the any-other arm),
+            // so a script ancestor cannot linger as a SPECIAL blocker
+            // for a later `</select>`.
+            let select_blocked = |stack: &ForeignHtmlStack, pos: usize| {
+                !matches!(tag, "select" | "script")
+                    && stack
+                        .segment_rposition(depth, "select")
+                        .is_some_and(|sel| sel > pos)
+            };
             // `td`/`th` join the specific branch via the in-cell rule:
             // they pop through intervening SPECIAL elements (below)
             // instead of taking the any-other SPECIAL-blocked walk.
@@ -2371,7 +2398,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                     // heading match stops the truncation (truncating
                     // through it would pop roots the spec keeps open,
                     // stranding the following marker in foreign content).
-                    if stack.has_scope_stop_above(pos) {
+                    if stack.has_scope_stop_above(pos) || select_blocked(stack, pos) {
                         return false;
                     }
                     pop_implied_foreign_html_end_tags(stack, depth, exclude);
@@ -2382,7 +2409,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                     else {
                         return false;
                     };
-                    if stack.has_scope_stop_above(pos) {
+                    if stack.has_scope_stop_above(pos) || select_blocked(stack, pos) {
                         return false;
                     }
                     stack.truncate(pos);
@@ -2394,15 +2421,15 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                 // Scope-bound like the heading case above: never
                 // truncate through a scope-stop element above the match
                 // (per-tag scope list: `p` button scope, `li` list-item,
-                // `table` table).
-                if stack.scope_stop_above_for(tag, pos) {
+                // `table` table) — nor through an open `select` above it.
+                if stack.scope_stop_above_for(tag, pos) || select_blocked(stack, pos) {
                     return false;
                 }
                 pop_implied_foreign_html_end_tags(stack, depth, exclude);
                 let Some(pos) = stack.segment_rposition(depth, tag) else {
                     return false;
                 };
-                if stack.scope_stop_above_for(tag, pos) {
+                if stack.scope_stop_above_for(tag, pos) || select_blocked(stack, pos) {
                     return false;
                 }
                 if tag == "form" {
@@ -2430,6 +2457,17 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
             let Some(match_pos) = stack.segment_rposition(depth, tag) else {
                 return false;
             };
+            if select_blocked(stack, match_pos) {
+                return false;
+            }
+            // A script end tag pops the script element even in-select
+            // (and through a SPECIAL `select` above it): leaving the
+            // script ancestor open would let it block a later
+            // `</select>` as a SPECIAL element above the match.
+            if tag == "script" {
+                stack.truncate(match_pos);
+                return true;
+            }
             match stack.segment_top_special(depth, special) {
                 Some(blocker) if blocker > match_pos => false,
                 _ => {
@@ -2824,6 +2862,17 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                         html_ancestor_pop(stack, counts, seqs);
                     }
                 }
+                "hr" => {
+                    // In-select `hr`: close the SELECT only (see the
+                    // foreign twin above) — never run the generic
+                    // P_CLOSER arm, whose `p` close truncates through
+                    // the select to a `p` below it.
+                    if counts.rposition_from("select", base).is_some() {
+                        html_ancestor_close_in(stack, counts, seqs, base, "select");
+                    } else {
+                        html_ancestor_close_in(stack, counts, seqs, base, "p");
+                    }
+                }
                 _ if P_CLOSERS.contains(&eff) => {
                     html_ancestor_close_in(stack, counts, seqs, base, "p");
                 }
@@ -2908,7 +2957,8 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
             // end gate (the foreign breakout `</p>` fallback, the template
             // twins) rely on this check to keep the select open.
             let select_blocked = |counts: &NameIndex, pos: usize| {
-                tag != "select" && rpos_fresh(counts, "select").is_some_and(|sel_pos| sel_pos > pos)
+                !matches!(tag, "select" | "script")
+                    && rpos_fresh(counts, "select").is_some_and(|sel_pos| sel_pos > pos)
             };
             // `td`/`th` join via the in-cell rule (table scope, pop
             // through SPECIAL elements), not the any-other walk below.
@@ -2973,6 +3023,16 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
             let Some(pos) = rpos_fresh(counts, tag) else {
                 return false;
             };
+            // A script end tag pops the script element even in-select:
+            // the in-select callers exempt `script` from their end-tag
+            // gate, and here it pops through to the script node
+            // regardless of a SPECIAL `select` above it — leaving
+            // it open would block a later `</select>` (script is
+            // SPECIAL above the select match).
+            if tag == "script" {
+                html_ancestor_truncate(stack, counts, seqs, pos);
+                return true;
+            }
             if select_blocked(counts, pos)
                 || special
                     .iter()
@@ -3929,7 +3989,22 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                         // `<script>`/`<style>` under it is a
                                         // foreign element (not HTML raw text)
                                         // and `<![CDATA[` is a real section.
-                                        if !self_closing {
+                                        // In-select (a select open in this
+                                        // foreign segment, or an ordinary
+                                        // select opened inside this
+                                        // template): the svg/math token is
+                                        // ignored outright — no foreign root
+                                        // pushed (mirror of the main scanner).
+                                        let tpl_svg_in_select = foreign_html_stack
+                                            .seg_has(foreign_stack.len(), "select")
+                                            || html_ancestor_counts
+                                                .rposition_from(
+                                                    "select",
+                                                    template_html_base
+                                                        .min(html_ancestor_stack.len()),
+                                                )
+                                                .is_some();
+                                        if !self_closing && !tpl_svg_in_select {
                                             // Actual namespace: a root inserted
                                             // from HTML content (top-level in
                                             // the template, at/below an HTML
@@ -4522,10 +4597,14 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                             .is_some()
                                             && !matches!(
                                                 tname.as_str(),
-                                                "option" | "optgroup" | "select"
+                                                "option" | "optgroup" | "select" | "script"
                                             )
                                         {
-                                            // ignored in-select end tag
+                                            // Ignored in-select end tag.
+                                            // `</script>` is exempt (it
+                                            // pops the script element even
+                                            // in-select, like the main
+                                            // scanner's ordinary gate).
                                         } else {
                                             handle_ordinary_html_end_tag(
                                                 &mut html_ancestor_stack,
@@ -4750,6 +4829,12 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                     // svg/math roots) are ignored there, and input/
                     // keygen/textarea/a fresh select pop through it.
                     let in_select_now = foreign_html_stack.seg_has(foreign_stack.len(), "select");
+                    // `svg`/`math` starts while ANY select is open (this
+                    // segment, or the ordinary stack below the foreign
+                    // root): in-select mode ignores the token outright,
+                    // so no foreign root is pushed from inside a select.
+                    let svg_in_select =
+                        in_select_now || html_ancestor_counts.contains_key("select");
                     // A `<frameset>` token processed as HTML while
                     // frameset-ok is "not ok" is ignored outright: it must
                     // neither latch frameset context nor be inserted below.
@@ -4953,15 +5038,23 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                         pos,
                                     );
                                 }
-                            } else if html_ancestor_counts.contains_key("select")
-                                && !matches!(tag_name.as_str(), "option" | "optgroup" | "select")
+                            } else if (html_ancestor_counts.contains_key("select")
+                                || foreign_html_stack.seg_has(0, "select"))
+                                && !matches!(
+                                    tag_name.as_str(),
+                                    "option" | "optgroup" | "select" | "script"
+                                )
                             {
                                 // In-select mode (ordinary stack,
                                 // simplified): end tags other than the
                                 // select-content tags are ignored while a
                                 // `select` is open — they must not pop
                                 // through (or truncate) the select or an
-                                // ancestor below it.
+                                // ancestor below it. `</script>` is exempt:
+                                // it pops the script element even
+                                // in-select (see the handler), or the
+                                // script ancestor would SPECIAL-block the
+                                // later `</select>`.
                             } else {
                                 handle_ordinary_html_end_tag(
                                     &mut html_ancestor_stack,
@@ -4973,12 +5066,16 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                 );
                             }
                         }
-                    } else if (tag_name == "svg" || tag_name == "math") && !self_closing {
-                        // A foreign svg/math start tag stays foreign even
-                        // in-select: processed as HTML content (current
-                        // node is the HTML select), the in-body svg/math
-                        // rules insert a genuine foreign element — the
-                        // in-select ignore list does not apply to it.
+                    } else if (tag_name == "svg" || tag_name == "math")
+                        && !self_closing
+                        && !svg_in_select
+                    {
+                        // A foreign svg/math start tag outside in-select.
+                        // While a select is open the token is IGNORED
+                        // (in-select "any other start tag" rule): pushing
+                        // a foreign root here bypassed every in-select
+                        // gate below and let a script inside the ignored
+                        // svg ride foreign content instead of the select.
                         // Per-element entries: EVERY svg/math start tag
                         // pushes (also nested inside foreign content), so
                         // an inner `</svg>` pops only the inner element
@@ -5031,7 +5128,9 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                         // point): the HTML solidus-ignored rule below
                         // does not apply to foreign-root elements, so it
                         // must never fall through into the HTML-inserted
-                        // bookkeeping and stay open there.
+                        // bookkeeping and stay open there. An in-select
+                        // svg/math start also lands here: ignored, no
+                        // foreign root pushed.
                     } else if was_foreign {
                         // Conditional font breakout: `<font>` breaks out
                         // only with a color/face/size attribute present.
@@ -5192,8 +5291,9 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                         // token itself is processed) and a fresh
                         // `select` (which pops the open select and
                         // inserts nothing for the new token).
-                        let ordinary_in_select_ignored = html_ancestor_counts
+                        let ordinary_in_select_ignored = (html_ancestor_counts
                             .contains_key("select")
+                            || foreign_html_stack.seg_has(0, "select"))
                             && !matches!(
                                 eff_name,
                                 "html"
@@ -6356,32 +6456,82 @@ mod tests {
     #[test]
     fn ordinary_select_blocks_pop_through_and_ignores_contents() {
         // In-select (ordinary stack): a start tag inside an open
-        // `select` is ignored (no ancestor push), and an end tag naming
-        // an ancestor BELOW the select stops at the select instead of
-        // popping through it — so a marker script still inside the svg
-        // below stays foreign/inert, and only the real marker after the
-        // select closes counts.
+        // `select` is ignored (no ancestor push) — `svg`/`math` starts
+        // included: no foreign root is pushed from inside a select, so
+        // a script token after the ignored `<svg>` is processed IN the
+        // select (script is a select-content token) and carries the
+        // marker. (The pre-fix behaviour pushed the svg root, making
+        // that script foreign/inert — the bypass this test now pins
+        // shut.) An end tag naming an ancestor BELOW the select likewise
+        // stops at the select instead of popping through it.
         let decoy = fixture(json!([
             {"publishedfileid":"1234567890","consumer_appid":431960,"title":"Decoy"}
         ]));
         let real = fixture(json!([
             {"publishedfileid":"1234567890","consumer_appid":431960,"title":"Ocean"}
         ]));
-        // `</div>` names the div BELOW the select: pop-through stops at
-        // the select, the svg stays open, the decoy stays inert.
+        // `<svg>`/`<g>` inside the select are ignored outright; the
+        // marker script inside the select then counts.
         let page = parse_browse_page(&format!(
             "<div><select><svg><g></div>{decoy}</g></svg></select></div>{real}"
         ))
         .unwrap();
-        assert_eq!(page.items[0].preview.title, "Ocean");
-        // The `<div>` inside the select is ignored outright: with no
-        // div ancestor to pop through, `</div>` inside the svg matches
-        // nothing and the decoy stays inert.
+        assert_eq!(page.items[0].preview.title, "Decoy");
+        // The `<div>` inside the select is ignored outright too, and
+        // the `<svg>` after it: the decoy script counts in-select.
         let page = parse_browse_page(&format!(
             "<select><div><svg><g></div>{decoy}</g></svg></select>{real}"
         ))
         .unwrap();
+        assert_eq!(page.items[0].preview.title, "Decoy");
+        // Foreign-segment twin: `</div>` names the div below the select
+        // IN THE SAME foreign segment — the foreign end-tag handler's
+        // select stop keeps the select open, the nested `<svg>` is
+        // ignored in-select, and the decoy script counts. (Without the
+        // select stop, `</div>` would truncate through the select, the
+        // `<svg>` would push a foreign root, and the decoy would stay
+        // inert with the real marker winning.)
+        let page = parse_browse_page(&format!(
+            "<svg><foreignObject><div><select></div><svg>{decoy}</svg></select></div></foreignObject></svg>{real}"
+        ))
+        .unwrap();
+        assert_eq!(page.items[0].preview.title, "Decoy");
+        // The same in-select svg inside a foreignObject select (the
+        // round-35 decoy shape): the `{}` script token inside it is an
+        // in-select HTML script now, so its payload is the marker —
+        // and is not a Workshop catalog.
+        assert!(
+            parse_browse_page(
+                "<svg><foreignObject><select><svg><script id=\"valve-ssr-data\">{}</script></svg></select></foreignObject></svg>"
+            )
+            .is_err(),
+            "in-select svg must be ignored, leaving the script an HTML marker"
+        );
+        // `</script>` pops a script element opened inside the select,
+        // so it cannot SPECIAL-block the `</select>` that follows:
+        // the script below is a complete (empty-payload) element and
+        // the real marker after `</select>` still counts.
+        let page =
+            parse_browse_page(&format!("<select><script>ignored</script></select>{real}")).unwrap();
         assert_eq!(page.items[0].preview.title, "Ocean");
+        // An `hr` inside the select pops through the select (only):
+        // the `<svg>` after it then pushes a genuine foreign root and
+        // keeps the decoy script inert. (If the hr instead ran the
+        // generic p-closing auto-close it would leave the select open
+        // below this scanner's ancestor model and the svg would be
+        // ignored in-select, letting the decoy count.)
+        let page =
+            parse_browse_page(&format!("<select><hr><svg>{decoy}</svg></select>{real}")).unwrap();
+        assert_eq!(page.items[0].preview.title, "Ocean");
+        // The select-popping starters `input`/`keygen`/`textarea` are
+        // allowed in-select: each pops through the open select, so the
+        // `<svg>` after it pushes a genuine foreign root (decoy inert,
+        // real marker wins) instead of being ignored in-select.
+        for starter in ["<input>", "<keygen>", "<textarea></textarea>"] {
+            let page =
+                parse_browse_page(&format!("<select>{starter}<svg>{decoy}</svg>{real}")).unwrap();
+            assert_eq!(page.items[0].preview.title, "Ocean", "starter {starter}");
+        }
         // Select-content tags still process: options insert/auto-close
         // and `</select>` closes the select, after which the real
         // marker counts.
@@ -6513,11 +6663,11 @@ mod tests {
             // Double-escaped script data inside a template: the inner
             // `</script>` only drops back to single-escaped.
             "<template><script><!--<script></script><script id=\"valve-ssr-data\">{}</script>--></script></template>",
-            // In-select (foreign): an `svg` start tag inside an HTML
-            // select stays foreign (inserted as a genuine SVG element by
-            // the in-body svg rules), so the script token inside it is a
-            // foreign element's content, never an HTML marker carrier.
-            "<svg><foreignObject><select><svg><script id=\"valve-ssr-data\">{}</script></svg></select></foreignObject></svg>",
+            // (An `svg` start tag inside an HTML select is IGNORED
+            // in-select — no foreign root — so a script token inside it
+            // is an in-select HTML script marker, asserted in
+            // `ordinary_select_blocks_pop_through_and_ignores_contents`
+            // instead of here.)
             // `</svg>` is ignored while an HTML element inserted AT an
             // integration point (`div` inside `foreignObject` here) is the
             // current node: the marker script below it is still inside

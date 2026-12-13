@@ -569,3 +569,50 @@ describe('CaptionControls', () => {
     }
   });
 });
+
+describe('round-41 #55: catalog drawer canonical saved check', () => {
+  it('legacy saved slug "Nature" matches catalog slug "nature" — Saved (disabled, no add); an unsaved neighbor still offers Add album', async () => {
+    const catalog = [
+      { albumId: 'cat-nature', type: 'photo', title: 'Nature', description: '', category: 'Scenic', imageCount: 12, coverImageUrl: '', coverThumbnailUrl: '', coverBlurhash: '', slug: 'nature' },
+      { albumId: 'cat-city', type: 'photo', title: 'City', description: '', category: 'Urban', imageCount: 7, coverImageUrl: '', coverThumbnailUrl: '', coverBlurhash: '', slug: 'city' },
+    ];
+    // Wrap (don't replace) the file mock: catalog fetch returns our
+    // entries, everything else delegates to the original backend mock.
+    const originalImpl = invokeMock.getMockImplementation();
+    invokeMock.mockImplementation((async (cmd: string, args?: { settings?: Record<string, unknown> }) => {
+      if (cmd === 'photo_fetch_public_catalog') return structuredClone(catalog);
+      return originalImpl ? originalImpl(cmd, args) : null;
+    }) as never);
+    try {
+      invokeMock.mockClear();
+      useAppStore.setState({
+        settings: settings(),
+        monitors: two,
+        photoStatus: null,
+        // LEGACY row: capitalized slug as an old backend spellings stored it.
+        savedAlbums: [{ albumSlug: 'Nature', displayName: 'Nature', albumUrl: '', isEnabled: true, addedAt: 0 } as never],
+        publicCatalog: [],
+      });
+      render(<PhotosApiView />);
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Album catalog' })); });
+      // Canonical match (both sides parseCanonicalAlbumSlug): catalog
+      // "nature" is SAVED — disabled button reading Saved, `Saved
+      // Nature` aria-label. An exact-string set would show Add album.
+      const savedBtn = await screen.findByRole('button', { name: 'Saved Nature' });
+      expect((savedBtn as HTMLButtonElement).disabled).toBe(true);
+      expect(savedBtn.textContent).toBe('Saved');
+      expect(screen.queryByRole('button', { name: 'Add album Nature' })).toBeNull();
+      // No add attempted for the already-saved album (click on the
+      // disabled Saved button, and the catalog open itself, add nothing).
+      await act(async () => { fireEvent.click(savedBtn); });
+      expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'photo_add_album')).toBe(false);
+      // Contrast neighbor: unsaved slug still offers an enabled Add.
+      const addCity = screen.getByRole('button', { name: 'Add album City' });
+      expect((addCity as HTMLButtonElement).disabled).toBe(false);
+      expect(addCity.textContent).toBe('Add album');
+    } finally {
+      if (originalImpl) invokeMock.mockImplementation(originalImpl);
+      invokeMock.mockClear();
+    }
+  });
+});

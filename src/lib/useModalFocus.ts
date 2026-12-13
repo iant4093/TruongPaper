@@ -723,11 +723,13 @@ function hasAuthorRuleForPropertyUncached(el: Element, property: string): boolea
  *  CSSOM sheets froze), even though the same (element, property) answer
  *  was recomputed O(n log n) times per tabbableIn. Results are cached
  *  per element + property in a WeakMap, keyed by a stylesheet-list
- *  signature (sheet counts + cssRules lengths, plus a sampled
- *  first/middle/last rule selector+style hash per sheet, for the owner
- *  document and the element's tree root) — adding a sheet or a rule, or
+ *  signature (sheet counts + cssRules lengths, plus strided sampled
+ *  rule selector+style hashes per sheet — recursing into nested and
+ *  imported rules within a bounded budget — for the owner document
+ *  and the element's tree root) — adding a sheet or a rule, or
  *  editing a sampled rule's content, changes the signature and
- *  invalidates the entry, while the per-check cost stays O(sheets). */
+ *  invalidates the entry, while the per-check cost stays
+ *  O(sheets × sample). */
 const authorRulePropertyCache = new WeakMap<Element, Map<string, { signature: string; value: boolean }>>();
 function authorRuleSignature(el: Element): string {
   const parts: string[] = [];
@@ -735,22 +737,69 @@ function authorRuleSignature(el: Element): string {
   // selector/body CHANGED without changing any rule count — the old
   // count/length-only signature served the stale cached verdict then.
   const hashSample = (text: string): string => {
+    // Strided-position hash over the WHOLE text (bounded ~128 probes):
+    // hashing only a prefix missed same-length content edits past the
+    // prefix and in the middle/end of a long selector/body.
     let h = 5381;
-    const n = Math.min(text.length, 256);
-    for (let i = 0; i < n; i += 1) h = ((h * 33) ^ text.charCodeAt(i)) >>> 0;
-    return `${text.length}:${h.toString(36)}`;
+    const len = text.length;
+    const step = len > 128 ? Math.ceil(len / 128) : 1;
+    for (let i = 0; i < len; i += step) h = ((h * 33) ^ text.charCodeAt(i)) >>> 0;
+    return `${len}:${h.toString(36)}`;
   };
-  const sampleRule = (rules: { length: number; item?: unknown } | unknown[], index: number): string => {
+  // Recursive rule sampler with a hard per-sheet budget: nested grouping
+  // rules (cssRules) and imported sheets (styleSheet.cssRules) are
+  // sampled too (an author rule hiding in an @media/@supports block or an
+  // imported sheet changed the verdict without touching any top-level
+  // sampled rule). Depth-capped (2) and budget-capped so the signature
+  // stays O(sheets × sample), never O(rules).
+  const MAX_SAMPLED_RULES_PER_SHEET = 16;
+  const sampleRule = (rule: unknown, depth: number, budget: { left: number }): string => {
     try {
-      const rule = (rules as { [key: number]: unknown })[index] as { selectorText?: unknown; style?: { cssText?: unknown } | null } | null;
+      if (budget.left <= 0) return '~';
+      budget.left -= 1;
       if (!rule || typeof rule !== 'object') return '~';
-      const selector = typeof rule.selectorText === 'string' ? hashSample(rule.selectorText) : '-';
+      const rec = rule as { selectorText?: unknown; style?: { cssText?: unknown } | null };
+      const selector = typeof rec.selectorText === 'string' ? hashSample(rec.selectorText) : '-';
       let cssText = '-';
       try {
-        const rawCss: unknown = rule.style?.cssText;
+        const rawCss: unknown = rec.style?.cssText;
         cssText = typeof rawCss === 'string' ? hashSample(rawCss) : '-';
       } catch { cssText = '?'; }
-      return `${selector}/${cssText}`;
+      let children = '';
+      if (depth < 2) {
+        try {
+          const nested: unknown = (rule as { cssRules?: unknown }).cssRules;
+          if (nested && typeof nested === 'object') children += `>${sampleRuleList(nested, depth + 1, budget)}`;
+        } catch { children += '>?'; }
+        try {
+          const sheet: unknown = (rule as { styleSheet?: unknown }).styleSheet;
+          if (sheet && typeof sheet === 'object') {
+            const imported: unknown = (sheet as { cssRules?: unknown }).cssRules;
+            children += imported && typeof imported === 'object' ? `>${sampleRuleList(imported, depth + 1, budget)}` : '>?';
+          }
+        } catch { children += '>?'; }
+      }
+      return `${selector}/${cssText}${children}`;
+    } catch { return '?'; }
+  };
+  const sampleRuleList = (rules: { length: number; item?: unknown } | unknown, depth: number, budget: { left: number }): string => {
+    try {
+      const len: unknown = (rules as { length?: unknown } | null)?.length;
+      if (typeof len !== 'number' || !Number.isFinite(len) || len < 0) return '?';
+      if (len === 0) return '0[]';
+      // Strided probes across the whole list (eighths + last), not only
+      // first/middle/last — a same-length content edit to any sampled
+      // rule position invalidates the cache.
+      const probes = [...new Set([
+        0,
+        Math.floor(len / 8), Math.floor(len / 4), Math.floor((3 * len) / 8),
+        Math.floor(len / 2), Math.floor((5 * len) / 8), Math.floor((3 * len) / 4),
+        Math.floor((7 * len) / 8), len - 1,
+      ])].filter((p) => p >= 0 && p < len);
+      const parts = probes.map((p) => {
+        try { return sampleRule((rules as { [key: number]: unknown })[p], depth, budget); } catch { return '?'; }
+      });
+      return `${len}[${parts.join(',')}]`;
     } catch { return '?'; }
   };
   const addList = (list: unknown): void => {
@@ -766,12 +815,12 @@ function authorRuleSignature(el: Element): string {
           const len = rules && typeof rules === 'object' ? (rules as { length?: unknown }).length : undefined;
           if (typeof len === 'number' && Number.isFinite(len)) {
             ruleTotal += len;
-            // Per-sheet content sample: length + first/middle/last rule
-            // selector & style hashes. A same-length content edit to a
-            // sampled rule changes the signature and invalidates the
-            // cache; the cost stays O(sheets), never O(rules).
-            const probes = len > 0 ? [...new Set([0, Math.floor(len / 2), len - 1])] : [];
-            sheetParts.push(`${len}[${probes.map((p) => sampleRule(rules as never, p)).join(',')}]`);
+            // Per-sheet content sample: length + strided rule selector &
+            // style hashes, recursing into nested/imported rules within
+            // a bounded budget. A same-length content edit to a sampled
+            // rule changes the signature and invalidates the cache; the
+            // cost stays O(sheets × sample), never O(rules).
+            sheetParts.push(sampleRuleList(rules as never, 0, { left: MAX_SAMPLED_RULES_PER_SHEET }));
           } else {
             ruleTotal += -1;
             sheetParts.push('?');
@@ -2799,6 +2848,18 @@ export function useModalFocus(
         if (prev && prev !== token) popEscapeLayer(prev);
       } catch { /* previous-token dedupe guarded */ }
       layerRef.current = token;
+      // Mutable shared token update: a passive effect that already ran
+      // captured the direct token it pushed (and registered it in its
+      // scope record). This flush assign popping that direct token
+      // left those captures stale — handlers checked the popped token
+      // against the stack and Escape/Tab went dead for this dialog.
+      // Retarget every scope record belonging to THIS dialogRef at the
+      // flush token (handlers also read layerRef live — see liveLayer).
+      try {
+        for (const scope of openModalScopes) {
+          try { if (scope.dialogRef === dialogRef) scope.token = token; } catch { /* per-scope guarded */ }
+        }
+      } catch { /* scope retarget guarded */ }
     });
     return () => { if (!layerRef.current) pending.cancelled = true; };
   }, [active, dialogRef, initialFocusRef]);
@@ -2821,11 +2882,28 @@ export function useModalFocus(
     // Record a passive direct-push token in layerRef too: if the queued
     // flush later lands (retry after a throwing assign), its assign
     // de-dupes this direct token instead of leaving a phantom layer.
+    // Guarded dialogRef read (safeDialogRefElement): a throwing
+    // dialogRef.current here previously aborted the passive effect
+    // AFTER the flush had placed its token — before the scope record
+    // and listeners registered — leaking the placed token untrapped.
     const layer = layerRef.current ?? (() => {
-      const direct = pushEscapeLayer(dialogRef.current);
+      const direct = pushEscapeLayer(safeDialogRefElement(dialogRef));
       try { layerRef.current = direct; } catch { /* ref write guarded */ }
       return direct;
     })();
+    // Live token accessor: a flush assign landing AFTER this effect
+    // captured `layer` pops the direct token above and installs its
+    // own in layerRef (retargeting the scope record too). Handlers
+    // must check the LIVE token, never the captured const — the popped
+    // direct token is no longer in the stack, so isTopEscapeLayer on
+    // it was permanently false and Escape/Tab went dead.
+    const liveLayer = (): symbol => {
+      try {
+        const live = layerRef.current;
+        if (live) return live;
+      } catch { /* fall through to the captured token */ }
+      return layer;
+    };
     // Register this scope for nested close-restore resolution (see
     // ModalScopeRecord): the record's last-focused element is tracked on
     // focusin inside the dialog so a child's close can land back inside
@@ -2907,7 +2985,7 @@ export function useModalFocus(
     // its own, stealing focus (and Enter/Space) to the underlying dialog.
     // Non-top layers defer (their opener-restore on the top layer's close
     // lands focus back inside them).
-    if (isTopEscapeLayer(layer)) {
+    if (isTopEscapeLayer(liveLayer())) {
       const candidates: HTMLElement[] = [];
       if (initialTarget) candidates.push(initialTarget);
       if (initialItems[0]) candidates.push(initialItems[0]);
@@ -2946,7 +3024,7 @@ export function useModalFocus(
         // through to bubble listeners (e.g. the drawer's Escape handler)
         // and close a layer it never should have reached.
         if (event.repeat) {
-          if (isTopEscapeLayer(layer)) {
+          if (isTopEscapeLayer(liveLayer())) {
             event.preventDefault();
             event.stopPropagation();
             event.stopImmediatePropagation();
@@ -2963,7 +3041,7 @@ export function useModalFocus(
           event.stopImmediatePropagation();
           return;
         }
-        if (!isTopEscapeLayer(layer)) return; // a newer layer (a confirm dialog) owns this key press
+        if (!isTopEscapeLayer(liveLayer())) return; // a newer layer (a confirm dialog) owns this key press
         event.preventDefault(); event.stopPropagation(); event.stopImmediatePropagation(); closeRef.current(); return;
       }
       // Ctrl/Meta/Alt+Tab are browser/OS tab switching, not dialog
@@ -2976,7 +3054,7 @@ export function useModalFocus(
       // the observers) is invisible until discovered; rescanning on
       // Tab entry attaches it before this press routes through it.
       try { scanIframes(); } catch { /* rescan is best-effort */ }
-      if (!isTopEscapeLayer(layer)) {
+      if (!isTopEscapeLayer(liveLayer())) {
         // A DIRECT layer (dropdown / color picker / context menu pushed via
         // pushEscapeLayer, not a useModalFocus scope) is on top: it owns
         // most keys and closes on Tab WITHOUT trapping it, so at this
@@ -2991,7 +3069,7 @@ export function useModalFocus(
         for (let i = order.length - 1; i >= 0; i -= 1) {
           if (openModalScopes.some((scope) => scope.token === order[i])) { nearestModalToken = order[i]; break; }
         }
-        if (nearestModalToken !== layer) return;
+        if (nearestModalToken !== liveLayer()) return;
         const dialogNow = dialogRef.current;
         const directItems = focusable();
         const directActive = deepActiveElement(document) as HTMLElement | null;
@@ -3650,8 +3728,8 @@ export function useModalFocus(
       // above): a shadow iframe attached after the last scan (async
       // upgrade) must be discovered before this focusin is judged
       // against the frame set.
-      try { if (isTopEscapeLayer(layer)) scanIframes(); } catch { /* rescan is best-effort */ }
-      if (!isTopEscapeLayer(layer) || !dialogRef.current) return;
+      try { if (isTopEscapeLayer(liveLayer())) scanIframes(); } catch { /* rescan is best-effort */ }
+      if (!isTopEscapeLayer(liveLayer()) || !dialogRef.current) return;
       const target = event.target as HTMLElement | null;
       if (!target) return;
       // The retargeted focusin target is the shadow HOST for a
@@ -3871,14 +3949,21 @@ export function useModalFocus(
       // A newer dialog is still open on top of this one: it owns focus, so restoring
       // the pre-dialog element here would steal focus out from under it.
       const refreshedLayer = layerRef.current;
-      const newerOpen = hasNewerEscapeLayer(layer)
-        || (!!refreshedLayer && refreshedLayer !== layer && hasNewerEscapeLayer(refreshedLayer));
-      popEscapeLayer(layer);
+      // Pop the CURRENT token (liveLayer: a flush assign after capture
+      // retargeted layerRef/scopeRecord to its token and popped the
+      // captured direct one) — plus the captured/legacy tokens when
+      // they differ, so no incarnation of this dialog's layer leaks.
+      const currentLayer = liveLayer();
+      const newerOpen = hasNewerEscapeLayer(currentLayer)
+        || (!!refreshedLayer && refreshedLayer !== currentLayer && hasNewerEscapeLayer(refreshedLayer))
+        || (layer !== currentLayer && hasNewerEscapeLayer(layer));
+      popEscapeLayer(currentLayer);
       // A flush token that landed after this passive effect captured its
       // (direct) layer owns layerRef now: pop it too, or it leaks as a
       // phantom layer nobody else will ever pop.
-      if (refreshedLayer && refreshedLayer !== layer) popEscapeLayer(refreshedLayer);
-      if (layerRef.current === layer || layerRef.current === refreshedLayer) layerRef.current = null;
+      if (refreshedLayer && refreshedLayer !== currentLayer) popEscapeLayer(refreshedLayer);
+      if (layer !== currentLayer) popEscapeLayer(layer);
+      if (layerRef.current === currentLayer || layerRef.current === refreshedLayer || layerRef.current === layer) layerRef.current = null;
       const scopeAt = openModalScopes.indexOf(scopeRecord);
       if (scopeAt >= 0) openModalScopes.splice(scopeAt, 1);
       if (!newerOpen) {

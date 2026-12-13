@@ -4,7 +4,8 @@
 // the zip digest gates the download, and the extracted-executable digest gates
 // the copy into src-tauri/bin/ — both verified before anything is executed.
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { chmodSync, copyFileSync, createWriteStream, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -80,18 +81,53 @@ async function downloadFile(url, destPath, expectedSha256) {
   if (!response.ok) {
     throw new Error(`Download failed (${response.status}): ${url}`);
   }
-  const bytes = Buffer.from(await response.arrayBuffer());
+  if (!response.body) {
+    throw new Error(`Download failed: no response body for ${url}`);
+  }
+  // Stream to a sibling temp file, hashing incrementally, instead of
+  // buffering the whole body in memory before the digest check. The
+  // size is capped mid-stream (512 MiB — far above the pinned zip and
+  // license) so a runaway or hostile body cannot fill memory or disk
+  // unboundedly; the temp file is renamed over the destination only
+  // after the digest verifies, so an interrupted run cannot leave a
+  // truncated file that a later run mistakes for the complete download.
+  const MAX_DOWNLOAD_BYTES = 512 * 1024 * 1024;
+  const declaredLength = Number(response.headers?.get?.('content-length'));
+  if (Number.isFinite(declaredLength) && declaredLength > MAX_DOWNLOAD_BYTES) {
+    throw new Error(`Download too large (${declaredLength} bytes, cap ${MAX_DOWNLOAD_BYTES}): ${url}`);
+  }
+  const tmpPath = `${destPath}.tmp-${process.pid}`;
+  const hash = createHash('sha256');
+  let total = 0;
+  const out = createWriteStream(tmpPath);
+  try {
+    for await (const chunk of response.body) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      total += buf.length;
+      if (total > MAX_DOWNLOAD_BYTES) {
+        throw new Error(`Download too large (>${MAX_DOWNLOAD_BYTES} bytes): ${url}`);
+      }
+      hash.update(buf);
+      await /** @type {Promise<void>} */ (new Promise((resolveWrite, rejectWrite) => {
+        out.write(buf, (/** @type {Error | null | undefined} */ err) => (err ? rejectWrite(err) : resolveWrite()));
+      }));
+    }
+    await /** @type {Promise<void>} */ (new Promise((resolveEnd, rejectEnd) => {
+      out.end((/** @type {Error | null | undefined} */ err) => (err ? rejectEnd(err) : resolveEnd()));
+    }));
+  } catch (err) {
+    out.destroy();
+    try { unlinkSync(tmpPath); } catch { /* temp may not exist yet */ }
+    throw err;
+  }
   if (expectedSha256) {
     // Verify the downloaded bytes before they touch disk as the pinned artifact.
-    const digest = sha256Bytes(bytes);
+    const digest = hash.digest('hex');
     if (digest !== expectedSha256) {
+      try { unlinkSync(tmpPath); } catch { /* best effort */ }
       throw new Error(`SHA-256 mismatch for ${url}: expected ${expectedSha256}, got ${digest}`);
     }
   }
-  // Write via a sibling temp file + rename so an interrupted run cannot leave a
-  // truncated file that a later run mistakes for the complete download.
-  const tmpPath = `${destPath}.tmp-${process.pid}`;
-  writeFileSync(tmpPath, bytes);
   renameSync(tmpPath, destPath);
 }
 
@@ -177,6 +213,21 @@ if (windows) {
   // leftover IS the pinned exe (success without removal); a mismatching
   // or unreadable locked leftover gets its own specific error at the end.
   let lockedStalePath = null;
+  // Whether the extracted exe currently on disk matches the pin. An
+  // extractor can succeed in OVERWRITING a locked stale leftover even
+  // though unlinking it failed (the record existed before the attempt,
+  // so the appears-during-attempt check never credits it) — the digest
+  // is the only reliable success signal there, checked per attempt and
+  // again after the loop before any locked-stale error is thrown.
+  const extractedMatchesPin = () => {
+    try {
+      return existsSync(extractedPath)
+        && statSync(extractedPath).size > 0
+        && sha256Bytes(readFileSync(extractedPath)) === exeSha256;
+    } catch {
+      return false;
+    }
+  };
   const removeStaleExtracted = () => {
     if (!existsSync(extractedPath)) return;
     try {
@@ -217,9 +268,24 @@ if (windows) {
     }
     if (!existedBeforeAttempt && existsSync(extractedPath)) {
       try { producedSize = statSync(extractedPath).size; } catch { producedSize = 0; }
+    } else if (existedBeforeAttempt && extractedMatchesPin()) {
+      // The attempt overwrote the (locked) stale leftover in place:
+      // credit it — the final digest matches the pin regardless of
+      // the file having existed before the attempt.
+      producedSize = statSync(extractedPath).size;
+      lockedStalePath = null;
     }
     if (producedSize > 0) { extracted = true; break; }
     failures.push(`${extractor.label}: ran but did not produce ${extractedPath}`);
+  }
+  // Final credit check: whatever the per-attempt records say, a final
+  // file whose digest matches the pin IS a successful extraction
+  // (e.g. the last extractor overwrote the locked stale leftover).
+  // Accept it regardless of `existedBeforeAttempt` instead of throwing
+  // the locked-stale error at a file that now matches the pin.
+  if (!extracted && extractedMatchesPin()) {
+    extracted = true;
+    lockedStalePath = null;
   }
   if (!extracted) {
     // Locked-stale is a DIFFERENT failure from extraction: no tool can

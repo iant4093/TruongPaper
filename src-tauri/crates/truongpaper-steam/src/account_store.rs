@@ -55,8 +55,15 @@ fn fields(b: &[u8]) -> Option<Vec<Field>> {
     while at < b.len() {
         let start = at;
         let tag = read_varint(b, &mut at)?;
+        // Protobuf field numbers fit in 29 bits and a tag varint in a
+        // u32: a larger tag is malformed, never a field to preserve or
+        // match. Fail closed (every caller already treats a parse
+        // failure as a present/malformed store).
+        if tag > u64::from(u32::MAX) {
+            return None;
+        }
         let (number, wire) = (tag >> 3, tag & 7);
-        if number == 0 {
+        if number == 0 || number > (1u64 << 29) - 1 {
             return None;
         }
         let body = match wire {
@@ -269,7 +276,7 @@ fn deflate(raw: &[u8]) -> std::io::Result<Vec<u8>> {
 /// `struct passwd` definitions (BSD/macOS and glibc differ past
 /// `pw_gid`); other Unix targets return `None` rather than guessing.
 #[cfg(unix)]
-#[cfg(any(target_os = "macos", target_os = "freebsd"))]
+#[cfg(target_os = "macos")]
 #[repr(C)]
 struct PasswdEntry {
     pw_name: *const std::ffi::c_char,
@@ -281,6 +288,33 @@ struct PasswdEntry {
     pw_gecos: *const std::ffi::c_char,
     pw_dir: *const std::ffi::c_char,
     pw_shell: *const std::ffi::c_char,
+    // macOS `struct passwd` carries a trailing `pw_expire` (time_t):
+    // the real struct is 72 B on 64-bit targets, so a 64 B buffer let
+    // `getpwuid_r` write past the entry. `_tail` pads every entry to
+    // a common 128 B so the callee's struct always fits with room.
+    pw_expire: i64,
+    _tail: [u64; 7],
+}
+
+#[cfg(unix)]
+#[cfg(target_os = "freebsd")]
+#[repr(C)]
+struct PasswdEntry {
+    pw_name: *const std::ffi::c_char,
+    pw_passwd: *const std::ffi::c_char,
+    pw_uid: u32,
+    pw_gid: u32,
+    pw_change: i64,
+    pw_class: *const std::ffi::c_char,
+    pw_gecos: *const std::ffi::c_char,
+    pw_dir: *const std::ffi::c_char,
+    pw_shell: *const std::ffi::c_char,
+    // FreeBSD additionally carries `pw_fields` (int) after
+    // `pw_expire`: 80 B with trailing padding on 64-bit targets.
+    pw_expire: i64,
+    pw_fields: i32,
+    _pad: u32,
+    _tail: [u64; 6],
 }
 
 #[cfg(unix)]
@@ -294,6 +328,7 @@ struct PasswdEntry {
     pw_gecos: *const std::ffi::c_char,
     pw_dir: *const std::ffi::c_char,
     pw_shell: *const std::ffi::c_char,
+    _tail: [u64; 10],
 }
 
 #[cfg(unix)]
@@ -312,24 +347,37 @@ fn euid_passwd_entry() -> Option<(u32, String, PathBuf)> {
         }
         unsafe {
             let uid = geteuid();
-            let mut entry = std::mem::zeroed::<PasswdEntry>();
-            let mut buf = vec![0u8; 4096];
-            let mut result: *mut PasswdEntry = std::ptr::null_mut();
-            let rc = getpwuid_r(
-                uid,
-                &mut entry,
-                buf.as_mut_ptr().cast::<std::ffi::c_char>(),
-                buf.len(),
-                &mut result,
-            );
-            if rc != 0
-                || result.is_null()
-                || entry.pw_uid != uid
-                || entry.pw_name.is_null()
-                || entry.pw_dir.is_null()
-            {
-                None
-            } else {
+            // `getpwuid_r` reports ERANGE (34 on macOS/Linux/FreeBSD)
+            // when the name/gecos/dir/shell strings do not fit the
+            // caller buffer: retry with a doubled buffer (to a 64 KiB
+            // cap) instead of giving up on entries with long fields.
+            // The entry is re-zeroed per attempt (`getpwuid_r` may
+            // have partially filled it), and the strings are copied
+            // out before the attempt's buffer drops.
+            let mut buflen = 4096usize;
+            loop {
+                let mut entry = std::mem::zeroed::<PasswdEntry>();
+                let mut buf = vec![0u8; buflen];
+                let mut result: *mut PasswdEntry = std::ptr::null_mut();
+                let rc = getpwuid_r(
+                    uid,
+                    &mut entry,
+                    buf.as_mut_ptr().cast::<std::ffi::c_char>(),
+                    buf.len(),
+                    &mut result,
+                );
+                if rc == 34 && buflen < 64 * 1024 {
+                    buflen *= 2;
+                    continue;
+                }
+                if rc != 0
+                    || result.is_null()
+                    || entry.pw_uid != uid
+                    || entry.pw_name.is_null()
+                    || entry.pw_dir.is_null()
+                {
+                    return None;
+                }
                 let name = std::ffi::CStr::from_ptr(entry.pw_name)
                     .to_string_lossy()
                     .into_owned();
@@ -337,10 +385,9 @@ fn euid_passwd_entry() -> Option<(u32, String, PathBuf)> {
                     .to_string_lossy()
                     .into_owned();
                 if dir.is_empty() {
-                    None
-                } else {
-                    Some((uid, name, PathBuf::from(dir)))
+                    return None;
                 }
+                return Some((uid, name, PathBuf::from(dir)));
             }
         }
     }
@@ -540,8 +587,49 @@ fn home_dir_candidates() -> Vec<PathBuf> {
 /// `%USERPROFILE%` overridden) while the known-folder registry value
 /// still points at the real per-user folder. `None` on any failure
 /// (callers keep the env-derived roots).
+/// Thread-local COM apartment for `SHGetKnownFolderPath`, initialized
+/// once per thread via `CoInitializeEx(APARTMENTTHREADED)` and balanced
+/// by `CoUninitialize` at thread exit — but only when THIS call
+/// performed the initialization (`S_OK`). `S_FALSE` (already initialized
+/// on this thread) and `RPC_E_CHANGED_MODE` (already initialized with a
+/// different model) are tolerated: the apartment exists either way for
+/// the known-folder call, and the initialization is someone else's to
+/// balance, so the guard stays disarmed for both.
+#[cfg(windows)]
+struct WindowsComInit(bool);
+
+#[cfg(windows)]
+impl Drop for WindowsComInit {
+    fn drop(&mut self) {
+        if self.0 {
+            // SAFETY: paired with the successful `CoInitializeEx` in
+            // the thread-local initializer below, on this thread.
+            unsafe {
+                windows::Win32::System::Com::CoUninitialize();
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+thread_local! {
+    static WINDOWS_COM_INIT: WindowsComInit = {
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+        // SAFETY: plain COM initialization on the current thread; the
+        // `S_OK` check records whether we own the initialization.
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        WindowsComInit(hr.0 == 0)
+    };
+}
+
+#[cfg(windows)]
+fn ensure_windows_com() {
+    let _ = WINDOWS_COM_INIT.try_with(|_| {});
+}
+
 #[cfg(windows)]
 fn windows_known_folder_local_app_data() -> Option<PathBuf> {
+    ensure_windows_com();
     use windows::Win32::System::Com::CoTaskMemFree;
     use windows::Win32::UI::Shell::{FOLDERID_LocalAppData, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
     let pwstr =
@@ -749,7 +837,17 @@ fn store_files_scan(root: &Path) -> (Vec<PathBuf>, bool) {
             }
             if is_dir && depth >= 6 {
                 // Depth cap: a store below here would be missed — incomplete scan.
-                complete = false;
+                // Exception: a directory whose canonical identity was
+                // already visited (scanned at a shallower depth — the
+                // queue is breadth-first, so the first visit is the
+                // shallowest) hides nothing new below this alias, so
+                // it must not force the scan incomplete.
+                let already_visited = path
+                    .canonicalize()
+                    .is_ok_and(|canon| visited_dirs.contains(&canon));
+                if !already_visited {
+                    complete = false;
+                }
             } else if is_dir {
                 if is_link {
                     match (path.canonicalize(), &canonical_root) {

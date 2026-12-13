@@ -64,12 +64,14 @@ export const rememberAlbumsFeaturedOnly = (value: boolean): void => {
  * localStorage mirror is only a fallback before the first such status.
  */
 export const persistedAlbumsFeaturedOnly = (status: unknown): boolean | null => {
-  if (!status || typeof status !== 'object') return null;
-  const s = status as { featuredOnlyPersisted?: unknown; featured_only_persisted?: unknown; albumsFeaturedOnly?: unknown };
-  if (typeof s.featuredOnlyPersisted === 'boolean') return s.featuredOnlyPersisted;
-  if (typeof s.featured_only_persisted === 'boolean') return s.featured_only_persisted;
-  if (typeof s.albumsFeaturedOnly === 'boolean') return s.albumsFeaturedOnly;
-  return null;
+  try {
+    if (!status || typeof status !== 'object') return null;
+    const s = status as { featuredOnlyPersisted?: unknown; featured_only_persisted?: unknown; albumsFeaturedOnly?: unknown };
+    if (typeof s.featuredOnlyPersisted === 'boolean') return s.featuredOnlyPersisted;
+    if (typeof s.featured_only_persisted === 'boolean') return s.featured_only_persisted;
+    if (typeof s.albumsFeaturedOnly === 'boolean') return s.albumsFeaturedOnly;
+    return null;
+  } catch { return null; }
 };
 export const storedAlbumsFeaturedOnly = (): boolean | null => {
   const persisted = persistedAlbumsFeaturedOnly(useAppStore.getState().photoStatus);
@@ -381,6 +383,80 @@ const drawnItemIdForMonitor = (state: ReturnType<typeof useAppStore.getState>, m
   } catch { return ownItemId(); }
 };
 
+/** Claim-time routing snapshot (PlaybackBar `NextSnapshot` parity): the
+ *  drawn entry this display routes to AT CLAIM TIME, its span flag, a
+ *  routing epoch (drawn entry id + its source key then), and the item
+ *  identity drawn then. Subscription/catch clearance compares against
+ *  THIS snapshot via `capturedDrawnItemId` — it never recomputes current
+ *  routing mid-flight, so a routing flip (span toggled, source changed,
+ *  pin landed) cannot falsely clear (or strand) the pending Next: only
+ *  the captured entry's own item moving counts. */
+interface DrawnRoutingSnapshot {
+  drawnMonitorId: string | null;
+  drawsSpan: boolean;
+  routingEpoch: string;
+  itemId: string | null;
+}
+const drawnRoutingSnapshotForMonitor = (state: ReturnType<typeof useAppStore.getState>, monitorId: string): DrawnRoutingSnapshot => {
+  try {
+    if (!Array.isArray(state.monitors)) return { drawnMonitorId: null, drawsSpan: false, routingEpoch: `${monitorId}:null`, itemId: null };
+    const monitor = state.monitors.find((m) => { try { return !!m && m.monitorId === monitorId; } catch { return false; } });
+    if (!monitor) return { drawnMonitorId: null, drawsSpan: false, routingEpoch: `${monitorId}:null`, itemId: null };
+    let drawn = monitor;
+    let drawsSpan = false;
+    if (state.settings?.multiMonitorMode === 'span') {
+      const spanSource = spanSourceMonitor(state.monitors, state.wallpapers, state.photoStatus, state.settings?.multiMonitorMode === 'span');
+      if (spanSource) {
+        if (spanSource.monitorId === monitor.monitorId) {
+          drawn = spanSource;
+          drawsSpan = true;
+        } else {
+          const ownItem = currentWallpaperForMonitor(monitor, state.wallpapers, state.photoStatus).wallpaper;
+          const pinnedNative = !!ownItem && (ownItem.type === 'video' || ownItem.type === 'web' || ownItem.type === 'application');
+          if (!pinnedNative && isSpanEligibleMonitor(spanSource, state.monitors, state.wallpapers, state.photoStatus)) {
+            drawn = spanSource;
+            drawsSpan = true;
+          }
+        }
+      }
+    }
+    const resolved = currentWallpaperForMonitor(drawn, state.wallpapers, state.photoStatus);
+    let photo = resolved.photo ?? null;
+    if (drawsSpan && !photo && !resolved.wallpaper) {
+      photo = routedSpanPhoto(drawn, state.monitors, state.wallpapers, state.photoStatus);
+    }
+    let drawnMonitorId: string | null = null;
+    let itemId: string | null = null;
+    try { drawnMonitorId = drawn.monitorId ?? null; } catch { drawnMonitorId = null; }
+    try { itemId = drawn.activeWallpaperId ?? photo?.id ?? null; } catch { itemId = photo?.id ?? null; }
+    let routingEpoch = `${drawnMonitorId ?? ''}:?`;
+    try { routingEpoch = `${drawnMonitorId ?? ''}:${JSON.stringify(drawn.activeSource ?? null)}`; } catch { /* keep the ? epoch */ }
+    return { drawnMonitorId, drawsSpan, routingEpoch, itemId };
+  } catch {
+    return { drawnMonitorId: monitorId, drawsSpan: false, routingEpoch: `${monitorId}:?`, itemId: drawnItemIdForMonitor(state, monitorId) };
+  }
+};
+
+/** Item identity of the CAPTURED drawn entry in a (possibly much later)
+ *  state: the captured entry's own reported identity (activeWallpaperId,
+ *  else its resolved/routed photo id under the CAPTURED drawsSpan flag)
+ *  — current routing is never recomputed (PlaybackBar parity). */
+const capturedDrawnItemId = (state: ReturnType<typeof useAppStore.getState>, snap: DrawnRoutingSnapshot): string | null => {
+  try {
+    if (!snap.drawnMonitorId || !Array.isArray(state.monitors)) return null;
+    const entry = state.monitors.find((m) => { try { return !!m && m.monitorId === snap.drawnMonitorId; } catch { return false; } });
+    if (!entry) return null;
+    try { if (entry.activeWallpaperId) return entry.activeWallpaperId; } catch { /* fall through to resolved */ }
+    const resolved = currentWallpaperForMonitor(entry, state.wallpapers, state.photoStatus);
+    if (resolved.photo) return resolved.photo.id;
+    if (snap.drawsSpan && !resolved.wallpaper) {
+      const routed = routedSpanPhoto(entry, state.monitors, state.wallpapers, state.photoStatus);
+      if (routed) return routed.id;
+    }
+    return null;
+  } catch { return null; }
+};
+
 /** One refreshLive attempt that reports whether its snapshot actually
  *  LANDED for the TARGET monitor (PlaybackBar `refreshLiveLanded`
  *  mirror): refreshLive resolves even when its snapshot was dropped as
@@ -456,7 +532,13 @@ export const PhotoSourceSettings: React.FC<{ onMore: () => void }> = ({ onMore }
   const mode = useAppStore((s) => s.photoStatus?.filterMode ?? 'all');
   const featuredOnly = useAppStore((s) => s.photoStatus?.featuredOnly ?? false);
   const persistedFeaturedOnly = useAppStore((s) => persistedAlbumsFeaturedOnly(s.photoStatus));
-  const albumCount = useAppStore((s) => s.savedAlbums.filter((a) => a.isEnabled).length);
+  const albumCount = useAppStore((s) => {
+    try {
+      const list: unknown = s.savedAlbums;
+      if (!Array.isArray(list)) return 0;
+      return list.filter((a) => { try { return !!(a as { isEnabled?: unknown } | null)?.isEnabled; } catch { return false; } }).length;
+    } catch { return 0; }
+  });
   const updateSettings = useAppStore((s) => s.updateSettings);
   const setPhotoFilter = useAppStore((s) => s.setPhotoFilter);
   // A featured/mode write from the Photos view (or this drawer) is in
@@ -667,6 +749,11 @@ interface ParkedPlaylistDraft {
    *  unmount park knows a save park went stale (no base advance since the
    *  park was written <=> writeTick >= the instance's last base tick). */
   writeTick?: number;
+  /** Playlist incarnation seq at park-write time (see
+   *  playlistIncarnationById): a park written for an incarnation that has
+   *  since been deleted (and possibly recreated under the same id) must
+   *  not reseed — its edits belong to the deleted incarnation. */
+  incarnationSeq?: number;
 }
 const parkedPlaylistDrafts = new Map<string, ParkedPlaylistDraft>();
 /** Park invalidation watcher: a playlist deleted from the Playlists tab
@@ -678,6 +765,24 @@ const parkedPlaylistDrafts = new Map<string, ParkedPlaylistDraft>();
  *  while unmounted. A non-array/unreadable list keeps the previous id
  *  set (no purge on an unprovable removal). */
 let parkWatcherPrevIds: Set<string> | null = null;
+/** Per-playlist incarnation seqs (id-presence continuity): the watcher
+ *  bumps an id's seq when it DISAPPEARS from the store list (tombstone)
+ *  and again when it (re)APPEARS, so a park stamped with an older seq
+ *  belongs to a deleted incarnation even if the park itself survived
+ *  the purge (e.g. written by a save landing after the deletion was
+ *  observed, or a delete+recreate the watcher saw as disappearance +
+ *  reappearance across two updates). Reseed checks compare the park's
+ *  stamp against the CURRENT seq for the id. */
+let playlistIncarnationSeq = 0;
+const playlistIncarnationById = new Map<string, number>();
+const currentPlaylistIncarnation = (playlistId: string): number => {
+  try { return playlistIncarnationById.get(playlistId) ?? 0; } catch { return 0; }
+};
+const parkIncarnationStale = (park: ParkedPlaylistDraft, playlistId: string): boolean => {
+  try {
+    return park.incarnationSeq !== undefined && park.incarnationSeq !== currentPlaylistIncarnation(playlistId);
+  } catch { return false; }
+};
 const playlistIdsInStore = (): Set<string> | null => {
   try {
     const list = useAppStore.getState().playlists;
@@ -695,6 +800,12 @@ const ensureParkInvalidationWatcher = (): void => {
   if (parkWatcherInstalled) return;
   parkWatcherInstalled = true;
   parkWatcherPrevIds = playlistIdsInStore();
+  // Seed incarnation seqs for ids already present at install.
+  try {
+    if (parkWatcherPrevIds) {
+      for (const id of parkWatcherPrevIds) playlistIncarnationById.set(id, ++playlistIncarnationSeq);
+    }
+  } catch { /* incarnation seeding best-effort */ }
   try {
     useAppStore.subscribe(() => {
       try {
@@ -704,7 +815,18 @@ const ensureParkInvalidationWatcher = (): void => {
         parkWatcherPrevIds = currentIds;
         if (!prevIds) return;
         for (const id of prevIds) {
-          if (!currentIds.has(id) && parkedPlaylistDrafts.has(id)) parkedPlaylistDrafts.delete(id);
+          if (!currentIds.has(id)) {
+            // Disappearance: tombstone-bump the incarnation (a later
+            // recreate gets a fresh seq, so any park stamped before the
+            // deletion reads stale at reseed) and purge its park.
+            try { playlistIncarnationById.set(id, ++playlistIncarnationSeq); } catch { /* best-effort */ }
+            if (parkedPlaylistDrafts.has(id)) parkedPlaylistDrafts.delete(id);
+          }
+        }
+        for (const id of currentIds) {
+          if (!prevIds.has(id)) {
+            try { playlistIncarnationById.set(id, ++playlistIncarnationSeq); } catch { /* best-effort */ }
+          }
         }
       } catch { /* watcher must never break the store dispatch */ }
     });
@@ -771,15 +893,33 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
   const savePlaylist = useAppStore((s) => s.savePlaylist);
   const deletePlaylist = useAppStore((s) => s.deletePlaylist);
   const playbackNext = useAppStore((s) => s.playbackNext);
-  const monitorId = useAppStore((s) => (s.monitors.find((m) => m.monitorId === s.selectedMonitorId) ?? s.monitors[0])?.monitorId);
+  const monitorId = useAppStore((s) => {
+    try {
+      const list = Array.isArray(s.monitors) ? s.monitors : [];
+      const m = list.find((x) => { try { return !!x && x.monitorId === s.selectedMonitorId; } catch { return false; } }) ?? list[0];
+      try { return m?.monitorId; } catch { return undefined; }
+    } catch { return undefined; }
+  });
   // Reactive load gate for disabling Save/Delete (the live
   // playlistsLoadGateOk check): while the gate fails the buttons are
   // disabled instead of enabled-but-silent, and a refused activation
   // toasts the reason instead of returning silently.
   const playlistsReadyGate = useAppStore((s) => !!s.loaded && !!s.playlistsLoaded && !s.loadFailed);
   const playingHere = useAppStore((s) => {
-    const m = s.monitors.find((x) => x.monitorId === s.selectedMonitorId) ?? s.monitors[0];
-    return m?.activeSource.kind === 'playlist' && m.activeSource.playlistId === playlist.playlistId;
+    try {
+      const list = Array.isArray(s.monitors) ? s.monitors : [];
+      const m = list.find((x) => { try { return !!x && x.monitorId === s.selectedMonitorId; } catch { return false; } }) ?? list[0];
+      let kind: unknown;
+      let pid: unknown;
+      try {
+        const src = m?.activeSource;
+        kind = src?.kind;
+        pid = src && src.kind === 'playlist' ? src.playlistId : undefined;
+      } catch { return false; }
+      let wantId: unknown;
+      try { wantId = playlist.playlistId; } catch { return false; }
+      return kind === 'playlist' && pid === wantId;
+    } catch { return false; }
   });
   // Parked-draft seed (see parkedPlaylistDrafts above), consumed ONCE at
   // mount: the park is deleted whatever the outcome, so a lingering park
@@ -793,6 +933,12 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
   const parkedAtMount = parkedPlaylistDrafts.get(playlist.playlistId) ?? null;
   const parkSeed: { draft: Playlist; baseJson: string; stash: PlaylistModeStash | null; baseTick?: number; writeTick?: number; isSavePark?: boolean } | null = (() => {
     if (!parkedAtMount || parkedAtMount.draft.playlistId !== playlist.playlistId) return null;
+    // Incarnation continuity: a park from a deleted incarnation (the
+    // playlist was deleted — e.g. from the Playlists tab — and recreated
+    // under the same id while this panel was away) must not reseed its
+    // edits onto the new incarnation, even if the away-purge watcher
+    // missed the disappearance (park written after it was observed).
+    if (parkIncarnationStale(parkedAtMount, playlist.playlistId)) return null;
     if (!parkIsDirty(parkedAtMount)) return null;
     return { draft: parkedAtMount.draft, baseJson: parkedAtMount.baseJson, stash: parkedAtMount.stash ?? null, baseTick: parkedAtMount.baseTick, writeTick: parkedAtMount.writeTick, isSavePark: parkedAtMount.isSavePark };
   })();
@@ -840,7 +986,7 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
   // subscription only ever checked the current claim — the first
   // monitor's registry entry leaked forever (its Next disabled for the
   // session). Release always goes by the CAPTURED monitor + token.
-  type NextClaim = { monitorId: string; token: number; itemId: string | null; timer: ReturnType<typeof setTimeout> | null; attempt: number };
+  type NextClaim = { monitorId: string; token: number; itemId: string | null; timer: ReturnType<typeof setTimeout> | null; attempt: number; drawnMonitorId: string | null; drawsSpan: boolean; routingEpoch: string };
   const nextClaimsRef = useRef(new Map<string, NextClaim>());
   const nextClaimRef = useRef<NextClaim | null>(null);
   const nextAttemptRef = useRef(0);
@@ -886,7 +1032,9 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
       // disconnect releases the claim immediately instead of skipping this
       // claim forever and leaking it until the failsafe.
       if (!m) { releaseNextClaim(claim.token, claim.monitorId); continue; }
-      const itemId = drawnItemIdForMonitor(state, claim.monitorId);
+      // Captured-routing identity only: recomputing drawn routing here
+      // could switch entries mid-flight and falsely clear the claim.
+      const itemId = capturedDrawnItemId(state, claim);
       if (itemId !== claim.itemId) releaseNextClaim(claim.token, claim.monitorId);
     }
   }), []);
@@ -899,7 +1047,14 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
   // flight.
   const playlistsBusy = usePlaylistsBusy();
   const sharedBusy = playlistsBusy.savingDraft || playlistsBusy.importingPlaylists || playlistsBusy.deletingPlaylist;
-  const panelDisabled = saving || deleting || sharedBusy;
+  // The playlists load gate also drives panelDisabled (not only the
+  // Save/Delete disabled attributes): a gate flip disabling Save/Delete
+  // drops their focus to <body>, and the focus-recovery effects below
+  // key on panelDisabled transitions — without the gate in it, the
+  // re-enable flip never fired and focus stayed stranded on <body>.
+  // Blur handlers reading panelDisabledRef likewise keep the had-focus
+  // records across a gate disable.
+  const panelDisabled = saving || deleting || sharedBusy || !playlistsReadyGate;
   const panelDisabledRef = useRef(panelDisabled);
   panelDisabledRef.current = panelDisabled;
   // Focus recovery for controls that disabling drops to <body> (Save, Next,
@@ -1101,6 +1256,7 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
         baseJson,
         baseTick: preferSaveParkBase ? existingPark.baseTick : baseSeqRef.current,
         writeTick: nextPlaylistParkTick(),
+        incarnationSeq: currentPlaylistIncarnation(current.playlistId),
         stash: stash && stash.playlistId === current.playlistId ? clonePlaylistStash(stash) : null,
       });
     }
@@ -1183,7 +1339,13 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
     // instead of resetting to its stored copy and ignoring the park
     // (which the old draft's unmount park would then overwrite).
     if (!samePlaylist && prevPlaylist.playlistId !== playlist.playlistId) {
-      const incomingPark = parkedPlaylistDrafts.get(playlist.playlistId) ?? null;
+      const incomingParkRaw = parkedPlaylistDrafts.get(playlist.playlistId) ?? null;
+      // Stale-incarnation parks (deleted+recreated while away) are
+      // discarded, never reseeded onto the new incarnation.
+      if (incomingParkRaw && parkIncarnationStale(incomingParkRaw, playlist.playlistId)) {
+        parkedPlaylistDrafts.delete(playlist.playlistId);
+      }
+      const incomingPark = incomingParkRaw && !parkIncarnationStale(incomingParkRaw, playlist.playlistId) ? incomingParkRaw : null;
       if (incomingPark && incomingPark.draft.playlistId === playlist.playlistId
         && parkIsDirty(incomingPark)) {
         if (dirtyVsPrev && dirtyVsIncoming) {
@@ -1334,6 +1496,7 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
           isSavePark: true,
           baseTick: baseSeqRef.current,
           writeTick: nextPlaylistParkTick(),
+          incarnationSeq: currentPlaylistIncarnation(savingFor),
           stash: stashForSaving,
         });
       }
@@ -1553,14 +1716,25 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
             if (claim === null) return;
             nextPendingRef.current = true;
             const stateAtClaim = useAppStore.getState();
-            const claimMonitor = stateAtClaim.monitors.find((x) => x.monitorId === monitorId);
+            const claimMonitor = Array.isArray(stateAtClaim.monitors)
+              ? stateAtClaim.monitors.find((x) => { try { return !!x && x.monitorId === monitorId; } catch { return false; } })
+              : undefined;
             const attempt = ++nextAttemptRef.current;
+            // Routing snapshot at CLAIM time (drawn id + span flag +
+            // routing epoch): clearance below compares only against the
+            // captured drawn entry, never recomputes routing mid-flight.
+            const routingSnap: DrawnRoutingSnapshot = claimMonitor
+              ? drawnRoutingSnapshotForMonitor(stateAtClaim, monitorId)
+              : { drawnMonitorId: null, drawsSpan: false, routingEpoch: `${monitorId}:null`, itemId: null };
             const claimInfo: NextClaim = {
               monitorId,
               token: claim,
-              itemId: claimMonitor ? drawnItemIdForMonitor(stateAtClaim, monitorId) : null,
+              itemId: routingSnap.itemId,
               timer: null,
               attempt,
+              drawnMonitorId: routingSnap.drawnMonitorId,
+              drawsSpan: routingSnap.drawsSpan,
+              routingEpoch: routingSnap.routingEpoch,
             };
             // Keyed by monitor: a claim for another monitor started
             // after a switch must not overwrite/orphan this one.
@@ -1606,7 +1780,10 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
                     if (!freshMonitor) {
                       freshMonitorMissing = true;
                     } else {
-                      freshItem = drawnItemIdForMonitor(fresh, capturedMonitorId);
+                      // Captured-routing identity only (see the
+                      // subscription clearance): recomputing drawn
+                      // routing here could switch entries mid-flight.
+                      freshItem = capturedDrawnItemId(fresh, claimInfo);
                     }
                   } catch { freshMonitorMissing = false; }
                   if (freshMonitorMissing) {

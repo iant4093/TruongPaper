@@ -61,6 +61,11 @@ struct PlayState {
     /// verbatim instead of recomputing `frozen_seconds * fps` in f32,
     /// whose roundtrip through seconds drifts for large frames.
     frozen_frame: Option<i64>,
+    /// True while `frozen_frame` is the exact frame recorded by the
+    /// last `set_frame`/`pause` and no PLAYING sample has consumed
+    /// or advanced past it: `pause()` then preserves it verbatim
+    /// instead of recomputing from the f32 offset seconds.
+    frozen_frame_held_exact: bool,
     /// Accumulated effective seconds while playing.
     offset: f32,
     /// Last `seconds` argument seen (NaN before the first sample).
@@ -167,6 +172,14 @@ fn bool_option(v: Option<&Value>, key: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Most keys retained per channel at parse: a crafted animation with
+/// millions of key entries otherwise materialised unbounded key
+/// vecs (and paid a linear segment scan per sample). Excess valid
+/// keys are truncated in authored order at the cap, consistent with
+/// the scene-wide frame budgets elsewhere (cf. the 2M total-frame cap
+/// in the puppet parser).
+pub const MAX_TIMELINE_KEYS_PER_CHANNEL: usize = 1_000_000;
+
 impl Timeline {
     /// Parses the `animation` object of a bound property; `None` when it has no usable keys.
     pub fn parse(anim: &Value) -> Option<Self> {
@@ -198,6 +211,7 @@ impl Timeline {
                             && k.back_x.is_finite()
                             && k.back_y.is_finite()
                     })
+                    .take(MAX_TIMELINE_KEYS_PER_CHANNEL)
                     .collect()
             });
             match keys {
@@ -328,6 +342,7 @@ impl Timeline {
                 } else {
                     None
                 },
+                frozen_frame_held_exact: start_paused && length.is_finite() && length > 0.0,
                 offset: 0.0,
                 last: f32::NAN,
                 last_wall_frame: f32::NAN,
@@ -345,6 +360,14 @@ impl Timeline {
     /// are expected to sample regularly (as `step_animations` does each frame).
     pub fn play(&self) {
         let mut s = self.play_state.get();
+        // Already playing (and not a start-paused timeline): a no-op.
+        // Flipping `stateful` here made the first sample baseline at
+        // the frozen frame (0) instead of the absolute scene seconds
+        // the legacy non-stateful mapping uses — `play()` on a
+        // never-sampled playing timeline jumped playback to frame 0.
+        if s.playing && !self.start_paused {
+            return;
+        }
         s.stateful = true;
         s.playing = true;
         self.play_state.set(s);
@@ -385,7 +408,31 @@ impl Timeline {
             // sample roundtrips through f32 and drifts off large
             // integral frames.
             let preserved_frame = s.frozen_frame;
-            let (frozen_secs, frozen_frame) = if s.last_wall_frame.is_finite() {
+            let (frozen_secs, frozen_frame) = if s.frozen_frame_held_exact {
+                // The last setter was `set_frame` (or a pause) and no
+                // playing sample consumed it since: preserve the exact
+                // stored frame instead of recomputing it from the f32
+                // offset/wall seconds, whose roundtrip drifts off
+                // large integral frames.
+                match preserved_frame {
+                    Some(fi) => (
+                        ((fi as f64 / fps64)
+                            .clamp(0.0, len64 / fps64)
+                            .clamp(0.0, f32::MAX as f64)) as f32,
+                        Some(fi),
+                    ),
+                    None if s.last_wall_frame.is_finite() => {
+                        let frame64 = (s.last_wall_frame as f64).clamp(0.0, len64);
+                        (
+                            ((frame64 / fps64)
+                                .clamp(0.0, len64 / fps64)
+                                .clamp(0.0, f32::MAX as f64)) as f32,
+                            exact_frame_index(frame64, len64),
+                        )
+                    }
+                    None => (s.frozen.unwrap_or(0.0), None),
+                }
+            } else if s.last_wall_frame.is_finite() {
                 let frame64 = (s.last_wall_frame as f64).clamp(0.0, len64);
                 (
                     ((frame64 / fps64)
@@ -419,14 +466,22 @@ impl Timeline {
             };
             s.frozen = Some(frozen_secs);
             s.frozen_frame = frozen_frame;
+            s.frozen_frame_held_exact = s.frozen_frame.is_some();
             s.offset = s.frozen.unwrap_or(0.0);
         } else {
             s.frozen = Some(s.offset);
-            s.frozen_frame = if self.fps.is_finite() && self.fps > 0.0 {
+            s.frozen_frame = if s.frozen_frame_held_exact {
+                // Pausing from playing-without-a-sample after
+                // `set_frame`: the stored exact frame is authoritative;
+                // recomputing `offset * fps` from the f32 seconds
+                // discards it (drift / `None` for large frames).
+                s.frozen_frame
+            } else if self.fps.is_finite() && self.fps > 0.0 {
                 exact_frame_index(s.offset as f64 * self.fps as f64, f64::INFINITY)
             } else {
                 None
             };
+            s.frozen_frame_held_exact = s.frozen_frame.is_some();
         }
         self.play_state.set(s);
     }
@@ -499,6 +554,9 @@ impl Timeline {
             };
         s.frozen = frozen_secs;
         s.frozen_frame = frozen_frame;
+        // This setter's exact frame stays authoritative until a
+        // playing sample consumes it (see `pause`).
+        s.frozen_frame_held_exact = frozen_frame.is_some();
         s.offset = s.frozen.unwrap_or(0.0);
         // Invalidate any stale wall-clock frame from an earlier TimeOfDay
         // sample: a `pause()` after `set_frame` + `play()` with no sample in
@@ -553,6 +611,8 @@ impl Timeline {
                 s.offset = (s.offset as f64 + (seconds - s.last).max(0.0) as f64)
                     .clamp(0.0, f32::MAX as f64) as f32;
                 s.frozen = Some(s.offset);
+                // Playback advanced past the held frame: it is stale.
+                s.frozen_frame_held_exact = false;
             }
         }
         // First sample after play/pause/set_frame with no prior sample
@@ -642,6 +702,7 @@ impl Timeline {
                 let mut s = s;
                 s.last_wall_frame = frame;
                 s.frozen_frame = exact_frame_index(frame64, len as f64);
+                s.frozen_frame_held_exact = false;
                 if self.fps.is_finite() && self.fps > 0.0 {
                     s.frozen = Some((frame64 / self.fps as f64).clamp(0.0, f32::MAX as f64) as f32);
                 }
@@ -711,12 +772,16 @@ impl Timeline {
                 // `pause()`/`set_frame`, so large integral frames keep
                 // their exact index instead of the seconds roundtrip.
                 if state.playing {
-                    if let Some(fi) = exact_frame_index(f, f64::INFINITY) {
-                        let mut s = self.play_state.get();
-                        if s.playing {
+                    // A playing sample consumed the held frame: clear
+                    // the exact-held flag (refreshing the stored index
+                    // from the frame actually shown when integral).
+                    let mut s = self.play_state.get();
+                    if s.playing {
+                        s.frozen_frame_held_exact = false;
+                        if let Some(fi) = exact_frame_index(f, f64::INFINITY) {
                             s.frozen_frame = Some(fi);
-                            self.play_state.set(s);
                         }
+                        self.play_state.set(s);
                     }
                 }
                 result
@@ -907,17 +972,6 @@ fn sample_channel(
     }
     let frame = frame as f64;
     let len = length as f64;
-    // Exact duplicate frame: the LAST key at this frame wins (just past it
-    // interpolation already starts from the last duplicate, so returning
-    // the first duplicate here made the last key's value unreachable at
-    // its own frame).
-    if frame == first.frame as f64 {
-        if let Some(last_dup) = keys.iter().rev().find(|k| k.frame as f64 == frame) {
-            if !std::ptr::eq(last_dup, &keys[0]) {
-                return clamp_f32(effective_value(last_dup, base as f64, timeline_relative));
-            }
-        }
-    }
     if frame < first.frame as f64 {
         if wrap_loop && first.frame > 0.0 && len > 0.0 {
             let mut a = *keys.last().unwrap();
@@ -931,21 +985,29 @@ fn sample_channel(
         }
         return clamp_f32(effective_value(&first, base as f64, timeline_relative));
     }
-    for (idx, pair) in keys.windows(2).enumerate() {
-        let (a, b) = (&pair[0], &pair[1]);
-        if frame < b.frame as f64 {
-            return sample_segment(a, b, frame, base as f64, timeline_relative);
+    // Binary-search segment lookup (keys are sorted by frame at
+    // parse): `ub` is the first key past `frame`. An exact hit lands
+    // on the LAST duplicate at that frame (`keys[ub - 1]`), matching
+    // the old linear walk's last-duplicate-wins rule; otherwise the
+    // segment is `(ub - 1, ub)`. A NaN frame partitions to 0 and
+    // falls through to the wrap/last handling below, as before.
+    let ub = keys.partition_point(|k| (k.frame as f64) <= frame);
+    if ub > 0 {
+        if frame == keys[ub - 1].frame as f64 {
+            return clamp_f32(effective_value(
+                &keys[ub - 1],
+                base as f64,
+                timeline_relative,
+            ));
         }
-        if frame == b.frame as f64 {
-            // Exact frame: when a later key duplicates this frame, keep
-            // walking — the last duplicate wins at its own frame (the
-            // zero-span segment into it, or the segment starting at it,
-            // yields its value). Otherwise this segment ends the walk.
-            let later_dup = keys.get(idx + 2).is_some_and(|k| k.frame as f64 == frame);
-            if later_dup {
-                continue;
-            }
-            return sample_segment(a, b, frame, base as f64, timeline_relative);
+        if ub < keys.len() {
+            return sample_segment(
+                &keys[ub - 1],
+                &keys[ub],
+                frame,
+                base as f64,
+                timeline_relative,
+            );
         }
     }
     let last = keys[keys.len() - 1];
@@ -1275,5 +1337,27 @@ mod tests {
         t.play();
         t.pause();
         assert_eq!(t.frame_at_wall(0.0, Some(43_200.0)), 0.0);
+    }
+
+    #[test]
+    fn round41_play_noop_and_pause_preserves_set_frame() {
+        // play() on an already-playing, never-sampled timeline must
+        // not flip it stateful: the first sample still maps absolute
+        // scene seconds (frame 300 at 10s × 30fps in a 450-frame loop).
+        let t = tl(ZOOM);
+        t.play();
+        assert_eq!(t.frame_at(10.0), 300.0);
+        // set_frame at a large integral frame, then play+pause with NO
+        // sample in between: pause preserves the exact stored frame
+        // instead of recomputing it from the f32 seconds roundtrip
+        // (16777216/30 in f32 × 30 drifts off the integer).
+        let big = tl(
+            r#"{ "c0": [ { "frame": 0, "value": 0 }, { "frame": 20000000, "value": 1 } ],
+            "options": { "fps": 30, "length": 20000000, "mode": "single" } }"#,
+        );
+        big.set_frame(16_777_217.0);
+        big.play();
+        big.pause();
+        assert_eq!(big.frame_at(0.0), 16_777_216.0);
     }
 }

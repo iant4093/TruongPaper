@@ -2203,10 +2203,16 @@ impl SceneGraph {
             attachment_rigs: Vec::new(),
             last_animation_seconds: 0.0,
         };
+        // Unwrap sole-`value`/binding wrappers before the null test: a
+        // wrapped null (`{"value": null}`, `{"user": …, "value": null}`)
+        // is still an ABSENT orthogonal projection (perspective), not
+        // an explicit ortho spec — the raw null test read the wrapper
+        // object as a present projection and selected ortho.
         let perspective = raw.is_some()
             && graph
                 .general_raw
                 .get("orthogonalprojection")
+                .map(crate::scene_assets::unwrap_value)
                 .is_none_or(Value::is_null);
         graph.resolve_general(perspective);
         graph.build_nodes(vfs);
@@ -2239,22 +2245,37 @@ impl SceneGraph {
     /// `auto` projection; the scene is the image's extent, scaled to the screen like any scene
     /// (843532366 is a 480x300 image centered at 240,150).
     fn fit_gif_scene(&mut self) {
-        let extent = self.layers.iter().fold(Vec2::ZERO, |acc, l| {
-            // Include the alignment anchor: the quad centre is
-            // `origin + alignment_offset(alignment, scaled size)`, not
-            // the origin itself — a top-left-aligned GIF image at
-            // (0, height) spans to (width, height), which the centred
-            // assumption under-measured by half the size.
-            let scaled = l.transform.size * l.transform.scale.truncate();
-            let half = scaled.abs() * 0.5;
-            let anchor = alignment_offset(&l.transform.alignment, scaled);
-            acc.max(l.transform.origin.truncate() + anchor + half)
-        });
-        if extent.x >= 1.0 && extent.y >= 1.0 {
+        // Transform every layer quad's corners by its WORLD matrix
+        // (own rotation/scale/alignment plus the ancestor chain):
+        // the axis-aligned origin+anchor+half extent under-measured
+        // rotated or parent-transformed GIF images (a 45°-rotated
+        // square's extent is √2× its side, not its side). Corner
+        // math in f64 so huge-but-finite transforms cannot overflow
+        // the extent to infinity mid-fold.
+        self.recompute_world();
+        let (mut extent_x, mut extent_y) = (0.0f64, 0.0f64);
+        for l in &self.layers {
+            let m = l.world_matrix.to_cols_array();
+            let (hw, hh) = (
+                l.transform.size.x as f64 * 0.5,
+                l.transform.size.y as f64 * 0.5,
+            );
+            for (cx, cy) in [(-hw, -hh), (hw, -hh), (-hw, hh), (hw, hh)] {
+                let x = m[0] as f64 * cx + m[4] as f64 * cy + m[12] as f64;
+                let y = m[1] as f64 * cx + m[5] as f64 * cy + m[13] as f64;
+                if x.is_finite() {
+                    extent_x = extent_x.max(x);
+                }
+                if y.is_finite() {
+                    extent_y = extent_y.max(y);
+                }
+            }
+        }
+        if extent_x >= 1.0 && extent_y >= 1.0 {
             let p = &mut self.scene.general.orthogonalprojection;
             p.auto = false;
-            p.width = extent.x;
-            p.height = extent.y;
+            p.width = extent_x.clamp(0.0, f32::MAX as f64) as f32;
+            p.height = extent_y.clamp(0.0, f32::MAX as f64) as f32;
             self.resolve_general(false);
             self.recompute_world();
         }
@@ -2990,7 +3011,11 @@ impl SceneGraph {
             _ => None,
         };
 
-        if model.solidlayer == Some(true) || is_solid_model || norm.ends_with(SOLID_MODEL_PATH) {
+        if model.solidlayer == Some(true)
+            || is_solid_model
+            || norm.ends_with(SOLID_MODEL_PATH)
+            || norm.ends_with(SOLID_DEPTHTEST_MODEL_PATH)
+        {
             return Ok((
                 SceneLayerKind::Solid { color: Vec3::ONE },
                 model_size.unwrap_or(self.scene_size),

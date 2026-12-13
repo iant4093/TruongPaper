@@ -405,12 +405,13 @@ fn parse_mdla(
     // range lookup for a later start could ever reuse it.
     let mut exact_resyncs: std::collections::BTreeMap<usize, usize> =
         std::collections::BTreeMap::new();
-    // Certified non-exact resync results (anchored-best successors)
-    // as ranges, mirroring the exact map: a scan from `from`
-    // resolving to `q` certifies that any start in `[from, q]`
-    // resolves to the same successor. Window-anchored results
-    // (fallback / non-anchored-before) certify no range and are not
-    // inserted here (see `range_certified` in the scan).
+    // Certified non-exact resync results as ranges, mirroring the
+    // exact map: a scan from `from` resolving to `q` certifies that
+    // any start in `[from, q]` resolves to the same successor. Every
+    // non-exact source inserts here (anchored-best, fallback and
+    // non-anchored-before alike — see the insertion below); without
+    // the fallback/non-anchored ranges each following clip paid a
+    // full candidate regeneration + fallback re-walk.
     let mut nonexact_resyncs: std::collections::BTreeMap<usize, usize> =
         std::collections::BTreeMap::new();
     // Certified no-anchor ranges `[start, end)` (merged, in order): a
@@ -536,7 +537,7 @@ fn parse_mdla(
                             what: "next animation header (resync scoring budget)",
                         });
                     }
-                    let (found, exact, certified_end, range_certified) =
+                    let (found, exact, certified_end, _range_certified) =
                         find_next_header_inner_skip_memo(
                             bytes,
                             tracks_end,
@@ -559,15 +560,19 @@ fn parse_mdla(
                         if let Some(p) = found {
                             exact_resyncs.insert(tracks_end, p);
                         }
-                    } else if range_certified {
-                        // Only anchored-best non-exact results certify
-                        // `[from, found]` reuse (subset-stable scores,
-                        // no earlier non-anchored header); fallback and
-                        // non-anchored-before results are window-anchored
-                        // and are memoized only by exact start above.
-                        if let Some(p) = found {
-                            nonexact_resyncs.insert(tracks_end, p);
-                        }
+                    } else if let Some(p) = found {
+                        // Record the searched-range certification for
+                        // EVERY non-exact source (anchored-best,
+                        // fallback, non-anchored-before), independent
+                        // of the anchor path: a later resync starting
+                        // inside `[tracks_end, p]` reuses this successor
+                        // instead of regenerating the whole candidate
+                        // set and re-walking the fallback window per
+                        // clip (the quadratic regeneration the cached
+                        // scores alone did not prevent). The scan's own
+                        // `range_certified` flag still describes only
+                        // the anchored subset-stability claim.
+                        nonexact_resyncs.insert(tracks_end, p);
                     }
                     found
                 };
@@ -1296,18 +1301,17 @@ fn exact_header_with_score_memo(
     memo: &mut ResyncMemo,
 ) -> bool {
     exact_header_with_score_inner(bytes, pos, scored, |nb| {
-        let s = memo.score(bytes, nb, true);
-        // `None` from an uncached candidate means "not a header" — but
-        // `None` because the resync budget is exhausted means "unknown":
-        // treating unknown as no-veto certified shifted (±1/±2) phantom
-        // headers as exact. Budget-unknown neighbours veto (fail), so
-        // the caller resyncs/fails instead of certifying. Cached genuine
-        // verdicts return before the budget check in `score`, so they
-        // are unaffected.
-        if s.is_none() && memo.over_budget {
-            Some(i32::MAX)
-        } else {
-            s
+        // A genuine cached `None` ("scored, not a header") must NOT
+        // veto: `score_verdict`'s outer `None` is reserved for
+        // budget-unknown neighbours (never scored), which DO veto —
+        // treating unknown as no-veto certified shifted (±1/±2)
+        // phantom headers as exact. The old flat check vetoed on
+        // `s.is_none() && over_budget`, which also fired for cached
+        // genuine verdicts once the budget later tripped, vetoing
+        // genuine headers whose neighbours were already scored.
+        match memo.score_verdict(bytes, nb, true) {
+            Some(s) => s,
+            None => Some(i32::MAX),
         }
     })
 }
@@ -1581,9 +1585,21 @@ struct ResyncMemo {
 }
 
 impl ResyncMemo {
-    fn score(&mut self, bytes: &[u8], pos: usize, require_anchor: bool) -> Option<i32> {
+    /// Verdict for `pos`, distinguishing a CACHED genuine `None`
+    /// ("scored, not a header" — the cache entry itself is the
+    /// sentinel) from an over-budget `None` ("unknown, never
+    /// scored"): outer `None` means unknown. Callers that must not
+    /// treat unknown as a genuine no-header verdict (the exact-header
+    /// neighbour veto) use this form; the flat [`Self::score`] keeps
+    /// the old ambiguous reading for best-score tracking.
+    fn score_verdict(
+        &mut self,
+        bytes: &[u8],
+        pos: usize,
+        require_anchor: bool,
+    ) -> Option<Option<i32>> {
         if let Some(s) = self.scores.get(&(pos, require_anchor)) {
-            return *s;
+            return Some(*s);
         }
         if self.over_budget {
             return None;
@@ -1601,7 +1617,24 @@ impl ResyncMemo {
         if self.work % 4096 == 0 && self.work > MAX_RESCAN_SCORE_WORK {
             self.over_budget = true;
         }
-        s
+        Some(s)
+    }
+
+    fn score(&mut self, bytes: &[u8], pos: usize, require_anchor: bool) -> Option<i32> {
+        self.score_verdict(bytes, pos, require_anchor).flatten()
+    }
+
+    /// Charges one generated candidate to the resync work budget:
+    /// candidate GENERATION (the anchored scan's per-anchor run
+    /// walkback regenerating positions clip after clip) was
+    /// previously free — only distinct scored positions counted —
+    /// so repeated resyncs over cached scores regenerated the same
+    /// candidates quadratically without ever tripping the budget.
+    fn charge_generated_candidate(&mut self) {
+        self.work = self.work.saturating_add(1);
+        if self.work % 4096 == 0 && self.work > MAX_RESCAN_SCORE_WORK {
+            self.over_budget = true;
+        }
     }
 }
 
@@ -1713,11 +1746,9 @@ fn find_next_header_inner_skip_memo(
     // fallback scan below still runs when nothing anchored scores).
     const MAX_CANDIDATES: usize = 1 << 18;
     let mut candidates: Vec<usize> = Vec::new();
-    let push_candidate = |candidates: &mut Vec<usize>, p: usize| {
-        if candidates.len() < MAX_CANDIDATES {
-            candidates.push(p);
-        }
-    };
+    // Candidates are pushed inline at the generation sites below,
+    // each charging `memo.charge_generated_candidate()` — generation
+    // is per-clip work even when every score is already cached.
     let anchor_end = end.min(bytes.len().saturating_sub(1));
     let mut nul_searched_to = 0usize;
     let mut last_nul: Option<usize> = None;
@@ -1859,7 +1890,10 @@ fn find_next_header_inner_skip_memo(
             if name_start >= back {
                 let p = name_start - back;
                 if p >= from && p < end {
-                    push_candidate(&mut candidates, p);
+                    if candidates.len() < MAX_CANDIDATES {
+                        candidates.push(p);
+                    }
+                    memo.charge_generated_candidate();
                 }
             }
         }
@@ -1903,7 +1937,10 @@ fn find_next_header_inner_skip_memo(
                 if ns >= back {
                     let p = ns - back;
                     if p >= from && p < end {
-                        push_candidate(&mut candidates, p);
+                        if candidates.len() < MAX_CANDIDATES {
+                            candidates.push(p);
+                        }
+                        memo.charge_generated_candidate();
                     }
                 }
             }
@@ -3371,6 +3408,32 @@ mod resync_tests {
             exact_header_with_score_memo(&bytes, at, scored, &mut memo),
             "in-budget neighbours must not veto the verbatim header"
         );
+    }
+
+    #[test]
+    fn round41_cached_genuine_none_neighbour_does_not_veto() {
+        // A neighbour scored BEFORE the budget tripped and cached as a
+        // genuine `None` ("not a header") must not turn into an
+        // over-budget veto later: only never-scored neighbours veto.
+        let mut bytes = vec![0xffu8; 9];
+        let at = bytes.len();
+        bytes.extend(header_custom(7, [0, 0, 0, 0], b"wave"));
+        let scored = header_score(&bytes, at, true);
+        assert!(scored.is_some());
+        let mut memo = ResyncMemo::default();
+        for delta in [-2i64, -1, 1, 2] {
+            let nb = at.checked_add_signed(delta as isize).unwrap();
+            memo.scores.insert((nb, true), None);
+        }
+        memo.over_budget = true;
+        assert!(
+            exact_header_with_score_memo(&bytes, at, scored, &mut memo),
+            "cached genuine None neighbours must not veto"
+        );
+        // Generation work charges the resync budget per candidate.
+        let mut memo = ResyncMemo::default();
+        memo.charge_generated_candidate();
+        assert_eq!(memo.work, 1);
     }
 }
 

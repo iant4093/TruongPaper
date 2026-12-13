@@ -23,6 +23,13 @@ static LAST_BLUR_HIDE: parking_lot::Mutex<Option<std::time::Instant>> =
 static LAST_SHOW: parking_lot::Mutex<Option<(std::time::Instant, u32)>> =
     parking_lot::Mutex::new(None);
 
+/// The last tray-icon press's button and time. A right-button press opens the
+/// tray context menu, whose appearance blurs the popover: that blur must not
+/// be "reclaimed" (see `blur_from_tray_context_menu`), however soon after the
+/// popover showed it lands.
+static LAST_TRAY_DOWN: parking_lot::Mutex<Option<(MouseButton, std::time::Instant)>> =
+    parking_lot::Mutex::new(None);
+
 /// On Windows, opening the popover from the hidden-icons flyout hands the focus back to the
 /// taskbar as that flyout closes, a moment after the popover appeared. A focus loss this soon
 /// after showing is that, not the user clicking away, so the popover takes the focus back.
@@ -107,6 +114,14 @@ fn tray_rects_close(a: IRect, b: IRect) -> bool {
         && b.x - slack <= a.right()
         && a.y - slack <= b.bottom()
         && b.y - slack <= a.bottom()
+}
+
+/// Flips a tray rect's Y origin from top-left-origin space into CG space
+/// (bottom-left origin, y up) on macOS: `main_height - origin_y - height`,
+/// in whatever scaled units the rect and the main display height share.
+/// Pure; unit tested.
+fn macos_flip_tray_y(origin_y: f64, height: f64, main_height: f64) -> f64 {
+    main_height - origin_y - height
 }
 
 /// The tray rect as raw numbers (physical or logical, whichever the platform reported).
@@ -329,6 +344,22 @@ fn reclaim_focus_after_show() -> bool {
     }
 }
 
+/// Whether a blur was caused by the tray context menu opening: the last
+/// tray press was the right button (the menu-activating press on Windows)
+/// and the blur followed it within the show-focus grace. Such a blur is the
+/// user reaching for the menu, not the hidden-icons flyout handing focus
+/// back, so the focus reclaim must be skipped for it. Pure; unit tested.
+fn blur_from_tray_context_menu(
+    down: Option<(MouseButton, std::time::Instant)>,
+    blur_at: std::time::Instant,
+) -> bool {
+    down.is_some_and(|(button, at)| {
+        button == MouseButton::Right
+            && blur_at >= at
+            && blur_at.saturating_duration_since(at) < SHOW_FOCUS_GRACE
+    })
+}
+
 /// `true` (and counts the retry) while still inside [`SHOW_FOCUS_GRACE`] with retries left.
 fn should_reclaim(since_show: std::time::Duration, retries: &mut u32) -> bool {
     if since_show < SHOW_FOCUS_GRACE && *retries < SHOW_FOCUS_RETRIES {
@@ -496,6 +527,11 @@ pub fn setup_system_tray(app: &AppHandle) -> tauri::Result<()> {
                 rect,
                 ..
             } => {
+                // Record the press's button for every button: a right-button
+                // press is about to open the context menu, and the blur that
+                // causes in the popover must be attributed to it (see
+                // `blur_from_tray_context_menu`) instead of reclaiming focus.
+                *LAST_TRAY_DOWN.lock() = Some((button, std::time::Instant::now()));
                 // A press is when the menu/popover is about to be used: refresh the pause
                 // label now so it cannot show a state stale by a missed event.
                 refresh_pause_label(tray.app_handle());
@@ -578,7 +614,16 @@ fn popover_window(app: &AppHandle) -> Option<WebviewWindow> {
     let handle = window.clone();
     window.on_window_event(move |event| {
         if let WindowEvent::Focused(false) = event {
-            if handle.is_visible().unwrap_or(false) && reclaim_focus_after_show() {
+            // A blur the tray context menu caused (right-button press) hides
+            // the popover normally: reclaiming focus would fight the menu the
+            // user just asked for. Checked before `reclaim_focus_after_show`
+            // so the skipped reclaim does not consume a retry either.
+            let context_menu_blur =
+                blur_from_tray_context_menu(*LAST_TRAY_DOWN.lock(), std::time::Instant::now());
+            if handle.is_visible().unwrap_or(false)
+                && !context_menu_blur
+                && reclaim_focus_after_show()
+            {
                 let _ = handle.set_focus();
                 return;
             }
@@ -614,35 +659,17 @@ fn hide_popover(popover: &WebviewWindow) {
     });
 }
 
-fn toggle_tray_popover(app: &AppHandle, tray_rect: Rect, paired_down: Option<std::time::Instant>) {
-    if app
-        .get_webview_window(POPOVER_LABEL)
-        .is_some_and(|p| p.is_visible().unwrap_or(false))
-    {
-        if let Some(popover) = app.get_webview_window(POPOVER_LABEL) {
-            hide_popover(&popover);
-        }
-        return;
-    }
-    // On Windows a click on the tray icon first blurs the popover (which hides it), then
-    // arrives here: without this the click meant to close it would open it again. The blur
-    // only suppresses when this click's own press caused it (see `blur_suppresses_toggle`).
-    if LAST_BLUR_HIDE
-        .lock()
-        .is_some_and(|at| blur_suppresses_toggle(at, paired_down, std::time::Instant::now()))
-    {
-        return;
-    }
-    let Some(popover) = popover_window(app) else {
-        return;
-    };
-    // Reserve this show BEFORE the enumeration/placement below: a pending
-    // idle-close recheck that fires during the computation compares against
-    // the counter snapshot taken when the popover hid, and with the counter
-    // only bumped at the final `show()` it would see "unchanged + still
-    // hidden" and close the very handle this toggle is about to show.
-    POPOVER_SHOWN.fetch_add(1, Ordering::AcqRel);
-
+/// Computes the popover's placement and size for a tray click from the
+/// tray rect and a fresh monitor enumeration. Factored out of
+/// `toggle_tray_popover` so the failed-show rebuild recomputes placement
+/// at show time instead of replaying the placement captured when the
+/// first show failed (the click/item may have moved across displays
+/// during the rebuild poll).
+fn popover_placement(
+    app: &AppHandle,
+    popover: &WebviewWindow,
+    tray_rect: &Rect,
+) -> (i32, i32, f64, PhysicalSize<u32>) {
     // The hidden popover's own monitor and scale say nothing about where the tray is: locate
     // the icon in physical pixels (the space `monitor_from_point` and the monitors' bounds
     // use), converting a logical rect through the scale of the display it actually sits on —
@@ -663,7 +690,8 @@ fn toggle_tray_popover(app: &AppHandle, tray_rect: Rect, paired_down: Option<std
         tauri::Size::Logical(s) => (s.width, s.height),
         tauri::Size::Physical(_) => (0.0, 0.0),
     };
-    let (icon_x, icon_y, icon_scale) = match &tray_rect.position {
+    #[allow(unused_mut)] // flipped on macOS only (see below)
+    let (icon_x, mut icon_y, icon_scale) = match &tray_rect.position {
         Position::Physical(p) => {
             // Pick by the physical *center* (like the logical branch below):
             // the top-left can sit on a neighbouring display when the icon
@@ -731,6 +759,44 @@ fn toggle_tray_popover(app: &AppHandle, tray_rect: Rect, paired_down: Option<std
             (l.width * scale, l.height * scale)
         }
     };
+    // macOS: flip the tray rect's Y into CG space before any center/monitor
+    // pick below. The tray rect arrives flipped to a top-left origin
+    // (tray-icon's `flip_window_screen_coordinates` against the main
+    // display's pixel height, then scaled), while tao's monitor positions
+    // are raw `CGDisplayBounds` origins — bottom-left origin, y up — and
+    // `monitor_from_point` compares against those bounds directly. Without
+    // the flip the picks compare a top-left Y against bottom-left rects
+    // (wrong display for any vertically-stacked icon; the collected-monitor
+    // fallback and `place_popover` inherit the same mismatch against the
+    // equally CG-space monitor/work rects). The flip constant mirrors
+    // tray-icon's: the main display's height in its pre-scale units (tao's
+    // `size()` there is the display's pixel height times its scale, so
+    // dividing by the primary scale recovers the pixel height), scaled by
+    // the tray rect's own scale (the icon-display pick above, primary as
+    // fallback). The provisional scale pick itself used the unflipped
+    // center; on a vertically stacked mixed-scale setup it can be the
+    // neighbouring display's scale, which only skews the flip height —
+    // `monitor_from_point` below still picks with the flipped center.
+    #[cfg(target_os = "macos")]
+    {
+        let main_height = app
+            .primary_monitor()
+            .ok()
+            .flatten()
+            .map(|m| {
+                let primary_scale = if m.scale_factor() > 0.0 {
+                    m.scale_factor()
+                } else {
+                    1.0
+                };
+                m.size().height as f64 / primary_scale
+            })
+            .unwrap_or(0.0);
+        if main_height > 0.0 {
+            let tray_scale = icon_scale.unwrap_or(fallback_scale);
+            icon_y = macos_flip_tray_y(icon_y, icon_h, main_height * tray_scale);
+        }
+    }
     // `monitor_from_point` coordinate space per platform (verified in vendored tao
     // 0.37.2): Windows compares physical rects (physical input); macOS compares against
     // raw `CGDisplayBounds` and Linux/GTK against `gdk::Monitor::geometry()` — both in
@@ -805,6 +871,43 @@ fn toggle_tray_popover(app: &AppHandle, tray_rect: Rect, paired_down: Option<std
             (icon_y - popover_size.height as f64).round() as i32,
         ),
     };
+    (target_x, target_y, scale, popover_size)
+}
+
+fn toggle_tray_popover(app: &AppHandle, tray_rect: Rect, paired_down: Option<std::time::Instant>) {
+    if app
+        .get_webview_window(POPOVER_LABEL)
+        .is_some_and(|p| p.is_visible().unwrap_or(false))
+    {
+        if let Some(popover) = app.get_webview_window(POPOVER_LABEL) {
+            hide_popover(&popover);
+        }
+        return;
+    }
+    // On Windows a click on the tray icon first blurs the popover (which hides it), then
+    // arrives here: without this the click meant to close it would open it again. The blur
+    // only suppresses when this click's own press caused it (see `blur_suppresses_toggle`).
+    if LAST_BLUR_HIDE
+        .lock()
+        .is_some_and(|at| blur_suppresses_toggle(at, paired_down, std::time::Instant::now()))
+    {
+        // Consume the blur-hide: one blur suppresses at most one toggle.
+        // Left in place, a stale unpaired-path blur (fixed 300 ms recency)
+        // would swallow the next genuine click too.
+        *LAST_BLUR_HIDE.lock() = None;
+        return;
+    }
+    let Some(popover) = popover_window(app) else {
+        return;
+    };
+    // Reserve this show BEFORE the enumeration/placement below: a pending
+    // idle-close recheck that fires during the computation compares against
+    // the counter snapshot taken when the popover hid, and with the counter
+    // only bumped at the final `show()` it would see "unchanged + still
+    // hidden" and close the very handle this toggle is about to show.
+    POPOVER_SHOWN.fetch_add(1, Ordering::AcqRel);
+
+    let (target_x, target_y, scale, popover_size) = popover_placement(app, &popover, &tray_rect);
 
     // macOS and Linux convert a Physical size/position through the scale of the screen
     // the (hidden) popover currently sits on, so a Physical size computed for the target
@@ -836,10 +939,20 @@ fn toggle_tray_popover(app: &AppHandle, tray_rect: Rect, paired_down: Option<std
             // rather than ever showing the closing handle.
             tracing::warn!("tray popover: show failed ({err}); rebuilding once");
             let _ = popover.close();
-            POPOVER_SHOWN.fetch_add(1, Ordering::AcqRel);
+            // Reserve this rebuild like a show: any newer show/toggle during
+            // the poll below bumps the counter past this reservation, which
+            // is how the rebuild knows its click was superseded (including a
+            // toggle-close: a click that closed a meanwhile-shown popover —
+            // or opened one itself — must not be overridden by this stale
+            // rebuild finally showing).
+            let rebuild_gen = POPOVER_SHOWN.fetch_add(1, Ordering::AcqRel) + 1;
+            let tray_rect = tray_rect.clone();
             let app = app.clone();
             tauri::async_runtime::spawn(async move {
                 for _ in 0..100 {
+                    if POPOVER_SHOWN.load(Ordering::Acquire) != rebuild_gen {
+                        return;
+                    }
                     if app.get_webview_window(POPOVER_LABEL).is_none() {
                         break;
                     }
@@ -848,6 +961,17 @@ fn toggle_tray_popover(app: &AppHandle, tray_rect: Rect, paired_down: Option<std
                 let main_app = app.clone();
                 let _ = app.run_on_main_thread(move || {
                     let app = &main_app;
+                    if POPOVER_SHOWN.load(Ordering::Acquire) != rebuild_gen {
+                        return;
+                    }
+                    // Visibility recheck: a popover shown by a newer click
+                    // during the poll is already up — never show over it.
+                    if app
+                        .get_webview_window(POPOVER_LABEL)
+                        .is_some_and(|p| p.is_visible().unwrap_or(false))
+                    {
+                        return;
+                    }
                     if app.get_webview_window(POPOVER_LABEL).is_some() {
                         tracing::warn!(
                             "tray popover: closing window still present; \
@@ -856,6 +980,11 @@ fn toggle_tray_popover(app: &AppHandle, tray_rect: Rect, paired_down: Option<std
                         return;
                     }
                     if let Some(fresh) = popover_window(app) {
+                        // Recompute placement from scratch instead of
+                        // replaying the failed attempt's: the tray icon /
+                        // display topology may have moved during the poll.
+                        let (target_x, target_y, scale, popover_size) =
+                            popover_placement(app, &fresh, &tray_rect);
                         apply_popover_placement(&fresh, target_x, target_y, scale, popover_size);
                         match fresh.show() {
                             Ok(()) => {
@@ -1053,6 +1182,51 @@ mod tests {
         let mut retries = 0;
         assert!(!should_reclaim(SHOW_FOCUS_GRACE, &mut retries));
         assert_eq!(retries, 0);
+    }
+
+    #[test]
+    fn macos_tray_y_flips_into_cg_space() {
+        // Menu-bar icon at the very top in top-left space (y=0, 30 high) on a
+        // 900-high main display lands at the top in CG space (y up from the
+        // bottom): 900 - 0 - 30.
+        assert_eq!(macos_flip_tray_y(0.0, 30.0, 900.0), 870.0);
+        // Center stays centered under the flip.
+        let flipped_center = macos_flip_tray_y(100.0, 24.0, 900.0) + 12.0;
+        assert_eq!(flipped_center, 900.0 - 112.0);
+        // An icon below the main display's top-left origin (negative y in
+        // global top-left space) flips above the main height in CG space.
+        assert_eq!(macos_flip_tray_y(-50.0, 24.0, 900.0), 926.0);
+    }
+
+    #[test]
+    fn blur_after_right_button_press_is_the_context_menu_not_a_reclaim() {
+        use std::time::Duration;
+        let down = std::time::Instant::now() - Duration::from_millis(100);
+        // Right press, then blur within the grace: the menu opening.
+        assert!(blur_from_tray_context_menu(
+            Some((MouseButton::Right, down)),
+            down + Duration::from_millis(50),
+        ));
+        // Left press: an ordinary click-away, reclaim logic still applies.
+        assert!(!blur_from_tray_context_menu(
+            Some((MouseButton::Left, down)),
+            down + Duration::from_millis(50),
+        ));
+        // No press recorded: not attributable to the menu.
+        assert!(!blur_from_tray_context_menu(
+            None,
+            std::time::Instant::now()
+        ));
+        // Blur *before* the right press (an earlier focus loss): not the menu.
+        assert!(!blur_from_tray_context_menu(
+            Some((MouseButton::Right, down)),
+            down - Duration::from_millis(10),
+        ));
+        // Right press long before the blur: outside the grace, not the menu.
+        assert!(!blur_from_tray_context_menu(
+            Some((MouseButton::Right, down)),
+            down + SHOW_FOCUS_GRACE + Duration::from_millis(1),
+        ));
     }
 
     #[test]

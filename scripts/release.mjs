@@ -736,7 +736,8 @@ function cargoConfigCandidates() {
     if (parent === dir) break;
     dir = parent;
   }
-  const cargoHome = process.env.CARGO_HOME?.trim() ? resolve(process.env.CARGO_HOME) : join(homedir(), '.cargo');
+  const cargoHomeEnv = process.env.CARGO_HOME?.trim();
+  const cargoHome = cargoHomeEnv ? resolve(cargoHomeEnv) : join(homedir(), '.cargo');
   pushExclusive(cargoHome);
   return [...new Set(candidates)];
 }
@@ -744,8 +745,10 @@ function cargoConfigCandidates() {
  *  Cargo accepts: a top-level `include = ["…", …]` array, an
  *  `[include] path = "…"` / `path = ["…", …]` table, or an array of
  *  inline tables carrying `path` and optional `optional = true`.
- *  Relative paths resolve against the including file's directory
- *  (`~/` against the home directory). `optional: true` entries are
+ *  Relative paths resolve against the including file's directory.
+ *  `~/` is NOT expanded to the home directory: Cargo treats it as a
+ *  literal relative path (`<dir>/~/…`), and so does this resolver.
+ *  `optional: true` entries are
  *  honoured by the caller: a MISSING optional file is silently skipped
  *  instead of failing the build (Cargo semantics).
  *  @param {Record<string, unknown>} parsed @param {string} fromPath
@@ -756,7 +759,9 @@ function cargoConfigIncludePaths(parsed, fromPath) {
   /** @param {string} raw @param {boolean} optional */
   const push = (raw, optional) => {
     const trimmed = raw.trim();
-    entries.push({ path: trimmed.startsWith('~/') ? join(homedir(), trimmed.slice(2)) : resolve(dirname(fromPath), trimmed), optional });
+    // Literal join, like Cargo: `~/…` stays a relative `~` component
+    // under the including file's directory (no home expansion).
+    entries.push({ path: resolve(dirname(fromPath), trimmed), optional });
   };
   /** @param {unknown} value @param {boolean} [inheritedOptional] */
   const collect = (value, inheritedOptional = false) => {
@@ -1039,10 +1044,13 @@ function cargoPackageVersion() {
    *  TOML permits `[ package ]`), up to the next table header.
    *  @param {string} text @param {string} header @returns {string | undefined} */
   const sectionBody = (text, header) => {
-    const head = new RegExp(`^\\[\\s*${header}\\s*\\][^\\S\\n]*(?:#[^\\n]*)?$`, 'm').exec(text);
+    // Leading whitespace before `[` is legal TOML: the header anchor
+    // must not demand column 0 (and a following header may likewise be
+    // indented).
+    const head = new RegExp(`^[ \\t]*\\[\\s*${header}\\s*\\][^\\S\\n]*(?:#[^\\n]*)?$`, 'm').exec(text);
     if (!head) return undefined;
     const rest = text.slice(head.index + head[0].length);
-    const nextHead = /^\[/m.exec(rest);
+    const nextHead = /^[ \t]*\[/m.exec(rest);
     return nextHead ? rest.slice(0, nextHead.index) : rest;
   };
   /** A `version = "…"` / `version = '…'` (basic or literal TOML string)
@@ -1050,7 +1058,9 @@ function cargoPackageVersion() {
    *  @param {string | undefined} body @returns {string | undefined} */
   const versionIn = (body) => {
     if (body === undefined) return undefined;
-    return /^version\s*=\s*(?:"([^"]+)"|'([^']+)')/m.exec(body)?.slice(1).find((v) => v !== undefined);
+    // Leading whitespace before the key is legal TOML and common in
+    // indented tables: do not anchor `version` at column 0.
+    return /^[ \t]*version\s*=\s*(?:"([^"]+)"|'([^']+)')/m.exec(body)?.slice(1).find((v) => v !== undefined);
   };
   try {
     const cargo = readFileSync(join(root, 'src-tauri', 'Cargo.toml'), 'utf8');
@@ -1062,16 +1072,17 @@ function cargoPackageVersion() {
     // [workspace.package].version — same file first, then ancestor
     // workspace manifests walking up from src-tauri.
     const inherited = packageBody !== undefined && (
-      /^version\s*\.\s*workspace\s*=\s*true\b/m.test(packageBody)
-      || /^version\s*=\s*\{[^}]*\bworkspace\s*=\s*true\b/m.test(packageBody)
+      /^[ \t]*version\s*\.\s*workspace\s*=\s*true\b/m.test(packageBody)
+      || /^[ \t]*version\s*=\s*\{[^}]*\bworkspace\s*=\s*true\b/m.test(packageBody)
     );
     if (!inherited) return undefined;
-    const ownWorkspace = versionIn(sectionBody(cargo, 'workspace\\.package'));
+    // Dotted headers allow whitespace around the dot (`[ workspace . package ]`).
+    const ownWorkspace = versionIn(sectionBody(cargo, 'workspace\\s*\\.\\s*package'));
     if (ownWorkspace !== undefined) return ownWorkspace;
     let dir = dirname(join(root, 'src-tauri'));
     for (;;) {
       try {
-        const ancestor = versionIn(sectionBody(readFileSync(join(dir, 'Cargo.toml'), 'utf8'), 'workspace\\.package'));
+        const ancestor = versionIn(sectionBody(readFileSync(join(dir, 'Cargo.toml'), 'utf8'), 'workspace\\s*\\.\\s*package'));
         if (ancestor !== undefined) return ancestor;
       } catch { /* no manifest at this level: keep walking */ }
       const parent = dirname(dir);

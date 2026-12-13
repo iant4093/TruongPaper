@@ -895,6 +895,48 @@ pub fn parse_accelerator(raw: &str) -> Result<Option<Shortcut>, String> {
     Ok(Some(shortcut))
 }
 
+/// The user-facing message for a failed hotkey registration, classified by
+/// the register error's text: the plugin surfaces OS-level failures whose
+/// remedies differ — an unknown/unsupported key (bad scancode), a permission
+/// or event-tap refusal (macOS Accessibility), or a genuine already-taken
+/// conflict — and claiming "already taken" for all of them sends the user to
+/// free a shortcut that was never the problem. Pure; unit tested.
+fn hotkey_register_failure_message(label: &str, raw: &str, err: &str) -> String {
+    let raw = raw.trim();
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("permission")
+        || lower.contains("accessibility")
+        || lower.contains("event tap")
+        || lower.contains("cgeventtap")
+        || lower.contains("not trusted")
+        || lower.contains("trust")
+    {
+        format!(
+            "Cannot use '{raw}' for {label}: registering it needs a permission this app does not have (on macOS, Accessibility / event-tap access) ({err})"
+        )
+    } else if lower.contains("unknown")
+        || lower.contains("unsupported")
+        || lower.contains("unrecognized")
+        || lower.contains("invalid")
+        || lower.contains("scancode")
+        || lower.contains("no such key")
+    {
+        format!(
+            "Cannot use '{raw}' for {label}: that key is not recognized or not supported on this system ({err})"
+        )
+    } else if lower.contains("already")
+        || lower.contains("taken")
+        || lower.contains("in use")
+        || lower.contains("registered")
+    {
+        format!(
+            "Cannot use '{raw}' for {label}: it is already taken by another shortcut or application ({err})"
+        )
+    } else {
+        format!("Cannot use '{raw}' for {label}: it could not be registered ({err})")
+    }
+}
+
 /// Plugin callback: runs the action of a pressed registered shortcut.
 pub fn on_shortcut(app: &AppHandle, shortcut: &Shortcut, state: ShortcutState) {
     if state != ShortcutState::Pressed {
@@ -1262,6 +1304,19 @@ pub fn apply_hotkeys(app: &AppHandle, next: &str, pause: &str) -> Result<(), Str
         match manager.register(shortcut) {
             Ok(()) => done.push(shortcut),
             Err(err) => {
+                // Best-effort cleanup of a leaked plugin entry for the failed
+                // hotkey itself before rolling back: the media-key path
+                // inserts the shortcut into the plugin's media set before
+                // creating its event tap, so a tap-create failure leaves the
+                // entry behind and every retry then fails as
+                // AlreadyRegistered forever. Unregistering here removes that
+                // leaked entry; for a genuinely-taken ordinary shortcut the
+                // unregister simply finds nothing of ours to remove. Not
+                // tracked as an orphan: this shortcut was never successfully
+                // registered by us, so there is no zombie to retry — the
+                // cleanup either landed or the next attempt re-reports the
+                // real error.
+                let _ = manager.unregister(shortcut);
                 // Unregister everything this swap registered: the commit-loop
                 // `done` *and* any not-registered orphan pre-registered into
                 // `already_registered` that this failure never reached in the
@@ -1298,10 +1353,7 @@ pub fn apply_hotkeys(app: &AppHandle, next: &str, pause: &str) -> Result<(), Str
                         still_registered_rollbacks.push(s);
                     }
                 }
-                let original = format!(
-                    "Cannot use '{}' for {label}: it is already taken by another shortcut or application ({err})",
-                    raw.trim()
-                );
+                let original = hotkey_register_failure_message(label, raw, &err.to_string());
                 // Roll back to the previous hotkeys and only claim they are active again
                 // when every one actually re-registered.
                 let mut rollback_errors = Vec::new();
@@ -1481,6 +1533,34 @@ mod tests {
         assert!(parse_accelerator("F9").unwrap().is_some());
         assert!(parse_accelerator("MediaPlayPause").unwrap().is_some());
         assert!(parse_accelerator(&("Ctrl+".to_string() + &"A".repeat(70))).is_err());
+    }
+
+    #[test]
+    fn register_failure_message_matches_the_error_class() {
+        // Genuine conflict: still the already-taken advice.
+        let taken = hotkey_register_failure_message("Next", "Ctrl+Alt+N", "AlreadyRegistered");
+        assert!(taken.contains("already taken"), "{taken}");
+        assert!(taken.contains("Ctrl+Alt+N"), "{taken}");
+        // Unknown/unsupported key: must not claim "already taken".
+        let unknown =
+            hotkey_register_failure_message("Pause / Resume", "AudioVolumeUp", "unknown key code");
+        assert!(unknown.contains("not recognized"), "{unknown}");
+        assert!(!unknown.contains("already taken"), "{unknown}");
+        let unsupported =
+            hotkey_register_failure_message("Next", "MediaPlayPause", "Unsupported scancode 0");
+        assert!(unsupported.contains("not supported"), "{unsupported}");
+        // Permission / tap refusal: its own remedy class.
+        let denied = hotkey_register_failure_message(
+            "Next",
+            "F9",
+            "CGEventTapCreate failed: permission denied (Accessibility not trusted)",
+        );
+        assert!(denied.contains("permission"), "{denied}");
+        assert!(!denied.contains("already taken"), "{denied}");
+        // Anything else: a plain could-not-register, no invented cause.
+        let other = hotkey_register_failure_message("Next", "F9", "os error 5");
+        assert!(other.contains("could not be registered"), "{other}");
+        assert!(!other.contains("already taken"), "{other}");
     }
 
     #[cfg(target_os = "windows")]

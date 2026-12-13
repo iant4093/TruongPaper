@@ -145,8 +145,22 @@ export function parseImportLink(raw: string): ImportTarget | null {
   // bogus album slug. A trailing extra segment after the id still falls
   // through (backend-accepted album form).
   const pathOnly = trimmed.split(/[?#]/)[0]?.replace(/\/+$/, '') ?? '';
-  const lastSeg = pathOnly.slice(pathOnly.lastIndexOf('/') + 1).toLowerCase();
-  if (lastSeg === 'filedetails' || lastSeg === 'communityfilepage') return null;
+  const pathSegments = pathOnly.split('/');
+  // Guarded-segment read is Rust-trimmed first: a whitespace/NEL-padded
+  // terminal segment (`filedetails\u0085?…`) still compares equal instead
+  // of slipping past the guard on its padding.
+  const lastSeg = rustTrim(pathSegments[pathSegments.length - 1] ?? '').toLowerCase();
+  // The terminal guard applies ONLY when the path otherwise looks like a
+  // workshop URL: it contains a `/sharedfiles/` path segment, or a
+  // `CommunityFilePage` segment precedes the terminal segment. A bare
+  // slug, or a host-root `/album/filedetails`, has no workshop marker and
+  // still resolves as an album via `parseAlbumSlug` below.
+  const asciiLowerPath = pathOnly.replace(/[A-Z]/g, (c) => c.toLowerCase());
+  const hasWorkshopPathMarker = asciiLowerPath.includes('/sharedfiles/')
+    || pathSegments.slice(0, -1).some((seg) => rustTrim(seg).toLowerCase() === 'communityfilepage')
+    || (asciiLowerPath.includes('steam:') && asciiLowerPath.includes('communityfilepage'))
+    || (lastSeg === 'communityfilepage' && pathOnly.includes('/') && !asciiLowerPath.includes('/album/'));
+  if (hasWorkshopPathMarker && (lastSeg === 'filedetails' || lastSeg === 'communityfilepage')) return null;
 
   const albumSlug = parseAlbumSlug(raw);
   if (albumSlug) {
@@ -165,7 +179,11 @@ export function parseImportLink(raw: string): ImportTarget | null {
 function parseAlbumSlug(input: string): string | null {
   const path = rustTrim(input).split(/[?#]/)[0]?.replace(/\/+$/, '') ?? '';
   if (!path) return null;
-  const afterAlbum = path.indexOf('/album/');
+  // Backend marker search is ASCII-case-insensitive (`eq_ignore_ascii_case`
+  // on `/album/`): an `/ALBUM/` marker also names the slug (and an extra
+  // segment after it still rejects), while the slug slice is taken from
+  // the path AS SPELLED — ASCII-fold a copy only for the search.
+  const afterAlbum = path.replace(/[A-Z]/g, (c) => c.toLowerCase()).indexOf('/album/');
   let tail: string;
   if (afterAlbum >= 0) {
     const after = path.slice(afterAlbum + '/album/'.length);

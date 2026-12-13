@@ -531,6 +531,38 @@ describe('applicationTrust (round-27 #20)', () => {
     });
   });
 
+  it('round-41 #27 (slice96 High): NEL-padded type "\\u0085application\\u0085" PARKS for trust (rustTrim removes NEL — an ASCII/space-only trim would blind-apply)', async () => {
+    // Canonical-classifier differentiator vs rustTrim: U+0085 (NEL) IS
+    // Rust whitespace, so the backend accepts this spelling as an
+    // Application and the prompt/write path must run — a trim set
+    // missing NEL (ASCII space only) would short-circuit TRUE (may run
+    // an untrusted program!) with no prompt at all.
+    const calls = scriptBackend({ trusted: [false, false, true], fingerprints: ['fp-nel41'] });
+    confirmMock.mockResolvedValue(true);
+    await expect(ensureApplicationTrusted({ wallpaperId: 'workshop:app-nel41', title: 'NEL App41', type: '\u0085application\u0085' as never })).resolves.toBe(true);
+    expect(confirmMock).toHaveBeenCalledTimes(1);
+    expect(confirmMock).toHaveBeenCalledWith(
+      'Run “NEL App41”?',
+      'Trust and run',
+      expect.stringContaining('This Application wallpaper is a program'),
+    );
+    expect(calls.find(([c]) => c === 'application_set_trusted')?.[1]).toEqual({
+      wallpaperId: 'workshop:app-nel41', expectedFingerprint: 'fp-nel41',
+    });
+  });
+
+  it('round-41 #26 (slice96): FEFF-padded type "\\uFEFFapplication\\uFEFF" does NOT park — rustTrim keeps FEFF, so it short-circuits true with NO IPC (a JS-trim classifier would wrongly prompt)', async () => {
+    // The FEFF differentiator: JS String.trim REMOVES U+FEFF, Rust trim
+    // does NOT — so the backend treats this spelling as a NON-Application
+    // type and no trust flow may run. A JS-trimmed classifier would
+    // prompt (and write trust) for a type the backend never gates.
+    scriptBackend({ trusted: [false], fingerprints: ['fp-feff41'] });
+    confirmMock.mockResolvedValue(true);
+    await expect(ensureApplicationTrusted({ wallpaperId: 'workshop:app-feff41', title: 'FEFF App41', type: '\uFEFFapplication\uFEFF' as never })).resolves.toBe(true);
+    expect(invokeMock).not.toHaveBeenCalled();
+    expect(confirmMock).not.toHaveBeenCalled();
+  });
+
   it('non-Application wallpapers short-circuit true with no IPC at all', async () => {
     scriptBackend({ trusted: [false], fingerprints: ['fp'] });
     await expect(ensureApplicationTrusted({ wallpaperId: 'workshop:scene', title: 'Scene', type: 'scene' })).resolves.toBe(true);

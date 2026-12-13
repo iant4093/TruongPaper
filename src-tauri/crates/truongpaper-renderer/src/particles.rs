@@ -131,11 +131,17 @@ impl ParticleChildSpec {
         // event-follow (per-parent-particle follow instances): with no
         // type key, that bit selects EventFollow instead of the Static
         // default. An explicit type always wins.
-        let type_missing = v
-            .get("type")
-            .and_then(Value::as_str)
-            .is_none_or(|s| s.trim().is_empty());
+        // Only an ABSENT type (or an empty/whitespace string spelling
+        // of it) counts as missing for the flags rescue below: a
+        // present NON-STRING type is an explicit (unknown) type and
+        // wins over the rescue, falling through to Static.
+        let type_missing = match v.get("type") {
+            None => true,
+            Some(Value::String(s)) => s.trim().is_empty(),
+            Some(_) => false,
+        };
         let kind = match json_string(v, "type", "static")
+            .trim()
             .to_ascii_lowercase()
             .as_str()
         {
@@ -700,6 +706,12 @@ pub(crate) struct EmitterPeriodicState {
     /// Particles emitted so far in the current on-period, for the
     /// `maxtoemitperperiod` cap (reset at every on-period start).
     emitted_this_period: u32,
+    /// Whether any on-period has ever started: distinguishes the
+    /// constructor's initial instantaneous remainder (the FIRST
+    /// period's burst, armed by the first on-transition) from a
+    /// leftover remainder of a finished period (banked at the next
+    /// re-arm instead of being overwritten and lost).
+    period_started: bool,
 }
 
 pub struct ParticleSystemInstance {
@@ -898,6 +910,23 @@ impl ParticleSystemInstance {
         if self.particles.len() < self.charged_particles {
             let excess = self.charged_particles - self.particles.len();
             self.refund_particles(excess);
+        } else if self.particles.len() > self.charged_particles {
+            // External pushes (`particles` is a public field) arrived
+            // uncharged: charge the delta against the tree budget
+            // (as much of it as the budget still holds — the rest
+            // stays uncharged and is retried next reconcile, rather
+            // than letting the alive count drift past the budget and
+            // refunding somebody else's slot when they die).
+            let external = self.particles.len() - self.charged_particles;
+            let granted = match self.particle_budget.fetch_update(
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+                |cur| Some(cur.saturating_sub(external)),
+            ) {
+                Ok(prev) => prev.min(external),
+                Err(prev) => prev.min(external),
+            };
+            self.charged_particles = self.charged_particles.saturating_add(granted);
         }
     }
 
@@ -1296,14 +1325,16 @@ impl ParticleSystemInstance {
             // on-period (and vice versa), multiple periods can elapse
             // in one step, and each on-period re-arms the instantaneous
             // burst. `active_dt` becomes the total on-time in the step.
-            let mut period_burst_due = 0usize;
-            // Unspent instantaneous remainder banked at an on->off
-            // transition this step, before a later off->on transition
-            // re-arms (overwrites) `instantaneous_remaining`: the due
-            // selection below spends this remainder first, ahead of the
-            // re-armed period burst, instead of losing it.
+            // Cumulative banked instantaneous remainder: EVERY
+            // off->on re-arm below banks the still-unspent stored
+            // remainder it is about to overwrite (the initial remainder
+            // at the first re-arm, each fresh burst at later re-arms in
+            // the same step) before overwriting it. The due selection
+            // below then spends banked + the final stored burst — the
+            // previous first-off-only banking (whose guard could never
+            // fire after the transition counter incremented) dropped
+            // every remainder except the first period's.
             let mut banked_instantaneous_due = 0usize;
-            let mut saw_off_transition = false;
             let mut period_transitions = 0usize;
             let mut completed_allowance: u64 = 0;
             let mut current_allowance: u64 = 0;
@@ -1346,6 +1377,7 @@ impl ParticleSystemInstance {
                         }
                     }
                     st.emitting = true;
+                    st.period_started = true;
                     st.timer = 0.0;
                     on_time = remaining;
                     remaining = 0.0;
@@ -1391,11 +1423,29 @@ impl ParticleSystemInstance {
                         // the new on-period: without it the burst fired
                         // only in the first on-period and later periods
                         // never re-spawned it.
-                        if let Some(r) = self.instantaneous_remaining.get_mut(e_idx) {
-                            *r = emitter.instantaneous as usize;
+                        let burst = emitter.instantaneous as usize;
+                        match self.instantaneous_remaining.get_mut(e_idx) {
+                            Some(r) => {
+                                // Bank the overwritten remainder —
+                                // except at the FIRST ever on-transition,
+                                // where the stored value is the
+                                // constructor's initial burst and this
+                                // re-arm is that same burst being armed
+                                // (banking it too would double-count).
+                                if st.period_started {
+                                    banked_instantaneous_due =
+                                        banked_instantaneous_due.saturating_add(*r);
+                                }
+                                *r = burst;
+                            }
+                            None => {
+                                if st.period_started {
+                                    banked_instantaneous_due =
+                                        banked_instantaneous_due.saturating_add(burst);
+                                }
+                            }
                         }
-                        period_burst_due =
-                            period_burst_due.saturating_add(emitter.instantaneous as usize);
+                        st.period_started = true;
                         // Map-sequence initializers authored to restart
                         // with periodic emission restart their sequence
                         // at each new on-period.
@@ -1441,23 +1491,14 @@ impl ParticleSystemInstance {
                         st.emitting = false;
                         st.timer = 0.0;
                         transitions += 1;
-                        // Bank the still-unspent remainder of the period
-                        // that just ended (first off-transition of the
-                        // step only: later periods' bursts are already
-                        // counted in `period_burst_due` at their
-                        // off->on transition). A following off->on
-                        // transition overwrites the stored remainder
-                        // with the fresh burst — without banking, the
-                        // old remainder was silently dropped and the due
-                        // selection chose the period burst alone.
-                        if period_transitions == 0 && !saw_off_transition {
-                            banked_instantaneous_due = self
-                                .instantaneous_remaining
-                                .get(e_idx)
-                                .copied()
-                                .unwrap_or(0);
-                        }
-                        saw_off_transition = true;
+                        // No banking at the off-transition itself: the
+                        // still-unspent remainder stays in
+                        // `instantaneous_remaining` and is banked by
+                        // the NEXT off->on re-arm (above) at the moment
+                        // it would be overwritten — cumulative across
+                        // every transition of this step. If the step
+                        // ends in the off-period, the due selection
+                        // reads the stored remainder directly.
                         if per_cap > 0 {
                             completed_allowance += current_allowance;
                             current_allowance = 0;
@@ -1485,16 +1526,19 @@ impl ParticleSystemInstance {
             // global flag let one emitter's periodic spawns burn a later emitter's).
             let mut instantaneous_due = 0usize;
             if active_dt > 0.0 {
-                // Bursts re-armed by on-period transitions during this
-                // step accumulate (one per period elapsed); with no
-                // transition, the still-unspent remainder is due. When
-                // an on->off transition banked a remainder earlier in
-                // the step, it is spent FIRST and the re-armed period
-                // burst(s) are added on top — selecting the period
-                // burst alone skipped the banked remainder entirely.
+                // Total due across the step's transitions: every
+                // overwritten remainder banked at its re-arm, plus the
+                // final stored burst (the last re-arm's, or the stored
+                // remainder when the last transition was off->on-free).
+                // With no transition, the stored remainder alone is due.
                 instantaneous_due = if period_transitions > 0 {
                     banked_instantaneous_due
-                        .saturating_add(period_burst_due)
+                        .saturating_add(
+                            self.instantaneous_remaining
+                                .get(e_idx)
+                                .copied()
+                                .unwrap_or(0),
+                        )
                         .min(max_count.max(1))
                 } else {
                     self.instantaneous_remaining
@@ -1654,7 +1698,10 @@ impl ParticleSystemInstance {
         let len_before_retain = self.particles.len();
         self.particles.retain_mut(|p| {
             p.age += dt as f64;
-            if p.age >= p.lifetime as f64 {
+            // A particle externally marked `alive = false` dies here
+            // like an aged-out one (death event included): skipping
+            // the flag kept dead particles simulating and drawing.
+            if !p.alive || p.age >= p.lifetime as f64 {
                 deaths.push(if worldspace {
                     p.position
                 } else {
@@ -2377,8 +2424,10 @@ impl ParticleSystemInstance {
 
         let uvs = [[0.0f32, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]];
 
-        for (i, p) in self.particles.iter().take(count).enumerate() {
-            let base = (i * 4) as u16;
+        let mut emitted = 0usize;
+        for p in self.particles.iter().filter(|p| p.alive).take(count) {
+            let base = (emitted * 4) as u16;
+            emitted += 1;
             let norm_age = ((p.age / p.lifetime.max(0.0001) as f64).clamp(0.0, 1.0)) as f32;
             for uv in uvs {
                 verts.push(SpriteParticleVertex {
@@ -4310,5 +4359,89 @@ mod round13_tests {
         assert_eq!(sys.particles.len(), 5);
         sys.step(1.0, Vec3::ZERO);
         assert_eq!(sys.particles.len(), 5, "no spawns after the duration");
+    }
+
+    #[test]
+    fn round41_child_type_trim_and_nonstring_explicit_wins() {
+        let kind = |json: &str| ParticleChildSpec::from_json(&Value::parse(json).unwrap()).kind;
+        assert_eq!(
+            kind(r#"{"type":" EventFollow "}"#),
+            ParticleChildKind::EventFollow
+        );
+        // Non-string explicit type: explicit wins over the flags rescue.
+        assert_eq!(kind(r#"{"type":3,"flags":2}"#), ParticleChildKind::Static);
+        assert_eq!(
+            kind(r#"{"type":{"x":1},"flags":2}"#),
+            ParticleChildKind::Static
+        );
+        // Absent/empty type still rescues via flags bit 1.
+        assert_eq!(kind(r#"{"flags":2}"#), ParticleChildKind::EventFollow);
+        assert_eq!(
+            kind(r#"{"type":"  ","flags":2}"#),
+            ParticleChildKind::EventFollow
+        );
+        assert_eq!(
+            kind(r#"{"type":"eventspawn"}"#),
+            ParticleChildKind::EventSpawn
+        );
+    }
+
+    #[test]
+    fn round41_alive_flag_kills_and_hides_particles() {
+        let mut sys = system(
+            r#"{"maxcount":10,"emitter":[{"name":"boxrandom","rate":0,"instantaneous":2}],
+                "initializer":[{"name":"lifetimerandom","min":10,"max":10}]}"#,
+        );
+        sys.step(0.01, Vec3::ZERO);
+        assert_eq!(sys.particles.len(), 2);
+        sys.particles[0].alive = false;
+        let (verts, indices) = sys.build_sprite_vertices();
+        assert_eq!(verts.len(), 4, "one alive particle draws one quad");
+        assert_eq!(indices.len(), 6);
+        sys.step(0.01, Vec3::ZERO);
+        assert_eq!(sys.particles.len(), 1, "!alive particle is retained out");
+    }
+
+    #[test]
+    fn round41_reconcile_charges_external_pushes() {
+        let mut sys = system(
+            r#"{"maxcount":10,"emitter":[{"name":"boxrandom","rate":0,"instantaneous":2}]}"#,
+        );
+        sys.step(0.01, Vec3::ZERO);
+        assert_eq!(sys.charged_particles, 2);
+        let extra = sys.particles[0].clone();
+        sys.particles.push(extra);
+        sys.reconcile_particle_charge();
+        assert_eq!(sys.charged_particles, 3, "external push is charged");
+        sys.particles.pop();
+        sys.reconcile_particle_charge();
+        assert_eq!(sys.charged_particles, 2, "external removal refunds");
+    }
+
+    #[test]
+    fn round41_periodic_burst_banks_across_multiple_transitions() {
+        let spec = r#"{"maxcount":100,"emitter":[{"name":"boxrandom","rate":0,"instantaneous":5,
+            "flags":4,"minperiodicdelay":0.1,"maxperiodicdelay":0.1,
+            "minperiodicduration":0.1,"maxperiodicduration":0.1}],
+            "initializer":[{"name":"lifetimerandom","min":10,"max":10}]}"#;
+        // First-ever step: the constructor burst arms the first period
+        // exactly once (no double-count).
+        let mut fresh = system(spec);
+        fresh.step(0.05, Vec3::ZERO);
+        assert_eq!(fresh.particles.len(), 5, "first period burst spawns once");
+        // Cap-spent remainder: count override caps the first step at 3
+        // spawns, leaving 2 of the burst unspent in the stored remainder.
+        let mut sys = system(spec);
+        sys.overrides.count = 0.03;
+        sys.step(0.05, Vec3::ZERO);
+        assert_eq!(sys.particles.len(), 3);
+        sys.particles.clear();
+        sys.reconcile_particle_charge();
+        sys.overrides.count = 1.0;
+        // A 1s step spans five further onsets (0.2/0.4/0.6/0.8/1.0):
+        // due = banked remainder 2 + 5 bursts × 5 = 27. The old
+        // first-off-only (unreachable) banking spawned bursts alone (25).
+        sys.step(1.0, Vec3::ZERO);
+        assert_eq!(sys.particles.len(), 27);
     }
 }

@@ -31,7 +31,7 @@ async function currentFingerprint(wallpaperId: string): Promise<string | null> {
  *  backend's `application_fingerprint` returns the full form and
  *  `application_set_trusted` binds consent to it atomically. */
 function fingerprintMatches(captured: string, other: string): boolean {
-  return captured.trim() === other.trim();
+  return rustTrim(captured) === rustTrim(other);
 }
 
 /** In-flight trust checks by wallpaper id: concurrent callers for the same wallpaper

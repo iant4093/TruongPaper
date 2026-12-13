@@ -659,71 +659,79 @@ fn parse_conditions(v: &Value) -> Vec<EffectCondition> {
         matches!(x, Value::Object(_))
             || matches!(unwrap_value(x), Value::Array(_) | Value::Object(_))
     };
-    let Some(selected) = v
-        .get("conditions")
-        .filter(|x| usable(x))
-        .or_else(|| v.get("condition").filter(|x| usable(x)))
-    else {
-        return out;
-    };
-    let unwrapped = unwrap_value(selected);
-    // Raw-first (like the combos fix): a raw object is tried as the
-    // conditions map before the unwrapped form, so a sole-`"value"`
-    // map whose unwrap yields an array (`{"value": [1, 2]}` — a combo
-    // literally named `value` with an in-list) parses as that in-list
-    // (or the never-matching marker for an empty/non-numeric list)
-    // instead of collapsing to a bare array of scalars. The unwrapped
-    // form is the fallback only when the raw map parses to nothing
-    // (the binding/wrapper spelling `{"value": {"x": 1}}`).
-    let mut candidates: Vec<&Value> = Vec::new();
-    if matches!(selected, Value::Object(_)) {
-        candidates.push(selected);
-    }
-    if !candidates.iter().any(|c| std::ptr::eq(*c, unwrapped)) {
-        candidates.push(unwrapped);
-    }
-    for raw in candidates {
-        let mut tmp: Vec<EffectCondition> = Vec::new();
-        match raw {
-            Value::Array(items) => {
-                for item in items {
-                    let item = unwrap_value(item);
-                    if let Value::Object(_) = item {
-                        if let Some(name) = get_str(item, "name") {
-                            push_plain(condition_from_value(&name, item), &mut tmp);
-                            continue;
-                        }
-                        if let Value::Object(entries) = item {
-                            let scope_start = tmp.len();
-                            for (k, val) in entries {
-                                push_object_entry(
-                                    k,
-                                    condition_from_value(k, val),
-                                    &mut tmp,
-                                    scope_start,
-                                );
+    // Usability-based selection: a present-but-unparseable `conditions`
+    // (empty object/array, all entries failing to parse) must not
+    // shadow a usable singular `condition` spelling — try each
+    // spelling in preference order and take the first that parses to
+    // a non-empty list (a never-matching marker still counts).
+    for spelling in ["conditions", "condition"] {
+        let Some(selected) = v.get(spelling).filter(|x| usable(x)) else {
+            continue;
+        };
+        let unwrapped = unwrap_value(selected);
+        // Raw-first (like the combos fix): a raw object is tried as the
+        // conditions map before the unwrapped form, so a sole-`"value"`
+        // map whose unwrap yields an array (`{"value": [1, 2]}` — a combo
+        // literally named `value` with an in-list) parses as that in-list
+        // (or the never-matching marker for an empty/non-numeric list)
+        // instead of collapsing to a bare array of scalars. The unwrapped
+        // form is the fallback only when the raw map parses to nothing
+        // (the binding/wrapper spelling `{"value": {"x": 1}}`).
+        let mut candidates: Vec<&Value> = Vec::new();
+        if matches!(selected, Value::Object(_)) {
+            candidates.push(selected);
+        }
+        if !candidates.iter().any(|c| std::ptr::eq(*c, unwrapped)) {
+            candidates.push(unwrapped);
+        }
+        for raw in candidates {
+            let mut tmp: Vec<EffectCondition> = Vec::new();
+            match raw {
+                Value::Array(items) => {
+                    for item in items {
+                        let item = unwrap_value(item);
+                        if let Value::Object(_) = item {
+                            if let Some(name) = get_str(item, "name") {
+                                push_plain(condition_from_value(&name, item), &mut tmp);
+                                continue;
+                            }
+                            if let Value::Object(entries) = item {
+                                let scope_start = tmp.len();
+                                for (k, val) in entries {
+                                    push_object_entry(
+                                        k,
+                                        condition_from_value(k, val),
+                                        &mut tmp,
+                                        scope_start,
+                                    );
+                                }
                             }
                         }
-                    }
-                    if tmp.len() >= MAX_CONDITIONS {
-                        break;
-                    }
-                }
-            }
-            Value::Object(_) => {
-                if let Some(name) = get_str(raw, "name") {
-                    push_plain(condition_from_value(&name, raw), &mut tmp);
-                } else if let Value::Object(entries) = raw {
-                    let scope_start = tmp.len();
-                    for (k, val) in entries {
-                        push_object_entry(k, condition_from_value(k, val), &mut tmp, scope_start);
+                        if tmp.len() >= MAX_CONDITIONS {
+                            break;
+                        }
                     }
                 }
+                Value::Object(_) => {
+                    if let Some(name) = get_str(raw, "name") {
+                        push_plain(condition_from_value(&name, raw), &mut tmp);
+                    } else if let Value::Object(entries) = raw {
+                        let scope_start = tmp.len();
+                        for (k, val) in entries {
+                            push_object_entry(
+                                k,
+                                condition_from_value(k, val),
+                                &mut tmp,
+                                scope_start,
+                            );
+                        }
+                    }
+                }
+                _ => {}
             }
-            _ => {}
-        }
-        if !tmp.is_empty() {
-            return tmp;
+            if !tmp.is_empty() {
+                return tmp;
+            }
         }
     }
     out

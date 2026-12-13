@@ -202,8 +202,17 @@ fn trim_punctuation_padding(directive: &str) -> String {
             while j < chars.len() && chars[j].is_whitespace() {
                 j += 1;
             }
+            // In-value state of the nearest enclosing brace frame that is
+            // actually in a value — not merely the nearest brace: a nested
+            // `{...}` inside a field value (a regex quantifier `{2, 3}`, a
+            // nested class) carries no field state of its own, and its
+            // commas are value content. The field frame's depth still
+            // gates boundary runs below, so whitespace hugging a comma
+            // inside the nested frame stays verbatim value content.
             let (in_value, field_depth) = brace_in_values
-                .last()
+                .iter()
+                .rev()
+                .find(|(v, _)| *v)
                 .copied()
                 .unwrap_or((false, usize::MAX));
             let prev = out.chars().last();
@@ -260,7 +269,11 @@ fn trim_punctuation_padding(directive: &str) -> String {
                     || next.is_some_and(punctuation)
                     || colon_adjacent;
                 if !adjacent && prev.is_some() && next.is_some() {
-                    out.push(' ');
+                    // Internal whitespace runs in names (span/target names
+                    // with spaces) are preserved verbatim — collapsing a
+                    // run to one space renamed `my  span` to a different
+                    // span. Only punctuation-adjacent padding is dropped.
+                    out.extend(&chars[i..j]);
                 }
             }
             i = j;
@@ -712,38 +725,54 @@ fn salvage_unbalanced_directive(
     // caller falls back to the default filter when nothing else
     // parsed).
     const MAX_SALVAGE_PIECES: usize = 64;
-    const MAX_SALVAGE_ATTEMPTS: usize = 256;
+    // Parse attempts are counted TOTAL across all starts (a per-start cap
+    // of 256 could never bind: with the 64-piece cap a start tries at most
+    // 64 joins, so the old per-start budget was dead code). The total cap
+    // stays generous enough for a valid sibling deep in the pieces (each
+    // earlier start burns its longest-first joins), while still bounding
+    // the whole salvage.
+    const MAX_SALVAGE_TOTAL_ATTEMPTS: usize = 2048;
     const MAX_SALVAGE_CANDIDATE_BYTES: usize = 64 * 1024;
     if pieces.len() < 2 || pieces.len() > MAX_SALVAGE_PIECES {
         return;
     }
+    // Prefix sums of piece lengths, so a candidate's joined length is
+    // estimated BEFORE allocating the join: oversized candidates are
+    // skipped without paying the join allocation at all (the old
+    // post-join length check paid it first, and the cumulative byte
+    // budget after it rarely bound anything).
+    let mut prefix_lens: Vec<usize> = Vec::with_capacity(pieces.len() + 1);
+    prefix_lens.push(0);
+    for piece in &pieces {
+        prefix_lens.push(prefix_lens.last().copied().unwrap_or(0) + piece.len());
+    }
+    let estimated_len = |start: usize, end: usize| -> usize {
+        (prefix_lens[end] - prefix_lens[start]) + (end - start - 1)
+    };
+    let mut total_attempts = 0usize;
     let mut start = 0;
     while start < pieces.len() {
-        // Per-start budgets (reset): see the fn doc above.
+        // Per-start byte budget (reset): see the fn doc above. Parse
+        // attempts are counted across starts (`total_attempts`).
         let mut candidate_bytes = 0usize;
-        let mut attempts = 0usize;
         let mut consumed = None;
         for end in (start + 1..=pieces.len()).rev() {
-            attempts += 1;
-            if attempts > MAX_SALVAGE_ATTEMPTS {
-                // This start exhausted its attempt budget: skip to the
-                // next start with a fresh budget (not a whole-salvage
-                // abort — a broken head's failed joins must not lose
-                // the valid directives starting later).
-                break;
+            total_attempts += 1;
+            if total_attempts > MAX_SALVAGE_TOTAL_ATTEMPTS {
+                return;
             }
-            let joined = pieces[start..end].join(",");
-            if joined.len() > MAX_SALVAGE_CANDIDATE_BYTES {
-                // Oversized candidate: skip it and try shorter
-                // combinations from this start (and later starts),
-                // instead of returning and losing every later sibling.
+            if estimated_len(start, end) > MAX_SALVAGE_CANDIDATE_BYTES {
+                // Oversized candidate: skip it WITHOUT allocating the
+                // join, and try shorter combinations from this start
+                // (and later starts) instead of losing every sibling.
                 continue;
             }
+            let joined = pieces[start..end].join(",");
             let candidate = normalize_directive(&joined);
             if candidate.is_empty() {
                 continue;
             }
-            if let Ok(parsed) = candidate.parse::<tracing_subscriber::filter::Directive>() {
+            if let Some(parsed) = parse_directive_lenient(&candidate) {
                 // The cumulative candidate-byte budget counts only
                 // candidates that actually parse: failed longest joins
                 // are bounded by the attempt budget above, and counting
@@ -778,6 +807,531 @@ fn salvage_unbalanced_directive(
     }
 }
 
+/// One field of a custom-parsed directive segment (see
+/// [`parse_directive_lenient`]).
+struct SegmentField {
+    name: String,
+    value: Option<String>,
+}
+
+/// The byte index of the `]` matching the `[` at `open`, using the same
+/// typed-stack/quote discipline as [`split_directives`].
+fn find_span_close(s: &str, open: usize) -> Option<usize> {
+    let mut stack: Vec<char> = vec!['['];
+    let mut in_quote = false;
+    let mut escaped = false;
+    let mut prev_significant: Option<char> = None;
+    for (offset, ch) in s[open..].char_indices() {
+        let i = open + offset;
+        if offset == 0 {
+            continue;
+        }
+        if in_quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_quote = false;
+                prev_significant = Some('"');
+            }
+            continue;
+        }
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        match ch {
+            '"' if quote_starts_field_value(prev_significant, stack.last() == Some(&'{')) => {
+                in_quote = true;
+            }
+            '[' | '{' => {
+                stack.push(ch);
+                prev_significant = Some(ch);
+            }
+            ']' if stack.last() == Some(&'[') => {
+                stack.pop();
+                if stack.is_empty() {
+                    return Some(i);
+                }
+                prev_significant = Some(ch);
+            }
+            '}' if stack.last() == Some(&'{') => {
+                stack.pop();
+                prev_significant = Some(ch);
+            }
+            _ => {
+                if !ch.is_whitespace() {
+                    prev_significant = Some(ch);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Splits a field-list body on top-level commas (field-frame depth),
+/// respecting nested brackets/braces, quoted values and escapes — the
+/// grammar the upstream tokenizer should have used for regex values
+/// (`value` runs until the next top-level `,` or the closing `}`).
+fn split_field_pieces(body: &str) -> Vec<&str> {
+    let mut pieces = Vec::new();
+    let mut stack: Vec<char> = Vec::new();
+    let mut in_quote = false;
+    let mut escaped = false;
+    let mut prev_significant: Option<char> = None;
+    let mut start = 0;
+    for (i, ch) in body.char_indices() {
+        if in_quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_quote = false;
+                prev_significant = Some('"');
+            }
+            continue;
+        }
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            '"' if quote_starts_field_value(prev_significant, stack.is_empty()) => {
+                in_quote = true;
+            }
+            '[' | '{' => {
+                stack.push(ch);
+                prev_significant = Some(ch);
+            }
+            ']' if stack.last() == Some(&'[') => {
+                stack.pop();
+                prev_significant = Some(ch);
+            }
+            '}' if stack.last() == Some(&'{') => {
+                stack.pop();
+                prev_significant = Some(ch);
+            }
+            ',' if stack.is_empty() => {
+                pieces.push(&body[start..i]);
+                start = i + ch.len_utf8();
+                prev_significant = Some(ch);
+            }
+            _ => {
+                if !ch.is_whitespace() {
+                    prev_significant = Some(ch);
+                }
+            }
+        }
+    }
+    pieces.push(&body[start..]);
+    pieces
+}
+
+/// Rewrites one field regex value into a form upstream's field tokenizer
+/// accepts without changing what it matches: `,`/`}`/`=` literals become
+/// hex escapes (`\x2c`/`\x7d`/`\x3d`, also inside character classes and
+/// quoted spans), a literal `{` likewise, and a quantifier `{n[,m]}`
+/// (whose closing brace / inner comma would end the field upstream) is
+/// expanded over its preceding atom (`a{2,3}` -> `aa(?:a(?:a)?)?`).
+/// Returns `None` when the value uses a form this rewrite cannot expand
+/// confidently — the caller then falls back to the upstream parse.
+fn rewrite_field_value(value: &str) -> Option<String> {
+    struct Frame {
+        atoms: Vec<usize>,
+        group_start: usize,
+    }
+    let chars: Vec<char> = value.chars().collect();
+    let mut out = String::with_capacity(value.len() + 16);
+    let mut frames: Vec<Frame> = vec![Frame {
+        atoms: Vec::new(),
+        group_start: 0,
+    }];
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        match c {
+            '\\' => {
+                let start = out.len();
+                out.push('\\');
+                i += 1;
+                if i >= chars.len() {
+                    return None;
+                }
+                if chars[i] == 'x' {
+                    out.push('x');
+                    i += 1;
+                    for _ in 0..2 {
+                        if i < chars.len() && chars[i].is_ascii_hexdigit() {
+                            out.push(chars[i]);
+                            i += 1;
+                        } else {
+                            return None;
+                        }
+                    }
+                } else if chars[i] == 'u' && chars.get(i + 1) == Some(&'{') {
+                    let mut j = i + 2;
+                    while j < chars.len() && chars[j] != '}' {
+                        j += 1;
+                    }
+                    if j >= chars.len() {
+                        return None;
+                    }
+                    let unit: String = chars[i..=j].iter().collect();
+                    if unit.bytes().any(|b| matches!(b, b',' | b'{' | b'}' | b'=')) {
+                        return None;
+                    }
+                    out.push_str(&unit);
+                    i = j + 1;
+                } else {
+                    out.push(chars[i]);
+                    i += 1;
+                }
+                frames.last_mut()?.atoms.push(start);
+            }
+            '[' => {
+                let start = out.len();
+                out.push('[');
+                i += 1;
+                if i < chars.len() && chars[i] == '^' {
+                    out.push('^');
+                    i += 1;
+                }
+                let mut depth = 1usize;
+                let mut first = true;
+                while i < chars.len() && depth > 0 {
+                    let ch = chars[i];
+                    if ch == '\\' {
+                        out.push('\\');
+                        i += 1;
+                        if i >= chars.len() {
+                            return None;
+                        }
+                        out.push(chars[i]);
+                        i += 1;
+                        first = false;
+                        continue;
+                    }
+                    if ch == ']' && !(first && depth == 1) {
+                        depth -= 1;
+                        out.push(']');
+                        i += 1;
+                        first = false;
+                        continue;
+                    }
+                    if ch == '[' {
+                        depth += 1;
+                        out.push('[');
+                        i += 1;
+                        first = false;
+                        continue;
+                    }
+                    match ch {
+                        ',' => out.push_str("\\x2c"),
+                        '}' => out.push_str("\\x7d"),
+                        '{' => out.push_str("\\x7b"),
+                        '=' => out.push_str("\\x3d"),
+                        _ => out.push(ch),
+                    }
+                    i += 1;
+                    first = false;
+                }
+                if depth > 0 {
+                    return None;
+                }
+                frames.last_mut()?.atoms.push(start);
+            }
+            '(' => {
+                let group_start = out.len();
+                out.push('(');
+                i += 1;
+                frames.push(Frame {
+                    atoms: Vec::new(),
+                    group_start,
+                });
+            }
+            ')' => {
+                if frames.len() <= 1 {
+                    return None;
+                }
+                out.push(')');
+                i += 1;
+                let frame = frames.pop()?;
+                frames.last_mut()?.atoms.push(frame.group_start);
+            }
+            '|' => {
+                out.push('|');
+                i += 1;
+                frames.last_mut()?.atoms.clear();
+            }
+            '{' => {
+                // Try a quantifier `{n}` / `{n,}` / `{n,m}` (+ lazy suffix).
+                let mut j = i + 1;
+                let mut min_s = String::new();
+                while j < chars.len() && chars[j].is_ascii_digit() {
+                    min_s.push(chars[j]);
+                    j += 1;
+                }
+                let mut is_range = false;
+                let mut max_s = String::new();
+                if j < chars.len() && chars[j] == ',' {
+                    is_range = true;
+                    j += 1;
+                    while j < chars.len() && chars[j].is_ascii_digit() {
+                        max_s.push(chars[j]);
+                        j += 1;
+                    }
+                }
+                let quantifier = if !min_s.is_empty() && j < chars.len() && chars[j] == '}' {
+                    let min: u32 = min_s.parse().ok()?;
+                    let max: Option<Option<u32>> = if !is_range {
+                        Some(Some(min))
+                    } else if max_s.is_empty() {
+                        Some(None)
+                    } else {
+                        max_s.parse().ok().map(Some)
+                    };
+                    max.map(|m| (min, m, j))
+                } else {
+                    None
+                };
+                match quantifier {
+                    Some((min, max, close)) => {
+                        let frame = frames.last_mut()?;
+                        let atom_start = frame.atoms.pop()?;
+                        let atom = out[atom_start..].to_string();
+                        if atom.is_empty() || min > 10_000 || max.is_some_and(|m| m > 10_000) {
+                            return None;
+                        }
+                        let mut k = close + 1;
+                        if k < chars.len() && matches!(chars[k], '?' | '+') {
+                            k += 1; // lazy/possessive: match-existence is unchanged
+                        }
+                        out.truncate(atom_start);
+                        match max {
+                            Some(m) => {
+                                if m < min {
+                                    return None;
+                                }
+                                for _ in 0..min {
+                                    out.push_str(&atom);
+                                }
+                                let extra = m - min;
+                                if extra > 1000 {
+                                    return None;
+                                }
+                                let mut tail = String::new();
+                                for _ in 0..extra {
+                                    tail = format!("(?:{}{})?", atom, tail);
+                                }
+                                out.push_str(&tail);
+                            }
+                            None => {
+                                for _ in 0..min {
+                                    out.push_str(&atom);
+                                }
+                                out.push_str(&format!("(?:{})*", atom));
+                            }
+                        }
+                        frames.last_mut()?.atoms.clear();
+                        i = k;
+                    }
+                    None => {
+                        let start = out.len();
+                        out.push_str("\\x7b");
+                        i += 1;
+                        frames.last_mut()?.atoms.push(start);
+                    }
+                }
+            }
+            '}' => {
+                let start = out.len();
+                out.push_str("\\x7d");
+                i += 1;
+                frames.last_mut()?.atoms.push(start);
+            }
+            ',' => {
+                let start = out.len();
+                out.push_str("\\x2c");
+                i += 1;
+                frames.last_mut()?.atoms.push(start);
+            }
+            '=' => {
+                let start = out.len();
+                out.push_str("\\x3d");
+                i += 1;
+                frames.last_mut()?.atoms.push(start);
+            }
+            _ => {
+                let start = out.len();
+                out.push(c);
+                i += 1;
+                let frame = frames.last_mut()?;
+                if matches!(c, '?' | '*' | '+') && !frame.atoms.is_empty() {
+                    // Quantifier suffix: extends the previous atom's span.
+                } else {
+                    frame.atoms.push(start);
+                }
+            }
+        }
+    }
+    if frames.len() != 1 {
+        return None;
+    }
+    Some(out)
+}
+
+/// Parses a normalized directive with our own depth-aware scanner and,
+/// when a field value carries characters upstream's tokenizer would
+/// mis-split (`{2,3}` quantifiers, quoted commas, `=` in values), rebuilds
+/// an equivalent directive string whose field values are rewritten by
+/// [`rewrite_field_value`] and parses THAT upstream. Simple directives
+/// (no field value needs rewriting) and anything our scanner cannot parse
+/// confidently keep the plain upstream parse.
+fn parse_directive_lenient(candidate: &str) -> Option<tracing_subscriber::filter::Directive> {
+    let rewritten = rewrite_problematic_directive(candidate);
+    if let Some(built) = rewritten {
+        if let Ok(parsed) = built.parse::<tracing_subscriber::filter::Directive>() {
+            return Some(parsed);
+        }
+    }
+    candidate.parse().ok()
+}
+
+fn rewrite_problematic_directive(candidate: &str) -> Option<String> {
+    use std::str::FromStr as _;
+    let s = candidate.trim();
+    // Level separator at bracket depth zero (existing scanner).
+    let (head, level) = match level_separator_index(s) {
+        Some(eq) => {
+            let level = &s[eq + 1..];
+            if level.is_empty() || tracing_subscriber::filter::LevelFilter::from_str(level).is_err()
+            {
+                return None;
+            }
+            (&s[..eq], Some(level.to_string()))
+        }
+        None => (s, None),
+    };
+    let bracket = head.find('[')?;
+    let target = &head[..bracket];
+    let close = find_span_close(head, bracket)?;
+    if close != head.len() - 1 {
+        return None;
+    }
+    let inside = &head[bracket + 1..close];
+    // Field list: the first `{` at the span level (normalized directives
+    // have padding stripped, so span-name text before it is verbatim).
+    let mut fields: Vec<SegmentField> = Vec::new();
+    let mut span_name: Option<String> = None;
+    #[allow(clippy::characters_last)]
+    if let Some(brace) = inside.find('{') {
+        // The fields brace must close at the very end of the span body.
+        let fields_body_with_brace = &inside[brace..];
+        // Find its matching `}` (typed scan over the substring).
+        let mut stack: Vec<char> = Vec::new();
+        let mut close_brace: Option<usize> = None;
+        let mut escaped = false;
+        for (off, ch) in fields_body_with_brace.char_indices() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            match ch {
+                '\\' => escaped = true,
+                '[' | '{' => stack.push(ch),
+                ']' if stack.last() == Some(&'[') => {
+                    stack.pop();
+                }
+                '}' => {
+                    if stack.last() == Some(&'{') {
+                        stack.pop();
+                        if stack.is_empty() {
+                            close_brace = Some(off);
+                            break;
+                        }
+                    } else if stack.is_empty() {
+                        close_brace = Some(off);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let close_brace = close_brace?;
+        if brace + close_brace != inside.len() - 1 {
+            return None;
+        }
+        let span_part = &inside[..brace];
+        if !span_part.is_empty() {
+            span_name = Some(span_part.to_string());
+        }
+        let body = &inside[brace + 1..brace + close_brace];
+        for piece in split_field_pieces(body) {
+            if piece.is_empty() {
+                return None;
+            }
+            match piece.find('=') {
+                Some(eq) => {
+                    if eq == 0 {
+                        return None;
+                    }
+                    fields.push(SegmentField {
+                        name: piece[..eq].to_string(),
+                        value: Some(piece[eq + 1..].to_string()),
+                    });
+                }
+                None => fields.push(SegmentField {
+                    name: piece.to_string(),
+                    value: None,
+                }),
+            }
+        }
+    } else if !inside.is_empty() {
+        span_name = Some(inside.to_string());
+    }
+    if fields.is_empty() {
+        return None;
+    }
+    let mut rebuilt_fields: Vec<String> = Vec::with_capacity(fields.len());
+    let mut needs_rewrite = false;
+    for field in &fields {
+        match &field.value {
+            Some(value) => {
+                let rewritten = rewrite_field_value(value)?;
+                if rewritten != *value {
+                    needs_rewrite = true;
+                }
+                rebuilt_fields.push(format!("{}={}", field.name, rewritten));
+            }
+            None => rebuilt_fields.push(field.name.clone()),
+        }
+    }
+    if !needs_rewrite {
+        return None;
+    }
+    let mut out = String::with_capacity(candidate.len() + 32);
+    out.push_str(target);
+    out.push('[');
+    if let Some(span) = &span_name {
+        out.push_str(span);
+    }
+    out.push('{');
+    out.push_str(&rebuilt_fields.join(","));
+    out.push_str("}]");
+    if let Some(level) = &level {
+        out.push('=');
+        out.push_str(level);
+    }
+    Some(out)
+}
+
 fn collect_directives(segment: &str, valid: &mut Vec<tracing_subscriber::filter::Directive>) {
     // Oversized segments normalize to empty (the >64 KiB guard in
     // `normalize_directive`), but that must not drop absorbed siblings
@@ -793,7 +1347,7 @@ fn collect_directives(segment: &str, valid: &mut Vec<tracing_subscriber::filter:
     if directive.is_empty() {
         return;
     }
-    if let Ok(parsed) = directive.parse::<tracing_subscriber::filter::Directive>() {
+    if let Some(parsed) = parse_directive_lenient(&directive) {
         // An unbalanced whole must not swallow a bracketed sibling as
         // a field (`bad[{x=1,valid[{y=2}]=debug` parses as one `bad`
         // directive): when a later comma piece starts a fresh
@@ -1282,6 +1836,62 @@ mod tests {
         let text = filter.to_string();
         assert!(text.contains("valid=debug"), "{text}");
         assert!(!text.contains("bad"), "{text}");
+    }
+
+    #[test]
+    fn name_whitespace_runs_are_preserved_verbatim() {
+        // Internal runs in span names are name content, not padding:
+        // collapsing `my  span` to `my span` renames the span.
+        assert_eq!(
+            normalize_directive("t[my  span]=debug"),
+            "t[my  span]=debug"
+        );
+        // Punctuation-adjacent padding is still dropped.
+        assert_eq!(
+            normalize_directive("t[ my span ] = debug"),
+            "t[my span]=debug"
+        );
+    }
+
+    #[test]
+    fn nested_quantifier_brace_keeps_value_whitespace() {
+        // A `{2, 3}` quantifier inside a field value is value content:
+        // the space after its comma hugs no field boundary (the field
+        // frame is deeper than the nested brace frame), so it survives.
+        assert_eq!(
+            normalize_directive("t[{msg=a{2, 3}}] = debug"),
+            "t[{msg=a{2, 3}}]=debug"
+        );
+        assert_eq!(
+            normalize_directive("t[{msg=a[ , b]}] = debug"),
+            "t[{msg=a[ , b]}]=debug"
+        );
+    }
+
+    #[test]
+    fn field_values_with_quantifiers_equals_and_quoted_commas_survive() {
+        // Upstream's field tokenizer ends a field at any `,`/`}` and
+        // truncates values at a second `=`; our custom parse rewrites
+        // those values (quantifier expansion, hex escapes) so the whole
+        // directive still parses as ONE directive with its level intact.
+        let filter = build_env_filter("t[{msg=a{2,3}}]=info, valid=debug", "dflt=info");
+        let text = filter.to_string();
+        assert!(text.contains("t[{msg=aa"), "quantifier expanded: {text}");
+        assert!(text.contains("]=info"), "{text}");
+        assert!(text.contains("valid=debug"), "sibling survives: {text}");
+        assert!(!text.contains("dflt"), "not the fallback: {text}");
+
+        let filter = build_env_filter("t[{msg=a=b}]=info", "dflt=info");
+        let text = filter.to_string();
+        assert!(text.contains("x3d"), "= encoded, not truncated: {text}");
+        assert!(text.contains("]=info"), "{text}");
+        assert!(!text.contains("dflt"), "not the fallback: {text}");
+
+        let filter = build_env_filter(r#"t[{msg="a,b"}]=info"#, "dflt=info");
+        let text = filter.to_string();
+        assert!(text.contains("x2c"), "quoted comma encoded: {text}");
+        assert!(text.contains("]=info"), "{text}");
+        assert!(!text.contains("dflt"), "not the fallback: {text}");
     }
 
     #[test]

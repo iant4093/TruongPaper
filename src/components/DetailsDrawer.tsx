@@ -25,13 +25,15 @@ const safeErrorText = (err: unknown): string => {
     if (err instanceof Error) {
       try {
         const message: unknown = err.message;
-        if (typeof message === 'string' && message !== '') return message;
+        // Whitespace-only extracted text counts as blank (it would
+        // render an empty toast) — fall through to the generic text.
+        if (typeof message === 'string' && message.trim() !== '') return message;
       } catch { /* fall through to String(err) */ }
     }
   } catch { /* fall through to String(err) */ }
   try {
     const text = String(err);
-    if (typeof text === 'string' && text !== '') return text;
+    if (typeof text === 'string' && text.trim() !== '') return text;
   } catch { /* generic fallback below */ }
   return 'Unknown error';
 };
@@ -43,10 +45,28 @@ const safeErrorText = (err: unknown): string => {
  *  so a remounted drawer's Remove must see it — the instance-local
  *  `applying` state alone resets on remount and the race check missed
  *  the still-running apply. */
-const drawerApplyingSnapshot = new Set<string>();
-const beginDrawerApply = (wallpaperId: string): void => { drawerApplyingSnapshot.add(wallpaperId); };
-const endDrawerApply = (wallpaperId: string): void => { drawerApplyingSnapshot.delete(wallpaperId); };
-const isDrawerApplyInFlight = (wallpaperId: string): boolean => drawerApplyingSnapshot.has(wallpaperId);
+/** Refcounted per wallpaper id: overlapping applies for the same id
+ *  (a remounted drawer instance + the original still finishing) must
+ *  not clear each other's mark when the first one ends — the bare Set
+ *  deleted on first end while the second flight still ran, so a
+ *  Remove racing the second flight saw no apply in flight. */
+const drawerApplyingCounts = new Map<string, number>();
+/** Entry guard (beginWallpaperFavorite/Removing parity): returns false
+ *  WITHOUT registering when an apply for this wallpaper is already in
+ *  flight, so a second apply cannot start (or double-register) over
+ *  the first. */
+const beginDrawerApply = (wallpaperId: string): boolean => {
+  const current = drawerApplyingCounts.get(wallpaperId) ?? 0;
+  if (current > 0) return false;
+  drawerApplyingCounts.set(wallpaperId, current + 1);
+  return true;
+};
+const endDrawerApply = (wallpaperId: string): void => {
+  const current = drawerApplyingCounts.get(wallpaperId) ?? 0;
+  if (current <= 1) drawerApplyingCounts.delete(wallpaperId);
+  else drawerApplyingCounts.set(wallpaperId, current - 1);
+};
+const isDrawerApplyInFlight = (wallpaperId: string): boolean => (drawerApplyingCounts.get(wallpaperId) ?? 0) > 0;
 
 /** Any apply in flight for this wallpaper, across surfaces: this drawer's
  *  shared registry, a store-level applying marker when the store exposes
@@ -65,6 +85,53 @@ const isApplyInFlightForWallpaper = (wallpaperId: string, workshopId?: string): 
   try { if (workshopId && isWorkshopPreviewApplyInFlight(workshopId)) return true; } catch { /* guarded */ }
   return false;
 };
+
+/** Shared-registry tracking for CARD/other-surface applies: the
+ *  WallpaperCard apply flight lives in its parent view's local state
+ *  and registers nowhere, so a drawer Remove could race it (the
+ *  registry consults above only saw DRAWER applies). Wrap the store's
+ *  applyMonitorSource (the setPhotoFilter-tracking precedent in
+ *  SourceDetails): every workshop apply from any surface increments
+ *  the refcount for its wallpaper id for the flight's duration and
+ *  delegates exactly once. Re-wrapped whenever the store action
+ *  identity changes (a replaced action is tracked too); the wrapper
+ *  always delegates — the entry guard is the drawer's own apply. */
+type ApplyMonitorSourceFn = ReturnType<typeof useAppStore.getState>['applyMonitorSource'];
+let wrappedApplyMonitorSource: ApplyMonitorSourceFn | null = null;
+const wrapApplyMonitorSource = (): void => {
+  try {
+    const current: unknown = useAppStore.getState().applyMonitorSource;
+    if (typeof current !== 'function') return;
+    if (current === wrappedApplyMonitorSource) return;
+    const original = current as ApplyMonitorSourceFn;
+    const wrapped: ApplyMonitorSourceFn = async (monitorId, source) => {
+      let wid: string | undefined;
+      try {
+        const s = source as { kind?: unknown; wallpaperId?: unknown } | null;
+        if (s && s.kind === 'workshop' && typeof s.wallpaperId === 'string' && s.wallpaperId !== '') wid = s.wallpaperId;
+      } catch { wid = undefined; }
+      if (wid) {
+        try { drawerApplyingCounts.set(wid, (drawerApplyingCounts.get(wid) ?? 0) + 1); } catch { /* registry best-effort */ }
+      }
+      try {
+        return await original(monitorId, source);
+      } finally {
+        if (wid) { try { endDrawerApply(wid); } catch { /* registry best-effort */ } }
+      }
+    };
+    wrappedApplyMonitorSource = wrapped;
+    useAppStore.setState({ applyMonitorSource: wrapped });
+  } catch { /* tracking best-effort: applies still delegate unwrapped */ }
+};
+wrapApplyMonitorSource();
+try {
+  useAppStore.subscribe((state) => {
+    try {
+      const current: unknown = (state as { applyMonitorSource?: unknown } | null)?.applyMonitorSource;
+      if (typeof current === 'function' && current !== wrappedApplyMonitorSource) wrapApplyMonitorSource();
+    } catch { /* subscription check best-effort */ }
+  });
+} catch { /* subscription unavailable: module-load wrap stands */ }
 
 /** The photo a display actually DRAWS, span-routed (PlaybackBar
  *  `drawnPlaybackFor` parity): in span mode the routed span source's
@@ -119,25 +186,69 @@ export const DetailsDrawer: React.FC<{
   onPlaylistDeleted?: (playlistId: string) => void;
 }> = ({ closeRef, onClose, onNavigate, active = true, onPlaylistDeleted }) => {
   const photoSource = useAppStore((s) => s.selectedPhotoSource);
-  const selected = useAppStore((s) => s.wallpapers.find((w) => w.wallpaperId === s.selectedWallpaperId));
-  const playlist = useAppStore((s) => s.playlists.find((p) => p.playlistId === s.selectedPlaylistId));
+  // Guarded selectors: foreign seeded slices (non-array lists, null/
+  // partial/throwing entries, a missing diagnostics map) must degrade
+  // to "no selection" instead of throwing out of the selector and
+  // taking the whole drawer down.
+  const selected = useAppStore((s) => {
+    try {
+      const list: unknown = s.wallpapers;
+      if (!Array.isArray(list)) return undefined;
+      const id = s.selectedWallpaperId;
+      return list.find((w) => { try { return !!w && (w as { wallpaperId?: unknown }).wallpaperId === id; } catch { return false; } }) as typeof s.wallpapers[number] | undefined;
+    } catch { return undefined; }
+  });
+  const playlist = useAppStore((s) => {
+    try {
+      const list: unknown = s.playlists;
+      if (!Array.isArray(list)) return undefined;
+      const id = s.selectedPlaylistId;
+      return list.find((p) => { try { return !!p && (p as { playlistId?: unknown }).playlistId === id; } catch { return false; } }) as typeof s.playlists[number] | undefined;
+    } catch { return undefined; }
+  });
   const monitor = useAppStore(useShallow((s) => {
-    const m = s.monitors.find((x) => x.monitorId === s.selectedMonitorId) ?? s.monitors[0];
-    return {
-      id: m?.monitorId, sourceKind: m?.activeSource.kind,
-      sourceWallpaperId: m?.activeSource.kind === 'workshop' ? m.activeSource.wallpaperId : undefined,
-      sourcePlaylistId: m?.activeSource.kind === 'playlist' ? m.activeSource.playlistId : undefined,
-    };
+    try {
+      const list = Array.isArray(s.monitors) ? s.monitors : [];
+      const m = list.find((x) => { try { return !!x && x.monitorId === s.selectedMonitorId; } catch { return false; } }) ?? list[0];
+      let sourceKind: unknown;
+      let sourceWallpaperId: string | undefined;
+      let sourcePlaylistId: string | undefined;
+      try {
+        const src = m?.activeSource;
+        sourceKind = src?.kind;
+        if (src && src.kind === 'workshop') sourceWallpaperId = src.wallpaperId;
+        else if (src && src.kind === 'playlist') sourcePlaylistId = src.playlistId;
+      } catch { sourceKind = undefined; sourceWallpaperId = undefined; sourcePlaylistId = undefined; }
+      return {
+        id: m?.monitorId, sourceKind,
+        sourceWallpaperId,
+        sourcePlaylistId,
+      };
+    } catch {
+      return { id: undefined, sourceKind: undefined, sourceWallpaperId: undefined, sourcePlaylistId: undefined };
+    }
   }));
   const photoPreview = useAppStore((s) => {
-    const m = s.monitors.find((x) => x.monitorId === s.selectedMonitorId) ?? s.monitors[0];
-    // Span-routed drawn photo first (see drawnPhotoForMonitor); the
-    // unused queue head is only the nothing-drawn-yet preview fallback.
-    let queued: PhotoItem | undefined;
-    try { queued = s.photoStatus?.unusedQueue?.[0]; } catch { queued = undefined; }
-    return photoPreviewSrc(drawnPhotoForMonitor(s, m?.monitorId) ?? queued);
+    try {
+      const list = Array.isArray(s.monitors) ? s.monitors : [];
+      const m = list.find((x) => { try { return !!x && x.monitorId === s.selectedMonitorId; } catch { return false; } }) ?? list[0];
+      // Span-routed drawn photo first (see drawnPhotoForMonitor); the
+      // unused queue head is only the nothing-drawn-yet preview fallback.
+      let queued: PhotoItem | undefined;
+      try { queued = s.photoStatus?.unusedQueue?.[0]; } catch { queued = undefined; }
+      return photoPreviewSrc(drawnPhotoForMonitor(s, m?.monitorId) ?? queued);
+    } catch { return undefined; }
   });
-  const diagnostics = useAppStore((s) => (selected ? s.diagnosticsByWallpaper[selected.wallpaperId] : undefined));
+  const diagnostics = useAppStore((s) => {
+    try {
+      if (!selected) return undefined;
+      const map: unknown = s.diagnosticsByWallpaper;
+      if (!map || typeof map !== 'object') return undefined;
+      let wid: unknown;
+      try { wid = selected.wallpaperId; } catch { return undefined; }
+      return (map as Record<string, unknown>)[wid as string] as string[] | undefined;
+    } catch { return undefined; }
+  });
   const applyMonitorSource = useAppStore((s) => s.applyMonitorSource);
   const deleteWallpaper = useAppStore((s) => s.deleteWallpaper);
   const setWallpaperFavorite = useAppStore((s) => s.setWallpaperFavorite);
@@ -549,6 +660,11 @@ export const DetailsDrawer: React.FC<{
   }, [removing, closeRef, selected?.wallpaperId, modalOpenPresent]);
 
   if (!photoSource && !selected && !playlist) return null;
+  // Guarded item count: a foreign playlist entry with missing/non-array
+  // (or throwing) `items` reads as 0 instead of throwing at render.
+  const playlistItemCount = ((): number => {
+    try { return playlist && Array.isArray(playlist.items) ? playlist.items.length : 0; } catch { return 0; }
+  })();
   const title = photoSource ? 'Ian Truong Photography' : playlist ? playlist.name : selected!.title;
   const source: WallpaperSource = photoSource ? { kind: 'photo_api' }
     : playlist ? { kind: 'playlist', playlistId: playlist.playlistId } : { kind: 'workshop', wallpaperId: selected!.wallpaperId };
@@ -559,7 +675,15 @@ export const DetailsDrawer: React.FC<{
     // from a remounted drawer instance must see this flight even after
     // this instance's local `applying` state is gone.
     const applyingWallpaperId = selected?.wallpaperId;
-    if (applyingWallpaperId) beginDrawerApply(applyingWallpaperId);
+    // Entry guard on the shared registry: an apply already in flight
+    // for this wallpaper (another drawer instance) refuses this start
+    // instead of double-applying over it (local `applying` above only
+    // sees THIS instance).
+    let beganDrawerApply = false;
+    if (applyingWallpaperId) {
+      beganDrawerApply = beginDrawerApply(applyingWallpaperId);
+      if (!beganDrawerApply) return;
+    }
     setApplying(true);
     try {
       if (selected?.type === 'application' && !await ensureApplicationTrusted(selected)) {
@@ -573,7 +697,7 @@ export const DetailsDrawer: React.FC<{
       toast.success(`Now showing ${title}`);
     } catch (err) { toast.error(err, `Could not set ${title}`); }
     finally {
-      if (applyingWallpaperId) endDrawerApply(applyingWallpaperId);
+      if (beganDrawerApply && applyingWallpaperId) endDrawerApply(applyingWallpaperId);
       setApplying(false);
     }
   };
@@ -681,7 +805,7 @@ export const DetailsDrawer: React.FC<{
       </div>
       <div className="inspector-selection">
         <h3>{title}</h3>
-        {playlist && <div className="inspector-facts">Playlist · {plural(playlist.items.length, 'item')}</div>}
+        {playlist && <div className="inspector-facts">Playlist · {plural(playlistItemCount, 'item')}</div>}
         {selected && (
           <div className="inspector-facts">
             {WALLPAPER_TYPE_LABEL[selected.type]} · {formatBytes(selected.bytes)}{selected.windowsOnly ? ' · Windows only' : ''}

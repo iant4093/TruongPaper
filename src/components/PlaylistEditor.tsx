@@ -317,7 +317,9 @@ export const PlaylistEditor: React.FC<{
   const commitPhotosPerRound = (rawText: string, fromEnter: boolean): boolean => {
     const trimmed = rawText.trim();
     const parsed = trimmed === '' ? NaN : Number(trimmed);
-    if (!Number.isFinite(parsed)) {
+    // Fractional counts (2.5) are invalid intermediates like non-numbers:
+    // committing them silently truncated via Array.from's length coercion.
+    if (!Number.isFinite(parsed) || !Number.isInteger(parsed)) {
       if (!fromEnter) setPhotoDrawsText(null);
       return false;
     }

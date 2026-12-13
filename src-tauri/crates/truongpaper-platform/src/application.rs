@@ -1039,31 +1039,45 @@ mod imp {
             self.suspended_state_complete(self.requested_suspended.load(Ordering::Acquire))
         }
 
-        /// Owning pid of `hwnd` (0 when the window is gone/invalid).
-        fn window_owner_pid(hwnd: HWND) -> u32 {
+        /// Owning pid of `hwnd`, or `None` when the owner-pid read
+        /// itself failed (round-41): `GetWindowThreadProcessId`
+        /// returns a 0 thread id on failure — and a real window's
+        /// owner is never pid 0 — so a 0 result is UNKNOWN ownership,
+        /// not a proven-foreign pid. The old `u32` shape conflated
+        /// the two, letting a transient read failure clear the
+        // tracked/stored HWND (see `window_ownership` callers).
+        fn window_owner_pid(hwnd: HWND) -> Option<u32> {
             let mut pid = 0u32;
             // SAFETY: `pid` outlives the call; the API accepts any handle value.
-            unsafe {
-                GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            let thread_id = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+            if thread_id == 0 || pid == 0 {
+                None
+            } else {
+                Some(pid)
             }
-            pid
         }
 
         /// Ownership of `hwnd`: `Some(true)` when it exists and is owned
         /// by a process still in the job, `Some(false)` when it is provably
-        /// not ours (gone, or its owner is not in a successfully queried
-        /// job list), and `None` when ownership is *unknown* because the
-        /// job pid query failed/overflowed. `None` must never be treated
-        /// as proven-not-ours: the fail-empty pid list says nothing about
-        /// the window, so callers keep the stored HWND and skip this pass
-        /// instead of clearing it and re-finding against an empty list.
+        /// not ours (gone, or a successfully read owner pid is not in a
+        /// successfully queried job list), and `None` when ownership is
+        /// *unknown* because the job pid query failed/overflowed OR the
+        /// owner-pid read itself failed (round-41). `None` must never be
+        /// treated as proven-not-ours: the fail-empty pid list — or a
+        /// failed pid read — says nothing about the window, so callers
+        /// keep the stored/tracked HWND and skip this pass instead of
+        /// clearing it and losing a tool-bit window `EnumWindows`
+        /// cannot re-find.
         fn window_ownership(&self, hwnd: HWND) -> Option<bool> {
             // SAFETY: `IsWindow` accepts any value.
             if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
                 return Some(false);
             }
             match self.pids_result() {
-                Ok(pids) => Some(pids.contains(&Self::window_owner_pid(hwnd))),
+                Ok(pids) => match Self::window_owner_pid(hwnd) {
+                    Some(pid) => Some(pids.contains(&pid)),
+                    None => None,
+                },
                 Err(_) => None,
             }
         }
@@ -1173,9 +1187,27 @@ mod imp {
             let mut tracked_stored: Option<HWND> = None;
             if let Some(h) = stored {
                 let hwnd = HWND(h as *mut _);
+                // Unknown owner-pid read (round-41): the stored window
+                // exists but its owner pid could not be read this pass.
+                // That is unknown ownership, never proven-foreign —
+                // preserve the stored slot (and the tracked slot with
+                // it, whenever `attached_hwnd == stored`, regardless of
+                // looks-attached or plausibility: the direct-HWND
+                // recheck path) and skip the re-find entirely this
+                // pass, mirroring the `pids_result` failure return at
+                // the top. Clearing here on a transient read failure
+                // would forget a tool-bit window `EnumWindows` cannot
+                // re-find. A window that dies in the race is proven
+                // dead next pass (`IsWindow` false below).
+                // SAFETY: `IsWindow` accepts any value.
+                if unsafe { IsWindow(Some(hwnd)) }.as_bool()
+                    && Self::window_owner_pid(hwnd).is_none()
+                {
+                    return (None, true);
+                }
                 // SAFETY: `IsWindow`/`IsWindowVisible` accept any value.
                 if unsafe { IsWindow(Some(hwnd)) }.as_bool()
-                    && pids.contains(&Self::window_owner_pid(hwnd))
+                    && Self::window_owner_pid(hwnd).is_some_and(|pid| pids.contains(&pid))
                 {
                     // Verified attached-by-us (round-38): tracked HWND
                     // for this spawn and still a desktop `WS_CHILD`.
@@ -1522,8 +1554,11 @@ mod imp {
             // the tracked value is forgotten only when the window is
             // proven foreign/dead (`window_ownership == Some(false)`:
             // `IsWindow` false, or a successful job-pid query that
-            // does not contain its owner). Unknown ownership (`None`,
-            // failed/overflowing pid query) also retains it.
+            // does not contain its owner). Unknown ownership (`None`:
+            // failed/overflowing job-pid query, or a failed owner-pid
+            // read — round-41) also retains it, tracked AND stored:
+            // a still-ours failed attach keeps both slots for the
+            // direct-HWND recheck retry.
             // SAFETY: read-only queries on `hwnd`.
             let looks_attached = unsafe { window_looks_attached_by_us(hwnd) };
             if attached {

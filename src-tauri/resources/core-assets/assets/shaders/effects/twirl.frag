@@ -20,7 +20,7 @@ vec2 rotateAround(vec2 uv, vec2 center, float angle, float aspect) {
 void main() {
 	float aspect = g_Texture0Resolution.z / max(g_Texture0Resolution.w, 1.0);
 	float r = length((v_TexCoord - g_Center) * vec2(aspect, 1.0));
-	float falloff = 1.0 - saturate(r / g_Size);
+	float falloff = 1.0 - saturate(r / max(g_Size, 1e-4));
 	float angle = g_Strength * falloff * falloff * texSample2D(g_Texture1, v_TexCoord).r;
 	gl_FragColor = texSample2D(g_Texture0, rotateAround(v_TexCoord, g_Center, angle, aspect));
 }

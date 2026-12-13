@@ -6101,32 +6101,55 @@ describe('round-9 landing/tombstone race pins', () => {
     // serialization-shaped error, and the write must reject with that
     // error and publish NOTHING (no-landed: the pre-write confirmed
     // map stands, never the intended patch).
+    // Round-41 #3: the pre-write confirmed seed and the rollback re-read
+    // return deliberately DIFFER (distinct maps) so the publish assertion
+    // below can tell WHICH source published: the distinct rollback map,
+    // never the identical-valued seed (with identical maps a broken
+    // rollback publish that merely kept the seed would still pass).
+    const confirmedSeedCaptions = { M9: { time: true, album: false, exif: false } };
+    const rollbackRereadCaptions = { M8: { time: false, album: true, exif: true } };
     const runSerializeRejectLeg = async (patchCaptions: unknown, expectedMessage: RegExp) => {
       invokeMock.mockClear();
       useAppStore.setState({
-        settings: { fpsCap: 30, photoCaptionByMonitor: { M9: { time: true, album: false, exif: false } } } as never,
+        settings: { fpsCap: 30, photoCaptionByMonitor: confirmedSeedCaptions } as never,
       });
       let updateAttempts = 0;
-      invokeMock.mockImplementation(async (cmd: string) => {
+      let settingsGetAttempts = 0;
+      invokeMock.mockImplementation(async (cmd: string, args?: unknown) => {
         if (cmd === 'settings_update') {
           updateAttempts += 1;
-          // The invoke-boundary serialization failure production
-          // surfaces before anything reaches the backend.
-          throw new Error('Failed to serialize settings patch for invoke');
+          // Round-41 #2: the mock must ACTUALLY serialize the invoke args
+          // (as Tauri's invoke boundary does) and throw only on a real
+          // serialization failure (circular structure / throwing toJSON),
+          // instead of unconditionally throwing — an unconditional throw
+          // would also reject a serializable patch and could not
+          // distinguish a leg whose patch became serializable.
+          try {
+            JSON.stringify(args);
+          } catch (serializeError) {
+            throw new Error(`Failed to serialize settings patch for invoke: ${(serializeError as Error).message}`);
+          }
+          // Serializable args would land in prod; returning here lets the
+          // leg's rejects-assertion fail loudly if a patch stops being
+          // unserializable, rather than hiding it behind a blanket throw.
+          return null;
         }
         if (cmd === 'settings_get') {
-          return { fpsCap: 30, photoCaptionByMonitor: { M9: { time: true, album: false, exif: false } } };
+          settingsGetAttempts += 1;
+          return { fpsCap: 30, photoCaptionByMonitor: rollbackRereadCaptions };
         }
         return null;
       });
       await expect(useAppStore.getState().updateSettings({ photoCaptionByMonitor: patchCaptions } as never))
         .rejects.toThrow(expectedMessage);
       expect(updateAttempts).toBe(1);
-      // No-landed: the published map is the pre-write confirmed one —
-      // the intended M1 patch never landed or published.
-      expect(useAppStore.getState().settings?.photoCaptionByMonitor).toEqual({
-        M9: { time: true, album: false, exif: false },
-      });
+      // The rollback re-read ran (its distinct map is the publish source)…
+      expect(settingsGetAttempts).toBeGreaterThanOrEqual(1);
+      // No-landed: the published map is the rollback re-read's DISTINCT
+      // map — not the pre-write confirmed seed, and never the intended
+      // M1 patch (which never landed or published).
+      expect(useAppStore.getState().settings?.photoCaptionByMonitor).toEqual(rollbackRereadCaptions);
+      expect(useAppStore.getState().settings?.photoCaptionByMonitor).not.toEqual(confirmedSeedCaptions);
     };
     // Leg G — circular part: unserializable before the backend; the
     // invoke rejects at the boundary and the write rejects no-landed.
@@ -6595,6 +6618,36 @@ it('round-39 #27 (slice96): settings.rs caption-refresh STRUCTURAL pin — gate 
     expect(ancestorHeader).not.toContain('settings.lock');
   }
   expect(ancestorHeaders.filter((h) => h === 'if overlay_applied && !updater_shutdown()')).toHaveLength(1);
+  // Round-41 #1: headers alone are escapable — a lock acquired by a
+  // STATEMENT inside an enclosing block (e.g. `let _g =
+  // state.settings.lock();` as a direct statement of the fn body or of
+  // the gate block, before the refresh) holds the lock across the
+  // refresh while no ancestor HEADER carries `.lock()`. Track, for
+  // EVERY enclosing block, its DIRECT statements before the refresh:
+  // blank out every nested `{...}` block inside the enclosing span
+  // (closed siblings such as the lock-publish closure, and the child
+  // block on the path to the refresh), leaving only text at this
+  // block's own depth. A `settings.lock()` (or any `.lock()`)
+  // acquisition in that direct text is a lock held at the refresh and
+  // fails. The legitimate earlier lock closure does NOT trip this: it
+  // is a nested block, blanked here, and it releases before the gate.
+  for (const block of enclosing) {
+    const direct = stripped.slice(block.open + 1, refreshOffset).split('');
+    for (const nested of pairs) {
+      if (nested.open <= block.open || nested.close >= block.close) continue;
+      const from = Math.max(nested.open - (block.open + 1), 0);
+      const to = Math.min(nested.close - (block.open + 1) + 1, direct.length);
+      for (let k = from; k < to; k += 1) {
+        if (direct[k] !== '\n') direct[k] = ' ';
+      }
+      // The child block enclosing the refresh extends past refreshOffset:
+      // blanking up to its close (clamped above) already covered the
+      // segment end; its interior statements are checked at ITS level.
+    }
+    const directText = direct.join('');
+    expect(directText).not.toContain('settings.lock');
+    expect(directText).not.toContain('.lock()');
+  }
   // And the refresh is AFTER the settings-lock closure that publishes
   // the new settings (the lock release the recheck exists for).
   const lockPublish = stripped.indexOf('*guard = after.clone();');

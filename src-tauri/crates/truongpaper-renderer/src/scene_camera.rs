@@ -210,10 +210,49 @@ fn div_pow2_exp(v: f64, e: i32) -> f64 {
 /// spelling. A `{"value": null}` camera wrapper unwraps to null and
 /// is not a camera.
 pub fn collect_camera_objects(raw_scene: &Value) -> Vec<CameraObjectRef> {
-    let Some(objects) = unwrap_camera_value(raw_scene)
+    // Sole-element array wrappers (`[{"value": [{…objects…}]}]`,
+    // `objects: [{"value": […]}]`, an entry held as `[{…}]`) unwrap
+    // like the object wrappers at every level: the objects ARRAY
+    // itself could sit behind one and was missed by the entries-only
+    // unwrapping (an array's single element unwrapping to an array is
+    // the objects array; an entry's single element unwrapping to an
+    // object is the entry — indices stay array positions either way).
+    fn unwrap_wrappers<'a>(mut v: &'a Value) -> &'a Value {
+        loop {
+            v = unwrap_camera_value(v);
+            if let Value::Array(a) = v {
+                if a.len() == 1 {
+                    let inner = unwrap_camera_value(&a[0]);
+                    if matches!(inner, Value::Object(_) | Value::Array(_)) {
+                        v = inner;
+                        continue;
+                    }
+                }
+            }
+            return v;
+        }
+    }
+    fn unwrap_objects<'a>(mut v: &'a Value) -> Option<&'a Vec<Value>> {
+        loop {
+            v = unwrap_camera_value(v);
+            match v {
+                Value::Array(a) => {
+                    if a.len() == 1 {
+                        let inner = unwrap_camera_value(&a[0]);
+                        if inner.as_array().is_some() {
+                            v = inner;
+                            continue;
+                        }
+                    }
+                    return Some(a);
+                }
+                _ => return None,
+            }
+        }
+    }
+    let Some(objects) = unwrap_wrappers(raw_scene)
         .get("objects")
-        .map(unwrap_camera_value)
-        .and_then(Value::as_array)
+        .and_then(unwrap_objects)
     else {
         return Vec::new();
     };
@@ -221,7 +260,7 @@ pub fn collect_camera_objects(raw_scene: &Value) -> Vec<CameraObjectRef> {
         .iter()
         .enumerate()
         .filter_map(|(object_index, o)| {
-            let o = unwrap_camera_value(o);
+            let o = unwrap_wrappers(o);
             let is_camera = o
                 .get("camera")
                 .map(unwrap_camera_value)
@@ -761,56 +800,52 @@ fn active_camera_inner(
                 ],
             ]
         };
-        let mul_mat3 = |a: &Mat3x3, b: &Mat3x3| -> Mat3x3 {
-            // Intermediates stay unclamped f64: clamping each composed
-            // entry to the f32 range here destroys ratios between
-            // entries when a later ancestor with an opposite-huge scale
-            // cancels them back into range. Only the final cast below
-            // clamps (to the f32 result range).
-            let mut out = [[0.0f64; 3]; 3];
+        // Per-COLUMN exponent-split rescaling: each column is divided
+        // by its own `2^k` (stepwise chunks, exact) with the exponent
+        // tracked separately. A single GLOBAL rescale (the previous
+        // scheme) divided every column by the largest entry's power:
+        // a column whose entries sat >1e308 below the dominant column
+        // (opposite-huge non-uniform ancestor scales) underflowed to
+        // zero during the chunked division and its axis direction was
+        // lost even though the column alone was perfectly
+        // representable. Per-column exponents preserve every column;
+        // positive per-column factors preserve each column direction
+        // and the determinant sign, and the mirrored inverse at the
+        // end divides ROW r by `2^E_r` (the exact inverse scaling).
+        let normalize_columns = |m: &Mat3x3| -> (Mat3x3, [i32; 3]) {
+            let mut scaled = *m;
+            let mut exps = [0i32; 3];
             for col in 0..3 {
-                for row in 0..3 {
-                    out[col][row] =
-                        a[0][row] * b[col][0] + a[1][row] * b[col][1] + a[2][row] * b[col][2];
+                let col_max = scaled[col].iter().fold(0.0f64, |a, v| a.max(v.abs()));
+                if col_max > 0.0 && col_max.is_finite() {
+                    let e = pow2_floor_exp(col_max);
+                    divide_by_pow2_exp(&mut scaled[col], e);
+                    exps[col] = e;
                 }
             }
-            out
+            (scaled, exps)
         };
-        // Rescale a composed orientation by its largest entry magnitude
-        // when extreme (>1e150 or <1e-150): applied to both operands
-        // before each multiply and to the product after, so huge/tiny
-        // ancestor scale chains cannot overflow f64 to inf/NaN (or
-        // underflow to zero) mid-composition before the final rescale
-        // below ever sees them. A positive global scale preserves every
-        // column direction and the determinant sign.
-        // Returns the rescaled matrix and the power-of-two exponent it
-        // was divided by (0 when not extreme): dividing by `2^k` in
-        // stepwise chunks is exact, preserving small entries' ratios
-        // to the largest entry instead of rounding every entry through
-        // one division by a non-power-of-two magnitude. The caller
-        // folds every exponent into a cumulative `CumScale` so the
-        // true orientation magnitude is recoverable at the end (the
-        // mirrored inverse divides by the TOTAL cumulative factor, not
-        // just the final rescale).
-        let rescale_extreme = |m: &Mat3x3| -> (Mat3x3, i32) {
-            let max_mag = m.iter().flatten().fold(0.0f64, |a, v| a.max(v.abs()));
-            if max_mag > 0.0 && max_mag.is_finite() && (max_mag > 1e150 || max_mag < 1e-150) {
-                let e = pow2_floor_exp(max_mag);
-                let mut scaled = *m;
-                for col in &mut scaled {
-                    divide_by_pow2_exp(col, e);
+        // `A * v` for `A = A_scaled * diag(2^a_exp)`, returned as
+        // `(w, emax)` with `A * v = 2^emax * w`: each term is divided
+        // by `2^(emax - a_exp[i])` in chunks before the sum, so no
+        // intermediate product overflows/underflows a single `powi`
+        // factor (the eye apply previously multiplied the UNSCALED
+        // ancestor matrix, overflowing to inf before any rescale).
+        let apply_scaled = |a_scaled: &Mat3x3, a_exp: &[i32; 3], v: [f64; 3]| -> ([f64; 3], i32) {
+            let emax = (0..3)
+                .filter(|&i| v[i] != 0.0)
+                .map(|i| a_exp[i])
+                .max()
+                .unwrap_or(0);
+            let mut out = [0.0f64; 3];
+            for row in 0..3 {
+                let mut sum = 0.0f64;
+                for i in 0..3 {
+                    sum += a_scaled[i][row] * div_pow2_exp(v[i], emax - a_exp[i]);
                 }
-                (scaled, e)
-            } else {
-                (*m, 0)
+                out[row] = sum;
             }
-        };
-        let apply_mat3 = |m: &Mat3x3, v: [f64; 3]| -> [f64; 3] {
-            [
-                m[0][0] * v[0] + m[1][0] * v[1] + m[2][0] * v[2],
-                m[0][1] * v[0] + m[1][1] * v[1] + m[2][1] * v[2],
-                m[0][2] * v[0] + m[1][2] * v[1] + m[2][2] * v[2],
-            ]
+            (out, emax)
         };
         let attachment_of =
             |idx: usize| -> Vec3 { sane(attachments.get(idx).copied().unwrap_or(Vec3::ZERO)) };
@@ -821,23 +856,27 @@ fn active_camera_inner(
             origin0.y as f64 + att0.y as f64,
             origin0.z as f64 + att0.z as f64,
         ];
-        let mut orient = rot_scale(local_quat, local_scale);
-        // Cumulative rescale factors: `orient_cum` for the orientation
-        // composition (every `rescale_extreme` division), `eye_cum` for
-        // the eye below (true eye = eye64 × eye_cum). Tracked as
-        // exponent pairs so repeated extreme factors neither overflow
-        // nor underflow before opposite-huge factors cancel them.
-        let mut orient_cum = CumScale::unit();
+        let (mut orient, mut orient_col_exp) =
+            normalize_columns(&rot_scale(local_quat, local_scale));
+        // Cumulative eye rescale factor (true eye = eye64 × eye_cum),
+        // tracked as a mantissa×10^exp pair so repeated extreme
+        // factors neither overflow nor underflow before opposite-huge
+        // factors cancel them. (The orientation carries per-column
+        // pow2 exponents instead — see `normalize_columns`.)
         let mut eye_cum = CumScale::unit();
         for &anc in &chain[1..] {
             let (a_origin, a_quat, a_scale) = local_trs(anc);
             let a_att = attachment_of(anc);
             let a_mat = rot_scale(a_quat, a_scale);
+            let (a_scaled, a_exp) = normalize_columns(&a_mat);
             // `a_mat` is already R*S: apply it ONCE to the eye (scaling
             // first and multiplying again applied S twice). `eye64` is
             // in scaled units (true = eye64 × eye_cum); the linear map
-            // applies unchanged in scaled units.
-            let mut rotated = apply_mat3(&a_mat, eye64);
+            // applies unchanged in scaled units — via the per-column
+            // scaled matrix, with the factored-out `2^emax` folded
+            // into `eye_cum` below, so the product cannot overflow to
+            // inf before a later opposite-huge ancestor cancels it.
+            let (mut rotated, rotated_exp) = apply_scaled(&a_scaled, &a_exp, eye64);
             let origin_true = [
                 a_origin.x as f64 + a_att.x as f64,
                 a_origin.y as f64 + a_att.y as f64,
@@ -851,6 +890,10 @@ fn active_camera_inner(
                 eye64 = origin_true;
                 eye_cum = CumScale::unit();
             } else {
+                // Fold the scaled apply's factored-out `2^emax` into
+                // the eye representation (rotated is in the new scaled
+                // units from here on).
+                eye_cum.mul_pow2_exp(rotated_exp);
                 // Bring a very negative eye exponent back into range
                 // before dividing the origin by it (the scaled rotated
                 // eye is divided by the same power of ten, preserving
@@ -894,13 +937,26 @@ fn active_camera_inner(
             // step to the f32 range destroys opposite-huge cancellation
             // (a huge rotated eye brought back into range by the next
             // ancestor's origin). Only the final eye casts/clamps.
-            let (a_scaled, a_exp) = rescale_extreme(&a_mat);
-            let (o_scaled, o_exp) = rescale_extreme(&orient);
-            orient_cum.mul_pow2_exp(a_exp);
-            orient_cum.mul_pow2_exp(o_exp);
-            let (product, prod_exp) = rescale_extreme(&mul_mat3(&a_scaled, &o_scaled));
-            orient_cum.mul_pow2_exp(prod_exp);
-            orient = product;
+            // Compose per column: `A * orient_col_j`, factored through
+            // the scaled ancestor matrix, then renormalize the product
+            // column by its own `2^k` and accumulate its exponent
+            // (`E_j += emax + k`). Entries stay ≤ ~2 throughout, so no
+            // product can overflow f64 mid-chain, and a column that is
+            // tiny next to its siblings keeps its own exponent instead
+            // of underflowing against the global maximum.
+            for col in 0..3 {
+                let (w, emax) = apply_scaled(&a_scaled, &a_exp, orient[col]);
+                let col_max = w.iter().fold(0.0f64, |a, v| a.max(v.abs()));
+                let ne = if col_max > 0.0 && col_max.is_finite() {
+                    pow2_floor_exp(col_max)
+                } else {
+                    0
+                };
+                let mut scaled_col = w;
+                divide_by_pow2_exp(&mut scaled_col, ne);
+                orient[col] = scaled_col;
+                orient_col_exp[col] += emax + ne;
+            }
         }
         let eye = Vec3::new(
             clamp64(eye_cum.scale_value(eye64[0])) as f32,
@@ -912,33 +968,16 @@ fn active_camera_inner(
         // to f32::MAX, destroying their ratio (and the determinant's
         // sign at extreme scales) before normalisation ever sees them.
         // Normalise each column in f64, then cast the unit axes.
-        let orient64 = orient;
-        // Rescale by the largest entry magnitude (f64) before the
-        // determinant / axis work: for huge composed scales the triple
-        // products overflow f64 to infinity (det sign lost) and the
-        // per-column squared lengths overflow in `unit_axis` (fallback
-        // axis chosen instead of the real one). A positive global scale
-        // preserves the determinant sign and every column direction;
-        // the mirrored-world matrix below is built from this rescaled
-        // orientation (with the inverse rescaled back by the same
-        // factor), not the clamped-cast unscaled one.
-        let orient_max = orient64
-            .iter()
-            .flatten()
-            .fold(0.0f64, |m, v| m.max(v.abs()));
-        // Exponent-split final rescale: divide by `2^k` (k from the
-        // largest entry) in stepwise chunks, exact for every entry, so
-        // small entries keep their ratios to the dominant entry. The
-        // mirrored inverse below divides back by this same `2^k`
-        // (plus `orient_cum`) through the chunked `div_pow2_exp`.
-        let orient_scale_exp = pow2_floor_exp(orient_max);
-        let orient_scaled = {
-            let mut scaled = orient64;
-            for col in &mut scaled {
-                divide_by_pow2_exp(col, orient_scale_exp);
-            }
-            scaled
-        };
+        // The composed orientation is already per-column normalized
+        // (every column's max entry in [1, 2), or zero) with its true
+        // magnitude carried in `orient_col_exp`: the determinant below
+        // cannot overflow (entries ≤ 2) and no column was ever divided
+        // by a sibling's magnitude, so tiny columns keep their
+        // direction. The mirrored-world matrix below is built from
+        // these scaled columns, with the inverse divided back by
+        // `2^E_row` per row.
+        let orient_scaled = orient;
+        let orient_col_exp_final = orient_col_exp;
         let det64 = {
             let (c0, c1, c2) = (orient_scaled[0], orient_scaled[1], orient_scaled[2]);
             c0[0] * (c1[1] * c2[2] - c1[2] * c2[1]) - c0[1] * (c1[0] * c2[2] - c1[2] * c2[0])
@@ -980,16 +1019,14 @@ fn active_camera_inner(
         // above): carry the inverse world matrix as the view instead of
         // reducing to eye/center/up, whose look-at basis would silently
         // un-mirror the image. Non-finite inverses fall back to the
-        // basis triple. The world is built from the magnitude-rescaled
-        // orientation (entries ≤ 1), not the unscaled f64 orientation
+        // basis triple. The world is built from the per-column scaled
+        // orientation (entries ≤ 2), not the unscaled f64 orientation
         // clamped to f32::MAX (which destroyed column ratios at huge
-        // scales); the inverse is then divided by the TOTAL positive
-        // scale — the final `2^k` rescale (`orient_scale_exp`) times
-        // every cumulative `rescale_extreme` factor folded into
-        // `orient_cum` during composition — linear part and translation
-        // alike, which is exactly the inverse of the unscaled world
-        // matrix. (Dividing by the final rescale alone under-divided by
-        // the cumulative factor on chains that rescaled mid-composition.)
+        // scales); the true world is `W_scaled * diag(2^E)`, so its
+        // inverse is `diag(2^-E) * W_scaled^-1` — row r of the scaled
+        // inverse (linear part and translation alike) divides by
+        // `2^E_r` through the chunked `div_pow2_exp`, saturating per
+        // entry at the final f32 clamp.
         let view_matrix = if det64 < 0.0 {
             let cast_col = |col: [f64; 3]| {
                 Vec3::new(
@@ -1011,11 +1048,10 @@ fn active_camera_inner(
                 // 0..3 of every column (linear part + translation)
                 // rescale, the bottom row is untouched.
                 for entry in inv_arr.iter_mut().enumerate() {
-                    if entry.0 % 4 < 3 {
-                        *entry.1 = clamp64(div_pow2_exp(
-                            orient_cum.divide_value(*entry.1 as f64),
-                            orient_scale_exp,
-                        )) as f32;
+                    let row = entry.0 % 4;
+                    if row < 3 {
+                        *entry.1 = clamp64(div_pow2_exp(*entry.1 as f64, orient_col_exp_final[row]))
+                            as f32;
                     }
                 }
             }
@@ -1077,6 +1113,25 @@ mod tests {
             (Vec3::new(1.0, 2.0, 3.0), Some(40.0))
         );
         assert!(active_camera(&refs[2..], &scene.objects, &props).is_none());
+    }
+
+    #[test]
+    fn round41_collect_camera_objects_array_wrappers() {
+        // Sole-element array wrappers around the objects array and
+        // around individual entries unwrap like object wrappers.
+        let raw = Value::parse(r#"{"objects": [{"value": [{"camera": {}, "fov": 60}]}]}"#).unwrap();
+        let refs = collect_camera_objects(&raw);
+        assert_eq!(refs.len(), 1, "{refs:?}");
+        assert_eq!(refs[0].object_index, 0);
+        let raw = Value::parse(r#"{"objects": [[{"camera": {}}], {"name": "x"}]}"#).unwrap();
+        let refs = collect_camera_objects(&raw);
+        assert_eq!(refs.len(), 1, "{refs:?}");
+        assert_eq!(refs[0].object_index, 0);
+        // Binding-shaped objects array (`{"user": …, "value": […]}`).
+        let raw = Value::parse(r#"{"objects": {"user": "u", "value": [{"camera": {}}]}}"#).unwrap();
+        let refs = collect_camera_objects(&raw);
+        assert_eq!(refs.len(), 1, "{refs:?}");
+        assert_eq!(refs[0].object_index, 0);
     }
 
     #[test]

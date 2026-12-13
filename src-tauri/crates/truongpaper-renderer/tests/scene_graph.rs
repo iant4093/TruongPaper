@@ -1196,3 +1196,56 @@ fn round40_sound_and_anchor_bindings_resolve_live() {
     assert_eq!(sound(&g), ("random".into(), 3.0, 7.0));
     assert_eq!(g.layers[1].transform.alignment, "bottomright");
 }
+
+#[test]
+fn round41_wrapped_null_ortho_solid_suffix_and_rotated_gif_fit() {
+    let t = TempDir::new("sg-round41");
+    // (16) Wrapped-null orthogonalprojection is absent => perspective.
+    for src in [
+        r#"{ "general": { "orthogonalprojection": {"value": null} }, "objects": [] }"#,
+        r#"{ "general": { "orthogonalprojection": {"user": "x", "value": null} }, "objects": [] }"#,
+    ] {
+        let g = load(&t, src, None);
+        assert!(
+            matches!(g.camera.projection, SceneProjection::Perspective { .. }),
+            "{src} -> {:?}",
+            g.camera.projection
+        );
+    }
+    // (18) solidlayer_depthtest.json under a prefix classifies Solid.
+    t.write("foo/models/util/solidlayer_depthtest.json", r#"{ }"#);
+    let g = load(
+        &t,
+        r#"{ "general": { "orthogonalprojection": { "width": 100, "height": 100 } },
+            "objects": [ { "name": "s", "image": "foo/models/util/solidlayer_depthtest.json" } ] }"#,
+        None,
+    );
+    assert!(
+        matches!(g.layers[0].kind, SceneLayerKind::Solid { .. }),
+        "{:?}",
+        g.layers[0].kind
+    );
+    // (17) Rotated GIF image: extent follows the rotated corners
+    // (100×100 square at 45° spans 50 + 50√2 ≈ 120.71 from origin).
+    // Fresh dir: no scene.json, so the gifscene.json fallback path runs.
+    let t = TempDir::new("sg-round41-gif");
+    t.write("core/models/util/solidlayer.json", r#"{ }"#);
+    t.write(
+        "gifscene.json",
+        r#"{ "general": { "orthogonalprojection": { "auto": true } },
+            "objects": [ { "name": "bg", "image": "models/util/solidlayer.json",
+                           "origin": "50 50 0", "size": "100 100",
+                           "angles": "0 0 0.7853981633974483" } ] }"#,
+    );
+    let g = SceneGraph::load(&mount(&t), "scene.json", None, MONITOR).expect("gifscene loads");
+    assert!(
+        (g.scene_size.x - 120.710678).abs() < 0.01,
+        "rotated gif extent x: {}",
+        g.scene_size.x
+    );
+    assert!(
+        (g.scene_size.y - 120.710678).abs() < 0.01,
+        "rotated gif extent y: {}",
+        g.scene_size.y
+    );
+}

@@ -1563,3 +1563,92 @@ it('commitJumpIfLeavingPager while a load is IN FLIGHT: the loading guard skips 
   expectLastBrowse({ query: expect.objectContaining({ page: 2 }) });
   expect(browseCount()).toBe(2);
 });
+
+it('round-41 #53: EMPTY-STRING browse error — "Unknown error" banner + Retry shows, and Retry recovers', async () => {
+  // A browse rejecting with '' must not store verbatim: '' is falsy, so
+  // the banner would never render and the failure would pose as empty
+  // results. The fallback banner + Retry leg is the only signal.
+  invokeMock.mockImplementation(async (cmd: string) => {
+    if (cmd === 'steam_browse_workshop') throw '';
+    return {};
+  });
+  render(<WorkshopBrowser />);
+  const alert = await screen.findByRole('alert');
+  expect(alert.textContent).toContain('Unknown error');
+  const retry = within(alert).getByRole('button', { name: 'Retry' });
+  expect(retry).toBeTruthy();
+  // Heal + Retry recovers to real results (banner clears).
+  invokeMock.mockImplementation(async (cmd: string, args?: { query?: { page: number } }) =>
+    cmd === 'steam_browse_workshop' ? { ...page, page: args?.query?.page ?? 1 } : cmd === 'steam_guest_availability' ? {} : {});
+  await act(async () => { fireEvent.click(retry); });
+  expect(await screen.findByRole('button', { name: 'Preview Test mountain' })).toBeTruthy();
+  expect(screen.queryByRole('alert')).toBeNull();
+});
+
+it('round-41 #53: EMPTY-STRING preview (inspect) error — "Unknown error" banner shows, no preview opens', async () => {
+  invokeMock.mockImplementation(async (cmd: string) => {
+    if (cmd === 'steam_browse_workshop') return page;
+    if (cmd === 'steam_guest_availability') return {};
+    if (cmd === 'steam_inspect_url') throw '';
+    return {};
+  });
+  render(<WorkshopBrowser />);
+  const result = await screen.findByRole('button', { name: 'Preview Test mountain' });
+  await act(async () => { fireEvent.click(result); });
+  const alert = await screen.findByRole('alert');
+  expect(alert.textContent).toContain('Unknown error');
+  expect(screen.queryByRole('dialog', { name: 'Workshop Preview' })).toBeNull();
+});
+
+it('round-41 #54: preview backdrop pointercancel CLEARS the stale panel-press record (next bare backdrop mousedown closes)', async () => {
+  useAppStore.setState({ inspectedWorkshop: item });
+  render(<WorkshopPreviewModal />);
+  const dialog = await screen.findByRole('dialog', { name: 'Workshop Preview' });
+  // Panel-origin press: record = false (a following backdrop release
+  // must be suppressed while the record stands)...
+  fireEvent.pointerDown(screen.getByRole('heading', { name: 'Test mountain' }));
+  // ...then pointercancel clears the record outright...
+  fireEvent.pointerCancel(dialog);
+  // ...so a bare left mousedown on the backdrop itself (target ===
+  // currentTarget, record null) closes. A stale-record mutant keeps
+  // false and swallows this close forever.
+  await act(async () => { fireEvent.mouseDown(dialog); });
+  // Store close lands synchronously (the deterministic observable —
+  // the dialog ELEMENT leaves via framer's exit animation, whose
+  // completion timing in jsdom full-file runs is not this leg's pin).
+  await vi.waitFor(() => expect(useAppStore.getState().inspectedWorkshop).toBeNull());
+});
+
+it('round-41 #54: preview backdrop NON-LEFT press clears the stale record without closing (next left mousedown closes)', async () => {
+  useAppStore.setState({ inspectedWorkshop: item });
+  render(<WorkshopPreviewModal />);
+  const dialog = await screen.findByRole('dialog', { name: 'Workshop Preview' });
+  // Stale panel-origin record (false), then a RIGHT-button mousedown on
+  // the backdrop: must clear the record and NOT close (left-button only).
+  fireEvent.pointerDown(screen.getByRole('heading', { name: 'Test mountain' }));
+  await act(async () => { fireEvent.mouseDown(dialog, { button: 2 }); });
+  expect(screen.getByRole('dialog', { name: 'Workshop Preview' })).toBeTruthy();
+  expect(useAppStore.getState().inspectedWorkshop).toMatchObject({ workshopId: item.workshopId });
+  // The record was cleared by the non-left press: a bare LEFT mousedown
+  // on the backdrop now closes (a stale false would swallow it).
+  await act(async () => { fireEvent.mouseDown(dialog, { button: 0 }); });
+  await vi.waitFor(() => expect(useAppStore.getState().inspectedWorkshop).toBeNull());
+});
+
+it('round-41 #57: singular plurals — totalItems=1 reads "1 wallpaper", subscribers=1 reads "1 subscriber"', async () => {
+  const onePage: WorkshopBrowsePage = { ...page, totalItems: 1, totalPages: 1, items: [{ ...item, subscribers: 1 }] };
+  invokeMock.mockImplementation(async (cmd: string) => {
+    if (cmd === 'steam_browse_workshop') return onePage;
+    if (cmd === 'steam_guest_availability') return {};
+    return {};
+  });
+  render(<WorkshopBrowser />);
+  expect(await screen.findByText(/1 wallpaper · Page 1/)).toBeTruthy();
+  expect(screen.queryByText(/1 wallpapers/)).toBeNull();
+  const tile = await screen.findByRole('button', { name: 'Preview Test mountain' });
+  const descId = tile.getAttribute('aria-describedby');
+  expect(descId).toBeTruthy();
+  const desc = document.getElementById(descId!)?.textContent ?? '';
+  expect(desc).toContain('1 subscriber');
+  expect(desc).not.toContain('1 subscribers');
+});

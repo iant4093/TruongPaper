@@ -489,6 +489,56 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
     }
   }, []);
 
+  // Next-wallpaper runner factory: the closure resolves its monitor AT
+  // CALL TIME from the live menu state (menuRef.wallpaperMonitorId, which
+  // the refresh below persists when it re-derives a monitor the build
+  // missed), falling back to the build-time id it was created with. A
+  // build-time-null monitor therefore no longer silently no-ops after a
+  // refresh enables the item — and the refresh also REBUILDS this runner
+  // with the re-derived id (see the live-refresh effect), so neither the
+  // captured value nor the state can be stale at activation.
+  const buildNextRun = useCallback((buildMonitorId: string | null) => () => {
+    const liveMonitorId = ((): string | null => {
+      try { return menuRef.current?.wallpaperMonitorId ?? buildMonitorId; } catch { return buildMonitorId; }
+    })();
+    if (!liveMonitorId) return;
+    // Shared per-monitor Next claim (SourceDetails registry): a Next
+    // already in flight from the drawer/PlaybackBar must not be
+    // double-advanced by this menu. A claim begun meanwhile toasts
+    // instead of silently returning (the menu may already have
+    // closed by activation time).
+    const claim = tryBeginPlaybackNext(liveMonitorId);
+    if (claim === null) {
+      toast.error(new Error('A wallpaper advance is already in progress for this display.'), 'Next wallpaper');
+      return;
+    }
+    // 8s failsafe release (other claim holders' parity): a hung
+    // playbackNext invoke must not wedge the shared claim forever
+    // (every surface's Next disabled for the session). Cleared on
+    // settle; token-guarded so a late settle after the failsafe
+    // cannot release a NEWER claim for this monitor.
+    let failsafeReleased = false;
+    const failsafeTimer = window.setTimeout(() => {
+      failsafeReleased = true;
+      endPlaybackNext(liveMonitorId, claim);
+    }, 8000);
+    let nextResult: Promise<void>;
+    try {
+      nextResult = useAppStore.getState().playbackNext(liveMonitorId);
+    } catch (err) {
+      window.clearTimeout(failsafeTimer);
+      endPlaybackNext(liveMonitorId, claim);
+      toast.error(err, 'Could not go to the next one');
+      return;
+    }
+    Promise.resolve(nextResult)
+      .catch((err) => { if (!failsafeReleased) toast.error(err, 'Could not go to the next one'); })
+      .finally(() => {
+        window.clearTimeout(failsafeTimer);
+        endPlaybackNext(liveMonitorId, claim);
+      });
+  }, []);
+
   // Live Cut/Copy refresh for mouse-opened menus: focus stays in the opener
   // field, so typing/Backspace/selection changes behind the menu drift from
   // the build snapshot. Recompute Cut/Copy disabled from CURRENT field state
@@ -613,12 +663,18 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
     } catch { return; }
     let changed = false;
     let hasWallpaperItem = false;
+    const monitorRederived = (current.wallpaperMonitorId ?? null) !== monitorId;
     const nextItems = current.items.map((it) => {
       if (it.label === 'Next wallpaper') {
         hasWallpaperItem = true;
-        if (it.disabled === !canNextLive) return it;
+        // Rebuild the run closure with the live monitor whenever the
+        // item flips OR the monitor was re-derived since build (the
+        // build closure captured a null/stale monitor and would
+        // silently return at activation even after this refresh
+        // enables the item).
+        if (it.disabled === !canNextLive && !monitorRederived) return it;
         changed = true;
-        return { ...it, disabled: !canNextLive };
+        return { ...it, disabled: !canNextLive, run: buildNextRun(monitorId) };
       }
       if (it.label === 'Pause all' || it.label === 'Resume all') {
         hasWallpaperItem = true;
@@ -638,7 +694,7 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
     if (h >= 0 && nextItems[h]?.disabled) setHighlight(-1);
     // liveNextPending is the subscription trigger (the registry snapshot
     // changed); canNextLive already folds in isPlaybackNextPending.
-  }, [liveMonitors, liveNextPending, menu?.instance]);
+  }, [liveMonitors, liveNextPending, menu?.instance, buildNextRun]);
 
   // Held-key repeat swallower, armed when an Enter/Space press ACTIVATES a
   // menu item: that first press closes+unmounts the menu and restores
@@ -864,44 +920,11 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
         // this monitor (another surface owns it): choosing it would
         // silently no-op at the claim instead of advancing.
         canNext: !!buildMonitorId && (kind === 'photo_api' || kind === 'playlist') && !isPlaybackNextPending(buildMonitorId),
-        next: () => {
-          if (!buildMonitorId) return;
-          // Shared per-monitor Next claim (SourceDetails registry): a Next
-          // already in flight from the drawer/PlaybackBar must not be
-          // double-advanced by this menu. A claim begun meanwhile toasts
-          // instead of silently returning (the menu may already have
-          // closed by activation time).
-          const claim = tryBeginPlaybackNext(buildMonitorId);
-          if (claim === null) {
-            toast.error(new Error('A wallpaper advance is already in progress for this display.'), 'Next wallpaper');
-            return;
-          }
-          // 8s failsafe release (other claim holders' parity): a hung
-          // playbackNext invoke must not wedge the shared claim forever
-          // (every surface's Next disabled for the session). Cleared on
-          // settle; token-guarded so a late settle after the failsafe
-          // cannot release a NEWER claim for this monitor.
-          let failsafeReleased = false;
-          const failsafeTimer = window.setTimeout(() => {
-            failsafeReleased = true;
-            endPlaybackNext(buildMonitorId, claim);
-          }, 8000);
-          let nextResult: Promise<void>;
-          try {
-            nextResult = useAppStore.getState().playbackNext(buildMonitorId);
-          } catch (err) {
-            window.clearTimeout(failsafeTimer);
-            endPlaybackNext(buildMonitorId, claim);
-            toast.error(err, 'Could not go to the next one');
-            return;
-          }
-          Promise.resolve(nextResult)
-            .catch((err) => { if (!failsafeReleased) toast.error(err, 'Could not go to the next one'); })
-            .finally(() => {
-              window.clearTimeout(failsafeTimer);
-              endPlaybackNext(buildMonitorId, claim);
-            });
-        },
+        // Live-monitor runner (see buildNextRun): resolves the monitor
+        // from menu state at call time, so a monitor re-derived by the
+        // refresh after a null build still advances instead of silently
+        // returning on the captured null.
+        next: buildNextRun(buildMonitorId),
         paused,
         togglePause: () => {
           // Live paused read: the build-time `paused` is frozen, so a
@@ -943,7 +966,7 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
     };
     document.addEventListener('contextmenu', onContextMenu);
     return () => document.removeEventListener('contextmenu', onContextMenu);
-  }, [onOpenSettings]);
+  }, [onOpenSettings, buildNextRun]);
 
   // Keep the menu inside the window.
   useLayoutEffect(() => {
@@ -967,7 +990,14 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
       const activeEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
       const editableOpener = (opener !== null && (editableTarget(opener) !== null || opener.isContentEditable))
         || (activeEl !== null && editableTarget(activeEl) !== null);
-      if (!editableOpener) list.focus();
+      // Focus-steal gate: this layout effect re-runs on EVERY menu-state
+      // change (refresh flips included). If a newer escape layer (a
+      // confirm/modal opened over the menu) now owns the top, refocusing
+      // the list would yank focus out from under it — only steal focus
+      // while this menu is still the top layer. A null token (first
+      // commit, before the passive push lands) still focuses.
+      const menuToken = layerRef.current;
+      if (!editableOpener && (!menuToken || isTopEscapeLayer(menuToken))) list.focus();
     }
   }, [menu]);
 

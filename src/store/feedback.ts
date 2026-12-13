@@ -764,6 +764,44 @@ export const useFeedback = create<FeedbackState>((set, get) => {
             }, true));
           }
         }
+        // The replace fallback (and the forced merge before it) may leave
+        // the visible slot empty/invalid with a non-empty queue — e.g. the
+        // matched entry was QUEUED, so its removal only filtered the queue
+        // and promoted nobody, while the slot held no valid prompt. Mirror
+        // `dismiss`'s post-replace promotion: token-guarded publish of the
+        // queue head (shape-valid, unsettled, never the just-matched entry,
+        // and never on an incomplete queue snapshot) whenever the slot is
+        // empty/invalid and the queue is non-empty.
+        try {
+          let promoted = false;
+          for (let attempt = 0; attempt < 10 && !promoted; attempt += 1) {
+            const versionAtCompute = confirmStateVersion;
+            const freshState = safeGetState();
+            if (!freshState) break;
+            const visibleSnap = (() => { try { return safeConfirmSnapshot(freshState.confirm); } catch { return null; } })();
+            const visibleToken = visibleSnap ? tokenForConfirmEntry(visibleSnap.entry, visibleSnap.id) : undefined;
+            if (visibleSnap?.shapeValid && !isConfirmTokenSettled(visibleToken)) break;
+            const detailedQueue = queueSnapshotsDetailed(safeQueueOf(freshState));
+            if (confirmStateVersion !== versionAtCompute) continue;
+            if (detailedQueue.incomplete) break;
+            const live = detailedQueue.snaps
+              .filter((snap) => snap.shapeValid && !isConfirmTokenSettled(snap.token)
+                && snap.entry !== matchedEntryHolder.entry)
+              .map((snap) => snap.entry);
+            if (live.length === 0) break;
+            const headToPromote = live[0];
+            safeSet(() => set({ confirm: headToPromote, confirmQueue: live.slice(1) }));
+            const afterPromotion = safeGetState();
+            if (afterPromotion) {
+              const visibleAfter = (() => { try { return safeEntryWithId<ConfirmRequest>(afterPromotion.confirm); } catch { return null; } })();
+              if (visibleAfter && visibleAfter.entry === headToPromote) promoted = true;
+              else {
+                const headToken = tokenForConfirmEntryStrict(headToPromote);
+                if (headToken && isConfirmTokenSettled(headToken)) promoted = true;
+              }
+            }
+          }
+        } catch { /* the promotion fallback is best-effort */ }
         if (exhaustedToken) {
           rawResolversByToken.delete(exhaustedToken);
           knownUnsettledConfirmTokens.delete(exhaustedToken);

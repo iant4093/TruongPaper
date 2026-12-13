@@ -967,6 +967,61 @@ it('round-34: ready handshake — a THROWING location.href setter does not consu
   expect(p.readyHrefSets()).toBe(2);
 });
 
+it('round-41 #41 (stage:940): pendingAttempts EXHAUSTION — both href legs throw → latch clears → heal → re-signal sends once; inner-rAF throw is counted as that leg exhausted', () => {
+  // Leg A — BOTH legs' href sends throw: timer attempt exhausted, then
+  // the double-rAF attempt exhausted. With pendingAttempts at 0 the
+  // `scheduled` latch must CLEAR (sent still false), so a healed
+  // re-signal re-arms and sends exactly once. A latched scheduled
+  // would no-op the re-signal forever (ready never fires).
+  const p = page({ throwingHrefSetter: true });
+  p.signalReady!();
+  expect(p.timers).toEqual([expect.objectContaining({ delay: 200 })]);
+  expect(p.rafQueue).toHaveLength(1);
+  expect(() => p.fireTimers()).toThrow(/href setter exploded/); // attempt 1 exhausted
+  expect(p.readyHrefSets()).toBe(1);
+  expect((p.win.location as { href: string }).href).toBe('');
+  p.stepRaf(); // first frame: queues the inner send attempt only
+  expect(p.readyHrefSets()).toBe(1);
+  expect(() => p.stepRaf()).toThrow(/href setter exploded/); // attempt 2 exhausted → pending 0, latch clears
+  expect(p.readyHrefSets()).toBe(2);
+  // Heal + re-signal: re-arms (timer + frame queued)...
+  p.hrefFaults.throwOnSet = false;
+  p.signalReady!();
+  expect(p.timers).toEqual([expect.objectContaining({ delay: 200 })]);
+  expect(p.rafQueue).toHaveLength(1);
+  // ...and sends EXACTLY once; every later leg/re-signal is latched off.
+  p.fireTimers();
+  expect((p.win.location as { href: string }).href).toBe('wpe://localhost/__truongpaper_ready__');
+  expect(p.readyHrefSets()).toBe(3); // 2 failed attempts + 1 send
+  p.stepRaf();
+  p.stepRaf();
+  p.signalReady!();
+  p.fireTimers();
+  expect(p.readyHrefSets()).toBe(3);
+  // Leg B — inner-rAF THROW counted: the outer frame runs, the INNER
+  // requestAnimationFrame throws → that leg is exhausted (counted,
+  // error propagates to the frame caller). The timer leg then throws
+  // its href send → both exhausted → latch clears on the healed
+  // re-signal. If the inner throw were NOT counted, pendingAttempts
+  // would stick at 1 and the re-signal would no-op behind the latch.
+  const q = page({ throwingHrefSetter: true });
+  q.signalReady!();
+  expect(q.timers).toEqual([expect.objectContaining({ delay: 200 })]);
+  expect(q.rafQueue).toHaveLength(1);
+  q.clockFaults.rafThrowsRemaining = 1; // next rAF request (the INNER one) throws
+  expect(() => q.stepRaf()).toThrow(/requestAnimationFrame unavailable/);
+  expect(q.readyHrefSets()).toBe(0); // the inner throw never reached a send
+  expect(() => q.fireTimers()).toThrow(/href setter exploded/); // timer attempt exhausted → pending 0
+  expect(q.readyHrefSets()).toBe(1);
+  q.hrefFaults.throwOnSet = false;
+  q.signalReady!();
+  expect(q.timers).toEqual([expect.objectContaining({ delay: 200 })]); // RE-ARMED: inner throw was counted
+  expect(q.rafQueue).toHaveLength(1);
+  q.fireTimers();
+  expect((q.win.location as { href: string }).href).toBe('wpe://localhost/__truongpaper_ready__');
+  expect(q.readyHrefSets()).toBe(2); // 1 failed timer attempt + 1 send
+});
+
 it('round-40 #27: top-frame gate — parent===window proceeds to conceal; parent!==window skips conceal (incl. the null-root observer); throwing parent getter fail-safe skips; absent parent treated as top', () => {
   // parent === window (top frame): conceal proceeds exactly like the
   // legacy absent-parent shape.
@@ -1099,4 +1154,32 @@ it('round-40 #28: cover re-append when the captured parent insertBefore THROWS �
   expect(p.dispatched).toEqual([]);
   p.reveal();
   expect(p.dispatched).toEqual(['truongpaper:revealed']);
+});
+
+it('round-41 #52 (stage:982): subframe + dispatch-throw CROSSED leg — the subframe skip applies on the throw path too: NO re-append ever conceals the subframe', () => {
+  // Cross of the top-frame gate (#27) with the dispatch-throw re-append
+  // (#28): in a subframe the cover was never appended, so a throwing
+  // dispatch's catch must NOT re-append it (neither via the captured
+  // parent's insertBefore nor the root.append fallback) — concealing
+  // the subframe on the retry path is the forever-hidden bug the gate
+  // exists to prevent, dispatch throw or not.
+  const p = page({ parentMode: 'other', coverParentRig: true });
+  expect(p.root.append).not.toHaveBeenCalled(); // subframe: no conceal
+  const origDispatch = p.win.dispatchEvent as (event: { type: string }) => boolean;
+  let armed = true;
+  p.win.dispatchEvent = ((event: { type: string }) => {
+    if (armed) { armed = false; throw new Error('dispatch exploded (subframe cross41)'); }
+    return origDispatch(event);
+  }) as never;
+  expect(() => p.reveal()).toThrow(/dispatch exploded \(subframe cross41\)/);
+  expect(p.dispatched).toEqual([]);
+  // Throw path: still NO concealment of the subframe by any route.
+  expect(p.coverParentInsertBefore).not.toHaveBeenCalled();
+  expect(p.coverParent.append).not.toHaveBeenCalled();
+  expect(p.root.append).not.toHaveBeenCalled();
+  // Heal + retry: dispatch lands, and STILL nothing was ever appended.
+  p.reveal();
+  expect(p.dispatched).toEqual(['truongpaper:revealed']);
+  expect(p.coverParentInsertBefore).not.toHaveBeenCalled();
+  expect(p.root.append).not.toHaveBeenCalled();
 });

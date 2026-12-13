@@ -5693,6 +5693,53 @@ it('prune drains queued observer records THROUGH the scan and unobserves pruned 
   win.__truongpaper_set_paused(false);
 });
 
+it('round-41 #50: prune with a THROWING host.isConnected — the bad root skips only itself; later roots are still pruned/collected in the same sweep', () => {
+  const p = page();
+  const { win } = p;
+  const makeAnim = (id: string) => ({
+    id,
+    playState: 'running',
+    playbackRate: 1,
+    pause() { this.playState = 'paused'; },
+    play() { this.playState = 'running'; },
+  });
+  // Three wired roots in insertion order: BAD (throwing isConnected),
+  // LATER (disconnected — must still be PRUNED past the bad throw),
+  // GOOD (connected — must still be collected/synced).
+  const badHost = new p.FakeElement();
+  const badShadow = badHost.attachShadow({ mode: 'open' });
+  const badAnim = makeAnim('anim-bad41');
+  badShadow.animations.push(badAnim);
+  const laterHost = new p.FakeElement();
+  const laterShadow = laterHost.attachShadow({ mode: 'open' });
+  const laterAnim = makeAnim('anim-later41');
+  laterShadow.animations.push(laterAnim);
+  const goodHost = new p.FakeElement();
+  const goodShadow = goodHost.attachShadow({ mode: 'open' });
+  const goodAnim = makeAnim('anim-good41');
+  goodShadow.animations.push(goodAnim);
+  // Poison BAD's isConnected (getter throws); disconnect LATER.
+  Object.defineProperty(badHost, 'isConnected', {
+    configurable: true,
+    get: () => { throw new Error('host isConnected getter exploded41'); },
+  });
+  laterHost.isConnected = false;
+  // The rate sweep collects animations — its prune pass runs first.
+  // The throwing read must not escape nor abort the sweep.
+  expect(() => win.__truongpaper_apply_web_adjustments({ playbackSpeed: 2 })).not.toThrow();
+  expect(laterAnim.playbackRate).toBe(1); // PRUNED despite the earlier bad root's throw
+  expect(goodAnim.playbackRate).toBe(2); // CONTINUED: later roots still collected
+  expect(badAnim.playbackRate).toBe(2); // bad root skipped by PRUNE only — still wired/walked
+  // Heal BAD to connected: it stays wired and freezes on pause; the
+  // pruned LATER root stays unwalked.
+  Object.defineProperty(badHost, 'isConnected', { configurable: true, writable: true, value: true });
+  win.__truongpaper_set_paused(true);
+  expect(badAnim.playState).toBe('paused');
+  expect(goodAnim.playState).toBe('paused');
+  expect(laterAnim.playState).toBe('running'); // pruned: not frozen
+  win.__truongpaper_set_paused(false);
+});
+
 it('wires shadow roots that already existed before the preload ran (initial scan)', () => {
   const p = page(true, { withPreExistingShadow: true });
   const { win, idle } = p;
@@ -5819,6 +5866,35 @@ it('iframe insertion/load sync: the RETAINED load handler re-applies paused/volu
   expect(freshWindow.__truongpaper_set_paused as ReturnType<typeof vi.fn>).toHaveBeenCalledWith('test-host-token', true);
   expect(freshWindow.__truongpaper_set_volume as ReturnType<typeof vi.fn>).toHaveBeenCalledWith('test-host-token', 0.9);
   expect(freshWindow.__truongpaper_apply_web_adjustments as ReturnType<typeof vi.fn>).toHaveBeenCalledWith('test-host-token', expect.objectContaining({ playbackSpeed: 3 }));
+  win.__truongpaper_set_paused(false);
+});
+
+it('round-41 #51: subframe sync mark-removal retry — a THROWING load-listener install drops the synced mark so the next sync retries the install', () => {
+  const p = page();
+  const { win } = p;
+  win.__truongpaper_set_paused(true);
+  win.__truongpaper_set_volume(0.4);
+  const frame = p.makeIframe();
+  p.documentIframes.push(frame);
+  // First install attempt THROWS (removed immediately after).
+  frame.addEventListener.mockImplementationOnce(() => { throw new Error('load listener install exploded41'); });
+  p.mutationObservers[0].cb([{ addedNodes: [frame] }]);
+  // Install failed: NO load handler retained... but the immediate
+  // state apply still ran (it is not gated on the install).
+  expect(frame.loadHandlerCount()).toBe(0);
+  expect(frame.state?.paused).toBe(true);
+  expect(frame.state?.volume).toBe(0.4);
+  // The mark was REMOVED (not latched): the next sync of the same
+  // frame RETRIES the install instead of early-returning behind it.
+  p.mutationObservers[0].cb([{ addedNodes: [frame] }]);
+  expect(frame.loadHandlerCount()).toBe(1);
+  // And the retained handler now re-syncs a navigated frame.
+  const freshWindow = frame.replaceContentWindow();
+  expect(frame.state).toEqual({ paused: undefined, volume: undefined, adjustments: undefined });
+  frame.fireLoad();
+  expect(frame.state?.paused).toBe(true);
+  expect(frame.state?.volume).toBe(0.4);
+  expect(freshWindow.__truongpaper_set_volume as ReturnType<typeof vi.fn>).toHaveBeenCalledWith('test-host-token', 0.4);
   win.__truongpaper_set_paused(false);
 });
 
@@ -8889,6 +8965,48 @@ it('round-40 #26: native CANCEL throws in fireTimer\'s interval re-arm — the r
   expect(tick).toHaveBeenCalledTimes(2);
 });
 
+it('round-41 #49: adjustments with a null root AFTER install + throwing root.style legs — style legs skip safely per-property, subframe propagation still runs', async () => {
+  const p = page();
+  const { win } = p;
+  const frame = p.makeIframe();
+  p.documentIframes.push(frame);
+  await p.playing.play(); // tracked control for the rate leg
+  // Leg A — documentElement becomes null AFTER install (the root the
+  // preload captured at install is gone): the style legs must skip
+  // without throwing, the rate legs above them still run, and the
+  // subframe propagation AFTER the style block still delivers.
+  (p.document as { documentElement: unknown }).documentElement = null;
+  expect(() => win.__truongpaper_apply_web_adjustments({ playbackSpeed: 2, brightness: 0.5 })).not.toThrow();
+  expect(p.playing.playbackRate).toBe(2); // rate leg ran (pre-style)
+  expect(frame.state?.adjustments).toMatchObject({ playbackSpeed: 2, brightness: 0.5 }); // CONTINUED: propagation
+  // Leg B — root restored but its `style` GETTER throws: every style
+  // property leg is individually guarded, nothing escapes, and the
+  // propagation below still delivers to BOTH frames.
+  (p.document as { documentElement: unknown }).documentElement = p.root;
+  Object.defineProperty(p.root, 'style', {
+    configurable: true,
+    get: () => { throw new Error('root style getter exploded41'); },
+  });
+  const frame2 = p.makeIframe();
+  p.documentIframes.push(frame2);
+  expect(() => win.__truongpaper_apply_web_adjustments({ playbackSpeed: 3, zoom: 2 })).not.toThrow();
+  expect(frame2.state?.adjustments).toMatchObject({ playbackSpeed: 3, zoom: 2 });
+  expect(frame.state?.adjustments).toMatchObject({ playbackSpeed: 3, zoom: 2 });
+  // Leg C — throwing style SETTER for ONE property (transform): the
+  // filter leg after it still lands (per-property isolation), and
+  // propagation still runs.
+  Object.defineProperty(p.root, 'style', { configurable: true, writable: true, value: {} as Record<string, string> });
+  const styleObj = (p.root as unknown as { style: Record<string, string> }).style;
+  Object.defineProperty(styleObj, 'transform', {
+    configurable: true,
+    get: () => '',
+    set: () => { throw new Error('transform setter exploded41'); },
+  });
+  expect(() => win.__truongpaper_apply_web_adjustments({ zoom: 2, brightness: 0.5 })).not.toThrow();
+  expect(styleObj.filter).toContain('brightness(1.5)'); // CONTINUED past the throwing transform setter
+  expect(frame2.state?.adjustments).toMatchObject({ zoom: 2, brightness: 0.5 });
+});
+
 it('round-40 #29: PAGE-suspended context poisoned (state throws) — thaw collectors + page-suspended prune skip it per-ref; replay still runs', async () => {
   const p = page();
   const { win, playing, animation } = p;
@@ -8978,6 +9096,30 @@ it('round-40 #30: media EVENT handlers survive throwing paused/ended getters —
     expect(() => extra.dispatchEvent(new Event('pause'))).not.toThrow();
     p.win.__truongpaper_set_volume(0.75);
     expect(extra.outputLevel()).toBeCloseTo(0.75); // still tracked
+  }
+  // Leg D — round-41 #44 EMPTY dispatch poisoned too: BOTH getters throw
+  // on a tracked, host-paused element with a deferred play. The emptied
+  // dispatch must not throw, and the emptied reset-clear leg must STILL
+  // run past the poisoned reads (unknown counts as false for the
+  // delete, the clear is unconditional) — thaw must NOT replay idle,
+  // while the unpoisoned control replays.
+  {
+    const p = page();
+    const { win, idle, playing } = p;
+    win.__truongpaper_set_paused(true);
+    await idle.play(); // suppressed → deferred intent (tracked)
+    await playing.play(); // control
+    expect(idle.paused).toBe(true);
+    expect(playing.paused).toBe(true);
+    poison(idle, 'paused');
+    poison(idle, 'ended');
+    expect(() => idle.dispatchEvent(new Event('emptied'))).not.toThrow();
+    // Heal the getters (paused stayed true through the suppressed play).
+    Object.defineProperty(idle, 'paused', { configurable: true, writable: true, value: true });
+    Object.defineProperty(idle, 'ended', { configurable: true, writable: true, value: false });
+    win.__truongpaper_set_paused(false);
+    expect(idle.paused).toBe(true); // NOT replayed: emptied clear landed past the poison
+    expect(playing.paused).toBe(false); // control replayed
   }
 });
 

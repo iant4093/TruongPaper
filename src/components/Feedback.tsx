@@ -496,25 +496,46 @@ const capturedConfirmOccupant = (): unknown => {
  *  window is module-level — but a pure timestamp window also blocks
  *  DELIBERATE sequential answers (measured 4–13ms apart in tests, and a
  *  human can legitimately re-click a fresh prompt quickly), so within
- *  the 350ms window the guard only fires on double-click EVIDENCE: the
+ *  the 600ms sliding window the guard only fires on double-click EVIDENCE: the
  *  click's `detail >= 2` (a real double-click's second landing), or a
  *  same-task re-click (no microtask boundary since the last answer —
  *  the same-tick synthetic double-click). A deliberate click after any
  *  await/task boundary with detail 1 always lands. */
 const makeDoubleClickGuard = () => {
+  // Sliding window anchored at the last attempt (allowed OR blocked):
+  // a blocked attempt refreshes the anchor, so a stream of fast
+  // double-click landings keeps blocking instead of the window
+  // expiring mid-stream 350ms after the one allowed answer (the OS
+  // double-click interval is ~500ms, so the >=600ms detail>=2 window
+  // covers a full slow double-click plus its successor landing).
+  // Evidence-gated as before: detail>=2 blocks anywhere inside the
+  // window; detail<2 blocks only same-task (no microtask boundary
+  // since the last attempt) — deliberate sequential detail-0/1 answers
+  // after any await/task boundary always land.
   let lastAt = 0;
   let lastTaskSeq = -1;
   let taskSeq = 0;
-  return (detail = 0): boolean => {
-    const now = Date.now();
-    const withinWindow = now - lastAt < 350;
-    const sameTask = lastTaskSeq === taskSeq;
-    if (withinWindow && (detail >= 2 || sameTask)) return true;
-    lastAt = now;
-    lastTaskSeq = taskSeq;
+  const bumpTaskSoon = (): void => {
     const bumpTask = () => { taskSeq += 1; };
     if (typeof queueMicrotask === 'function') queueMicrotask(bumpTask);
     else void Promise.resolve().then(bumpTask);
+  };
+  return (detail = 0): boolean => {
+    const now = Date.now();
+    const withinWindow = now - lastAt < 600;
+    const sameTask = lastTaskSeq === taskSeq;
+    if (withinWindow && (detail >= 2 || sameTask)) {
+      // Blocked attempts refresh the anchor (sliding window) so the
+      // NEXT landing of the same physical double-click stream is
+      // still inside the window measured from this blocked attempt.
+      lastAt = now;
+      lastTaskSeq = taskSeq;
+      bumpTaskSoon();
+      return true;
+    }
+    lastAt = now;
+    lastTaskSeq = taskSeq;
+    bumpTaskSoon();
     return false;
   };
 };
@@ -532,6 +553,22 @@ const ConfirmDialogContent: React.FC<{ request: ConfirmRequest }> = ({ request }
   // Per-mount latch: this mount answers at most once (a second click
   // before the re-render/unmount lands is ignored outright).
   const answeredRef = useRef(false);
+  // Latch reset on occupant-token change: a successor reusing the same
+  // numeric id (same parent key when its resolve token reads as 0/missing,
+  // so this instance is REUSED, not remounted) must not inherit the
+  // previous prompt's answered latch — its token (id + resolve identity)
+  // differs, so clear the latch when the snapshot token changes. The
+  // first sighting only seeds the ref (no reset).
+  const latchTokenRef = useRef<{ id: number; resolve: unknown } | null>(null);
+  useEffect(() => {
+    let token: { id: number; resolve: unknown };
+    try { token = { id: request.id, resolve: request.resolve }; } catch { return; }
+    const prev = latchTokenRef.current;
+    if (prev && (prev.id !== token.id || prev.resolve !== token.resolve)) {
+      answeredRef.current = false;
+    }
+    latchTokenRef.current = token;
+  }, [request.id, request.resolve]);
   const answer = useCallback((ok: boolean, id: number, detail = 0) => {
     if (answeredRef.current) return;
     // Cross-mount double-click window (see makeDoubleClickGuard): the
@@ -659,6 +696,21 @@ const ConfirmDialogContent: React.FC<{ request: ConfirmRequest }> = ({ request }
         }
       });
     } catch { /* fallback dismissal guarded */ }
+    // Latch reset when the dialog is STILL mounted on the same occupant
+    // after a failed dispatch+fallback (occupant unchanged): without
+    // this, `answeredRef` stayed latched forever and every later click
+    // on the still-visible prompt silently no-opped — the user could
+    // never answer a prompt whose first answer failed to clear it.
+    // A cleared occupant or a different-token successor keeps the
+    // latch (this instance unmounts/remounts for it). The cross-mount
+    // guard above still blocks a same-tick double-click retry.
+    try {
+      const stillOccupant = capturedConfirmOccupant();
+      const stillSnap = snapshotConfirmEntry(stillOccupant);
+      if (stillSnap.id === id && matchesStartToken(stillOccupant, stillSnap.id, stillSnap.snapshot?.resolve)) {
+        answeredRef.current = false;
+      }
+    } catch { /* keep the latch: occupant unreadable */ }
   }, []);
   const cancelRef = useRef<HTMLButtonElement>(null);
   const dialogRef = useRef<HTMLDivElement>(null);
@@ -789,7 +841,7 @@ const ConfirmDialog: React.FC = () => {
 /** Cross-mount double-click guard for trust actions (the ConfirmDialog
  *  twin, see makeDoubleClickGuard): a double-click's second click lands
  *  on the successor prompt (the next queued park remounts at the same
- *  position) and would trust or dismiss it unseen — within the 350ms
+ *  position) and would trust or dismiss it unseen — within the 600ms sliding
  *  window, ignore a second trust/dismiss carrying double-click
  *  evidence (detail >= 2 or same-task), module-wide. */
 const trustActionGuarded = makeDoubleClickGuard();

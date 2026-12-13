@@ -281,6 +281,36 @@ const safeStoredAlbumSlug = (entry: unknown): string | null => {
 const safeJsonStringify = (value: unknown): string | undefined => {
   try { return JSON.stringify(value); } catch { return undefined; }
 };
+/** Guarded error-message extraction for catch blocks: a throwing
+ *  `message` getter or throwing String()/toString must never escape the
+ *  catch (losing the Undo offer / import summary / rollback disclosure)
+ *  — try the message, then String(err), then a generic fallback. */
+const safeErrorMessageText = (err: unknown): string => {
+  try {
+    if (err instanceof Error) {
+      try {
+        const message: unknown = err.message;
+        if (typeof message === 'string' && message.trim() !== '') return message;
+      } catch { /* fall through to String(err) */ }
+    }
+  } catch { /* fall through to String(err) */ }
+  try {
+    const text = String(err);
+    if (typeof text === 'string' && text.trim() !== '') return text;
+  } catch { /* generic fallback below */ }
+  return 'Unknown error';
+};
+/** Guarded tagged-count read (missingKeys/duplicateKeys on a thrown
+ *  preset error): a throwing getter for the count must not escape the
+ *  import's per-preset catch and lose the whole summary — an unreadable
+ *  or non-number count reads as 0. */
+const readTaggedCount = (err: unknown, key: string): number => {
+  try {
+    if (!err || typeof err !== 'object') return 0;
+    const value: unknown = (err as Record<string, unknown>)[key];
+    return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0;
+  } catch { return 0; }
+};
 const cloneViaJson = <T,>(value: T): T => {
   const text = safeJsonStringify(value);
   if (text === undefined) return value;
@@ -346,7 +376,7 @@ const snapshotPlaylistRow = (entry: unknown): Playlist | null => {
               // over-cap (>512 chars) workshop ids are dropped instead of
               // being kept as dead items the save path would reject.
               const trimmedId = rustTrim(it.wallpaperId);
-              if (trimmedId !== '' && charCount(trimmedId) <= MAX_ID_CHARS) items.push({ kind: 'workshop', wallpaperId: it.wallpaperId });
+              if (trimmedId !== '' && charCount(trimmedId) <= MAX_ID_CHARS) items.push({ kind: 'workshop', wallpaperId: trimmedId });
             }
           } catch { /* skip the malformed item */ }
         }
@@ -364,7 +394,7 @@ const snapshotPlaylistRow = (entry: unknown): Playlist | null => {
       }
     } catch { transition = undefined; }
     return {
-      playlistId: rawId,
+      playlistId: rustTrim(rawId),
       name: typeof name === 'string' && name !== '' ? name : 'Playlist',
       mode: mode === 'photos_only' || mode === 'workshop_only' ? mode : 'mixed',
       intervalSeconds: typeof intervalSeconds === 'number' && Number.isFinite(intervalSeconds) ? intervalSeconds : 0,
@@ -937,6 +967,27 @@ export const PlaylistsView: React.FC<{
     if (draftDirty && !(await confirmDiscardDraft())) return;
     if (!playlistsLoadGateOk()) return;
     if (anyPlaylistsBusy()) return;
+    // Target-existence recheck post-confirm: the playlist may have been
+    // deleted while the discard prompt was up. Opening it anyway would
+    // mark draftExisted=false (no store copy) and bypass the
+    // deleted-elsewhere save guard, resurrecting it on save — abort
+    // with a toast instead. Trimmed-id match (rows now carry trimmed
+    // ids); an unreadable list/target fails OPEN (exists) so a merely
+    // malformed store cannot block a legitimate edit — the save-time
+    // reconciliation still owns the final verdict.
+    const targetStillExists = ((): boolean => {
+      try {
+        const targetId = safeTrimmedPlaylistId(playlist);
+        if (!targetId) return true;
+        const rawPlaylists = useAppStore.getState().playlists;
+        if (!Array.isArray(rawPlaylists)) return true;
+        return rawPlaylists.some((existing) => safeTrimmedPlaylistId(existing) === targetId);
+      } catch { return true; }
+    })();
+    if (!targetStillExists) {
+      toast.error(new Error('This playlist was deleted elsewhere, so it was not opened for editing.'), 'Playlist deleted elsewhere');
+      return;
+    }
     openDraft(JSON.parse(JSON.stringify(playlist)) as Playlist);
   };
 
@@ -1085,7 +1136,7 @@ export const PlaylistsView: React.FC<{
       // gone and the store already repaired local state before rethrowing):
       // the playlist WAS deleted, so close its draft and offer Undo like
       // the success path instead of a plain "Could not delete" error.
-      const message = err instanceof Error ? err.message : String(err);
+      const message = safeErrorMessageText(err);
       const rowGone = !playlistStillExists();
       if (message.startsWith('Playlist deleted, but') && rowGone) {
         if (draftAtDelete?.playlistId === p.playlistId && livePlaylistsDraftRef.current === draftAtDelete) closeDraft();
@@ -1461,7 +1512,11 @@ export const PlaylistsView: React.FC<{
       // Own-property only: an inherited member (toString, constructor, …)
       // is not a prior value and must not pose as the rollback target.
       const prior = Object.hasOwn(wallpaperUserProperties, key) ? wallpaperUserProperties[key] : undefined;
-      if (prior !== undefined) rollbackProps[key] = prior as string | number | boolean;
+      // Scalar-only rollback target: a null/object/array prior (foreign
+      // seeded userProperties) is not a writable property value — fall
+      // through to the project-default/missing branch below instead of
+      // posing as the rollback target.
+      if (prior !== undefined && (typeof prior === 'string' || typeof prior === 'number' || typeof prior === 'boolean')) rollbackProps[key] = prior as string | number | boolean;
       else {
         const fallback = (wallpaperProjectProperties[key] as { value?: unknown } | null | undefined)?.value;
         if (fallback !== undefined && ['string', 'number', 'boolean'].includes(typeof fallback)) rollbackProps[key] = fallback as string | number | boolean;
@@ -1696,7 +1751,7 @@ export const PlaylistsView: React.FC<{
       }
       // Surface a failed pre-save rollback distinctly instead of discarding it:
       // the wallpaper may now be showing the imported values.
-      const baseMessage = err instanceof Error ? err.message : String(err);
+      const baseMessage = safeErrorMessageText(err);
       // A CancelledError (the user declined savePreset's trust prompt) must
       // survive as CancelledError through BOTH wrapped paths below: wrapping
       // it in a plain Error defeated the toast layer's cancellation
@@ -1866,6 +1921,15 @@ export const PlaylistsView: React.FC<{
           `${names} ${overwrites.length === 1 ? 'is' : 'are'} already in your library and will be replaced by the file’s version.`,
         )) return;
       }
+      // Load-gate recheck after the confirm (and the file read): the
+      // prompt awaited the user, and a refresh failing meanwhile must
+      // stop the import before any playlist write / preset restore /
+      // album add judges against the now-stale snapshot. Mirrors the
+      // entry gate (playlists slice + albums/presets slices).
+      if (!playlistsLoadGateOk() || !exportImportReadyNow()) {
+        toast.error(new Error('Your playlists have not loaded yet — try loading the file again in a moment.'));
+        return;
+      }
       let savedCount = 0;
       let restoredPresets = 0;
       let partialPresets = 0;
@@ -1937,10 +2001,10 @@ export const PlaylistsView: React.FC<{
         } catch (err) {
           presetThrew = true;
           failures.push(err);
-          const missing = (err as { missingKeys?: unknown } | null)?.missingKeys;
-          if (typeof missing === 'number' && missing > 0) threwExceptKeys += missing;
-          const dupKeys = (err as { duplicateKeys?: unknown } | null)?.duplicateKeys;
-          if (typeof dupKeys === 'number' && dupKeys > 0) duplicatePresetKeysTotal += dupKeys;
+          const missing = readTaggedCount(err, 'missingKeys');
+          if (missing > 0) threwExceptKeys += missing;
+          const dupKeys = readTaggedCount(err, 'duplicateKeys');
+          if (dupKeys > 0) duplicatePresetKeysTotal += dupKeys;
         }
       }
       let savedAlbumsCount = 0;
@@ -2035,7 +2099,7 @@ export const PlaylistsView: React.FC<{
       if (malformedAlbumEntries > 0) problems.push(`${plural(malformedAlbumEntries, 'malformed album in your library')} skipped`);
       if (threwExceptKeys > 0) problems.push(`${plural(threwExceptKeys, 'imported key')} with no prior value or default remain live on the wallpaper (its preset was not saved)`);
       if (skippedMissingKeys > 0) problems.push(`${plural(skippedMissingKeys, 'imported key')} with no prior value or default remain live on the wallpaper (its preset was skipped)`);
-      if (refreshError !== null) problems.push(`the library could not be refreshed after the restore (${refreshError instanceof Error ? refreshError.message : String(refreshError)})`);
+      if (refreshError !== null) problems.push(`the library could not be refreshed after the restore (${safeErrorMessageText(refreshError)})`);
       if (problems.length > 0) toast.error(new Error(problems.join('; ')), 'Some entries were skipped');
       if (failures.length > 0) {
         // A preserved CancelledError first in the list is suppressed by

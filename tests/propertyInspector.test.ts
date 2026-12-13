@@ -401,6 +401,14 @@ describe('Import URL and slug parser', () => {
       // value is not rescued by a valid second one.
       'https://steamcommunity.com/sharedfiles/filedetails/?id=abc&id=2841928371',
       'https://steamcommunity.com/sharedfiles/filedetails/?id=12345&id=2841928371',
+      // Round-41 #56: TERMINAL CommunityFilePage guard (twin of the
+      // filedetails arm): an id-less CommunityFilePage segment under a
+      // workshop marker must NOT fall through to the album parser
+      // (which would accept the bare `communityfilepage` segment as a
+      // bogus album slug).
+      'https://steamcommunity.com/sharedfiles/CommunityFilePage',
+      'steam://url/CommunityFilePage',
+      'steam://url/CommunityFilePage/',
     ];
     for (const input of negatives) {
       expect(parseImportLink(input), input).toBeNull();

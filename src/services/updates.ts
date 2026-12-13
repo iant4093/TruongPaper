@@ -66,6 +66,8 @@ const stringField = (read: () => unknown, fallback: string | null): string | nul
     // and symbols (whose String() is a debug rep, a source dump, or a
     // throw risk) degrade to the fallback instead of posing as field text.
     if (typeof value === 'number' || typeof value === 'boolean') {
+      // Finite-only for numbers: NaN/Infinity must not pose as field text.
+      if (typeof value === 'number' && !Number.isFinite(value)) return fallback;
       try { return String(value); } catch { return fallback; }
     }
     return fallback;
@@ -113,7 +115,12 @@ const safeMessage = async (...args: Parameters<typeof message>): Promise<void> =
   try { await message(...args); } catch { /* the restart attempt still follows */ }
 };
 
-export const appVersion = () => getVersion();
+// Promise-normalized: a SYNCHRONOUS throw from `getVersion()` becomes a
+// rejected promise the caller's `.catch` handles (null version), instead
+// of escaping the call site before any `.then` chain exists.
+export const appVersion = (): Promise<string> => {
+  try { return Promise.resolve(getVersion()); } catch (error) { return Promise.reject(error); }
+};
 
 export function availableUpdate(): AvailableUpdate | null {
   return pending ? summarize(pending) : null;
@@ -139,7 +146,9 @@ async function checkWithDiagnosis(): Promise<Update | null> {
   try {
     return await check({ timeout: 20000 });
   } catch (first) {
-    await new Promise((r) => setTimeout(r, 1500));
+    // Guarded delay: a throwing `setTimeout` must not mask `first` or skip
+    // the retry/diagnosis below — proceed immediately to them instead.
+    try { await new Promise((r) => setTimeout(r, 1500)); } catch { /* proceed now */ }
     try {
       return await check({ timeout: 20000 });
     } catch (e) {
@@ -152,7 +161,7 @@ async function checkWithDiagnosis(): Promise<Update | null> {
         throw new Error('No update feed is available yet. In-app updates start when a release is published.');
       }
       if (status && status !== 'ok') throw new Error(`${status}. Try again in a few minutes.`);
-      throw e ?? first;
+      throw e ?? first ?? new Error('Update check failed');
     }
   }
 }
@@ -168,7 +177,12 @@ async function checkForUpdateSnapshot(): Promise<AvailableUpdate | null> {
   // summary. (`resolved === previous` cannot normally be closed while
   // still pending; if it somehow is, drop it rather than offering it.)
   if (resolved && closedUpdates.has(resolved)) {
-    if (previous === resolved) pending = null;
+    if (previous === resolved) {
+      pending = null;
+      // The live pending update just went away: listeners holding its
+      // summary must be told (null), not left showing a closed update.
+      notify(null);
+    }
     return availableUpdate();
   }
   // Summarize BEFORE assigning `pending`: `pending` is only ever set once

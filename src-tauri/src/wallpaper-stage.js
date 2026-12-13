@@ -16,9 +16,16 @@
   } catch {
     isSubframe = true;
   }
-  const cover = document.createElement('style');
-  cover.textContent = ':root { opacity: 0 !important; }';
-  // While the cover (`:root{opacity:0!important}`) is in the document,
+  // Entry points FIRST (round-41): `__truongpaper_signal_ready` and
+  // `__truongpaper_reveal` are defined below BEFORE any conceal work
+  // (`document.createElement('style')` or the initial append). Those
+  // used to run first and unguarded, so a throwing `createElement`/
+  // `append` aborted the whole IIFE with no handshake defined at
+  // all — the host could never signal ready or reveal the page.
+  // The conceal init now runs last, under its own guard (bottom of
+  // this IIFE); the definitions read `cover` live at call time, so
+  // defining them first costs nothing. While the cover
+  // (`:root{opacity:0!important}`) is in the document,
   // `getComputedStyle(root).opacity` is always 0, so the reveal fade
   // target cannot be read naively under the cover — nor reused from a
   // conceal-time capture, which predates author CSS and goes stale if
@@ -26,21 +33,7 @@
   // the live computed opacity with the cover temporarily neutralized
   // (the style sheet disabled, synchronously, so no paint intervenes);
   // see `__truongpaper_reveal`.
-  const conceal = () => {
-    if (isSubframe) return;
-    const rootEl = document.documentElement;
-    if (!rootEl) return;
-    rootEl.append(cover);
-  };
-  conceal();
-  if (!isSubframe && !document.documentElement) {
-    const observer = new MutationObserver(() => {
-      if (!document.documentElement) return;
-      conceal();
-      observer.disconnect();
-    });
-    observer.observe(document, { childList: true });
-  }
+  let cover = null;
   let scheduled = false;
   // Shared across attempts (round-32): a retry after a throwing rAF
   // request arms a second fallback timer, and both timers (and any
@@ -263,8 +256,13 @@
       }
       try { coverParent = cover ? (cover.parentNode ?? null) : null; } catch { coverParent = null; }
       try { coverNextSibling = cover ? (cover.nextSibling ?? null) : null; } catch { coverNextSibling = null; }
-      cover.remove();
-      coverRemoved = true;
+      // Guarded (round-41): a null cover (conceal init failed before
+      // creation — the page was never concealed) must not abort the
+      // reveal/dispatch below.
+      if (cover) {
+        cover.remove();
+        coverRemoved = true;
+      }
       // Dispatch INSIDE the guarded region (round-33, item 11): the
       // `Event` construction / `dispatchEvent` used to run after the
       // latch was recorded and outside any guard, so a throw there
@@ -281,7 +279,7 @@
       // Re-append the cover when the dispatch (or anything after a
       // landed removal) threw, restoring the concealed-for-retry state
       // (round-39): display/disabled alone do nothing on a detached node.
-      reappendCover();
+      if (!isSubframe) reappendCover();
       revealInProgress = false;
       throw err;
     }
@@ -289,4 +287,38 @@
     revealedFor = { document, root };
     revealInProgress = false;
   };
+  // Conceal init LAST (round-41, see the entry-points-first note at
+  // the top): `__truongpaper_signal_ready`/`__truongpaper_reveal`
+  // above are already defined no matter what throws here. The whole
+  // init is guarded — a throwing `createElement`, `textContent`
+  // setter, `append`, or observer install only skips the conceal
+  // (page simply starts unconcealed, the failure mode the host's
+  // reveal/signal paths already tolerate), never the handshake.
+  try {
+    try {
+      cover = document.createElement('style');
+    } catch {
+      cover = null;
+    }
+    if (cover) {
+      try { cover.textContent = ':root { opacity: 0 !important; }'; } catch {}
+    }
+    const conceal = () => {
+      if (isSubframe || !cover) return;
+      const rootEl = document.documentElement;
+      if (!rootEl) return;
+      rootEl.append(cover);
+    };
+    try { conceal(); } catch {}
+    try {
+      if (!isSubframe && !document.documentElement) {
+        const observer = new MutationObserver(() => {
+          if (!document.documentElement) return;
+          conceal();
+          observer.disconnect();
+        });
+        observer.observe(document, { childList: true });
+      }
+    } catch {}
+  } catch {}
 })();

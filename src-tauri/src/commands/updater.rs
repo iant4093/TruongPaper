@@ -61,10 +61,14 @@ pub async fn check_update_feed(app: AppHandle) -> Result<Option<FeedUpdate>, Str
 /// Downloads and verifies the update, detaches the wallpaper hosts, installs and restarts.
 /// Progress goes out as `desktop-update-progress` events, at most every 256 KiB.
 #[tauri::command]
-pub async fn install_native_update(
-    app: AppHandle,
-    state: tauri::State<'_, crate::AppState>,
-) -> Result<(), InstallError> {
+pub async fn install_native_update(app: AppHandle) -> Result<(), InstallError> {
+    install_update(app, false).await
+}
+
+/// The install behind the Settings button (`auto` false) and automatic updates (`auto` true).
+/// An automatic update checks that it can finish on its own before downloading, checks again
+/// that nothing started meanwhile, and reopens the app as it was.
+pub(crate) async fn install_update(app: AppHandle, auto: bool) -> Result<(), InstallError> {
     if INSTALLING
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
@@ -80,6 +84,9 @@ pub async fn install_native_update(
         }
     }
     let _unlock = Unlock;
+    if auto {
+        crate::auto_update::can_install_unattended(&app).map_err(InstallError::before_stop)?;
+    }
 
     let exit_app = app.clone();
     let updater = app
@@ -124,19 +131,47 @@ pub async fn install_native_update(
         .await
         .map_err(|e| InstallError::before_stop(e.to_string()))?;
 
+    let auto_updater = app
+        .try_state::<Arc<crate::auto_update::AutoUpdater>>()
+        .map(|au| Arc::clone(au.inner()));
+    let hidden = if auto {
+        // A Workshop download or an import may have started during the download.
+        if let Some(reason) = match &auto_updater {
+            Some(au) => au.blocker(&app).await,
+            None => None,
+        } {
+            return Err(InstallError::before_stop(format!(
+                "{}{reason}",
+                crate::auto_update::BUSY_ERROR_PREFIX
+            )));
+        }
+        Some(crate::auto_update::AutoUpdater::relaunch_hidden(&app))
+    } else {
+        None
+    };
+
     // Detach the desktop wallpaper hosts before the installer replaces the executable.
-    state.shutdown_all_wallpaper_hosts().await;
-    // The copy that starts after the install opens Studio again.
-    crate::post_update::mark(&app);
+    app.state::<crate::AppState>()
+        .shutdown_all_wallpaper_hosts()
+        .await;
+    // The copy that starts after the install opens Studio again, or opens as it was after an
+    // automatic update.
+    crate::post_update::mark(&app, hidden);
     if let Err(e) = update.install(bytes) {
         crate::post_update::clear(&app);
+        if let (Some(hidden), Some(au)) = (hidden, &auto_updater) {
+            // The wallpapers are already gone and nobody is at the computer to restart the app:
+            // restart it now, and wait hours before trying this version again.
+            au.record_failure(&update.version, &e.to_string());
+            crate::post_update::mark(&app, Some(hidden));
+            relaunch_after_update(&app, true);
+        }
         return Err(InstallError {
             message: e.to_string(),
             hosts_stopped: true,
         });
     }
-    restart_app_after_update(app);
-    Ok(())
+    relaunch_after_update(&app, hidden.is_some());
 }
 
 #[tauri::command]
@@ -180,14 +215,17 @@ pub async fn update_feed_status(app: tauri::AppHandle) -> String {
 /// launch the `.app` bundle with plain `/usr/bin/open` (no `-n`) so the pinned Dock tile is reused.
 #[tauri::command]
 pub fn restart_app_after_update(app: tauri::AppHandle) {
-    crate::post_update::mark(&app);
+    crate::post_update::mark(&app, None);
+    relaunch_after_update(&app, false);
+}
+
+/// `background` (an automatic update) starts the new copy without bringing it to the front.
+fn relaunch_after_update(app: &tauri::AppHandle, background: bool) -> ! {
     if let Some(state) = app.try_state::<crate::AppState>() {
         state.shutdown_now();
     }
-    relaunch_after_update(&app);
-}
-
-fn relaunch_after_update(app: &tauri::AppHandle) -> ! {
+    #[cfg(not(target_os = "macos"))]
+    let _ = background;
     #[cfg(target_os = "macos")]
     {
         if let Ok(exe) = tauri::process::current_binary(&app.env()) {
@@ -201,13 +239,14 @@ fn relaunch_after_update(app: &tauri::AppHandle) -> ! {
                                 sleep 0.05; i=$((i + 1)); \
                               done; \
                               /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f \"$app\" >/dev/null 2>&1 || true; \
-                              /usr/bin/open \"$app\"";
+                              if [ \"$3\" = 1 ]; then /usr/bin/open -g \"$app\"; else /usr/bin/open \"$app\"; fi";
                 let spawned = Command::new("/bin/sh")
                     .arg("-c")
                     .arg(script)
                     .arg("--")
                     .arg(&pid)
                     .arg(&bundle_root)
+                    .arg(if background { "1" } else { "0" })
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())

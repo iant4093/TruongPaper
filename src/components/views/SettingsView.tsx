@@ -18,6 +18,7 @@ import { invoke } from '@tauri-apps/api/core';
 import type { AppSettings, BackupImportSummary, GpuAdapterInfo } from '../../types/ipc';
 import { Dropdown } from '../Dropdown';
 import { SectionTitle, SegmentedControl, ToggleRow, ViewHeader } from '../ui';
+import { AUTO_UPDATE_LABEL, autoUpdateDescription, describeAutoUpdate, useAutoUpdate } from '../../lib/autoUpdate';
 
 const FPS_OPTIONS = [
   ['30', 'Battery saver (30)'],
@@ -234,6 +235,8 @@ export const SettingsView: React.FC = () => {
   const [version, setVersion] = useState<string | null>(null);
   const [update, setUpdate] = useState<AvailableUpdate | null>(availableUpdate());
   const [updateMsg, setUpdateMsg] = useState<string | null>(null);
+  const autoUpdate = useAutoUpdate((err, context) => toast.error(err, context));
+  const autoUpdateLine = describeAutoUpdate(autoUpdate.status);
   const [checking, setChecking] = useState(false);
   const [progress, setProgress] = useState<{ downloaded: number; total: number | null } | null>(null);
   const [installing, setInstalling] = useState(false);
@@ -380,6 +383,17 @@ export const SettingsView: React.FC = () => {
 
       <SectionTitle>Updates</SectionTitle>
       <div className="card" style={{ padding: 16 }}>
+        <ToggleRow
+          label={AUTO_UPDATE_LABEL}
+          description={autoUpdateDescription('TruongPaper')}
+          checked={Boolean(autoUpdate.status?.enabled)}
+          onChange={(next) => void autoUpdate.setEnabled(next)}
+        />
+        {autoUpdateLine && (
+          <div role="status" style={{ fontSize: 12, color: 'var(--text-secondary)', margin: '4px 0 12px' }}>
+            {autoUpdateLine}
+          </div>
+        )}
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
           <button type="button" className="button" disabled={checking} onClick={() => void runCheck()}>
             <RefreshCw size={14} /> {checking ? 'Checking…' : 'Check for Updates'}

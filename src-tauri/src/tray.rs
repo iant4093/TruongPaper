@@ -128,6 +128,13 @@ pub(crate) fn show_studio(app: &AppHandle) {
     }
 }
 
+/// Opens Studio without taking focus from what the user is doing.
+pub(crate) fn show_studio_in_background(app: &AppHandle) {
+    if let Some(window) = studio_window(app) {
+        let _ = window.show();
+    }
+}
+
 pub fn setup_system_tray(app: &AppHandle) -> tauri::Result<()> {
     let open_studio = MenuItem::with_id(
         app,

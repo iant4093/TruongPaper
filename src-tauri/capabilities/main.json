@@ -79,6 +79,9 @@
     "allow-check-update-feed",
     "allow-install-native-update",
     "allow-restart-app-after-update",
+    "allow-get-auto-update",
+    "allow-set-auto-update",
+    "allow-set-auto-update-busy",
     "allow-backup-export",
     "allow-backup-import",
     "allow-runtime-get-memory-usage"

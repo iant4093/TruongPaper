@@ -177,6 +177,26 @@ pub async fn library_list_wallpapers(
     Ok(items)
 }
 
+/// Local imports in progress, so an automatic update waits for them.
+static IMPORTS_RUNNING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+struct ImportRunning;
+impl ImportRunning {
+    fn start() -> Self {
+        IMPORTS_RUNNING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self
+    }
+}
+impl Drop for ImportRunning {
+    fn drop(&mut self) {
+        IMPORTS_RUNNING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+pub(crate) fn imports_running() -> bool {
+    IMPORTS_RUNNING.load(std::sync::atomic::Ordering::SeqCst) > 0
+}
+
 /// Copies a Wallpaper Engine item folder (with `project.json`) or a video file
 /// (.mp4/.webm/.mov/.mkv) into the app's local library and returns the new item (`local:<slug>`).
 #[tauri::command]
@@ -184,6 +204,7 @@ pub async fn library_import_local(
     state: State<'_, AppState>,
     path: String,
 ) -> Result<WallpaperItem, String> {
+    let _running = ImportRunning::start();
     let root = local_dir(&state);
     let source = PathBuf::from(path);
     let found = tokio::task::spawn_blocking(move || {

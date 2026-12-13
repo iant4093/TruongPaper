@@ -795,6 +795,14 @@ export function createMockBackend(
     update_feed_status: () => 'ok',
     check_update_feed: () => null,
     install_native_update: () => null,
+    get_auto_update: () => ({ enabled: false, state: 'off', version: null, detail: null }),
+    set_auto_update: (args: Args) => ({
+      enabled: Boolean(args.enabled),
+      state: args.enabled ? 'upToDate' : 'off',
+      version: null,
+      detail: null,
+    }),
+    set_auto_update_busy: () => null,
     restart_app_after_update: () => null,
     runtime_get_memory_usage: () => ({ residentBytes: 164 * MB }),
   };

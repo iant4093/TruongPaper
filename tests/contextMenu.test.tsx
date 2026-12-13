@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 // tests/contextMenu.test.tsx — the app's own right-click menu.
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { useState } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ContextMenu, contextMenuItems } from '../src/components/ContextMenu';
@@ -1756,6 +1756,104 @@ describe('context menu', () => {
       if (newerToken) popEscapeLayer(newerToken);
       opener.remove();
       other.remove();
+    }
+  });
+
+  it('round-43 #95: primary-monitor fallback — monitor lands while open: stale selection picks PRIMARY (not first), absent selection picks PRIMARY, no-primary picks FIRST, valid selection beats primary', async () => {
+    const playbackNext = vi.fn(async () => {});
+    const setPlaybackPaused = vi.fn(async () => {});
+    render(<ContextMenu onOpenSettings={() => {}} />);
+    const openWithNoMonitors = async (selectedMonitorId: string | null) => {
+      await act(async () => {
+        useAppStore.setState({ monitors: [], selectedMonitorId, playbackNext, setPlaybackPaused } as never);
+      });
+      await act(async () => { fireEvent.contextMenu(document.body); });
+      expect(screen.getByRole('menuitem', { name: 'Next wallpaper' }).className).toContain('is-disabled');
+    };
+    const landMonitors = async (monitors: unknown[], selectedMonitorId: string | null) => {
+      await act(async () => {
+        useAppStore.setState({ monitors: monitors as never, selectedMonitorId });
+      });
+    };
+    const clickNext = async () => {
+      const item = await screen.findByRole('menuitem', { name: 'Next wallpaper' });
+      await act(async () => { fireEvent.click(item); });
+    };
+    const closeMenu = async () => {
+      await act(async () => { fireEvent.keyDown(screen.getByRole('menu'), { key: 'Escape' }); });
+    };
+    const firstWorkshop = { monitorId: 'M-first', name: 'First', isPrimary: false, userPaused: false, activeSource: { kind: 'workshop', wallpaperId: 'workshop:1' } };
+    const primaryPhoto = { monitorId: 'M-primary', name: 'Primary', isPrimary: true, userPaused: false, activeSource: { kind: 'photo_api' } };
+    const secondPhoto = { monitorId: 'M-second', name: 'Second', isPrimary: false, userPaused: false, activeSource: { kind: 'photo_api' } };
+
+    // Leg 1 — STALE selection ('gone-id' not in the landed list): the
+    // re-derive must pick the PRIMARY (photo → Next enabled, runs
+    // against M-primary), not the first landed monitor (workshop →
+    // Next would stay disabled).
+    playbackNext.mockClear();
+    await openWithNoMonitors('gone-id');
+    await landMonitors([firstWorkshop, primaryPhoto], 'gone-id');
+    await waitFor(() => expect(screen.getByRole('menuitem', { name: 'Next wallpaper' }).className).not.toContain('is-disabled'));
+    await clickNext();
+    expect(playbackNext).toHaveBeenCalledWith('M-primary');
+
+    // Leg 2 — ABSENT selection (null): primary again.
+    playbackNext.mockClear();
+    await openWithNoMonitors(null);
+    await landMonitors([firstWorkshop, primaryPhoto], null);
+    await waitFor(() => expect(screen.getByRole('menuitem', { name: 'Next wallpaper' }).className).not.toContain('is-disabled'));
+    await clickNext();
+    expect(playbackNext).toHaveBeenCalledWith('M-primary');
+
+    // Leg 3 — NO primary anywhere + stale selection: falls back to
+    // the FIRST landed monitor (workshop → Next stays disabled even
+    // though a later photo monitor exists).
+    playbackNext.mockClear();
+    await openWithNoMonitors('gone-id');
+    await landMonitors([firstWorkshop, secondPhoto], 'gone-id');
+    await act(async () => {});
+    expect(screen.getByRole('menuitem', { name: 'Next wallpaper' }).className).toContain('is-disabled');
+    await closeMenu();
+
+    // Leg 4 — VALID selection beats primary: selected M-second (photo)
+    // wins over the primary workshop monitor.
+    playbackNext.mockClear();
+    const primaryWorkshop = { ...firstWorkshop, monitorId: 'M-primary', isPrimary: true };
+    await openWithNoMonitors('M-second');
+    await landMonitors([primaryWorkshop, secondPhoto], 'M-second');
+    await waitFor(() => expect(screen.getByRole('menuitem', { name: 'Next wallpaper' }).className).not.toContain('is-disabled'));
+    await clickNext();
+    expect(playbackNext).toHaveBeenCalledWith('M-second');
+  });
+
+  it('round-43 #95: field-open focus-during-open — editable opener KEEPS focus in the field while the menu is open (list not focused), keyboard nav still works, Escape close leaves focus in the field', async () => {
+    const onOpenSettings = vi.fn();
+    render(<ContextMenu onOpenSettings={onOpenSettings} />);
+    const field = document.createElement('input');
+    field.value = 'hello';
+    document.body.appendChild(field);
+    try {
+      await act(async () => { field.focus(); field.setSelectionRange(0, 5); });
+      expect(document.activeElement).toBe(field);
+      // Open FROM the field: the menu must NOT move focus to the list
+      // (an editable opener keeps focus/caret in the field).
+      await act(async () => { fireEvent.contextMenu(field); });
+      const menu = screen.getByRole('menu');
+      expect(menu).toBeTruthy();
+      expect(document.activeElement).toBe(field);
+      expect(document.activeElement).not.toBe(menu);
+      // Keyboard navigation still drives the menu from the field
+      // (document-level handler): ArrowDown moves the highlight.
+      await act(async () => { fireEvent.keyDown(field, { key: 'ArrowDown' }); });
+      const highlighted = screen.getByRole('menuitem', { name: 'Cut' });
+      expect(highlighted.className).toContain('is-highlighted');
+      expect(document.activeElement).toBe(field);
+      // Escape closes; focus lands back in the opener field.
+      await act(async () => { fireEvent.keyDown(document, { key: 'Escape' }); });
+      expect(screen.queryByRole('menu')).toBeNull();
+      expect(document.activeElement).toBe(field);
+    } finally {
+      field.remove();
     }
   });
 });

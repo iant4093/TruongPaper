@@ -120,6 +120,78 @@ describe('round-42 #96 WriteQueue', () => {
   });
 });
 
+describe('round-43 #96 WriteQueue second-prefix isolation', () => {
+  it('flush/drain/hasPending/failure are prefix-scoped: a gated adj: write neither blocks drain(prop:) nor leaks its failure into it', async () => {
+    const q = new WriteQueue(60_000);
+    let releaseProp!: () => void;
+    const propGate = new Promise<void>((resolve) => { releaseProp = resolve; });
+    const propWrite = vi.fn(async () => { await propGate; });
+    const adjBoom = new Error('adj write exploded43');
+    let rejectAdj!: (e: unknown) => void;
+    const adjGate = new Promise<unknown>((_resolve, reject) => { rejectAdj = reject; });
+    const adjWrite = vi.fn(() => adjGate);
+    const propDone = q.schedule('prop:w:rain', propWrite);
+    const adjDone = q.schedule('adj:w:zoom', adjWrite);
+    const adjOutcome = adjDone.then(() => 'resolved', (e: unknown) => e);
+    // flush(prop:) starts ONLY the prop write.
+    q.flush('prop:');
+    expect(propWrite).toHaveBeenCalledTimes(1);
+    expect(adjWrite).not.toHaveBeenCalled();
+    expect(q.pendingKeys('prop:')).toEqual(['prop:w:rain']);
+    expect(q.pendingKeys('adj:')).toEqual(['adj:w:zoom']);
+    expect(q.hasPending('adj:')).toBe(true);
+    releaseProp();
+    await expect(propDone).resolves.toBeUndefined();
+    // drain(prop:) resolves while adj: is STILL pending (debouncing).
+    await expect(q.drain('prop:')).resolves.toBeUndefined();
+    expect(q.hasPending('adj:')).toBe(true);
+    // Now run and fail the adj write.
+    q.flush('adj:');
+    expect(adjWrite).toHaveBeenCalledTimes(1);
+    const adjDrain = q.drain('adj:');
+    const adjDrainOutcome = adjDrain.then(() => 'resolved', (e: unknown) => e);
+    rejectAdj(adjBoom);
+    await expect(adjOutcome).resolves.toBe(adjBoom);
+    await expect(adjDrainOutcome).resolves.toBe(adjBoom);
+    // The adj failure does NOT leak into the prop prefix…
+    await expect(q.drain('prop:')).resolves.toBeUndefined();
+    expect(q.firstFailureSince('prop:', 0)).toBeUndefined();
+    expect(q.firstFailureSince('adj:', 0)?.error).toBe(adjBoom);
+    // …and keysScheduledSince is prefix-scoped too.
+    expect(q.keysScheduledSince('prop:', 0)).toEqual(['prop:w:rain']);
+    expect(q.keysScheduledSince('adj:', 0)).toEqual(['adj:w:zoom']);
+  });
+
+  it('a failure settling during drain(adj:) while drain(prop:) waits does not reject the prop drain', async () => {
+    const q = new WriteQueue(60_000);
+    let releaseProp!: () => void;
+    const propGate = new Promise<void>((resolve) => { releaseProp = resolve; });
+    const propWrite = vi.fn(async () => { await propGate; });
+    const adjBoom = new Error('mid-drain adj boom43');
+    let rejectAdj!: (e: unknown) => void;
+    const adjGate = new Promise<unknown>((_resolve, reject) => { rejectAdj = reject; });
+    const adjWrite = vi.fn(() => adjGate);
+    const propDone = q.schedule('prop:w:a', propWrite);
+    const adjDone = q.schedule('adj:w:b', adjWrite);
+    const adjOutcome = adjDone.then(() => 'resolved', (e: unknown) => e);
+    q.flush(''); // FIFO: prop runs, adj queues behind it
+    expect(propWrite).toHaveBeenCalledTimes(1);
+    expect(adjWrite).not.toHaveBeenCalled();
+    const propDrain = q.drain('prop:');
+    const adjDrain = q.drain('adj:');
+    const adjDrainOutcome = adjDrain.then(() => 'resolved', (e: unknown) => e);
+    releaseProp();
+    await actTick();
+    // adj now runs (queued behind prop) and fails DURING both drains.
+    expect(adjWrite).toHaveBeenCalledTimes(1);
+    rejectAdj(adjBoom);
+    await expect(adjOutcome).resolves.toBe(adjBoom);
+    await expect(adjDrainOutcome).resolves.toBe(adjBoom);
+    await expect(propDone).resolves.toBeUndefined();
+    await expect(propDrain).resolves.toBeUndefined();
+  });
+});
+
 // Flush pending microtasks without advancing any timer.
 const actTick = async (): Promise<void> => {
   await Promise.resolve();

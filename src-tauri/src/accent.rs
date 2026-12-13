@@ -860,7 +860,7 @@ mod imp {
         };
         let row = crate::db::get_wallpaper(&state.db.lock(), &wallpaper_id);
         let fit = crate::models::IpcFitMode::from_setting(&state.settings.lock().default_fit_mode);
-        let Some(item) = row.ok().flatten().map(|row| row.to_item(fit)) else {
+        let Some(item) = row.ok().flatten().and_then(|row| row.to_item(fit)) else {
             supersede_queued_broadcasts_gated(Some(seq));
             return;
         };

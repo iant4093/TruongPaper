@@ -2342,7 +2342,24 @@ async fn rotate_photo_targets(
                 let (_, mut now_filter, _) =
                     truongpaper_photo_api::load_active_filter(&conn, None).map_err(e)?;
                 now_filter.image_width = active_filter.image_width;
-                now_filter.required_orientation = active_filter.required_orientation.clone();
+                // Reload skip-mismatched at commit too, from this same
+                // locked connection (mirroring the post-decode
+                // revalidation above): a settings edit landing during
+                // the show must govern the recording eligibility, not
+                // the stale pre-show `required_orientation` copy.
+                let skip_now = get_setting(&conn, SETTING_SKIP_MISMATCHED_ORIENTATION)
+                    .map_err(e)?
+                    .unwrap_or(true);
+                now_filter.required_orientation = if skip_now {
+                    let portrait_now = live_monitor_orientations(app)
+                        .iter()
+                        .find(|(live_id, _)| live_id == mid)
+                        .map(|(_, portrait)| *portrait)
+                        .unwrap_or(*is_portrait);
+                    Some(display_orientation(portrait_now).as_str().into())
+                } else {
+                    None
+                };
                 let blacklisted: bool = conn
                     .query_row(
                         "SELECT EXISTS(SELECT 1 FROM photos_blacklist WHERE photo_id = ?1)",
@@ -3108,8 +3125,14 @@ pub async fn photo_add_album(
     // image, drop the blurhash instead of mispairing it with the sample
     // (mirrors the stored-cover branch below, which pairs blurhash to the
     // cover actually stored).
+    // An empty catalog blurhash is no blurhash (`None`, never
+    // `Some("")`): the preservation block below then keeps the stored
+    // blurhash instead of the upsert overwriting it with an empty
+    // string when the catalog cover itself is (re)stored.
     let mut cover_blurhash = if catalog_cover_used {
-        catalog_entry.as_ref().map(|c| c.cover_blurhash.clone())
+        catalog_entry
+            .as_ref()
+            .and_then(|c| (!c.cover_blurhash.trim().is_empty()).then(|| c.cover_blurhash.clone()))
     } else {
         None
     };
@@ -3227,6 +3250,15 @@ pub async fn photo_add_album(
                         cover_blurhash = existing.cover_blurhash.clone();
                     }
                 }
+            } else if cover_blurhash.is_none() {
+                // Catalog cover used but its blurhash was empty/absent:
+                // preserve the stored blurhash rather than overwriting
+                // it with `None`/`""` (the re-added album's cover is the
+                // stored cover's image in the normal re-add flow).
+                cover_blurhash = existing
+                    .cover_blurhash
+                    .clone()
+                    .filter(|b| !b.trim().is_empty());
             }
             // The upsert's conflict path preserves the stored `added_at`;
             // returning a fresh timestamp would misplace the album in the
@@ -3874,6 +3906,24 @@ pub async fn photo_blacklist_and_skip(
 
     let mut clear_error: Option<String> = None;
     for mid in affected_carriers {
+        // Drawn-entry protection (mirroring the clear path's
+        // `routed_entryless` guard below): when the display actually
+        // draws through a span-routed *Scene* entry, the blacklisted
+        // photo is not on screen there — its own entry/assignment is
+        // stale — and rotating would land a photo onto the span source,
+        // overwriting the displayed Scene. Skip the rotate (and its
+        // quiet-filter consume) entirely for this carrier.
+        if let Some(app_state) = app.try_state::<AppState>() {
+            let drawn = app_state.host.routed_entry_id(&mid);
+            if drawn != mid
+                && app_state
+                    .host
+                    .monitor(&drawn)
+                    .is_some_and(|rt| matches!(rt.active, crate::host::ActiveRuntime::Scene(_)))
+            {
+                continue;
+            }
+        }
         // This skip consumes a fallback draw attempt: clear the quiet
         // filters first (mirroring `photo_clear_cache`), or a filter quietly
         // exhausted by an earlier refill early-returns the rotation's refill

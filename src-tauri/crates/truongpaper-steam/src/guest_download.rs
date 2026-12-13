@@ -288,7 +288,18 @@ pub async fn guest_availability(ids: &[String]) -> Result<HashMap<String, GuestA
             (id, value)
         });
     }
-    while let Some(Ok((id, value))) = set.join_next().await {
+    // A panicked probe task (`JoinError`) must not end the loop: the old
+    // `while let Some(Ok(..))` pattern stopped collecting entirely (and
+    // dropping the JoinSet aborted the rest), losing every remaining
+    // result. Log and keep collecting the rest.
+    while let Some(joined) = set.join_next().await {
+        let (id, value) = match joined {
+            Ok(pair) => pair,
+            Err(err) => {
+                tracing::warn!("guest availability probe task failed: {err}");
+                continue;
+            }
+        };
         {
             let mut cache = availability_cache().lock();
             evict_expired_availability(&mut cache);
@@ -475,7 +486,7 @@ pub async fn download_guest_workshop(
                     if unpack_cancelled.load(std::sync::atomic::Ordering::Relaxed) {
                         bail!("Download cancelled.");
                     }
-                    let _ = fs::remove_dir_all(&extracted);
+                    clear_extracted_dir(&extracted)?;
                     unpack_archive(&unpack_path, &extracted, &unpack_cancelled)?;
                     find_project(&extracted)
                 })
@@ -2093,6 +2104,58 @@ fn validate_archive(archive_path: &Path, cancelled: &std::sync::atomic::AtomicBo
         ensure!(
             bytes_read == declared_size,
             "The wallpaper archive is corrupt."
+        );
+    }
+    Ok(())
+}
+
+/// Clears a previous attempt's extraction directory before unpacking the
+/// next mirror's archive. `remove_dir_all` can fail part-way (locked or
+/// read-only leftovers); ignoring that error left the directory in place
+/// and `unpack_archive`'s `create_dir` then failed `AlreadyExists`,
+/// misclassified as a corrupt archive. Retry by removing the contents
+/// then the directory itself, and fail explicitly if it still remains.
+fn clear_extracted_dir(extracted: &Path) -> Result<()> {
+    let metadata = match fs::symlink_metadata(extracted) {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(err).with_context(|| {
+                format!(
+                    "Failed to inspect previous extraction directory {}",
+                    extracted.display()
+                )
+            })
+        }
+    };
+    if !metadata.is_dir() {
+        fs::remove_file(extracted).with_context(|| {
+            format!(
+                "Failed to remove previous extraction path {}",
+                extracted.display()
+            )
+        })?;
+    } else if let Err(first_err) = fs::remove_dir_all(extracted) {
+        // Contents-then-directory retry.
+        if let Ok(entries) = fs::read_dir(extracted) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let _ = fs::remove_dir_all(&path).or_else(|_| fs::remove_file(&path));
+            }
+        }
+        let _ = fs::remove_dir(extracted);
+        if fs::symlink_metadata(extracted).is_ok() {
+            bail!(
+                "Failed to clear previous extraction directory {}: {first_err}",
+                extracted.display()
+            );
+        }
+        return Ok(());
+    }
+    if fs::symlink_metadata(extracted).is_ok() {
+        bail!(
+            "Previous extraction directory {} still exists after cleanup",
+            extracted.display()
         );
     }
     Ok(())

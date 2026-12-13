@@ -717,7 +717,6 @@ async fn load(
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
-            std::fs::create_dir_all(&pinned_cache)?;
             let temp = written.with_extension("part");
             // Windows (no dirfd ops): re-pin and re-verify the parent
             // canonical equality immediately before the create *and*
@@ -742,6 +741,11 @@ async fn load(
                 }
                 Ok(())
             };
+            // Re-pin BEFORE `create_dir_all` too: creating under a
+            // swapped component would otherwise mutate the symlink
+            // target's tree before the first repin gets to refuse.
+            repin()?;
+            std::fs::create_dir_all(&pinned_cache)?;
             use std::io::Write;
             let write_part = |temp: &Path| -> std::io::Result<()> {
                 repin()?;
@@ -1073,14 +1077,27 @@ fn evict_cache_dir_with_limits(cache_dir: &Path, keep: &Path, max_bytes: u64, ma
         if !parent_still_pinned(path) {
             return;
         }
+        // Unix: fail CLOSED when the pinned dir handle could not be
+        // opened — unlink only via the dirfd, never by path: a by-path
+        // `remove_file` fallback would resolve whatever a swap put at
+        // the path since the parent recheck, defeating the pin. (The
+        // by-path remove stands only on platforms without dirfd ops.)
         #[cfg(any(target_os = "macos", target_os = "linux"))]
-        if let Some(dir) = &pinned_dir_handle {
-            if let Some(name) = path.file_name() {
-                let _ = unlink_via_dir(dir, name);
-                return;
+        {
+            match &pinned_dir_handle {
+                Some(dir) => {
+                    if let Some(name) = path.file_name() {
+                        let _ = unlink_via_dir(dir, name);
+                    }
+                }
+                None => {}
             }
+            return;
         }
-        let _ = std::fs::remove_file(path);
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            let _ = std::fs::remove_file(path);
+        }
     };
     let mut entries = Vec::new();
     let Ok(read_dir) = std::fs::read_dir(&pinned) else {
@@ -1337,6 +1354,26 @@ mod tests {
         );
         // Within both bounds nothing goes.
         assert!(plan_evictions(&entries, 300, 3, dir.join("newest.jpg").as_path()).is_empty());
+        // Keep-is-the-oldest leg: the just-written file is never evicted
+        // even when it carries the oldest mtime — the next-oldest
+        // candidate goes instead, leaving exactly {oldest(keep), newest}.
+        let keep_oldest = plan_evictions(&entries, 250, 100, dir.join("oldest.jpg").as_path());
+        assert_eq!(keep_oldest, vec![dir.join("middle.jpg")]);
+        let remainder: std::collections::BTreeSet<_> = entries
+            .iter()
+            .map(|(p, _, _)| p.clone())
+            .filter(|p| !keep_oldest.contains(p))
+            .collect();
+        assert_eq!(
+            remainder,
+            std::collections::BTreeSet::from([dir.join("oldest.jpg"), dir.join("newest.jpg")]),
+            "exact remainder after the keep-oldest eviction"
+        );
+        // Same leg under the file-count bound.
+        assert_eq!(
+            plan_evictions(&entries, u64::MAX, 2, dir.join("oldest.jpg").as_path()),
+            vec![dir.join("middle.jpg")]
+        );
     }
 
     #[test]
@@ -1354,11 +1391,14 @@ mod tests {
         evict_cache_dir_with_limits(&dir, &dir.join("c.jpg"), 150, 100);
         assert!(dir.join("c.jpg").is_file(), "kept preview survives");
         assert!(!dir.join("a.part").exists(), "stale temp swept");
-        let remaining = std::fs::read_dir(&dir).unwrap().count();
-        assert!(
-            remaining <= 2,
-            "bounded to the byte limit, got {remaining} files"
-        );
+        // Exact remainder: 300 B over a 150 B bound evicts both
+        // non-kept previews — only the kept file remains.
+        let remaining: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(remaining, vec!["c.jpg".to_string()], "exact remainder");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

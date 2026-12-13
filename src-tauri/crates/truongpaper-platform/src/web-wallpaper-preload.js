@@ -790,8 +790,14 @@
       // consult checks and for throw-attempt marking below. (On the
       // setter-replay path `payload` already is the merged payload, so the
       // two coincide there.)
-      const deliveredPayload =
+      let deliveredPayload =
         name === 'applyUserProperties' ? (cachedProps || payload) : (cachedGeneral || payload);
+      // Buffer generation the payload above belongs to (round-43): the
+      // re-resolves below (method read, `effectiveListenerFn`, the
+      // fresh-per-access re-reads) can dispatch a newer generation
+      // through a getter mid-resolve, after which `payload` is stale.
+      let capturedGeneration = payloadGeneration(name);
+      let invocationPayload = payload;
       let fn;
       let effectiveFn;
       try {
@@ -850,20 +856,34 @@
             if (freshPerAccess) continue;
           }
         }
+        // Generation recheck (round-43): a re-resolve above may have
+        // dispatched a newer payload generation through a getter. Recapture
+        // the fresh buffered payload instead of invoking the stale one
+        // captured at this iteration's start; skip entirely when the fresh
+        // payload already reached this fn through that nested dispatch.
+        if (payloadGeneration(name) !== capturedGeneration) {
+          const freshPayload =
+            name === 'applyUserProperties' ? cachedProps : cachedGeneral;
+          if (!freshPayload) continue;
+          if (deliveredMatches(listener, name, effectiveFn, freshPayload)) continue;
+          invocationPayload = freshPayload;
+          deliveredPayload = freshPayload;
+          capturedGeneration = payloadGeneration(name);
+        }
         // Record the attempt BEFORE invoking the callback: a callback that
         // reentrantly reassigns the same listener/method triggers setter
         // replay synchronously, and that inner replay must see this attempt
         // (per-fn and fn-agnostic records, exact payload passed) instead of
         // duplicate-applying. On throw the catch below keeps/adds the
         // attempt records per the round-13 semantics there.
-        recordDelivery(listener, name, effectiveFn, payload);
+        recordDelivery(listener, name, effectiveFn, invocationPayload);
         // Also record the watcher-replay marker (shared dedupe): a getter
         // returning a fresh bound function per access defeats fn-identity
         // `deliveredMatches` in the watcher, and without this marker the
         // watcher would replay the same payload again on its next tick.
         // Recorded with the exact payload passed, like the per-fn record.
-        recordWatcherReplay(listener, name, payload);
-        fn.call(listener, copyPayloadForDelivery(payload));
+        recordWatcherReplay(listener, name, invocationPayload);
+        fn.call(listener, copyPayloadForDelivery(invocationPayload));
       } catch (err) {
         // Mark the attempt per-fn (like accessor replay) as well as
         // fn-agnostically (per method name): a stable throwing fn must not
@@ -885,10 +905,10 @@
         }
         if (typeof fn === 'function') {
           const recordFn = typeof effectiveFn === 'function' ? effectiveFn : fn;
-          recordDelivery(listener, name, recordFn, payload);
-          if (deliveredPayload !== payload) recordDelivery(listener, name, recordFn, deliveredPayload);
-          recordWatcherReplay(listener, name, payload);
-          if (deliveredPayload !== payload) recordWatcherReplay(listener, name, deliveredPayload);
+          recordDelivery(listener, name, recordFn, invocationPayload);
+          if (deliveredPayload !== invocationPayload) recordDelivery(listener, name, recordFn, deliveredPayload);
+          recordWatcherReplay(listener, name, invocationPayload);
+          if (deliveredPayload !== invocationPayload) recordWatcherReplay(listener, name, deliveredPayload);
         }
         safeConsoleError('[TruongPaper WebBridge] ' + name + ' error:', err);
       }
@@ -961,7 +981,7 @@
   // listener itself, whose accessor would recurse) so a method replaced on a
   // prototype after instrumentation is seen, not the snapshot captured when
   // the accessor was installed.
-  const resolveListenerMethod = (listener, name, own) => {
+  const resolveListenerMethodInner = (listener, name, own) => {
     // Live own-descriptor check on every resolve (no stale snapshot): a data
     // property installed/replaced after instrumentation wins as-is; a foreign
     // getter is called live; only *our* accessor defers to the own-value box
@@ -971,7 +991,12 @@
     try {
       ownDesc = Object.getOwnPropertyDescriptor(listener, name);
     } catch (err) {
-      ownDesc = undefined;
+      // Unreadable own descriptor (round-43): UNKNOWN, not "no own
+      // descriptor". Falling through to the prototype walk misclassifies
+      // the hidden own method as the prototype's (delivering to the
+      // wrong fn), so report unresolvable here; the plain-read dispatch
+      // path still reaches whatever the object actually holds.
+      return undefined;
     }
     if (ownDesc) {
       if ('value' in ownDesc) return unwrapFallbackWrapper(ownDesc.value);
@@ -1054,6 +1079,25 @@
       }
     } catch (err) { /* exotic prototype chain: unresolvable */ }
     return undefined;
+  };
+  // Reentry-guarded resolve (round-43): the foreign-getter leg above calls
+  // `ownDesc.get` directly, and a getter misclassified as foreign can be
+  // our own `listenerGetter` — which itself calls back into this resolve
+  // for the same listener+method box, recursing until the stack blows.
+  // The per-box flag makes any reentrant resolve for the same box read as
+  // unresolvable instead, so the outer resolve simply returns
+  // `undefined` (the getter yielded no usable fn) rather than overflowing.
+  const resolveListenerMethod = (listener, name, own) => {
+    if (!own || typeof own !== 'object') {
+      return resolveListenerMethodInner(listener, name, own);
+    }
+    if (own.__truongpaperResolving) return undefined;
+    own.__truongpaperResolving = true;
+    try {
+      return resolveListenerMethodInner(listener, name, own);
+    } finally {
+      own.__truongpaperResolving = false;
+    }
   };
   // The setter a plain assignment on this listener would invoke from the
   // prototype chain: the first `name` descriptor up the chain wins (mirrors
@@ -1240,6 +1284,11 @@
   // listener's delivered set (the new fn's list starts empty and must
   // receive the full snapshot), while the same fn returning after an
   // interlude reconciles differentially against its retained set.
+  // `directoryAddedFnUnknown` is the sentinel stored as the recorded fn
+  // after a throwing identity read (round-43): the next successful read
+  // adopts that fn WITHOUT clearing the delivered set (see the identity
+  // check in `deliverDirectorySnapshotToListener`).
+  const directoryAddedFnUnknown = {};
   const directoryAddedFnByListener = new WeakMap();
   // A throwing read anywhere in this conversion is an UNKNOWN snapshot
   // and propagates (round-42): the old per-leg catches turned a hostile
@@ -1323,19 +1372,27 @@
     // (re-resolve differs) never resets — its set alone dedupes.
     try {
       let addedFnNow;
-      // A throwing getter is UNKNOWN, not "no handler" (round-38):
-      // recording `undefined` for it would make the next successful
-      // read look like a handler replacement, clearing the delivered
-      // set and re-delivering the full snapshot the same fn already
-      // received. Preserve the previously recorded identity (and the
-      // delivered set) across a throw; only a genuine non-function
-      // read records `undefined` below.
+      // A throwing getter is UNKNOWN, not "no handler" (round-38), and
+      // recording `undefined` for it would make the next successful read
+      // look like a handler replacement, clearing the delivered set and
+      // re-delivering the full snapshot the same fn already received.
+      // Round-43: store the unknown sentinel (`directoryAddedFnUnknown`)
+      // for a throwing read; the next successful read then adopts the fn
+      // WITHOUT clearing the delivered set (below), so files this
+      // listener was already told about are never re-delivered just
+      // because the handler was transiently unreadable. Only a genuine
+      // non-function read records `undefined` below.
       let addedFnKnown = false;
       try {
         const fn = listener.userDirectoryFilesAddedOrChanged;
         addedFnNow = typeof fn === 'function' ? fn : undefined;
         addedFnKnown = true;
-      } catch (err) { addedFnKnown = false; }
+      } catch (err) {
+        addedFnKnown = false;
+        try {
+          directoryAddedFnByListener.set(listener, { fn: directoryAddedFnUnknown });
+        } catch (e) { /* best-effort */ }
+      }
       if (addedFnKnown && typeof addedFnNow === 'function') {
         let freshPerAccess = false;
         let reresolveKnown = true;
@@ -1345,7 +1402,9 @@
         } catch (err) { reresolveKnown = false; }
         if (reresolveKnown && !freshPerAccess) {
           const recorded = directoryAddedFnByListener.get(listener);
-          if (!recorded || recorded.fn !== addedFnNow) delivered.clear();
+          const adoptedFromUnknown =
+            !!recorded && recorded.fn === directoryAddedFnUnknown;
+          if (!adoptedFromUnknown && (!recorded || recorded.fn !== addedFnNow)) delivered.clear();
           directoryAddedFnByListener.set(listener, { fn: addedFnNow });
         }
       } else if (addedFnKnown) {
@@ -1399,7 +1458,13 @@
         if (!snapshotSet.has(file)) removed.push(file);
       }
       if (removed.length) {
-        deliverFiles('userDirectoryFilesRemoved', propertyName, removed);
+        const removedResult = deliverFiles('userDirectoryFilesRemoved', propertyName, removed);
+        // A `null` here is a THROWING Removed getter: UNKNOWN, not
+        // "delivered" and not "no handler" (round-43). Abort the whole
+        // reconcile with `false` so the directory watcher advances none
+        // of its baselines and the next readable tick retries the
+        // removal instead of losing it.
+        if (removedResult === null) return false;
         if (reconciliationStale()) return false;
       }
       const added = [];
@@ -1418,6 +1483,11 @@
       // its own reconcile deliver the current diff — abort this stale
       // pass instead of falling through to more properties.
       if (reconciliationStale()) return false;
+      // A `null` Added result is a throwing getter: UNKNOWN (round-43).
+      // Abort with `false` (watcher advances nothing, next readable tick
+      // retries) instead of merely not marking the files known — the
+      // files were not delivered, so this reconcile did not complete.
+      if (deliveredAdded === null) return false;
       if (added.length && deliveredAdded === false) {
         // No Added handler (genuinely missing — `deliverFiles` returns
         // `false` only for that; a throwing getter returns `null` and
@@ -1439,7 +1509,12 @@
       if (snapshot.has(propertyName)) continue;
       const set = delivered.get(propertyName);
       if (set && set.size) {
-        deliverFiles('userDirectoryFilesRemoved', propertyName, [...set]);
+        const removedResult = deliverFiles('userDirectoryFilesRemoved', propertyName, [...set]);
+        // Throwing Removed getter = UNKNOWN (round-43, twin of the
+        // per-property site above): return `false` before the entry
+        // cleanup below so the delivered set (and the watcher's
+        // baselines) survive for the retry.
+        if (removedResult === null) return false;
         if (reconciliationStale()) return false;
       }
       if (!set || !set.size) delivered.delete(propertyName);
@@ -1728,7 +1803,8 @@
           lastSeenGeneration = bufferGeneration;
           lastSeenUnresolvedSeq = unresolvedSeq;
           if (typeof current !== 'function') return;
-          const payload = name === 'applyUserProperties' ? cachedProps
+          let payloadGenerationAtCapture = payloadGeneration(name);
+          let payload = name === 'applyUserProperties' ? cachedProps
             : name === 'setPaused' ? (hostPaused ? true : null)
             : cachedGeneral;
           if (!payload) return;
@@ -1752,6 +1828,20 @@
           // first resolve). Drop this delivery if it changed; record
           // nothing for the stale listener.
           if (propertyListener !== listener) return;
+          // Generation recheck (round-43): that re-resolve may also have
+          // dispatched a newer payload generation through a getter, leaving
+          // the payload captured above stale. Recapture the fresh buffered
+          // payload instead of invoking the stale one; skip when the fresh
+          // payload already reached this fn through the nested dispatch.
+          if (payloadGeneration(name) !== payloadGenerationAtCapture) {
+            const freshPayload = name === 'applyUserProperties' ? cachedProps
+              : name === 'setPaused' ? (hostPaused ? true : null)
+              : cachedGeneral;
+            if (!freshPayload) return;
+            if (deliveredMatches(listener, name, current, freshPayload)) return;
+            payload = freshPayload;
+            lastSeenGeneration = payloadGeneration(name);
+          }
           try {
             // Record the attempt before invoking (see `deliverProperties`):
             // a reentrant reassignment during the callback must not
@@ -1886,6 +1976,7 @@
       // is never snapshot-called: its function is kept (`sourceGetter`)
       // and invoked live at every resolve (see resolveListenerMethod).
       let preserveForeignSetter = false;
+      let descriptorUnreadable = false;
       try {
         const existing = Object.getOwnPropertyDescriptor(listener, name);
         if (existing && 'value' in existing) {
@@ -1967,9 +2058,18 @@
           // actually runs a prototype setter (see listenerSetter).
           own.hadPrototypeSetterAtAssignment = false;
         }
-      } catch (err) { /* unreadable descriptor: resolve dynamically below */ }
+      } catch (err) {
+        // Unreadable descriptor (round-43): the capture above may not have
+        // run at all, so the box below cannot be trusted to describe the
+        // method currently on the listener. Installing our accessor over
+        // it would shadow the (unknown) original with an empty/stale box,
+        // so installation for this method is aborted further below —
+        // the original method is left exactly as found.
+        descriptorUnreadable = true;
+      }
       const replay = (fn) => {
         let payload = null;
+        let payloadGenerationAtCapture = null;
         let targetFn = fn;
         let effectiveFn = fn;
         try {
@@ -2008,6 +2108,7 @@
               name === 'applyGeneralProperties' ? cachedGeneral : null;
             if (!payload) return;
           }
+          payloadGenerationAtCapture = payloadGeneration(name);
           // If a foreign setter (own pair, or a prototype getter/setter
           // pair) stored a wrapped/bound fn readable via its getter, replay
           // to that getter result (see resolveListenerMethod box
@@ -2055,6 +2156,21 @@
           // listener already. Drop the delivery if it changed; record
           // nothing for the stale listener.
           if (propertyListener !== listener) return;
+          // Generation recheck (round-43): those same resolves may have
+          // dispatched a newer payload generation through a getter,
+          // leaving the payload captured at replay entry stale. Recapture
+          // the fresh buffered payload instead of invoking the stale one;
+          // skip when the fresh payload already reached this fn through
+          // the nested dispatch.
+          if (payloadGenerationAtCapture !== null
+              && payloadGeneration(name) !== payloadGenerationAtCapture) {
+            const freshPayload = name === 'setPaused'
+              ? (hostPaused ? true : null)
+              : name === 'applyUserProperties' ? cachedProps : cachedGeneral;
+            if (!freshPayload) return;
+            if (deliveredMatches(listener, name, effectiveFn, freshPayload)) return;
+            payload = freshPayload;
+          }
           // Record the attempt before invoking (see `deliverProperties`):
           // a reentrant reassignment of this method during the callback
           // must not duplicate-apply via the inner replay.
@@ -2079,6 +2195,17 @@
         // back, so neither our accessor nor the assignment fallback can
         // discover it. The watcher still notices a later descriptor
         // replacement (e.g. the page deletes it and assigns a data method).
+        watchListenerMethod(listener, name, own);
+        continue;
+      }
+      if (descriptorUnreadable) {
+        // Abort this method's installation (round-43): the descriptor
+        // capture threw, so installing our accessor (or the assignment
+        // fallback's wrapper) could overwrite the unknown original
+        // method with an empty/stale box. Leave the original exactly as
+        // found — plain-read dispatch still reaches it — and let the
+        // watcher (whose resolve now also reads an unreadable descriptor
+        // as unresolvable) pick the method up once it becomes readable.
         watchListenerMethod(listener, name, own);
         continue;
       }
@@ -2142,7 +2269,24 @@
         // descriptor identity. Pre-setting them before a define that is
         // refused would make resolve treat a foreign/previous getter as
         // ours (or recurse through it) instead of as a foreign getter.
-        const installedDesc = Object.getOwnPropertyDescriptor(listener, name);
+        let installedDesc;
+        try {
+          installedDesc = Object.getOwnPropertyDescriptor(listener, name);
+        } catch (err) {
+          // Verification descriptor threw (round-43) AFTER defineProperty
+          // above succeeded, so our accessor IS installed but cannot be
+          // verified through a throwing descriptor trap. Claim it as ours
+          // (`own.getter`/`own.setter`) and start the watcher instead of
+          // falling through to the assignment fallback, whose plain read
+          // would invoke this very getter while `own.getter` is still
+          // unset — misclassified as a foreign getter and recursed
+          // through (now reentry-guarded) — and then overwrite the
+          // installed accessor with an empty-box wrapper.
+          own.getter = listenerGetter;
+          own.setter = listenerSetter;
+          try { watchListenerMethod(listener, name, own); } catch (e) { /* best-effort */ }
+          continue;
+        }
         if (!installedDesc || installedDesc.get !== listenerGetter || installedDesc.set !== listenerSetter) {
           throw new Error('[TruongPaper WebBridge] accessor installation not verified for ' + name);
         }
@@ -2270,28 +2414,38 @@
     }
   };
 
-  Object.defineProperty(window, 'wallpaperPropertyListener', {
-    configurable: true,
-    enumerable: true,
-    get() { return propertyListener; },
-    set(listener) {
-      propertyListener = listener;
-      if (listener) {
-        instrumentPropertyListener(listener);
-        // Setter replay: consult `lastDelivered` (via `deliverProperties`)
-        // so re-assigning a listener that already received the buffered
-        // payloads does not deliver them again.
-        deliverProperties(cachedProps, cachedGeneral, true);
-        // Initial host-pause + directory snapshot for the newly
-        // registered listener (round-37), guarded against a callback
-        // above having already replaced it.
-        if (propertyListener === listener) {
-          try { deliverSetPausedValue(listener, hostPaused, false); } catch (err) { /* best-effort */ }
-          try { deliverDirectorySnapshotToListener(listener); } catch (err) { /* best-effort */ }
+  // Guarded install (round-43): a page/host-defined non-configurable
+  // `wallpaperPropertyListener` (or a throwing `defineProperty` on an
+  // exotic `window`) must not unwind out of the preload and lose the
+  // dispatch/random-file definitions below. Without our accessor the
+  // `syncPropertyListenerFromWindow` paths still pick a page-assigned
+  // listener up at the next dispatch/watcher tick.
+  try {
+    Object.defineProperty(window, 'wallpaperPropertyListener', {
+      configurable: true,
+      enumerable: true,
+      get() { return propertyListener; },
+      set(listener) {
+        propertyListener = listener;
+        if (listener) {
+          instrumentPropertyListener(listener);
+          // Setter replay: consult `lastDelivered` (via `deliverProperties`)
+          // so re-assigning a listener that already received the buffered
+          // payloads does not deliver them again.
+          deliverProperties(cachedProps, cachedGeneral, true);
+          // Initial host-pause + directory snapshot for the newly
+          // registered listener (round-37), guarded against a callback
+          // above having already replaced it.
+          if (propertyListener === listener) {
+            try { deliverSetPausedValue(listener, hostPaused, false); } catch (err) { /* best-effort */ }
+            try { deliverDirectorySnapshotToListener(listener); } catch (err) { /* best-effort */ }
+          }
         }
-      }
-    },
-  });
+      },
+    });
+  } catch (err) {
+    safeConsoleError('[TruongPaper WebBridge] wallpaperPropertyListener install error:', err);
+  }
 
   // Called by Rust backend on startup and whenever user changes a property in PropertyInspector
   window.__truongpaper_dispatch_properties = function (propsPayload, generalSettings) {

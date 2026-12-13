@@ -120,6 +120,10 @@ impl DisplayGeom {
 /// name + physical resolution + position per display, so two identical
 /// models are told apart by where they sit rather than by enumeration
 /// order (which renamed the survivor when its twin was unplugged).
+/// Unnamed displays get a position-based `DISPLAY#…` base from the same
+/// geometry instead of `None` — a `None` fell through to
+/// `assign_monitor_ids`' enumeration-based `DISPLAY-<n>`, reintroducing
+/// exactly that rename-on-unplug for unnamed panels.
 /// Limitation: rearranging displays (position change) renames them —
 /// the UUID path above is the stable identity; this only covers
 /// configurations where UUID matching is unavailable/ambiguous
@@ -133,7 +137,11 @@ fn macos_fallback_id_bases(
         .iter()
         .zip(geom.iter())
         .map(|(name, g)| {
-            let name = name.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
+            let name = name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("DISPLAY");
             Some(format!("{}#{}x{}@{},{}", name, g.width, g.height, g.x, g.y))
         })
         .collect()
@@ -3126,10 +3134,17 @@ fn application_trust_current_for_exe_for_db(
     exe: &Path,
     install_dir: &Path,
 ) -> bool {
+    // Read the stored trust BEFORE hashing: with no stored fingerprint
+    // the answer is false regardless, and hashing the exe + companions
+    // first would pay that (blocking, on the caller's thread) for
+    // nothing.
+    let Some(stored) = stored_application_fingerprint_for_db(db, wallpaper_id) else {
+        return false;
+    };
     let Ok(fingerprint) = application_fingerprint_for_exe_with_root(exe, install_dir) else {
         return false;
     };
-    stored_application_fingerprint_for_db(db, wallpaper_id).as_deref() == Some(fingerprint.as_str())
+    stored == fingerprint
 }
 
 /// Whether the user has trusted the current executable of an Application wallpaper.
@@ -3138,10 +3153,15 @@ fn application_trust_current_for_db(
     db: &Arc<parking_lot::Mutex<rusqlite::Connection>>,
     wallpaper_id: &str,
 ) -> bool {
+    // Stored-trust read first (see `application_trust_current_for_exe_for_db`):
+    // no stored fingerprint means not trusted, no hashing needed.
+    let Some(stored) = stored_application_fingerprint_for_db(db, wallpaper_id) else {
+        return false;
+    };
     let Ok(fingerprint) = application_fingerprint_for_db(db, wallpaper_id) else {
         return false;
     };
-    stored_application_fingerprint_for_db(db, wallpaper_id).as_deref() == Some(fingerprint.as_str())
+    stored == fingerprint
 }
 
 /// Whether the user has trusted the current executable of an Application wallpaper.

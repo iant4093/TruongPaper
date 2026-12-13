@@ -42,8 +42,13 @@ pub struct AppState {
     /// Parsed `project.json` cache behind `library_list_wallpapers`.
     pub library: Arc<crate::commands::library::LibraryCache>,
     /// Workshop filesystem watcher handle (host agent spawns into this
-    /// slot); dropping the token stops and joins the watcher thread.
-    pub workshop_watcher_token: Option<truongpaper_steam::WorkshopWatcherToken>,
+    /// slot); dropping the token stops and joins the watcher thread
+    /// (`WorkshopWatcherToken`'s `Drop` signals the stop flag and joins
+    /// bounded). Behind a `Mutex` so shutdown — which only holds
+    /// `&AppState` (managed state) — can take and drop it before the
+    /// WAL checkpoint instead of leaving the watcher syncing (and
+    /// writing) DB rows across the checkpoint.
+    pub workshop_watcher_token: Mutex<Option<truongpaper_steam::WorkshopWatcherToken>>,
 }
 
 impl AppState {
@@ -65,7 +70,7 @@ impl AppState {
             host,
             steam,
             library: Arc::default(),
-            workshop_watcher_token: None,
+            workshop_watcher_token: Mutex::new(None),
         }
     }
 
@@ -84,6 +89,7 @@ impl AppState {
     /// waiting can leave a DepotDownloader child alive (its `kill_on_drop` runs at task
     /// teardown) holding the binary being replaced.
     pub async fn shutdown_all_wallpaper_hosts(&self) {
+        self.stop_workshop_watcher();
         self.steam.abort_all_and_wait().await;
         crate::wallpaper_webview::close_all();
         self.host.shutdown();
@@ -94,10 +100,22 @@ impl AppState {
     /// (the render thread, webview bridge and audio pushes exit; Application wallpaper
     /// processes are killed).
     pub fn shutdown_now(&self) {
+        self.stop_workshop_watcher();
         self.steam.abort_all();
         crate::wallpaper_webview::close_all();
         self.host.shutdown();
         self.checkpoint_db();
+    }
+
+    /// Takes the workshop watcher token out of its slot and drops it:
+    /// `WorkshopWatcherToken::drop` signals the watcher thread to exit
+    /// and joins it (bounded), so no watcher-triggered sync can write
+    /// DB rows across the shutdown WAL checkpoint that follows in both
+    /// shutdown paths. Dropping immediately (not at scope end) is what
+    /// makes the join happen *before* that checkpoint.
+    fn stop_workshop_watcher(&self) {
+        let token = self.workshop_watcher_token.lock().take();
+        drop(token);
     }
 
     /// Folds the WAL into the main database file so a clean exit (or an updater restart)

@@ -23,7 +23,10 @@ pub struct OverlayText {
 
 impl OverlayText {
     pub fn is_empty(&self) -> bool {
-        self.time.is_none() && self.date.is_none() && self.album.is_none() && self.exif.is_none()
+        // Whitespace-only (and empty-string) fields draw nothing, so they
+        // count as empty exactly like absent (`None`) fields.
+        let blank = |field: &Option<String>| field.as_deref().is_none_or(|s| s.trim().is_empty());
+        blank(&self.time) && blank(&self.date) && blank(&self.album) && blank(&self.exif)
     }
 }
 

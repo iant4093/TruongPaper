@@ -113,6 +113,38 @@ fn sane_zoom(zoom: f32) -> f32 {
     }
 }
 
+/// Signed camera-motion parameter (parallax amount/influence) clamped
+/// like [`sane_zoom`]: a huge finite scripted value (1e30) scaled eye
+/// offsets to the f32 edge; non-finite falls back to the default.
+fn sane_signed_param(v: f32, default: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(-1e3, 1e3)
+    } else {
+        default
+    }
+}
+
+/// Non-negative camera-motion parameter (parallax delay, shake
+/// amplitude/speed) clamped like [`sane_zoom`].
+fn sane_nonnegative_param(v: f32, default: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.0, 1e3)
+    } else {
+        default
+    }
+}
+
+/// Shake roughness is a blend factor in `[0, 1]` (see
+/// [`camera_shake_offset`], which clamps at use time; clamp at resolve
+/// time too so the stored runtime value is sane for every reader).
+fn sane_roughness(v: f32, default: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.0, 1.0)
+    } else {
+        default
+    }
+}
+
 fn sane_ortho_size(width: f32, height: f32) -> (f32, f32) {
     // Subnormal/tiny positive sizes floor to a readable minimum: `2.0 / width` in the
     // projection overflows to infinity for them.
@@ -1460,20 +1492,12 @@ impl EffectiveObjectStrings {
 /// `apply_attachments`, `collect_animations`) read whole subtrees
 /// (`general`, `objects`, each object entry) that project files wrap
 /// this way, and an unwrapped read missed the subtree entirely.
-fn sole_value_unwrapped<'a>(mut v: &'a Value) -> &'a Value {
-    loop {
-        match v {
-            Value::Object(entries)
-                if !entries.is_empty() && entries.iter().all(|(k, _)| k == "value") =>
-            {
-                match entries.last() {
-                    Some((_, inner)) => v = inner,
-                    None => return v,
-                }
-            }
-            _ => return v,
-        }
-    }
+/// Binding-shaped wrappers (`{"user": …, "value": …}`,
+/// `{"script": …, "value": …}`) strip the same way via the shared
+/// `scene_assets::unwrap_value` (all callers — general/objects/entries —
+/// go through this one helper).
+fn sole_value_unwrapped<'a>(v: &'a Value) -> &'a Value {
+    crate::scene_assets::unwrap_value(v)
 }
 
 /// [`sole_value_unwrapped`] plus sole-element ARRAY unwrapping, mirroring
@@ -2352,10 +2376,11 @@ impl SceneGraph {
         // the extent to infinity mid-fold.
         self.recompute_world();
         let (mut extent_x, mut extent_y) = (0.0f64, 0.0f64);
-        for l in &self.layers {
-            // Invisible layers are not part of the visible image extent:
-            // a hidden oversized layer skewed the fitted projection.
-            if !l.visible {
+        for (li, l) in self.layers.iter().enumerate() {
+            // Effectively-invisible layers are not part of the visible
+            // image extent: a hidden oversized layer (own `visible`, or
+            // a hidden ancestor's) skewed the fitted projection.
+            if !self.effective_visible(li) {
                 continue;
             }
             let m = l.world_matrix.to_cols_array();
@@ -2507,21 +2532,39 @@ impl SceneGraph {
             projection,
             zoom: sane_zoom(zoom),
             parallax_enabled: opt_bool(&general.cameraparallax, props, false),
-            parallax_amount: opt_f32(
-                &general.cameraparallaxamount,
-                props,
+            parallax_amount: sane_signed_param(
+                opt_f32(
+                    &general.cameraparallaxamount,
+                    props,
+                    DEFAULT_PARALLAX_AMOUNT,
+                ),
                 DEFAULT_PARALLAX_AMOUNT,
             ),
-            parallax_delay: opt_f32(&general.cameraparallaxdelay, props, DEFAULT_PARALLAX_DELAY),
-            parallax_mouse_influence: opt_f32(
-                &general.cameraparallaxmouseinfluence,
-                props,
+            parallax_delay: sane_nonnegative_param(
+                opt_f32(&general.cameraparallaxdelay, props, DEFAULT_PARALLAX_DELAY),
+                DEFAULT_PARALLAX_DELAY,
+            ),
+            parallax_mouse_influence: sane_signed_param(
+                opt_f32(
+                    &general.cameraparallaxmouseinfluence,
+                    props,
+                    DEFAULT_PARALLAX_MOUSE_INFLUENCE,
+                ),
                 DEFAULT_PARALLAX_MOUSE_INFLUENCE,
             ),
             shake_enabled: opt_bool(&shake, props, false),
-            shake_amplitude: opt_f32(&shake_amp, props, DEFAULT_SHAKE_AMPLITUDE),
-            shake_roughness: opt_f32(&shake_rough, props, DEFAULT_SHAKE_ROUGHNESS),
-            shake_speed: opt_f32(&shake_speed, props, DEFAULT_SHAKE_SPEED),
+            shake_amplitude: sane_nonnegative_param(
+                opt_f32(&shake_amp, props, DEFAULT_SHAKE_AMPLITUDE),
+                DEFAULT_SHAKE_AMPLITUDE,
+            ),
+            shake_roughness: sane_roughness(
+                opt_f32(&shake_rough, props, DEFAULT_SHAKE_ROUGHNESS),
+                DEFAULT_SHAKE_ROUGHNESS,
+            ),
+            shake_speed: sane_nonnegative_param(
+                opt_f32(&shake_speed, props, DEFAULT_SHAKE_SPEED),
+                DEFAULT_SHAKE_SPEED,
+            ),
         };
         self.clear_color = finite_or_vec3(
             parse_vec3_or(&resolve_bound_value(&general.clearcolor, props), Vec3::ZERO),

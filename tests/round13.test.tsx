@@ -152,6 +152,42 @@ describe('useModalFocus', () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
+  it('round-43 #94: held-Escape auto-repeat — repeats never cascade: single dialog ignores repeat entirely; stacked confirm+modal: repeat after the first press cannot close the layer underneath', async () => {
+    // Single dialog: a repeat-only Escape must not close at all
+    // (and is swallowed — fireEvent false = default prevented).
+    const onClose = vi.fn();
+    const view = render(<Dialog onClose={onClose} />);
+    expect(fireEvent.keyDown(document, { key: 'Escape', repeat: true })).toBe(false);
+    expect(onClose).not.toHaveBeenCalled();
+    expect(fireEvent.keyDown(document, { key: 'Escape', repeat: true })).toBe(false);
+    expect(onClose).not.toHaveBeenCalled();
+    // A fresh (non-repeat) press closes exactly once.
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(onClose).toHaveBeenCalledTimes(1);
+    view.unmount();
+
+    // Stacked: confirm over a modal. The first press closes ONLY the
+    // confirm; held repeats of that same press reaching the now-top
+    // modal must be swallowed, not close it. A later fresh press does.
+    const onClose2 = vi.fn();
+    const view2 = render(<><Dialog onClose={onClose2} /><FeedbackHost /></>);
+    let answer: Promise<boolean> | undefined;
+    act(() => { answer = confirmAction('Sure?', 'Yes'); });
+    fireEvent.keyDown(document, { key: 'Escape' });
+    await expect(answer).resolves.toBe(false);
+    expect(onClose2).not.toHaveBeenCalled();
+    // Held repeats of the SAME press (now arriving at the underlying
+    // modal, which is top again): swallowed, modal survives.
+    expect(fireEvent.keyDown(document, { key: 'Escape', repeat: true })).toBe(false);
+    expect(onClose2).not.toHaveBeenCalled();
+    expect(fireEvent.keyDown(document, { key: 'Escape', repeat: true })).toBe(false);
+    expect(onClose2).not.toHaveBeenCalled();
+    // Fresh press: closes the modal exactly once.
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(onClose2).toHaveBeenCalledTimes(1);
+    view2.unmount();
+  });
+
   it('restores focus to the opener when the modal deactivates', () => {
     const opener = document.createElement('button');
     opener.textContent = 'opener';

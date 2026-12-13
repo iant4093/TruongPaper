@@ -87,7 +87,8 @@ fn next_partial_retry_delay(current: Duration) -> Duration {
 /// the same 2 s doubling-to-30 s schedule as [`next_partial_retry_delay`], so a
 /// permanently corrupt photo backs off (2, 4, 8, 16, 30, 30...) instead of
 /// re-decoding and warning every [`PARTIAL_RETRY_INITIAL`] forever. The attempt
-/// counter resets on a successful decode (see `finish_photo`).
+/// counter resets only on a successful install (decode *and* texture upload;
+/// see `finish_photo`).
 fn photo_retry_delay(attempt: u32) -> Duration {
     let mut delay = PARTIAL_RETRY_INITIAL;
     // Four doublings reach the cap (2 -> 4 -> 8 -> 16 -> 30); further attempts
@@ -4074,8 +4075,9 @@ struct MonitorRenderer {
     photo_retry_at: Option<Instant>,
     /// Consecutive photo-decode failures for the current decode chain: the
     /// next failure's delay is `photo_retry_delay(photo_retry_attempt)`.
-    /// Reset on a successful decode and on a genuinely new generation (not on
-    /// a backoff retry, which forgets the synced generation as `None`).
+    /// Reset on a successful install (decode + upload) and on a genuinely
+    /// new generation (not on a backoff retry, which forgets the synced
+    /// generation as `None`).
     photo_retry_attempt: u32,
 }
 
@@ -5125,8 +5127,10 @@ impl MonitorRenderer {
                 return;
             }
         };
-        self.photo_retry_at = None;
-        self.photo_retry_attempt = 0;
+        // The decode succeeded, but the retry counter must NOT reset yet: an
+        // upload rejection below is a failure of this same decode chain and
+        // escalates from the current attempt (see the `None` arm). The reset
+        // happens only once the texture is actually uploaded.
         let label = if done.preview {
             "webview_preview"
         } else {
@@ -5136,15 +5140,38 @@ impl MonitorRenderer {
             Some(texture) => texture,
             None => {
                 // Extent/pixel mismatch rejected by the uploader: treat like
-                // a decode failure (paced retry) instead of panicking.
+                // a decode failure (paced retry) instead of panicking —
+                // escalate from the *current* attempt (the counter was not
+                // reset on decode success above) and emit the error card on
+                // the chain's first failure, exactly like the decode-error
+                // path above.
                 tracing::warn!("photo texture upload rejected: extent/pixel mismatch");
                 self.load_failed = true;
+                if self.photo_retry_attempt == 0 {
+                    self.pending_error = Some(WallpaperErrorPayload {
+                        monitor_id: self.monitor_id.clone(),
+                        wallpaper_id: done.wallpaper_id.clone(),
+                        message: format!(
+                            "{} failed to load: texture upload rejected (extent/pixel mismatch)",
+                            if done.preview {
+                                "Webview preview"
+                            } else {
+                                "Photo"
+                            }
+                        ),
+                    });
+                }
                 let delay = photo_retry_delay(self.photo_retry_attempt);
                 self.photo_retry_attempt = self.photo_retry_attempt.saturating_add(1);
                 self.photo_retry_at = Some(Instant::now() + delay);
                 return;
             }
         };
+        // Texture uploaded: this decode chain succeeded, so the failure
+        // counter and any armed retry clear (see the decode-error path's
+        // reset-on-success contract).
+        self.photo_retry_at = None;
+        self.photo_retry_attempt = 0;
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let layer = LayerTexture {
             _texture: texture,
@@ -6633,8 +6660,12 @@ fn run_renderer(
             // The host generation at drain time, not this renderer's synced
             // one: a newer apply landing while the decode ran superseded it
             // (see `photo_done_is_current`), and `finish_photo` must skip
-            // arming its retry/emission in that case.
-            let host_generation = host.monitor_generation(&done.monitor_id);
+            // arming its retry/emission in that case. A spanned job carries
+            // the target display's id but was stamped with the span source's
+            // generation at submit (`sync_content` reads the spanned
+            // runtime), so span-routed jobs resolve through the span source
+            // (`photo_done_host_generation`), not the target's own generation.
+            let host_generation = host.photo_done_host_generation(&done.monitor_id);
             if let Some(m) = monitors
                 .iter_mut()
                 .find(|m| m.monitor_id == done.monitor_id)

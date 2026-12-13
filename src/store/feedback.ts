@@ -102,6 +102,13 @@ const safeSet = (fn: () => void): void => {
   try { fn(); } catch { /* state was already applied before notification */ }
 };
 
+/** `Array.isArray` that degrades to false on a revoked proxy / hostile
+ *  value instead of throwing into a zustand updater (where the throw
+ *  would abort the publish and strand the holders the updater fills). */
+const safeIsArray = (value: unknown): boolean => {
+  try { return Array.isArray(value); } catch { return false; }
+};
+
 /** Entry + id read ONCE into a local snapshot: an entry whose `id` getter
  *  returns a different value per read must be decided by the single value
  *  captured here (`safeEntry` + a second `safeEntryId` would read it twice
@@ -154,6 +161,12 @@ const safeArraySnapshotDetailed = (value: unknown): { items: unknown[]; incomple
       try { isArray = Array.isArray(value); } catch { return { items: out, incomplete: true }; }
       return { items: out, incomplete: isArray };
     }
+    // Guarded iterator close for the cap/error exits below: `return?.()`
+    // is invoked (once) before any early incomplete return once an
+    // iterator exists, so a generator's `finally` runs instead of being
+    // abandoned suspended. The close itself (the `return` read, the call,
+    // a rejecting returned thenable) can never escape or mask the exit.
+    let closeIterator: (() => void) | null = null;
     try {
       // Obtain the iterator by calling the CAPTURED `Symbol.iterator`
       // function with the value as receiver, then step it manually: a
@@ -167,20 +180,34 @@ const safeArraySnapshotDetailed = (value: unknown): { items: unknown[]; incomple
       if (!iterator || (typeof iterator !== 'object' && typeof iterator !== 'function')) {
         return { items: out, incomplete: true };
       }
+      const iteratorObject = iterator as Iterator<unknown>;
+      let iteratorClosed = false;
+      closeIterator = () => {
+        if (iteratorClosed) return;
+        iteratorClosed = true;
+        try {
+          const returnFn: unknown = iteratorObject.return;
+          if (typeof returnFn === 'function') {
+            void Promise.resolve((returnFn as (this: Iterator<unknown>) => unknown).call(iteratorObject)).catch(() => {});
+          }
+        } catch { /* a throwing close never masks the snapshot exit */ }
+      };
       let nextFn: unknown;
-      try { nextFn = (iterator as Iterator<unknown>).next; } catch { return { items: out, incomplete: true }; }
-      if (typeof nextFn !== 'function') return { items: out, incomplete: true };
+      try { nextFn = iteratorObject.next; } catch { closeIterator(); return { items: out, incomplete: true }; }
+      if (typeof nextFn !== 'function') { closeIterator(); return { items: out, incomplete: true }; }
       const nextTyped = nextFn as (this: Iterator<unknown>) => IteratorResult<unknown, unknown>;
       for (;;) {
         let step: IteratorResult<unknown, unknown>;
-        try { step = nextTyped.call(iterator as Iterator<unknown>); } catch { return { items: out, incomplete: true }; }
-        if (!step || typeof step !== 'object') return { items: out, incomplete: true };
+        try { step = nextTyped.call(iteratorObject); } catch { closeIterator(); return { items: out, incomplete: true }; }
+        // Step valid if object OR function (a callable result object is a
+        // legitimate iterator result); only nullish/primitive steps fail.
+        if (!step || (typeof step !== 'object' && typeof step !== 'function')) { closeIterator(); return { items: out, incomplete: true }; }
         let done: unknown;
         let stepValue: unknown;
         try {
           done = step.done;
           if (!done) stepValue = step.value;
-        } catch { return { items: out, incomplete: true }; }
+        } catch { closeIterator(); return { items: out, incomplete: true }; }
         if (done) break;
         out.push(stepValue);
         if (out.length > MAX_ARRAY_SNAPSHOT_ITEMS) {
@@ -189,10 +216,14 @@ const safeArraySnapshotDetailed = (value: unknown): { items: unknown[]; incomple
           // entirely rather than publishing a truncated prefix as if it
           // were the queue. `incomplete` lets confirm callers orphan-settle
           // the known asks this unreadable queue drops, so none hang.
+          closeIterator();
           return { items: [], incomplete: true };
         }
       }
-    } catch { return { items: out, incomplete: true }; }
+    } catch {
+      try { closeIterator?.(); } catch { /* the close is already guarded */ }
+      return { items: out, incomplete: true };
+    }
     return { items: out, incomplete: false };
   } catch { return { items: out, incomplete: true }; }
 };
@@ -270,19 +301,28 @@ const safeToastsOf = (state: FeedbackState): Toast[] => {
  *  readability is not enough, or it would occupy an eviction slot for a
  *  toast the UI discards. Callers compare the snapshotted id, never re-read. */
 const safeToastWithId = (entry: unknown): { toast: Toast; id: number } | null => {
+  let toast: Toast;
+  let id: number;
   try {
     if (!entry || typeof entry !== 'object') return null;
-    const toast = entry as Toast;
-    const id = toast.id;
-    if (typeof id !== 'number' || !Number.isFinite(id)) return null;
+    toast = entry as Toast;
+    const readId = toast.id;
+    if (typeof readId !== 'number' || !Number.isFinite(readId)) return null;
+    id = readId;
     const message = toast.message;
     if (typeof message !== 'string') return null;
     const tone = toast.tone;
     if (tone !== 'info' && tone !== 'success' && tone !== 'error') return null;
+  } catch { return null; }
+  // Undo read in its OWN guarded pass: a throwing `undo` getter degrades
+  // to a plain toast (valid, undo read as undefined here) instead of
+  // discarding the whole entry as malformed. A readable malformed undo
+  // (present but not a function) still rejects the entry.
+  try {
     const undo = toast.undo;
     if (undo !== undefined && typeof undo !== 'function') return null;
-    return { toast, id };
-  } catch { return null; }
+  } catch { /* throwing undo: plain toast, still valid */ }
+  return { toast, id };
 };
 /** A toast entry snapshotted with its id preserved in ONE pass (mirroring
  *  `safeConfirmSnapshot`): the id is read in its own guarded pass and kept
@@ -313,10 +353,16 @@ const safeToastSnapshot = (entry: unknown): { toast: Toast; id: number; shapeVal
     if (typeof message !== 'string') shapeValid = false;
     const tone = candidate.tone;
     if (tone !== 'info' && tone !== 'success' && tone !== 'error') shapeValid = false;
+  } catch { shapeValid = false; }
+  // Undo read in its OWN guarded pass: a throwing `undo` getter degrades
+  // to a plain toast (shape stays valid, undo flag false) instead of
+  // invalidating the whole snapshot. A readable malformed undo (present
+  // but not a function) still invalidates the shape.
+  try {
     const undo = candidate.undo;
     if (undo !== undefined && typeof undo !== 'function') shapeValid = false;
     hasUndo = typeof undo === 'function';
-  } catch { shapeValid = false; }
+  } catch { hasUndo = false; }
   return { toast: candidate, id, shapeValid, undo: hasUndo };
 };
 
@@ -761,7 +807,7 @@ export const useFeedback = create<FeedbackState>((set, get) => {
               // read's entries.
               const toastsSnapshot = safeArraySnapshotDetailed(toastsField);
               let toasts: Toast[] = [];
-              if (Array.isArray(toastsField)) {
+              if (safeIsArray(toastsField)) {
                 toasts = toastsSnapshot.incomplete ? toastsField as Toast[] : [...toastsSnapshot.items] as Toast[];
               } else if (toastsSnapshot.incomplete) {
                 toasts = toastsField as Toast[];
@@ -1222,7 +1268,7 @@ export const useFeedback = create<FeedbackState>((set, get) => {
           keptIdsHolder.intendedToasts = [];
           return { toasts: keptIdsHolder.intendedToasts };
         }
-        if (!Array.isArray(raw)) {
+        if (!safeIsArray(raw)) {
           // A non-array iterable whose read exceeds the cap is a read
           // FAILURE, not an empty reset: skip the publish (keep it).
           if (safeArraySnapshotDetailed(raw).incomplete) return {};
@@ -1285,7 +1331,7 @@ export const useFeedback = create<FeedbackState>((set, get) => {
       safeSet(() => set((state) => {
         let raw: unknown;
         try { raw = state.toasts; } catch { forceHolder.intendedToasts = []; return { toasts: forceHolder.intendedToasts }; }
-        if (!Array.isArray(raw)) {
+        if (!safeIsArray(raw)) {
           // Incomplete read (cap): keep the list, never wipe it.
           if (safeArraySnapshotDetailed(raw).incomplete) return {};
           forceHolder.intendedToasts = []; return { toasts: forceHolder.intendedToasts };
@@ -1341,7 +1387,7 @@ export const useFeedback = create<FeedbackState>((set, get) => {
           let raw: unknown;
           try { raw = state.toasts; } catch { raw = undefined; }
           let toasts: Toast[] = [];
-          if (Array.isArray(raw)) {
+          if (safeIsArray(raw)) {
             const detailed = safeArraySnapshotDetailed(raw);
             // Incomplete read (e.g. the >10000 cap): keep the list verbatim
             // instead of installing the truncated snapshot as a wipe.

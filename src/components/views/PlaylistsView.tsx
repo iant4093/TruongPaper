@@ -328,13 +328,20 @@ const storedPlaylistsList = (): unknown[] | null => {
 };
 const findStoredPlaylist = (playlistId: unknown): unknown => {
   try {
-    if (typeof playlistId !== 'string' || playlistId === '') return undefined;
+    if (typeof playlistId !== 'string') return undefined;
+    // Trim-equivalent match (rustTrim BOTH sides): a padded draft id must
+    // find a padded stored id (and vice versa) — an exact compare missed
+    // the store copy, so the save reconciliation read it as deleted/new.
+    let targetId: string;
+    try { targetId = rustTrim(playlistId); } catch { return undefined; }
+    if (targetId === '') return undefined;
     const list = storedPlaylistsList();
     if (!list) return undefined;
     return list.find((entry) => {
       try {
-        return !!entry && typeof entry === 'object'
-          && (entry as { playlistId?: unknown }).playlistId === playlistId;
+        if (!entry || typeof entry !== 'object') return false;
+        const entryId = (entry as { playlistId?: unknown }).playlistId;
+        return typeof entryId === 'string' && rustTrim(entryId) === targetId;
       } catch { return false; }
     });
   } catch { return undefined; }
@@ -629,8 +636,6 @@ export const PlaylistsView: React.FC<{
   const monitors = useAppStore((s) => s.monitors);
   const playlists = useAppStore((s) => s.playlists);
   const settings = useAppStore((s) => s.settings);
-  const savedAlbums = useAppStore((s) => s.savedAlbums);
-  const presetsByWallpaper = useAppStore((s) => s.presetsByWallpaper);
   const savePlaylist = useAppStore((s) => s.savePlaylist);
   const exportPlaylistsFile = useAppStore((s) => s.exportPlaylists);
   const deletePlaylist = useAppStore((s) => s.deletePlaylist);
@@ -1127,6 +1132,13 @@ export const PlaylistsView: React.FC<{
         if (playlistStillExists()) {
           throw new Error(`“${p.name}” already exists again, so undo did not overwrite it.`);
         }
+        // Live load gate before the write: a refresh failing while the
+        // Undo toast sat up must stop the stale resurrect from overwriting
+        // backend changes the snapshot never saw (throwing keeps the
+        // toast for a retry once the list loads again).
+        if (!playlistsLoadGateOk()) {
+          throw new Error('Your playlists have not loaded yet — undo is not available yet. Try again in a moment.');
+        }
         await savePlaylist(p);
       } finally { setDeletingPlaylist(false); }
     };
@@ -1186,6 +1198,15 @@ export const PlaylistsView: React.FC<{
     // checks get to name the invalid entry.
     let contents = '';
     try {
+    // Live slices, read AFTER the load gate above: the render closures
+    // (`playlists`/`presetsByWallpaper`/`savedAlbums`) can lag a store
+    // landing between render and click, and exporting that stale snapshot
+    // would write a half-refreshed library behind a success toast. Every
+    // use below reads these live copies instead of the closures.
+    const liveState = useAppStore.getState();
+    const livePlaylists: unknown = liveState.playlists;
+    const livePresetsByWallpaper: unknown = liveState.presetsByWallpaper;
+    const liveSavedAlbums: unknown = liveState.savedAlbums;
     const safePlaylistItems = (p: unknown): unknown[] => {
       try {
         const items = (p as { items?: unknown } | null)?.items;
@@ -1198,11 +1219,11 @@ export const PlaylistsView: React.FC<{
         return props !== null && typeof props === 'object' && !Array.isArray(props) ? Object.keys(props).length : 0;
       } catch { return 0; }
     };
-    if (!Array.isArray(playlists)) {
+    if (!Array.isArray(livePlaylists)) {
       throw new Error('The playlists list itself is invalid, so no playlists file could be saved. Reload and try again.');
     }
     const referenced = new Set<string>();
-    for (const p of playlists) {
+    for (const p of livePlaylists) {
       for (const i of safePlaylistItems(p)) {
         try {
           const rec = i as { kind?: unknown; wallpaperId?: unknown } | null;
@@ -1210,25 +1231,25 @@ export const PlaylistsView: React.FC<{
         } catch { /* item unreadable: validity below names its playlist */ }
       }
     }
-    if (!presetsByWallpaper || typeof presetsByWallpaper !== 'object' || Array.isArray(presetsByWallpaper)) {
+    if (!livePresetsByWallpaper || typeof livePresetsByWallpaper !== 'object' || Array.isArray(livePresetsByWallpaper)) {
       throw new Error('The presets list is invalid, so no playlists file could be saved. Reload and try again.');
     }
     const exportPresets: WallpaperPreset[] = [];
-    for (const [id, list] of Object.entries(presetsByWallpaper)) {
+    for (const [id, list] of Object.entries(livePresetsByWallpaper)) {
       if (!referenced.has(rustTrim(id))) continue;
       // A non-array list is preserved as one (invalid) entry so the
       // validity check below names it instead of silently dropping it.
       if (Array.isArray(list)) exportPresets.push(...(list as WallpaperPreset[]));
       else exportPresets.push(list as unknown as WallpaperPreset);
     }
-    if (!Array.isArray(savedAlbums)) {
+    if (!Array.isArray(liveSavedAlbums)) {
       throw new Error('The albums list is invalid, so no playlists file could be saved. Reload and try again.');
     }
     // Canonical-key set for the duplicate-slug refusal below: distinct
     // raw spellings ('Foo', 'foo', a URL ending '/album/Foo') canonicalize
     // to one slug and would dedupe on re-import, losing an entry.
     const seenCanonicalAlbumSlugs = new Set<string>();
-    const exportAlbumSlugs = savedAlbums.map((a, i) => {
+    const exportAlbumSlugs = liveSavedAlbums.map((a, i) => {
       let slug: unknown;
       try { slug = (a as { albumSlug?: unknown } | null)?.albumSlug; } catch { slug = undefined; }
       // Name the offending entry (display name, else the raw slug) in the
@@ -1257,8 +1278,8 @@ export const PlaylistsView: React.FC<{
     // writing a full library past them would produce a file the import itself
     // rejects wholesale — a silent unimportable backup. Refuse with the reason
     // instead of opening the save dialog.
-    if (playlists.length > MAX_IMPORT_PLAYLISTS) {
-      toast.error(new Error(`Too many playlists to export (${playlists.length}, limit ${MAX_IMPORT_PLAYLISTS}): this file could not be loaded back. Remove some playlists first.`), 'Could not save the playlists');
+    if (livePlaylists.length > MAX_IMPORT_PLAYLISTS) {
+      toast.error(new Error(`Too many playlists to export (${livePlaylists.length}, limit ${MAX_IMPORT_PLAYLISTS}): this file could not be loaded back. Remove some playlists first.`), 'Could not save the playlists');
       return;
     }
     if (exportPresets.length > MAX_IMPORT_PRESETS) {
@@ -1274,7 +1295,7 @@ export const PlaylistsView: React.FC<{
     // cap, or presets whose properties together blow the aggregate budget
     // would each be rejected/dropped on re-import, so refuse the export
     // instead of toasting success over an unimportable file.
-    const overItemCap = playlists.find((p) => safePlaylistItems(p).length > MAX_PLAYLIST_ITEMS);
+    const overItemCap = livePlaylists.find((p) => safePlaylistItems(p).length > MAX_PLAYLIST_ITEMS);
     if (overItemCap) {
       toast.error(new Error(`Playlist “${overItemCap.name}” has too many items to export (${safePlaylistItems(overItemCap).length}, limit ${MAX_PLAYLIST_ITEMS}): this file could not be loaded back. Remove some items first.`), 'Could not save the playlists');
       return;
@@ -1336,7 +1357,7 @@ export const PlaylistsView: React.FC<{
       } catch { /* unreadable entry: fall through to its index label */ }
       return `#${index + 1}`;
     };
-    const invalidPlaylists = playlists.map((p, i) => ({ p, i })).filter(({ p }) => !isValidPlaylist(p));
+    const invalidPlaylists = livePlaylists.map((p, i) => ({ p, i })).filter(({ p }) => !isValidPlaylist(p));
     if (invalidPlaylists.length > 0) {
       const shown = invalidPlaylists.slice(0, 5).map(({ p, i }) => `“${invalidEntryLabel(p, i)}”`).join(', ');
       const extra = invalidPlaylists.length > 5 ? ` +${invalidPlaylists.length - 5} more` : '';
@@ -1357,9 +1378,15 @@ export const PlaylistsView: React.FC<{
     // Refuse up front, naming them, instead of backing up a lossy file.
     const seenPlaylistIds = new Set<string>();
     const duplicatePlaylistLabels: string[] = [];
-    for (const p of playlists) {
+    // Occurrence count, counted SEPARATELY from the deduped display
+    // labels: three same-name same-id playlists dedupe to ONE label but
+    // are TWO duplicate occurrences — the `+N more` tail and the
+    // it/them pronoun must judge occurrences, not the label list.
+    let duplicatePlaylistCount = 0;
+    for (const p of livePlaylists) {
       const trimmedId = rustTrim(p.playlistId);
       if (seenPlaylistIds.has(trimmedId)) {
+        duplicatePlaylistCount += 1;
         const label = `“${rustTrim(p.name)}” (${trimmedId})`;
         if (!duplicatePlaylistLabels.includes(label)) duplicatePlaylistLabels.push(label);
       } else {
@@ -1368,15 +1395,19 @@ export const PlaylistsView: React.FC<{
     }
     if (duplicatePlaylistLabels.length > 0) {
       const shown = duplicatePlaylistLabels.slice(0, 5).join(', ');
-      const extra = duplicatePlaylistLabels.length > 5 ? ` +${duplicatePlaylistLabels.length - 5} more` : '';
-      toast.error(new Error(`Duplicate playlist ids could not be saved to a file that can be loaded back (${shown}${extra}): playlists with the same id would be deduped on load, losing one. Remove or rename ${duplicatePlaylistLabels.length === 1 ? 'it' : 'them'} first.`), 'Could not save the playlists');
+      const extra = duplicatePlaylistCount > 5 ? ` +${duplicatePlaylistCount - 5} more` : '';
+      toast.error(new Error(`Duplicate playlist ids could not be saved to a file that can be loaded back (${shown}${extra}): playlists with the same id would be deduped on load, losing one. Remove or rename ${duplicatePlaylistCount === 1 ? 'it' : 'them'} first.`), 'Could not save the playlists');
       return;
     }
     const seenPresetNames = new Set<string>();
     const duplicatePresetLabels: string[] = [];
+    // Occurrence count, counted SEPARATELY from the deduped display
+    // labels (playlist parity above).
+    let duplicatePresetCount = 0;
     for (const preset of exportPresets) {
       const key = `${rustTrim(preset.wallpaperId)}\u0000${rustTrim(preset.name)}`;
       if (seenPresetNames.has(key)) {
+        duplicatePresetCount += 1;
         const label = `“${rustTrim(preset.name)}”`;
         if (!duplicatePresetLabels.includes(label)) duplicatePresetLabels.push(label);
       } else {
@@ -1385,15 +1416,15 @@ export const PlaylistsView: React.FC<{
     }
     if (duplicatePresetLabels.length > 0) {
       const shown = duplicatePresetLabels.slice(0, 5).join(', ');
-      const extra = duplicatePresetLabels.length > 5 ? ` +${duplicatePresetLabels.length - 5} more` : '';
-      toast.error(new Error(`Duplicate preset names could not be saved to a file that can be loaded back (${shown}${extra}): presets with the same name for the same wallpaper would be deduped on load, losing one. Rename ${duplicatePresetLabels.length === 1 ? 'it' : 'them'} first.`), 'Could not save the playlists');
+      const extra = duplicatePresetCount > 5 ? ` +${duplicatePresetCount - 5} more` : '';
+      toast.error(new Error(`Duplicate preset names could not be saved to a file that can be loaded back (${shown}${extra}): presets with the same name for the same wallpaper would be deduped on load, losing one. Rename ${duplicatePresetCount === 1 ? 'it' : 'them'} first.`), 'Could not save the playlists');
       return;
     }
     const file: PlaylistExportFile = {
       format: 'truongpaper-playlists',
       version: 1,
       exportedAt: Date.now(),
-      playlists,
+      playlists: livePlaylists as Playlist[],
       presets: exportPresets,
       albumSlugs: exportAlbumSlugs,
     };
@@ -1939,7 +1970,13 @@ export const PlaylistsView: React.FC<{
   const importPlaylists = async (fileList: FileList | null) => {
     const file = fileList?.[0];
     // Mutual exclusion with a save/delete: neither may write while another runs.
-    if (!file || anyPlaylistsBusy()) return;
+    // The busy return clears the input value too: leaving the picked file
+    // in place would swallow the user's next pick of the SAME file (no
+    // change event for an unchanged value) once the flight settles.
+    if (!file || anyPlaylistsBusy()) {
+      if (fileRef.current) fileRef.current.value = '';
+      return;
+    }
     // Load gate: with the playlist list not (successfully) loaded, the
     // overwrite prompt below judges against a stale/empty snapshot — an
     // imported playlist could silently overwrite a backend playlist that

@@ -539,7 +539,20 @@ pub fn condition_matches(actual: &serde_json::Value, condition: &str) -> bool {
         }
         serde_json::Value::Number(n) => match (n.as_f64(), cond.parse::<f64>()) {
             (Some(a), Ok(c)) => (a - c).abs() < 1e-9,
-            _ => n.to_string() == cond,
+            _ => {
+                // Bool-word cross (mirror of the String/Bool branches):
+                // numeric 1 matches `"true"`, numeric 0 matches `"false"`.
+                let lowered = cond.to_ascii_lowercase();
+                if matches!(lowered.as_str(), "true" | "false") {
+                    if let Some(a) = n.as_f64() {
+                        if a.is_finite() {
+                            return (lowered == "true" && a == 1.0)
+                                || (lowered == "false" && a == 0.0);
+                        }
+                    }
+                }
+                n.to_string() == cond
+            }
         },
         other => *other == cond,
     }
@@ -1259,13 +1272,82 @@ fn sanitize_unpaired_surrogates(text: &str) -> String {
     out
 }
 
+/// Root sole-`value`/sole-array unwrap candidate (mirrors the
+/// renderer's `sole_entry_unwrapped`): repeatedly strip a sole-`"value"`
+/// wrapper (via [`unwrap_authored_value`]) and a sole-element array
+/// wrapper whose sole element unwraps to an object/array. Returns the
+/// candidate plus whether any sole-`value` step was taken (the masking
+/// check in [`from_value_root`] only applies to those).
+fn sole_root_unwrapped(mut v: serde_json::Value) -> (serde_json::Value, bool) {
+    let mut had_value_step = false;
+    loop {
+        let unwrapped = unwrap_authored_value(v.clone());
+        if unwrapped != v {
+            had_value_step = true;
+            v = unwrapped;
+            continue;
+        }
+        if let serde_json::Value::Array(arr) = &v {
+            if arr.len() == 1 {
+                let inner = unwrap_authored_value(arr[0].clone());
+                if matches!(
+                    inner,
+                    serde_json::Value::Object(_) | serde_json::Value::Array(_)
+                ) {
+                    v = inner;
+                    continue;
+                }
+            }
+        }
+        return (v, had_value_step);
+    }
+}
+
+/// Value-first conversion with root sole-array/sole-value unwrapping:
+/// a document authored as `[{…}]` or `{"value": {…}}` (repeatedly)
+/// converts to `T` from its sole inner value instead of failing — or,
+/// for sole-`value`, silently succeeding with all-default fields. The
+/// original value is tried first EXCEPT that a sole-`value` unwrap
+/// whose original parse serializes WITHOUT a `value` key is a wrapper,
+/// not data (mirrors [`null_as_default`]'s sole-`"value"` map guard):
+/// a map/struct field literally named `value` keeps the original.
+fn from_value_root<T>(value: serde_json::Value) -> serde_json::Result<T>
+where
+    T: DeserializeOwned + Serialize,
+{
+    let (candidate, had_value_step) = sole_root_unwrapped(value.clone());
+    if candidate == value {
+        return serde_json::from_value(value);
+    }
+    if had_value_step {
+        if let Ok(orig) = serde_json::from_value::<T>(value.clone()) {
+            if let Ok(serialized) = serde_json::to_value(&orig) {
+                if matches!(serialized, serde_json::Value::Object(ref obj) if obj.contains_key("value"))
+                {
+                    return Ok(orig);
+                }
+            }
+        }
+        return match serde_json::from_value::<T>(candidate) {
+            Ok(converted) => Ok(converted),
+            Err(_) => serde_json::from_value(value),
+        };
+    }
+    // Sole-array only: a genuine array root for `T` (a Vec) keeps the
+    // original; the unwrapped candidate is only the fallback.
+    match serde_json::from_value::<T>(value.clone()) {
+        Ok(converted) => Ok(converted),
+        Err(err) => serde_json::from_value::<T>(candidate).map_err(|_| err),
+    }
+}
+
 fn parse_value_first<T>(json: &str) -> serde_json::Result<T>
 where
-    T: DeserializeOwned,
+    T: DeserializeOwned + Serialize,
 {
     let text = strip_bom(json);
     match serde_json::from_str::<serde_json::Value>(text) {
-        Ok(value) => serde_json::from_value(value),
+        Ok(value) => from_value_root(value),
         Err(_) => {
             // Separator-position FEFFs are stripped on this salvage path
             // (outside strings only), so nested separator BOMs neither
@@ -1276,7 +1358,7 @@ where
             ));
             let value_err = serde_json::from_str::<serde_json::Value>(&clamped);
             match value_err {
-                Ok(value) => serde_json::from_value(value),
+                Ok(value) => from_value_root(value),
                 Err(err) => {
                     if let Some(members) = top_level_object_members(&clamped) {
                         // Last-wins duplicate accounting: only the LAST span
@@ -1370,7 +1452,7 @@ where
                         }
                         kept.push('}');
                         if let Ok(value) = serde_json::from_str::<serde_json::Value>(&kept) {
-                            return serde_json::from_value(value);
+                            return from_value_root(value);
                         }
                     }
                     Err(err)
@@ -1551,9 +1633,24 @@ where
     if v.is_null() {
         return Ok(T::default());
     }
+    // Sole-array fallback: a section authored as `[{…}]` (repeatedly,
+    // combined with sole-`value` layers) converts from its sole inner
+    // value when the original does not convert to `T` at all. A genuine
+    // array-typed `T` never reaches this (the original parses first).
+    let try_sole_array = |val: &serde_json::Value| -> Option<T> {
+        let (candidate, _) = sole_root_unwrapped(val.clone());
+        if candidate == *val {
+            None
+        } else {
+            serde_json::from_value(candidate).ok()
+        }
+    };
     let unwrapped = unwrap_authored_value(v.clone());
     if unwrapped == v {
-        return Ok(serde_json::from_value(v).unwrap_or_default());
+        let converted = serde_json::from_value(v.clone())
+            .ok()
+            .or_else(|| try_sole_array(&v));
+        return Ok(converted.unwrap_or_default());
     }
     // The value carries a `value` wrapper/binding layer. Unwrapping it
     // unconditionally collapses a legitimately sole-`"value"`-key MAP
@@ -1572,7 +1669,11 @@ where
             }
         }
     }
-    Ok(serde_json::from_value(unwrapped).unwrap_or_default())
+    let converted = serde_json::from_value(unwrapped.clone())
+        .ok()
+        .or_else(|| try_sole_array(&unwrapped))
+        .or_else(|| try_sole_array(&v));
+    Ok(converted.unwrap_or_default())
 }
 
 /// Camera vector strings: null or wrong-typed values take the field default instead of
@@ -1673,10 +1774,39 @@ where
 {
     let v = unwrap_authored_value(serde_json::Value::deserialize(deserializer)?);
     Ok(match v {
-        serde_json::Value::Array(arr) => arr
-            .iter()
-            .map(|e| serde_json::from_value(unwrap_authored_value(e.clone())).unwrap_or_default())
-            .collect(),
+        serde_json::Value::Array(arr) => {
+            // Field-level sole nested array flatten (`[[…]]` → inner
+            // list, repeatedly): without it the inner array became one
+            // placeholder entry and every real entry was lost.
+            let mut arr = arr;
+            loop {
+                if arr.len() == 1 {
+                    let inner = unwrap_authored_value(arr[0].clone());
+                    if let serde_json::Value::Array(inner_arr) = inner {
+                        arr = inner_arr;
+                        continue;
+                    }
+                }
+                break;
+            }
+            arr.iter()
+                .map(|e| {
+                    // Complete entry unwrap (like `effects_or_empty`):
+                    // sole-`value` layers and sole-element arrays,
+                    // repeatedly, down to the entry object.
+                    let mut e = unwrap_authored_value(e.clone());
+                    loop {
+                        match &e {
+                            serde_json::Value::Array(inner) if inner.len() == 1 => {
+                                e = unwrap_authored_value(inner[0].clone());
+                            }
+                            _ => break,
+                        }
+                    }
+                    serde_json::from_value(e).unwrap_or_default()
+                })
+                .collect()
+        }
         _ => Vec::new(),
     })
 }

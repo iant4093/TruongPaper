@@ -2384,6 +2384,88 @@ fn vorbis_lookup1_values_checked(entries: u32, dimensions: u16) -> Option<u32> {
     (lo <= entries && hi > entries).then_some(value)
 }
 
+/// Checked simulation of symphonia's `synthesize_codewords` canonical
+/// codeword-length walk (vorbis `codebook.rs`): the `next_codeword[33]`
+/// table update for every assigned length, in order. Only the PANIC
+/// paths are flagged dangerous — a length ≥ 33 indexing the fixed
+/// `[u32; 33]` table, and the `i == 0` case where symphonia reads
+/// `next_codeword[i - 1]` (reachable by a 32-bit length arriving after
+/// the tree has saturated, e.g. `[1, 1, 32]`, which escapes the
+/// overspecified check `len < 32` guards). Overspecified lengths are
+/// a graceful `Err` in symphonia (simulation stops there, not
+/// dangerous — later lengths are never synthesized), as is an
+/// underspecified tree at the end. All arithmetic is checked/wrapping
+/// exactly where symphonia's release-build `u32` ops wrap, so the
+/// simulation itself can never panic.
+struct VorbisCodewordSim {
+    next_codeword: [u32; 33],
+    /// Symphonia returned its graceful overspecified `Err`: no later
+    /// length is ever synthesized.
+    stopped: bool,
+    /// A panic path was reached (symphonia would panic, not error).
+    panicked: bool,
+}
+
+impl Default for VorbisCodewordSim {
+    fn default() -> Self {
+        Self {
+            next_codeword: [0; 33],
+            stopped: false,
+            panicked: false,
+        }
+    }
+}
+
+impl VorbisCodewordSim {
+    fn push(&mut self, len: u32) {
+        if self.stopped || self.panicked || len == 0 {
+            return;
+        }
+        if len > 32 {
+            self.panicked = true;
+            return;
+        }
+        let codeword_len = len as usize;
+        let codeword = self.next_codeword[codeword_len];
+        if len < 32 && (codeword >> len) > 0 {
+            // Overspecified: symphonia errors gracefully here.
+            self.stopped = true;
+            return;
+        }
+        for i in (0..=codeword_len).rev() {
+            if self.next_codeword[i] & 1 == 1 {
+                if i == 0 {
+                    // `next_codeword[i - 1]` underflows in symphonia.
+                    self.panicked = true;
+                    return;
+                }
+                self.next_codeword[i] = self.next_codeword[i - 1] << 1;
+                break;
+            }
+            match self.next_codeword[i].checked_add(1) {
+                Some(next) => self.next_codeword[i] = next,
+                None => {
+                    self.panicked = true;
+                    return;
+                }
+            }
+        }
+        let branch = self.next_codeword[codeword_len];
+        for (rel, next) in self.next_codeword[codeword_len..]
+            .iter_mut()
+            .enumerate()
+            .skip(1)
+        {
+            let shift = rel as u32;
+            if *next == codeword.wrapping_shl(shift) {
+                *next = branch.wrapping_shl(shift);
+            } else {
+                break;
+            }
+        }
+    }
+}
+
 /// Whether ANY reassembled Ogg packet starting with the Vorbis setup
 /// signature (`\x05vorbis`) declares dangerous codebooks, walking
 /// pages sequentially (continuation packets reassembled) through the
@@ -2554,6 +2636,11 @@ fn ogg_any_setup_packet_dangerous(bytes: &[u8], max_alloc: u64) -> bool {
 ///   the transient multiplicands and builder inputs) over `max_alloc`
 ///   (the decoded-sound budget) — e.g. 16.7M entries x 31 dimensions
 ///   is ~2 GiB of f32 before any packet is decoded;
+/// - codeword lengths whose canonical `synthesize_codewords` walk
+///   reaches a panic path (a 32-bit length after the tree saturates
+///   drives the `i == 0` `next_codeword[i - 1]` underflow; lengths
+///   ≥ 33 index the fixed table out of bounds) — simulated checked
+///   over every assigned length in both packings;
 /// - a residue setup whose classbook or used VQ book index is out of
 ///   range (symphonia indexes the classbook unchecked on decode).
 ///
@@ -2620,7 +2707,14 @@ fn vorbis_setup_packet_codebooks_dangerous(
             return true;
         }
         codebook_entries.push(entries);
-        // Skip the codeword-length list exactly as the spec packs it.
+        // Walk the codeword-length list exactly as the spec packs it,
+        // simulating symphonia's `synthesize_codewords` over every
+        // assigned length (checked; see `VorbisCodewordSim`): dense
+        // lengths are read value-by-value instead of skipped so the
+        // simulation sees them. The panic verdict is applied only
+        // after the FULL list has been read — symphonia synthesizes
+        // only then, so a truncated list errors gracefully first.
+        let mut codeword_sim = VorbisCodewordSim::default();
         if ordered == 0 {
             let Some(sparse) = br.read_bits(1) else {
                 return false;
@@ -2630,12 +2724,22 @@ fn vorbis_setup_packet_codebooks_dangerous(
                     let Some(present) = br.read_bits(1) else {
                         return false;
                     };
-                    if present == 1 && br.read_bits(5).is_none() {
-                        return false;
+                    if present == 1 {
+                        let Some(code_len) = br.read_bits(5) else {
+                            return false;
+                        };
+                        codeword_sim.push(code_len + 1);
+                    } else {
+                        codeword_sim.push(0);
                     }
                 }
-            } else if br.skip_bits(u64::from(entries) * 5).is_none() {
-                return false;
+            } else {
+                for _ in 0..entries {
+                    let Some(code_len) = br.read_bits(5) else {
+                        return false;
+                    };
+                    codeword_sim.push(code_len + 1);
+                }
             }
         } else {
             // Length-ordered: first length, then per-length entry counts
@@ -2667,6 +2771,9 @@ fn vorbis_setup_packet_codebooks_dangerous(
                 if num > 0 && cur_len >= 33 {
                     return true;
                 }
+                for _ in 0..num {
+                    codeword_sim.push(cur_len);
+                }
                 cur_len = cur_len.saturating_add(1);
                 cur_entry += num;
                 if cur_entry > entries {
@@ -2676,6 +2783,11 @@ fn vorbis_setup_packet_codebooks_dangerous(
                     break;
                 }
             }
+        }
+        // The full length list was read: a simulated panic path
+        // (`i == 0` underflow / table-overflow) is dangerous now.
+        if codeword_sim.panicked {
+            return true;
         }
         // Every codebook retains per-entry vecs (codeword lengths +
         // builder values, ~5 B/entry) AND the Huffman decoding LUT
@@ -6395,6 +6507,32 @@ mod tests {
             &wav_bytes(16),
             MAX_DECODED_SOUND_BYTES
         ));
+    }
+
+    #[test]
+    fn vorbis_codeword_simulation_flags_only_panic_paths() {
+        let simulated = |lens: &[u32]| {
+            let mut sim = VorbisCodewordSim::default();
+            for &len in lens {
+                sim.push(len);
+            }
+            sim
+        };
+        // `[1, 1, 32]`: the len-1 tree saturates, the len-32 entry
+        // escapes the overspecified check and symphonia underflows
+        // `next_codeword[i - 1]` at `i == 0` — a panic, not an error.
+        assert!(simulated(&[1, 1, 32]).panicked);
+        // A length ≥ 33 indexes `[u32; 33]` out of bounds.
+        assert!(simulated(&[33]).panicked);
+        // Overspecified (`[1, 1, 1]`) and underspecified (`[5]`) are
+        // graceful errors in symphonia — not dangerous.
+        let overspecified = simulated(&[1, 1, 1, 32]);
+        assert!(!overspecified.panicked && overspecified.stopped);
+        assert!(!simulated(&[5]).panicked);
+        // Valid complete codes pass clean.
+        assert!(!simulated(&[1, 1]).panicked);
+        assert!(!simulated(&[2, 2, 2, 2]).panicked);
+        assert!(!simulated(&[0, 2, 2, 0, 2, 2]).panicked);
     }
 
     #[test]

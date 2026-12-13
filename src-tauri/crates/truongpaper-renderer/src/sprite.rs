@@ -77,11 +77,17 @@ impl SpriteSheet {
                 // the same way: clamping it to the boundary left a
                 // degenerate rect on the texture edge — a one-texel
                 // streak sampled along the whole quad edge.
+                // Corners in f64 BEFORE projection: the f32 sums overflowed
+                // to ±inf for huge-but-finite components (1e38 + 1e38),
+                // collapsing every SAT comparison below to inf <= inf.
+                let (ox, oy) = (origin_raw.x as f64, origin_raw.y as f64);
+                let (ux, uy) = (u_axis_raw.x as f64, u_axis_raw.y as f64);
+                let (vx, vy) = (v_axis_raw.x as f64, v_axis_raw.y as f64);
                 let corners = [
-                    origin_raw,
-                    origin_raw + v_axis_raw,
-                    origin_raw + u_axis_raw,
-                    origin_raw + v_axis_raw + u_axis_raw,
+                    (ox, oy),
+                    (ox + vx, oy + vy),
+                    (ox + ux, oy + uy),
+                    (ox + ux + vx, oy + uy + vy),
                 ];
                 // Separating-axis test of the frame parallelogram vs the
                 // texture rect: separated on ANY axis (x, y, or either
@@ -92,10 +98,10 @@ impl SpriteSheet {
                 // outside (zero-area intersection), mirroring the folds.
                 let wholly_outside = {
                     let rect_corners = [
-                        Vec2::ZERO,
-                        Vec2::new(bounds.x, 0.0),
-                        Vec2::new(0.0, bounds.y),
-                        bounds,
+                        (0.0f64, 0.0f64),
+                        (bounds.x as f64, 0.0),
+                        (0.0, bounds.y as f64),
+                        (bounds.x as f64, bounds.y as f64),
                     ];
                     let mut outside = false;
                     for axis in [
@@ -116,8 +122,7 @@ impl SpriteSheet {
                         // Projections in f64: huge-but-finite frame
                         // components (1e30+) overflowed f32 products
                         // to ±inf, collapsing every comparison.
-                        let proj =
-                            |p: Vec2| p.x as f64 * axis.x as f64 + p.y as f64 * axis.y as f64;
+                        let proj = |p: (f64, f64)| p.0 * axis.x as f64 + p.1 * axis.y as f64;
                         let q_min = corners.iter().map(|&c| proj(c)).fold(f64::MAX, f64::min);
                         let q_max = corners.iter().map(|&c| proj(c)).fold(f64::MIN, f64::max);
                         let r_min = rect_corners
@@ -376,9 +381,13 @@ impl AtlasPacker {
         // by the same step. A fractional `v / step` rectangle would sample past the
         // copied pixels into the slot padding (or the next slot).
         let step = (1usize << self.shift) as f32;
-        let floor_div = |v: f32| {
+        // Quotients stay in f64 end-to-end (no f32 cast): clamping each
+        // floored quotient to the f32 range saturated huge corners to
+        // ±f32::MAX, whose differences collapsed the SAT test below to a
+        // spurious axis-touch (or overflowed back to infinity).
+        let floor_div = |v: f32| -> f64 {
             if v.is_finite() {
-                (v / step).floor()
+                (v as f64 / step as f64).floor()
             } else {
                 0.0
             }
@@ -386,10 +395,10 @@ impl AtlasPacker {
         // Component sums in f64: `x + w + hx` in f32 overflowed to infinity for
         // huge-but-finite frame components, and floor_div(inf) collapsed the far
         // corner to 0 relative — dragging the residual adjustment with it.
-        let floor_div_sum = |a: f32, b: f32, c: f32| -> f32 {
+        let floor_div_sum = |a: f32, b: f32, c: f32| -> f64 {
             let v = a as f64 + b as f64 + c as f64;
             if v.is_finite() {
-                ((v / step as f64).floor()).clamp(f32::MIN as f64, f32::MAX as f64) as f32
+                (v / step as f64).floor()
             } else {
                 0.0
             }
@@ -427,9 +436,9 @@ impl AtlasPacker {
             // on its own floored position, or the implied far corner drifts by a
             // scaled pixel into the slot padding. The axis endpoints keep their
             // floored edges; any far-corner residual is absorbed by the V axis.
-            // The residual arithmetic runs in f64: the per-corner quotients are
-            // individually clamped to the f32 range, but their *differences*
-            // (and the residual sums below) overflowed f32 back to infinity.
+            // The residual arithmetic runs in f64 throughout (quotients
+            // included): their *differences* (and the residual sums below)
+            // overflowed f32 back to infinity.
             let clamp_f32 = |v: f64| -> f32 {
                 if v.is_nan() {
                     0.0
@@ -437,13 +446,13 @@ impl AtlasPacker {
                     v.clamp(f32::MIN as f64, f32::MAX as f64) as f32
                 }
             };
-            let (mut nx64, mut ny64) = (nx as f64, ny as f64);
-            let mut width = floor_div_sum(x, w_comp, 0.0) as f64 - nx64;
-            let mut width_y = floor_div_sum(y, wy_comp, 0.0) as f64 - ny64;
-            let mut height_x = floor_div_sum(x, hx_comp, 0.0) as f64 - nx64;
-            let mut height = floor_div_sum(y, h_comp, 0.0) as f64 - ny64;
-            let far_x = floor_div_sum(x, w_comp, hx_comp) as f64 - nx64;
-            let far_y = floor_div_sum(y, wy_comp, h_comp) as f64 - ny64;
+            let (mut nx64, mut ny64) = (nx, ny);
+            let mut width = floor_div_sum(x, w_comp, 0.0) - nx64;
+            let mut width_y = floor_div_sum(y, wy_comp, 0.0) - ny64;
+            let mut height_x = floor_div_sum(x, hx_comp, 0.0) - nx64;
+            let mut height = floor_div_sum(y, h_comp, 0.0) - ny64;
+            let far_x = floor_div_sum(x, w_comp, hx_comp) - nx64;
+            let far_y = floor_div_sum(y, wy_comp, h_comp) - ny64;
             height_x = height_x + (far_x - (width + height_x));
             width_y = width_y + (far_y - (height + width_y));
             // A rect wholly outside the slot (every corner past one edge)

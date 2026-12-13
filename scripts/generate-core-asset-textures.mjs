@@ -720,8 +720,10 @@ const patternFiles = {};
 // Sweep stale `*.tex.tmp-*` siblings left by interrupted earlier runs
 // (recursively under a destination dir) so they cannot accumulate or be
 // mistaken for assets; withFileTypes keeps this off symlink targets.
-// Fresh temps (mtime within the last 60 s) and temps named for a live
-// pid are skipped: a concurrent run may be writing them right now.
+// The AGE guard alone decides staleness: fresh temps (mtime within the
+// last 60 s) are skipped — a concurrent run may be writing them right
+// now — while older temps are swept regardless of the pid in their
+// name (a recycled live pid would otherwise pin a stale temp forever).
 function sweepStaleTemps(dir) {
   if (!existsSync(dir)) return;
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
@@ -729,20 +731,7 @@ function sweepStaleTemps(dir) {
     if (entry.isDirectory()) {
       sweepStaleTemps(full);
     } else if (entry.isFile()) {
-      const match = /\.tex\.tmp-(\d+)$/.exec(entry.name);
-      if (!match) continue;
-      const pid = Number(match[1]);
-      let live = pid === process.pid;
-      if (!live && Number.isSafeInteger(pid) && pid > 0) {
-        try {
-          process.kill(pid, 0);
-          live = true;
-        } catch (err) {
-          // EPERM: the process exists but is not ours to signal.
-          if (err && err.code === 'EPERM') live = true;
-        }
-      }
-      if (live) continue;
+      if (!/\.tex\.tmp-\d+$/.test(entry.name)) continue;
       try {
         if (Date.now() - statSync(full).mtimeMs < 60000) continue;
       } catch { continue; }

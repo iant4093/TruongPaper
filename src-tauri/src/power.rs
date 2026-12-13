@@ -415,7 +415,11 @@ mod platform {
     use windows::core::{w, PCWSTR, PWSTR};
     use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows::Win32::System::Power::{RegisterPowerSettingNotification, POWERBROADCAST_SETTING};
+    use windows::Win32::System::Power::{
+        RegisterPowerSettingNotification, RegisterSuspendResumeNotification,
+        UnregisterPowerSettingNotification, UnregisterSuspendResumeNotification, HPOWERNOTIFY,
+        POWERBROADCAST_SETTING,
+    };
     use windows::Win32::System::RemoteDesktop::{
         ProcessIdToSessionId, WTSConnectState, WTSFreeMemory, WTSQuerySessionInformationW,
         WTSRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION,
@@ -797,6 +801,25 @@ mod platform {
         seed_all_states();
     }
 
+    /// Registers the watcher window for suspend/resume broadcasts
+    /// (`PBT_APMSUSPEND` / `PBT_APMRESUMEAUTOMATIC`, handled in `wndproc`):
+    /// the GUID_CONSOLE_DISPLAY_STATE power-setting registration only
+    /// delivers power-*setting* changes, never suspend/resume. Returns the
+    /// registration handle (unregistered at teardown), or `None` on failure
+    /// (logged; the registration retries below re-attempt it).
+    fn register_suspend_resume(hwnd: HWND) -> Option<HPOWERNOTIFY> {
+        // SAFETY: `hwnd` is the live watcher window created in `start`.
+        match unsafe {
+            RegisterSuspendResumeNotification(HANDLE(hwnd.0), REGISTER_NOTIFICATION_FLAGS(0))
+        } {
+            Ok(handle) => Some(handle),
+            Err(err) => {
+                tracing::warn!("suspend/resume notification registration failed ({err})");
+                None
+            }
+        }
+    }
+
     pub fn start() {
         std::thread::spawn(|| unsafe {
             let hinstance = GetModuleHandleW(PCWSTR::null()).unwrap_or_default();
@@ -875,12 +898,16 @@ mod platform {
                 // retry below would miss display on/off transitions in that window. A
                 // failure is logged and retried on the session-registration retry loop
                 // below instead of being silently dropped for the whole session.
+                let mut power_handle: Option<HPOWERNOTIFY> = None;
                 let mut power_registered = match RegisterPowerSettingNotification(
                     HANDLE(hwnd.0),
                     &GUID_CONSOLE_DISPLAY_STATE,
                     REGISTER_NOTIFICATION_FLAGS(0), // DEVICE_NOTIFY_WINDOW_HANDLE == 0
                 ) {
-                    Ok(_) => true,
+                    Ok(handle) => {
+                        power_handle = Some(handle);
+                        true
+                    }
                     Err(err) => {
                         tracing::warn!(
                             "display-power notification registration failed ({err}); \
@@ -889,6 +916,12 @@ mod platform {
                         false
                     }
                 };
+                // Alongside the display-state registration: suspend/resume
+                // broadcasts (`PBT_APMSUSPEND` / `PBT_APMRESUMEAUTOMATIC`)
+                // are a separate registration — without it the sleep
+                // pause/resume arms in `wndproc` never fire. Same retry
+                // treatment as the display-state registration below.
+                let mut suspend_handle = register_suspend_resume(hwnd);
                 // At login (autostart) Terminal Services may not be ready yet and this fails
                 // (RPC_S_INVALID_BINDING); without it lock/unlock is never seen. Retry until
                 // it succeeds — 0.5 s, 1 s, 2 s, 4 s ... capped at 8 s, indefinitely (a
@@ -906,7 +939,10 @@ mod platform {
                             &GUID_CONSOLE_DISPLAY_STATE,
                             REGISTER_NOTIFICATION_FLAGS(0),
                         ) {
-                            Ok(_) => true,
+                            Ok(handle) => {
+                                power_handle = Some(handle);
+                                true
+                            }
                             Err(err) => {
                                 tracing::warn!(
                                     "display-power notification registration still failing ({err})"
@@ -914,6 +950,9 @@ mod platform {
                                 false
                             }
                         };
+                    }
+                    if suspend_handle.is_none() {
+                        suspend_handle = register_suspend_resume(hwnd);
                     }
                     seed_all_states();
                     if waited >= std::time::Duration::from_secs(60)
@@ -951,7 +990,10 @@ mod platform {
                             &GUID_CONSOLE_DISPLAY_STATE,
                             REGISTER_NOTIFICATION_FLAGS(0),
                         ) {
-                            Ok(_) => power_registered = true,
+                            Ok(handle) => {
+                                power_handle = Some(handle);
+                                power_registered = true;
+                            }
                             Err(err) => {
                                 tracing::warn!(
                                     "display-power notification registration still \
@@ -962,6 +1004,9 @@ mod platform {
                                 // window must not wait for the next registration
                                 // success to be picked up.
                                 seed_all_states();
+                                if suspend_handle.is_none() {
+                                    suspend_handle = register_suspend_resume(hwnd);
+                                }
                                 let deadline = std::time::Instant::now() + delay;
                                 let mut msg = MSG::default();
                                 while std::time::Instant::now() < deadline {
@@ -973,6 +1018,9 @@ mod platform {
                                 delay = (delay * 2).min(std::time::Duration::from_secs(8));
                             }
                         }
+                    }
+                    if suspend_handle.is_none() {
+                        suspend_handle = register_suspend_resume(hwnd);
                     }
                 }
                 seed_all_states();
@@ -991,6 +1039,14 @@ mod platform {
                         "power watcher message loop error: {}",
                         std::io::Error::last_os_error()
                     );
+                }
+                // Watcher teardown (message loop ended): unregister the
+                // power notifications so no registration outlives the window.
+                if let Some(handle) = suspend_handle {
+                    let _ = UnregisterSuspendResumeNotification(handle);
+                }
+                if let Some(handle) = power_handle {
+                    let _ = UnregisterPowerSettingNotification(handle);
                 }
             }
         });

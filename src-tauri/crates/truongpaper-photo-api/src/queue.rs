@@ -1130,7 +1130,16 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
                 progressed = true;
                 continue;
             }
-            if cand.already_on_disk {
+            // `already_on_disk` (core) is existence-only: a zero-byte or
+            // oversized final left on disk must not count as ready —
+            // require the same usable length bounds as a reusable final
+            // (`0 < len <= MAX_IMAGE_BYTES`), else fall through to the
+            // download path, which replaces an unusable final.
+            let already_usable = cand.already_on_disk
+                && std::fs::metadata(photos_dir.join(format!("{}.jpg", cand.entry.id)))
+                    .map(|m| m.is_file() && m.len() > 0 && m.len() <= MAX_IMAGE_BYTES as u64)
+                    .unwrap_or(false);
+            if already_usable {
                 // No download needed, but the cached row's album/featured metadata must
                 // still follow the freshly synced deck entry.
                 let conn = db.lock();

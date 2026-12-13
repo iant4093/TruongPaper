@@ -94,8 +94,23 @@ describe('download cancel', () => {
   });
 
   it('keeps unread failures when a new download starts', () => {
-    const kept = pruneDownloads({ a: { state: 'error' }, b: { state: 'completed' }, c: { state: 'downloading' } });
-    expect(Object.keys(kept).sort()).toEqual(['a', 'c']);
+    // Round-43 #94 fixture: the cancelled states MUST be in the
+    // fixture — prune drops 'cancelled' cards (and completed), keeps
+    // 'downloading' and ALL 'error' cards by STATE alone (an
+    // error-state card carrying the cancel message is dropped at
+    // ingest by isCancelledDownload, not here — prune keeps it).
+    const kept = pruneDownloads({
+      a: { state: 'error' },
+      b: { state: 'completed' },
+      c: { state: 'downloading' },
+      d: { state: 'cancelled' },
+      e: { state: 'error', error: 'Download cancelled.' },
+      f: { state: 'cancelled', error: 'disk full' },
+    });
+    expect(Object.keys(kept).sort()).toEqual(['a', 'c', 'e']);
+    expect(kept.d).toBeUndefined();
+    expect(kept.f).toBeUndefined();
+    expect(kept.b).toBeUndefined();
   });
 });
 

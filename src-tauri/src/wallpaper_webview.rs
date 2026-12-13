@@ -1264,6 +1264,19 @@ fn stable_load_snapshot(
     }
 }
 
+/// Whether a stable load triple owes a home retry (`awaiting_home` derivation
+/// for the insert and its recheck in `show`): a load that started but has not
+/// finished successfully (`started != finished`, `!loaded`) is owed one, and
+/// so is a finished-but-failed load — `started == finished > 0` with
+/// `!loaded` (e.g. the finish raced a new start's `loaded=false`, or the
+/// finish failed its token/scripts/off-origin handling) — provided no home
+/// navigation is already queued for it (`!home_queued`; a queued marker
+/// stays authoritative and is not re-armed here). A never-started load
+/// (`started == finished == 0`) owes nothing. Pure; unit tested.
+fn awaiting_home_for_load(started: u64, finished: u64, loaded: bool, home_queued: bool) -> bool {
+    !loaded && (started != finished || (started > 0 && !home_queued))
+}
+
 /// Creates (or reuses) the desktop webview window of `spec.monitor_id`. Fails when the monitor is
 /// not connected (the window would otherwise land on another screen); the scheduler restores it
 /// once the monitor is back.
@@ -2109,7 +2122,13 @@ pub async fn show(
     // window unloaded with no retry owed.
     let (started_before_insert, finished_before_insert, inserted_loaded) =
         stable_load_snapshot(&load_started, &load_finished, &loaded);
-    let awaiting_home = started_before_insert != finished_before_insert && !inserted_loaded;
+    // No entry (hence no queued home navigation) exists yet at the insert.
+    let awaiting_home = awaiting_home_for_load(
+        started_before_insert,
+        finished_before_insert,
+        inserted_loaded,
+        false,
+    );
     let _previous = WINDOWS.lock().insert(
         spec.monitor_id.clone(),
         WebWindow {
@@ -2146,9 +2165,12 @@ pub async fn show(
     // Any triple differing from the inserted snapshot re-derives the
     // entry state from the current triple — an unfinished latest start
     // marks it awaiting-home (with `loaded` cleared), a finished+loaded
-    // triple syncs it to loaded. A change landing after this recheck
-    // finds the entry and sets the state itself (its handler takes the
-    // same lock).
+    // triple syncs it to loaded, and a finished-but-failed triple
+    // (`started == finished && !loaded`, nothing queued yet) likewise
+    // marks it awaiting-home instead of leaving the inserted snapshot's
+    // clean `false` to strand the window unloaded with no retry owed.
+    // A change landing after this recheck finds the entry and sets the
+    // state itself (its handler takes the same lock).
     {
         let mut windows = WINDOWS.lock();
         let now = stable_load_snapshot(&load_started, &load_finished, &loaded);
@@ -2171,6 +2193,19 @@ pub async fn show(
                     w.awaiting_home = false;
                     w.home_queued_generation = None;
                     w.home_queued_at = None;
+                } else if awaiting_home_for_load(
+                    started_now,
+                    finished_now,
+                    loaded_now,
+                    w.home_queued_generation.is_some(),
+                ) {
+                    // Finished-but-failed (`started == finished && !loaded`,
+                    // no home navigation queued yet): owe the home retry
+                    // the inserted snapshot missed.
+                    w.loaded = false;
+                    w.awaiting_home = true;
+                    w.home_queued_generation = Some(w.load_generation);
+                    w.home_queued_at = Some(Instant::now());
                 }
             }
         }
@@ -3697,6 +3732,21 @@ mod tests {
             next_eval_failure_streak(5, u32::MAX, 5, false),
             (5, u32::MAX)
         );
+    }
+
+    #[test]
+    fn awaiting_home_derivation_covers_unfinished_and_finished_but_failed_loads() {
+        // Unfinished latest start: owed either way.
+        assert!(awaiting_home_for_load(2, 1, false, false));
+        assert!(awaiting_home_for_load(2, 1, false, true));
+        // Finished-but-failed: owed only when no home navigation is queued.
+        assert!(awaiting_home_for_load(2, 2, false, false));
+        assert!(!awaiting_home_for_load(2, 2, false, true));
+        // Loaded: never owed.
+        assert!(!awaiting_home_for_load(2, 1, true, false));
+        assert!(!awaiting_home_for_load(2, 2, true, false));
+        // Never started: nothing finished (or failed) yet.
+        assert!(!awaiting_home_for_load(0, 0, false, false));
     }
 
     #[test]

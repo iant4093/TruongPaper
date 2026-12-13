@@ -486,8 +486,21 @@ pub fn query_normal_window_bounds_macos() -> Option<Vec<ScreenRect>> {
         if let (Some(x), Some(y), Some(w), Some(h)) =
             (get_f64(&k_x), get_f64(&k_y), get_f64(&k_w), get_f64(&k_h))
         {
-            if w > 1.0 && h > 1.0 {
+            // Finite bounds only (round-43): a non-finite component, or a
+            // degenerate `w`/`h <= 1`, is the same incomplete-list case as
+            // a missing bounds entry — counted below so the list reads
+            // unknown (`None`) instead of silently dropping a possible
+            // cover (or pushing an infinite rect `w > 1.0` would admit).
+            if w > 1.0
+                && h > 1.0
+                && x.is_finite()
+                && y.is_finite()
+                && w.is_finite()
+                && h.is_finite()
+            {
                 rects.push(ScreenRect::new(x, y, w, h));
+            } else {
+                skipped_missing_bounds += 1;
             }
         } else {
             // Bounds present but a component is missing/non-numeric:

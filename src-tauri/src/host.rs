@@ -1095,8 +1095,18 @@ impl WallpaperHost {
         pending.sort_by(|a, b| a.1.seq.cmp(&b.1.seq).then_with(|| a.0.cmp(&b.0)));
         for (key, entry) in &pending {
             let landing = entry.landing_snapshot();
-            restored |=
-                Self::materialize_written(monitors, global_paused, connected, key, &landing);
+            // Transition-only guard (see `materialize_written_inner`): a
+            // transition-only entry's snapshot describes the span source, so
+            // it must not overwrite the target's direct paired fields.
+            let transition_only = entry.paired_uniforms.is_none();
+            restored |= Self::materialize_written_inner(
+                monitors,
+                global_paused,
+                connected,
+                key,
+                &landing,
+                transition_only,
+            );
         }
         // Carry still-pending paired writes forward onto the new span source
         // (see the doc comment): re-route each written snapshot as a fresh
@@ -1192,6 +1202,7 @@ impl WallpaperHost {
     /// under stale source/wallpaper/uniforms/transition. Applied in seq order
     /// (the latest routed write wins for a repeated target); only the fields
     /// a routed `set_source` installs move, never generation/active.
+    #[allow(dead_code)] // production sites all use the guarded `_inner`; tests pin this wrapper
     fn materialize_written(
         monitors: &mut HashMap<String, MonitorRuntime>,
         global_paused: bool,
@@ -1213,8 +1224,12 @@ impl WallpaperHost {
     /// snapshot's source/wallpaper/uniforms apply only where the target
     /// entry lacks direct fields (see [`Self::target_lacks_direct_fields`]);
     /// `transition_secs` — the entry's actual payload — always applies.
-    /// Call sites: the span-toggle drain and the per-display landing drain
-    /// in `replace_runtime_locked`.
+    /// Every production materialization site passes the guard
+    /// (`entry.paired_uniforms.is_none()`): the span-toggle drain (matched
+    /// and unmatched entries), `replace_runtime_locked`, `retain_monitors`
+    /// and `set_source`'s superseded-entry drop. The plain
+    /// [`Self::materialize_written`] wrapper remains only for its unit
+    /// tests.
     fn materialize_written_inner(
         monitors: &mut HashMap<String, MonitorRuntime>,
         global_paused: bool,
@@ -2128,10 +2143,16 @@ impl WallpaperHost {
                         // this target's own entry first (seq order, latest
                         // wins) — marking landed alone left the pre-apply
                         // source/wallpaper/uniforms/transition under it.
-                        let mut own: Vec<((String, String), SpanSourceSnapshot)> = stash
+                        let mut own: Vec<((String, String), SpanSourceSnapshot, bool)> = stash
                             .iter()
                             .filter(|((_, target), _)| target == monitor_id)
-                            .map(|(key, entry)| (key.clone(), entry.landing_snapshot()))
+                            .map(|(key, entry)| {
+                                (
+                                    key.clone(),
+                                    entry.landing_snapshot(),
+                                    entry.paired_uniforms.is_none(),
+                                )
+                            })
                             .collect();
                         own.sort_by(|a, b| {
                             stash[&a.0]
@@ -2139,13 +2160,14 @@ impl WallpaperHost {
                                 .cmp(&stash[&b.0].seq)
                                 .then_with(|| a.0.cmp(&b.0))
                         });
-                        for (key, written) in &own {
-                            Self::materialize_written(
+                        for (key, written, transition_only) in &own {
+                            Self::materialize_written_inner(
                                 &mut monitors,
                                 global,
                                 &connected,
                                 key,
                                 written,
+                                *transition_only,
                             );
                         }
                         for ((_, target), entry) in stash.iter_mut() {
@@ -2200,7 +2222,15 @@ impl WallpaperHost {
                     break;
                 };
                 let landing = entry.landing_snapshot();
-                Self::materialize_written(&mut monitors, global, &connected, &key, &landing);
+                let transition_only = entry.paired_uniforms.is_none();
+                Self::materialize_written_inner(
+                    &mut monitors,
+                    global,
+                    &connected,
+                    &key,
+                    &landing,
+                    transition_only,
+                );
                 restore_clobbered_entry(&mut monitors, &key.0, entry);
             }
             // Entries dropped by the retain below are discarded too:
@@ -2215,7 +2245,15 @@ impl WallpaperHost {
             for key in &dropped {
                 if let Some(entry) = stash.get(key) {
                     let landing = entry.landing_snapshot();
-                    Self::materialize_written(&mut monitors, global, &connected, key, &landing);
+                    let transition_only = entry.paired_uniforms.is_none();
+                    Self::materialize_written_inner(
+                        &mut monitors,
+                        global,
+                        &connected,
+                        key,
+                        &landing,
+                        transition_only,
+                    );
                 }
             }
             stash.retain(|(source_id, _), _| source_id != monitor_id);
@@ -2435,6 +2473,29 @@ impl WallpaperHost {
         self.monitors.lock().get(monitor_id).map(|rt| rt.generation)
     }
 
+    /// The host generation a delivered photo decode for `monitor_id` must be
+    /// validated against (`None` when the resolved entry has no host entry).
+    /// A span-routed job was stamped at submit time with the *span source's*
+    /// generation (the renderer's `sync_content` reads the spanned runtime,
+    /// whose generation is the source's) while carrying the target display's
+    /// id, so validating it against the target's own generation would drop
+    /// current spanned decodes (or arm retries for superseded ones). Resolve
+    /// through [`Self::span_source`] when the job is span-routed — the same
+    /// installed-routing decision as [`Self::routed_entry_id`] (span source
+    /// present and span-eligible, target not pinned per-display) — else the
+    /// target itself. One stash -> monitors hold covers the span-source,
+    /// connected-set and generation reads, so they cannot straddle a span
+    /// publish.
+    pub fn photo_done_host_generation(&self, monitor_id: &str) -> Option<u64> {
+        let _stash = self.clobbered_span_source.lock();
+        let monitors = self.monitors.lock();
+        let source = self.span_source.lock().clone();
+        let connected = self.connected_monitors.lock().clone();
+        let routed =
+            Self::installed_routed_entry_from(source.as_deref(), &connected, &monitors, monitor_id);
+        monitors.get(&routed).map(|rt| rt.generation)
+    }
+
     /// Clones every monitor's runtime state (render loop / webview manager tick).
     pub fn monitors_snapshot(&self) -> Vec<(String, MonitorRuntime)> {
         let mut out: Vec<(String, MonitorRuntime)> = self
@@ -2513,7 +2574,15 @@ impl WallpaperHost {
                         break;
                     };
                     let landing = entry.landing_snapshot();
-                    Self::materialize_written(&mut monitors, global, connected, &key, &landing);
+                    let transition_only = entry.paired_uniforms.is_none();
+                    Self::materialize_written_inner(
+                        &mut monitors,
+                        global,
+                        connected,
+                        &key,
+                        &landing,
+                        transition_only,
+                    );
                     restore_clobbered_entry(&mut monitors, &key.0, entry);
                 }
                 for (key, mut entry) in drained {
@@ -2554,7 +2623,15 @@ impl WallpaperHost {
             for key in &orphaned {
                 if let Some(entry) = stash.get(key) {
                     let landing = entry.landing_snapshot();
-                    Self::materialize_written(&mut monitors, global, connected, key, &landing);
+                    let transition_only = entry.paired_uniforms.is_none();
+                    Self::materialize_written_inner(
+                        &mut monitors,
+                        global,
+                        connected,
+                        key,
+                        &landing,
+                        transition_only,
+                    );
                 }
             }
             monitors.retain(|id, _| connected.contains(id));
@@ -3143,20 +3220,33 @@ impl WallpaperHost {
             // fields, and once this direct write supersedes the routed
             // ones there is no stash left to restore/materialize from when
             // the target draws its own runtime again.
-            let mut superseded: Vec<((String, String), SpanSourceSnapshot)> = stash
+            let mut superseded: Vec<((String, String), SpanSourceSnapshot, bool)> = stash
                 .iter()
                 .filter(|((source_id, _), _)| source_id == monitor_id)
-                .map(|(key, entry)| (key.clone(), entry.landing_snapshot()))
+                .map(|(key, entry)| {
+                    (
+                        key.clone(),
+                        entry.landing_snapshot(),
+                        entry.paired_uniforms.is_none(),
+                    )
+                })
                 .collect();
-            superseded.sort_by(|(a_key, _), (b_key, _)| {
+            superseded.sort_by(|(a_key, _, _), (b_key, _, _)| {
                 stash[a_key]
                     .seq
                     .cmp(&stash[b_key].seq)
                     .then_with(|| a_key.cmp(b_key))
             });
             let connected = self.connected_monitors.lock().clone();
-            for (key, written) in &superseded {
-                Self::materialize_written(&mut monitors, global, &connected, key, written);
+            for (key, written, transition_only) in &superseded {
+                Self::materialize_written_inner(
+                    &mut monitors,
+                    global,
+                    &connected,
+                    key,
+                    written,
+                    *transition_only,
+                );
             }
             stash.retain(|(source_id, _), _| source_id != monitor_id);
             let rt = monitors
@@ -5209,6 +5299,46 @@ mod tests {
             false,
         );
         assert_eq!(host.routed_entry_id("B"), "B");
+    }
+
+    #[test]
+    fn photo_done_generation_resolves_through_the_span_source_when_routed() {
+        let host = WallpaperHost::new();
+        // No span: the target's own generation (or none without an entry).
+        assert_eq!(host.photo_done_host_generation("B"), None);
+        host.set_runtime(
+            "B",
+            ActiveRuntime::Photo { path: None },
+            UniversalAdjustments::default(),
+            false,
+        );
+        assert_eq!(
+            host.photo_done_host_generation("B"),
+            host.monitor_generation("B")
+        );
+        // Span-routed: B draws A's runtime (and a spanned photo job for B is
+        // stamped with A's generation), while B's own generation differs.
+        host.set_span_source(Some("A".into()));
+        host.set_runtime("A", scene(), UniversalAdjustments::default(), false);
+        host.set_runtime("A", scene(), UniversalAdjustments::default(), false);
+        assert_ne!(host.monitor_generation("A"), host.monitor_generation("B"));
+        assert_eq!(
+            host.photo_done_host_generation("B"),
+            host.monitor_generation("A"),
+            "a spanned job validates against the span source's generation"
+        );
+        // Pinned per-display (webview preview jobs included): the target's
+        // own generation again, never the span source's.
+        host.set_runtime(
+            "B",
+            webview(WebviewKind::Web, "B"),
+            UniversalAdjustments::default(),
+            false,
+        );
+        assert_eq!(
+            host.photo_done_host_generation("B"),
+            host.monitor_generation("B")
+        );
     }
 
     #[test]

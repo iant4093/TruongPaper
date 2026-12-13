@@ -51,6 +51,44 @@ describe('Safe Tokenized Condition Evaluator (evaluatePropertyCondition)', () =>
     }
   });
 
+  it('round-43 #95: astral ID_Start names tokenize as ONE identifier (code-point aware, not surrogate-split)', () => {
+    // U+20000 (CJK ext B) is an astral ID_Start code point: a
+    // UTF-16-unit tokenizer reads two lone surrogates and lex-errors
+    // (fail-open true for BOTH polarities). The negated leg is the
+    // distinguisher.
+    const astralStart = '\u{20000}mode';
+    const astralContinue = `a\u{20000}`;
+    const vals = { [astralStart]: true, [astralContinue]: false };
+    expect(evaluatePropertyCondition(`${astralStart}.value`, vals)).toBe(true);
+    expect(evaluatePropertyCondition(`!${astralStart}.value`, vals)).toBe(false);
+    expect(evaluatePropertyCondition(`${astralContinue}.value`, vals)).toBe(false);
+    expect(evaluatePropertyCondition(`!${astralContinue}.value`, vals)).toBe(true);
+    // Equality form with the astral name on the left.
+    expect(evaluatePropertyCondition(`${astralStart}.value == true`, vals)).toBe(true);
+    expect(evaluatePropertyCondition(`${astralStart}.value == false`, vals)).toBe(false);
+  });
+
+  it('round-43 #95: ID_Continue-ONLY digit-led names (combining mark / ZWJ / ZWNJ after the digit) tokenize as one digit-led identifier, .value suffix included', () => {
+    // `3\u0301x`, `3\u200Dmode`, `3\u200Cx`: the char after the digit
+    // is ID_Continue-only (not ID_Start), so the `\d+${start}` branch
+    // misses them — the third word alternative must own them (with
+    // their `.value` suffix) instead of lex-erroring. Negated legs
+    // distinguish a real evaluation from fail-open.
+    const combining = '3\u0301x';
+    const zwj = '3\u200Dmode';
+    const zwnj = '3\u200Cx';
+    const vals = { [combining]: true, [zwj]: false, [zwnj]: true };
+    expect(evaluatePropertyCondition(`${combining}.value`, vals)).toBe(true);
+    expect(evaluatePropertyCondition(`!${combining}.value`, vals)).toBe(false);
+    expect(evaluatePropertyCondition(`${zwj}.value`, vals)).toBe(false);
+    expect(evaluatePropertyCondition(`!${zwj}.value`, vals)).toBe(true);
+    expect(evaluatePropertyCondition(`${zwnj}.value`, vals)).toBe(true);
+    expect(evaluatePropertyCondition(`!${zwnj}.value`, vals)).toBe(false);
+    // Compound form proves the token boundary is the whole name.
+    expect(evaluatePropertyCondition(`${combining}.value && ${zwnj}.value && !${zwj}.value`, vals)).toBe(true);
+    expect(evaluatePropertyCondition(`${combining}.value == true`, vals)).toBe(true);
+  });
+
   it('evaluates boolean truthiness and negation (!)', () => {
     expect(evaluatePropertyCondition('enable_rain.value', values)).toBe(true);
     expect(evaluatePropertyCondition('!disable_particles.value', values)).toBe(true);

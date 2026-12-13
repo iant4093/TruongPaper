@@ -108,7 +108,22 @@ fn filter_clause_for(filter: &PhotoFilter, qualifier: &str) -> (String, Vec<Valu
         sql.push_str(&format!(" AND {qualifier}featured = 1"));
     }
     if let Some(orientation) = filter.orientation() {
-        sql.push_str(&format!(" AND {qualifier}orientation = ?"));
+        // Zero/unknown dimensions are UNKNOWN orientation (like
+        // `deck_orientation_clause`): a row stored with `width = 0` or
+        // `height = 0` carries a derived/default orientation that must
+        // not exclude it from the opposite orientation's queue — it
+        // falls through and passes either requirement. `photos_history`
+        // has no dimension columns (its snapshot orientation is all
+        // there is), so the plain comparison stands there.
+        if qualifier == "photos_history." {
+            sql.push_str(&format!(" AND {qualifier}orientation = ?"));
+        } else {
+            sql.push_str(&format!(
+                " AND ({qualifier}width IS NULL OR {qualifier}height IS NULL \
+                 OR {qualifier}width <= 0 OR {qualifier}height <= 0 \
+                 OR {qualifier}orientation = ?)"
+            ));
+        }
         values.push(Value::Text(orientation.as_str().to_string()));
     }
     if !filter.album_slugs.is_empty() {
@@ -1612,7 +1627,7 @@ fn deck_orientation_clause(filter: &PhotoFilter) -> &'static str {
         Some(Orientation::Landscape) => {
             " AND (
                 CASE
-                    WHEN c.orientation IS NOT NULL THEN c.orientation = 'landscape'
+                    WHEN c.orientation IS NOT NULL AND c.width > 0 AND c.height > 0 THEN c.orientation = 'landscape'
                     WHEN d.width IS NOT NULL AND d.height IS NOT NULL AND d.width > 0 AND d.height > 0 THEN d.width >= d.height
                     ELSE 1
                 END
@@ -1621,7 +1636,7 @@ fn deck_orientation_clause(filter: &PhotoFilter) -> &'static str {
         Some(Orientation::Portrait) => {
             " AND (
                 CASE
-                    WHEN c.orientation IS NOT NULL THEN c.orientation = 'portrait'
+                    WHEN c.orientation IS NOT NULL AND c.width > 0 AND c.height > 0 THEN c.orientation = 'portrait'
                     WHEN d.width IS NOT NULL AND d.height IS NOT NULL AND d.width > 0 AND d.height > 0 THEN d.height > d.width
                     ELSE 1
                 END
@@ -2302,6 +2317,12 @@ pub fn blacklist_photo(
     app_data_dir: &Path,
     photo_id: &str,
 ) -> CoreResult<Option<PathBuf>> {
+    // Trimmed once, used everywhere below: every keyed statement (cache
+    // lookup, blacklist insert, cache update, pending-favorite purge)
+    // must name the same canonical id — a padded argument previously
+    // inserted a padded blacklist row that no trimmed lookup matched,
+    // while the untrimmed cache update missed the row entirely.
+    let photo_id = photo_id.trim();
     let meta: Option<(String, String)> = conn
         .query_row(
             "SELECT album_slug, file_path FROM photos_cache WHERE id = ?1",
@@ -2328,8 +2349,8 @@ pub fn blacklist_photo(
     // a later download of the blacklisted photo must not consume it
     // into a favorite.
     let (mut pending, pending_overwrite_ok) = pending_favorites_salvaged(&tx)?;
-    if pending.iter().any(|id| id == photo_id) {
-        while let Some(at) = pending.iter().position(|id| id == photo_id) {
+    if pending.iter().any(|id| id.trim() == photo_id) {
+        while let Some(at) = pending.iter().position(|id| id.trim() == photo_id) {
             pending.swap_remove(at);
         }
         if pending_overwrite_ok {

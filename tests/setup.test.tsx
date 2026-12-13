@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { clearMocks } from '@tauri-apps/api/mocks';
 import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWindow } from '@tauri-apps/api/window';
+import { emit, emitTo, listen } from '@tauri-apps/api/event';
 import {
   installBrowserPreviewMocksIfNeeded,
   resetBrowserPreviewMocks,
@@ -67,6 +68,32 @@ describe('round-42 #98 browser-preview installer reset', () => {
     const after = await invoke<{ fpsCap: unknown }>('settings_get');
     expect(after).toBeTruthy();
     expect(typeof after).toBe('object');
+    // Round-43 #95: the reinstall is a FRESH singleton (seed restored —
+    // the pre-clear mutation does NOT survive a raw clearMocks) under
+    // the default 'main' label, with convertFileSrc restored too.
+    expect(after.fpsCap).toBe(60);
+    expect(getCurrentWindow().label).toBe('main');
+    const internalsAfter = (window as unknown as { __TAURI_INTERNALS__?: { convertFileSrc?: unknown } }).__TAURI_INTERNALS__;
+    expect(typeof internalsAfter?.convertFileSrc).toBe('function');
+  });
+
+  it('round-43 #98: installer label-switch — installBrowserPreviewMocksIfNeeded("tray-popover") over a live main install switches the window label WITHOUT resetting the backend singleton', async () => {
+    installBrowserPreviewMocksIfNeeded();
+    await invoke('settings_update', { settings: { fpsCap: 120 } });
+    expect((await invoke<{ fpsCap: unknown }>('settings_get')).fpsCap).toBe(120);
+    expect(getCurrentWindow().label).toBe('main');
+    // Label switch on the LIVE install (invoke present): windows are
+    // repaired to the new label, but the IPC singleton (and its
+    // mutated settings) must survive — only resetBrowserPreviewMocks
+    // may mint a fresh backend.
+    installBrowserPreviewMocksIfNeeded('tray-popover');
+    expect(getCurrentWindow().label).toBe('tray-popover');
+    expect((await invoke<{ fpsCap: unknown }>('settings_get')).fpsCap).toBe(120);
+    // And back: default label wins again on the next install call,
+    // still without a backend reset.
+    installBrowserPreviewMocksIfNeeded();
+    expect(getCurrentWindow().label).toBe('main');
+    expect((await invoke<{ fpsCap: unknown }>('settings_get')).fpsCap).toBe(120);
   });
 
   it('resetBrowserPreviewMocks installs a FRESH singleton (seed state restored) under the default main label', async () => {
@@ -88,6 +115,75 @@ describe('round-42 #98 browser-preview installer reset', () => {
     // And back: the default label wins again on reset.
     resetBrowserPreviewMocks();
     expect(getCurrentWindow().label).toBe('main');
+  });
+
+  it('round-43 #98: event payload clone isolation — a mutating listener cannot leak into another listener, the emitter payload, or the backend', async () => {
+    installBrowserPreviewMocksIfNeeded();
+    const seenBySecond: unknown[] = [];
+    const un1 = await listen<{ nested: { count: number }; top: string }>('round43-clone-event', (e) => {
+      e.payload.nested.count = 999;
+      e.payload.top = 'MUTATED-BY-LISTENER-1';
+    });
+    const un2 = await listen<{ nested: { count: number }; top: string }>('round43-clone-event', (e) => {
+      seenBySecond.push(structuredClone(e.payload));
+    });
+    try {
+      const payload = { nested: { count: 1 }, top: 'orig' };
+      await emit('round43-clone-event', payload);
+      // Per-listener clone: listener 2 sees the pristine payload and
+      // the emitter's own object is untouched.
+      expect(seenBySecond).toEqual([{ nested: { count: 1 }, top: 'orig' }]);
+      expect(payload).toEqual({ nested: { count: 1 }, top: 'orig' });
+      // Backend-emitted payloads too: mutating the delivered
+      // settings://changed payload must not poison stored settings.
+      let sawChanged = false;
+      const un3 = await listen<{ fpsCap: number }>('settings://changed', (e) => {
+        sawChanged = true;
+        e.payload.fpsCap = 999;
+      });
+      try {
+        await invoke('settings_update', { settings: { fpsCap: 120 } });
+        expect(sawChanged).toBe(true);
+        expect((await invoke<{ fpsCap: unknown }>('settings_get')).fpsCap).toBe(120);
+      } finally {
+        un3();
+      }
+    } finally {
+      un1();
+      un2();
+    }
+  });
+
+  it('round-43 #98: emitTo/listen target filtering — targeted emits reach only the matching label; broadcasts reach every listener', async () => {
+    installBrowserPreviewMocksIfNeeded();
+    const mainSeen: number[] = [];
+    const traySeen: number[] = [];
+    const listenTargeted = listen as unknown as (
+      event: string,
+      cb: (e: { payload: { n: number } }) => void,
+      options?: { target: string },
+    ) => Promise<() => void>;
+    const unMain = await listenTargeted('round43-target-event', (e) => { mainSeen.push(e.payload.n); }, { target: 'main' });
+    const unTray = await listenTargeted('round43-target-event', (e) => { traySeen.push(e.payload.n); }, { target: 'tray-popover' });
+    try {
+      await emitTo('tray-popover', 'round43-target-event', { n: 1 });
+      expect(traySeen).toEqual([1]);
+      expect(mainSeen).toEqual([]);
+      await emitTo('main', 'round43-target-event', { n: 2 });
+      expect(mainSeen).toEqual([2]);
+      expect(traySeen).toEqual([1]);
+      // Broadcast (plugin:event|emit) ignores listener targets.
+      await emit('round43-target-event', { n: 3 });
+      expect(mainSeen).toEqual([2, 3]);
+      expect(traySeen).toEqual([1, 3]);
+      // A target nobody listens on delivers nowhere.
+      await emitTo('no-such-window', 'round43-target-event', { n: 4 });
+      expect(mainSeen).toEqual([2, 3]);
+      expect(traySeen).toEqual([1, 3]);
+    } finally {
+      unMain();
+      unTray();
+    }
   });
 
   it('convertFileSrc installed leg: format.ts protocol branches execute against the installed mock convertFileSrc', () => {

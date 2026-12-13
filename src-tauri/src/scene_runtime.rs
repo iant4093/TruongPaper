@@ -184,14 +184,20 @@ fn wedger_disabled_for(
 fn initial_value_expr(prop: Option<ScriptProperty>, raw: &str) -> String {
     let raw = raw.trim();
     let js_string = || serde_json::to_string(raw).unwrap_or_else(|_| "\"\"".into());
+    // Vector string form: the Vec constructors split the string on
+    // whitespace only, so a comma-authored vector (`"960,540,0"`) read
+    // as one NaN token — normalize commas to spaces (the separators
+    // are equivalent spellings of the same vector) before encoding.
+    let vec_js_string =
+        || serde_json::to_string(&raw.replace(',', " ")).unwrap_or_else(|_| "\"\"".into());
     match prop {
         Some(
             ScriptProperty::Origin
             | ScriptProperty::Scale
             | ScriptProperty::Angles
             | ScriptProperty::Color,
-        ) => format!("new Vec3({})", js_string()),
-        Some(ScriptProperty::Size) => format!("new Vec2({})", js_string()),
+        ) => format!("new Vec3({})", vec_js_string()),
+        Some(ScriptProperty::Size) => format!("new Vec2({})", vec_js_string()),
         Some(ScriptProperty::Alpha | ScriptProperty::Brightness) => raw
             .trim_matches('"')
             .parse::<f32>()
@@ -208,11 +214,13 @@ fn initial_value_expr(prop: Option<ScriptProperty>, raw: &str) -> String {
             };
             visible.to_string()
         }
-        // Effect constants: `0.3` is a number, `"1 0 0"` a `Vec2`/`Vec3`/`Vec4`.
+        // Effect constants: `0.3` is a number, `"1 0 0"` a `Vec2`/`Vec3`/`Vec4`
+        // (comma separators are equivalent: `"1,0,0"` is the same vector).
         None => {
             let nums: Option<Vec<f32>> = raw
                 .trim_matches('"')
-                .split_whitespace()
+                .split(|c: char| c == ',' || c.is_whitespace())
+                .filter(|p| !p.is_empty())
                 .map(|p| p.parse::<f32>().ok().filter(|n| n.is_finite()))
                 .collect();
             match nums.as_deref() {
@@ -1257,13 +1265,63 @@ impl SceneRuntime {
                         continue;
                     };
                     let target = &mut self.graph.layers[li];
+                    // Finite fallback is the pre-write graph value:
+                    // capture each field before writing, and skip the
+                    // write when the synced script state is non-finite
+                    // (a script `thisLayer` write of NaN/Infinity must
+                    // not poison the re-resolved layer — the newly
+                    // resolved graph value stands instead).
+                    let finite3 = |v: [f32; 3]| v.iter().all(|n| n.is_finite());
+                    let finite2 = |v: [f32; 2]| v.iter().all(|n| n.is_finite());
                     match field {
-                        "origin" => target.transform.origin = state.origin.into(),
-                        "scale" => target.transform.scale = state.scale.into(),
-                        "angles" => target.transform.angles = state.angles.into(),
-                        "size" => target.transform.size = state.size.into(),
-                        "color" => target.color = state.color.into(),
-                        "alpha" => target.alpha = state.alpha,
+                        "origin" => {
+                            let pre_write = target.transform.origin;
+                            target.transform.origin = if finite3(state.origin) {
+                                state.origin.into()
+                            } else {
+                                pre_write
+                            };
+                        }
+                        "scale" => {
+                            let pre_write = target.transform.scale;
+                            target.transform.scale = if finite3(state.scale) {
+                                state.scale.into()
+                            } else {
+                                pre_write
+                            };
+                        }
+                        "angles" => {
+                            let pre_write = target.transform.angles;
+                            target.transform.angles = if finite3(state.angles) {
+                                state.angles.into()
+                            } else {
+                                pre_write
+                            };
+                        }
+                        "size" => {
+                            let pre_write = target.transform.size;
+                            target.transform.size = if finite2(state.size) {
+                                state.size.into()
+                            } else {
+                                pre_write
+                            };
+                        }
+                        "color" => {
+                            let pre_write = target.color;
+                            target.color = if finite3(state.color) {
+                                state.color.into()
+                            } else {
+                                pre_write
+                            };
+                        }
+                        "alpha" => {
+                            let pre_write = target.alpha;
+                            target.alpha = if state.alpha.is_finite() {
+                                state.alpha
+                            } else {
+                                pre_write
+                            };
+                        }
                         "visible" => target.visible = state.visible,
                         _ => {}
                     }
@@ -2454,6 +2512,18 @@ mod tests {
             initial_value_expr(Some(Size), "10 20"),
             r#"new Vec2("10 20")"#
         );
+        // Comma-authored vectors are the same vectors: commas normalize
+        // to the whitespace the Vec constructors split on (typed-vector
+        // slots), and split as component separators (effect constants).
+        assert_eq!(
+            initial_value_expr(Some(Origin), "960,540,0"),
+            r#"new Vec3("960 540 0")"#
+        );
+        assert_eq!(
+            initial_value_expr(Some(Size), "10, 20"),
+            r#"new Vec2("10  20")"#
+        );
+        assert_eq!(initial_value_expr(None, "0.5,0,1"), "new Vec3(0.5, 0, 1)");
         assert_eq!(initial_value_expr(Some(Alpha), "0.5"), "0.5");
         assert_eq!(initial_value_expr(Some(Alpha), "nope"), "0");
         assert_eq!(initial_value_expr(Some(Visible), "false"), "false");

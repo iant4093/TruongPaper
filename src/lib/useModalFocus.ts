@@ -1179,11 +1179,10 @@ function popoverTargetElementOf(el: Element): Element | null {
  *  popover, instead of guessing the first `popovertarget` match in tree
  *  order when several triggers name the same popover. */
 const popoverInvokerCache = new WeakMap<Element, Element>();
-if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
-  const rememberPopoverInvoker = (invoker: Element, popover: Element): void => {
-    try { popoverInvokerCache.set(popover, invoker); } catch { /* gone */ }
-  };
-  document.addEventListener('click', (event) => {
+const rememberPopoverInvoker = (invoker: Element, popover: Element): void => {
+  try { popoverInvokerCache.set(popover, invoker); } catch { /* gone */ }
+};
+const onPopoverInvokerClick = (event: MouseEvent): void => {
     try {
       // composedPath is a FUNCTION: its `.length` is its arity (0), never the
       // path length — calling it (guarded) is the only way to see the actual
@@ -1205,23 +1204,42 @@ if (typeof document !== 'undefined' && typeof document.addEventListener === 'fun
         if (popover) { rememberPopoverInvoker(candidate, popover); break; }
       }
     } catch { /* invoker tracking is best-effort */ }
-  }, true);
-  document.addEventListener('toggle', (event) => {
-    try {
-      const popover = event.target as Element | null;
-      if (!popover) return;
-      // Clear the cached invoker on close: a detached/repointed trigger from
-      // a previous open must never preempt the next open's scan.
-      const newState = (event as unknown as { newState?: unknown }).newState;
-      if (newState === 'closed') {
-        try { popoverInvokerCache.delete(popover); } catch { /* gone */ }
-        return;
-      }
-      const invoker = popoverTargetElementOf(popover);
-      if (invoker) rememberPopoverInvoker(invoker, popover);
-    } catch { /* invoker tracking is best-effort */ }
-  }, true);
+};
+const onPopoverInvokerToggle = (event: Event): void => {
+  try {
+    const popover = event.target as Element | null;
+    if (!popover) return;
+    // Clear the cached invoker on close: a detached/repointed trigger from
+    // a previous open must never preempt the next open's scan.
+    const newState = (event as unknown as { newState?: unknown }).newState;
+    if (newState === 'closed') {
+      try { popoverInvokerCache.delete(popover); } catch { /* gone */ }
+      return;
+    }
+    const invoker = popoverTargetElementOf(popover);
+    if (invoker) rememberPopoverInvoker(invoker, popover);
+  } catch { /* invoker tracking is best-effort */ }
+};
+// Lazy-guarded install: the import-time registration used to run bare at
+// module load, so a throwing `document.addEventListener` (hostile stub /
+// revoked document) took the whole module down with it. Each leg now
+// installs in its own try (a failed leg stays uninstalled and RETRIES
+// lazily on first use — findAllPopoverTriggers / modal mount), and the
+// import-time attempt itself is wrapped so loading never throws here.
+let popoverInvokerClickInstalled = false;
+let popoverInvokerToggleInstalled = false;
+function ensurePopoverInvokerTracking(): void {
+  try {
+    if (typeof document === 'undefined' || typeof document.addEventListener !== 'function') return;
+    if (!popoverInvokerClickInstalled) {
+      try { document.addEventListener('click', onPopoverInvokerClick, true); popoverInvokerClickInstalled = true; } catch { /* lazy retry on use */ }
+    }
+    if (!popoverInvokerToggleInstalled) {
+      try { document.addEventListener('toggle', onPopoverInvokerToggle, true); popoverInvokerToggleInstalled = true; } catch { /* lazy retry on use */ }
+    }
+  } catch { /* tracking install is best-effort */ }
 }
+try { ensurePopoverInvokerTracking(); } catch { /* import-time install deferred to first use */ }
 
 /** Every element in the composed tree under `root`, PLUS light-DOM children
  *  a shadow host short-circuits in the flat tree (unassigned light children,
@@ -1360,6 +1378,9 @@ function findAllPopoverTriggers(popover: Element, preferredCandidates: Iterable<
     };
     const direct = popoverTargetElementOf(popover);
     if (direct) addTrigger(direct);
+    // Lazy retry of the guarded invoker-listener install (see above): a
+    // leg that failed at import installs here on first use.
+    ensurePopoverInvokerTracking();
     const cached = popoverInvokerCache.get(popover);
     if (cached) {
       if (cachedInvokerStillTargets(cached, popover)) addTrigger(cached);
@@ -2708,6 +2729,27 @@ function escapeBatchComparator(batch: PendingEscapeLayer[]): (a: PendingEscapeLa
     return a.seq - b.seq;
   };
 }
+/** Guarded flush scheduling: a throwing queueMicrotask/Promise stub
+ *  must clear the scheduled latch instead of wedging `escapeFlushScheduled`
+ *  true forever (queued layers would then never flush). Fallback chain:
+ *  queueMicrotask → Promise.then → synchronous flush (its own running
+ *  guard makes a re-entrant call a no-op, and the flush-failure retry
+ *  bound stops any spin). */
+function schedulePendingEscapeFlush(): void {
+  if (escapeFlushScheduled) return;
+  escapeFlushScheduled = true;
+  let scheduled = false;
+  try {
+    if (typeof queueMicrotask === 'function') { queueMicrotask(flushPendingEscapeLayers); scheduled = true; }
+  } catch { scheduled = false; }
+  if (!scheduled) {
+    try { void Promise.resolve().then(flushPendingEscapeLayers); scheduled = true; } catch { scheduled = false; }
+  }
+  if (!scheduled) {
+    escapeFlushScheduled = false;
+    try { flushPendingEscapeLayers(); } catch { escapeFlushScheduled = false; }
+  }
+}
 function flushPendingEscapeLayers(): Array<{ entry: PendingEscapeLayer; token: symbol }> {
   if (escapeFlushRunning) return [];
   escapeFlushScheduled = false;
@@ -2755,13 +2797,7 @@ function flushPendingEscapeLayers(): Array<{ entry: PendingEscapeLayer; token: s
     if (remaining.length > 0) {
       pendingEscapeLayers = [...remaining, ...pendingEscapeLayers];
       escapeFlushFailures += 1;
-      if (escapeFlushFailures < 3 && !escapeFlushScheduled) {
-        escapeFlushScheduled = true;
-        try {
-          if (typeof queueMicrotask === 'function') queueMicrotask(flushPendingEscapeLayers);
-          else void Promise.resolve().then(flushPendingEscapeLayers);
-        } catch { escapeFlushScheduled = false; }
-      }
+      if (escapeFlushFailures < 3) schedulePendingEscapeFlush();
     }
     return flushed;
   } finally {
@@ -2798,11 +2834,7 @@ function queueEscapeLayer(
   const queuedSeq = mintEscapeLayerPushSeq();
   const entry: PendingEscapeLayer = { seq: pendingEscapeSeq++, batchStartSeq, queuedSeq, dialogRef, assign, cancelled: false };
   pendingEscapeLayers.push(entry);
-  if (!escapeFlushScheduled) {
-    escapeFlushScheduled = true;
-    if (typeof queueMicrotask === 'function') queueMicrotask(flushPendingEscapeLayers);
-    else void Promise.resolve().then(flushPendingEscapeLayers);
-  }
+  schedulePendingEscapeFlush();
   return entry;
 }
 
@@ -2963,6 +2995,7 @@ export function useModalFocus(
     }
     try {
       ensureFocusOutsideTracker();
+      ensurePopoverInvokerTracking();
       const el = deepActiveElement(document) as HTMLElement | null;
       const dialog = safeDialogRefElement(dialogRef);
       const insideOwn = !!el && !!dialog && composedContains(dialog, el);
@@ -3005,7 +3038,12 @@ export function useModalFocus(
         }
       } catch { /* scope retarget guarded */ }
     });
-    return () => { if (!layerRef.current) pending.cancelled = true; };
+    // Cancel the queued entry WHENEVER it still exists (not only when no
+    // token landed): a direct passive push / retry flush may have set
+    // layerRef while this entry is STILL queued (unflushed or awaiting
+    // its bounded retry), and leaving it uncancelled let the later flush
+    // land a phantom token after this dialog already cleaned up.
+    return () => { pending.cancelled = true; };
   }, [active, dialogRef, initialFocusRef]);
   useEffect(() => {
     if (!active) return;
@@ -3084,7 +3122,11 @@ export function useModalFocus(
         scopeRecord.lastFocused = deepTarget as HTMLElement;
       }
     };
-    document.addEventListener('focusin', onScopeFocusIn, true);
+    // Per-leg guarded registration: a throwing addEventListener for THIS
+    // leg must not abort the passive effect before the remaining legs
+    // register and the cleanup below is returned (the abort leaked the
+    // scope record + escape token already pushed above, untrapped).
+    try { document.addEventListener('focusin', onScopeFocusIn, true); } catch { /* leg skipped: trap below still registers */ }
     // Guarded: a throwing tabbableIn (hostile children/shadow getters in
     // the dialog tree) at the INITIAL call below must not abort this
     // passive effect before the keydown listeners register — the abort
@@ -3159,6 +3201,12 @@ export function useModalFocus(
         } catch { /* keep trying */ }
       }
     }
+    // Guarded boundary focus: a throwing focus() (hostile element stub)
+    // or an undefined wrap target (empty tabbable list) must never escape
+    // the Tab/boundary handlers — the wrap is best-effort containment.
+    const safeFocus = (el: HTMLElement | undefined | null): void => {
+      try { el?.focus(); } catch { /* boundary focus guarded */ }
+    };
     const onKey = (event: KeyboardEvent, iframeElement?: HTMLIFrameElement) => {
       // Capture phase + stopImmediatePropagation: one Escape closes only the top layer.
       if (event.key === 'Escape') {
@@ -3229,7 +3277,7 @@ export function useModalFocus(
             : directActive === directItems[directItems.length - 1]);
         if (!atBoundary) return;
         event.preventDefault();
-        (event.shiftKey ? directItems[directItems.length - 1] : directItems[0])?.focus();
+        safeFocus(event.shiftKey ? directItems[directItems.length - 1] : directItems[0]);
         return;
       }
       const items = focusable();
@@ -3294,7 +3342,7 @@ export function useModalFocus(
                 : innerItems.find((item) => !!(activeInFrame.compareDocumentPosition(item) & Node.DOCUMENT_POSITION_FOLLOWING));
             }
           }
-          (target ?? (event.shiftKey ? innerItems[innerItems.length - 1] : innerItems[0]))?.focus();
+          safeFocus(target ?? (event.shiftKey ? innerItems[innerItems.length - 1] : innerItems[0]));
           return;
         }
         const atInnerBoundary = innerItems.length === 0
@@ -3342,10 +3390,10 @@ export function useModalFocus(
         // preventDefault-ing the Tab and focusing nothing, which froze
         // focus on the inner first/last item forever.
         if (!target || target === iframeElement) {
-          (event.shiftKey ? innerItems[innerItems.length - 1] : innerItems[0])?.focus();
+          safeFocus(event.shiftKey ? innerItems[innerItems.length - 1] : innerItems[0]);
           return;
         }
-        target.focus();
+        safeFocus(target);
         return;
       }
       // Resolve through open shadow roots first: `document.activeElement` stops at
@@ -3360,7 +3408,7 @@ export function useModalFocus(
       // The focused button may have just become disabled, which drops focus to <body>: pull it back in.
       if (!activeElement || (!composedContains(dialog, activeElement) && !activeInItems)) {
         event.preventDefault();
-        (event.shiftKey ? items[items.length - 1] : items[0])?.focus();
+        safeFocus(event.shiftKey ? items[items.length - 1] : items[0]);
         return;
       }
       if (items.length === 0) { event.preventDefault(); return; }
@@ -3374,7 +3422,7 @@ export function useModalFocus(
         const target = event.shiftKey
           ? (items[at - 1] ?? items[items.length - 1])
           : (items[at + 1] ?? items[0]);
-        target?.focus();
+        safeFocus(target);
         return;
       }
       // Focus inside the dialog but not on a tabbable item (the dialog container
@@ -3420,15 +3468,17 @@ export function useModalFocus(
             }
             target ??= event.shiftKey ? items[items.length - 1] : items[0];
           }
-          target?.focus();
+          safeFocus(target);
         }
         return;
       }
       const first = items[0], last = items[items.length - 1];
-      if (event.shiftKey && activeElement === first) { event.preventDefault(); last.focus(); }
-      else if (!event.shiftKey && activeElement === last) { event.preventDefault(); first.focus(); }
+      if (event.shiftKey && activeElement === first) { event.preventDefault(); safeFocus(last); }
+      else if (!event.shiftKey && activeElement === last) { event.preventDefault(); safeFocus(first); }
     };
-    document.addEventListener('keydown', onKey, true);
+    // Per-leg guarded (focusin parity above): a throwing registration
+    // here must not abort before the iframe/boundary legs and cleanup.
+    try { document.addEventListener('keydown', onKey, true); } catch { /* leg skipped: boundary guard below still stands */ }
     // Keydowns inside an embedded document never reach this document, so a
     // focusable <iframe> in the dialog needs the same handler attached inside
     // its document (Escape closes, Tab wraps at the boundary — see onKey).
@@ -3880,7 +3930,13 @@ export function useModalFocus(
       // against the frame set.
       try { if (isTopEscapeLayer(liveLayer())) scanIframes(); } catch { /* rescan is best-effort */ }
       const boundaryDialog = safeDialogRefElement(dialogRef);
-      if (!isTopEscapeLayer(liveLayer()) || !boundaryDialog) return;
+      // Newer-scope focusin: while a newer scope is top, this scope's
+      // handler stands down — and any frame entry recorded under THIS
+      // scope is stale (focus has moved into the newer scope), so clear
+      // it instead of resurrecting a boundary rescue through it when
+      // this scope becomes top again.
+      if (!isTopEscapeLayer(liveLayer())) { enteredInaccessibleFrame = null; return; }
+      if (!boundaryDialog) return;
       const target = event.target as HTMLElement | null;
       if (!target) return;
       // The retargeted focusin target is the shadow HOST for a
@@ -3981,7 +4037,12 @@ export function useModalFocus(
       try {
         const deepTarget = deepActiveElement(document) as HTMLElement | null;
         if (items.includes(target as HTMLElement)
-          || (deepTarget !== null && items.includes(deepTarget))) return;
+          || (deepTarget !== null && items.includes(deepTarget))) {
+          // Popover exception: focus is inside the trap's sequence via a
+          // gathered popover item, so no frame entry survives it.
+          enteredInaccessibleFrame = null;
+          return;
+        }
       } catch { /* gathered check unavailable: boundary rescue stands */ }
       // Direction by COMPOSED (flat-tree) position, not
       // compareDocumentPosition: a slotted/shadow frame and the exit
@@ -4078,16 +4139,21 @@ export function useModalFocus(
             if (deepActiveElement(document) === candidate || document.activeElement === candidate) { landedOnFallback = true; break; }
           } catch { /* keep trying */ }
         }
-        if (!landedOnFallback) rescue?.focus();
+        if (!landedOnFallback) safeFocus(rescue);
       } else {
-        rescue?.focus();
+        safeFocus(rescue);
       }
     };
-    document.addEventListener('focusin', onFocusInBoundary, true);
+    // Per-leg guarded (parity above): even with the keydown leg skipped,
+    // the cleanup below must ALWAYS be returned.
+    try { document.addEventListener('focusin', onFocusInBoundary, true); } catch { /* leg skipped: cleanup still returned */ }
     return () => {
-      document.removeEventListener('keydown', onKey, true);
-      document.removeEventListener('focusin', onFocusInBoundary, true);
-      document.removeEventListener('focusin', onScopeFocusIn, true);
+      // Per-leg guarded removal: one throwing removeEventListener must
+      // not skip the remaining legs, the observer disconnects, or the
+      // pop/restore teardown below (which would leak this layer).
+      try { document.removeEventListener('keydown', onKey, true); } catch { /* teardown continues */ }
+      try { document.removeEventListener('focusin', onFocusInBoundary, true); } catch { /* teardown continues */ }
+      try { document.removeEventListener('focusin', onScopeFocusIn, true); } catch { /* teardown continues */ }
       try { iframeObserver?.disconnect(); } catch { /* teardown continues */ }
       try { documentPopoverObserver?.disconnect(); } catch { /* teardown continues */ }
       try { document.removeEventListener('toggle', onPopoverToggleScan, true); } catch { /* teardown continues */ }

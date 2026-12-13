@@ -1518,6 +1518,12 @@ export const StatusBanner: React.FC = () => {
   // Undoing is keyed by toast id: a single boolean reset on shownId change (or a
   // stale catch from the previous toast) must not clear the new toast's state.
   const [undoingId, setUndoingId] = useState<number | null>(null);
+  // Live mirror of the Undo-flight latch for the document wheel listener
+  // below (registered once, so it cannot read the state closure): the
+  // wheel-away record only counts while an Undo flight is active
+  // (ToastItem parity — its away listeners install only under `undoing`).
+  const undoingIdRef = useRef<number | null>(null);
+  useEffect(() => { undoingIdRef.current = undoingId; }, [undoingId]);
   // Hover and focus pause independently: one shared flag let a mouse-leave
   // unpause dismissal while keyboard focus was still inside (and vice versa).
   const hoverPausedRef = useRef(false);
@@ -1542,7 +1548,13 @@ export const StatusBanner: React.FC = () => {
     // Wheel-away (ToastItem parity): scrolling away during an Undo flight
     // (focus stranded on <body> by the disable, a wheel move fires no
     // focusin/pointerdown outside) must cancel the failure refocus below.
+    // Gated to an ACTIVE Undo flight (ToastItem installs its away
+    // listeners only while undoing): outside a flight, a wheel scroll
+    // elsewhere on the page must not clear the held-focus record — that
+    // record is what lets a superseding banner reclaim focus, and a
+    // stray scroll during ordinary reading would strand it on <body>.
     const onWheel = (event: Event) => {
+      if (undoingIdRef.current === null) return;
       if (!(event.target instanceof Node && slot()?.contains(event.target))) {
         bannerFocusHeldRef.current = false;
         bannerFocusHeldForRef.current = null;
@@ -1790,6 +1802,7 @@ export const StatusBanner: React.FC = () => {
                 if (typeof shown.undo !== 'function' || undoing) return;
                 const myId = shown.id;
                 const hadFocus = document.activeElement === bannerUndoRef.current;
+                undoingIdRef.current = myId;
                 setUndoingId(myId);
                 try {
                   await shown.undo();
@@ -1797,9 +1810,10 @@ export const StatusBanner: React.FC = () => {
                   // dismissed: clearing it while the (still failing to
                   // dismiss) banner remains would re-enable Undo for a
                   // double-run of an already-applied undo.
-                  if (dismiss(myId)) setUndoingId((cur) => (cur === myId ? null : cur));
+                  if (dismiss(myId)) { if (undoingIdRef.current === myId) undoingIdRef.current = null; setUndoingId((cur) => (cur === myId ? null : cur)); }
                 }
                 catch (err) {
+                  if (undoingIdRef.current === myId) undoingIdRef.current = null;
                   setUndoingId((cur) => (cur === myId ? null : cur));
                   safeToastError(err, 'Undo failed');
                   // Re-enabling Undo must hand its dropped focus back, so the

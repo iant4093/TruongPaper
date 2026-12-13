@@ -131,12 +131,69 @@ fn clean_title(title: String) -> Option<String> {
     (!title.is_empty()).then_some(title)
 }
 
-/// The canonical album-slug key: trimmed and lowercased. Catalog slugs
-/// are canonical (lowercase, hyphenated); a padded/uppercased spelling
-/// of the same slug must hit the same stored title everywhere
-/// (store, lookup, all-titles), and a whitespace-only slug has no key.
+/// The canonical album-slug key, via the core slug parser's equivalence:
+/// URL, path, query/fragment and trailing-slash spellings of one album
+/// (`https://…/album/Foo-Bar?x=1`, `/album/foo-bar/`, `foo-bar`) all key
+/// identically, as do padded/uppercased spellings. A value with no
+/// canonical slug (blank, or not slug-shaped at all) has no key (`""`),
+/// matching every other slug consumer in the app.
 fn canonical_album_slug(slug: &str) -> String {
-    slug.trim().to_lowercase()
+    truongpaper_core::parse_album_slug(slug).unwrap_or_default()
+}
+
+/// Enforces the stored catalog-title caps (`MAX_ALBUM_TITLE_ENTRIES` /
+/// `MAX_ALBUM_TITLE_BYTES`) on a map loaded from disk: a crafted or
+/// legacy oversized stored map is truncated deterministically (sorted
+/// canonical keys, first entries within both caps kept) instead of
+/// flowing unbounded into every read path.
+fn cap_album_titles(titles: HashMap<String, String>) -> HashMap<String, String> {
+    if titles.len() <= MAX_ALBUM_TITLE_ENTRIES
+        && titles
+            .iter()
+            .map(|(slug, title)| slug.len() + title.len())
+            .sum::<usize>()
+            <= MAX_ALBUM_TITLE_BYTES
+    {
+        return titles;
+    }
+    let mut keys: Vec<String> = titles.keys().cloned().collect();
+    keys.sort();
+    let mut titles = titles;
+    let mut kept: HashMap<String, String> = HashMap::new();
+    let mut kept_bytes = 0usize;
+    for key in keys {
+        let title = titles.remove(&key).unwrap_or_default();
+        let entry_bytes = key.len() + title.len();
+        if kept.len() >= MAX_ALBUM_TITLE_ENTRIES
+            || kept_bytes.saturating_add(entry_bytes) > MAX_ALBUM_TITLE_BYTES
+        {
+            continue;
+        }
+        kept_bytes += entry_bytes;
+        kept.insert(key, title);
+    }
+    kept
+}
+
+/// The catalog title for one canonical `slug` among possibly several
+/// stored keys that canonicalize to it (legacy padded/uppercased/URL
+/// spellings): deterministic winner — the exact canonical key first,
+/// then the lexicographically smallest stored key — skipping blank
+/// titles (first *valid* wins). HashMap iteration order must never
+/// decide which title a caption shows.
+fn catalog_title_for_slug(titles: &HashMap<String, String>, slug: &str) -> Option<String> {
+    let mut candidates: Vec<(&String, &String)> = titles
+        .iter()
+        .filter(|(stored_slug, _)| canonical_album_slug(stored_slug) == slug)
+        .collect();
+    candidates.sort_by(|a, b| {
+        let a_exact = a.0 == slug;
+        let b_exact = b.0 == slug;
+        b_exact.cmp(&a_exact).then_with(|| a.0.cmp(b.0))
+    });
+    candidates
+        .into_iter()
+        .find_map(|(_, title)| clean_title(title.clone()))
 }
 
 /// Album title for a slug: a saved album, then the cached catalog, then `None`.
@@ -161,8 +218,15 @@ pub fn known_album_title(conn: &Connection, slug: &str) -> Option<String> {
         .flatten()
         .and_then(clean_title)
         .or_else(|| {
+            // Oldest equivalent row first (deterministic SQL order), and
+            // the first *valid* title among equivalents wins: a
+            // whitespace-only title on the oldest twin must not shadow
+            // a later twin's real title (nor fall through to catalog).
             let mut stmt = conn
-                .prepare("SELECT album_slug, title FROM saved_albums WHERE title <> ''")
+                .prepare(
+                    "SELECT album_slug, title FROM saved_albums WHERE title <> '' \
+                     ORDER BY added_at ASC, album_slug ASC",
+                )
                 .ok()?;
             let rows: Vec<(String, String)> = stmt
                 .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
@@ -170,19 +234,14 @@ pub fn known_album_title(conn: &Connection, slug: &str) -> Option<String> {
                 .flatten()
                 .collect();
             rows.into_iter()
-                .find(|(stored_slug, _)| canonical_album_slug(stored_slug) == slug)
-                .and_then(|(_, title)| clean_title(title))
+                .filter(|(stored_slug, _)| canonical_album_slug(stored_slug) == slug)
+                .find_map(|(_, title)| clean_title(title))
         });
     saved.or_else(|| {
         get_setting::<HashMap<String, String>>(conn, SETTING_ALBUM_TITLES)
             .ok()
             .flatten()
-            .and_then(|titles| {
-                titles
-                    .iter()
-                    .find(|(stored_slug, _)| canonical_album_slug(stored_slug) == slug)
-                    .and_then(|(_, title)| clean_title(title.clone()))
-            })
+            .and_then(|titles| catalog_title_for_slug(&titles, &slug))
     })
 }
 
@@ -208,10 +267,29 @@ pub fn store_album_titles<'a>(
         .ok()
         .flatten()
         .unwrap_or_default();
-    for (slug, title) in existing {
-        let slug = canonical_album_slug(&slug);
+    // Deterministic canonical dedupe of the loaded map (exact canonical
+    // key first, then smallest stored key; first valid title wins) —
+    // HashMap iteration order must not pick between legacy spellings or
+    // between a blank and a real title for the same slug.
+    let mut existing_entries: Vec<(String, String, String)> = existing
+        .into_iter()
+        .map(|(stored_slug, title)| {
+            let slug = canonical_album_slug(&stored_slug);
+            (stored_slug, slug, title)
+        })
+        .collect();
+    existing_entries.sort_by(|a, b| {
+        a.1.cmp(&b.1)
+            .then_with(|| {
+                let a_exact = a.0 == a.1;
+                let b_exact = b.0 == b.1;
+                b_exact.cmp(&a_exact)
+            })
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    for (_stored_slug, slug, title) in existing_entries {
         if let Some(title) = clean_title(title) {
-            if !slug.is_empty() {
+            if !slug.is_empty() && !titles.contains_key(&slug) {
                 titles.insert(slug, title);
             }
         }
@@ -308,35 +386,73 @@ pub fn caption_for_in(
 /// Whitespace-only titles are skipped in both sources (a blank saved title must not
 /// shadow a real catalog title), and surviving titles are trimmed.
 pub fn all_album_titles(conn: &Connection) -> HashMap<String, String> {
-    // Canonical slug keys (trim + lowercase) throughout: catalog entries
-    // are re-keyed (whitespace-only slugs and titles drop, padded/
-    // uppercased legacy keys dedupe onto the canonical slug), and saved
-    // albums key canonically too, winning over catalog titles.
+    // Canonical slug keys throughout: catalog entries are re-keyed
+    // (whitespace-only slugs and titles drop, padded/uppercased/URL
+    // legacy keys dedupe onto the canonical slug), and saved albums
+    // key canonically too, winning over catalog titles. Duplicate
+    // canonical keys resolve deterministically (catalog: exact key,
+    // then smallest stored key, first valid title; saved: exact row,
+    // then oldest, first valid) — never by HashMap/DB iteration order.
+    // The stored catalog map's caps are enforced on load, so an
+    // oversized crafted blob cannot flow unbounded into every status.
     let mut titles: HashMap<String, String> = HashMap::new();
     let stored: HashMap<String, String> = get_setting(conn, SETTING_ALBUM_TITLES)
         .ok()
         .flatten()
         .unwrap_or_default();
-    for (slug, title) in stored {
-        let slug = canonical_album_slug(&slug);
+    let stored = cap_album_titles(stored);
+    let mut catalog_entries: Vec<(String, String, String)> = stored
+        .into_iter()
+        .map(|(stored_slug, title)| {
+            let slug = canonical_album_slug(&stored_slug);
+            (stored_slug, slug, title)
+        })
+        .collect();
+    catalog_entries.sort_by(|a, b| {
+        a.1.cmp(&b.1)
+            .then_with(|| {
+                let a_exact = a.0 == a.1;
+                let b_exact = b.0 == b.1;
+                b_exact.cmp(&a_exact)
+            })
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    for (_stored_slug, slug, title) in catalog_entries {
         if let Some(clean) = clean_title(title) {
-            if !slug.is_empty() {
+            if !slug.is_empty() && !titles.contains_key(&slug) {
                 titles.insert(slug, clean);
             }
         }
     }
-    if let Ok(mut stmt) =
-        conn.prepare("SELECT album_slug, title FROM saved_albums WHERE title <> ''")
-    {
-        if let Ok(rows) =
-            stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-        {
-            for row in rows.flatten() {
-                let slug = canonical_album_slug(&row.0);
-                if let Some(clean) = clean_title(row.1) {
-                    if !slug.is_empty() {
-                        titles.insert(slug, clean);
-                    }
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT album_slug, title, added_at FROM saved_albums WHERE title <> '' \
+         ORDER BY added_at ASC, album_slug ASC",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        }) {
+            let mut saved_rows: Vec<(String, String, i64)> = rows.flatten().collect();
+            // Exact-spelling rows outrank legacy equivalents (stable
+            // sort keeps the SQL oldest-first order within each rank),
+            // then the first valid saved title per canonical slug wins
+            // over catalog titles and later twins.
+            saved_rows.sort_by_key(|(stored_slug, _, _)| {
+                usize::from(*stored_slug != canonical_album_slug(stored_slug))
+            });
+            let mut saved_seen: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            for (stored_slug, title, _added_at) in saved_rows {
+                let slug = canonical_album_slug(&stored_slug);
+                if slug.is_empty() || saved_seen.contains(&slug) {
+                    continue;
+                }
+                if let Some(clean) = clean_title(title) {
+                    saved_seen.insert(slug.clone());
+                    titles.insert(slug, clean);
                 }
             }
         }

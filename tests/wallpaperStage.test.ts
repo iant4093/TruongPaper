@@ -4,7 +4,7 @@ import { expect, it, vi } from 'vitest';
 
 const stage = readFileSync(new URL('../src-tauri/src/wallpaper-stage.js', import.meta.url), 'utf8');
 
-function page(opts: { nullRootAtLoad?: boolean; reducedMotion?: boolean; computedOpacity?: string; computedOpacityThrows?: boolean; throwingStyleGetter?: boolean; throwingDisplaySetter?: boolean; throwingDisplayGetter?: boolean; throwingDisabledSetter?: boolean; throwingDisabledGetter?: boolean; rafThrowsOnce?: boolean; timerThrows?: boolean; throwingEventConstructor?: boolean; throwingHrefSetter?: boolean; parentMode?: 'absent' | 'self' | 'other' | 'throwing'; coverParentRig?: boolean; throwingCreateElement?: boolean; nullCreateElement?: boolean; throwingTextContent?: boolean; throwingRootAppend?: boolean; throwingObserverCtor?: boolean; throwingObserverObserve?: boolean; throwingCoverParentNode?: boolean; throwingCoverNextSibling?: boolean; appendOnlyCoverParent?: boolean; rootInsertBefore?: boolean } = {}) {
+function page(opts: { nullRootAtLoad?: boolean; reducedMotion?: boolean; computedOpacity?: string; computedOpacityThrows?: boolean; throwingStyleGetter?: boolean; throwingDisplaySetter?: boolean; throwingDisplayGetter?: boolean; throwingDisabledSetter?: boolean; throwingDisabledGetter?: boolean; rafThrowsOnce?: boolean; timerThrows?: boolean; throwingEventConstructor?: boolean; throwingHrefSetter?: boolean; parentMode?: 'absent' | 'self' | 'other' | 'throwing'; coverParentRig?: boolean; throwingCreateElement?: boolean; nullCreateElement?: boolean; throwingTextContent?: boolean; throwingRootAppend?: boolean; throwingObserverCtor?: boolean; throwingObserverObserve?: boolean; throwingCoverParentNode?: boolean; throwingCoverNextSibling?: boolean; appendOnlyCoverParent?: boolean; rootInsertBefore?: boolean; throwingDocumentElementGetter?: boolean } = {}) {
   // Stateful cover presence (round-28 #3): the conceal CSS zeroes the
   // root's opacity while the cover is appended AND ACTIVE, so a
   // faithful getComputedStyle fake must return 0 in exactly that
@@ -218,6 +218,22 @@ function page(opts: { nullRootAtLoad?: boolean; reducedMotion?: boolean; compute
   // Captured observer instances + callbacks: the conceal-on-<html>-appears
   // retry is unreachable unless a test can fire the registration the stage
   // made while documentElement was null.
+  // Round-43 #93: throwing documentElement getter rig — conceal-init
+  // reads must fail soft (no append, no retry observer, entry points
+  // defined) and reveal must throw WITHOUT latching, so healing the
+  // getter lets the retry reveal exactly once. Mutable fault switch.
+  const documentElementFault = { throws: opts.throwingDocumentElementGetter ?? false, value: (document as { documentElement: unknown }).documentElement };
+  if (opts.throwingDocumentElementGetter) {
+    Object.defineProperty(document, 'documentElement', {
+      configurable: true,
+      enumerable: true,
+      get() {
+        if (documentElementFault.throws) throw new Error('documentElement getter exploded (round-43)');
+        return documentElementFault.value;
+      },
+      set(v: unknown) { documentElementFault.value = v; },
+    });
+  }
   const observers: Array<{ cb: () => void; observe: ReturnType<typeof vi.fn>; disconnect: ReturnType<typeof vi.fn> }> = [];
   class FakeMutationObserver {
     // Round-42 #93: refusing observe() rig (conceal-retry install leg).
@@ -294,7 +310,7 @@ function page(opts: { nullRootAtLoad?: boolean; reducedMotion?: boolean; compute
   const signalReady = win.__truongpaper_signal_ready as (() => void) | undefined;
   const stepRaf = () => { const cb = rafQueue.shift(); if (cb) cb(0); };
   const fireTimers = () => { for (const timer of timers.splice(0)) timer.cb(); };
-  return { cover, root, win, document, matchMedia, getComputedStyle, dispatched, reveal, observers, rafQueue, timers, signalReady, stepRaf, fireTimers, createdTags, disabledDuringReads, displayDuringReads, disabledSets, clockFaults, eventFaults, hrefFaults, readyHrefSets: () => hrefSets, coverParent, coverParentInsertBefore, coverNextSibling, coverParentAppendOnly, rootInsertBefore };
+  return { cover, root, win, document, matchMedia, getComputedStyle, dispatched, reveal, observers, rafQueue, timers, signalReady, stepRaf, fireTimers, createdTags, disabledDuringReads, displayDuringReads, disabledSets, clockFaults, eventFaults, hrefFaults, documentElementFault, readyHrefSets: () => hrefSets, coverParent, coverParentInsertBefore, coverNextSibling, coverParentAppendOnly, rootInsertBefore };
 }
 
 it('round-26: normal load conceals IMMEDIATELY (cover appended before any reveal) as a <style> carrying the opacity CSS', () => {
@@ -1403,5 +1419,61 @@ it('round-42 #93: insertBefore fallback — no captured parent: root.insertBefor
   p.reveal();
   expect(p.dispatched).toEqual(['truongpaper:revealed']);
   expect(p.root.append).toHaveBeenCalledTimes(1); // success appends nothing
+});
+
+it('round-43 #93: documentElement getter THROWS at load — entry points defined, no conceal, no retry observer; reveal throws UNLATCHED and succeeds once healed', () => {
+  const p = page({ throwingDocumentElementGetter: true });
+  expect(typeof p.signalReady).toBe('function');
+  expect(typeof p.reveal).toBe('function');
+  // Conceal-init reads (conceal + the null-root observer check) threw
+  // and were swallowed per-leg: nothing appended, no observer.
+  expect(p.root.append).not.toHaveBeenCalled();
+  expect(p.observers).toHaveLength(0);
+  // Reveal's root read throws BEFORE any latch/in-progress mark: no
+  // fade, no dispatch, and the retry below is not deduped away.
+  expect(() => p.reveal()).toThrow(/documentElement getter exploded \(round-43\)/);
+  expect(p.dispatched).toEqual([]);
+  expect(p.root.animate).not.toHaveBeenCalled();
+  // Heal: the retry reveals exactly once and latches after success.
+  p.documentElementFault.throws = false;
+  p.reveal();
+  expect(p.root.animate).toHaveBeenCalledTimes(1);
+  expect(p.dispatched).toEqual(['truongpaper:revealed']);
+  p.reveal();
+  expect(p.root.animate).toHaveBeenCalledTimes(1);
+  expect(p.dispatched).toEqual(['truongpaper:revealed']);
+});
+
+it('round-43 #93: re-append ALL-THROW cross — parent insertBefore throws AND root.append throws: original dispatch error propagates, no latch, retry succeeds', () => {
+  const p = page({ coverParentRig: true, throwingRootAppend: true });
+  expect(p.root.append).toHaveBeenCalledTimes(1); // conceal attempt refused
+  armDispatchThrowOnce(p);
+  p.coverParentInsertBefore.mockImplementationOnce(() => { throw new Error('insertBefore exploded (round-43)'); });
+  // The dispatch error is the one that propagates — the re-append's
+  // own throws (parent insertBefore, then the root.append fallback)
+  // are contained inside the catch.
+  expect(() => p.reveal()).toThrow(/dispatch exploded \(round-42\)/);
+  expect(p.coverParentInsertBefore).toHaveBeenCalledTimes(1);
+  expect(p.root.append).toHaveBeenCalledTimes(2); // conceal + fallback attempt (both refused)
+  expect(p.dispatched).toEqual([]);
+  // Unlatched: the retry (now insertBefore healthy) reveals whole —
+  // animate ran on both attempts, dispatch lands exactly once.
+  p.reveal();
+  expect(p.root.animate).toHaveBeenCalledTimes(2);
+  expect(p.dispatched).toEqual(['truongpaper:revealed']);
+});
+
+it('round-43 #93: re-append all-throw cross (no-parent variant) — root.insertBefore throws AND root.append throws: original error propagates, retry succeeds', () => {
+  const p = page({ rootInsertBefore: true, throwingRootAppend: true });
+  expect(p.root.append).toHaveBeenCalledTimes(1); // conceal attempt refused
+  armDispatchThrowOnce(p);
+  p.rootInsertBefore.mockImplementationOnce(() => { throw new Error('root insertBefore exploded (round-43)'); });
+  expect(() => p.reveal()).toThrow(/dispatch exploded \(round-42\)/);
+  expect(p.rootInsertBefore).toHaveBeenCalledTimes(1);
+  expect(p.root.append).toHaveBeenCalledTimes(2); // fallback attempt (refused, swallowed)
+  expect(p.dispatched).toEqual([]);
+  p.reveal();
+  expect(p.dispatched).toEqual(['truongpaper:revealed']);
+  expect(p.root.append).toHaveBeenCalledTimes(2); // success path appends nothing
 });
 

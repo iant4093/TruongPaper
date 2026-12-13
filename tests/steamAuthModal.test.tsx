@@ -1814,4 +1814,98 @@ describe('<SteamAuthModal />', () => {
     fireEvent.mouseDown(backdrop, { button: 0 });
     expect(useAppStore.getState().authModalOpen).toBe(false);
   });
+
+  it('round-43 #95: START sync-throw (QR) — a synchronously throwing start action surfaces its error and clears the starting latch (retry works)', async () => {
+    const realStart = useAppStore.getState().startSteamQrLogin;
+    await act(async () => {
+      useAppStore.setState({
+        authModalOpen: true,
+        startSteamQrLogin: (() => { throw new Error('qr start sync exploded43'); }) as never,
+      });
+      render(<SteamAuthModal />);
+    });
+    try {
+      const qrBtn = screen.getByRole('button', { name: 'Show QR code' });
+      await act(async () => { fireEvent.click(qrBtn); });
+      await vi.waitFor(() => expect(useAppStore.getState().steamAuthError).toBe('qr start sync exploded43'));
+      expect(await screen.findByText(/qr start sync exploded43/)).toBeTruthy();
+      // Latch cleared: the QR button is live again (startingAttempt
+      // released in the finally, tabs enabled) — a stranded latch
+      // would leave it disabled forever.
+      await vi.waitFor(() => expect((screen.getByRole('button', { name: 'Show QR code' }) as HTMLButtonElement).disabled).toBe(false));
+      // Heal the action: the same click now starts for real.
+      await act(async () => { useAppStore.setState({ startSteamQrLogin: realStart }); });
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Show QR code' })); });
+      await vi.waitFor(() => expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'steam_login_qr')).toBe(true));
+    } finally {
+      await act(async () => { useAppStore.setState({ startSteamQrLogin: realStart }); });
+    }
+  });
+
+  it('round-43 #95: START sync-throw (credentials) — a synchronously throwing submit action surfaces its error, clears the latch, form retryable', async () => {
+    const realSubmit = useAppStore.getState().submitSteamCredentials;
+    await act(async () => {
+      useAppStore.setState({
+        authModalOpen: true,
+        submitSteamCredentials: (() => { throw new Error('creds sync exploded43'); }) as never,
+      });
+      render(<SteamAuthModal />);
+    });
+    try {
+      fireEvent.click(screen.getByText('Username and code'));
+      fireEvent.change(screen.getByPlaceholderText('Steam Username'), { target: { value: 'ian' } });
+      fireEvent.change(screen.getByPlaceholderText('Steam Password'), { target: { value: 'pw' } });
+      await act(async () => { fireEvent.click(screen.getByText('Sign In')); });
+      await vi.waitFor(() => expect(useAppStore.getState().steamAuthError).toBe('creds sync exploded43'));
+      expect(await screen.findByText(/creds sync exploded43/)).toBeTruthy();
+      // Latch cleared: Sign In live again (no stranded startingAttempt).
+      await vi.waitFor(() => expect((screen.getByText('Sign In') as HTMLButtonElement).disabled).toBe(false));
+      // Heal + retry reaches the real invoke (the first submit cleared
+      // the password field, so refill it — jsdom validation would
+      // otherwise block the resubmit).
+      await act(async () => { useAppStore.setState({ submitSteamCredentials: realSubmit }); });
+      fireEvent.change(screen.getByPlaceholderText('Steam Password'), { target: { value: 'pw2' } });
+      await act(async () => { fireEvent.click(screen.getByText('Sign In')); });
+      await vi.waitFor(() => expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'steam_login_credentials')).toBe(true));
+    } finally {
+      await act(async () => { useAppStore.setState({ submitSteamCredentials: realSubmit }); });
+    }
+  });
+
+  it('round-43 #95: 2FA sync-throw — a synchronously throwing verify action surfaces its error and clears the verifying latch (retry works)', async () => {
+    const unlisten = await initStoreListeners();
+    try {
+      const realSubmit2fa = useAppStore.getState().submitSteam2FaCode;
+      await act(async () => {
+        useAppStore.setState({ authModalOpen: true });
+        render(<SteamAuthModal />);
+      });
+      fireEvent.click(screen.getByText('Username and code'));
+      fireEvent.change(screen.getByPlaceholderText('Steam Username'), { target: { value: 'ian' } });
+      fireEvent.change(screen.getByPlaceholderText('Steam Password'), { target: { value: 'pw' } });
+      await act(async () => { fireEvent.click(screen.getByText('Sign In')); });
+      await act(async () => {
+        listeners.get('steam-auth://need-2fa')!({ payload: { kind: 'totp', prompt: 'Enter the code' } } as never);
+      });
+      const codeInput = screen.getByPlaceholderText('Authenticator 2FA Code');
+      fireEvent.change(codeInput, { target: { value: 'AB12C' } });
+      // Verify action throws SYNCHRONOUSLY (non-async stub).
+      await act(async () => {
+        useAppStore.setState({ submitSteam2FaCode: (() => { throw new Error('2fa sync exploded43'); }) as never });
+      });
+      await act(async () => { fireEvent.click(screen.getByText('Verify code')); });
+      await vi.waitFor(() => expect(useAppStore.getState().steamAuthError).toBe('2fa sync exploded43'));
+      expect(await screen.findByText(/2fa sync exploded43/)).toBeTruthy();
+      // Verifying latch cleared: button back to its resting label/enabled.
+      await vi.waitFor(() => expect(screen.getByRole('button', { name: 'Verify code' })).toBeTruthy());
+      expect((screen.getByRole('button', { name: 'Verify code' }) as HTMLButtonElement).disabled).toBe(false);
+      // Heal + retry reaches the real invoke.
+      await act(async () => { useAppStore.setState({ submitSteam2FaCode: realSubmit2fa }); });
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Verify code' })); });
+      await vi.waitFor(() => expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'steam_submit_2fa_code')).toBe(true));
+    } finally {
+      await act(async () => { useAppStore.setState({ submitSteam2FaCode: initial.submitSteam2FaCode }); });
+      unlisten();
+    }
+  });
 });

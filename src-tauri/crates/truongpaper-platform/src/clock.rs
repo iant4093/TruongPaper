@@ -794,14 +794,36 @@ pub fn locale_defaults_to_12_hour(locale: &str) -> bool {
         .unwrap_or_default()
         .to_ascii_lowercase();
     let second_lower = subtags.get(1).map(|s| s.to_ascii_lowercase());
+    // Canonicalized first subtag, computed once and reused by BOTH the
+    // grandfathered match below and the extlang prefix match (round-42
+    // for extlang, round-43 for grandfathered): the legacy/639-3 aliases
+    // of the macrolanguage prefixes (`ara`->`ar`, `zho`/`chi`->`zh`,
+    // `msa`/`may`->`ms`, `lav`->`lv`, `uzb`->`uz`, `swa`->`sw` — the same
+    // mappings the canonicalization match below applies) must promote
+    // too, so `ara-ary` reads as Moroccan `ary` (MA), `zho-yue` as
+    // Cantonese (`yue` -> HK), and `zho-guoyu`/`chi-hakka` as the
+    // grandfathered `zh-*` tags' languages instead of falling through to
+    // the bare macrolanguage. Canonicalizing only afterwards applied
+    // `ara`->`ar` too late for either promotion.
+    let first_prefix = match first_lower.as_str() {
+        "ara" => "ar",
+        "zho" | "chi" => "zh",
+        "msa" | "may" => "ms",
+        "lav" => "lv",
+        "uzb" => "uz",
+        "swa" => "sw",
+        _ => first_lower.as_str(),
+    };
     // Grandfathered tags whose language spans two subtags (`i-hak` /
     // `i_hak` -> `hak`, `i-lux` -> `lb`, `art-lojban` -> `jbo`,
     // `zh-guoyu` -> `cmn` (then `zh`), `zh-hakka` -> `hak`,
     // `zh-min`/`zh-min-nan` -> `nan`, `zh-xiang` -> `hsn`): the
     // second subtag is language, not a script/region candidate, and the
     // leading `i`/`art` must not be taken as the extension singleton
-    // that ends the pre-extension region/script scan below.
-    let grandfathered_language = match (first_lower.as_str(), second_lower.as_deref()) {
+    // that ends the pre-extension region/script scan below. Matched on
+    // the canonicalized first subtag (`first_prefix`, above), so the
+    // `zho`/`chi` spellings of the `zh-*` tags promote identically.
+    let grandfathered_language = match (first_prefix, second_lower.as_deref()) {
         ("i", Some("hak")) => Some("hak"),
         ("i", Some("lux")) => Some("lb"),
         ("art", Some("lojban")) => Some("jbo"),
@@ -831,24 +853,8 @@ pub fn locale_defaults_to_12_hour(locale: &str) -> bool {
     // `yue` + `Latn`). Sign-language (`sgn`) extlangs are omitted: CLDR
     // carries no likely-subtag data for them, so they would only fall
     // back to US exactly like the `sgn` prefix itself.
-    // The FIRST subtag is canonicalized before this prefix match
-    // (round-42): the legacy/639-3 aliases of the extlang macrolanguage
-    // prefixes (`ara`->`ar`, `zho`/`chi`->`zh`, `msa`/`may`->`ms`,
-    // `lav`->`lv`, `uzb`->`uz`, `swa`->`sw` — the same mappings the
-    // canonicalization match below applies) must promote too, so
-    // `ara-ary` reads as Moroccan `ary` (MA) and `zho-yue` as Cantonese
-    // (`yue` -> HK) instead of falling through to the bare
-    // macrolanguage. Canonicalizing only afterwards (the order before
-    // this fix) applied `ara`->`ar` too late for the promotion.
-    let first_prefix = match first_lower.as_str() {
-        "ara" => "ar",
-        "zho" | "chi" => "zh",
-        "msa" | "may" => "ms",
-        "lav" => "lv",
-        "uzb" => "uz",
-        "swa" => "sw",
-        _ => first_lower.as_str(),
-    };
+    // The prefix matched here is the canonicalized first subtag computed
+    // above (`first_prefix`, shared with the grandfathered match).
     let extlang_language = match (first_prefix, second_lower.as_deref()) {
         (
             "ar",
@@ -1718,7 +1724,17 @@ mod tests {
         assert!(!locale_defaults_to_12_hour("zh-guoyu")); // cmn -> zh -> CN
         assert!(!locale_defaults_to_12_hour("zh-xiang")); // hsn -> CN
         assert!(locale_defaults_to_12_hour("zh-min-nan-Hant")); // nan_Hant -> TW
-                                                                // A non-extlang 3-letter second subtag is not promoted.
+                                                                // Aliases of the grandfathered first subtag canonicalize BEFORE
+                                                                // the grandfathered match (round-43, reusing `first_prefix`):
+                                                                // `zho-guoyu`/`chi-guoyu` are the `zh-guoyu` tag, `zho-hakka`
+                                                                // the `zh-hakka` tag, and so on.
+        assert!(!locale_defaults_to_12_hour("zho-guoyu")); // cmn -> zh -> CN
+        assert!(!locale_defaults_to_12_hour("chi-guoyu"));
+        assert!(locale_defaults_to_12_hour("zho-hakka-Hant")); // hak_Hant -> TW
+        assert!(locale_defaults_to_12_hour("chi-hakka-Hant"));
+        assert!(!locale_defaults_to_12_hour("zho-xiang")); // hsn -> CN
+        assert!(locale_defaults_to_12_hour("zho-min-nan-Hant")); // nan_Hant -> TW
+                                                                 // A non-extlang 3-letter second subtag is not promoted.
         assert!(locale_defaults_to_12_hour("ar-zzz")); // ar -> EG (12-hour)
         assert!(!locale_defaults_to_12_hour("zh-zzz")); // zh -> CN (24-hour)
     }

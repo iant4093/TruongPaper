@@ -1233,6 +1233,39 @@ describe('DownloadCard', () => {
     expect(screen.getByText('Disk full42')).toBeTruthy();
     expect(screen.getAllByText('Download failed')).toHaveLength(1);
   });
+
+  it('round-43 #96: onCardUnmount — identity change while mounted does NOT fire cleanup; real unmount fires the LATEST callback once with the CURRENT workshopId', () => {
+    const firstUnmount = vi.fn();
+    const secondUnmount = vi.fn();
+    const view = render(<DownloadCard workshopId="111" title="UnmountTitle" preview={null} percent={10}
+      onCancel={vi.fn()} onRetry={vi.fn()} onDismiss={vi.fn()} onCardUnmount={firstUnmount} />);
+    // Identity change (new callback + new workshopId) while mounted:
+    // the empty-deps cleanup must NOT run spuriously.
+    view.rerender(<DownloadCard workshopId="222" title="UnmountTitle" preview={null} percent={20}
+      onCancel={vi.fn()} onRetry={vi.fn()} onDismiss={vi.fn()} onCardUnmount={secondUnmount} />);
+    expect(firstUnmount).not.toHaveBeenCalled();
+    expect(secondUnmount).not.toHaveBeenCalled();
+    // Real unmount: the LATEST callback fires exactly once, with the
+    // CURRENT workshopId (refs, not the mount-time captures).
+    view.unmount();
+    expect(secondUnmount).toHaveBeenCalledTimes(1);
+    expect(secondUnmount).toHaveBeenCalledWith('222');
+    expect(firstUnmount).not.toHaveBeenCalled();
+  });
+
+  it('round-43 #96: callback-identity — rerenders with fresh onRetry/onCancel identities keep the mounted card (retry still fires the latest callback)', async () => {
+    const firstRetry = vi.fn();
+    const secondRetry = vi.fn();
+    const view = render(<DownloadCard workshopId="333" title="IdentTitle" preview={null} percent={0} failed error="Boom"
+      onCancel={vi.fn()} onRetry={firstRetry} onDismiss={vi.fn()} />);
+    view.rerender(<DownloadCard workshopId="333" title="IdentTitle" preview={null} percent={0} failed error="Boom"
+      onCancel={vi.fn()} onRetry={secondRetry} onDismiss={vi.fn()} />);
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /^Retry download:/ })); });
+    expect(secondRetry).toHaveBeenCalledTimes(1);
+    expect(secondRetry).toHaveBeenCalledWith('333');
+    expect(firstRetry).not.toHaveBeenCalled();
+    view.unmount();
+  });
 });
 
 describe('download previews', () => {

@@ -180,10 +180,20 @@ let anyModalCacheObserver: MutationObserver | null = null;
 const ensureAnyModalCacheObserver = (): void => {
   if (anyModalCacheObserver) return;
   if (typeof MutationObserver === 'undefined' || typeof document === 'undefined' || !document.body) return;
+  // Latch only AFTER a successful observe: a throwing constructor or
+  // observe() must leave the slot empty so the next caller retries,
+  // instead of pinning a dead observer forever. Attribute watch mirrors
+  // subscribeAnyModalOpen below: a modal can appear/disappear by gaining
+  // or losing `aria-modal`/modal `class` without any childList change.
+  let observer: MutationObserver | null = null;
   try {
-    anyModalCacheObserver = new MutationObserver(() => { anyModalOpenCache = null; });
-    anyModalCacheObserver.observe(document.body, { childList: true, subtree: true });
-  } catch { anyModalCacheObserver = null; }
+    observer = new MutationObserver(() => { anyModalOpenCache = null; });
+    observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['aria-modal', 'class'] });
+    anyModalCacheObserver = observer;
+  } catch {
+    try { observer?.disconnect(); } catch { /* guarded */ }
+    anyModalCacheObserver = null;
+  }
 };
 const anyModalOpenInDomCached = (): boolean => {
   ensureAnyModalCacheObserver();
@@ -210,14 +220,25 @@ const subscribeAnyModalOpen = (listener: () => void): (() => void) => {
     anyModalListeners.forEach((l) => l());
   }
   if (!anyModalObserver && typeof MutationObserver !== 'undefined' && document.body) {
-    anyModalObserver = new MutationObserver(() => {
-      const next = anyModalOpenInDom();
-      if (next !== anyModalOpenSnapshot) {
-        anyModalOpenSnapshot = next;
-        anyModalListeners.forEach((l) => l());
-      }
-    });
-    anyModalObserver.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['aria-modal', 'class'] });
+    // Guarded construction/observation, latched only after success: a
+    // throwing MutationObserver constructor or observe() must not break
+    // the subscription (React would lose the store entirely) nor pin a
+    // dead observer — the next subscribe retries from the empty slot.
+    let observer: MutationObserver | null = null;
+    try {
+      observer = new MutationObserver(() => {
+        const next = anyModalOpenInDom();
+        if (next !== anyModalOpenSnapshot) {
+          anyModalOpenSnapshot = next;
+          anyModalListeners.forEach((l) => l());
+        }
+      });
+      observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['aria-modal', 'class'] });
+      anyModalObserver = observer;
+    } catch {
+      try { observer?.disconnect(); } catch { /* guarded */ }
+      anyModalObserver = null;
+    }
   }
   return () => {
     anyModalListeners.delete(listener);

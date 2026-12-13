@@ -688,36 +688,64 @@ fn parse_conditions(v: &Value) -> Vec<EffectCondition> {
         // `value`-named condition (`{"value": {"x": 1}}` — the wrapper
         // around a conditions map, not a combo literally named `value`)
         // must not win over the unwrapped candidate: hold it as a
-        // fallback and try the unwrapped form first.
+        // fallback and try the unwrapped form first. Binding-shaped
+        // multi-key wrappers (`{"user": …, "value": […conditions…]}`,
+        // `{"script": …, "value": {…}}`) get the same fallback: their
+        // raw map parse yields only the spurious `value` entry (the
+        // `user`/`script` keys parse to nothing usable), while
+        // `unwrap_value` strips to the real conditions list/map.
         let sole_value_wrapper = matches!(selected, Value::Object(entries)
-            if entries.len() == 1 && entries[0].0 == "value");
+        if !entries.is_empty()
+            && entries.iter().any(|(k, _)| k == "value")
+            && entries.iter().all(|(k, _)| matches!(
+                k.as_str(),
+                "value" | "user" | "script" | "scriptproperties"
+            )));
         let mut only_value_fallback: Option<Vec<EffectCondition>> = None;
         for raw in candidates {
             let mut tmp: Vec<EffectCondition> = Vec::new();
             match raw {
                 Value::Array(items) => {
-                    for item in items {
-                        let item = unwrap_value(item);
+                    // Worklist (order-preserving): an item unwrapping to
+                    // an ARRAY (`{"value": [{…}, {…}]}` list entries, or a
+                    // bare nested list) recurses into its elements instead
+                    // of being dropped — the old object-only branch lost
+                    // every condition such an item carried. Depth-capped
+                    // so a crafted deeply-nested list fails soft.
+                    const MAX_CONDITION_NESTING: usize = 32;
+                    let mut stack: Vec<(&Value, usize)> =
+                        items.iter().rev().map(|i| (i, 0)).collect();
+                    while let Some((raw_item, depth)) = stack.pop() {
+                        let item = unwrap_value(raw_item);
+                        if let Value::Array(inner) = item {
+                            if depth < MAX_CONDITION_NESTING {
+                                for sub in inner.iter().rev() {
+                                    stack.push((sub, depth + 1));
+                                }
+                            }
+                            continue;
+                        }
                         if let Value::Object(_) = item {
+                            let mut named_parsed = false;
                             if let Some(name) = get_str(item, "name") {
                                 let before = tmp.len();
                                 push_plain(condition_from_value(&name, item), &mut tmp);
-                                if tmp.len() > before {
-                                    continue;
-                                }
+                                named_parsed = tmp.len() > before;
                                 // Named form with no usable condition of
                                 // its own: fall through to the map-entries
                                 // parse below instead of dropping the item.
                             }
-                            if let Value::Object(entries) = item {
-                                let scope_start = tmp.len();
-                                for (k, val) in entries {
-                                    push_object_entry(
-                                        k,
-                                        condition_from_value(k, val),
-                                        &mut tmp,
-                                        scope_start,
-                                    );
+                            if !named_parsed {
+                                if let Value::Object(entries) = item {
+                                    let scope_start = tmp.len();
+                                    for (k, val) in entries {
+                                        push_object_entry(
+                                            k,
+                                            condition_from_value(k, val),
+                                            &mut tmp,
+                                            scope_start,
+                                        );
+                                    }
                                 }
                             }
                         }

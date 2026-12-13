@@ -509,12 +509,19 @@ const buildIdentifierRegexes = (): { word: RegExp; valueRef: RegExp } => {
   try {
     const start = '[$_\\p{ID_Start}]';
     const cont = '[$_\\u200C\\u200D\\p{ID_Continue}]';
-    const word = new RegExp(`^(${start}${cont}*|\\d+${start}${cont}*)(?:\\s*\\.\\s*value(?!(?:${cont})))?`, 'u');
+    // Third alternative: digit-led continuations that are ID_Continue
+    // ONLY (combining marks, ZWJ/ZWNJ after the digit — `3\u0301x`,
+    // `3\u200Dmode`): they are not ID_Start, so the `\d+${start}` branch
+    // missed them and the token lex-errored instead of reading as one
+    // digit-led identifier (the number branch already defers these via
+    // its ID_Continue lookahead, so the word branch must own them here,
+    // including their `.value` suffix below).
+    const word = new RegExp(`^(${start}${cont}*|\\d+${start}${cont}*|\\d+${cont}+)(?:\\s*\\.\\s*value(?!(?:${cont})))?`, 'u');
     const valueRef = new RegExp(`\\.\\s*value(?!(?:${cont}))`, 'u');
     return { word, valueRef };
   } catch {
     return {
-      word: /^([$A-Za-z_][$A-Za-z0-9_]*|\d+[$A-Za-z_][$A-Za-z0-9_]*)(?:\s*\.\s*value(?![A-Za-z0-9_$]))?/,
+      word: /^([$A-Za-z_][$A-Za-z0-9_]*|\d+[$A-Za-z_][$A-Za-z0-9_]*|\d+(?:[\u200C\u200D\u0300-\u036F][$A-Za-z0-9_\u200C\u200D\u0300-\u036F]*))(?:\s*\.\s*value(?![A-Za-z0-9_$]))?/,
       valueRef: /\.\s*value(?![A-Za-z0-9_$])/,
     };
   }
@@ -1939,13 +1946,34 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
   // whose default satisfies the condition (e.g. `enable_rain` defaults true) must show.
   const effectiveValues = useMemo(() => {
     const out: Record<string, string | number | boolean> = { ...values };
+    // Displayed slider value for an empty-string source: the control
+    // reads Number('') === 0 and clamps it into [min, max] — conditions
+    // must judge THAT, not the min substitution below.
+    const sliderClampedZero = (minRaw: unknown, maxRaw: unknown): number => {
+      const minNum = Number(minRaw);
+      const min = Number.isFinite(minNum) ? minNum : 0;
+      const maxNum = Number(maxRaw);
+      const max = Math.max(min, Number.isFinite(maxNum) ? maxNum : 100);
+      return Math.min(max, Math.max(min, Number('')));
+    };
     for (const prop of sortedProperties) {
       // A stored null evaluates to null here while the controls below show
       // the default via `??`: substitute the default for null too, so the
       // visibility conditions judge the value the user actually sees.
       // Own-property check: an inherited Object.prototype member under the
       // prop key must not pose as a stored value and block the default.
-      if (!Object.hasOwn(out, prop.key) || out[prop.key] === undefined || (out[prop.key] as unknown) === null) {
+      // A stored '' for color/slider is likewise substituted: the controls
+      // display their white / clamped-0 fallback for '' (currentVal wins
+      // over the definition), so conditions must judge that displayed
+      // value, not '' and not the definition default.
+      let storedHas = false;
+      let storedVal: unknown;
+      try {
+        storedHas = Object.hasOwn(out, prop.key);
+        storedVal = storedHas ? out[prop.key] : undefined;
+      } catch { storedHas = false; storedVal = undefined; }
+      const storedEmptyColorSlider = storedHas && storedVal === '' && (prop.type === 'color' || prop.type === 'slider');
+      if (!storedHas || storedVal === undefined || (storedVal as unknown) === null || storedEmptyColorSlider) {
         // Explicit default first; otherwise the implicit default the control
         // itself displays (bool unchecked, slider at its min, text/file/
         // combo empty) — conditions must judge that displayed value, not a
@@ -1957,9 +1985,17 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
         // real substitute: it must fall through to the implicit defaults
         // below (bool false / slider min / text '') instead of bypassing them.
         // An explicit `"value": ""` is likewise NO default for color/slider:
-        // the controls display their white/min fallback for an empty value,
-        // so conditions must judge that displayed default, not ''.
-        if (prop.value !== undefined && (prop.value as unknown) !== null
+        // the controls display their white / clamped-0 fallback for an
+        // empty value, so conditions must judge that displayed default,
+        // not '' (and for slider not the min substitution either).
+        if (storedEmptyColorSlider) {
+          // Stored '' wins over the definition (currentVal `??` keeps ''),
+          // exactly as the controls display it: color judges the white
+          // fallback '1 1 1', slider judges Number('') === 0 clamped.
+          if (prop.type === 'color') substitute = '1 1 1';
+          else substitute = sliderClampedZero(prop.min, prop.max);
+          hasSubstitute = true;
+        } else if (prop.value !== undefined && (prop.value as unknown) !== null
           && !(prop.value === '' && (prop.type === 'color' || prop.type === 'slider'))) {
           substitute = prop.value;
           hasSubstitute = true;
@@ -1967,8 +2003,16 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
           substitute = false;
           hasSubstitute = true;
         } else if (prop.type === 'slider') {
-          const min = Number(prop.min);
-          substitute = Number.isFinite(min) ? min : 0;
+          // Definition '' (reaching here via the exclusion above) displays
+          // clamped Number('') === 0 in the control — replace the min
+          // substitution with that displayed value for the '' case only;
+          // a genuinely absent default still displays at min.
+          if (prop.value === '') {
+            substitute = sliderClampedZero(prop.min, prop.max);
+          } else {
+            const min = Number(prop.min);
+            substitute = Number.isFinite(min) ? min : 0;
+          }
           hasSubstitute = true;
         } else if (prop.type === 'text' || prop.type === 'textinput' || prop.type === 'file'
           || prop.type === 'scenetexture' || prop.type === 'directory' || prop.type === 'combo'

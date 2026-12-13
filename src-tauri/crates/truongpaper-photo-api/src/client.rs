@@ -1517,7 +1517,10 @@ mod tests {
             parse_http_date_epoch_secs("Thu, 01 Jan 1970 00:00:00 GMT"),
             Some(0)
         );
-        assert!(parse_http_date_epoch_secs("Wed, 21 Oct 2026 07:28:00 GMT").is_some_and(|s| s > 0));
+        assert_eq!(
+            parse_http_date_epoch_secs("Wed, 21 Oct 2026 07:28:00 GMT"),
+            Some(1792567680)
+        );
         assert_eq!(
             parse_retry_after("Wed, 21 Oct 2026 07:28:00 GMT"),
             Some(Duration::from_secs(0)),

@@ -44,10 +44,14 @@ pub struct PauseState {
 }
 
 pub fn load_pause(conn: &Connection) -> PauseState {
-    get_setting::<PauseState>(conn, SETTING_USER_PAUSE)
-        .ok()
-        .flatten()
-        .unwrap_or_default()
+    load_pause_result(conn).unwrap_or_default()
+}
+
+/// [`load_pause`] with the read error propagated: the monitor-id migration
+/// paths must not mistake a failed read for an empty (nothing-to-move)
+/// setting (see [`monitor_id_migration_pending`]).
+fn load_pause_result(conn: &Connection) -> CoreResult<PauseState> {
+    Ok(get_setting::<PauseState>(conn, SETTING_USER_PAUSE)?.unwrap_or_default())
 }
 
 /// Records a user pause change (`monitor_id = None` = all displays).
@@ -69,10 +73,13 @@ pub fn persist_pause(conn: &Connection, monitor_id: Option<&str>, paused: bool) 
 }
 
 pub fn load_monitor_volumes(conn: &Connection) -> BTreeMap<String, f32> {
-    get_setting::<BTreeMap<String, f32>>(conn, SETTING_MONITOR_VOLUMES)
-        .ok()
-        .flatten()
-        .unwrap_or_default()
+    load_monitor_volumes_result(conn).unwrap_or_default()
+}
+
+/// [`load_monitor_volumes`] with the read error propagated (see
+/// [`load_pause_result`]).
+fn load_monitor_volumes_result(conn: &Connection) -> CoreResult<BTreeMap<String, f32>> {
+    Ok(get_setting::<BTreeMap<String, f32>>(conn, SETTING_MONITOR_VOLUMES)?.unwrap_or_default())
 }
 
 pub fn persist_monitor_volume(
@@ -106,8 +113,11 @@ pub fn validate_volume(volume: f32) -> Result<f32, String> {
 /// from GDI names (`\\.\DISPLAY5`) to stable monitor ids.
 pub fn migrate_monitor_ids(conn: &Connection, renames: &[(String, String)]) -> CoreResult<usize> {
     let mut moved = 0;
-    let mut pause = load_pause(conn);
-    let mut volumes = load_monitor_volumes(conn);
+    // Result loaders: a failed read must surface as an error (the caller
+    // then leaves the migrated flag unset and retries next launch) instead
+    // of an empty default that silently skips the move and reports success.
+    let mut pause = load_pause_result(conn)?;
+    let mut volumes = load_monitor_volumes_result(conn)?;
     let mut selected = get_setting::<String>(conn, SETTING_SELECTED_MONITOR_ID)?;
     let (mut pause_changed, mut volumes_changed, mut selected_changed) = (false, false, false);
     for (old, new) in renames.iter().filter(|(old, new)| old != new) {
@@ -154,33 +164,45 @@ pub fn migrate_monitor_ids(conn: &Connection, renames: &[(String, String)]) -> C
 /// `false` after a completed move, so a retry whose only leftover is the unsaved
 /// `monitor_ids_migrated` flag skips the move entirely instead of re-running it
 /// against whatever display now holds a legacy GDI name.
+///
+/// Fail-closed: any read error (pause, volumes, selection, or a row query)
+/// reports `true` — `false` is returned only on definitive reads showing
+/// nothing to move, so the startup caller can persist the migrated flag on
+/// a `false` (and on a successful [`migrate_monitor_ids`]) without ever
+/// enshrining an unread legacy row as migrated.
 pub fn monitor_id_migration_pending(conn: &Connection, renames: &[(String, String)]) -> bool {
-    let pause = load_pause(conn);
-    let volumes = load_monitor_volumes(conn);
-    let selected = get_setting::<String>(conn, SETTING_SELECTED_MONITOR_ID)
-        .ok()
-        .flatten();
-    renames
-        .iter()
-        .filter(|(old, new)| old != new)
-        .any(|(old, new)| {
-            selected.as_deref() == Some(old.as_str())
-                || pause.monitors.contains_key(old)
-                || volumes.contains_key(old)
-                || ["monitor_assignments", "playlist_positions"]
-                    .iter()
-                    .any(|table| {
-                        conn.query_row(
-                            &format!(
-                                "SELECT EXISTS(SELECT 1 FROM {table} WHERE monitor_id = ?1 \
-                                 AND NOT EXISTS (SELECT 1 FROM {table} WHERE monitor_id = ?2))"
-                            ),
-                            rusqlite::params![old, new],
-                            |row| row.get::<_, bool>(0),
-                        )
-                        .unwrap_or(false)
-                    })
-        })
+    monitor_id_migration_pending_result(conn, renames).unwrap_or(true)
+}
+
+fn monitor_id_migration_pending_result(
+    conn: &Connection,
+    renames: &[(String, String)],
+) -> CoreResult<bool> {
+    let pause = load_pause_result(conn)?;
+    let volumes = load_monitor_volumes_result(conn)?;
+    let selected = get_setting::<String>(conn, SETTING_SELECTED_MONITOR_ID)?;
+    for (old, new) in renames.iter().filter(|(old, new)| old != new) {
+        if selected.as_deref() == Some(old.as_str())
+            || pause.monitors.contains_key(old)
+            || volumes.contains_key(old)
+        {
+            return Ok(true);
+        }
+        for table in ["monitor_assignments", "playlist_positions"] {
+            let pending = conn.query_row(
+                &format!(
+                    "SELECT EXISTS(SELECT 1 FROM {table} WHERE monitor_id = ?1 \
+                     AND NOT EXISTS (SELECT 1 FROM {table} WHERE monitor_id = ?2))"
+                ),
+                rusqlite::params![old, new],
+                |row| row.get::<_, bool>(0),
+            )?;
+            if pending {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// `(GDI name, stable id)` for every connected Windows display whose id changed.
@@ -1871,6 +1893,22 @@ mod tests {
             get_setting::<String>(&conn, SETTING_SELECTED_MONITOR_ID).unwrap(),
             Some(new.clone())
         );
+    }
+
+    #[test]
+    fn migration_pending_is_fail_closed_on_read_errors() {
+        let renames = vec![(r"\\.\DISPLAY5".to_string(), "DISPLAY#STABLE".to_string())];
+        // Settings unreadable: pending reports true (never a definitive
+        // nothing-to-move the caller could enshrine as migrated), and the
+        // move itself errors instead of reporting a successful no-op.
+        let conn = test_db();
+        conn.execute("DROP TABLE settings", []).unwrap();
+        assert!(monitor_id_migration_pending(&conn, &renames));
+        assert!(migrate_monitor_ids(&conn, &renames).is_err());
+        // Row tables unreadable (settings fine): also fail-closed.
+        let conn = test_db();
+        conn.execute("DROP TABLE monitor_assignments", []).unwrap();
+        assert!(monitor_id_migration_pending(&conn, &renames));
     }
 
     #[test]

@@ -353,6 +353,13 @@ describe('Main studio window', () => {
       await restoreEachInOwnTry([
         async () => { await useAppStore.getState().updateSettings({ defaultFitMode: fitBefore }); },
       ]);
+      // Round-43 #92: VERIFY the drawer photo-fit restore landed
+      // backend-side (twin of the rotation verify above) — a swallowed
+      // restore failure would leak the picked fit into later tests.
+      await vi.waitFor(async () => {
+        const saved = await invoke<{ defaultFitMode: string }>('settings_get');
+        expect(saved.defaultFitMode).toBe(fitBefore);
+      });
     }
   });
 

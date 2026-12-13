@@ -124,6 +124,39 @@ fn macos_flip_tray_y(origin_y: f64, height: f64, main_height: f64) -> f64 {
     main_height - origin_y - height
 }
 
+/// Converts a macOS CG-space rect (tao's monitor `position`/`size`: bottom-left
+/// origin, y up) into top-left space (y down from the primary display's top),
+/// flipping Y by the primary display's height. `primary_height` must be in
+/// the same units as the rect (physical pixels at the rect's own scale).
+/// Pure; unit tested.
+fn macos_cg_rect_to_top_left(rect: IRect, primary_height: f64) -> IRect {
+    IRect::new(
+        rect.x,
+        macos_flip_tray_y(rect.y, rect.h, primary_height),
+        rect.w,
+        rect.h,
+    )
+}
+
+/// Converts a macOS CG-space *work-area* rect to top-left space, accounting
+/// for the wry top inset: tauri-runtime-wry reports the work area's CG
+/// `position.y` as the monitor's CG y plus the top inset (the screen-frame
+/// top minus the visible-frame top — the menu-bar height), not as the true
+/// visible frame's CG bottom. A plain flip by the primary height would
+/// therefore place the work top at the monitor's top-left top minus the
+/// bottom inset instead of below the menu bar, so the inset
+/// (`work.y - monitor_cg.y`, both as reported) is added back after the
+/// flip. Pure; unit tested.
+fn macos_cg_work_rect_to_top_left(work: IRect, monitor_cg: IRect, primary_height: f64) -> IRect {
+    let top_inset = work.y - monitor_cg.y;
+    IRect::new(
+        work.x,
+        macos_flip_tray_y(work.y, work.h, primary_height) + top_inset,
+        work.w,
+        work.h,
+    )
+}
+
 /// The tray rect as raw numbers (physical or logical, whichever the platform reported).
 /// Both halves of a click come from the same backend, so unit consistency within a pair is
 /// all the pairing check needs.
@@ -779,10 +812,13 @@ fn popover_placement(
     // the flip the picks compare a top-left Y against bottom-left rects
     // (wrong display for any vertically-stacked icon; the collected-monitor
     // fallback picks with the flipped center too). `place_popover` below
-    // deliberately receives the ORIGINAL top-left rect: its result feeds
-    // the Logical positioning in `apply_popover_placement`, which tao
+    // deliberately receives the ORIGINAL top-left *icon* rect: its result
+    // feeds the Logical positioning in `apply_popover_placement`, which tao
     // converts from top-left logical space, so placing from the flipped
     // rect put the popover at the mirrored Y instead of below the icon.
+    // The monitor/work rects it receives are converted the other way
+    // (CG -> top-left, see the call site): `place_popover` must compare
+    // rects in one space, and the picks above stay in CG.
     // The flip constant mirrors
     // tray-icon's: the main display's height in its pre-scale units (tao's
     // `size()` there is the display's pixel height times its scale, so
@@ -795,25 +831,26 @@ fn popover_placement(
     #[cfg(target_os = "macos")]
     #[allow(unused_mut)] // flipped below only when a main height is known
     let mut pick_y = icon_y;
+    // Primary height in pre-scale units, reused by the CG -> top-left
+    // monitor/work conversion at the `place_popover` call below (0 = unknown).
     #[cfg(target_os = "macos")]
-    {
-        let main_height = app
-            .primary_monitor()
-            .ok()
-            .flatten()
-            .map(|m| {
-                let primary_scale = if m.scale_factor() > 0.0 {
-                    m.scale_factor()
-                } else {
-                    1.0
-                };
-                m.size().height as f64 / primary_scale
-            })
-            .unwrap_or(0.0);
-        if main_height > 0.0 {
-            let tray_scale = icon_scale.unwrap_or(fallback_scale);
-            pick_y = macos_flip_tray_y(icon_y, icon_h, main_height * tray_scale);
-        }
+    let main_height_points = app
+        .primary_monitor()
+        .ok()
+        .flatten()
+        .map(|m| {
+            let primary_scale = if m.scale_factor() > 0.0 {
+                m.scale_factor()
+            } else {
+                1.0
+            };
+            m.size().height as f64 / primary_scale
+        })
+        .unwrap_or(0.0);
+    #[cfg(target_os = "macos")]
+    if main_height_points > 0.0 {
+        let tray_scale = icon_scale.unwrap_or(fallback_scale);
+        pick_y = macos_flip_tray_y(icon_y, icon_h, main_height_points * tray_scale);
     }
     #[cfg(not(target_os = "macos"))]
     let pick_y = icon_y;
@@ -875,16 +912,39 @@ fn popover_placement(
         Some(m) => {
             let (mp, ms) = (m.position(), m.size());
             let wa = m.work_area();
+            let monitor_cg =
+                IRect::new(mp.x as f64, mp.y as f64, ms.width as f64, ms.height as f64);
+            let work_cg = IRect::new(
+                wa.position.x as f64,
+                wa.position.y as f64,
+                wa.size.width as f64,
+                wa.size.height as f64,
+            );
+            // macOS: tao's monitor/work rects are CG-space (bottom-left, y
+            // up) while the icon rect and `place_popover`'s result are
+            // top-left, so convert monitor/work to top-left (flip Y by the
+            // primary height in this display's physical units, accounting
+            // the wry top inset on the work rect) before placing. The
+            // monitor/center picks above stay in CG. An unknown primary
+            // height leaves the rects unconverted (previous behavior)
+            // rather than flipping by zero.
+            #[cfg(target_os = "macos")]
+            let (monitor_rect, work_rect) = if main_height_points > 0.0 {
+                let primary_height = main_height_points * scale;
+                (
+                    macos_cg_rect_to_top_left(monitor_cg, primary_height),
+                    macos_cg_work_rect_to_top_left(work_cg, monitor_cg, primary_height),
+                )
+            } else {
+                (monitor_cg, work_cg)
+            };
+            #[cfg(not(target_os = "macos"))]
+            let (monitor_rect, work_rect) = (monitor_cg, work_cg);
             place_popover(
                 IRect::new(icon_x, icon_y, icon_w, icon_h),
                 (popover_size.width as f64, popover_size.height as f64),
-                IRect::new(mp.x as f64, mp.y as f64, ms.width as f64, ms.height as f64),
-                IRect::new(
-                    wa.position.x as f64,
-                    wa.position.y as f64,
-                    wa.size.width as f64,
-                    wa.size.height as f64,
-                ),
+                monitor_rect,
+                work_rect,
                 6.0 * scale,
             )
         }
@@ -1179,14 +1239,25 @@ mod placement_tests {
     }
 
     #[test]
-    fn macos_menu_bar_icon_opens_below_it_from_the_original_top_left_rect() {
-        // Placement receives the ORIGINAL top-left tray rect (the CG-flipped
-        // rect is only for monitor/center picks in `popover_placement`): a
-        // menu-bar icon at y=0 opens at the work-area top (below the menu
-        // bar) plus the margin — never at a Y derived from the flipped rect.
-        let work = IRect::new(0.0, 48.0, 2560.0, 1392.0);
+    fn macos_menu_bar_icon_opens_below_it_from_converted_cg_rects() {
+        // CG-space rects as tao/tauri report them on a 2560x1440 primary
+        // (bottom-left origin, y up): the monitor at CG (0, 0), and the
+        // wry work area at CG y = monitor y + top inset (48 menu bar),
+        // height 1440 - 48. `popover_placement` converts these to top-left
+        // (flip by the primary height, wry top inset accounted) before
+        // `place_popover`; the icon rect stays the ORIGINAL top-left tray
+        // rect (the CG-flipped rect is only for monitor/center picks). A
+        // menu-bar icon at top-left y=0 then opens at the work-area top
+        // (below the menu bar) plus the margin — never at a Y derived from
+        // unconverted CG rects.
+        let monitor_cg = IRect::new(0.0, 0.0, 2560.0, 1440.0);
+        let work_cg = IRect::new(0.0, 48.0, 2560.0, 1392.0);
+        let monitor = macos_cg_rect_to_top_left(monitor_cg, 1440.0);
+        let work = macos_cg_work_rect_to_top_left(work_cg, monitor_cg, 1440.0);
+        assert_eq!(monitor, IRect::new(0.0, 0.0, 2560.0, 1440.0));
+        assert_eq!(work, IRect::new(0.0, 48.0, 2560.0, 1392.0));
         let icon = IRect::new(2300.0, 0.0, 24.0, 24.0);
-        assert_eq!(place_popover(icon, SIZE, MON, work, 6.0).1, 48 + 6);
+        assert_eq!(place_popover(icon, SIZE, monitor, work, 6.0).1, 48 + 6);
     }
 
     #[test]

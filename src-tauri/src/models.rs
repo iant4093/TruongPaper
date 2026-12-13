@@ -291,7 +291,18 @@ fn null_overflowing_number_literals(raw: &str) -> String {
 /// field cannot sink its siblings. Returns `None` only when nothing
 /// salvageable remains; callers warn on the salvage path instead of
 /// silently treating the blob as empty.
+/// Strips a leading UTF-8 BOM (`U+FEFF`): serde_json rejects a BOM before
+/// any token, so a BOM-prefixed stored blob failed every strict parse and
+/// fell into salvage with the BOM still attached (salvage candidates
+/// generated from it failed the same way). Stripping it at entry — before
+/// trim/parse and before any salvage candidate is generated from the
+/// text — keeps the blob on the strict path it would otherwise take.
+fn strip_bom(raw: &str) -> &str {
+    raw.strip_prefix('\u{FEFF}').unwrap_or(raw)
+}
+
 pub(crate) fn tolerant_json_value(raw: &str) -> Option<Value> {
+    let raw = strip_bom(raw);
     if let Ok(value) = serde_json::from_str::<Value>(raw) {
         return Some(value);
     }
@@ -339,6 +350,9 @@ impl UniversalAdjustments {
     /// Parses a stored `adjustments_json` blob. Missing fields take defaults; a missing
     /// `fitMode` takes `default_fit` (from `AppSettings::default_fit_mode`).
     pub fn from_stored_json(raw: &str, default_fit: IpcFitMode) -> Self {
+        // A leading BOM would fail the strict parse below (and every
+        // salvage candidate generated from the un-stripped text).
+        let raw = strip_bom(raw);
         // Neutralize overflowing numeric literals first (see
         // `null_overflowing_number_literals`): a single `1e999` would
         // otherwise fail the whole `Value` parse here and reset every
@@ -453,7 +467,7 @@ pub enum WallpaperSource {
 impl WallpaperSource {
     /// Parses `monitor_assignments.source_json`; anything unreadable means `photo_api`.
     pub fn from_stored_json(raw: &str) -> Self {
-        serde_json::from_str(raw).unwrap_or_default()
+        serde_json::from_str(strip_bom(raw)).unwrap_or_default()
     }
 }
 
@@ -823,6 +837,35 @@ mod tests {
         let b = UniversalAdjustments::from_stored_json(&raw2, IpcFitMode::Fill);
         assert_eq!(b.brightness, 0.25);
         assert_eq!(b.zoom, 1.0, "the deep field takes its default");
+    }
+
+    #[test]
+    fn stored_json_strips_leading_bom() {
+        let bom = "\u{FEFF}";
+        let a = UniversalAdjustments::from_stored_json(
+            &format!("{bom}{{\"contrast\":1.5,\"fitMode\":\"stretch\"}}"),
+            IpcFitMode::Fill,
+        );
+        assert_eq!(a.contrast, 1.5, "BOM-prefixed adjustments parse strictly");
+        assert_eq!(a.fit_mode, IpcFitMode::Stretch);
+        assert_eq!(
+            tolerant_json_value(&format!("{bom}[1,2]")),
+            Some(serde_json::json!([1, 2]))
+        );
+        assert_eq!(
+            WallpaperSource::from_stored_json(&format!(
+                "{bom}{{\"kind\":\"workshop\",\"wallpaperId\":\"w1\"}}"
+            )),
+            WallpaperSource::Workshop {
+                wallpaper_id: "w1".into()
+            }
+        );
+        // A BOM alone (or ahead of garbage) still falls back, never panics.
+        assert_eq!(tolerant_json_value(bom), None);
+        assert_eq!(
+            WallpaperSource::from_stored_json(&format!("{bom}garbage")),
+            WallpaperSource::default()
+        );
     }
 
     #[test]

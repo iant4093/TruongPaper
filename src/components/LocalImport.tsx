@@ -17,7 +17,15 @@ const busyListeners = new Set<() => void>();
 const setSharedBusy = (value: boolean) => {
   if (sharedBusy === value) return;
   sharedBusy = value;
-  busyListeners.forEach((listener) => listener());
+  // Per-listener guarded notify: one throwing subscriber (a render-phase
+  // listener in another instance) must never escape the busy flip —
+  // neither starving the remaining listeners nor stranding the shared
+  // busy mark / skipping the refocus in pick()'s finally. Snapshot the
+  // set so subscribe/unsubscribe during a notification cannot corrupt
+  // the walk.
+  for (const listener of [...busyListeners]) {
+    try { listener(); } catch { /* one bad listener must not block the rest */ }
+  }
 };
 const subscribeBusy = (listener: () => void) => {
   busyListeners.add(listener);
@@ -215,15 +223,39 @@ export const LocalImport: React.FC<{
       try {
         if (importFlightGenRef.current !== flightGen) return;
         if (importAwayRef.current) return;
-        if (document.activeElement === document.body || (hadTriggerFocusAtStart && document.activeElement === document.body)) {
-          triggerRef.current?.focus();
+        // Guarded reads + focus: a throwing activeElement/body getter or
+        // a throwing trigger focus() must be swallowed here (a rAF
+        // callback throw escapes as an uncaught error) — the finally
+        // still settles the flight flag below on every path.
+        let activeEl: Element | null | undefined;
+        let bodyEl: Element | null | undefined;
+        try {
+          activeEl = document.activeElement;
+          bodyEl = document.body;
+        } catch { return; }
+        if (activeEl === bodyEl || (hadTriggerFocusAtStart && activeEl === bodyEl)) {
+          try { triggerRef.current?.focus(); } catch { /* focus guarded */ }
         }
-      } finally { settleFlight(); }
+      } catch { /* settle refocus is best-effort */ } finally { settleFlight(); }
     };
-    if (importAwayRef.current) { settleFlight(); return; }
-    if (document.activeElement !== document.body && !hadTriggerFocusAtStart) { settleFlight(); return; }
-    if (typeof requestAnimationFrame === 'function') requestAnimationFrame(focus);
-    else window.setTimeout(focus, 0);
+    try {
+      if (importAwayRef.current) { settleFlight(); return; }
+      let activeNow: Element | null | undefined;
+      let bodyNow: Element | null | undefined;
+      try {
+        activeNow = document.activeElement;
+        bodyNow = document.body;
+      } catch { settleFlight(); return; }
+      if (activeNow !== bodyNow && !hadTriggerFocusAtStart) { settleFlight(); return; }
+    } catch { settleFlight(); return; }
+    // Guarded scheduling: a throwing requestAnimationFrame/setTimeout
+    // (foreign stub) falls back to running the guarded settle focus
+    // synchronously instead of escaping pick()'s finally with the
+    // flight flag never settled.
+    try {
+      if (typeof requestAnimationFrame === 'function') requestAnimationFrame(focus);
+      else window.setTimeout(focus, 0);
+    } catch { focus(); }
   };
 
   useEffect(() => {
@@ -234,14 +266,21 @@ export const LocalImport: React.FC<{
         event.preventDefault();
         event.stopPropagation();
         event.stopImmediatePropagation();
+        // Arm the held guard BEFORE the repeat return: a repeat seen
+        // first by THIS handler (the menu opened mid-hold, so the initial
+        // press predates both handlers) must still arm the mount-level
+        // guard — otherwise the repeats stop here but nothing keeps
+        // swallowing them once this menu handler is gone, and the drawer
+        // beneath eats the held Escape.
+        armSuppressEscapeGuard();
         // Auto-repeat of the held Escape that is closing this menu: swallow
         // it (and keep swallowing via the mount-level guard until keyup)
         // instead of letting repeats reach the drawer beneath.
         if (event.repeat) return;
-        // Arm the guard (failsafe refreshed by every repeat the mount-level
-        // handler swallows, so a long hold stays suppressed; a missed keyup
-        // still bounds it, and the next FRESH Escape disarms upstream).
-        armSuppressEscapeGuard();
+        // (Guard armed above; its failsafe is refreshed by every repeat
+        // the mount-level handler swallows, so a long hold stays
+        // suppressed; a missed keyup still bounds it, and the next FRESH
+        // Escape disarms upstream.)
         setChoosing(false);
         triggerRef.current?.focus();
       }
@@ -489,9 +528,13 @@ export const LocalImport: React.FC<{
     // other LocalImport instance must stay inert too, instead of opening a
     // second dialog over it. The finally below clears it on every path
     // (dialog error, cancel, import success/failure) and refocuses.
-    setSharedBusy(true);
-    let hadTriggerFocusAtStart = document.activeElement === triggerRef.current;
+    // Both the busy flip AND the focus capture sit INSIDE the try: a
+    // throwing notify/activeElement read before the try would strand the
+    // shared busy mark (already flipped) with no finally to clear it.
+    let hadTriggerFocusAtStart = false;
     try {
+      setSharedBusy(true);
+      try { hadTriggerFocusAtStart = document.activeElement === triggerRef.current; } catch { hadTriggerFocusAtStart = false; }
       let selected: string | string[] | null;
       try {
         selected = kind === 'folder'
@@ -504,7 +547,7 @@ export const LocalImport: React.FC<{
       }
       const path = Array.isArray(selected) ? selected[0] : selected;
       if (!path) { hadTriggerFocusAtStart = true; return; }
-      hadTriggerFocusAtStart = document.activeElement === triggerRef.current;
+      try { hadTriggerFocusAtStart = document.activeElement === triggerRef.current; } catch { /* keep the start capture */ }
       let importedItem: WallpaperItem | null = null;
       try {
         // The "Copying" status in its OWN try before the import: a throwing
@@ -526,8 +569,11 @@ export const LocalImport: React.FC<{
       // importInFlightRef is NOT cleared here: refocusTrigger clears it
       // after its rAF/setTimeout settle check, so an away move in the
       // settle window is still recorded (and cancels the refocus).
-      setSharedBusy(false);
-      refocusTrigger(hadTriggerFocusAtStart);
+      // Guarded notify + preserved refocus: a throwing busy notify must
+      // never skip the settle refocus (sharedBusy itself is already
+      // flipped before listeners run, and listeners are per-guarded).
+      try { setSharedBusy(false); } catch { /* notify guarded: refocus below still runs */ }
+      try { refocusTrigger(hadTriggerFocusAtStart); } catch { /* refocus guarded internally */ }
     }
   };
 

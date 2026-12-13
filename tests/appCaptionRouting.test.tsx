@@ -67,6 +67,28 @@ describe('App window-variant routing (per-platform module constants)', () => {
     expect(sidebarTitlebar.querySelectorAll('button')).toHaveLength(0);
   });
 
+  it('round-43 #96: navigator.platform getter THROWS at import — module evaluation degrades to neither-variant instead of aborting the import', async () => {
+    Object.defineProperty(navigator, 'platform', {
+      configurable: true,
+      get() { throw new Error('platform getter exploded (round-43)'); },
+    });
+    vi.resetModules();
+    let AppModule: typeof import('../src/App') | undefined;
+    await expect(import('../src/App')).resolves.toBeDefined();
+    AppModule = await import('../src/App');
+    const { App } = AppModule;
+    let view: ReturnType<typeof render>;
+    await act(async () => { view = render(<App />); });
+    expect(await screen.findByRole('combobox', { name: 'Active display' })).toBeTruthy();
+    const shell = view!.container.querySelector('.studio-shell')!;
+    expect(shell.classList.contains('windows-caption')).toBe(false);
+    expect(shell.classList.contains('native-titlebar')).toBe(false);
+    expect(view!.container.querySelector('.caption-buttons')).toBeNull();
+    // Degraded-to-'' platform behaves like the Linux leg: traffic lights.
+    const sidebarTitlebar = view!.container.querySelector('.sidebar-titlebar')!;
+    expect(sidebarTitlebar.querySelectorAll('button')).toHaveLength(3);
+  });
+
   it('Linux: no shell variant classes, traffic lights in the sidebar titlebar', async () => {
     const view = await renderAppForPlatform('Linux x86_64');
     const shell = view.container.querySelector('.studio-shell')!;

@@ -141,38 +141,99 @@ function capturedDrawnItemId(state: PlaybackState, snap: NextSnapshot): string |
 /** Everything the bar shows, derived to primitives so unrelated store updates do not re-render it. */
 function usePlaybackInfo() {
   return useAppStore(useShallow((s) => {
-    const monitor = s.monitors.find((m) => m.monitorId === s.selectedMonitorId) ?? s.monitors[0];
-    // Now-playing follows the DRAWN entry (span-routed when spanning), not
-    // only this display's own assignment: a spanned secondary draws the
-    // span source, and a routed photo may be keyed by its carrier.
-    const drawn = drawnPlaybackFor(s, monitor?.monitorId);
-    const drawnMonitor = drawn.monitor;
-    const { wallpaper, photo } = drawn;
-    const policy = monitor ? s.policyStateByMonitor[monitor.monitorId] : undefined;
-    const autoPaused = s.systemPowerReasons.length > 0 || (!!monitor && !!policy && policy !== 'playing');
-    return {
-      monitorId: monitor?.monitorId,
-      drawnMonitorId: drawnMonitor?.monitorId,
-      monitorName: monitor?.name,
-      paused: monitor?.userPaused ?? false,
-      autoPaused,
-      kind: drawnMonitor?.activeSource.kind,
-      activeWallpaperId: drawnMonitor?.activeWallpaperId ?? null,
-      // Item identity (not title/preview metadata): what "next" actually
-      // changes. The drawn entry's activeWallpaperId is the identity the
-      // backend reports — a library lookup miss must not fall through to a
-      // photo id (or null) and misdetect the change. When no entry is
-      // drawn from the span (independent/pinned), drawnMonitor IS this
-      // display, so its own identity is used exactly as before.
-      itemId: drawnMonitor?.activeWallpaperId ?? photo?.id ?? null,
-      canRotate: drawnMonitor?.activeSource.kind === 'photo_api' || drawnMonitor?.activeSource.kind === 'playlist',
-      playlistName: drawnMonitor?.activeSource.kind === 'playlist'
-        ? s.playlists.find((p) => drawnMonitor.activeSource.kind === 'playlist' && p.playlistId === drawnMonitor.activeSource.playlistId)?.name
-        : undefined,
-      title: drawnMonitor?.activeSource.kind === 'none' ? 'No wallpaper'
-        : wallpaper?.title ?? (photo ? photoAlbumTitle(photo, s.photoStatus?.albumTitles) : 'No wallpaper selected'),
-      preview: wallpaperPreviewSrc(wallpaper) ?? photoPreviewSrc(photo),
-    };
+    try {
+      const monitor = s.monitors.find((m) => m.monitorId === s.selectedMonitorId) ?? s.monitors[0];
+      // Now-playing follows the DRAWN entry (span-routed when spanning), not
+      // only this display's own assignment: a spanned secondary draws the
+      // span source, and a routed photo may be keyed by its carrier.
+      const drawn = drawnPlaybackFor(s, monitor?.monitorId);
+      const drawnMonitor = drawn.monitor;
+      const { wallpaper, photo } = drawn;
+      const policy = monitor ? s.policyStateByMonitor[monitor.monitorId] : undefined;
+      const autoPaused = s.systemPowerReasons.length > 0 || (!!monitor && !!policy && policy !== 'playing');
+      return {
+        monitorId: monitor?.monitorId,
+        drawnMonitorId: drawnMonitor?.monitorId,
+        monitorName: monitor?.name,
+        paused: monitor?.userPaused ?? false,
+        autoPaused,
+        kind: drawnMonitor?.activeSource.kind,
+        activeWallpaperId: drawnMonitor?.activeWallpaperId ?? null,
+        // Item identity (not title/preview metadata): what "next" actually
+        // changes. The drawn entry's activeWallpaperId is the identity the
+        // backend reports — a library lookup miss must not fall through to a
+        // photo id (or null) and misdetect the change. When no entry is
+        // drawn from the span (independent/pinned), drawnMonitor IS this
+        // display, so its own identity is used exactly as before.
+        itemId: drawnMonitor?.activeWallpaperId ?? photo?.id ?? null,
+        canRotate: drawnMonitor?.activeSource.kind === 'photo_api' || drawnMonitor?.activeSource.kind === 'playlist',
+        playlistName: drawnMonitor?.activeSource.kind === 'playlist'
+          ? s.playlists.find((p) => drawnMonitor.activeSource.kind === 'playlist' && p.playlistId === drawnMonitor.activeSource.playlistId)?.name
+          : undefined,
+        title: drawnMonitor?.activeSource.kind === 'none' ? 'No wallpaper'
+          : wallpaper?.title ?? (photo ? photoAlbumTitle(photo, s.photoStatus?.albumTitles) : 'No wallpaper selected'),
+        preview: wallpaperPreviewSrc(wallpaper) ?? photoPreviewSrc(photo),
+      };
+    } catch {
+      // Whole-selector guard: drawn resolution (span evidence, routed
+      // photo), systemPowerReasons, policy, or the playlist lookup can
+      // throw on a foreign/throwing store shape — a selector throw would
+      // take the whole bar down. Fall back to the CARRIER (selected/first
+      // monitor's own entry) info, every read individually guarded so the
+      // fallback itself cannot throw.
+      let monitor: PlaybackState['monitors'][number] | undefined;
+      try {
+        monitor = Array.isArray(s.monitors)
+          ? s.monitors.find((m) => m?.monitorId === s.selectedMonitorId) ?? s.monitors[0]
+          : undefined;
+      } catch { monitor = undefined; }
+      let wallpaper: ReturnType<typeof currentWallpaperForMonitor>['wallpaper'];
+      let photo: ReturnType<typeof currentWallpaperForMonitor>['photo'] = null;
+      try {
+        const resolved = monitor ? currentWallpaperForMonitor(monitor, s.wallpapers, s.photoStatus) : null;
+        wallpaper = resolved?.wallpaper;
+        photo = resolved?.photo ?? null;
+      } catch { wallpaper = undefined; photo = null; }
+      let policy: string | undefined;
+      try { policy = monitor?.monitorId ? s.policyStateByMonitor?.[monitor.monitorId] : undefined; } catch { policy = undefined; }
+      let powerPaused = false;
+      try { powerPaused = Array.isArray(s.systemPowerReasons) && s.systemPowerReasons.length > 0; } catch { powerPaused = false; }
+      let kind: string | undefined;
+      let activeWallpaperId: string | null = null;
+      let playlistId: string | undefined;
+      try {
+        kind = monitor?.activeSource?.kind;
+        activeWallpaperId = monitor?.activeWallpaperId ?? null;
+        if (kind === 'playlist') playlistId = (monitor?.activeSource as { playlistId?: string } | undefined)?.playlistId;
+      } catch { kind = undefined; activeWallpaperId = null; playlistId = undefined; }
+      let playlistName: string | undefined;
+      try {
+        playlistName = kind === 'playlist'
+          ? (Array.isArray(s.playlists) ? s.playlists.find((p) => p?.playlistId === playlistId)?.name : undefined)
+          : undefined;
+      } catch { playlistName = undefined; }
+      let title = 'No wallpaper selected';
+      try {
+        title = kind === 'none' ? 'No wallpaper'
+          : wallpaper?.title ?? (photo ? photoAlbumTitle(photo, s.photoStatus?.albumTitles) : 'No wallpaper selected');
+      } catch { title = 'No wallpaper selected'; }
+      let preview: string | undefined;
+      try { preview = wallpaperPreviewSrc(wallpaper) ?? photoPreviewSrc(photo); } catch { preview = undefined; }
+      return {
+        monitorId: monitor?.monitorId,
+        drawnMonitorId: monitor?.monitorId,
+        monitorName: monitor?.name,
+        paused: monitor?.userPaused ?? false,
+        autoPaused: powerPaused || (!!monitor && !!policy && policy !== 'playing'),
+        kind,
+        activeWallpaperId,
+        itemId: activeWallpaperId ?? photo?.id ?? null,
+        canRotate: kind === 'photo_api' || kind === 'playlist',
+        playlistName,
+        title,
+        preview,
+      };
+    }
   }));
 }
 
@@ -209,7 +270,7 @@ const LoadErrorEntry: React.FC<{
   monitorName?: string;
   retrying: boolean;
   actionsDisabled: boolean;
-  onRetry: (monitorId: string) => void;
+  onRetry: (monitorId: string, claimKey?: string) => void;
 }> = ({ monitorId, failure, title, monitorName, retrying, actionsDisabled, onRetry }) => {
   const dismiss = useAppStore((s) => s.dismissWallpaperError);
   // Per-card gating by DRAWN monitor: a Next in flight for the entry this
@@ -226,13 +287,13 @@ const LoadErrorEntry: React.FC<{
     monitorName={monitorName}
     retrying={retrying}
     actionsDisabled={actionsDisabled || targetNextPending}
-    onRetry={() => onRetry(monitorId)} onDismiss={() => dismiss(monitorId)} />;
+    onRetry={() => onRetry(monitorId, drawnMonitorId ?? monitorId)} onDismiss={() => dismiss(monitorId)} />;
 };
 
 const LoadErrors: React.FC<{
   retryingIds: ReadonlySet<string>;
   actionsDisabled: boolean;
-  onRetry: (monitorId: string) => void;
+  onRetry: (monitorId: string, claimKey?: string) => void;
 }> = ({ retryingIds, actionsDisabled, onRetry }) => {
   const wallpaperErrors = useAppStore((s) => s.wallpaperErrors);
   const monitors = useAppStore((s) => s.monitors);
@@ -298,20 +359,37 @@ export const PlaybackBar: React.FC = () => {
   // Click-time drawn resolution for the same gate: a routing/claim change
   // between the last render and the click must still gate pause/remove on
   // the DRAWN source's pending Next, resolved live via drawnPlaybackFor.
+  // Resolution failure is fail-CLOSED (blocked): a throwing drawn lookup
+  // must not wave pause/remove/next past a possibly-pending Next.
   const drawnNextPendingAtClick = (): boolean => {
     if (sharedNextPending) return true;
     if (!info.monitorId) return false;
     try {
       const drawnId = drawnPlaybackFor(useAppStore.getState(), info.monitorId).monitor?.monitorId;
       return isPlaybackNextPending(drawnId ?? info.monitorId);
-    } catch { return sharedNextPending; }
+    } catch { return true; }
   };
-  const retryLoadError = (monitorId: string) => {
-    if (retryingIds.has(monitorId) || pending) return;
+  const retryLoadError = (monitorId: string, capturedClaimKey?: string) => {
+    // Local nextPending gate (mirrored in nextPendingRef): this bar's own
+    // Next in flight disables retries just like `pending` does — the
+    // shared-claim check below only covers a claim keyed by the drawn
+    // entry, and a routing flip could re-key it mid-flight.
+    if (retryingIds.has(monitorId) || pending || nextPendingRef.current) return;
     const stateNow = useAppStore.getState();
     // Retry pending is keyed by the DRAWN monitor for this error's
-    // display, resolved at click time — not the carrier monitor id.
-    const drawnMonitorIdForRetry = drawnPlaybackFor(stateNow, monitorId).monitor?.monitorId ?? monitorId;
+    // display — not the carrier monitor id. Prefer the claim key the
+    // error card captured for its rendered drawn entry (passed at click):
+    // re-resolving the drawn entry NOW could resolve to a different
+    // monitor after a routing flip and miss (or falsely hit) the pending
+    // claim this card's disabled state was based on. Only a call without
+    // a captured key resolves drawn here, at click time, guarded with a
+    // carrier fallback when that resolution throws.
+    let drawnMonitorIdForRetry = capturedClaimKey;
+    if (!drawnMonitorIdForRetry) {
+      try {
+        drawnMonitorIdForRetry = drawnPlaybackFor(stateNow, monitorId).monitor?.monitorId ?? monitorId;
+      } catch { drawnMonitorIdForRetry = monitorId; }
+    }
     if (isPlaybackNextPending(drawnMonitorIdForRetry)) return;
     const failure = stateNow.wallpaperErrors[monitorId];
     const monitor = stateNow.monitors.find((m) => m.monitorId === monitorId);
@@ -350,13 +428,18 @@ export const PlaybackBar: React.FC = () => {
       })
       .finally(() => setRetryingIds((set) => { const next = new Set(set); next.delete(monitorId); return next; }));
   };
-  const runOnce = (action: () => Promise<unknown>) => {
-    if (pending || nextPendingRef.current || drawnNextPendingAtClick() || retryingIds.size > 0) return;
+  const runOnce = (action: () => Promise<unknown>): Promise<unknown> | undefined => {
+    if (pending || nextPendingRef.current || drawnNextPendingAtClick() || retryingIds.size > 0) return undefined;
     setPending(true);
     // Deferred invocation: a synchronous throw from action() must still
     // reach the finally (Promise.resolve(action()) evaluated action()
     // first, escaping before any finally could clear pending).
-    void Promise.resolve().then(action).finally(() => setPending(false));
+    // RETURN the chain (instead of voiding it): callers route the action's
+    // promise through this chain into their toast handlers, so a
+    // synchronous throw from the action body (invoked inside `.then`)
+    // surfaces as a rejection those handlers toast on — voiding it left
+    // the throw an unhandled rejection with no toast at all.
+    return Promise.resolve().then(action).finally(() => setPending(false));
   };
   // "Next" stays pending until the display's item actually changes (the store's
   // wallpaper://changed handling updates the item identity), not merely until
@@ -525,10 +608,21 @@ export const PlaybackBar: React.FC = () => {
     // refreshLiveLanded, which compares the target entry's tuple) is the
     // verification evidence for that case instead.
     const stateAtRemoval = useAppStore.getState();
-    const ownEntryAtRemoval = stateAtRemoval.monitors.find((m) => m.monitorId === monitorId);
+    // Guarded preamble: a foreign/throwing monitors list or a throwing
+    // drawn resolution must not escape the click before runOnce attaches
+    // (stranding removal with no toast) — fall back to no own-entry tuple
+    // and "not a spanned secondary", and let the removal proceed under
+    // the kind/refresh verification in the handlers below.
+    let ownEntryAtRemoval: PlaybackState['monitors'][number] | undefined;
+    try {
+      ownEntryAtRemoval = stateAtRemoval.monitors.find((m) => m.monitorId === monitorId);
+    } catch { ownEntryAtRemoval = undefined; }
     const ownTupleAtRemoval = ownEntryAtRemoval ? safeJsonStringify(ownEntryAtRemoval) : null;
-    const drawnAtRemoval = drawnPlaybackFor(stateAtRemoval, monitorId);
-    const spannedSecondaryAtRemoval = !!drawnAtRemoval.monitor && drawnAtRemoval.monitor.monitorId !== monitorId;
+    let spannedSecondaryAtRemoval = false;
+    try {
+      const drawnAtRemoval = drawnPlaybackFor(stateAtRemoval, monitorId);
+      spannedSecondaryAtRemoval = !!drawnAtRemoval.monitor && drawnAtRemoval.monitor.monitorId !== monitorId;
+    } catch { spannedSecondaryAtRemoval = false; }
     const ownTupleChangedFromRemoval = (entry: typeof ownEntryAtRemoval): boolean => {
       if (!entry) return false;
       const tuple = safeJsonStringify(entry);
@@ -544,7 +638,11 @@ export const PlaybackBar: React.FC = () => {
     const changedNoneSeqAtRemoval = changedNoneSeqByMonitorRef.current.get(monitorId) ?? 0;
     const changedNoneDuringRemoval = (): boolean =>
       (changedNoneSeqByMonitorRef.current.get(monitorId) ?? 0) > changedNoneSeqAtRemoval;
-    runOnce(() => applyMonitorSource(monitorId, { kind: 'none' }).then(
+    // Route through runOnce's returned chain: a synchronous throw from
+    // applyMonitorSource (invoked inside runOnce's `.then`) now rejects
+    // that chain and lands in the error handler below (toast) instead of
+    // escaping as an unhandled rejection with the marks already bumped.
+    void runOnce(() => applyMonitorSource(monitorId, { kind: 'none' }))?.then(
       async () => {
         // Only claim the system wallpaper once this display has actually
         // landed on 'none': re-read live state (like the catch below) and
@@ -602,7 +700,7 @@ export const PlaybackBar: React.FC = () => {
         }
         toast.error(err, 'Could not remove the wallpaper');
       },
-    ));
+    );
   };
   const nextLabel = info.kind === 'playlist' ? 'Next in playlist' : 'Next photo';
   // Disabling the footer while pending drops the focused action's focus to
@@ -711,7 +809,7 @@ export const PlaybackBar: React.FC = () => {
   };
   return (
     <>
-      <LoadErrors retryingIds={retryingIds} actionsDisabled={pending} onRetry={retryLoadError} />
+      <LoadErrors retryingIds={retryingIds} actionsDisabled={pending || nextPending} onRetry={retryLoadError} />
       <footer ref={footerRef} className="playback-bar" onFocusCapture={captureAction} onClickCapture={captureAction}>
         <div className="now-playing-image"><Thumb src={info.preview} alt={info.title} height={36} /></div>
         <div className="now-playing-copy">
@@ -730,7 +828,7 @@ export const PlaybackBar: React.FC = () => {
         <button type="button" className="button playback-control" data-playback-action="pause" disabled={!info.monitorId || none || pending || nextPending || sharedNextPending || retryingIds.size > 0}
           aria-busy={busy}
           title={info.paused ? 'Resume playback on this display' : 'Pause playback on this display'}
-          onClick={() => { if (info.monitorId) runOnce(() => setPlaybackPaused(!info.paused, info.monitorId).catch((err) => toast.error(err, 'Could not change playback'))); }}>
+          onClick={() => { if (info.monitorId) void runOnce(() => setPlaybackPaused(!info.paused, info.monitorId))?.catch((err) => toast.error(err, 'Could not change playback')); }}>
           {info.paused ? <Play size={14} /> : <Pause size={14} />}{info.paused ? 'Resume' : 'Pause'}
         </button>
         <button type="button" className="button playback-control" data-playback-action="next" disabled={!info.canRotate || !info.monitorId || pending || nextPending || sharedNextPending || retryingIds.size > 0}

@@ -325,18 +325,25 @@ try {
  *  would never observe the transition and would strand the mark. */
 try {
   useAppStore.subscribe((state, prevState) => {
-    const prev = prevState.downloadsById;
-    const cur = state.downloadsById;
-    if (prev === cur) return;
-    for (const id of Object.keys(prev)) {
-      if (prev[id]?.state === 'downloading' && cur[id]?.state !== 'downloading') setCancellingEntry(id, false);
-    }
-    // A stale download error is invalidated once that workshop is
-    // downloading again (or completed): clear it where the remounted
-    // modal derives it, instead of letting it outrank fresher progress.
-    for (const id of Object.keys(cur)) {
-      if (cur[id]?.state === 'downloading' || cur[id]?.state === 'completed') setDownloadErrorEntry(id, null);
-    }
+    // Inner guard + null-map/entry guards (mirrors WallpaperCard's module
+    // subscriber twin): a null downloadsById map (current or previous) or
+    // a throwing foreign shape must never throw out of the subscription
+    // into the store's setState — `Object.keys(null)` / `cur[id]` on a
+    // null map read as "no entries" / "not downloading" instead.
+    try {
+      const prev = prevState?.downloadsById as Record<string, { state?: unknown } | undefined> | null | undefined;
+      const cur = state?.downloadsById as Record<string, { state?: unknown } | undefined> | null | undefined;
+      if (prev === cur) return;
+      for (const id of Object.keys(prev ?? {})) {
+        if (prev?.[id]?.state === 'downloading' && cur?.[id]?.state !== 'downloading') setCancellingEntry(id, false);
+      }
+      // A stale download error is invalidated once that workshop is
+      // downloading again (or completed): clear it where the remounted
+      // modal derives it, instead of letting it outrank fresher progress.
+      for (const id of Object.keys(cur ?? {})) {
+        if (cur?.[id]?.state === 'downloading' || cur?.[id]?.state === 'completed') setDownloadErrorEntry(id, null);
+      }
+    } catch { /* foreign store shape: per-instance clearing still applies below */ }
   });
 } catch { /* store subscribe unavailable: per-instance clearing still applies below */ }
 
@@ -704,7 +711,17 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
     // and clearing on ack would re-enable Cancel mid-cancel. The ack path
     // clears only when nothing was found to cancel; a rejection clears
     // because no cancel is in flight any more.
-    cancelDownload(cancellingFor)
+    // Guarded invocation: a synchronous throw (or a non-promise return)
+    // from cancelDownload must clear the Cancelling marks and toast via
+    // the rejection path below instead of escaping the click with the
+    // marks (local + shared) stranded on "Cancelling…" forever.
+    let cancelPromise: Promise<boolean>;
+    try {
+      cancelPromise = Promise.resolve(cancelDownload(cancellingFor));
+    } catch (err) {
+      cancelPromise = Promise.reject(err);
+    }
+    cancelPromise
       // The keyed Cancelling mark clears by workshop id on a not-found /
       // rejection settle even when this episode is no longer current
       // (close + reopen of the same item must not strand it); only the

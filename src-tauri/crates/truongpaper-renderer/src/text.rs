@@ -603,20 +603,23 @@ impl<'a> FontMetrics<'a> {
         let contents_hash = match contents_hash {
             Some(h) => h,
             None => {
-                let (h, fingerprint_bytes, computed) = font_contents_hash_memoized_with_work(data);
+                let (h, fingerprint_bytes, computed, key_work) =
+                    font_contents_hash_memoized_with_work(data);
                 // The one-time hashing for this face identity, charged
                 // to this instance's scan-work budget: on a global memo
                 // hit the directory/contents hash was NOT computed this
-                // call, so only the bounded fingerprint bytes the key
-                // read are charged; the whole-buffer charge (data.len()
+                // call, so only the bounded fingerprint bytes + the
+                // actual key-tables hash bytes the key computation read
+                // are charged; the whole-buffer charge (data.len()
                 // plus the directory-record scan) applies only when the
                 // directory was actually computed this call.
                 let charge = if computed {
                     (data.len() as u64)
                         .saturating_add(font_dir_records_bytes(data))
                         .saturating_add(fingerprint_bytes)
+                        .saturating_add(key_work)
                 } else {
-                    fingerprint_bytes
+                    fingerprint_bytes.saturating_add(key_work)
                 };
                 self.charge_scan(charge);
                 self.gvar_contents_hashes
@@ -909,24 +912,29 @@ fn font_contents_hash_memoized(data: &[u8]) -> u64 {
 /// [`font_contents_hash_memoized`] plus the fingerprint bytes the
 /// key computation read this call (the bounded `gvar` fingerprint —
 /// on a global memo hit those bytes are still read to form the key),
-/// for the per-instance `scan_work` charge.
-fn font_contents_hash_memoized_with_work(data: &[u8]) -> (u64, u64, bool) {
+/// for the per-instance `scan_work` charge. The fourth element is the
+/// actual key-tables hash work (bytes read by
+/// [`font_key_tables_hash_with_work`]) — also read on every key
+/// computation, memo hit or miss, so it is charged on hits too instead
+/// of passing free.
+fn font_contents_hash_memoized_with_work(data: &[u8]) -> (u64, u64, bool, u64) {
     let (gvar_hash, fingerprint_bytes) = font_gvar_bytes_hash(data);
+    let (key_tables_hash, key_work) = font_key_tables_hash_with_work(data);
     let key = (
         data.as_ptr() as usize,
         data.len(),
         font_dir_hash_memoized(data),
         gvar_hash,
-        font_key_tables_hash(data),
+        key_tables_hash,
     );
     if let Some(h) = FACE_CONTENTS_HASH_CACHE.with(|c| c.borrow().get(&key).copied()) {
-        return (h, fingerprint_bytes, false);
+        return (h, fingerprint_bytes, false, key_work);
     }
     let h = font_contents_hash(data);
     FACE_CONTENTS_HASH_CACHE.with(|c| {
         cache_insert_bounded(&mut c.borrow_mut(), key, h);
     });
-    (h, fingerprint_bytes, true)
+    (h, fingerprint_bytes, true, key_work)
 }
 
 // Memoised `gvar` bytes hash per face identity (pointer + length +
@@ -1122,14 +1130,31 @@ fn font_key_table_ranges(data: &[u8]) -> Rc<Vec<([u8; 4], usize, usize)>> {
 /// `fvar` axes, CFF/CFF2 charstrings) live throughout these tables,
 /// not only in a 4096-byte head.
 fn font_key_tables_hash(data: &[u8]) -> u64 {
+    font_key_tables_hash_with_work(data).0
+}
+
+/// [`font_key_tables_hash`] plus the table bytes actually read while
+/// hashing (the work a memo-key computation pays on every call, hit or
+/// miss — charged to the caller's scan-work budget by
+/// [`font_contents_hash_memoized_with_work`]). Identical ranges are
+/// deduped before hashing (sort + dedup, mirroring
+/// [`font_gvar_bytes_hash`]): collections sharing one table, or a
+/// repeated directory record, otherwise re-read the same bytes and
+/// starved the total budget from later distinct tables.
+fn font_key_tables_hash_with_work(data: &[u8]) -> (u64, u64) {
     const MAX_KEY_TABLE_HASH_BYTES: usize = 8 << 20;
     const FULL_HASH_TABLE_BYTES: usize = 1 << 18;
     const HEAD_SAMPLE_BYTES: usize = 4096;
     const BLOCK_SAMPLE_BYTES: usize = 1024;
     const STRIDE_BLOCKS: usize = 256;
+    let mut ranges: Vec<([u8; 4], usize, usize)> =
+        font_key_table_ranges(data).iter().copied().collect();
+    ranges.sort_unstable();
+    ranges.dedup();
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mut budget = MAX_KEY_TABLE_HASH_BYTES;
-    for (tag, off, len) in font_key_table_ranges(data).iter() {
+    let mut bytes_read: u64 = 0;
+    for (tag, off, len) in ranges.iter() {
         fnv1a_update(&mut h, tag);
         fnv1a_update(&mut h, &(*off as u64).to_le_bytes());
         fnv1a_update(&mut h, &(*len as u64).to_le_bytes());
@@ -1141,6 +1166,7 @@ fn font_key_tables_hash(data: &[u8]) -> u64 {
             let take = (*len).min(budget);
             fnv1a_update(&mut h, &table[..take]);
             budget -= take;
+            bytes_read += take as u64;
             continue;
         }
         // Stride-sampled coverage of the middle: head, evenly spaced
@@ -1149,6 +1175,7 @@ fn font_key_tables_hash(data: &[u8]) -> u64 {
         let head_len = HEAD_SAMPLE_BYTES.min(budget);
         fnv1a_update(&mut h, &table[..head_len]);
         budget -= head_len;
+        bytes_read += head_len as u64;
         let middle_end = (*len).saturating_sub(4096).max(head_len);
         if middle_end > head_len && budget > 0 {
             let span = middle_end - head_len;
@@ -1159,6 +1186,7 @@ fn font_key_tables_hash(data: &[u8]) -> u64 {
                 fnv1a_update(&mut h, &(at as u64).to_le_bytes());
                 fnv1a_update(&mut h, &table[at..at + take]);
                 budget -= take;
+                bytes_read += take as u64;
                 at += stride.max(take);
             }
         }
@@ -1167,9 +1195,10 @@ fn font_key_tables_hash(data: &[u8]) -> u64 {
             fnv1a_update(&mut h, &((*len - tail_len) as u64).to_le_bytes());
             fnv1a_update(&mut h, &table[*len - tail_len..]);
             budget -= tail_len;
+            bytes_read += tail_len as u64;
         }
     }
-    h
+    (h, bytes_read)
 }
 
 /// [`font_dir_hash`] memoised once per buffer identity (pointer +

@@ -32,7 +32,14 @@ function showBootError(error: unknown): void {
 
 async function boot() {
   // The browser-preview mock is dev-only; production builds do not carry it.
-  if (import.meta.env.DEV) (await import('./dev/mockTauri')).installBrowserPreviewMocksIfNeeded();
+  // Guarded: a preview-import/install rejection (or sync throw) must never
+  // abort boot when the real Tauri IPC is present — the app below mounts
+  // against it either way.
+  if (import.meta.env.DEV) {
+    try {
+      (await import('./dev/mockTauri')).installBrowserPreviewMocksIfNeeded();
+    } catch { /* preview unavailable: boot continues on the real IPC */ }
+  }
   const root = document.getElementById('root');
   if (!root) throw new Error('The app root element is missing.');
   ReactDOM.createRoot(root).render(

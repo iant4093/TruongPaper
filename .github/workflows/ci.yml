@@ -309,8 +309,17 @@ jobs:
             echo
             cat release-notes.txt
             echo
-            if [ "$(wc -l < release-notes.raw.txt)" -ge 60 ]; then
-              echo "_Release notes are capped at the most recent 60 commits; see the full changelog below._"
+            # Round-43 #100: disclose only on a STRICT overrun (>60 lines,
+            # not >=60 — exactly 60 may be the complete range, not a
+            # truncation), and word the pointer conditionally: the
+            # full-changelog compare link exists only on the previous-tag
+            # branch below.
+            if [ "$(wc -l < release-notes.raw.txt)" -gt 60 ]; then
+              if [ -n "$prev" ]; then
+                echo "_Release notes are capped at the most recent 60 commits; see the full changelog below._"
+              else
+                echo "_Release notes are capped at the most recent 60 commits._"
+              fi
               echo
             fi
             if [ -n "$prev" ]; then

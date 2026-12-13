@@ -56,19 +56,30 @@ fn split_directives(raw: &str) -> Vec<&str> {
             escaped = true;
             continue;
         }
+        // In-class tracking: a `[` opened while a `{` fields frame is
+        // on the stack (or already in a class) is a regex character
+        // class, marked `c` — a `{` inside it is class content, never
+        // a brace frame (it corrupted the stack: the class `]` then
+        // mismatched and the fields `}` popped the in-class brace).
+        let in_class = stack.last() == Some(&'c');
         match ch {
             '"' if quote_starts_field_value(prev_significant, stack.last() == Some(&'{')) => {
                 in_quote = true;
             }
             '[' => {
+                let frame = if in_class || stack.contains(&'{') {
+                    'c'
+                } else {
+                    '['
+                };
+                stack.push(frame);
+                prev_significant = Some(ch);
+            }
+            '{' if !in_class => {
                 stack.push(ch);
                 prev_significant = Some(ch);
             }
-            '{' => {
-                stack.push(ch);
-                prev_significant = Some(ch);
-            }
-            ']' if stack.last() == Some(&'[') => {
+            ']' if stack.last().is_some_and(|f| *f == '[' || *f == 'c') => {
                 stack.pop();
                 prev_significant = Some(ch);
             }
@@ -120,6 +131,10 @@ fn trim_punctuation_padding(directive: &str) -> String {
     enum Frame {
         Bracket,
         Brace,
+        /// A regex character class opened inside a field value: a `{`
+        /// here is class content, never a brace frame (its in-value
+        /// state would corrupt the field tracking above).
+        Class,
     }
     // Cap the normalization scan (see `normalize_directive`): a huge
     // directive is dropped by the caller instead of paying a linear
@@ -285,13 +300,23 @@ fn trim_punctuation_padding(directive: &str) -> String {
             continue;
         }
         match ch {
-            '[' => stack.push(Frame::Bracket),
+            '[' => {
+                let in_class = matches!(stack.last(), Some(Frame::Class));
+                let has_brace = stack.iter().any(|f| matches!(f, Frame::Brace));
+                stack.push(if in_class || has_brace {
+                    Frame::Class
+                } else {
+                    Frame::Bracket
+                });
+            }
             '{' => {
-                stack.push(Frame::Brace);
-                brace_in_values.push((false, stack.len()));
+                if !matches!(stack.last(), Some(Frame::Class)) {
+                    stack.push(Frame::Brace);
+                    brace_in_values.push((false, stack.len()));
+                }
             }
             ']' => {
-                if matches!(stack.last(), Some(Frame::Bracket)) {
+                if matches!(stack.last(), Some(Frame::Bracket | Frame::Class)) {
                     stack.pop();
                 }
             }
@@ -375,19 +400,25 @@ fn level_separator_index(directive: &str) -> Option<usize> {
             escaped = true;
             continue;
         }
+        let in_class = stack.last() == Some(&'c');
         match ch {
             '"' if quote_starts_field_value(prev_significant, stack.last() == Some(&'{')) => {
                 in_quote = true;
             }
             '[' => {
+                let frame = if in_class || stack.contains(&'{') {
+                    'c'
+                } else {
+                    '['
+                };
+                stack.push(frame);
+                prev_significant = Some(ch);
+            }
+            '{' if !in_class => {
                 stack.push(ch);
                 prev_significant = Some(ch);
             }
-            '{' => {
-                stack.push(ch);
-                prev_significant = Some(ch);
-            }
-            ']' if stack.last() == Some(&'[') => {
+            ']' if stack.last().is_some_and(|f| *f == '[' || *f == 'c') => {
                 stack.pop();
                 prev_significant = Some(ch);
             }
@@ -465,19 +496,25 @@ fn directive_has_unbalanced(segment: &str) -> bool {
             escaped = true;
             continue;
         }
+        let in_class = stack.last() == Some(&'c');
         match ch {
             '"' if quote_starts_field_value(prev_significant, stack.last() == Some(&'{')) => {
                 in_quote = true;
             }
             '[' => {
+                let frame = if in_class || stack.contains(&'{') {
+                    'c'
+                } else {
+                    '['
+                };
+                stack.push(frame);
+                prev_significant = Some(ch);
+            }
+            '{' if !in_class => {
                 stack.push(ch);
                 prev_significant = Some(ch);
             }
-            '{' => {
-                stack.push(ch);
-                prev_significant = Some(ch);
-            }
-            ']' if stack.last() == Some(&'[') => {
+            ']' if stack.last().is_some_and(|f| *f == '[' || *f == 'c') => {
                 stack.pop();
                 prev_significant = Some(ch);
             }
@@ -525,20 +562,26 @@ fn split_salvage_pieces(segment: &str) -> Vec<&str> {
             escaped = false;
             continue;
         }
+        let in_class = stack.last() == Some(&'c');
         match ch {
             '\\' => escaped = true,
             '"' if quote_starts_field_value(prev_significant, stack.last() == Some(&'{')) => {
                 in_quote = true;
             }
             '[' => {
+                let frame = if in_class || stack.contains(&'{') {
+                    'c'
+                } else {
+                    '['
+                };
+                stack.push(frame);
+                prev_significant = Some(ch);
+            }
+            '{' if !in_class => {
                 stack.push(ch);
                 prev_significant = Some(ch);
             }
-            '{' => {
-                stack.push(ch);
-                prev_significant = Some(ch);
-            }
-            ']' if stack.last() == Some(&'[') => {
+            ']' if stack.last().is_some_and(|f| *f == '[' || *f == 'c') => {
                 stack.pop();
                 prev_significant = Some(ch);
             }
@@ -748,10 +791,11 @@ fn salvage_unbalanced_directive(
     // Parse attempts are counted TOTAL across all starts (a per-start cap
     // of 256 could never bind: with the 64-piece cap a start tries at most
     // 64 joins, so the old per-start budget was dead code). The total cap
-    // stays generous enough for a valid sibling deep in the pieces (each
-    // earlier start burns its longest-first joins), while still bounding
-    // the whole salvage.
-    const MAX_SALVAGE_TOTAL_ATTEMPTS: usize = 2048;
+    // is the natural bound of the search itself — every (start, end) pair
+    // once is 64*65/2 = 2080 attempts at the piece cap — so a valid
+    // sibling at the last start is never starved by earlier starts'
+    // longest-first joins, while the whole salvage stays bounded.
+    const MAX_SALVAGE_TOTAL_ATTEMPTS: usize = 4096;
     const MAX_SALVAGE_CANDIDATE_BYTES: usize = 64 * 1024;
     if pieces.len() < 2 || pieces.len() > MAX_SALVAGE_PIECES {
         return;
@@ -870,15 +914,25 @@ fn find_span_close(s: &str, open: usize) -> Option<usize> {
             escaped = true;
             continue;
         }
+        let in_class = stack.last() == Some(&'c');
         match ch {
             '"' if quote_starts_field_value(prev_significant, stack.last() == Some(&'{')) => {
                 in_quote = true;
             }
-            '[' | '{' => {
+            '[' => {
+                let frame = if in_class || stack.contains(&'{') {
+                    'c'
+                } else {
+                    '['
+                };
+                stack.push(frame);
+                prev_significant = Some(ch);
+            }
+            '{' if !in_class => {
                 stack.push(ch);
                 prev_significant = Some(ch);
             }
-            ']' if stack.last() == Some(&'[') => {
+            ']' if stack.last().is_some_and(|f| *f == '[' || *f == 'c') => {
                 stack.pop();
                 if stack.is_empty() {
                     return Some(i);
@@ -931,11 +985,28 @@ fn split_field_pieces(body: &str) -> Vec<&str> {
             '"' if quote_starts_field_value(prev_significant, stack.is_empty()) => {
                 in_quote = true;
             }
-            '[' | '{' => {
+            // Paren nesting depth: a comma inside a `(...)` group is
+            // regex content, not the field separator (the old
+            // bracket/brace-only stack split `(a,b)` mid-value). Inside
+            // a `[...]` character class (stack top `[`) neither `(` nor
+            // `{` opens a frame — both are class content.
+            '[' => {
+                stack.push(ch);
+                prev_significant = Some(ch);
+            }
+            '(' if stack.last() != Some(&'[') => {
+                stack.push(ch);
+                prev_significant = Some(ch);
+            }
+            '{' if stack.last() != Some(&'[') => {
                 stack.push(ch);
                 prev_significant = Some(ch);
             }
             ']' if stack.last() == Some(&'[') => {
+                stack.pop();
+                prev_significant = Some(ch);
+            }
+            ')' if stack.last() == Some(&'(') => {
                 stack.pop();
                 prev_significant = Some(ch);
             }
@@ -957,6 +1028,129 @@ fn split_field_pieces(body: &str) -> Vec<&str> {
     }
     pieces.push(&body[start..]);
     pieces
+}
+
+/// Pushes the brace-free codepoint escape body (`uXXXX` / `UXXXXXXXX`)
+/// for `cp` (the leading `\` is already in `out`).
+fn push_codepoint_body(out: &mut String, cp: u32) {
+    if cp <= 0xFFFF {
+        out.push_str(&format!("u{cp:04x}"));
+    } else {
+        out.push_str(&format!("U{cp:08x}"));
+    }
+}
+
+/// Consumes one escape body in [`rewrite_field_value`]: `chars[*i]` is
+/// the char after the backslash (already pushed to `out`), advanced past
+/// the whole escape. Codepoint escapes are consumed as ONE atom
+/// end-to-end: `\xHH` verbatim, braced `\x{..}`/`\u{..}`/`\U{..}`
+/// converted to the brace-free `\uXXXX`/`\UXXXXXXXX` form (a literal
+/// `{`/`}` pair would end the field at the upstream tokenizer), and
+/// unbraced `\uXXXX`/`\UXXXXXXXX` consumed at full width (a following
+/// quantifier must expand over the whole escape, not its last digit).
+/// Braced `\p{..}`/`\P{..}` likewise consume whole-atom with their
+/// braces hex-escaped (`\x7b`/`\x7d`, separators inside likewise) in the
+/// rebuilt pattern. Escaped field separators (`\,`/`\}`/`\{`/`\=`)
+/// become hex escapes. `None` on a malformed escape.
+fn consume_escape_body(chars: &[char], i: &mut usize, out: &mut String) -> Option<()> {
+    let c = chars[*i];
+    if matches!(c, 'x' | 'u' | 'U') && chars.get(*i + 1) == Some(&'{') {
+        let mut j = *i + 2;
+        while j < chars.len() && chars[j] != '}' {
+            j += 1;
+        }
+        if j >= chars.len() {
+            return None;
+        }
+        let content = &chars[*i + 2..j];
+        if content.is_empty() || content.iter().any(|ch| !ch.is_ascii_hexdigit()) {
+            return None;
+        }
+        let hex: String = content.iter().collect();
+        let cp = u32::from_str_radix(&hex, 16).ok()?;
+        char::from_u32(cp)?;
+        push_codepoint_body(out, cp);
+        *i = j + 1;
+        return Some(());
+    }
+    match c {
+        'x' => {
+            out.push('x');
+            *i += 1;
+            for _ in 0..2 {
+                if *i < chars.len() && chars[*i].is_ascii_hexdigit() {
+                    out.push(chars[*i]);
+                    *i += 1;
+                } else {
+                    return None;
+                }
+            }
+        }
+        'u' | 'U' => {
+            let digits = if c == 'u' { 4 } else { 8 };
+            out.push(c);
+            *i += 1;
+            for _ in 0..digits {
+                if *i < chars.len() && chars[*i].is_ascii_hexdigit() {
+                    out.push(chars[*i]);
+                    *i += 1;
+                } else {
+                    return None;
+                }
+            }
+        }
+        'p' | 'P' => {
+            out.push(c);
+            *i += 1;
+            if *i < chars.len() && chars[*i] == '{' {
+                let mut j = *i + 1;
+                while j < chars.len() && chars[j] != '}' {
+                    j += 1;
+                }
+                if j >= chars.len() {
+                    return None;
+                }
+                out.push_str("\\x7b");
+                for ch in &chars[*i + 1..j] {
+                    match ch {
+                        ',' => out.push_str("\\x2c"),
+                        '{' => out.push_str("\\x7b"),
+                        '=' => out.push_str("\\x3d"),
+                        other => out.push(*other),
+                    }
+                }
+                out.push_str("\\x7d");
+                *i = j + 1;
+            } else if *i < chars.len() {
+                out.push(chars[*i]);
+                *i += 1;
+            } else {
+                return None;
+            }
+        }
+        // Escaped separators: hex-escape (`\` already pushed).
+        ',' => {
+            out.push_str("x2c");
+            *i += 1;
+        }
+        '}' => {
+            out.push_str("x7d");
+            *i += 1;
+        }
+        '{' => {
+            out.push_str("x7b");
+            *i += 1;
+        }
+        '=' => {
+            out.push_str("x3d");
+            *i += 1;
+        }
+        _ => {
+            out.push(c);
+            *i += 1;
+        }
+    }
+    Some(())
 }
 
 /// Rewrites one field regex value into a form upstream's field tokenizer
@@ -989,78 +1183,10 @@ fn rewrite_field_value(value: &str) -> Option<String> {
                 if i >= chars.len() {
                     return None;
                 }
-                if chars[i] == 'x' {
-                    out.push('x');
-                    i += 1;
-                    for _ in 0..2 {
-                        if i < chars.len() && chars[i].is_ascii_hexdigit() {
-                            out.push(chars[i]);
-                            i += 1;
-                        } else {
-                            return None;
-                        }
-                    }
-                } else if chars[i] == 'u' && chars.get(i + 1) == Some(&'{') {
-                    let mut j = i + 2;
-                    while j < chars.len() && chars[j] != '}' {
-                        j += 1;
-                    }
-                    if j >= chars.len() {
-                        return None;
-                    }
-                    // Guard the hex *content* between the braces, not the
-                    // delimiters themselves: testing the whole `\u{...}`
-                    // unit always matched its own `{`/`}` and rejected
-                    // every well-formed escape. The content must be
-                    // non-empty hex (regex `\u{...}` syntax allows no
-                    // `,`/`=` separators either).
-                    let content = &chars[i + 2..j];
-                    if content.is_empty() || content.iter().any(|ch| !ch.is_ascii_hexdigit()) {
-                        return None;
-                    }
-                    let unit: String = chars[i..=j].iter().collect();
-                    out.push_str(&unit);
-                    i = j + 1;
-                } else if matches!(chars[i], 'p' | 'P') {
-                    // Unicode property escape: the whole `\pL` / `\PL` /
-                    // `\p{...}` / `\P{...}` is ONE atom. Consuming only
-                    // the `p` left the property letter as a separate atom
-                    // (a following quantifier expanded over just the
-                    // letter), and a `\p{...}` brace pair was literalized
-                    // quantifier-by-quantifier when a quantifier followed.
-                    out.push(chars[i]);
-                    i += 1;
-                    if i < chars.len() && chars[i] == '{' {
-                        let mut j = i + 1;
-                        while j < chars.len() && chars[j] != '}' {
-                            j += 1;
-                        }
-                        if j >= chars.len() {
-                            return None;
-                        }
-                        // Property content: no field-structure chars may
-                        // hide inside (they would end the field upstream
-                        // even though the braces here are literal).
-                        if chars[i + 1..j]
-                            .iter()
-                            .any(|ch| matches!(ch, ',' | '=' | '{' | '}'))
-                        {
-                            return None;
-                        }
-                        for ch in &chars[i..=j] {
-                            out.push(*ch);
-                        }
-                        i = j + 1;
-                    } else if i < chars.len() {
-                        out.push(chars[i]);
-                        i += 1;
-                    } else {
-                        return None;
-                    }
-                } else {
-                    out.push(chars[i]);
-                    i += 1;
-                }
+                // Whole-atom escape consumption (codepoint forms,
+                // `\p{..}`, escaped separators): see
+                // `consume_escape_body`.
+                consume_escape_body(&chars, &mut i, &mut out)?;
                 frames.last_mut()?.atoms.push(start);
             }
             '[' => {
@@ -1081,8 +1207,10 @@ fn rewrite_field_value(value: &str) -> Option<String> {
                         if i >= chars.len() {
                             return None;
                         }
-                        out.push(chars[i]);
-                        i += 1;
+                        // Class loop, same whole-atom escape consumption
+                        // as outside classes (`consume_escape_body`):
+                        // codepoint forms, `\p{..}`, escaped separators.
+                        consume_escape_body(&chars, &mut i, &mut out)?;
                         first = false;
                         continue;
                     }
@@ -1387,11 +1515,28 @@ fn rewrite_problematic_directive(candidate: &str) -> Option<String> {
                 '"' if quote_starts_field_value(prev_significant, stack.last() == Some(&'{')) => {
                     in_quote = true;
                 }
-                '[' | '{' => {
+                // Paren frames join the typed stack (as in
+                // `split_field_pieces`): a `}` inside a `(...)` group is
+                // regex content, not the fields-brace close. Inside a
+                // `[...]` class (top `[`) neither `(` nor `{` opens a
+                // frame.
+                '[' => {
+                    stack.push(ch);
+                    prev_significant = Some(ch);
+                }
+                '(' if stack.last() != Some(&'[') => {
+                    stack.push(ch);
+                    prev_significant = Some(ch);
+                }
+                '{' if stack.last() != Some(&'[') => {
                     stack.push(ch);
                     prev_significant = Some(ch);
                 }
                 ']' if stack.last() == Some(&'[') => {
+                    stack.pop();
+                    prev_significant = Some(ch);
+                }
+                ')' if stack.last() == Some(&'(') => {
                     stack.pop();
                     prev_significant = Some(ch);
                 }
@@ -2043,6 +2188,104 @@ mod tests {
         assert!(text.contains("x2c"), "quoted comma encoded: {text}");
         assert!(text.contains("]=info"), "{text}");
         assert!(!text.contains("dflt"), "not the fallback: {text}");
+    }
+
+    #[test]
+    fn char_class_brace_is_not_a_frame_in_scanners() {
+        // `{` inside a regex character class is content: it must not
+        // push a brace frame (which made the class `]` mismatch and
+        // absorbed following directives into the broken segment).
+        let raw = r"t[{msg=[a{]}]=info, valid=debug";
+        assert_eq!(
+            split_directives(raw),
+            vec![r"t[{msg=[a{]}]=info", " valid=debug"]
+        );
+        assert!(!directive_has_unbalanced(r"t[{msg=[a{]}]=info"));
+        assert_eq!(
+            normalize_directive(r"t[{msg=[a{]}] = info"),
+            r"t[{msg=[a{]}]=info"
+        );
+        let filter = build_env_filter(raw, "dflt=info");
+        let text = filter.to_string();
+        assert!(text.contains("valid=debug"), "{text}");
+        assert!(text.contains("]=info"), "{text}");
+    }
+
+    #[test]
+    fn paren_nesting_protects_commas_and_braces_in_field_scans() {
+        // Commas inside `(...)` are regex content in split_field_pieces.
+        assert_eq!(
+            split_field_pieces("msg=(a,b),x=1"),
+            vec!["msg=(a,b)", "x=1"]
+        );
+        assert_eq!(
+            split_field_pieces("msg=(?:a,(b,c)),x=1"),
+            vec!["msg=(?:a,(b,c))", "x=1"]
+        );
+        // A `}` inside parens does not close the fields brace in the
+        // rewrite scan (it is escaped as a literal by the rewrite).
+        let filter = build_env_filter(r"t[{msg=(a}b),x=1}]=info", "dflt=info");
+        let text = filter.to_string();
+        assert!(text.contains("]=info"), "{text}");
+        assert!(!text.contains("dflt"), "{text}");
+    }
+
+    #[test]
+    fn escaped_separators_hex_escape_in_rebuilt_values() {
+        let rw = |v: &str| rewrite_field_value(v).unwrap();
+        assert_eq!(rw(r"a\,b\}c\=d\{e"), r"a\x2cb\x7dc\x3dd\x7be");
+        assert_eq!(rw(r"[\,\}\=\{]"), r"[\x2c\x7d\x3d\x7b]");
+    }
+
+    #[test]
+    fn codepoint_escapes_consume_whole_atoms_end_to_end() {
+        let rw = |v: &str| rewrite_field_value(v).unwrap();
+        // Braced forms convert to brace-free \uXXXX/\UXXXXXXXX.
+        assert_eq!(rw(r"\x{41}"), r"\u0041");
+        assert_eq!(rw(r"\u{2c}"), r"\u002c");
+        assert_eq!(rw(r"\U{1F600}"), r"\U0001f600");
+        // Unbraced forms consume at full width.
+        assert_eq!(rw(r"\u0041"), r"\u0041");
+        assert_eq!(rw(r"\U00000041"), r"\U00000041");
+        assert_eq!(rw(r"\x41"), r"\x41");
+        // A quantifier expands over the WHOLE escape atom, not its
+        // last digit/hex letter.
+        assert_eq!(rw(r"\u0041{2}"), r"\u0041\u0041");
+        assert_eq!(rw(r"\x{41}{2}"), r"\u0041\u0041");
+        assert_eq!(rw(r"\U00000041{2}"), r"\U00000041\U00000041");
+        // Same inside character classes.
+        assert_eq!(rw(r"[\x{41}]"), r"[\u0041]");
+        assert_eq!(rw(r"[\u0041]"), r"[\u0041]");
+        // The converted form parses upstream as one directive.
+        let filter = build_env_filter(r"t[{msg=\x{2c}}]=info", "dflt=info");
+        let text = filter.to_string();
+        assert!(text.contains("u002c"), "{text}");
+        assert!(text.contains("]=info"), "{text}");
+        assert!(!text.contains("dflt"), "{text}");
+    }
+
+    #[test]
+    fn braced_property_escapes_escape_braces_in_rebuilt_values() {
+        let rw = |v: &str| rewrite_field_value(v).unwrap();
+        assert_eq!(rw(r"\p{L}"), r"\p\x7bL\x7d");
+        assert_eq!(rw(r"\p{gc=Letter}"), r"\p\x7bgc\x3dLetter\x7d");
+        assert_eq!(rw(r"[\p{L}]"), r"[\p\x7bL\x7d]");
+    }
+
+    #[test]
+    fn salvage_attempts_reach_natural_bound_for_last_piece() {
+        // 62 failing pieces burn their longest-first joins (past the
+        // old 2048 total cap in aggregate); the valid sibling in the
+        // last piece must still salvage within the natural bound.
+        let mut raw = String::from("bad[{x=1");
+        for n in 0..62 {
+            raw.push_str(&format!(",p{n}=boguslevel"));
+        }
+        raw.push_str(",valid=debug");
+        let filter = build_env_filter(&raw, "truongpaper=info");
+        let text = filter.to_string();
+        assert!(text.contains("valid=debug"), "{text}");
+        assert!(!text.contains("bad"), "{text}");
     }
 
     #[test]

@@ -15,6 +15,36 @@ import type { WallpaperItem } from '../../types/ipc';
 import { SectionTitle, SegmentedControl, ViewHeader } from '../ui';
 import { ensureApplicationTrusted } from '../applicationTrust';
 
+/** Escape a value for a double-quoted CSS attribute selector (ported from
+ *  AllWallpapersView): workshop ids can carry quote/backslash/control
+ *  characters that the old quote/backslash-only escape left to terminate
+ *  the string or throw in `querySelector`. */
+export const escapeCssAttributeValue = (value: unknown): string => {
+  const raw = typeof value === 'string' ? value : String(value ?? '');
+  try {
+    const css = (globalThis as { CSS?: { escape?: unknown } }).CSS;
+    if (css && typeof css.escape === 'function') return (css.escape as (v: string) => string)(raw);
+  } catch { /* fall through to the manual escape */ }
+  let out = '';
+  for (const ch of raw) {
+    if (ch === '\n') out += '\\a ';
+    else if (ch === '\r') out += '\\d ';
+    else if (ch === '\f') out += '\\c ';
+    else if (ch === '"' || ch === '\\') out += `\\${ch}`;
+    else {
+      const code = ch.codePointAt(0) ?? 0;
+      out += code < 0x20 || code === 0x7f ? `\\${code.toString(16)} ` : ch;
+    }
+  }
+  return out;
+};
+
+/** `document.querySelector` that never throws: an invalid selector reads
+ *  as "no match" instead of breaking flight/focus tracking. */
+export const safeQuerySelector = <T extends Element = Element>(selector: string): T | null => {
+  try { return document.querySelector<T>(selector); } catch { return null; }
+};
+
 export type WorkshopFilter =
   | 'all'
   | 'scene'
@@ -61,11 +91,11 @@ const workshopWallpaperTypeLabel = (type: unknown): string => {
 };
 
 /** Items synced from the local Steam client live under `steamapps/workshop/content/431960`.
- *  Path boundaries on both ends: `steamapps` must start a path segment (so
- *  `notsteamapps/…` does not count) and `431960` must not continue into a
- *  longer app id (so `…/4319600/…` does not count). */
+ *  Exact path segments on both ends: `steamapps` must start a path segment (so
+ *  `notsteamapps/…` does not count) and `431960` must be a whole segment (so
+ *  `…/4319600/…` and `…/431960abc/…` do not count). */
 export const isLocalSteamItem = (w: WallpaperItem) =>
-  /(?:^|[\\/])steamapps[\\/]workshop[\\/]content[\\/]431960(?![0-9])/i.test(w.installDir);
+  /(?:^|[\\/])steamapps[\\/]workshop[\\/]content[\\/]431960(?=$|[\\/])/i.test(w.installDir);
 
 export function filterWorkshopItems(
   items: WallpaperItem[],
@@ -221,8 +251,8 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
     // Live card for an id (a captured element goes stale on remount):
     // resolve it from the DOM before trusting the captured reference.
     const liveCardForId = (id: string): Element | null => {
-      const escaped = id.replace(/["\\]/g, '\\$&');
-      return document.querySelector(`.download-card[data-workshop-id="${escaped}"], .download-card[data-download-id="${escaped}"]`);
+      const escaped = escapeCssAttributeValue(id);
+      return safeQuerySelector(`.download-card[data-workshop-id="${escaped}"], .download-card[data-download-id="${escaped}"]`);
     };
     // Remount seeding for shared in-flight ids: a flight begun on a
     // previous mount lives in the shared in-flight set, but this instance's
@@ -441,26 +471,34 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
   const beginDownloadFlight = useCallback((workshopId: string) => {
     downloadFlightGenRef.current.set(workshopId, (downloadFlightGenRef.current.get(workshopId) ?? 0) + 1);
     downloadDismissHandledGenRef.current.delete(workshopId);
-    const activeAtStart = document.activeElement;
-    const derived = activeAtStart instanceof Element ? activeAtStart.closest('.download-card') : null;
-    // Prefer the card the pointerdown tracker already captured for this id:
-    // in WKWebView the initiating click never focuses, so the
-    // activeElement-derived card is null (or a stale other card) and
-    // overwriting with it would lose the pointerdown card (the null
-    // fallback then reads EVERY card as inside this flight). Mirrors
-    // AllWallpapersView's beginDownloadFlight. A stale detached capture
-    // still enables the live-resolution refresh in insideCardFor.
-    const existing = downloadCardElRef.current.get(workshopId) ?? null;
-    // Only THIS card (or an id-less card) may be derived from the active
-    // element — a dispatched activation for this id while focus sits in
-    // ANOTHER card must not point this flight at that other card. A stale
-    // detached capture live-resolves via the `[data-workshop-id]` query.
-    const derivedId = derived?.getAttribute('data-workshop-id') ?? derived?.getAttribute('data-download-id') ?? null;
-    const derivedForThis = derived && (derivedId === workshopId || derivedId === null) ? derived : null;
-    const escaped = workshopId.replace(/["\\]/g, '\\$&');
-    const live = document.querySelector(`.download-card[data-workshop-id="${escaped}"], .download-card[data-download-id="${escaped}"]`);
-    downloadCardElRef.current.set(workshopId,
-      existing?.isConnected ? existing : (derivedForThis ?? live ?? existing));
+    // Card lookup is best-effort (AllWallpapersView parity): even if
+    // deriving/resolving the card throws (exotic id, hostile DOM), the
+    // flight must still begin so the caller proceeds to mark
+    // Cancelling/Retrying and run the backend action — a throwing lookup
+    // must never strand the flight unregistered with no mark. The flight
+    // registration below therefore stays OUTSIDE this try.
+    try {
+      const activeAtStart = document.activeElement;
+      const derived = activeAtStart instanceof Element ? activeAtStart.closest('.download-card') : null;
+      // Prefer the card the pointerdown tracker already captured for this id:
+      // in WKWebView the initiating click never focuses, so the
+      // activeElement-derived card is null (or a stale other card) and
+      // overwriting with it would lose the pointerdown card (the null
+      // fallback then reads EVERY card as inside this flight). Mirrors
+      // AllWallpapersView's beginDownloadFlight. A stale detached capture
+      // still enables the live-resolution refresh in insideCardFor.
+      const existing = downloadCardElRef.current.get(workshopId) ?? null;
+      // Only THIS card (or an id-less card) may be derived from the active
+      // element — a dispatched activation for this id while focus sits in
+      // ANOTHER card must not point this flight at that other card. A stale
+      // detached capture live-resolves via the `[data-workshop-id]` query.
+      const derivedId = derived?.getAttribute('data-workshop-id') ?? derived?.getAttribute('data-download-id') ?? null;
+      const derivedForThis = derived && (derivedId === workshopId || derivedId === null) ? derived : null;
+      const escaped = escapeCssAttributeValue(workshopId);
+      const live = safeQuerySelector(`.download-card[data-workshop-id="${escaped}"], .download-card[data-download-id="${escaped}"]`);
+      downloadCardElRef.current.set(workshopId,
+        existing?.isConnected ? existing : (derivedForThis ?? live ?? existing));
+    } catch { /* lookup failed: fall through to flight registration */ }
     downloadAwayByIdRef.current.delete(workshopId);
     downloadInFlightRef.current.add(workshopId);
   }, []);
@@ -504,8 +542,8 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
       if (workshopId !== undefined) {
         let focusedId = focusedDownloadIdRef.current;
         if (focusedId && focusedId !== workshopId) {
-          const escaped = focusedId.replace(/["\\]/g, '\\$&');
-          if (!document.querySelector(`.download-card[data-workshop-id="${escaped}"]`)) {
+          const escaped = escapeCssAttributeValue(focusedId);
+          if (!safeQuerySelector(`.download-card[data-workshop-id="${escaped}"]`)) {
             focusedDownloadIdRef.current = null;
             focusedId = null;
           }
@@ -519,7 +557,7 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
       }
       if (document.activeElement === document.body) {
         if (recoverRef.current) recoverRef.current();
-        else document.querySelector<HTMLInputElement>('[aria-label="Search Workshop library"]')?.focus();
+        else safeQuerySelector<HTMLInputElement>('[aria-label="Search Workshop library"]')?.focus();
       }
     });
   }, []);
@@ -536,7 +574,7 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
   // validates against the post-unmount records.
   const prevDownloadIdsRef = useRef<ReadonlySet<string>>(new Set());
   useEffect(() => {
-    const ids = new Set(Object.keys(downloadsById));
+    const ids = new Set(Object.keys(downloadsById ?? {}));
     for (const id of prevDownloadIdsRef.current) {
       if (!ids.has(id)) {
         if (focusedDownloadIdRef.current === id) focusedDownloadIdRef.current = null;
@@ -555,7 +593,10 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
   const prevDownloadsRef = useRef<Record<string, (typeof downloadsById)[string]>>({});
   useEffect(() => {
     const prev = prevDownloadsRef.current;
-    const settlingIds = Object.keys(prev).filter((id) => !downloadsById[id] || downloadsById[id].state !== prev[id].state);
+    // Null-entry/missing-map guards: a corrupt downloadsById (null map or
+    // null entry, current or previous) reads as a state of undefined —
+    // `prev[id].state` on a null previous entry must not throw here.
+    const settlingIds = Object.keys(prev ?? {}).filter((id) => downloadsById?.[id]?.state !== prev?.[id]?.state);
     prevDownloadsRef.current = downloadsById;
     // Only reclaim focus lost FROM a download card (had-focus record above,
     // cleared on any move away): a background settle while the user keyboard-
@@ -576,9 +617,9 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
       // still-mounted OTHER card is a genuine different-flight focus and
       // keeps blocking, via the check below.
       if (focusedId && focusedId !== id) {
-        const escaped = focusedId.replace(/["\\]/g, '\\$&');
-        const mounted = focusedId in downloadsById
-          && !!document.querySelector(`.download-card[data-workshop-id="${escaped}"]`);
+        const escaped = escapeCssAttributeValue(focusedId);
+        const mounted = !!downloadsById && focusedId in downloadsById
+          && !!safeQuerySelector(`.download-card[data-workshop-id="${escaped}"]`);
         if (!mounted) { focusedDownloadIdRef.current = null; focusedId = null; }
       }
       if (focusedId && focusedId !== id) return false;
@@ -591,10 +632,10 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
       downloadHadFocusRef.current = false;
       focusedDownloadIdRef.current = null;
       if (recoverRef.current) recoverRef.current();
-      else document.querySelector<HTMLInputElement>('[aria-label="Search Workshop library"]')?.focus();
+      else safeQuerySelector<HTMLInputElement>('[aria-label="Search Workshop library"]')?.focus();
     }
   }, [downloadsById]);
-  const active = Object.values(downloadsById).filter((d) => d.state !== 'completed');
+  const active = Object.values(downloadsById ?? {}).filter((d) => !!d && d.state !== 'completed');
   // Had-focus at activation, ground-truthed like the Library's dismiss
   // twin: the global downloadHadFocusRef alone is cleared by the away
   // tracker on a wheel/scroll even while the button stays focused, so a
@@ -625,8 +666,8 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
         downloadCardElRef.current.set(workshopId, activeCard);
         return;
       }
-      const escaped = workshopId.replace(/["\\]/g, '\\$&');
-      const live = document.querySelector(`.download-card[data-workshop-id="${escaped}"], .download-card[data-download-id="${escaped}"]`);
+      const escaped = escapeCssAttributeValue(workshopId);
+      const live = safeQuerySelector(`.download-card[data-workshop-id="${escaped}"], .download-card[data-download-id="${escaped}"]`);
       if (live) downloadCardElRef.current.set(workshopId, live);
     };
     if (insideThisCard || recordedForThisCard) {
@@ -721,7 +762,7 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
         <div key={d.workshopId} className="card download-card" data-workshop-id={d.workshopId}>
           <div className="download-row">
             <span>{d.title}</span>
-            <span>{d.state === 'error' ? 'Failed' : `${Math.round(d.progressPercent)}%`}</span>
+            <span>{d.state === 'error' ? 'Failed' : `${Math.max(0, Math.min(100, Math.round(d.progressPercent) || 0))}%`}</span>
           </div>
           {d.state === 'error' ? (
             <>
@@ -802,8 +843,8 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
           ) : (
             <>
               <div className="progress" role="progressbar" aria-label={`Downloading ${d.title}`}
-                aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.max(0, Math.min(100, Math.round(d.progressPercent)))}>
-                <div style={{ width: `${Math.min(100, d.progressPercent)}%` }} />
+                aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.max(0, Math.min(100, Math.round(d.progressPercent) || 0))}>
+                <div style={{ width: `${Math.max(0, Math.min(100, d.progressPercent) || 0)}%` }} />
               </div>
               <div className="download-actions">
                 <button type="button" className="button" disabled={cancelling.has(d.workshopId)} aria-label={`Cancel download: ${d.title}`} onClick={() => cancel(d.workshopId)}>{cancelling.has(d.workshopId) ? 'Cancelling…' : 'Cancel'}</button>
@@ -913,7 +954,7 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
         const activeEl = document.activeElement;
         if (activeEl instanceof Element && activeEl.closest?.('[data-focus-block="load-retry"]')) return;
         if (loadRetryHadFocusRef.current || loadRetryInitiationHadFocusRef.current) {
-          const block = document.querySelector('[data-focus-block="load-retry"]');
+          const block = safeQuerySelector('[data-focus-block="load-retry"]');
           if (block && event.target instanceof Node && event.target.contains(block)) return;
         }
       }

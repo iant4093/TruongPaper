@@ -686,6 +686,11 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             // and `migrate_monitor_ids` must not run again (it could otherwise move a
             // disconnected monitor's old row onto a different monitor that inherited
             // its GDI number). Pending means a legacy row/entry still exists.
+            // The pending check is fail-closed (any read error reports
+            // pending) and `migrate_monitor_ids` propagates its read errors,
+            // so the migrated flag below is persisted only on definitive
+            // reads: a definitive nothing-pending, or a successful move. An
+            // unreadable store reaches the `Err` arm and retries next launch.
             let migrated = if controls::monitor_id_migration_pending(&conn, &renames) {
                 controls::migrate_monitor_ids(&conn, &renames)
             } else {
@@ -727,7 +732,8 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     // afterwards); the consumer task resolves the managed state when the
     // first change arrives. Non-critical: a watcher that cannot spawn
     // only loses automatic sync, never startup.
-    state.workshop_watcher_token = spawn_workshop_watcher(app.handle(), workshop_dir);
+    state.workshop_watcher_token =
+        parking_lot::Mutex::new(spawn_workshop_watcher(app.handle(), workshop_dir));
     app.manage(state);
     app.manage(photo);
     controls::listen_selected_monitor(app.handle());
@@ -1143,20 +1149,25 @@ mod tests {
         // be the dialog callback only — no queued main-loop marker sender
         // and no first-signal-wins grace guard (both read from source: the
         // dialog thread itself only runs inside a GUI process).
+        // Prod-only source (before the test module, like the sibling
+        // marker-split pin below) and needles assembled via `concat!`, so
+        // this test's own literals cannot satisfy (positive pin) or trip
+        // (negative pins) the checks.
         let src = include_str!("lib.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap();
+        let build_label = concat!("\"build its ", "application\"");
         assert!(
-            src.contains("\"build its application\""),
+            prod.contains(build_label),
             "build failure must route through the startup-fail dialog path"
         );
-        // Assembled at runtime so this test's own source does not trip them.
         let marker_sender = concat!("marker", "_tx");
         let first_signal_guard = concat!("if grace_deadline.is_none()", " {");
         assert!(
-            !src.contains(marker_sender),
+            !prod.contains(marker_sender),
             "no queued presentation marker: grace starts at the dialog callback"
         );
         assert!(
-            !src.contains(first_signal_guard),
+            !prod.contains(first_signal_guard),
             "the presented signal sets the grace deadline unconditionally"
         );
     }

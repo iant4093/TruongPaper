@@ -225,7 +225,15 @@ function svgThumb(a: string, b: string, label: string, w = 640, h = 400): string
     `<path d="M0 ${h * 0.78} L${w * 0.3} ${h * 0.45} L${w * 0.55} ${h * 0.7} L${w * 0.78} ${h * 0.5} L${w} ${h * 0.75} L${w} ${h} L0 ${h} Z" fill="rgba(9,11,18,0.55)"/>` +
     `<text x="24" y="${h - 24}" font-family="sans-serif" font-size="22" fill="rgba(255,255,255,0.85)">${label}</text>` +
     `</svg>`;
-  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+  // Strip lone surrogates (code-point-wise): a split surrogate pair in any
+  // interpolated part (e.g. a stem sliced by UTF-16 units by a caller)
+  // would make `encodeURIComponent` throw URIError — drop only the lone
+  // halves, keep every paired astral code point intact.
+  const safeSvg = [...svg].filter((ch) => {
+    const cp = ch.codePointAt(0) ?? 0;
+    return cp < 0xd800 || cp > 0xdfff;
+  }).join('');
+  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(safeSvg)}`;
 }
 
 const DEFAULT_ADJUSTMENTS: UniversalAdjustments = {
@@ -1921,7 +1929,7 @@ export function createMockBackend(
     const current = currentPhotoForMonitor(monitorId);
     const transitionUsed = transitionForSource(source);
     if (photoMatchesMonitorOrientation(current, monitorId)) {
-      emitEvent('wallpaper://changed', { monitorId, source, currentItem: current, transitionUsed });
+      emitEvent('wallpaper://changed', { monitorId, source: safeClone(source), currentItem: safeClone(current), transitionUsed });
       clearEmptyPhotoRuntime(landedId);
       emitLoadedForPresenting(landedId, null);
       return current;
@@ -1942,7 +1950,7 @@ export function createMockBackend(
       if (current) {
         // `current_any` fallback: re-show the previous assigned photo (any
         // orientation) and succeed.
-        emitEvent('wallpaper://changed', { monitorId, source, currentItem: current, transitionUsed });
+        emitEvent('wallpaper://changed', { monitorId, source: safeClone(source), currentItem: safeClone(current), transitionUsed });
         clearEmptyPhotoRuntime(landedId);
         emitLoadedForPresenting(landedId, null);
         return current;
@@ -1962,7 +1970,7 @@ export function createMockBackend(
       // Empty Photo{None}: changed only — nothing presented, so no loaded.
       // Installs the empty host runtime on the landed entry.
       markEmptyPhotoRuntime(landedId);
-      emitEvent('wallpaper://changed', { monitorId, source, currentItem: null, transitionUsed });
+      emitEvent('wallpaper://changed', { monitorId, source: safeClone(source), currentItem: null, transitionUsed });
       return null;
     }
   };
@@ -2021,7 +2029,7 @@ export function createMockBackend(
       // playlist's OWN transition when it has one over the global setting.
       // The changed payload carries the LOGICAL monitor id (the apply
       // target), never the routed source entry it installed on.
-      emitEvent('wallpaper://changed', { monitorId, source, currentItem: resolveWallpaperForRead(wallpaper), transitionUsed: playlist.transition?.type ?? settings.transitionType });
+      emitEvent('wallpaper://changed', { monitorId, source: safeClone(source), currentItem: safeClone(resolveWallpaperForRead(wallpaper)), transitionUsed: playlist.transition?.type ?? settings.transitionType });
       emitLoadedForPresenting(landedId, item.wallpaperId);
       noteSpanUnsupportedInstall(monitorId, item.wallpaperId);
       return wallpaper;
@@ -2070,7 +2078,7 @@ export function createMockBackend(
         const prev = currentPhotoForMonitor(monitorId);
         if (prev) clearEmptyPhotoRuntime(landedId);
         else markEmptyPhotoRuntime(landedId);
-        emitEvent('wallpaper://changed', { monitorId, source, currentItem: prev, transitionUsed: playlist.transition?.type ?? settings.transitionType });
+        emitEvent('wallpaper://changed', { monitorId, source: safeClone(source), currentItem: safeClone(prev), transitionUsed: playlist.transition?.type ?? settings.transitionType });
         // Loaded only when a photo actually presents; the empty
         // Photo{None} fallback is a changed-only change.
         if (prev) emitLoadedForPresenting(landedId, null);
@@ -2485,18 +2493,23 @@ export function createMockBackend(
       const wantedName = typeof displayName === 'string' ? rustTrim(displayName) : '';
       const created: SavedAlbum = {
         albumSlug: slug,
-        // Catalog hit: its title/cover/count. Catalog miss (budget):
-        // Rust preserves a re-added album's stored fields, else the
-        // slug-pretty title and no cover/count.
+        // Catalog hit: its title/cover/count. Catalog miss (budget), Rust
+        // wire shape (`photo_add_album`): a re-added album preserves its
+        // stored cover/count; a NEW album gets the sample photo's image
+        // as its cover (the mock's `known.coverImageUrl` stands in for
+        // Rust's `sample.image_url`) — or `null` when neither exists —
+        // and a `null` imageCount (never absent/`undefined`).
         displayName: wantedName || catalogEntry?.title
           || (catalogEntry === undefined && existingForFallback?.displayName ? existingForFallback.displayName : undefined)
           || slug.replace(/-/g, ' '),
         albumUrl: `https://iantruongphotography.com/album/${slug}`,
         isEnabled: true,
         coverThumbnailUrl: catalogEntry?.coverThumbnailUrl
-          ?? (catalogEntry === undefined ? existingForFallback?.coverThumbnailUrl : undefined),
+          ?? (catalogEntry === undefined
+            ? (existingForFallback?.coverThumbnailUrl || known.coverImageUrl || null)
+            : null),
         imageCount: catalogEntry?.imageCount
-          ?? (catalogEntry === undefined ? existingForFallback?.imageCount : undefined),
+          ?? (catalogEntry === undefined ? (existingForFallback?.imageCount ?? null) : null),
         addedAt: Date.now(),
       };
       // Backend upsert `ON CONFLICT(album_slug) DO UPDATE` never touches
@@ -2671,7 +2684,7 @@ export function createMockBackend(
       favorites.set(photo.id, shown);
       // Shown first, recorded second (history rule): a successful apply enters history.
       recordShownInHistory(shown);
-      emitEvent('wallpaper://changed', { monitorId, source, currentItem: shown, transitionUsed: settings.transitionType });
+      emitEvent('wallpaper://changed', { monitorId, source: safeClone(source), currentItem: safeClone(shown), transitionUsed: settings.transitionType });
       emitLoadedForPresenting(effectiveMonitorId, null);
       emitEvent('photo-queue://updated', photoStatus());
       return null;
@@ -2791,7 +2804,7 @@ export function createMockBackend(
               ?? ({ kind: 'photo_api' } as WallpaperSource);
             emitEvent('wallpaper://changed', {
               monitorId,
-              source: drawnSource,
+              source: safeClone(drawnSource),
               currentItem: null,
               transitionUsed: transitionForSource(drawnSource),
             });
@@ -3394,7 +3407,9 @@ export function createMockBackend(
         wallpaperId,
         title,
         type: isVideo ? 'video' : 'scene',
-        previewPath: svgThumb('#0ea5e9', '#0f172a', stem.slice(0, 12)),
+        // Slice by CODE POINTS, never UTF-16 units: `stem.slice(0, 12)`
+        // could split a surrogate pair and poison the SVG label.
+        previewPath: svgThumb('#0ea5e9', '#0f172a', [...stem].slice(0, 12).join('')),
         installDir: `/mock/TruongPaper/local/${slug}-${hash}`,
         bytes: 24 * MB,
         audioReactive: false,
@@ -3635,7 +3650,7 @@ export function createMockBackend(
         clearEmptyPhotoRuntimes(effectiveMonitorId, monitorId);
         playlistIndexByMonitor.delete(effectiveMonitorId);
         playlistIndexByMonitor.delete(monitorId);
-        emitEvent('wallpaper://changed', { monitorId, source, currentItem: resolveWallpaperForRead(target), transitionUsed: settings.transitionType });
+        emitEvent('wallpaper://changed', { monitorId, source: safeClone(source), currentItem: safeClone(resolveWallpaperForRead(target)), transitionUsed: settings.transitionType });
         emitLoadedForPresenting(effectiveMonitorId, source.wallpaperId);
         noteSpanUnsupportedInstall(monitorId, source.wallpaperId);
         return null;
@@ -3717,7 +3732,7 @@ export function createMockBackend(
           if (currentAny) {
             // `current_any` fallback: re-show the assigned photo (any
             // orientation) and succeed.
-            emitEvent('wallpaper://changed', { monitorId, source, currentItem: currentAny, transitionUsed: settings.transitionType });
+            emitEvent('wallpaper://changed', { monitorId, source: safeClone(source), currentItem: safeClone(currentAny), transitionUsed: settings.transitionType });
             clearEmptyPhotoRuntime(effectiveMonitorId);
             emitLoadedForPresenting(effectiveMonitorId, null);
             return null;
@@ -3740,7 +3755,7 @@ export function createMockBackend(
           // No fallback and no previous runtime: empty Photo{None} change, Ok.
           // Changed only — nothing presented, so no loaded.
           markEmptyPhotoRuntime(effectiveMonitorId);
-          emitEvent('wallpaper://changed', { monitorId, source, currentItem: null, transitionUsed: settings.transitionType });
+          emitEvent('wallpaper://changed', { monitorId, source: safeClone(source), currentItem: null, transitionUsed: settings.transitionType });
           return null;
         }
       }
@@ -3749,7 +3764,7 @@ export function createMockBackend(
       // used (it hands the display back to the system wallpaper); only the
       // photo_api fall-through uses the global setting. The changed payload
       // carries the apply TARGET id, never the routed source entry.
-      emitEvent('wallpaper://changed', { monitorId, source, currentItem: item, transitionUsed: source.kind === 'none' ? 'crossfade' : settings.transitionType });
+      emitEvent('wallpaper://changed', { monitorId, source: safeClone(source), currentItem: safeClone(item), transitionUsed: source.kind === 'none' ? 'crossfade' : settings.transitionType });
       // Loaded only when something actually presents: a `none` apply (and an
       // empty Photo{None}) hands the display back to the system wallpaper —
       // changed only, no loaded, like Rust.
@@ -3792,9 +3807,17 @@ export function createMockBackend(
           .filter((m) => routedDrawId(m.monitorId) === captureId)
           .map((m) => currentPhotoForMonitor(m.monitorId)),
       ];
-      const stillPath = activeWallpaper
-        ? activeWallpaper.previewPath || null
-        : (drawnCarriers.find((p) => p?.filePath)?.filePath || null);
+      // Empty-runtime source: the routed entry's installed runtime is a
+      // Photo{None} (see `emptyPhotoRuntimeEntries`) — Rust's capture
+      // reads that empty runtime and fails no-still, even when a stale
+      // assignment still sits on a carrier. Consult the empty set for
+      // the capture entry before any carrier still is considered.
+      const captureIsEmptyPhotoRuntime = !activeWallpaper && emptyPhotoRuntimeEntries.has(captureId);
+      const stillPath = captureIsEmptyPhotoRuntime
+        ? null
+        : activeWallpaper
+          ? activeWallpaper.previewPath || null
+          : (drawnCarriers.find((p) => p?.filePath)?.filePath || null);
       if (!stillPath) throw new Error('This wallpaper has no preview image to use as a still');
       return null;
     },
@@ -4569,7 +4592,7 @@ export function createMockBackend(
           const source = monitors.find((m) => m.monitorId === monitorId)?.activeSource ?? ({ kind: 'photo_api' } as WallpaperSource);
           if (current) clearEmptyPhotoRuntime(monitorId);
           else markEmptyPhotoRuntime(monitorId);
-          emitEvent('wallpaper://changed', { monitorId, source, currentItem: current, transitionUsed: settings.transitionType });
+          emitEvent('wallpaper://changed', { monitorId, source: safeClone(source), currentItem: safeClone(current), transitionUsed: settings.transitionType });
           // Loaded only when a photo presents; an empty Photo{None}
           // fallback is changed-only.
           if (current) emitLoadedForPresenting(monitorId, null);
@@ -4666,7 +4689,9 @@ export function createMockBackend(
       if (!handler) throw new Error(`[mockTauri] Unhandled command: ${cmd}`);
       return handler(ownArgs);
     },
-    state: () => ({ photoStatus: photoStatus(), savedAlbums, wallpapers: wallpapersForRead(), monitors, playlists: playlistsForRead(), settings }),
+    // Deep-cloned: test/diagnostic callers must never alias (and mutate)
+    // the mock's stored savedAlbums/monitors/settings rows through state().
+    state: () => ({ photoStatus: photoStatus(), savedAlbums: safeClone(savedAlbums), wallpapers: wallpapersForRead(), monitors: safeClone(monitors), playlists: playlistsForRead(), settings: safeClone(settings) }),
   };
 }
 
@@ -4680,12 +4705,45 @@ export function installBrowserPreviewMocksIfNeeded(currentLabel: string = 'main'
   // invoke field but leaves the internals object) must fall through and
   // reinstall a fresh singleton instead of leaving invoke unusable.
   let invokePresent = false;
+  let installedWindowLabel: string | null = null;
+  let windowsPresent = false;
+  let convertPresent = false;
   try {
-    const internals = (window as unknown as { __TAURI_INTERNALS__?: { invoke?: unknown } })
+    const internals = (window as unknown as { __TAURI_INTERNALS__?: { invoke?: unknown; convertFileSrc?: unknown; metadata?: unknown } })
       .__TAURI_INTERNALS__;
     invokePresent = !!internals && typeof internals.invoke === 'function';
-  } catch { invokePresent = false; }
+    if (internals && typeof internals === 'object') {
+      try { convertPresent = typeof internals.convertFileSrc === 'function'; } catch { convertPresent = false; }
+      try {
+        const metadata = (internals as {
+          metadata?: { currentWindow?: { label?: unknown }; currentWebview?: { label?: unknown; windowLabel?: unknown } };
+        }).metadata;
+        const label = metadata?.currentWindow?.label
+          ?? metadata?.currentWebview?.label
+          ?? metadata?.currentWebview?.windowLabel;
+        installedWindowLabel = typeof label === 'string' && label ? label : null;
+        windowsPresent = installedWindowLabel !== null;
+      } catch { installedWindowLabel = null; windowsPresent = false; }
+    }
+  } catch { invokePresent = false; installedWindowLabel = null; windowsPresent = false; convertPresent = false; }
   if (invokePresent) {
+    // Already live: never reinstall the IPC singleton (that would reset
+    // the backend state, the event bus, and the callback registry under
+    // live listeners) — but repair a PARTIAL install and honor a label
+    // switch. A missing windows metadata or a stale current label gets a
+    // fresh `mockWindows(currentLabel, …)`; a missing/non-function
+    // `convertFileSrc` gets a fresh `mockConvertFileSrc`. With the real
+    // shell present, both are already correct for this window's label,
+    // so neither repair fires.
+    const otherLabel = currentLabel === 'tray-popover' ? 'main' : 'tray-popover';
+    try {
+      if (!windowsPresent || (installedWindowLabel !== null && installedWindowLabel !== currentLabel)) {
+        mockWindows(currentLabel, otherLabel);
+      }
+    } catch { /* repair is best-effort; the live IPC stays usable */ }
+    try {
+      if (!convertPresent) mockConvertFileSrc('macos');
+    } catch { /* repair is best-effort; the live IPC stays usable */ }
     return;
   }
 
@@ -4695,13 +4753,52 @@ export function installBrowserPreviewMocksIfNeeded(currentLabel: string = 'main'
 
   // Minimal event bus (instead of mockIPC's `shouldMockEvents`, whose unlisten
   // leaves stale handler ids behind and logs "Couldn't find callback id").
-  const eventHandlers = new Map<string, number[]>();
+  const eventHandlers = new Map<string, Array<{ id: number; target: unknown }>>();
   /** Guarded `console.error`: a logging failure (or a throwing spy/console)
    *  must never break dispatch isolation below. */
   const safeConsoleError = (...args: unknown[]): void => {
     try { console.error(...args); } catch { /* logging never breaks dispatch */ }
   };
-  const dispatch = (event: string, payload: unknown) => {
+  /** The label an event target names, in any spelling the JS API or a raw
+   *  invoke may use: a bare string, `{label}`, or `{windowLabel}`; null
+   *  when the target names no label (`{kind:'Any'}`, `{kind:'App'}`, …). */
+  const targetLabelOf = (target: unknown): string | null => {
+    try {
+      if (typeof target === 'string') return target;
+      if (target && typeof target === 'object') {
+        const label: unknown = (target as { label?: unknown }).label;
+        if (typeof label === 'string') return label;
+        const windowLabel: unknown = (target as { windowLabel?: unknown }).windowLabel;
+        if (typeof windowLabel === 'string') return windowLabel;
+      }
+    } catch { /* hostile target: no label read */ }
+    return null;
+  };
+  /** An `Any` target (the JS API's default listener target, or no target
+   *  at all) matches every emit target. */
+  const isAnyTarget = (target: unknown): boolean => {
+    try {
+      if (target === undefined || target === null) return true;
+      if (typeof target === 'object') {
+        return (target as { kind?: unknown }).kind === 'Any';
+      }
+    } catch { return false; }
+    return false;
+  };
+  /** Emit-target matching for `emit_to`: `Any` on either side matches;
+   *  otherwise the named labels must be equal (kind spellings —
+   *  AnyLabel/Window/Webview — do not matter, the label does); label-less
+   *  targets fall back to exact structural equality. */
+  const targetsMatch = (listenerTarget: unknown, emitTarget: unknown): boolean => {
+    try {
+      if (isAnyTarget(emitTarget) || isAnyTarget(listenerTarget)) return true;
+      const listenerLabel = targetLabelOf(listenerTarget);
+      const emitLabel = targetLabelOf(emitTarget);
+      if (listenerLabel !== null && emitLabel !== null) return listenerLabel === emitLabel;
+      try { return JSON.stringify(listenerTarget) === JSON.stringify(emitTarget); } catch { return listenerTarget === emitTarget; }
+    } catch { return false; }
+  };
+  const dispatch = (event: string, payload: unknown, emitTarget?: unknown) => {
     // Per-handler isolation: one listener throwing (including a hostile
     // `runCallback`) must not abort delivery to the remaining listeners —
     // and must never reject back into the emitting command (a
@@ -4709,12 +4806,20 @@ export function installBrowserPreviewMocksIfNeeded(currentLabel: string = 'main'
     // invoke because a listener threw on the emit that follows it). The
     // failure is LOGGED (guarded), never swallowed silently: tests and
     // devtools can see which listener failed while the rest still receive
-    // the event.
-    for (const id of [...(eventHandlers.get(event) ?? [])]) {
+    // the event. The payload is CLONED PER LISTENER: one listener mutating
+    // its event object must not leak into another listener's payload (or
+    // back into the emitter's object). With no emit target this is a
+    // broadcast (backend emits and `plugin:event|emit`) delivered to every
+    // listener; `emit_to` passes its target and only matching listeners
+    // receive it.
+    const targeted = emitTarget !== undefined;
+    for (const listener of [...(eventHandlers.get(event) ?? [])]) {
+      const id = listener.id;
+      if (targeted && !targetsMatch(listener.target, emitTarget)) continue;
       try {
         const internals = (window as unknown as { __TAURI_INTERNALS__: { runCallback: (id: number, data: unknown) => void } })
           .__TAURI_INTERNALS__;
-        internals.runCallback(id, { event, id, payload });
+        internals.runCallback(id, { event, id, payload: safeClone(payload) });
       } catch (error) {
         safeConsoleError(`[mockTauri] listener for "${event}" threw`, error);
       }
@@ -4737,7 +4842,12 @@ export function installBrowserPreviewMocksIfNeeded(currentLabel: string = 'main'
           throw new Error('plugin:event|listen: handler must be an unsigned 32-bit integer');
         }
         const id = args.handler;
-        eventHandlers.set(args.event, [...(eventHandlers.get(args.event) ?? []), id]);
+        // Store the listener's event target (`args.target`, cloned so a
+        // later caller mutation cannot re-aim this subscription):
+        // `emit_to` delivery matches against it, broadcast ignores it.
+        let target: unknown;
+        try { target = args.target; } catch { target = undefined; }
+        eventHandlers.set(args.event, [...(eventHandlers.get(args.event) ?? []), { id, target: safeClone(target) }]);
         return id;
       }
       case 'plugin:event|unlisten': {
@@ -4747,13 +4857,22 @@ export function installBrowserPreviewMocksIfNeeded(currentLabel: string = 'main'
           throw new Error('plugin:event|unlisten: eventId must be an unsigned 32-bit integer');
         }
         const event = args.event;
-        eventHandlers.set(event, (eventHandlers.get(event) ?? []).filter((id) => id !== args.eventId));
+        eventHandlers.set(event, (eventHandlers.get(event) ?? []).filter((listener) => listener.id !== args.eventId));
         return null;
       }
-      case 'plugin:event|emit':
+      case 'plugin:event|emit': {
+        if (typeof args.event !== 'string') throw new Error('plugin:event|emit: event name must be a string');
+        // Broadcast emit: every listener for the event receives it.
+        dispatch(args.event, args.payload);
+        return null;
+      }
       case 'plugin:event|emit_to': {
         if (typeof args.event !== 'string') throw new Error('plugin:event|emit: event name must be a string');
-        dispatch(args.event, args.payload);
+        // Targeted emit: only listeners whose stored target matches
+        // `args.target` receive it (see `targetsMatch`).
+        let target: unknown;
+        try { target = args.target; } catch { target = undefined; }
+        dispatch(args.event, args.payload, target);
         return null;
       }
       default:

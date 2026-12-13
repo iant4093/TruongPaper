@@ -931,9 +931,13 @@ impl RotationScheduler {
                 self.deferred_tags.remove(&entry);
             }
         }
-        if !self.position_changes.contains(&entry) {
-            self.position_changes.push(entry);
+        // Dedupe moves an already-queued entry to the back: a fresh queue of
+        // the same entry is the latest word on it, so it must drain after
+        // entries queued in between, not at its first-queued position.
+        if let Some(existing) = self.position_changes.iter().position(|e| e == &entry) {
+            self.position_changes.remove(existing);
         }
+        self.position_changes.push(entry);
         request_replan();
     }
 
@@ -5828,10 +5832,16 @@ mod tests {
             playlist: None,
         };
         assert!(s.plan(secs(t0, 111), &monitors, 0, false).is_empty());
-        assert!(s
-            .plan(secs(t0, 100_000), &monitors, 1, false)
-            .iter()
-            .all(|p| p.monitor_id != "A"));
+        // Existential, not vacuous: B's long-elapsed timer must actually
+        // produce a plan at t+100000, and A (single workshop wallpaper,
+        // shown by the command) must never be among them.
+        let plans = s.plan(secs(t0, 100_000), &monitors, 1, false);
+        assert!(!plans.is_empty(), "B's elapsed timer must plan at t+100000");
+        assert!(
+            plans.iter().any(|p| p.monitor_id == "B"),
+            "expected a plan for B at t+100000, got {plans:?}"
+        );
+        assert!(plans.iter().all(|p| p.monitor_id != "A"));
     }
 
     #[test]
@@ -6141,6 +6151,20 @@ mod tests {
             sch.take_persistable_position_changes(&[]),
             vec![entry.clone()]
         );
+    }
+
+    #[test]
+    fn queue_position_change_tagged_dedupe_moves_the_entry_to_the_back() {
+        let mut sch = RotationScheduler::new(0);
+        let first = ("A".to_string(), "p1".to_string(), 0);
+        let second = ("B".to_string(), "p1".to_string(), 1);
+        sch.queue_position_change_tagged(first.clone(), None);
+        sch.queue_position_change_tagged(second.clone(), None);
+        assert_eq!(sch.position_changes, vec![first.clone(), second.clone()]);
+        // Re-queuing the first entry dedupes it to the back (no duplicate,
+        // and it drains after the entry queued in between).
+        sch.queue_position_change_tagged(first.clone(), None);
+        assert_eq!(sch.position_changes, vec![second, first]);
     }
 
     #[test]

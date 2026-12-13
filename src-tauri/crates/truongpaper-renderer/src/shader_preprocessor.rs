@@ -698,7 +698,12 @@ fn joined_varying_decl_lines(src: &str) -> Vec<String> {
         // `;`, so a whole-line `contains(';')` test suppressed joining
         // and orphaned the continuation declarator. Join until a `;`
         // appears after the tail segment's start instead.
-        let tail_start = first_code.rfind([';', '{', '}']).map_or(0, |at| at + 1);
+        // Masked search (offsets align 1:1): a `;`/`{`/`}` inside a
+        // block comment in the tail is comment text, not a statement
+        // boundary, and must not end/start the tail segment.
+        let tail_start = strip_comments(first_code)
+            .rfind([';', '{', '}'])
+            .map_or(0, |at| at + 1);
         let tail = &first_code[tail_start..];
         if is_starter_segment(tail) {
             let indent_len = first.len() - first.trim_start().len();
@@ -727,7 +732,10 @@ fn joined_varying_decl_lines(src: &str) -> Vec<String> {
             let mut await_resume = true;
             loop {
                 if let Some(c) = &cur {
-                    if c[cur_decl_start..].contains(';') {
+                    // Masked terminator search: a `;` inside a block
+                    // comment accumulated into the declaration does not
+                    // terminate it.
+                    if strip_comments(&c[cur_decl_start..]).contains(';') {
                         if cond_depth == 0 {
                             break;
                         }
@@ -749,7 +757,7 @@ fn joined_varying_decl_lines(src: &str) -> Vec<String> {
                         let emitted = cur.take().unwrap();
                         if resume_prefix.is_none() {
                             let full = resumed_decl_prefix(&strip_comments(&emitted))
-                                .unwrap_or_else(|| emitted.clone());
+                                .unwrap_or_else(|| strip_comments(&emitted));
                             let seg_start = full.rfind([';', '}']).map_or(0, |at| at + 1);
                             resume_prefix = Some(full[seg_start..].to_string());
                         }
@@ -846,7 +854,10 @@ pub fn apply_linked_varying_compatibility(vert_src: &str, frag_src: &str) -> Str
         // segment, and the declarator list is split at its terminating
         // `;` so a same-line tail (`varying vec4 v_X; void main(){}`)
         // never tokenizes into the declarator name (`v_X;`).
-        for seg in core.split([';', '{', '}']) {
+        // Masked split: a `;`/`{`/`}` inside a block comment is not a
+        // boundary (offsets are irrelevant here — names come from the
+        // masked segments themselves).
+        for seg in strip_comments(core).split([';', '{', '}']) {
             if let Some((_, _, rest)) = parse_varying_decl(seg.trim())
                 .filter(|decl| decl.1 == 4 && matches!(decl.0, "varying" | "in"))
             {
@@ -917,11 +928,15 @@ pub fn apply_linked_varying_compatibility(vert_src: &str, frag_src: &str) -> Str
         // offsets (`core` aligns with `trimmed` at its start).
         let mut found: Option<(usize, usize, String, Vec<String>, Vec<String>, String)> = None;
         {
+            // Masked boundary scan (byte-length preserving, so offsets
+            // still index `core`): a `;`/`{`/`}` inside a block comment
+            // is not a statement boundary.
+            let masked_core = strip_comments(core);
             let mut seg_start = 0usize;
             let mut idx = 0usize;
             while idx <= core.len() {
                 let at_end = idx == core.len();
-                let boundary = at_end || matches!(core.as_bytes()[idx], b';' | b'{' | b'}');
+                let boundary = at_end || matches!(masked_core.as_bytes()[idx], b';' | b'{' | b'}');
                 if boundary {
                     let seg = core[seg_start..idx].trim();
                     if let Some((kind, _, rest)) = parse_varying_decl(seg)
@@ -3431,7 +3446,8 @@ pub fn apply_fragment_texcoord_compatibility(frag_src: &str) -> String {
         // declaration sharing its line after a completed statement
         // (`stmt; varying vec4 v_TexCoord;`) never parses whole-line,
         // so the wide check missed it and truncation was skipped.
-        core.split([';', '{', '}']).any(|seg| {
+        // Masked split: boundaries inside block comments don't count.
+        strip_comments(core).split([';', '{', '}']).any(|seg| {
             parse_varying_decl(seg.trim())
                 .filter(|decl| decl.1 >= 3 && matches!(decl.0, "varying" | "in"))
                 .map(|decl| decl.2)
@@ -4602,6 +4618,17 @@ fn truncate_arithmetic_texcoord(src: &str) -> String {
         pre.call_totals
     };
     let all_lines: Vec<&str> = src.lines().collect();
+    // Fully comment-masked twin (byte-length + newline preserving):
+    // neighbour-char reads below come from here so a block/line comment
+    // beside the name (`/*c*/ *`, `+ /*c*/ v_TexCoord`) never masquerades
+    // as an operator/delimiter.
+    let masked_src = strip_comments(src);
+    let mut line_starts: Vec<usize> = vec![0];
+    for (i, b) in src.bytes().enumerate() {
+        if b == b'\n' {
+            line_starts.push(i + 1);
+        }
+    }
     for (line_idx, line) in all_lines.iter().copied().enumerate() {
         let t = line.trim_start();
         if t.starts_with("//") {
@@ -4645,37 +4672,34 @@ fn truncate_arithmetic_texcoord(src: &str) -> String {
             tracker.feed_str(before);
             prefix.push_str(before);
             let so_far: &str = &prefix;
-            let word_start = !before
+            // Global offsets into the fully-masked twin (aligned 1:1
+            // with `src`): both neighbours read from masked text.
+            let line_start = line_starts[line_idx];
+            let rest_start_global = line_start + (line.len() - rest.len());
+            let global = rest_start_global + idx;
+            let before_masked = &masked_src[rest_start_global..global];
+            let after_masked = &masked_src[global + NAME.len()..line_start + line.len()];
+            let word_start = !before_masked
                 .chars()
                 .next_back()
                 .is_some_and(|c| is_ident(c) || c == '.');
-            let word_end = !after.chars().next().is_some_and(is_ident);
+            let word_end = !after_masked.chars().next().is_some_and(is_ident);
             // The following token may sit on a later line (`v_TexCoord\n * scale`):
-            // look ahead across blank/comment lines for the first significant char.
-            // A trailing `// comment` on this line is not a token either: without
-            // stripping it, the next significant char read as the comment's `/`.
-            let after_code = after.split("//").next().unwrap_or(after);
-            let next = after_code.trim_start().chars().next().or_else(|| {
-                all_lines[line_idx + 1..].iter().find_map(|l| {
-                    let t = l.trim_start();
-                    if t.is_empty() || t.starts_with("//") {
-                        None
-                    } else {
-                        t.chars().next()
-                    }
-                })
-            });
-            let prev = before
-                .trim_end()
+            // the masked lookahead skips blank lines and every comment
+            // (a trailing `// comment` or a `/* … */` run reads as
+            // spaces, never as a `/` operator).
+            let after_code = after_masked;
+            let next = masked_src[global + NAME.len()..]
+                .trim_start()
                 .chars()
-                .next_back()
-                .or_else(|| so_far.trim_end().chars().next_back());
+                .next();
+            let prev = masked_src[..global].trim_end().chars().next_back();
             // A compound assignment (`x += v_TexCoord`) reads as arithmetic too, but its
             // preceding char is `=`; check the two-char operator on this line or the
-            // accumulated prefix.
+            // accumulated prefix (masked, both sides).
             let prev_compound = {
-                let b = before.trim_end();
-                let ctx = so_far.trim_end();
+                let b = before_masked.trim_end();
+                let ctx = masked_src[..global].trim_end();
                 ["+=", "-=", "*=", "/=", "%="]
                     .iter()
                     .any(|op| b.ends_with(op) || (b.is_empty() && ctx.ends_with(op)))
@@ -4763,7 +4787,9 @@ fn truncate_arithmetic_texcoord(src: &str) -> String {
                 let bare =
                     matches!(prev, Some(',') | Some('(')) && matches!(next, Some(',') | Some(')'));
                 let unary = matches!(next, Some(',') | Some(')')) && {
-                    let mut t = so_far.trim_end();
+                    // Masked prefix scan: a comment between the unary
+                    // sign and the name reads as spaces, not as `/`.
+                    let mut t = masked_src[..global].trim_end();
                     let mut ok = false;
                     'scan: loop {
                         match t.chars().last() {
@@ -4794,7 +4820,7 @@ fn truncate_arithmetic_texcoord(src: &str) -> String {
                     };
                     let prev_is_op = matches!(prev, Some('*' | '/' | '+' | '-' | '%'));
                     let left_w = if prev_is_op {
-                        let b = before.trim_end();
+                        let b = before_masked.trim_end();
                         b.len().checked_sub(1).and_then(|end| {
                             texcoord_left_operand_width(
                                 &b[..end],
@@ -4902,10 +4928,10 @@ fn truncate_arithmetic_texcoord(src: &str) -> String {
             // narrow a vec4 computation and mismatch in GLSL).
             let mut other_widths: Vec<usize> = Vec::new();
             if prev_compound {
-                let lhs_text = if before.trim().is_empty() {
-                    so_far.trim_end()
+                let lhs_text = if before_masked.trim().is_empty() {
+                    masked_src[..global].trim_end()
                 } else {
-                    before.trim_end()
+                    before_masked.trim_end()
                 };
                 let base = ["+=", "-=", "*=", "/=", "%="]
                     .iter()
@@ -4917,7 +4943,7 @@ fn truncate_arithmetic_texcoord(src: &str) -> String {
                     other_widths.push(w);
                 }
             } else if prev.is_some_and(is_op) {
-                let b = before.trim_end();
+                let b = before_masked.trim_end();
                 if b.len() > 1 {
                     if let Some(w) = texcoord_left_operand_width(
                         &b[..b.len() - 1],
@@ -6375,8 +6401,11 @@ fn convert_plain_scalar_statement(
         // Comment-masked core for the return/`=` searches below
         // (byte-length preserving, so offsets index `core`): an `=` or
         // bracket inside a block comment previously hid the real
-        // assignment or read as the LHS.
-        let masked_core = strip_comments(core);
+        // assignment or read as the LHS. Trimmed on the MASKED text:
+        // a leading block comment (`/*c*/ return …`) masks to spaces,
+        // so the raw `starts_with("return")` missed the statement.
+        let masked_owned = strip_comments(core);
+        let masked_core = masked_owned.trim_start();
         let replacement: Option<String> = (|| -> Option<String> {
             if masked_core.starts_with("return")
                 && masked_core[6..]
@@ -8242,8 +8271,14 @@ fn rewrite_modulo_typed_dims(
         if max_bracket_depth(&candidate) > MAX_SHADER_NESTING {
             break;
         }
+        // Left-to-right cursor, never reset: everything up to the end
+        // of the inserted `, ` (just before the wrapped right operand)
+        // is decided — integer-kept `%`s, comment `%`s, and the just
+        // rewritten operator — so the next search resumes there in a
+        // single pass instead of rescanning from 0 after every rewrite
+        // (which re-decided every earlier `%` per rewrite).
+        searched = lstart + "mod(".len() + left_wrapped.len() + left_suffix.len() + ", ".len();
         s = candidate;
-        searched = 0;
     }
     s
 }
@@ -9626,7 +9661,151 @@ fn eval_int_expr(expr: &str, defines: &HashMap<String, usize>) -> Option<i64> {
             self.skip_ws();
             self.bytes.get(self.pos).copied()
         }
+        fn cast_kind_of(ty: &str) -> Option<&'static str> {
+            match ty {
+                "int" | "int32_t" | "int32" => Some("i32"),
+                "uint" | "uint32_t" | "uint32" => Some("u32"),
+                "short" | "int16_t" | "int16" => Some("i16"),
+                "ushort" | "uint16_t" | "uint16" => Some("u16"),
+                "char" | "int8_t" | "int8" | "s8" => Some("i8"),
+                "uchar" | "uint8_t" | "uint8" | "u8" => Some("u8"),
+                "long" | "int64_t" | "int64" | "longlong" | "ulong" | "uint64_t" | "uint64" => {
+                    Some("i64")
+                }
+                "float" | "double" => Some("f64"),
+                "bool" => Some("bool"),
+                _ => None,
+            }
+        }
+        fn apply_cast(kind: &str, v: i64) -> i64 {
+            match kind {
+                "i32" => v as i32 as i64,
+                "u32" => v as u32 as i64,
+                "i16" => v as i16 as i64,
+                "u16" => v as u16 as i64,
+                "i8" => v as i8 as i64,
+                "u8" => v as u8 as i64,
+                "f64" => v as f64 as i64,
+                "bool" => (v != 0) as i64,
+                _ => v,
+            }
+        }
+        /// Parenthesized-type cast (`(int)(expr)`, `(unsigned
+        /// long)x`): the `(` factor branch would otherwise read the
+        /// type name as a parenthesized value. Outer `None` = not a
+        /// paren cast (position restored); `Some(None)` = cast commit
+        /// but the operand failed to fold.
+        fn try_paren_cast(&mut self) -> Option<Option<i64>> {
+            let save = self.pos;
+            self.pos += 1;
+            self.skip_ws();
+            let wstart = self.pos;
+            while self.pos < self.bytes.len()
+                && ((self.bytes[self.pos] as char).is_ascii_alphanumeric()
+                    || self.bytes[self.pos] == b'_')
+            {
+                self.pos += 1;
+            }
+            let w1 = std::str::from_utf8(&self.bytes[wstart..self.pos]).ok()?;
+            if w1.is_empty() {
+                self.pos = save;
+                return None;
+            }
+            let mut ty: &str = w1;
+            if w1 == "unsigned" || w1 == "signed" {
+                let save2 = self.pos;
+                self.skip_ws();
+                let s2 = self.pos;
+                while self.pos < self.bytes.len()
+                    && ((self.bytes[self.pos] as char).is_ascii_alphanumeric()
+                        || self.bytes[self.pos] == b'_')
+                {
+                    self.pos += 1;
+                }
+                match std::str::from_utf8(&self.bytes[s2..self.pos]) {
+                    Ok("int") => ty = if w1 == "unsigned" { "uint" } else { "int" },
+                    Ok("long") => ty = if w1 == "unsigned" { "ulong" } else { "long" },
+                    _ => {
+                        self.pos = save2;
+                        ty = if w1 == "unsigned" { "uint" } else { "int" };
+                    }
+                }
+            }
+            let Some(kind) = Self::cast_kind_of(ty) else {
+                self.pos = save;
+                return None;
+            };
+            if self.peek() != Some(b')') {
+                self.pos = save;
+                return None;
+            }
+            self.pos += 1;
+            if self.depth >= MAX_EXPR_RECURSION_DEPTH {
+                return Some(None);
+            }
+            self.depth += 1;
+            let v = self.factor();
+            self.depth -= 1;
+            Some(v.map(|x| Self::apply_cast(kind, x)))
+        }
         fn expr(&mut self) -> Option<i64> {
+            // C/GLSL precedence, loosest first: `|` ^ `&` `<<`/`>>`
+            // additive multiplicative. Bitwise/shift operands are
+            // constant expressions in defines and bracket dimensions
+            // alike, so they evaluate here instead of failing closed
+            // (bracket_dim_count and the define re-emit fold through
+            // this parser).
+            let mut lhs = self.xor_expr()?;
+            loop {
+                if self.peek() == Some(b'|') {
+                    self.pos += 1;
+                    lhs |= self.xor_expr()?;
+                } else {
+                    return Some(lhs);
+                }
+            }
+        }
+        fn xor_expr(&mut self) -> Option<i64> {
+            let mut lhs = self.and_expr()?;
+            loop {
+                if self.peek() == Some(b'^') {
+                    self.pos += 1;
+                    lhs ^= self.and_expr()?;
+                } else {
+                    return Some(lhs);
+                }
+            }
+        }
+        fn and_expr(&mut self) -> Option<i64> {
+            let mut lhs = self.shift_expr()?;
+            loop {
+                if self.peek() == Some(b'&') {
+                    self.pos += 1;
+                    lhs &= self.shift_expr()?;
+                } else {
+                    return Some(lhs);
+                }
+            }
+        }
+        fn shift_expr(&mut self) -> Option<i64> {
+            let mut lhs = self.additive()?;
+            loop {
+                match self.peek() {
+                    Some(b'<') if self.bytes.get(self.pos + 1) == Some(&b'<') => {
+                        self.pos += 2;
+                        let rhs = self.additive()?;
+                        lhs = lhs.checked_shl(u32::try_from(rhs).ok()?)?;
+                    }
+                    Some(b'>') if self.bytes.get(self.pos + 1) == Some(&b'>') => {
+                        self.pos += 2;
+                        let rhs = self.additive()?;
+                        lhs = lhs.checked_shr(u32::try_from(rhs).ok()?)?;
+                    }
+                    _ => return Some(lhs),
+                }
+            }
+        }
+        fn additive(&mut self) -> Option<i64> {
             let mut lhs = self.term()?;
             loop {
                 match self.peek() {
@@ -9676,6 +9855,10 @@ fn eval_int_expr(expr: &str, defines: &HashMap<String, usize>) -> Option<i64> {
         fn factor(&mut self) -> Option<i64> {
             match self.peek()? {
                 b'(' => {
+                    // Parenthesized-type cast (`(int)(expr)`).
+                    if let Some(cast) = self.try_paren_cast() {
+                        return cast;
+                    }
                     // Depth cap: `((((…` / `-----…` in a define or array
                     // length must fail closed, not overflow the stack.
                     if self.depth >= MAX_EXPR_RECURSION_DEPTH {
@@ -9711,6 +9894,26 @@ fn eval_int_expr(expr: &str, defines: &HashMap<String, usize>) -> Option<i64> {
                     let v = self.factor();
                     self.depth -= 1;
                     v
+                }
+                b'~' => {
+                    if self.depth >= MAX_EXPR_RECURSION_DEPTH {
+                        return None;
+                    }
+                    self.pos += 1;
+                    self.depth += 1;
+                    let v = self.factor();
+                    self.depth -= 1;
+                    v.map(|x| !x)
+                }
+                b'!' => {
+                    if self.depth >= MAX_EXPR_RECURSION_DEPTH {
+                        return None;
+                    }
+                    self.pos += 1;
+                    self.depth += 1;
+                    let v = self.factor();
+                    self.depth -= 1;
+                    v.map(|x| (x == 0) as i64)
                 }
                 b'0'..=b'9' => {
                     let start = self.pos;
@@ -9767,6 +9970,53 @@ fn eval_int_expr(expr: &str, defines: &HashMap<String, usize>) -> Option<i64> {
                         self.pos += 1;
                     }
                     let name = std::str::from_utf8(&self.bytes[start..self.pos]).ok()?;
+                    // Integer casts (`(int)expr`, `(uint)(expr)`,
+                    // `(unsigned long)expr`, …) fold through the cast:
+                    // defined widths truncate/wrap like the typed
+                    // conversion, so `[ (int)(1 << 4) ]` dimensions and
+                    // shift-built defines resolve instead of failing.
+                    let mut ty_name: &str = name;
+                    if name == "unsigned" || name == "signed" {
+                        let save = self.pos;
+                        self.skip_ws();
+                        let wstart = self.pos;
+                        while self.pos < self.bytes.len()
+                            && ((self.bytes[self.pos] as char).is_ascii_alphanumeric()
+                                || self.bytes[self.pos] == b'_')
+                        {
+                            self.pos += 1;
+                        }
+                        match std::str::from_utf8(&self.bytes[wstart..self.pos]) {
+                            Ok("int") => ty_name = if name == "unsigned" { "uint" } else { "int" },
+                            Ok("long") => {
+                                ty_name = if name == "unsigned" { "ulong" } else { "long" }
+                            }
+                            _ => {
+                                self.pos = save;
+                                ty_name = if name == "unsigned" { "uint" } else { "int" };
+                            }
+                        }
+                    }
+                    let cast = Self::cast_kind_of(ty_name);
+                    if let Some(kind) = cast {
+                        if self.peek() == Some(b'(') {
+                            if self.depth >= MAX_EXPR_RECURSION_DEPTH {
+                                return None;
+                            }
+                            self.pos += 1;
+                            self.depth += 1;
+                            // Functional cast (`uint(expr)`): the
+                            // argument is a full expression.
+                            let v = self.expr();
+                            self.depth -= 1;
+                            let v = v?;
+                            if self.peek()? != b')' {
+                                return None;
+                            }
+                            self.pos += 1;
+                            return Some(Self::apply_cast(kind, v));
+                        }
+                    }
                     // A following `(` is a call, not a define value.
                     if self.peek() == Some(b'(') {
                         return None;
@@ -12607,14 +12857,25 @@ pub struct UniformCommentMetadata {
 /// wins, with the last winning an equal-size tie (the joined-comment
 /// semantics existing parsers rely on).
 fn extract_comment_json_object(comment: &str) -> Option<Value> {
+    // Single left-to-right pass: each candidate `{` is matched once;
+    // a successfully parsed outermost object is recorded and the
+    // cursor jumps past its end, so nested candidates inside it are
+    // never tried (outermost-first by construction, no O(c²)
+    // containment sweep, no candidate clones). A balanced span that
+    // fails to parse (or isn't an object) and unbalanced spans advance
+    // by one so a valid inner object still wins — but failed attempts
+    // are capped, so a crafted `{{{{…` comment cannot force a rescan
+    // per brace.
+    const MAX_FAILED_CANDIDATES: usize = 64;
     let bytes = comment.as_bytes();
-    let starts: Vec<usize> = bytes
-        .iter()
-        .enumerate()
-        .filter_map(|(i, &b)| (b == b'{').then_some(i))
-        .collect();
-    let mut candidates: Vec<(usize, usize, Value)> = Vec::new();
-    for start in starts {
+    let mut best: Option<(usize, Value)> = None;
+    let mut pos = 0usize;
+    let mut failed = 0usize;
+    while pos < bytes.len() {
+        let Some(rel) = bytes[pos..].iter().position(|&b| b == b'{') else {
+            break;
+        };
+        let start = pos + rel;
         let (mut depth, mut in_str, mut esc, mut end) = (0i32, false, false, None);
         for (off, &ch) in bytes[start..].iter().enumerate() {
             if in_str {
@@ -12643,28 +12904,35 @@ fn extract_comment_json_object(comment: &str) -> Option<Value> {
                 _ => {}
             }
         }
-        if let Some(end) = end {
-            if let Ok(v) = Value::parse(&comment[start..=end]) {
-                if matches!(v, Value::Object(_)) {
-                    candidates.push((start, end, v));
+        match end {
+            Some(end) => {
+                let parsed = Value::parse(&comment[start..=end])
+                    .ok()
+                    .filter(|v| matches!(v, Value::Object(_)));
+                match parsed {
+                    Some(v) => {
+                        let len = end + 1 - start;
+                        if best.as_ref().is_none_or(|(blen, _)| len >= *blen) {
+                            best = Some((len, v));
+                        }
+                        pos = end + 1;
+                    }
+                    None => {
+                        failed += 1;
+                        if failed > MAX_FAILED_CANDIDATES {
+                            break;
+                        }
+                        pos = start + 1;
+                    }
                 }
             }
-        }
-    }
-    // Outermost-first: drop every candidate contained inside another
-    // complete object, then take the largest remaining span (the last
-    // one on an equal-size tie, preserving joined-comment last-wins).
-    let mut best: Option<(usize, Value)> = None;
-    for (idx, &(start, end, _)) in candidates.iter().enumerate() {
-        let contained = candidates.iter().enumerate().any(|(j, &(s2, e2, _))| {
-            j != idx && s2 <= start && e2 >= end && (s2 < start || e2 > end)
-        });
-        if contained {
-            continue;
-        }
-        let len = end + 1 - start;
-        if best.as_ref().is_none_or(|(blen, _)| len >= *blen) {
-            best = Some((len, candidates[idx].2.clone()));
+            None => {
+                failed += 1;
+                if failed > MAX_FAILED_CANDIDATES {
+                    break;
+                }
+                pos = start + 1;
+            }
         }
     }
     best.map(|(_, v)| v)
@@ -13249,6 +13517,20 @@ mod compat_tests {
         assert_eq!(eval_int_expr("0x10u", &none), Some(16));
         assert_eq!(eval_int_expr("0x10ul + 16L", &none), Some(32));
         assert_eq!(eval_int_expr("16u * 2U", &none), Some(32));
+        // Shifts, bitwise ops, casts, and unary operators fold with
+        // C precedence (so bracket dimensions and defines built from
+        // them resolve instead of counting as 1 / dropping).
+        assert_eq!(eval_int_expr("1 << 4", &none), Some(16));
+        assert_eq!(eval_int_expr("256 >> 4", &none), Some(16));
+        assert_eq!(eval_int_expr("(1 << 4) | 2", &none), Some(18));
+        assert_eq!(eval_int_expr("0xF0 & 0x3C", &none), Some(0x30));
+        assert_eq!(eval_int_expr("0xFF ^ 0x0F", &none), Some(0xF0));
+        assert_eq!(eval_int_expr("~0 >> 4", &none), Some(-1));
+        assert_eq!(eval_int_expr("(int)(16 >> 2)", &none), Some(4));
+        assert_eq!(eval_int_expr("(uint)8 + 1", &none), Some(9));
+        assert_eq!(eval_int_expr("(1 << 2) + 1 << 3", &none), Some(40));
+        assert_eq!(eval_int_expr("1 << 64", &none), None);
+        assert_eq!(eval_int_expr("1 << -1", &none), None);
     }
 
     #[test]
@@ -14389,10 +14671,9 @@ mod compat_tests {
             let isrc = format!("float f({q} int g_I) {{ return 1.0; }}\n");
             assert!(declared_integer_names(&isrc).contains("g_I"), "{q}");
         }
-        // (25) Shifts are unsupported (fail closed, no panic) and
-        // div/rem by zero plus negating MIN fail closed.
+        // (25) Div/rem by zero plus negating MIN fail closed.
         let empty: HashMap<String, usize> = HashMap::new();
-        assert_eq!(eval_int_expr("1 << 4", &empty), None);
+        assert_eq!(eval_int_expr("1 << 4", &empty), Some(16));
         assert_eq!(eval_int_expr("5 / 0", &empty), None);
         assert_eq!(eval_int_expr("5 % 0", &empty), None);
         assert_eq!(eval_int_expr("-(-9223372036854775807 - 1)", &empty), None);

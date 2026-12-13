@@ -2,8 +2,8 @@
 // changed right there instead of on another page.
 import React, { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { SkipForward, Trash2 } from 'lucide-react';
-import { FIT_MODE_HINT, FIT_MODE_LABEL, PHOTO_POOL_OPTIONS, PHOTO_ROTATION_INTERVALS, TRANSITION_LABEL, plural, rustTrim } from '../lib/format';
-import { currentWallpaperForMonitor, useAppStore } from '../store/useAppStore';
+import { FIT_MODE_HINT, FIT_MODE_LABEL, PHOTO_POOL_OPTIONS, PHOTO_ROTATION_INTERVALS, TRANSITION_LABEL, plural, rustTrim, sourceKey } from '../lib/format';
+import { currentWallpaperForMonitor, isApplicationWallpaperType, useAppStore } from '../store/useAppStore';
 import { confirmAction, toast } from '../store/feedback';
 import type { AppSettings, FilterMode, FitMode, Playlist, TransitionType } from '../types/ipc';
 import { bumpSavingCount, isBackupImporting, useSettingsBusy } from './settingsBusy';
@@ -11,7 +11,7 @@ import { Dropdown } from './Dropdown';
 import { PlaylistEditor, TRANSITION_LENGTHS, playlistIsValid, type PlaylistModeStash } from './PlaylistEditor';
 import { isAnyPlaylistsBusy, setPlaylistsBusy, usePlaylistsBusy } from './playlistsBusy';
 import { ToggleRow } from './ui';
-import { isSpanEligibleMonitor, routedSpanPhoto, spanSourceMonitor } from './views/MonitorsView';
+import { geometryOriginMonitor, isSpanEligibleMonitor, routedSpanPhoto, spanSourceMonitor } from './views/MonitorsView';
 
 const saved = (action: Promise<unknown>) => action.then(() => toast.success('Saved'), (err) => toast.error(err));
 
@@ -334,6 +334,40 @@ const findStoredPlaylistById = (playlistId: unknown): Playlist | undefined => {
   } catch { return undefined; }
 };
 
+/** Canonical pinned-native test (PlaybackBar `isPinnedNativePlaybackType`
+ *  parity): video/web by Rust-trimmed case-folded type, application via
+ *  the store's trust classifier — a padded/cased stored type still pins. */
+const isPinnedNativeType = (type: unknown): boolean => {
+  const canonical = typeof type === 'string' ? rustTrim(type).toLowerCase() : '';
+  return canonical === 'video' || canonical === 'web' || isApplicationWallpaperType(type);
+};
+
+/** Strong-evidence span gate (PlaybackBar `drawnPlaybackFor` parity):
+ *  `spanSourceMonitor`'s bare-primary return is a last-resort fallback
+ *  with no backend/geometry/group evidence landed yet, so switching the
+ *  drawn entry on it alone would present the primary's picture on a
+ *  display that may draw its own runtime. Switch only on strong
+ *  evidence: a backend `spanSourceId` EQUALS the resolved source, the
+ *  geometry origin is the resolved source, or a routed group (≥2
+ *  non-pinned displays on the source's exact non-default source — never
+ *  a default `photo_api`/`none` group) shares it. */
+const hasStrongSpanEvidence = (state: ReturnType<typeof useAppStore.getState>, spanSource: NonNullable<ReturnType<typeof spanSourceMonitor>>): boolean => {
+  const backendStampMatches = state.monitors.some((m) => { try { return !!m && !!m.spanSourceId && m.spanSourceId === spanSource.monitorId; } catch { return false; } });
+  const spanKind = (() => { try { return spanSource.activeSource?.kind; } catch { return undefined; } })();
+  const routedGroupSize = spanKind !== 'none' && spanKind !== 'photo_api'
+    ? state.monitors.filter((m) => {
+        try {
+          if (!m || sourceKey(m.activeSource) !== sourceKey(spanSource.activeSource)) return false;
+          const memberItem = currentWallpaperForMonitor(m, state.wallpapers, state.photoStatus).wallpaper;
+          return !(memberItem && isPinnedNativeType(memberItem.type));
+        } catch { return false; }
+      }).length
+    : 0;
+  return backendStampMatches
+    || geometryOriginMonitor(state.monitors)?.monitorId === spanSource.monitorId
+    || routedGroupSize >= 2;
+};
+
 /** The item identity a display actually DRAWS, span-routed (PlaybackBar
  *  `drawnPlaybackFor` parity): itself, or — in span mode, when the routed
  *  span source is span-eligible and this display is not pinned to its own
@@ -360,13 +394,15 @@ const drawnItemIdForMonitor = (state: ReturnType<typeof useAppStore.getState>, m
     let drawsSpan = false;
     if (state.settings?.multiMonitorMode === 'span') {
       const spanSource = spanSourceMonitor(state.monitors, state.wallpapers, state.photoStatus, state.settings?.multiMonitorMode === 'span');
-      if (spanSource) {
+      // Strong-evidence gate (see hasStrongSpanEvidence): the bare-primary
+      // fallback span source is NOT treated as drawn.
+      if (spanSource && hasStrongSpanEvidence(state, spanSource)) {
         if (spanSource.monitorId === monitor.monitorId) {
           drawn = spanSource;
           drawsSpan = true;
         } else {
           const ownItem = currentWallpaperForMonitor(monitor, state.wallpapers, state.photoStatus).wallpaper;
-          const pinnedNative = !!ownItem && (ownItem.type === 'video' || ownItem.type === 'web' || ownItem.type === 'application');
+          const pinnedNative = !!ownItem && isPinnedNativeType(ownItem.type);
           if (!pinnedNative && isSpanEligibleMonitor(spanSource, state.monitors, state.wallpapers, state.photoStatus)) {
             drawn = spanSource;
             drawsSpan = true;
@@ -406,13 +442,15 @@ const drawnRoutingSnapshotForMonitor = (state: ReturnType<typeof useAppStore.get
     let drawsSpan = false;
     if (state.settings?.multiMonitorMode === 'span') {
       const spanSource = spanSourceMonitor(state.monitors, state.wallpapers, state.photoStatus, state.settings?.multiMonitorMode === 'span');
-      if (spanSource) {
+      // Strong-evidence gate (see hasStrongSpanEvidence): the bare-primary
+      // fallback span source is NOT treated as drawn.
+      if (spanSource && hasStrongSpanEvidence(state, spanSource)) {
         if (spanSource.monitorId === monitor.monitorId) {
           drawn = spanSource;
           drawsSpan = true;
         } else {
           const ownItem = currentWallpaperForMonitor(monitor, state.wallpapers, state.photoStatus).wallpaper;
-          const pinnedNative = !!ownItem && (ownItem.type === 'video' || ownItem.type === 'web' || ownItem.type === 'application');
+          const pinnedNative = !!ownItem && isPinnedNativeType(ownItem.type);
           if (!pinnedNative && isSpanEligibleMonitor(spanSource, state.monitors, state.wallpapers, state.photoStatus)) {
             drawn = spanSource;
             drawsSpan = true;

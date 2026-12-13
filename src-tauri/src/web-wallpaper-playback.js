@@ -460,7 +460,17 @@
       if (staleBudgetSpare && detectionGen !== undefined
           && state.lastObserverDrainGen >= 0
           && state.gen > state.lastObserverDrainGen
-          && state.syncResetEpisode === state.lastObserverDrainSyncEpisode) return;
+          && state.syncResetEpisode === state.lastObserverDrainSyncEpisode) {
+        // Mirror the fingerprint spare below (round-43): the spare covers
+        // this intent whichever leg scheduled it, so cancel a pending
+        // async-reset clear keyed on the same generation instead of
+        // letting an earlier leg's deferred clear drop it anyway.
+        if (state.pending && state.pending.gen === state.gen) {
+          state.pending = null;
+          pendingAsyncResetMedia.delete(element);
+        }
+        return;
+      }
       // Play-time fingerprint spare (round-33, item 2): the current
       // intent was recorded by a wrapped `play()` that already saw
       // THIS appended source as a child, so the play is post-append
@@ -850,9 +860,15 @@
   try { volume = Object.getOwnPropertyDescriptor(media, 'volume'); } catch {}
   function syncMedia(element) {
     if (!volume || typeof volume.get !== 'function' || typeof volume.set !== 'function') return;
-    if (!mediaLevels.has(element)) mediaLevels.set(element, volume.get.call(element));
-    const level = mediaLevels.get(element) * (routedMedia.has(element) ? 1 : masterVolume);
-    if (volume.get.call(element) !== level) volume.set.call(element, level);
+    // Guarded accessors (round-43): a throwing native `volume` getter (or
+    // setter) for this element must not escape into track/play paths or
+    // abort a sweep — the sync is simply skipped for this element and a
+    // later sweep retries (no level is recorded off a throwing read).
+    try {
+      if (!mediaLevels.has(element)) mediaLevels.set(element, volume.get.call(element));
+      const level = mediaLevels.get(element) * (routedMedia.has(element) ? 1 : masterVolume);
+      if (volume.get.call(element) !== level) volume.set.call(element, level);
+    } catch {}
   }
   // Configurable check + guarded install (round-42), mirroring the
   // `src`/`srcObject` traps below: a non-configurable `volume` (or a
@@ -1575,6 +1591,17 @@
       // `<source>` snapshot (round-33, item 2) so a pure append that
       // preceded this play is spared by its observer leg.
       trackMedia(this);
+      // Already-playing element (round-43, mirror of the Animation
+      // `play()` twin below): returning without the native call would
+      // leave a sounding element running straight through the host
+      // pause. Pause it now (`pauseMedia` records the resume intent
+      // and pauses natively); the capture-snapshot record after it
+      // re-stamps the same intent for the fingerprint spare. Guarded
+      // like the Animation post-start leg: a throwing `paused`/`ended`
+      // read must not escape into the page's `play()` call.
+      try {
+        if (!this.paused && !this.ended) pauseMedia(this);
+      } catch {}
       recordDeferredPlay(this, true);
       return Promise.resolve();
     }
@@ -1738,6 +1765,16 @@
         try { syncMedia(element); } catch {}
       });
     } catch {}
+    // Shadow-tree media (round-43): `document.querySelectorAll` never
+    // reaches inside a shadow root, so query every wired root too
+    // (mirroring `collectAnimations`/`subframeWindows`).
+    for (const root of [...wiredShadowRoots]) {
+      try {
+        root.querySelectorAll?.('video, audio')?.forEach?.((element) => {
+          try { syncMedia(element); } catch {}
+        });
+      } catch {}
+    }
     // A was-playing element removed while playing is parked OUT of
     // `activeMedia` but keeps sounding while detached: the volume
     // sweep must still reach it (the park itself is kept for the
@@ -2579,9 +2616,42 @@
         }
       }
       smilRateLast = typeof time === 'number' ? time : null;
-      smilRateHandle = requestFrame(step);
+      scheduleStep();
     };
-    smilRateHandle = requestFrame(step);
+    // Guarded schedule with a timer fallback (round-43): a throwing native
+    // `requestFrame` must neither escape (initial arm, from the observer /
+    // unpause callers) nor silently kill the stepper (re-arm inside
+    // `step`, where the handle was already cleared). On a throw, re-arm
+    // `step` through the captured native timer instead; the timer firing
+    // carries no rAF timestamp, so stamp it from the native perf clock
+    // (a numeric argument, when a caller supplies one, wins). Both legs
+    // are guarded: if the timer arm also throws, the handle stays `null`
+    // and the next external sync retries the whole schedule.
+    function scheduleStep() {
+      try {
+        const handle = requestFrame(step);
+        if (handle === null || handle === undefined) throw new Error('requestFrame returned no handle');
+        smilRateHandle = handle;
+        return;
+      } catch {}
+      smilRateHandle = null;
+      try {
+        const timer = typeof realSetTimeout === 'function' ? realSetTimeout : null;
+        if (!timer) return;
+        const handle = timer((time) => {
+          let stamp = typeof time === 'number' ? time : null;
+          if (stamp === null) {
+            try { stamp = typeof realPerfNow === 'function' ? realPerfNow() : null; }
+            catch { stamp = null; }
+          }
+          step(stamp);
+        }, 16);
+        smilRateHandle = handle === null || handle === undefined ? {} : handle;
+      } catch {
+        smilRateHandle = null;
+      }
+    }
+    scheduleStep();
   }
 
   function pauseAnimations() {
@@ -2840,9 +2910,15 @@
             nativeAnimTimingSet.call(this, value);
             if (paused && !isRevealAnimation(this)) {
               try { syncAnimationRate(this); } catch {}
-              try {
-                if (this.playState === 'running') hostPauseAnimation(this);
-              } catch {}
+              // Unknown `playState` reads as running (round-43, mirroring
+              // the per-instance trap in `wrapAnimationPause`): a throwing
+              // getter must not skip the re-pause and leave a
+              // seek-restarted animation running through the host pause.
+              let playState;
+              try { playState = this.playState; } catch { playState = 'running'; }
+              if (playState === 'running') {
+                try { hostPauseAnimation(this); } catch {}
+              }
             }
           },
         });
@@ -3439,6 +3515,15 @@
           try { syncRate(element); } catch {}
         });
       } catch {}
+      // Shadow-tree media (round-43): query every wired shadow root too —
+      // the document query above never reaches inside one.
+      for (const root of [...wiredShadowRoots]) {
+        try {
+          root.querySelectorAll?.('video, audio')?.forEach?.((element) => {
+            try { syncRate(element); } catch {}
+          });
+        } catch {}
+      }
       for (const element of activeMedia) { try { syncRate(element); } catch {} }
       // Detached was-playing parks (see the volume sweep): rate must
       // reach an element still sounding while detached, park kept.
@@ -3588,7 +3673,14 @@
         const cur = stack.pop();
         if (!cur || (typeof cur !== 'object' && typeof cur !== 'function') || seen.has(cur)) continue;
         seen.add(cur);
-        if (cur.tagName === 'IFRAME') syncInsertedSubframe(cur);
+        // Per-node guarded `tagName` (round-43): a throwing getter on one
+        // node must not abort the whole walk (the outer catch would skip
+        // every later node, iframes included). Treat it as a non-iframe
+        // and keep walking — the shadow/children legs below are each
+        // guarded per node, so this subtree is still reached.
+        let tagName;
+        try { tagName = cur.tagName; } catch { tagName = undefined; }
+        if (tagName === 'IFRAME') syncInsertedSubframe(cur);
         try {
           const root = cur.shadowRoot || closedShadowRoots.get(cur);
           if (root && !seen.has(root)) stack.push(root);
@@ -3680,6 +3772,16 @@
           try { pauseMedia(element); } catch {}
         });
       } catch {}
+      // Shadow-tree media (round-43): the document query above never
+      // reaches inside a shadow root, so query every wired root too —
+      // an unpaused shadow-tree element must not sound through the pause.
+      for (const root of [...wiredShadowRoots]) {
+        try {
+          root.querySelectorAll?.('video, audio')?.forEach?.((element) => {
+            try { pauseMedia(element); } catch {}
+          });
+        } catch {}
+      }
       // Detached was-playing parks are out of `activeMedia` and out of
       // the document query, but still sounding: pause them here too.
       // `pauseMedia` records the resume intent in `playingMedia`

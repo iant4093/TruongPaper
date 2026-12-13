@@ -656,21 +656,31 @@ fn png_ancillary_retained_bound<R: BufRead + Seek>(
     // decoder and charged below. The first chunk at/after that point
     // is the single post-final chunk a one-frame decode peeks at
     // (header only) before stopping: it charges 0 and ends the walk.
-    let final_idat_end: Option<u64> = {
+    // Budget-exhausted prescan: running the full `1 << 20` header budget
+    // without reaching IEND/EOF means the `final_idat_end` below may be
+    // stale (a later real IDAT/ancillary lies beyond the prescan), so the
+    // main walk would stop early and undercharge inter-IDAT ancillary
+    // that a one-frame decode retains. Fail closed instead (see the
+    // `prescan_exhausted` return in the main walk).
+    let (final_idat_end, prescan_exhausted): (Option<u64>, bool) = {
         let mut scan_rel = 8u64;
         let mut end: Option<u64> = None;
+        let mut exhausted = true;
         for _ in 0..(1 << 20) {
             if stream_len_rel.is_some_and(|len| scan_rel.saturating_add(8) > len) {
+                exhausted = false;
                 break;
             }
             if reader
                 .seek(SeekFrom::Start(start.saturating_add(scan_rel)))
                 .is_err()
             {
+                exhausted = false;
                 break;
             }
             let mut header = [0u8; 8];
             if reader.read_exact(&mut header).is_err() {
+                exhausted = false;
                 break;
             }
             let scan_len = u64::from(u32::from_be_bytes([
@@ -678,6 +688,7 @@ fn png_ancillary_retained_bound<R: BufRead + Seek>(
             ]));
             let ty = &header[4..8];
             if ty == b"IEND" {
+                exhausted = false;
                 break;
             }
             let data_end = scan_rel.saturating_add(8).saturating_add(scan_len);
@@ -686,11 +697,12 @@ fn png_ancillary_retained_bound<R: BufRead + Seek>(
             }
             let next = data_end.saturating_add(4);
             if next <= scan_rel {
+                exhausted = false;
                 break;
             }
             scan_rel = next;
         }
-        end
+        (end, exhausted)
     };
     let mut seen_idat = false;
     macro_rules! finish_bound {
@@ -721,6 +733,12 @@ fn png_ancillary_retained_bound<R: BufRead + Seek>(
         } else {
             0
         }
+    }
+    if prescan_exhausted {
+        // Fail closed at the cap (never the partial `finish_bound!`):
+        // `final_idat_end` may predate the real final IDAT, so stopping
+        // the walk there would undercharge retained ancillary.
+        return MAX_DECODE_BYTES;
     }
     for _ in 0..(1 << 20) {
         if stream_len_rel.is_some_and(|len| rel.saturating_add(8) > len) {
@@ -939,7 +957,19 @@ fn png_ancillary_retained_bound<R: BufRead + Seek>(
                     return MAX_DECODE_BYTES;
                 }
             }
-            _ => {}
+            _ => {
+                // Uncounted ancillary (and any other) chunk: the png
+                // reader still buffers the whole chunk through the ONE
+                // reused raw chunk buffer, so charge its growth delta
+                // (updating the running maximum) exactly like the
+                // counted arms — an uncharged large ancillary chunk
+                // (e.g. a huge `gAMA`/`pHYs`/unknown chunk) otherwise
+                // grew the real buffer for free.
+                let raw_delta = raw_growth_delta(&mut max_raw_chunk_len, chunk_len);
+                if charge(&mut bound, raw_delta) {
+                    return MAX_DECODE_BYTES;
+                }
+            }
         }
         rel = rel
             .saturating_add(8)

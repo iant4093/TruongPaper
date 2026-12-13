@@ -703,9 +703,13 @@ pub fn downscale_for_display(
     max_display: (u32, u32),
 ) -> std::sync::Arc<RgbaImageData> {
     let (w, h) = photo_display_target((img.width, img.height), max_display);
-    if (w, h) == (img.width, img.height)
-        || img.pixels.len() != img.width as usize * img.height as usize * 4
-    {
+    // Checked product: a crafted header with huge dimensions overflowed
+    // `width * height * 4` (panic in debug, wrap in release) instead of
+    // taking the return-input-unchanged path.
+    let expected_len = (img.width as usize)
+        .checked_mul(img.height as usize)
+        .and_then(|px| px.checked_mul(4));
+    if (w, h) == (img.width, img.height) || expected_len != Some(img.pixels.len()) {
         return img;
     }
     // Single-copy ownership: an unshared Arc moves its pixels straight
@@ -731,7 +735,13 @@ pub fn downscale_for_display(
         return std::sync::Arc::new(RgbaImageData {
             width: sw,
             height: sh,
-            pixels: vec![0; sw as usize * sh as usize * 4],
+            pixels: vec![
+                0;
+                (sw as usize)
+                    .checked_mul(sh as usize)
+                    .and_then(|px| px.checked_mul(4))
+                    .unwrap_or(0)
+            ],
         });
     };
     let resized = image::imageops::resize(&buf, w, h, image::imageops::FilterType::Triangle);

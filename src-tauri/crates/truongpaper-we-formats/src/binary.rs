@@ -3055,8 +3055,8 @@ fn embedded_png_text_valid(data: &[u8], ty: &[u8]) -> bool {
 /// ones — `iCCP` at compressed-buffer + decompressed-profile growth
 /// peaks (both buffers coexist through the inflate; after IDAT begins
 /// png rejects it, so it charges the raw-buffer growth delta alone),
-/// `zTXt`/`iTXt` at raw growth delta + retained compressed copy +
-/// string capacity, `tEXt` at raw growth delta + retained-text growth
+/// `zTXt`/`iTXt` at raw growth delta + retained compressed copy at its
+/// exact length (no phantom whole-chunk capacity charge), `tEXt` at raw growth delta + retained-text growth
 /// peak (up to 2 B/byte expanded), `eXIf` at raw growth delta + cloned
 /// retained copy — every counted entry also charged
 /// [`PNG_ENTRY_OVERHEAD_BYTES`] (flat for `iCCP`/`eXIf`; for the text
@@ -3233,21 +3233,20 @@ fn embedded_retained_bound(raw: &[u8]) -> u64 {
                 }
             }
             // Raw chunk buffer growth delta + retained compressed copy
-            // + string capacities (next-pow2); the entry overhead is
-            // capacity-bound for the whole Vec after the walk (like
-            // iTXt). Invalid: compressed growth peak only.
+            // at its exact length (the keyword slice is part of that
+            // copy — no phantom whole-chunk capacity charge); the entry
+            // overhead is capacity-bound for the whole Vec after the
+            // walk (like iTXt). Invalid: compressed growth peak only.
             b"zTXt" => {
                 let raw_delta = raw_growth_delta(&mut max_raw_chunk_len, u64::from(chunk_len));
                 if text_valid {
                     ztxt_entries = ztxt_entries.saturating_add(1);
-                    raw_delta
-                        .saturating_add(u64::from(chunk_len))
-                        .saturating_add(png_capacity_bound(u64::from(chunk_len)))
+                    raw_delta.saturating_add(u64::from(chunk_len))
                 } else {
                     raw_delta
                 }
             }
-            // iTXt: raw/copy/capacity charges as zTXt, but the entry
+            // iTXt: raw/copy charges as zTXt, but the entry
             // overhead is capacity-bound for the whole Vec (charged
             // after the walk from `itxt_entries`), not flat per entry.
             // Invalid: compressed growth peak only, and no Vec entry.
@@ -3255,9 +3254,7 @@ fn embedded_retained_bound(raw: &[u8]) -> u64 {
                 let raw_delta = raw_growth_delta(&mut max_raw_chunk_len, u64::from(chunk_len));
                 if text_valid {
                     itxt_entries = itxt_entries.saturating_add(1);
-                    raw_delta
-                        .saturating_add(u64::from(chunk_len))
-                        .saturating_add(png_capacity_bound(u64::from(chunk_len)))
+                    raw_delta.saturating_add(u64::from(chunk_len))
                 } else {
                     raw_delta
                 }
@@ -3396,6 +3393,16 @@ pub fn decode_tex_mipmap_to_rgba8(
             } else {
                 px.saturating_mul(native_bpp).saturating_add(rgba_bytes)
             };
+            // FIF_TGA colour-mapped (image types 1/9): the TGA decoder
+            // stages the whole index plane (`ceil(pixel_depth/8)` B/px
+            // from the 18-byte header at offset 16) in a raw buffer
+            // while expanding it into the native output above, so the
+            // index-expansion buffer coexists with native + RGBA.
+            if free_image_format == FIF_TGA && matches!(mipmap.raw_bytes.get(2), Some(1 | 9)) {
+                let index_bpp =
+                    u64::from(mipmap.raw_bytes.get(16).copied().unwrap_or(0)).div_ceil(8);
+                peak_bytes = peak_bytes.saturating_add(px.saturating_mul(index_bpp));
+            }
             // Retained-buffer peak, mirroring image-webp 0.2.4 internals
             // (per-pixel, summed conservatively as simultaneous maxima):
             //   peak = output RGBA (already in `peak_bytes`)
@@ -4721,9 +4728,8 @@ mod tests {
             png_growth_peak(1234)
                 + iccp_inflate_peak(50_000)
                 + 2 * PNG_ENTRY_OVERHEAD_BYTES
-                + 1234
-                + png_capacity_bound(1234),
-            "iCCP inflate + telescoped raw delta/zTXt copy/capacity (+112/entry), post-final-IDAT ignored"
+                + 1234,
+            "iCCP inflate + telescoped raw delta/zTXt exact copy (+112/entry), post-final-IDAT ignored"
         );
         // Bad-CRC text chunks (tEXt/zTXt/iTXt): png skips the ancillary
         // parse entirely on a CRC mismatch, so each charges ONLY its

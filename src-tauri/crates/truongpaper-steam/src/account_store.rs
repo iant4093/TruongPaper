@@ -346,6 +346,7 @@ fn euid_passwd_entry() -> Option<(u32, String, PathBuf)> {
             ) -> std::ffi::c_int;
         }
         unsafe {
+            use std::os::unix::ffi::OsStringExt;
             let uid = geteuid();
             // `getpwuid_r` reports ERANGE (34 on macOS/Linux/FreeBSD)
             // when the name/gecos/dir/shell strings do not fit the
@@ -381,13 +382,17 @@ fn euid_passwd_entry() -> Option<(u32, String, PathBuf)> {
                 let name = std::ffi::CStr::from_ptr(entry.pw_name)
                     .to_string_lossy()
                     .into_owned();
-                let dir = std::ffi::CStr::from_ptr(entry.pw_dir)
-                    .to_string_lossy()
-                    .into_owned();
-                if dir.is_empty() {
+                // Home dirs are paths, not text: build the candidate from
+                // the raw bytes (`OsString`) so a non-UTF-8 `pw_dir` keeps
+                // its exact bytes instead of lossy-replacement corruption
+                // pointing the scan at a different (wrong-user) directory.
+                let dir = PathBuf::from(std::ffi::OsString::from_vec(
+                    std::ffi::CStr::from_ptr(entry.pw_dir).to_bytes().to_vec(),
+                ));
+                if dir.as_os_str().is_empty() {
                     return None;
                 }
-                return Some((uid, name, PathBuf::from(dir)));
+                return Some((uid, name, dir));
             }
         }
     }
@@ -757,8 +762,23 @@ fn store_files_scan(root: &Path) -> (Vec<PathBuf>, bool) {
     // is queued and popped before any deeper revisit. (The old LIFO
     // stack with a depth-blind visited set let a deep first visit
     // suppress the shallow one and silently truncate the subtree.)
-    let mut queue: std::collections::VecDeque<(PathBuf, usize)> = std::collections::VecDeque::new();
-    queue.push_back((root.to_path_buf(), 0usize));
+    // Queue entries carry their canonical identity at push time so the
+    // queued set below can be maintained exactly (remove on pop) without
+    // re-canonicalizing at pop.
+    let mut queue: std::collections::VecDeque<(PathBuf, usize, Option<PathBuf>)> =
+        std::collections::VecDeque::new();
+    // Canonical identities of directories currently QUEUED (pushed but
+    // not yet popped/scanned): the depth-cap exception below must excuse
+    // an alias whose target is queued at a shallower depth exactly like
+    // one already visited — checking only `visited_dirs` marked such
+    // scans spuriously incomplete. Entries leave the set on pop (the
+    // scanned set takes over from there).
+    let mut queued_dirs: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    let root_canon = root.canonicalize().ok();
+    if let Some(canon) = &root_canon {
+        queued_dirs.insert(canon.clone());
+    }
+    queue.push_back((root.to_path_buf(), 0usize, root_canon));
     // Canonical identities of directories already scanned: an in-root
     // symlinked dir is pushed by its canonical target, and a self-link
     // (`a/self -> a`) or any link cycle would otherwise rescan the same
@@ -766,7 +786,10 @@ fn store_files_scan(root: &Path) -> (Vec<PathBuf>, bool) {
     // duplicate found paths). A revisit is NOT an incomplete scan: the
     // tree under it was already scanned once (at a depth <= this one).
     let mut visited_dirs: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
-    while let Some((dir, depth)) = queue.pop_front() {
+    while let Some((dir, depth, queued_canon)) = queue.pop_front() {
+        if let Some(canon) = &queued_canon {
+            queued_dirs.remove(canon);
+        }
         if let Ok(canon_dir) = dir.canonicalize() {
             if !visited_dirs.insert(canon_dir) {
                 continue;
@@ -840,11 +863,13 @@ fn store_files_scan(root: &Path) -> (Vec<PathBuf>, bool) {
                 // Exception: a directory whose canonical identity was
                 // already visited (scanned at a shallower depth — the
                 // queue is breadth-first, so the first visit is the
-                // shallowest) hides nothing new below this alias, so
-                // it must not force the scan incomplete.
-                let already_visited = path
-                    .canonicalize()
-                    .is_ok_and(|canon| visited_dirs.contains(&canon));
+                // shallowest) OR is still queued at a shallower depth
+                // (pushed but not yet popped — it will be scanned before
+                // any deeper alias of it) hides nothing new below this
+                // alias, so it must not force the scan incomplete.
+                let already_visited = path.canonicalize().is_ok_and(|canon| {
+                    visited_dirs.contains(&canon) || queued_dirs.contains(&canon)
+                });
                 if !already_visited {
                     complete = false;
                 }
@@ -852,7 +877,8 @@ fn store_files_scan(root: &Path) -> (Vec<PathBuf>, bool) {
                 if is_link {
                     match (path.canonicalize(), &canonical_root) {
                         (Ok(canon_dir), Some(canon_root)) if canon_dir.starts_with(canon_root) => {
-                            queue.push_back((canon_dir, depth + 1));
+                            queued_dirs.insert(canon_dir.clone());
+                            queue.push_back((canon_dir.clone(), depth + 1, Some(canon_dir)));
                         }
                         _ => {
                             complete = false;
@@ -863,7 +889,11 @@ fn store_files_scan(root: &Path) -> (Vec<PathBuf>, bool) {
                         }
                     }
                 } else {
-                    queue.push_back((path, depth + 1));
+                    let canon = path.canonicalize().ok();
+                    if let Some(canon) = &canon {
+                        queued_dirs.insert(canon.clone());
+                    }
+                    queue.push_back((path, depth + 1, canon));
                 }
             } else if is_file
                 && file_name

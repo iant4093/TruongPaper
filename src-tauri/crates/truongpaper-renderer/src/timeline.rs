@@ -515,13 +515,21 @@ impl Timeline {
             } else if s.frozen.is_some() {
                 // Non-finite frame: freeze at the currently shown/frozen frame
                 // (consistent with `pause()`'s fallback), not a reset to 0.
-                // The stored exact frame index is cleared, not preserved:
-                // playing samples advance `frozen` seconds without
-                // refreshing it, so the preserved index was stale by
-                // however far playback had advanced since it was recorded.
-                // `pause()` recomputes the exact index from the frozen
-                // seconds on demand.
-                (s.frozen, None)
+                // A held-exact frame (`frozen_frame_held_exact`: the last
+                // setter recorded it and no playing sample consumed it
+                // since) is preserved verbatim — recomputing or clearing
+                // it would drift off the large integral frame the seconds
+                // roundtrip cannot represent. When playback HAS consumed
+                // it, the stored index is stale, so it stays cleared and
+                // `pause()` recomputes from the frozen seconds on demand.
+                (
+                    s.frozen,
+                    if s.frozen_frame_held_exact {
+                        s.frozen_frame
+                    } else {
+                        None
+                    },
+                )
             } else if self.mode == TimelineMode::TimeOfDay && self.fps.is_finite() && self.fps > 0.0
             {
                 // Never sampled and never frozen: leaving `frozen` unset made
@@ -606,13 +614,17 @@ impl Timeline {
         }
         if s.last.is_finite() {
             if s.playing {
+                let delta = (seconds - s.last).max(0.0);
                 // Clamp the accumulated clock to the f32 range: a huge `seconds`
                 // delta must not overflow the f32 offset to infinity.
-                s.offset = (s.offset as f64 + (seconds - s.last).max(0.0) as f64)
-                    .clamp(0.0, f32::MAX as f64) as f32;
+                s.offset = (s.offset as f64 + delta as f64).clamp(0.0, f32::MAX as f64) as f32;
                 s.frozen = Some(s.offset);
-                // Playback advanced past the held frame: it is stale.
-                s.frozen_frame_held_exact = false;
+                // Playback advanced past the held frame: it is stale. A
+                // zero-delta sample consumed nothing, so the held-exact
+                // frame stays authoritative for this sample.
+                if delta > 0.0 {
+                    s.frozen_frame_held_exact = false;
+                }
             }
         }
         // First sample after play/pause/set_frame with no prior sample
@@ -724,9 +736,15 @@ impl Timeline {
                 // of roundtripping frozen seconds through f32 `* fps`,
                 // which drifts off large integral frames. While playing
                 // the stored index is stale (from the last pause), so it
-                // is only honoured when not playing.
+                // is only honoured when not playing — except the FIRST
+                // playing sample after `play()`: it baselines at the
+                // frozen frame (zero delta, held-exact still set), so the
+                // held index is exactly the frame being shown and the
+                // seconds roundtrip would drift off it.
                 let state = self.play_state.get();
-                let frozen_exact = if !state.playing {
+                let frozen_exact = if !state.playing
+                    || (state.frozen_frame_held_exact && state.frozen == Some(effective))
+                {
                     state.frozen_frame
                 } else {
                     None

@@ -326,7 +326,16 @@ export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) =>
           return;
         }
         await applyPreset(wallpaperId, presetId);
-        appliedIdRef.current = presetId;
+        // Record the applied rollback target only if the preset is still
+        // in the CURRENT list at success: a wholesale replacement during
+        // the flight (backup restore deleting it) must not leave a dead
+        // id as the rollback target every later failure rolls back to.
+        try {
+          const livePresets: unknown = useAppStore.getState().presetsByWallpaper?.[wallpaperId];
+          if (Array.isArray(livePresets) && livePresets.some((p) => { try { return !!p && typeof p === 'object' && (p as { presetId?: unknown }).presetId === presetId; } catch { return false; } })) {
+            appliedIdRef.current = presetId;
+          }
+        } catch { /* unreadable list: leave the applied target unchanged */ }
       })
       .catch((err) => {
         // Roll back only if this apply is still the current choice and the selection

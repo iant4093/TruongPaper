@@ -442,8 +442,10 @@ pub fn display_identities() -> Vec<DisplayIdentity> {
 
 /// Like [`display_identities`], plus whether the identity enumeration
 /// actually SUCCEEDED (round-42): `false` when the fresh
-/// `QueryDisplayConfig` failed and the returned list is the previous
-/// cache (or empty when there is none) — a stale/fallback answer that
+/// `QueryDisplayConfig` failed (the returned list is the previous cache,
+/// or empty when there is none) or was incomplete (round-43: a
+/// source-name lookup failed/empty, and the returned partial list was
+/// not cached) — a stale/fallback answer that
 /// must not be treated as a complete fresh topology. Internal callers
 /// gating a topology payload on completeness (the Windows poll refresh)
 /// need the distinction the plain list conflates. Off Windows there is
@@ -512,9 +514,12 @@ mod windows_impl {
 
     /// The cached/fresh identity list plus whether this call's
     /// enumeration succeeded (round-42): a TTL hit and a completed query
-    /// are successes; a failed query returns the previous cache (or
-    /// empty) with `false`, so completeness checks on a post-refresh
-    /// payload never mistake the stale fallback for a fresh result.
+    /// are successes; a failed topology query returns the previous cache
+    /// (or empty) with `false`, and an incomplete query (round-43: a
+    /// source-name lookup failed or came back empty for some path)
+    /// returns its partial list with `false` — so completeness checks on
+    /// a post-refresh payload never mistake either fallback for a fresh
+    /// result.
     pub(super) fn cached_with_status() -> (Vec<DisplayIdentity>, bool) {
         let mut cache = CACHE.lock();
         if let Some((at, list)) = cache.as_ref() {
@@ -522,14 +527,17 @@ mod windows_impl {
                 return (list.clone(), true);
             }
         }
-        // Only a complete query refreshes the cache/timestamp: a failed or partial
-        // QueryDisplayConfig must be retried on the next call instead of being
-        // cached for the whole TTL (the previous value, if any, is kept stale).
+        // Only a complete query refreshes the cache/timestamp: a failed or
+        // incomplete QueryDisplayConfig must be retried on the next call
+        // instead of being cached for the whole TTL as a fresh success
+        // (the previous value, if any, is kept stale in the cache; an
+        // incomplete query's partial list is returned for this call only).
         match query() {
-            Some(list) => {
+            Some((list, true)) => {
                 *cache = Some((Instant::now(), list.clone()));
                 (list, true)
             }
+            Some((list, false)) => (list, false),
             None => (
                 cache
                     .as_ref()
@@ -587,12 +595,18 @@ mod windows_impl {
     }
 
     /// `None` only when the topology query itself fails (`cached` keeps the
-    /// previous list then). A single monitor's source/target lookup failure
-    /// degrades only that monitor (skipped, or a discriminator-based
-    /// fallback id) — every other monitor keeps its stable id, instead of
-    /// one failure aborting the whole query.
-    fn query() -> Option<Vec<DisplayIdentity>> {
+    /// previous list then). Otherwise the identity list plus whether the
+    /// query was *complete* (round-43): a failed or empty source-name
+    /// lookup degrades only that monitor (skipped — its enumerated
+    /// monitor falls back to its GDI name) and every other monitor keeps
+    /// its stable id, instead of one failure aborting the whole query,
+    /// but the missing entry makes the result incomplete, so the caller
+    /// reports `false` and does not cache it as a fresh success. A target
+    /// lookup failure alone stays a per-monitor discriminator fallback
+    /// and does not mark the query incomplete.
+    fn query() -> Option<(Vec<DisplayIdentity>, bool)> {
         let paths = active_paths()?;
+        let mut complete = true;
         let mut out: Vec<DisplayIdentity> = Vec::new();
         // Enumeration-independent discriminator per entry (target id +
         // device-path `UID` and adapter segments; NO source id and NO
@@ -617,11 +631,16 @@ mod windows_impl {
                     // Degrade this monitor only: without a GDI name it cannot be
                     // matched to an enumerated monitor anyway, so it falls back
                     // to its OS name there; the other monitors are unaffected.
+                    // But the entry is missing, so the query as a whole is
+                    // incomplete (round-43) and must not be cached/reported
+                    // as a fresh success.
+                    complete = false;
                     continue;
                 }
                 wide(&source.viewGdiDeviceName)
             };
             if gdi_name.is_empty() {
+                complete = false;
                 continue;
             }
             // Cloned (duplicated) displays share one GDI source: paths with
@@ -748,7 +767,7 @@ mod windows_impl {
             });
         }
         super::suffix_duplicate_stable_ids(&mut out, &discriminators);
-        Some(out)
+        Some((out, complete))
     }
 
     fn active_paths() -> Option<Vec<DISPLAYCONFIG_PATH_INFO>> {

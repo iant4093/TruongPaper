@@ -20,6 +20,12 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 // Hard cap for any single download (pinned zip/license are far smaller):
 // a cached file over the cap is a digest mismatch, never a whole-file read.
 const MAX_DOWNLOAD_BYTES = 512 * 1024 * 1024;
+// Overall fetch+body deadline, and the per-chunk stall bound (no body
+// bytes for this long aborts the download): a hung/trickling server
+// must fail the bundle instead of hanging the build forever. The temp
+// file is cleaned up on abort by the existing stream catch below.
+const DOWNLOAD_DEADLINE_MS = 5 * 60 * 1000;
+const DOWNLOAD_STALL_TIMEOUT_MS = 30_000;
 // Consult the supplied triple ($TAURI_ENV_TARGET_TRIPLE) BEFORE probing
 // rustc: when a triple is supplied the probe is skipped entirely, so a
 // missing rustc cannot fail a build that already knows its target. When
@@ -105,11 +111,23 @@ async function downloadFile(url, destPath, expectedSha256) {
     if (await cachedFileMatchesPin(destPath, expectedSha256)) return;
     // Cached copy does not match the pin: fall through and re-download.
   }
-  const response = await fetch(url);
+  const controller = new AbortController();
+  const deadlineTimer = setTimeout(() => {
+    controller.abort(new Error(`Download deadline exceeded (${DOWNLOAD_DEADLINE_MS} ms): ${url}`));
+  }, DOWNLOAD_DEADLINE_MS);
+  let response;
+  try {
+    response = await fetch(url, { signal: controller.signal });
+  } catch (err) {
+    clearTimeout(deadlineTimer);
+    throw err;
+  }
   if (!response.ok) {
+    clearTimeout(deadlineTimer);
     throw new Error(`Download failed (${response.status}): ${url}`);
   }
   if (!response.body) {
+    clearTimeout(deadlineTimer);
     throw new Error(`Download failed: no response body for ${url}`);
   }
   // Stream to a sibling temp file, hashing incrementally, instead of
@@ -121,6 +139,7 @@ async function downloadFile(url, destPath, expectedSha256) {
   // truncated file that a later run mistakes for the complete download.
   const declaredLength = Number(response.headers?.get?.('content-length'));
   if (Number.isFinite(declaredLength) && declaredLength > MAX_DOWNLOAD_BYTES) {
+    clearTimeout(deadlineTimer);
     throw new Error(`Download too large (${declaredLength} bytes, cap ${MAX_DOWNLOAD_BYTES}): ${url}`);
   }
   const tmpPath = `${destPath}.tmp-${process.pid}`;
@@ -142,8 +161,34 @@ async function downloadFile(url, destPath, expectedSha256) {
       throw new Error(`Failed writing download of ${url} to ${tmpPath}: ${streamError.message}`);
     }
   };
+  // Manual body iteration so each chunk read races a stall timer: no
+  // bytes for DOWNLOAD_STALL_TIMEOUT_MS aborts the fetch (and the
+  // catch below removes the temp file). A web-stream reader and an
+  // async iterator both yield `{ done, value }` from `next()`.
+  const bodyIterator = /** @type {any} */ (typeof response.body[Symbol.asyncIterator] === 'function'
+    ? response.body[Symbol.asyncIterator]()
+    : response.body.getReader());
+  const nextChunk = async () => {
+    /** @type {ReturnType<typeof setTimeout> | undefined} */
+    let stallTimer;
+    try {
+      return await Promise.race([
+        bodyIterator.next(),
+        new Promise((_, reject) => {
+          stallTimer = setTimeout(() => {
+            controller.abort(new Error(`Download stalled (no body bytes for ${DOWNLOAD_STALL_TIMEOUT_MS} ms): ${url}`));
+            reject(new Error(`Download stalled (no body bytes for ${DOWNLOAD_STALL_TIMEOUT_MS} ms): ${url}`));
+          }, DOWNLOAD_STALL_TIMEOUT_MS);
+        }),
+      ]);
+    } finally {
+      clearTimeout(stallTimer);
+    }
+  };
   try {
-    for await (const chunk of response.body) {
+    for (;;) {
+      const { done, value: chunk } = await nextChunk();
+      if (done) break;
       throwIfStreamFailed();
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       total += buf.length;
@@ -160,6 +205,10 @@ async function downloadFile(url, destPath, expectedSha256) {
     }));
     throwIfStreamFailed();
   } catch (err) {
+    clearTimeout(deadlineTimer);
+    try { controller.abort(); } catch { /* already aborted */ }
+    try { bodyIterator.return?.(); } catch { /* best effort */ }
+    try { response.body.cancel?.(); } catch { /* best effort */ }
     out.destroy();
     try { unlinkSync(tmpPath); } catch { /* temp may not exist yet */ }
     if (streamError && !(/** @type {any} */ (err)?.message?.startsWith('Failed writing download'))) {
@@ -167,6 +216,7 @@ async function downloadFile(url, destPath, expectedSha256) {
     }
     throw err;
   }
+  clearTimeout(deadlineTimer);
   if (expectedSha256) {
     // Verify the downloaded bytes before they touch disk as the pinned artifact.
     const digest = hash.digest('hex');
@@ -191,11 +241,19 @@ async function ensureLicenses() {
   mkdirSync(licensesDir, { recursive: true });
   const licensePath = join(licensesDir, 'DepotDownloader-LICENSE.txt');
   const licenseOk = () => {
-    if (!existsSync(licensePath) || statSync(licensePath).size === 0) return false;
-    const bytes = readFileSync(licensePath);
-    if (sha256Bytes(bytes) !== DEPOTDOWNLOADER_LICENSE_SHA256) return false;
-    const text = bytes.toString('utf8');
-    return text.includes('GNU GENERAL PUBLIC LICENSE') && text.includes('Version 2, June 1991');
+    // Any stat/read failure (racing unlink, a directory in place,
+    // permissions) is a mismatch that triggers the refetch below, not
+    // a crash — and an over-cap file is never read whole into memory.
+    try {
+      const stat = statSync(licensePath);
+      if (!stat.isFile() || stat.size === 0 || stat.size > MAX_DOWNLOAD_BYTES) return false;
+      const bytes = readFileSync(licensePath);
+      if (sha256Bytes(bytes) !== DEPOTDOWNLOADER_LICENSE_SHA256) return false;
+      const text = bytes.toString('utf8');
+      return text.includes('GNU GENERAL PUBLIC LICENSE') && text.includes('Version 2, June 1991');
+    } catch {
+      return false;
+    }
   };
   if (licenseOk()) return;
   // Wrong/truncated/stale copy: refetch it rather than shipping it as the license.

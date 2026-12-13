@@ -436,7 +436,7 @@ export const AllWallpapersView: React.FC<{
   const entries = useMemo<Entry[]>(() => {
     if (filter !== 'all') return baseEntries;
     // Downloads still running (or failed) come first among the wallpapers, grayed out.
-    const downloads = Object.values(downloadsById)
+    const downloads = Object.values(downloadsById ?? {})
       .filter((d) => !!d && d.state !== 'completed' && (!search
         || (typeof d.title === 'string' && d.title.toLowerCase().includes(search))
         || (typeof d.workshopId === 'string' && d.workshopId.includes(search))))
@@ -756,7 +756,10 @@ export const AllWallpapersView: React.FC<{
   }, []);
   useEffect(() => {
     const prev = prevDownloadsRef.current;
-    const settlingIds = Object.keys(prev).filter((id) => !downloadsById[id] || downloadsById[id].state !== prev[id].state);
+    // Null-entry/missing-map guards: a corrupt downloadsById (null map or
+    // null entry, current or previous) reads as a state of undefined —
+    // `prev[id].state` on a null previous entry must not throw here.
+    const settlingIds = Object.keys(prev ?? {}).filter((id) => downloadsById?.[id]?.state !== prev?.[id]?.state);
     prevDownloadsRef.current = downloadsById;
     // Per-id settle recovery: only the settling download's own away record
     // and focus identity count — another card's in-flight cancel/retry the
@@ -769,7 +772,7 @@ export const AllWallpapersView: React.FC<{
       // gone) downloads have no card (the DownloadCard unmount clear below
       // normally handles this, but a settle in the same commit as the
       // unmount must not let the stale id block another card's recovery).
-      if (focusedId && focusedId !== id && (!downloadsById[focusedId] || downloadsById[focusedId].state === 'completed'
+      if (focusedId && focusedId !== id && (!downloadsById?.[focusedId] || downloadsById?.[focusedId]?.state === 'completed'
         || !safeQuerySelector(`.wallpaper-card[data-workshop-id="${escapeCssAttributeValue(focusedId)}"]`))) {
         focusedDownloadIdRef.current = null;
         focusedId = null;
@@ -1064,14 +1067,20 @@ export const AllWallpapersView: React.FC<{
     // Clicks are never blocked: the newest one wins, and older ones finish silently.
     const seq = ++applySeq.current;
     setApplying(id);
-    const st = useAppStore.getState();
-    const playlistId = id.startsWith(PLAYLIST_PREFIX) ? id.slice(PLAYLIST_PREFIX.length) : null;
-    const title = id === PHOTOS_ID ? 'Photography'
-      : playlistId ? `playlist “${st.playlists.find((p) => p.playlistId === playlistId)?.name ?? 'Playlist'}”`
-        : st.wallpapers.find((w) => w.wallpaperId === id)?.title ?? 'Wallpaper';
-    const source: WallpaperSource = id === PHOTOS_ID ? { kind: 'photo_api' }
-      : playlistId ? { kind: 'playlist', playlistId } : { kind: 'workshop', wallpaperId: id };
+    // Title/source derivation INSIDE the try: a throwing playlist/wallpaper
+    // lookup (foreign store shape — null list, throwing getter) must land
+    // in the catch below and still clear `applying` in the finally,
+    // instead of escaping before the try and stranding the Apply button
+    // on its applying state forever.
+    let title = 'Wallpaper';
     try {
+      const st = useAppStore.getState();
+      const playlistId = id.startsWith(PLAYLIST_PREFIX) ? id.slice(PLAYLIST_PREFIX.length) : null;
+      title = id === PHOTOS_ID ? 'Photography'
+        : playlistId ? `playlist “${st.playlists.find((p) => p.playlistId === playlistId)?.name ?? 'Playlist'}”`
+          : st.wallpapers.find((w) => w.wallpaperId === id)?.title ?? 'Wallpaper';
+      const source: WallpaperSource = id === PHOTOS_ID ? { kind: 'photo_api' }
+        : playlistId ? { kind: 'playlist', playlistId } : { kind: 'workshop', wallpaperId: id };
       const wallpaper = st.wallpapers.find((w) => w.wallpaperId === id);
       if (wallpaper && isApplicationWallpaperType(wallpaper.type) && !await ensureApplicationTrusted(wallpaper)) {
         if (seq === applySeq.current) toast.info(`“${wallpaper.title}” was not run — it needs your trust first.`);
@@ -1345,7 +1354,7 @@ export const AllWallpapersView: React.FC<{
   // playlist list is still unknown (playlistsLoaded false — soft failure
   // or not yet landed): both would assert an emptiness we cannot know.
   const emptyLibrary = loaded && !loadFailed && playlistsLoaded && wallpapers.length === 0 && playlists.length === 0
-    && !Object.values(downloadsById).some((d) => d.state !== 'completed');
+    && !Object.values(downloadsById ?? {}).some((d) => !!d && d.state !== 'completed');
   // When the empty state unmounts (e.g. after an import from it), focus would fall to
   // <body>; move it to the search box instead.
   const wasEmptyLibrary = useRef(false);

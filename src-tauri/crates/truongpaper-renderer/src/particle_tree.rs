@@ -10,7 +10,7 @@
 //! Approximations: a child's `angles` and `probability` are ignored, `scale` is a uniform
 //! multiplier on the drawn size, and burst children emit for 0.1 s.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -389,25 +389,27 @@ impl ParticleSystemInstance {
                     }
                 }
                 ParticleChildKind::EventFollow => {
-                    // Particle ids grow with spawn order and `retain` keeps the order, so the
-                    // parent is found by binary search.
+                    // Live-parent index built ONCE per gather: the old
+                    // per-child binary-search + linear-scan fallback
+                    // rescanned the whole particle list for every orphan
+                    // (dead parent) on every frame — O(children ×
+                    // particles) per step. A dead parent is now a single
+                    // map miss (first occurrence wins, matching the old
+                    // linear find on an externally reordered list).
+                    let live_parents: HashMap<u64, Vec3> = {
+                        let mut live = HashMap::with_capacity(self.particles.len());
+                        for p in &self.particles {
+                            live.entry(p.id).or_insert(p.position);
+                        }
+                        live
+                    };
                     for ci in &mut g.instances {
-                        // Binary search assumes spawn-ordered ids; the
-                        // particle list is public and may be reordered
-                        // externally, so a miss falls back to a linear
-                        // scan instead of orphaning a live parent.
-                        let found = self
-                            .particles
-                            .binary_search_by_key(&ci.parent_id, |p| p.id)
-                            .ok()
-                            .map(|i| &self.particles[i])
-                            .or_else(|| self.particles.iter().find(|p| p.id == ci.parent_id));
-                        match found {
-                            Some(p) => {
+                        match live_parents.get(&ci.parent_id) {
+                            Some(&parent_pos) => {
                                 let pos = if self.worldspace {
-                                    p.position
+                                    parent_pos
                                 } else {
-                                    sat_add(self.anchor, p.position)
+                                    sat_add(self.anchor, parent_pos)
                                 };
                                 let prev = ci.inst.anchor;
                                 ci.inst.anchor =
@@ -419,7 +421,8 @@ impl ParticleSystemInstance {
                             }
                         }
                     }
-                    let followed: HashSet<u64> = g.instances.iter().map(|c| c.parent_id).collect();
+                    let mut followed: HashSet<u64> =
+                        g.instances.iter().map(|c| c.parent_id).collect();
                     for p in &self.particles {
                         if g.instances.len() >= cap {
                             break;
@@ -438,6 +441,10 @@ impl ParticleSystemInstance {
                             orphan: false,
                             _slot: slot,
                         });
+                        // Record the just-created follow in the same loop:
+                        // a duplicate particle id later in the list must
+                        // not spawn a second follower for the same parent.
+                        followed.insert(p.id);
                     }
                 }
                 ParticleChildKind::EventSpawn | ParticleChildKind::EventDeath => {
@@ -729,7 +736,8 @@ impl ParticleSystemInstance {
 pub fn draw_kind(file: &ParticleFile) -> Option<bool> {
     match file.renderer.first() {
         Some(r) => {
-            Some(r.name.eq_ignore_ascii_case("rope") || r.name.eq_ignore_ascii_case("ropetrail"))
+            let name = r.name.trim();
+            Some(name.eq_ignore_ascii_case("rope") || name.eq_ignore_ascii_case("ropetrail"))
         }
         // Stock presets without renderer and without children keep drawing as sprites.
         None if file.children.is_empty() => Some(false),

@@ -402,7 +402,7 @@ export function VirtualGrid<T>({ items, getKey, renderItem, label, minColumn = 2
     if (!select || !cell || event.altKey || event.ctrlKey || event.metaKey) return;
     const index = Number(cell.dataset.gridIndex);
     const delta: Record<string, number> = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -cols, ArrowDown: cols };
-    if (event.key in delta) { event.preventDefault(); move(index + delta[event.key]); }
+    if (Object.hasOwn(delta, event.key)) { event.preventDefault(); move(index + delta[event.key]); }
     else if (event.key === 'Home') { event.preventDefault(); move(0); }
     else if (event.key === 'End') { event.preventDefault(); move(lastIndex); }
     else if (event.key === 'PageDown' || event.key === 'PageUp') {

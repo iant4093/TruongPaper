@@ -56,22 +56,43 @@ if (typeof (g as { window?: unknown }).window === 'undefined' && !('sessionStora
     if (typeof value === 'symbol') throw new TypeError('Cannot convert a Symbol value to a string');
     return String(value);
   };
-  const sessionStorageStub = {
-    getItem: (...args: [key?: unknown]) => {
+  // Round-43 #98: named-property fidelity + brand-checked methods, like
+  // the native Storage (a legacy platform object): items are exposed as
+  // named properties (`sessionStorage.foo`, `'foo' in sessionStorage`,
+  // Object.keys, `delete sessionStorage.foo`), and the methods are
+  // regular functions that require the STUB as receiver — a destructured
+  // method (`const { getItem } = sessionStorage; getItem(…)`) throws the
+  // native Illegal-invocation TypeError instead of silently working off
+  // the closure. The Proxy wraps a plain target holding the methods;
+  // named reads/writes/deletes route to the same Map the methods use.
+  function brandCheck(this: unknown, method: string): void {
+    // `this` is the proxy when called as `sessionStorage.method(…)` (the
+    // get trap below returns the plain function, so the receiver at the
+    // call site is whatever object the method was invoked ON).
+    if (this !== sessionStorageStub) {
+      throw new TypeError(`Failed to execute '${method}' on 'Storage': Illegal invocation`);
+    }
+  }
+  const sessionStorageTarget = {
+    getItem: function (...args: [key?: unknown]) {
+      brandCheck.call(this, 'getItem');
       requiredArgs('getItem', 1, args.length);
       const k = toDomString(args[0]);
       return data.has(k) ? (data.get(k) as string) : null;
     },
-    setItem: (...args: [key?: unknown, value?: unknown]) => {
+    setItem: function (...args: [key?: unknown, value?: unknown]) {
+      brandCheck.call(this, 'setItem');
       requiredArgs('setItem', 2, args.length);
       data.set(toDomString(args[0]), toDomString(args[1]));
     },
-    removeItem: (...args: [key?: unknown]) => {
+    removeItem: function (...args: [key?: unknown]) {
+      brandCheck.call(this, 'removeItem');
       requiredArgs('removeItem', 1, args.length);
       data.delete(toDomString(args[0]));
     },
-    clear: () => { data.clear(); },
-    key: (...args: [index?: unknown]) => {
+    clear: function () { brandCheck.call(this, 'clear'); data.clear(); },
+    key: function (...args: [index?: unknown]) {
+      brandCheck.call(this, 'key');
       // WebIDL unsigned-long (ToUint32) conversion: Number → truncate
       // toward zero → modulo 2^32 (so -1 wraps to 4294967295 → out of
       // range → null, 2^32 wraps to 0 → first key); NaN/±Infinity → 0.
@@ -89,6 +110,47 @@ if (typeof (g as { window?: unknown }).window === 'undefined' && !('sessionStora
     },
     get length() { return data.size; },
   };
+  const sessionStorageStub: object = new Proxy(sessionStorageTarget, {
+    get(target, prop, receiver) {
+      if (prop === 'length') return data.size;
+      if (typeof prop === 'string' && data.has(prop)) return data.get(prop);
+      return Reflect.get(target, prop, receiver);
+    },
+    has(target, prop) {
+      if (typeof prop === 'string' && data.has(prop)) return true;
+      return Reflect.has(target, prop);
+    },
+    set(target, prop, value) {
+      if (typeof prop === 'string' && prop !== 'length') {
+        // Named setter: an item write under any non-method name — method
+        // names keep their functions (a real Storage has no named setter
+        // for its interface members either).
+        if (!(prop in sessionStorageTarget)) {
+          data.set(prop, toDomString(value));
+          return true;
+        }
+      }
+      return Reflect.set(target, prop, value);
+    },
+    deleteProperty(target, prop) {
+      if (typeof prop === 'string' && data.has(prop)) {
+        data.delete(prop);
+        return true;
+      }
+      return Reflect.deleteProperty(target, prop);
+    },
+    ownKeys() {
+      // Native Storage own keys are exactly the item keys (methods and
+      // `length` live on the prototype/interface, not as own keys).
+      return [...data.keys()];
+    },
+    getOwnPropertyDescriptor(target, prop) {
+      if (typeof prop === 'string' && data.has(prop)) {
+        return { value: data.get(prop), writable: true, enumerable: true, configurable: true };
+      }
+      return Reflect.getOwnPropertyDescriptor(target, prop);
+    },
+  });
   Object.defineProperty(g, 'sessionStorage', {
     configurable: true,
     enumerable: true,

@@ -737,7 +737,9 @@ function cargoConfigCandidates() {
     dir = parent;
   }
   const cargoHomeEnv = process.env.CARGO_HOME?.trim();
-  const cargoHome = cargoHomeEnv ? resolve(cargoHomeEnv) : join(homedir(), '.cargo');
+  // A relative CARGO_HOME resolves against the src-tauri dir (Cargo's
+  // working dir for this build), not this script's invocation CWD.
+  const cargoHome = cargoHomeEnv ? resolve(join(root, 'src-tauri'), cargoHomeEnv) : join(homedir(), '.cargo');
   pushExclusive(cargoHome);
   return [...new Set(candidates)];
 }
@@ -884,7 +886,7 @@ function tauriCliCargoTarget() {
     dir = parent;
   }
   const cargoHomeEnv = process.env.CARGO_HOME?.trim();
-  if (cargoHomeEnv) pushExclusive(resolve(cargoHomeEnv));
+  if (cargoHomeEnv) pushExclusive(resolve(join(root, 'src-tauri'), cargoHomeEnv));
   for (const path of candidates) {
     if (!existsSync(path)) continue;
     /** @type {{ build?: { target?: unknown } }} */

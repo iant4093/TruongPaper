@@ -113,19 +113,26 @@ fn find_tag(bytes: &[u8], tag: &[u8; 4], from: usize) -> Option<usize> {
         .map(|p| p + from)
 }
 
-/// Whether a structured `MDLS` skeleton header sits at `pos`: the
-/// `MDLS` tag, exactly four version digits, a NUL terminator (the version
-/// is a C string, `MDLS0003\0`), and room for the fixed fields that
-/// follow it (u32 size + u16 bone count + u16 unknown). Bare `MDLS` byte
-/// sequences inside material names or vertex data do not qualify.
-fn mdls_header_at(bytes: &[u8], pos: usize) -> bool {
+/// Whether a structured section header sits at `pos`: the tag, exactly
+/// four version digits, a NUL terminator (the version is a C string,
+/// `MDLS0003\0`), and room for the fixed fields that follow it (8 bytes:
+/// `MDLS` u32 size + u16 bone count + u16 unknown; `MDLA` u32 size +
+/// u32 animation count). Bare tag byte sequences inside material names
+/// or vertex data do not qualify.
+fn section_header_at(bytes: &[u8], pos: usize, tag: &[u8; 4]) -> bool {
     let Some(rest) = bytes.get(pos..) else {
         return false;
     };
     rest.len() >= 4 + 4 + 1 + 8
-        && &rest[..4] == b"MDLS"
+        && &rest[..4] == tag
         && rest[4..8].iter().all(u8::is_ascii_digit)
         && rest[8] == 0
+}
+
+/// Whether a structured `MDLS` skeleton header sits at `pos` (see
+/// [`section_header_at`]).
+fn mdls_header_at(bytes: &[u8], pos: usize) -> bool {
+    section_header_at(bytes, pos, b"MDLS")
 }
 
 /// Structured-`MDLS` candidate positions at or after `from`, ascending,
@@ -149,17 +156,19 @@ fn mdls_candidates(bytes: &[u8], from: usize, limit: usize) -> Vec<usize> {
 }
 
 /// First structured section tag (`MDLS`/`MDLA` followed by four ASCII
-/// digits, e.g. `MDLS0003`) at or after `from`, as `(offset, version)`.
-/// Byte matching only — no allocation while scanning.
+/// digits, a NUL, and room for the fixed trailing fields — see
+/// [`section_header_at`], e.g. `MDLS0003\0` + 8 bytes) at or after
+/// `from`, as `(offset, version)`. Candidates failing the structure
+/// check are skipped and the search retries at later positions, so a
+/// digit-tagged lookalike inside following data cannot shadow the real
+/// section. Byte matching only — no allocation while scanning.
 fn find_section_tag(bytes: &[u8], tag: &[u8; 4], from: usize) -> Option<(usize, [u8; 8])> {
     let mut search_from = from;
     while let Some(pos) = find_tag(bytes, tag, search_from) {
-        if let Some(w) = bytes.get(pos..pos + 8) {
-            if w[4..8].iter().all(u8::is_ascii_digit) {
-                let mut version = [0u8; 8];
-                version.copy_from_slice(w);
-                return Some((pos, version));
-            }
+        if section_header_at(bytes, pos, tag) {
+            let mut version = [0u8; 8];
+            version.copy_from_slice(&bytes[pos..pos + 8]);
+            return Some((pos, version));
         }
         search_from = pos + 4;
     }
@@ -673,6 +682,32 @@ mod tests {
         let a = mdl.section("MDLA").unwrap();
         assert_eq!(a.version, "MDLA0004");
         assert!(a.offset > s.offset);
+    }
+
+    #[test]
+    fn unstructured_section_lookalikes_do_not_shadow_real_sections() {
+        // `MDLS9999`/`MDLA9999` byte runs WITHOUT the NUL terminator
+        // (and trailing fixed fields) after the mesh block are not
+        // structured headers: the search must retry later candidates
+        // and land on the real `MDLS0003`/`MDLA0004` sections.
+        let mut b = build_mdl("MDLV0023", false);
+        b.extend(b"MDLS9999");
+        b.extend([0xFF; 8]);
+        let real_mdls = b.len();
+        b.extend(b"MDLS0003\0");
+        b.extend([0u8; 16]);
+        b.extend(b"MDLA9999");
+        b.extend([0xFF; 8]);
+        let real_mdla = b.len();
+        b.extend(b"MDLA0004\0");
+        b.extend([0u8; 8]);
+        let mdl = parse_mdl(&b, [100.0, 100.0]).unwrap();
+        let s = mdl.section("MDLS").unwrap();
+        assert_eq!(s.version, "MDLS0003");
+        assert_eq!(s.offset, real_mdls);
+        let a = mdl.section("MDLA").unwrap();
+        assert_eq!(a.version, "MDLA0004");
+        assert_eq!(a.offset, real_mdla);
     }
 
     #[test]

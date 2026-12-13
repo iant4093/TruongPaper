@@ -686,6 +686,56 @@ fn stamped_schema_tables_exist(conn: &Connection) -> rusqlite::Result<bool> {
     Ok(true)
 }
 
+/// Every index the stamped schema (version [`SCHEMA_VERSION`]) must contain,
+/// as `(index name, owning table)` — mirroring [`indexes_sql`].
+const EXPECTED_INDEXES: &[(&str, &str)] = &[
+    ("idx_photos_unused_queue", "photos_cache"),
+    ("idx_photos_unused_fifo", "photos_cache"),
+    ("idx_photos_history_filter", "photos_history"),
+    ("idx_photo_deck_order", "photo_deck"),
+];
+
+/// Whether a database stamped at [`SCHEMA_VERSION`] actually carries the
+/// full stamped schema: every expected table, every [`EXPECTED_COLUMNS`]
+/// column (via `PRAGMA table_info`), and every expected index (via
+/// `PRAGMA index_list`). The stamp alone used to be trusted after only a
+/// table-presence check, so a v4 database with a dropped column or index
+/// (corruption, a partial manual edit) passed `migrate` untouched and
+/// failed later queries instead. A `false` verdict routes `migrate` into
+/// the heal path below (create missing tables, add missing columns,
+/// recreate indexes, re-stamp) instead of erroring or trusting the stamp.
+fn stamped_schema_is_intact(conn: &Connection) -> rusqlite::Result<bool> {
+    if !stamped_schema_tables_exist(conn)? {
+        return Ok(false);
+    }
+    for (table, column, _) in EXPECTED_COLUMNS {
+        let present: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2",
+            [table, column],
+            |r| r.get(0),
+        )?;
+        if present == 0 {
+            return Ok(false);
+        }
+    }
+    for (index, table) in EXPECTED_INDEXES {
+        // `PRAGMA index_list` takes a table name, not a bound parameter;
+        // both values come from the const list above, never user input.
+        let mut stmt = conn.prepare(&format!("PRAGMA index_list({table})"))?;
+        let names = stmt.query_map([], |r| r.get::<_, String>(1))?;
+        let mut found = false;
+        for name in names {
+            if name? == *index {
+                found = true;
+            }
+        }
+        if !found {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn schema_version_error(message: String) -> rusqlite::Error {
     rusqlite::Error::SqliteFailure(
         rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
@@ -703,16 +753,16 @@ pub fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
             "database schema version {version} is newer than this build supports ({SCHEMA_VERSION})"
         )));
     }
-    if version == SCHEMA_VERSION {
-        // Stamped current — but verify the stamped schema's tables
-        // actually exist before trusting the stamp.
-        if !stamped_schema_tables_exist(conn)? {
-            return Err(schema_version_error(format!(
-                "database is stamped schema version {SCHEMA_VERSION} but its tables are missing"
-            )));
-        }
+    if version == SCHEMA_VERSION && stamped_schema_is_intact(conn)? {
+        // Stamped current *and* verified: every expected table, column
+        // and index is present, so the stamp can be trusted as-is.
         return Ok(());
     }
+    // Stamped current but the schema is not intact (missing table/column/
+    // index): fall through to the heal path below — the transaction
+    // re-creates missing tables, adds missing `EXPECTED_COLUMNS`, and
+    // recreates indexes — rather than erroring on a healable database or
+    // trusting a stamp its schema does not back.
     let tx = conn.transaction()?;
     tx.execute_batch(TABLES_SQL)?;
     for (table, column, definition) in EXPECTED_COLUMNS {
@@ -1399,6 +1449,39 @@ mod tests {
         assert!(own.exists(), "own-pid temp kept");
         assert!(unrelated.exists(), "non-pid-tagged sibling untouched");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn stamped_v4_with_missing_column_or_index_heals_instead_of_trusting_stamp() {
+        let path = temp_db_path("stamped-heal");
+        let mut conn = open_and_initialize_db(&path).unwrap();
+        assert_eq!(user_version(&conn).unwrap(), SCHEMA_VERSION);
+        // Corrupt the stamped schema in place: drop an expected index and
+        // an expected column. The v4 stamp alone must not be trusted.
+        conn.execute_batch(
+            "DROP INDEX idx_photo_deck_order;
+             ALTER TABLE photos_cache DROP COLUMN shuffle_order;",
+        )
+        .unwrap();
+        assert!(!stamped_schema_is_intact(&conn).unwrap());
+        migrate(&mut conn).unwrap();
+        assert!(
+            stamped_schema_is_intact(&conn).unwrap(),
+            "healed schema verifies"
+        );
+        assert!(columns(&conn, "photos_cache")
+            .iter()
+            .any(|c| c == "shuffle_order"));
+        let n: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_photo_deck_order'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 1, "dropped index recreated by the heal path");
+        assert_eq!(user_version(&conn).unwrap(), SCHEMA_VERSION);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]

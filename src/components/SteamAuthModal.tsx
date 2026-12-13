@@ -3,6 +3,23 @@ import React, { useEffect, useRef, useState } from 'react';
 import { useAppStore } from '../store/useAppStore';
 import { useModalFocus } from '../lib/useModalFocus';
 
+/** Guarded error text: a throwing `message` getter or `toString` on the
+ *  caught value must never escape the attempt catches. */
+const safeErrorText = (error: unknown): string => {
+  try {
+    if (error instanceof Error) {
+      try {
+        const message: unknown = error.message;
+        if (typeof message === 'string' && message) return message;
+      } catch { /* fall through to String(error) */ }
+    }
+  } catch { return 'Unknown error'; }
+  try {
+    const text = String(error);
+    return text || 'Unknown error';
+  } catch { return 'Unknown error'; }
+};
+
 export const SteamAuthModal: React.FC = () => {
   const authModalOpen = useAppStore((s) => s.authModalOpen);
   const qrMatrix = useAppStore((s) => s.qrMatrix);
@@ -76,7 +93,18 @@ export const SteamAuthModal: React.FC = () => {
     // prefix drives (deferring a tick broke the mid-flight heading park).
     let startPromise: Promise<void>;
     try { startPromise = Promise.resolve(start()); } catch (err) { startPromise = Promise.reject(err); }
-    void startPromise.finally(() => {
+    // Publish a sync-throw/rejection that the store action did not already
+    // surface as `steamAuthError` BEFORE the finally clears the latch: a
+    // click must never silently no-op (the finally alone swallowed the
+    // rejection as an unhandled void). Guarded text + guarded publish —
+    // a throwing setState must not break the settle either. A superseded
+    // attempt's late rejection must not overwrite the newer attempt.
+    void startPromise
+      .catch((err) => {
+        if (attempt !== startAttemptRef.current) return;
+        try { useAppStore.setState({ steamAuthError: safeErrorText(err) }); } catch { /* guarded */ }
+      })
+      .finally(() => {
       if (attempt !== startAttemptRef.current) return;
       setStartingAttempt(false);
       // Mirror the 2FA settle: disabling the controls drops focus to
@@ -429,7 +457,15 @@ export const SteamAuthModal: React.FC = () => {
                   if (verifying) return;
                   const attempt = ++twoFaAttemptRef.current;
                   setVerifying(true);
-                  void Promise.resolve().then(() => submitSteam2FaCode(twoFaCode)).finally(() => {
+                  void Promise.resolve().then(() => submitSteam2FaCode(twoFaCode))
+                    // Publish a sync-throw/rejection the store action did
+                    // not already surface, BEFORE the finally clears
+                    // `verifying`: the submit must never silently no-op.
+                    .catch((err) => {
+                      if (attempt !== twoFaAttemptRef.current) return;
+                      try { useAppStore.setState({ steamAuthError: safeErrorText(err) }); } catch { /* guarded */ }
+                    })
+                    .finally(() => {
                     // A newer attempt owns verifying/focus now: don't touch either.
                     if (attempt !== twoFaAttemptRef.current) return;
                     setVerifying(false);

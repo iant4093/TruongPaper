@@ -203,8 +203,18 @@ const beginEscapeLayerBatch = (): void => {
     layerBatchFlushed = false;
     layerTurnActive = false;
   };
-  if (typeof queueMicrotask === 'function') queueMicrotask(endBatch);
-  else void Promise.resolve().then(endBatch);
+  // Guarded scheduling: a throwing queueMicrotask/Promise stub must
+  // clear the batch latch instead of leaving layerBatchActive stuck
+  // (every later queue would join a batch whose end never fires).
+  // Fallback chain: queueMicrotask → Promise.then → endBatch() now.
+  let scheduled = false;
+  try {
+    if (typeof queueMicrotask === 'function') { queueMicrotask(endBatch); scheduled = true; }
+  } catch { scheduled = false; }
+  if (!scheduled) {
+    try { void Promise.resolve().then(endBatch); scheduled = true; } catch { scheduled = false; }
+  }
+  if (!scheduled) endBatch();
 };
 
 /** The push seq in force when the current synchronous batch began (starting

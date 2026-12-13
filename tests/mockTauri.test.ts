@@ -3998,4 +3998,298 @@ describe('round-42 mockTauri legs (slice 91)', () => {
     const second = (backend.handle('wallpaper_list_presets') as Record<string, Array<Record<string, unknown>>>)[scene];
     expect(second).toEqual(snapshot);
   });
+
+  it('round-43 #91: transitionDurationSeconds RTN window — at/below the f32 rounding boundary clamps to 3.0, at/above it falls back to 1.2', () => {
+    // Rust f64->f32 cast rounds to nearest: a finite double strictly
+    // below f32::MAX + 0.5 ULP (2^103 at the top binade) rounds to the
+    // FINITE f32::MAX and clamps to 3.0; at/above that boundary it
+    // rounds to non-finite f32 and sanitize falls back to 1.2. The
+    // window between f32::MAX and the boundary is where a
+    // `|v| <= f32::MAX` check (or a bare Math.fround) diverges.
+    const backend = createMockBackend(() => {}, () => {});
+    const get = () => (backend.handle('settings_get') as { transitionDurationSeconds: number }).transitionDurationSeconds;
+    const update = (transitionDurationSeconds: number) =>
+      backend.handle('settings_update', { settings: { transitionDurationSeconds } });
+    const F32_MAX = 3.4028234663852886e38;
+    const BOUNDARY = F32_MAX + 2 ** 103;
+    // Seed a distinct prior (1.5) so every leg's landing is observable.
+    update(1.5);
+    expect(get()).toBe(Math.fround(1.5));
+    // Exactly f32::MAX: finite f32 → clamp to the 3.0 ceiling.
+    update(F32_MAX);
+    expect(get(), 'f32::MAX clamps').toBe(3);
+    update(1.5);
+    // Strictly inside the window (f32::MAX < v < boundary): still
+    // rounds to finite f32::MAX → clamp, never the 1.2 fallback.
+    update(F32_MAX + 2 ** 102);
+    expect(get(), 'inside RTN window clamps').toBe(3);
+    update(1.5);
+    // Exactly AT the boundary: rounds to non-finite → 1.2 default.
+    update(BOUNDARY);
+    expect(get(), 'at boundary falls back').toBe(Math.fround(1.2));
+    update(1.5);
+    // Beyond the boundary (finite double, non-finite f32): 1.2.
+    update(BOUNDARY * 2);
+    expect(get(), 'beyond boundary falls back').toBe(Math.fround(1.2));
+    // Negative mirror: -f32::MAX is finite → clamps to the 0.3 floor.
+    update(-F32_MAX);
+    expect(get(), 'negative f32::MAX clamps to floor').toBe(Math.fround(0.3));
+  });
+
+  it('round-43 #91: caption cap astral-vs-BMP ordering — code-point order keeps U+FFFD as the 64th key and drops the astral key (UTF-16 order would invert them)', () => {
+    // Sorted raw-key (BTreeMap) order is by code point: every ASCII
+    // 'M…' key < U+FFFD (65533) < U+10000 (65536). With 63 ASCII keys
+    // plus those two (65 distinct), the 64-cap keeps U+FFFD and drops
+    // the astral key. JS default string ordering (UTF-16 code units)
+    // puts the astral's high surrogate (0xD800) BEFORE U+FFFD — the
+    // inverse — so a code-unit sort keeps the wrong 64th entry.
+    const backend = createMockBackend(() => {}, () => {});
+    const get = () => (backend.handle('settings_get') as { photoCaptionByMonitor: Record<string, unknown> }).photoCaptionByMonitor;
+    const bmp = '\uFFFD';
+    const astral = '\u{10000}';
+    const patch: Record<string, { time: boolean }> = {};
+    // Wire order deliberately astral-first: only the sort decides.
+    patch[astral] = { time: true };
+    patch[bmp] = { time: true };
+    for (let i = 0; i < 63; i += 1) patch[`M${String(i).padStart(3, '0')}`] = { time: true };
+    backend.handle('settings_update', { settings: { photoCaptionByMonitor: patch } });
+    const keys = Object.keys(get());
+    expect(keys).toHaveLength(64);
+    expect(keys).toContain(bmp);
+    expect(keys).not.toContain(astral);
+    expect(get()[bmp]).toEqual({ time: true, album: false, exif: false });
+  });
+
+  it('round-43 #91: signed-in shutdown download — a post-shutdown Steam-source attempt emits 0% downloading then 0% error (and nothing for guest/signed-out)', async () => {
+    const events: Array<[string, unknown]> = [];
+    const backend = createMockBackend((e, p) => events.push([e, p]), (fn) => fn());
+    // Sign in for real (credentials + immediate 2FA finish).
+    const login = backend.handle('steam_login_credentials', { username: 'ian', password: 'secret' }) as Promise<string>;
+    backend.handle('steam_submit_2fa_code', { code: '12345' });
+    await login;
+    expect(backend.handle('steam_account')).toBe('ian');
+    backend.handle('runtime_shutdown_for_update');
+    events.length = 0;
+    // The Rust download emits 0% downloading before admission, then
+    // its outer handler reports the admission failure as 0% error —
+    // BOTH emits land before the command throws.
+    expect(() => backend.handle('steam_download_workshop_item', { urlOrId: '3000000001' }))
+      .toThrow('Steam session is shutting down');
+    expect(events).toEqual([
+      ['steam-download://progress', { workshopId: '3000000001', title: 'Workshop Wallpaper #3000000001', progressPercent: 0, state: 'downloading' }],
+      ['steam-download://progress', { workshopId: '3000000001', title: 'Workshop Wallpaper #3000000001', progressPercent: 0, state: 'error', error: 'Steam session is shutting down' }],
+    ]);
+    // Guest (GGNetwork) source after shutdown: refuses, emits NOTHING
+    // (the downloading→error pair is Steam-source only).
+    events.length = 0;
+    expect(() => backend.handle('steam_download_workshop_item', { urlOrId: '3000000002', source: 'ggnetwork' }))
+      .toThrow('Steam session is shutting down');
+    expect(events).toEqual([]);
+    // Signed-OUT Steam source after shutdown: also no emits (the pair
+    // is gated on a live signed-in account, not just the source).
+    const signedOut = createMockBackend((e, p) => events.push([e, p]), (fn) => fn());
+    signedOut.handle('runtime_shutdown_for_update');
+    events.length = 0;
+    expect(() => signedOut.handle('steam_download_workshop_item', { urlOrId: '3000000003' }))
+      .toThrow('Steam session is shutting down');
+    expect(events).toEqual([]);
+  });
+
+  it('round-43 #91: clone isolation extra sites — favoritePhotos, rotate return, wallpaper://changed payload, inspect tags', () => {
+    const events: Array<[string, unknown]> = [];
+    const backend = createMockBackend((e, p) => events.push([e, p]), () => {});
+    const status = () => backend.handle('photo_get_status') as {
+      favoritePhotos: Array<Record<string, unknown>>; currentPhotoByMonitor: Record<string, Record<string, unknown> | null>;
+    };
+    // Favorite the on-screen photo so favoritePhotos is non-empty.
+    const currentId = status().currentPhotoByMonitor['DISPLAY-1']!.id as string;
+    backend.handle('photo_set_favorite', { photoId: currentId, favorite: true });
+    const favSnapshot = structuredClone(status().favoritePhotos);
+    expect(favSnapshot.length).toBeGreaterThan(0);
+    const favFirst = status().favoritePhotos;
+    favFirst[0].id = 'MUTATED-FAV-ID';
+    favFirst[0].albumSlug = 'MUTATED-ALBUM';
+    favFirst.push({ id: 'injected-favorite' });
+    expect(status().favoritePhotos).toEqual(favSnapshot);
+    // Rotate return: mutating the returned photo must not poison the
+    // stored current photo.
+    const shown = backend.handle('photo_rotate_next', { monitorId: 'DISPLAY-1' }) as Record<string, unknown>;
+    const shownSnapshot = structuredClone(shown);
+    shown.id = 'MUTATED-SHOWN-ID';
+    shown.albumSlug = 'MUTATED-ALBUM';
+    shown.filePath = '/mutated/path.jpg';
+    expect(status().currentPhotoByMonitor['DISPLAY-1']).toEqual(shownSnapshot);
+    // wallpaper://changed payload: the rotate just emitted one;
+    // mutating its currentItem/source must not poison monitors/status.
+    const changed = events.filter(([e]) => e === 'wallpaper://changed').at(-1)?.[1] as {
+      currentItem: Record<string, unknown>; source: Record<string, unknown>;
+    };
+    expect(changed).toBeTruthy();
+    const monitorsSnapshot = structuredClone(backend.handle('monitors_list'));
+    const statusSnapshot = structuredClone(status());
+    changed.currentItem.id = 'MUTATED-PAYLOAD-ID';
+    changed.source.kind = 'MUTATED-KIND';
+    expect(backend.handle('monitors_list')).toEqual(monitorsSnapshot);
+    expect(status()).toEqual(statusSnapshot);
+    // Inspect tags: mutating a returned preview's tags/title must not
+    // poison the stored wallpaper's projectJson.
+    const preview = backend.handle('steam_inspect_url', {
+      urlOrId: 'https://steamcommunity.com/sharedfiles/filedetails/?id=2841928371',
+    }) as { title: string; tags: string[] };
+    const tagsSnapshot = [...preview.tags];
+    const titleSnapshot = preview.title;
+    preview.tags.push('MUTATED-TAG');
+    preview.title = 'MUTATED TITLE';
+    const preview2 = backend.handle('steam_inspect_url', {
+      urlOrId: 'https://steamcommunity.com/sharedfiles/filedetails/?id=2841928371',
+    }) as { title: string; tags: string[] };
+    expect(preview2.tags).toEqual(tagsSnapshot);
+    expect(preview2.title).toBe(titleSnapshot);
+  });
+
+  it('round-43 #91: photo_remove_album — list deletion, enabled refill vs disabled no-refill, invalid rejects', () => {
+    const setup = () => {
+      const events: Array<[string, unknown]> = [];
+      const queued: Array<() => void> = [];
+      const backend = createMockBackend((e, p) => events.push([e, p]), (fn) => { queued.push(fn); });
+      const status = () => backend.handle('photo_get_status') as {
+        cachedBytes: number; downloadsToday: number; rateLimitRemaining: number;
+        unusedQueue: Array<{ id: string; width: number | null; height: number | null }>; isRefilling: boolean;
+      };
+      const albums = () => (backend.handle('photo_list_albums') as Array<{ albumSlug: string }>).map((a) => a.albumSlug);
+      return { backend, events, queued, status, albums };
+    };
+    // ENABLED removal: the row leaves the list AND the awaited refill
+    // lands inline (queue topped per orientation, counters moved).
+    {
+      const { backend, events, queued, status, albums } = setup();
+      expect(albums()).toContain('bald-mountain-11-1');
+      const before = status();
+      const orientationOf = (p: { width: number | null; height: number | null }) =>
+        (p.width !== null && p.height !== null && p.height > p.width ? 'portrait' : 'landscape');
+      const count = (q: typeof before.unusedQueue, o: string) => q.filter((p) => orientationOf(p) === o).length;
+      const expectedDownloads = (5 - count(before.unusedQueue, 'landscape')) + (5 - count(before.unusedQueue, 'portrait'));
+      expect(expectedDownloads).toBeGreaterThan(0);
+      const eventsBefore = events.length;
+      expect(backend.handle('photo_remove_album', { albumSlug: 'bald-mountain-11-1' })).toBeNull();
+      expect(albums()).not.toContain('bald-mountain-11-1');
+      const after = status();
+      expect(after.downloadsToday).toBe(before.downloadsToday + expectedDownloads);
+      expect(after.rateLimitRemaining).toBe(before.rateLimitRemaining - expectedDownloads);
+      expect(after.cachedBytes).toBeGreaterThan(before.cachedBytes);
+      expect(count(after.unusedQueue, 'landscape')).toBe(5);
+      expect(count(after.unusedQueue, 'portrait')).toBe(5);
+      expect(after.isRefilling).toBe(false);
+      expect(queued).toHaveLength(0); // refill was awaited inline, nothing scheduled
+      // Emits during the remove: post-delete status + refill start/end.
+      expect(events.length - eventsBefore).toBe(3);
+    }
+    // DISABLED removal: the row leaves the list but NO refill runs —
+    // counters/queue byte-identical, exactly one status emit.
+    {
+      const { backend, events, queued, status, albums } = setup();
+      backend.handle('photo_toggle_album', { albumSlug: 'bald-mountain-11-1', enabled: false });
+      const before = structuredClone(status());
+      const eventsBefore = events.length;
+      expect(backend.handle('photo_remove_album', { albumSlug: 'bald-mountain-11-1' })).toBeNull();
+      expect(albums()).not.toContain('bald-mountain-11-1');
+      const after = status();
+      expect(after.downloadsToday).toBe(before.downloadsToday);
+      expect(after.cachedBytes).toBe(before.cachedBytes);
+      expect(after.rateLimitRemaining).toBe(before.rateLimitRemaining);
+      expect(after.unusedQueue.map((p) => p.id)).toEqual(before.unusedQueue.map((p) => p.id));
+      expect(events.length - eventsBefore).toBe(1);
+      expect(queued).toHaveLength(0);
+    }
+    // INVALID removes reject before any mutation or emit: non-string,
+    // blank, unparseable, and valid-but-unsaved slugs.
+    {
+      const { backend, events, status, albums } = setup();
+      const before = structuredClone(status());
+      const eventsBefore = events.length;
+      for (const bad of [123, null, undefined, {}, '', '   ', 'Bad Slug!', 'cape-horn-11-7']) {
+        expect(() => backend.handle('photo_remove_album', { albumSlug: bad as never }), String(bad)).toThrow();
+      }
+      expect(albums()).toEqual(['bald-mountain-11-1']);
+      expect(status().downloadsToday).toBe(before.downloadsToday);
+      expect(status().unusedQueue.map((p) => p.id)).toEqual(before.unusedQueue.map((p) => p.id));
+      expect(events.length).toBe(eventsBefore);
+    }
+  });
+
+  it('round-43 #91: monitor_update_property validation — key bounds/types, value bounds/types, unknown wallpaper, precedence', () => {
+    const backend = createMockBackend(() => {}, () => {});
+    const scene = 'workshop:2841928371';
+    const props = () => (backend.handle('library_list_wallpapers') as Array<{ wallpaperId: string; userProperties: Record<string, unknown> }>)
+      .find((w) => w.wallpaperId === scene)!.userProperties;
+    const before = structuredClone(props());
+    const update = (args: Record<string, unknown>) => backend.handle('monitor_update_property', args);
+    // Invalid keys: blank (incl. Rust-whitespace-only), >128 code
+    // points (astral counts once but 129 is still over), non-strings.
+    for (const badKey of ['', '   ', '\t', 'x'.repeat(129), '\u{1F600}'.repeat(129), 123, null, true, {}, []]) {
+      expect(() => update({ wallpaperId: scene, propKey: badKey, propValue: 1 }), String(badKey).slice(0, 24))
+        .toThrow(/Property key must be 1-128/);
+      expect(props(), String(badKey).slice(0, 24)).toEqual(before);
+    }
+    // Invalid values: >4096-code-point string, non-finite numbers,
+    // numbers beyond the f32 range, and non-scalar types.
+    for (const badValue of [
+      'x'.repeat(4097),
+      '\u{1F600}'.repeat(4097),
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+      3.5e38,
+      -3.5e38,
+      {},
+      [],
+      null,
+      undefined,
+    ]) {
+      expect(() => update({ wallpaperId: scene, propKey: 'rain_speed', propValue: badValue as never }), String(badValue).slice(0, 24))
+        .toThrow(/Property value/);
+      expect(props(), String(badValue).slice(0, 24)).toEqual(before);
+    }
+    // Unknown wallpaper (valid key+value): the library error.
+    expect(() => update({ wallpaperId: 'workshop:9999999999', propKey: 'rain_speed', propValue: 1 }))
+      .toThrow(/not in the library/);
+    expect(props()).toEqual(before);
+    // Precedence: key validation runs BEFORE the wallpaper lookup.
+    expect(() => update({ wallpaperId: 'workshop:9999999999', propKey: '', propValue: 1 }))
+      .toThrow(/Property key must be 1-128/);
+    expect(() => update({ wallpaperId: 'workshop:9999999999', propKey: 'rain_speed', propValue: null }))
+      .toThrow(/Property value/);
+    // Boundary-valid writes land: 128-code-point key stored TRIMMED,
+    // 4096-char string, f32::MAX number, boolean.
+    const key128 = 'k'.repeat(128);
+    update({ wallpaperId: scene, propKey: `  ${key128}  `, propValue: 'v'.repeat(4096) });
+    expect(props()[key128]).toBe('v'.repeat(4096));
+    update({ wallpaperId: scene, propKey: 'wx_max', propValue: 3.4028234663852886e38 });
+    expect(props().wx_max).toBe(3.4028234663852886e38);
+    update({ wallpaperId: scene, propKey: 'wx_bool', propValue: false });
+    expect(props().wx_bool).toBe(false);
+  });
+
+  it('round-43 #91: playlist_export >5MiB cap — exactly 5MiB passes, one byte over (and multibyte overruns) reject with the byte count', () => {
+    const backend = createMockBackend(() => {}, () => {});
+    const withPad = (pad: string) => JSON.stringify({ format: 'truongpaper-playlists', version: 1, playlists: [{ name: pad }] });
+    const CAP = 5 * 1024 * 1024;
+    const overhead = new TextEncoder().encode(withPad('')).length;
+    const exactContents = withPad('x'.repeat(CAP - overhead));
+    expect(new TextEncoder().encode(exactContents).length).toBe(CAP);
+    expect(backend.handle('playlist_export', { path: '/tmp/playlists.json', contents: exactContents })).toBeNull();
+    // One byte over the cap rejects, naming the exact byte count.
+    const overContents = withPad('x'.repeat(CAP - overhead + 1));
+    expect(new TextEncoder().encode(overContents).length).toBe(CAP + 1);
+    expect(() => backend.handle('playlist_export', { path: '/tmp/playlists.json', contents: overContents }))
+      .toThrow(`Playlist export is larger than 5 MB (${CAP + 1} bytes)`);
+    // The cap counts UTF-8 BYTES, not code units: a 2-byte-char pad at
+    // the char-count boundary is byte-over even where a length-based
+    // check would pass it.
+    const multibyte = withPad('é'.repeat(CAP - overhead));
+    const multibyteBytes = new TextEncoder().encode(multibyte).length;
+    expect(multibyteBytes).toBeGreaterThan(CAP);
+    expect(() => backend.handle('playlist_export', { path: '/tmp/playlists.json', contents: multibyte }))
+      .toThrow(`(${multibyteBytes} bytes)`);
+  });
 });

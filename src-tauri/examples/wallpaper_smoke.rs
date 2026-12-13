@@ -21,7 +21,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .await
             .ok_or("No compatible wgpu adapter found on runner")?;
 
-        let (device, _queue) = adapter
+        let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor::default(), None)
             .await?;
 
@@ -427,6 +427,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             SURFACE_FORMAT,
             wgpu::PrimitiveState::default(),
         );
+        // Production surfaces are often Bgra8UnormSrgb (Windows/macOS
+        // swapchains): when the adapter offers that format as a render
+        // attachment, the compositor + photo-overlay pipelines must
+        // also build at the BGRA pairing, not only RGBA.
+        let bgra_srgb_offered = adapter
+            .get_texture_format_features(wgpu::TextureFormat::Bgra8UnormSrgb)
+            .allowed_usages
+            .contains(wgpu::TextureUsages::RENDER_ATTACHMENT);
+        if bgra_srgb_offered {
+            build(
+                "compositor @ bgra8unormsrgb".into(),
+                &modules[compositor].1,
+                "vs_main",
+                "fs_main",
+                &[],
+                Some(&comp_pipeline_layout),
+                None,
+                None,
+                wgpu::TextureFormat::Bgra8UnormSrgb,
+                wgpu::PrimitiveState::default(),
+            );
+        }
         // Bloom stages carry their plan blends (Normal replace for the
         // threshold/blur stages, Additive for the combine) on HDR.
         for (stage, stage_blend) in [
@@ -570,6 +592,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             TARGET,
             wgpu::PrimitiveState::default(),
         );
+        if bgra_srgb_offered {
+            build(
+                "photo_overlay @ bgra8unormsrgb".into(),
+                &modules[overlay].1,
+                "vs_main",
+                "fs_main",
+                &[],
+                Some(&overlay_pipeline_layout),
+                Some(wgpu::BlendState::ALPHA_BLENDING),
+                None,
+                wgpu::TextureFormat::Bgra8UnormSrgb,
+                wgpu::PrimitiveState::default(),
+            );
+        }
         // Model3d (production `ensure_pipeline`: bounded variant
         // module, explicit BGL, additive OVER blend — colour
         // SrcAlpha/One with the alpha channel OVER, not
@@ -651,6 +687,165 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     },
                 );
             }
+        }
+        // Production `ensure_pipeline` also keys by depth-test off
+        // (`CompareFunction::Always` + depth-write disabled, for
+        // materials without depthtest/depthwrite) and by the mirrored
+        // front face combined with the opaque/alpha blends — validate
+        // those pairings too, not only LessEqual+write at CW.
+        for (front_label, front_face) in
+            [("cw", wgpu::FrontFace::Cw), ("ccw", wgpu::FrontFace::Ccw)]
+        {
+            for (blend_label, blend_state) in [
+                ("opaque", None),
+                ("alpha", Some(wgpu::BlendState::ALPHA_BLENDING)),
+                ("additive", model_additive_blend),
+            ] {
+                build(
+                    format!("model3d {front_label} {blend_label} always-nodepthwrite"),
+                    &modules[model3d].1,
+                    "vs_main",
+                    "fs_main",
+                    &[model_layout.clone()],
+                    Some(&model_pipeline_layout),
+                    blend_state,
+                    Some(wgpu::DepthStencilState {
+                        format: truongpaper_renderer::model3d::DEPTH_FORMAT,
+                        depth_write_enabled: false,
+                        depth_compare: wgpu::CompareFunction::Always,
+                        stencil: wgpu::StencilState::default(),
+                        bias: Default::default(),
+                    }),
+                    HDR_FORMAT,
+                    wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::TriangleList,
+                        front_face,
+                        cull_mode: Some(wgpu::Face::Back),
+                        ..Default::default()
+                    },
+                );
+                // Mirrored (CCW) opaque/alpha at the depth-tested
+                // pairing as well (additive CCW is built above).
+                if front_face == wgpu::FrontFace::Ccw && blend_label != "additive" {
+                    build(
+                        format!("model3d ccw {blend_label} depthwrite"),
+                        &modules[model3d].1,
+                        "vs_main",
+                        "fs_main",
+                        &[model_layout.clone()],
+                        Some(&model_pipeline_layout),
+                        blend_state,
+                        Some(wgpu::DepthStencilState {
+                            format: truongpaper_renderer::model3d::DEPTH_FORMAT,
+                            depth_write_enabled: true,
+                            depth_compare: wgpu::CompareFunction::LessEqual,
+                            stencil: wgpu::StencilState::default(),
+                            bias: Default::default(),
+                        }),
+                        HDR_FORMAT,
+                        wgpu::PrimitiveState {
+                            topology: wgpu::PrimitiveTopology::TriangleList,
+                            front_face,
+                            cull_mode: Some(wgpu::Face::Back),
+                            ..Default::default()
+                        },
+                    );
+                }
+            }
+        }
+
+        // Production WE-pass pipeline through the real load path: a
+        // bundled stock effect (tint) on a composition group, loaded
+        // via `SceneGraph::load` + `SceneRenderer::load` from the
+        // bundled core assets and rendered once — this compiles the
+        // effect's GLSL through the production preprocessor/`naga`
+        // path and builds its pipelines, which the hand-built WGSL
+        // modules above never exercise.
+        {
+            let smoke_dir =
+                std::env::temp_dir().join(format!("truongpaper-smoke-we-{}", std::process::id()));
+            let write = |rel: &str, content: &str| -> Result<(), Box<dyn std::error::Error>> {
+                let path = smoke_dir.join(rel);
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(path, content)?;
+                Ok(())
+            };
+            write(
+                "models/solid.json",
+                r#"{ "solidlayer": true, "width": 8, "height": 8 }"#,
+            )?;
+            write(
+                "core/models/util/composelayer.json",
+                r#"{ "passthrough": true, "autosize": true }"#,
+            )?;
+            write(
+                "scene.json",
+                r#"{ "general": { "orthogonalprojection": { "width": 64, "height": 64 },
+                       "clearcolor": "0 0 0" },
+                "objects": [
+                  { "id": 1, "name": "Group", "image": "models/util/composelayer.json",
+                    "origin": "48 32 0", "size": "32 64", "copybackground": false,
+                    "effects": [ { "file": "effects/tint/effect.json", "passes": [
+                        { "constantshadervalues": { "color": "1 0 0", "alpha": 1.0 } } ] } ] },
+                  { "id": 2, "name": "Child", "image": "models/solid.json", "parent": 1,
+                    "origin": "0 0 0", "size": "8 8", "color": "1 1 1" } ] }"#,
+            )?;
+            let bundled = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("resources/core-assets/assets");
+            let vfs = truongpaper_we_formats::WeVirtualFileSystem::mount(
+                smoke_dir.clone(),
+                smoke_dir.join("core"),
+            )
+            .with_bundled_assets_dir(Some(bundled));
+            let monitor = {
+                let mut cam = truongpaper_renderer::CameraState::new();
+                cam.pointer.x = 64.0;
+                cam.pointer.y = 64.0;
+                cam.pointer
+            };
+            let graph = truongpaper_renderer::SceneGraph::load(&vfs, "scene.json", None, monitor)
+                .map_err(|e| format!("production WE scene load failed: {e}"))?;
+            let mut renderer = truongpaper_renderer::SceneRenderer::new(
+                &device,
+                &queue,
+                truongpaper_renderer::scene_renderer::HDR_FORMAT,
+                graph.scene_size,
+            );
+            let warnings = renderer.load(&device, &queue, &vfs, &graph);
+            if !warnings.is_empty() {
+                let _ = std::fs::remove_dir_all(&smoke_dir);
+                return Err(format!("production WE pass load warnings: {warnings:?}").into());
+            }
+            let target = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("smoke_we_target"),
+                size: wgpu::Extent3d {
+                    width: 64,
+                    height: 64,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: truongpaper_renderer::scene_renderer::HDR_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            });
+            let view = target.create_view(&Default::default());
+            let mut encoder = device.create_command_encoder(&Default::default());
+            renderer.render(
+                &device,
+                &queue,
+                &mut encoder,
+                &view,
+                &graph,
+                &truongpaper_renderer::CameraState::new(),
+                &truongpaper_renderer::FrameUniformInputs::default(),
+            );
+            queue.submit(Some(encoder.finish()));
+            device.poll(wgpu::Maintain::Wait);
+            let _ = std::fs::remove_dir_all(&smoke_dir);
         }
         drop(pipelines);
 

@@ -21,7 +21,7 @@ import { VirtualGrid } from '../src/components/VirtualGrid';
 import { WallpaperCard } from '../src/components/WallpaperCard';
 import { useAppStore } from '../src/store/useAppStore';
 import { confirmAction, toast, useFeedback } from '../src/store/feedback';
-import { setSettingsBusy } from '../src/components/settingsBusy';
+import { getSettingsBusyState, setSettingsBusy } from '../src/components/settingsBusy';
 import { setPlaylistsBusy } from '../src/components/playlistsBusy';
 import { filterWorkshopItems, isLocalSteamItem } from '../src/components/views/SteamWorkshopView';
 
@@ -1587,6 +1587,9 @@ describe('Displays: Shows picker', () => {
       await waitFor(() => expect(useAppStore.getState().monitors[0].activeSource).toEqual({ kind: 'none' }));
     } finally {
       await act(async () => { await useAppStore.getState().applyMonitorSource('DISPLAY-1', before); });
+      // Round-43 #92: backend verify the Shows-picker restore landed.
+      const restored = await invoke<Array<{ monitorId: string; activeSource: unknown }>>('monitors_list');
+      expect(restored.find((m) => m.monitorId === 'DISPLAY-1')?.activeSource).toEqual(before);
     }
   });
 });
@@ -2341,6 +2344,12 @@ describe('Settings: backup & restore', () => {
         for (const wallpaper of listed.filter((w) => w.workshopId && downloads.includes(w.workshopId))) {
           try { await useAppStore.getState().deleteWallpaper(wallpaper.wallpaperId); } catch { /* keep deleting the rest */ }
         }
+        // Round-43 #92: VERIFY the cleanup deletes landed backend-side —
+        // library_list_wallpapers must no longer carry either downloaded
+        // id (a swallowed delete failure would leak them into the
+        // shared backend for later tests).
+        const relisted = await invoke<Array<{ workshopId?: string }>>('library_list_wallpapers');
+        expect(relisted.some((w) => w.workshopId && downloads.includes(w.workshopId))).toBe(false);
       });
     }
   });
@@ -3870,6 +3879,11 @@ describe('shell', () => {
       expect(screen.getByText('Next is for photos and playlists.')).toBeTruthy();
     } finally {
       await act(async () => { await useAppStore.getState().applyMonitorSource('DISPLAY-1', before); });
+      // Round-43 #92: VERIFY the rotate/source restore landed
+      // backend-side — a failed restore here would strand DISPLAY-1
+      // on LOFI for every later test in this file.
+      const restored = await invoke<Array<{ monitorId: string; activeSource: unknown }>>('monitors_list');
+      expect(restored.find((m) => m.monitorId === 'DISPLAY-1')?.activeSource).toEqual(before);
     }
   });
 
@@ -3879,6 +3893,99 @@ describe('shell', () => {
     expect(await screen.findByText('Could not save the change: boom')).toBeTruthy();
     expect(useAppStore.getState().writeError).toBeNull();
   });
+});
+
+describe('round-43 #92 drives', () => {
+  it('App Active-display combobox drives selectMonitor via the UI (selection, label and persisted key follow the pick)', async () => {
+    await openApp();
+    const combo = screen.getByRole('combobox', { name: 'Active display' });
+    expect(combo.textContent).toContain('Monitor 1');
+    fireEvent.click(combo);
+    await act(async () => { fireEvent.click(await screen.findByRole('option', { name: /Monitor 2/ })); });
+    await waitFor(() => expect(useAppStore.getState().selectedMonitorId).toBe('DISPLAY-2'));
+    expect(combo.textContent).toContain('Monitor 2');
+    expect(localStorage.getItem('truongpaper.selectedMonitor')).toBe(JSON.stringify('DISPLAY-2'));
+    // Back to Monitor 1 through the same UI path (leave the shell as found).
+    fireEvent.click(combo);
+    await act(async () => { fireEvent.click(await screen.findByRole('option', { name: /Monitor 1/ })); });
+    await waitFor(() => expect(useAppStore.getState().selectedMonitorId).toBe('DISPLAY-1'));
+  });
+
+  it('Shows-on Monitor 2 picker applies to the SECOND display only', async () => {
+    await openApp();
+    await goto('Displays', /^Displays$/);
+    const before1 = useAppStore.getState().monitors[0].activeSource;
+    const before2 = useAppStore.getState().monitors[1].activeSource;
+    try {
+      const picker2 = await screen.findByRole('combobox', { name: /Shows on Monitor 2/ });
+      fireEvent.click(picker2);
+      await act(async () => { fireEvent.click(screen.getByRole('option', { name: 'Lo-fi Train Window' })); });
+      await waitFor(() => expect(useAppStore.getState().monitors[1].activeSource).toEqual({ kind: 'workshop', wallpaperId: LOFI }));
+      expect(useAppStore.getState().monitors[0].activeSource).toEqual(before1); // first display untouched
+      expect(await screen.findByText(/Monitor 2.* now shows Lo-fi Train Window/)).toBeTruthy();
+    } finally {
+      await act(async () => { await useAppStore.getState().applyMonitorSource('DISPLAY-2', before2); });
+      // Backend verify (round-43 #92 restore pattern): the restore
+      // really landed on the shared backend, in both slots.
+      const restored = await invoke<Array<{ monitorId: string; activeSource: unknown }>>('monitors_list');
+      expect(restored.find((m) => m.monitorId === 'DISPLAY-2')?.activeSource).toEqual(before2);
+      expect(restored.find((m) => m.monitorId === 'DISPLAY-1')?.activeSource).toEqual(before1);
+    }
+  });
+
+  it('Playlists mode chip click: Photos/Wallpapers/Both segmented chips switch the draft mode (pressed state + mode-only surfaces follow)', async () => {
+    await openApp();
+    await goto('Playlists', /^Playlists$/);
+    let createdId: string | undefined;
+    const realSavePlaylist = useAppStore.getState().savePlaylist;
+    useAppStore.setState({
+      savePlaylist: async (playlist) => {
+        const savedPlaylist = await realSavePlaylist(playlist);
+        createdId = savedPlaylist.playlistId;
+        return savedPlaylist;
+      },
+    });
+    try {
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'New playlist' })); });
+      const chip = (name: string) => screen.getByRole('button', { name });
+      // Default new draft is mixed ("Both" pressed, wallpaper picks and
+      // the photos-per-round field both present).
+      expect(chip('Both').getAttribute('aria-pressed')).toBe('true');
+      expect(screen.getByRole('group', { name: 'Wallpapers in this playlist' })).toBeTruthy();
+      expect(screen.getByRole('spinbutton', { name: 'Photos per round' })).toBeTruthy();
+      // Photos chip: pressed flips, wallpaper picks disappear, and the
+      // mixed-only photos-per-round field goes with them.
+      await act(async () => { fireEvent.click(chip('Photos')); });
+      expect(chip('Photos').getAttribute('aria-pressed')).toBe('true');
+      expect(chip('Both').getAttribute('aria-pressed')).toBe('false');
+      expect(screen.queryByRole('group', { name: 'Wallpapers in this playlist' })).toBeNull();
+      expect(screen.queryByRole('spinbutton', { name: 'Photos per round' })).toBeNull();
+      // Save in photos mode: the persisted row carries mode photos_only.
+      fireEvent.change(screen.getByRole('textbox', { name: 'Playlist name' }), { target: { value: 'ChipPhotos43' } });
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Save playlist' })); });
+      expect(createdId).toBeTruthy();
+      await waitFor(() => expect(useAppStore.getState().playlists.some((p) => p.playlistId === createdId)).toBe(true));
+      const saved = useAppStore.getState().playlists.find((p) => p.playlistId === createdId)!;
+      expect(saved.mode).toBe('photos_only');
+      expect(saved.items).toEqual([{ kind: 'photo_api_draw' }]);
+      // Backend verify: playlist_list carries the same mode.
+      const listed = await invoke<Array<{ playlistId: string; mode: string }>>('playlist_list');
+      expect(listed.find((p) => p.playlistId === createdId)?.mode).toBe('photos_only');
+      // Wallpapers chip on a fresh draft: pressed flips and the picks return.
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'New playlist' })); });
+      await act(async () => { fireEvent.click(chip('Wallpapers')); });
+      expect(chip('Wallpapers').getAttribute('aria-pressed')).toBe('true');
+      expect(chip('Photos').getAttribute('aria-pressed')).toBe('false');
+      expect(screen.getByRole('group', { name: 'Wallpapers in this playlist' })).toBeTruthy();
+    } finally {
+      try { await act(async () => { useAppStore.setState({ savePlaylist: realSavePlaylist }); }); } catch { /* keep cleaning up */ }
+      if (createdId) {
+        try { await act(async () => { await useAppStore.getState().deletePlaylist(createdId!); }); } catch { /* keep cleaning up */ }
+        const listed = await invoke<Array<{ playlistId: string }>>('playlist_list');
+        expect(listed.some((p) => p.playlistId === createdId)).toBe(false);
+      }
+    }
+  }, 15000);
 });
 
 describe('Tray popover', () => {
@@ -3985,6 +4092,20 @@ describe('Tray popover', () => {
     expect(useAppStore.getState().photoStatus!.offline).toBe(false);
     expect(document.querySelector('.tray-wallpaper-error')).toBeNull();
     await act(async () => { useAppStore.setState({ refreshLive: originalRefreshLive }); });
+  });
+});
+
+describe('round-43 #92 tray drive', () => {
+  it('Tray Display combobox drives the active display through the UI', async () => {
+    await act(async () => { render(<TrayApp />); });
+    await screen.findByRole('button', { name: 'Next photo' });
+    const combo = screen.getByRole('combobox', { name: 'Display' });
+    expect(combo.textContent).toContain('Monitor 1');
+    fireEvent.click(combo);
+    await act(async () => { fireEvent.click(await screen.findByRole('option', { name: /Monitor 2/ })); });
+    await waitFor(() => expect(useAppStore.getState().selectedMonitorId).toBe('DISPLAY-2'));
+    expect(combo.textContent).toContain('Monitor 2');
+    expect(localStorage.getItem('truongpaper.selectedMonitor')).toBe(JSON.stringify('DISPLAY-2'));
   });
 });
 
@@ -4472,6 +4593,10 @@ describe('status banner and photo timer', () => {
       // assertion above failed.
       if (createdId) {
         try { await act(async () => { await useAppStore.getState().deletePlaylist(createdId!); }); } catch { /* keep cleaning up */ }
+        // Round-43 #92: VERIFY the cleanup delete landed backend-side —
+        // playlist_list must no longer carry the created row.
+        const listed = await invoke<Array<{ playlistId: string }>>('playlist_list');
+        expect(listed.some((p) => p.playlistId === createdId)).toBe(false);
       }
     }
   }, 15000);
@@ -4559,6 +4684,10 @@ describe('playlist form', () => {
       try { await act(async () => { useAppStore.setState({ savePlaylist: realSavePlaylist }); }); } catch { /* keep cleaning up */ }
       if (createdId) {
         try { await act(async () => { await useAppStore.getState().deletePlaylist(createdId!); }); } catch { /* keep cleaning up */ }
+        // Round-43 #92: VERIFY the cleanup delete landed backend-side —
+        // playlist_list must no longer carry the created row.
+        const listed = await invoke<Array<{ playlistId: string }>>('playlist_list');
+        expect(listed.some((p) => p.playlistId === createdId)).toBe(false);
       }
     }
   }, 15000);
@@ -4729,6 +4858,58 @@ describe('round-42 dialog-cancel + double-click legs (slice 92)', () => {
       expect(screen.queryByRole('alertdialog')).toBeNull();
     } finally {
       dateSpy.mockRestore();
+    }
+  });
+});
+
+describe('round-43 #96 FPS/battery controls disabled mid-save', () => {
+  const internalsOf = () => (window as unknown as { __TAURI_INTERNALS__: { invoke: (cmd: string, args?: unknown) => Promise<unknown> } }).__TAURI_INTERNALS__;
+
+  it('a gated settings save disables the FPS and battery segmented controls mid-flight; release re-enables and the fps value lands backend-side', async () => {
+    await openApp();
+    await goto('Settings', /^Settings$/);
+    const fpsBefore = useAppStore.getState().settings!.fpsCap;
+    const [otherFps, otherFpsLabel] = fpsBefore === 120 ? [60, 'Smooth (60)'] as const : [120, 'Very smooth (120)'] as const;
+    const realInvoke = internalsOf().invoke;
+    let releaseUpdate!: () => void;
+    const updateGate = new Promise<void>((resolve) => { releaseUpdate = resolve; });
+    let gated = false;
+    const invokeSpy = vi.spyOn(internalsOf(), 'invoke').mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === 'settings_update' && gated) await updateGate;
+      return realInvoke(cmd, args);
+    });
+    const updates = () => invokeSpy.mock.calls.filter(([cmd]) => cmd === 'settings_update').length;
+    try {
+      gated = true;
+      const updatesBefore = updates();
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: otherFpsLabel })); });
+      // Mid-save: the save counter is held, so BOTH segmented controls
+      // (FPS + battery) are disabled — a click on either must not queue
+      // a competing write.
+      await waitFor(() => expect(getSettingsBusyState().savingCount).toBeGreaterThan(0));
+      expect((screen.getByRole('button', { name: otherFpsLabel }) as HTMLButtonElement).disabled).toBe(true);
+      expect((screen.getByRole('button', { name: 'Keep playing' }) as HTMLButtonElement).disabled).toBe(true);
+      expect((screen.getByRole('button', { name: 'Freeze the picture' }) as HTMLButtonElement).disabled).toBe(true);
+      const duringUpdates = updates();
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Keep playing' })); });
+      await act(async () => {});
+      expect(updates()).toBe(duringUpdates);
+      gated = false;
+      await act(async () => { releaseUpdate(); });
+      // Settled: counter released, controls live, value landed.
+      await vi.waitFor(() => expect(getSettingsBusyState().savingCount).toBe(0));
+      expect((screen.getByRole('button', { name: otherFpsLabel }) as HTMLButtonElement).disabled).toBe(false);
+      expect((screen.getByRole('button', { name: 'Keep playing' }) as HTMLButtonElement).disabled).toBe(false);
+      const saved = await invoke<{ fpsCap: unknown }>('settings_get');
+      expect(saved.fpsCap).toBe(otherFps);
+      expect(updates()).toBe(updatesBefore + 1);
+    } finally {
+      gated = false;
+      invokeSpy.mockRestore();
+      await act(async () => { releaseUpdate(); });
+      await act(async () => { await useAppStore.getState().updateSettings({ fpsCap: fpsBefore }); });
+      const restored = await invoke<{ fpsCap: unknown }>('settings_get');
+      expect(restored.fpsCap).toBe(fpsBefore);
     }
   });
 });

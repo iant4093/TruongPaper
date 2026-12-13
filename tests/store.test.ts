@@ -2686,6 +2686,75 @@ describe('store → invoke() contract', () => {
     expect(localStorage.getItem('truongpaper.savedAlbums')).toBeNull();
   });
 
+  it('round-43 #91 migration gate: toggle-ON started before the load baseline (backend-committed snapshot enabled over legacy-disabled, invoke still gated) defers the migration; after the toggle commits, the retry migrates WITHOUT toggling it back off', async () => {
+    const slug = 'mig-gate-toggle-on-43a';
+    const backend = new Map<string, { albumSlug: string; displayName: string; albumUrl: string; isEnabled: boolean; addedAt: number }>([
+      [slug, { albumSlug: slug, displayName: 'Gate Toggle', albumUrl: '', isEnabled: false, addedAt: 5 }],
+    ]);
+    let releaseToggle!: () => void;
+    const toggleGate = new Promise<void>((resolve) => { releaseToggle = resolve; });
+    let toggleCalls = 0;
+    invokeMock.mockImplementation(async (cmd: string, args?: never) => {
+      const a = (args ?? {}) as { urlOrSlug?: string; displayName?: string; albumSlug?: string; enabled?: boolean };
+      if (cmd === 'photo_list_albums') return [...backend.values()];
+      if (cmd === 'photo_toggle_album') {
+        toggleCalls += 1;
+        // Commit-at-call (the backend row flips before the invoke
+        // resolves) — only the FIRST (the user's) toggle stays gated.
+        const row = backend.get(a.albumSlug!);
+        if (row) row.isEnabled = a.enabled!;
+        if (toggleCalls === 1) await toggleGate;
+        return null;
+      }
+      if (cmd === 'photo_add_album') {
+        if (!backend.has(a.urlOrSlug!)) {
+          backend.set(a.urlOrSlug!, { albumSlug: a.urlOrSlug!, displayName: a.displayName ?? a.urlOrSlug!, albumUrl: '', isEnabled: true, addedAt: 5 });
+        }
+        return backend.get(a.urlOrSlug!) ?? null;
+      }
+      return responses[cmd] ?? null;
+    });
+    localStorage.setItem('truongpaper.savedAlbums', JSON.stringify([{ albumSlug: slug, displayName: 'Gate Toggle', albumUrl: '', isEnabled: false, addedAt: 1 }]));
+    // The user toggle-ON STARTS before this load: its started stamp is
+    // already inside the load baseline (<= baseline, so a plain
+    // `> baseline` check misses it), the backend commits it before the
+    // snapshot reads, but the frontend committed stamp is only set
+    // post-invoke — still gated here.
+    const toggling = useAppStore.getState().toggleAlbum(slug, true);
+    toggling.catch(() => {});
+    await vi.waitFor(() => expect(backend.get(slug)?.isEnabled).toBe(true));
+    await useAppStore.getState().refreshAll();
+    // The migration has settled (its reload list landed) while the
+    // user toggle invoke is STILL gated: the snapshot-enabled started
+    // arm must have deferred this slug — no add, no disable toggle,
+    // and the flag/legacy keys stay for the next launch.
+    await vi.waitFor(() => expect(calls().filter(([cmd]) => cmd === 'photo_list_albums').length).toBeGreaterThanOrEqual(2));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(backend.get(slug)?.isEnabled).toBe(true);
+    expect(calls().filter(([cmd]) => cmd === 'photo_toggle_album')).toEqual([
+      ['photo_toggle_album', { albumSlug: slug, enabled: true }],
+    ]);
+    expect(calls().some(([cmd]) => cmd === 'photo_add_album')).toBe(false);
+    expect(localStorage.getItem('truongpaper.backendListsMigrated')).toBeNull();
+    expect(localStorage.getItem('truongpaper.savedAlbums')).not.toBeNull();
+    // The user toggle commits frontend-side now (committed stamp lands).
+    releaseToggle();
+    await toggling;
+    // Relaunch: the migration re-runs (add), but the any-committed
+    // toggle-ON arm must keep the album ENABLED — the legacy-disabled
+    // post-add toggle must NOT switch the user's toggle back off.
+    invokeMock.mockClear();
+    await useAppStore.getState().refreshAll();
+    await vi.waitFor(() => expect(localStorage.getItem('truongpaper.backendListsMigrated')).not.toBeNull());
+    await new Promise((r) => setTimeout(r, 0));
+    expect(calls().filter(([cmd]) => cmd === 'photo_add_album')).toEqual([
+      ['photo_add_album', { urlOrSlug: slug, displayName: 'Gate Toggle' }],
+    ]);
+    expect(calls().filter(([cmd]) => cmd === 'photo_toggle_album')).toEqual([]);
+    expect(backend.get(slug)?.isEnabled).toBe(true);
+    expect(localStorage.getItem('truongpaper.savedAlbums')).toBeNull();
+  });
+
   it('adds and removes albums in the store without touching localStorage', async () => {
     await useAppStore.getState().addAlbum('cape-horn-11-7');
     expect(useAppStore.getState().savedAlbums).toHaveLength(1);
@@ -5814,6 +5883,14 @@ describe('round-9 landing/tombstone race pins', () => {
     await runLeg(1.2, 1.2); // f32 shortest-repr wire vs widened canonical
     await runLeg(7.5, 3); // clamped to the 3.0 ceiling
     await runLeg(0.1, 0.3); // clamped to the fround(0.3) floor, wire 0.3
+    // Round-43 #91 RTN window: f32::MAX and just-below-boundary values
+    // round (Rust f64->f32 cast) to the FINITE f32::MAX and clamp to
+    // 3.0 — the canonical intended must agree, or a landed write
+    // falsely rolls back. At the boundary (f32::MAX + 2^103) and
+    // beyond, the cast is non-finite and the backend stores 1.2.
+    await runLeg(3.4028234663852886e38, 3); // exactly f32::MAX → clamp
+    await runLeg(3.4028234663852886e38 + 2 ** 102, 3); // inside the window → clamp
+    await runLeg(3.4028234663852886e38 + 2 ** 103, 1.2); // at boundary → fallback
   });
 
   it('round-36 #9b: rollback canonical CLAMPED/LEGACY fields — landed update + failing verify read showing canonical backend values for every field resolves (not rejects)', async () => {
@@ -6725,6 +6802,85 @@ describe('round-42 store legs (slice 91)', () => {
     await runLeg(patch64, backend64);
     expect(Object.keys(useAppStore.getState().settings!.photoCaptionByMonitor!)).toHaveLength(64);
     expect(useAppStore.getState().settings!.photoCaptionByMonitor!).toHaveProperty('M063');
+  });
+
+  it('round-43 #91: caption reversed-wire cap (store) — 70 entries in REVERSE wire order cap to the sorted-first 64 backend-side and the landed write resolves', async () => {
+    const runLeg = async (patchCaptions: unknown, backendCaptions: unknown) => {
+      invokeMock.mockClear();
+      useAppStore.setState({
+        settings: { fpsCap: 30, photoCaptionByMonitor: { M9: { time: true, album: false, exif: false } } } as never,
+      });
+      let reads = 0;
+      invokeMock.mockImplementation(async (cmd: string) => {
+        if (cmd === 'settings_update') return null;
+        if (cmd === 'settings_get') {
+          reads += 1;
+          if (reads === 1) throw new Error('verify read transiently down');
+          return { fpsCap: 30, photoCaptionByMonitor: backendCaptions };
+        }
+        return null;
+      });
+      await expect(useAppStore.getState().updateSettings({ photoCaptionByMonitor: patchCaptions } as never)).resolves.toBeUndefined();
+      expect(reads).toBe(2);
+      expect(useAppStore.getState().settings?.photoCaptionByMonitor).toEqual(backendCaptions);
+    };
+    // Wire order is fully reversed (MON-069 first); the backend merges
+    // through a sorted BTreeMap, so the cap keeps MON-000..MON-063. A
+    // canonicalizer following WIRE order keeps the reversed head
+    // (069..006) and falsely rejects this landed write.
+    const patch: Record<string, { time: boolean; album: boolean; exif: boolean }> = {};
+    for (let i = 69; i >= 0; i -= 1) {
+      patch[`MON-${String(i).padStart(3, '0')}`] = { time: true, album: false, exif: false };
+    }
+    const backend64: Record<string, { time: boolean; album: boolean; exif: boolean }> = {};
+    for (let i = 0; i < 64; i += 1) backend64[`MON-${String(i).padStart(3, '0')}`] = { time: true, album: false, exif: false };
+    await runLeg(patch, backend64);
+    expect(Object.keys(useAppStore.getState().settings!.photoCaptionByMonitor!)).toHaveLength(64);
+    expect(useAppStore.getState().settings!.photoCaptionByMonitor!).toHaveProperty('MON-063');
+    expect(useAppStore.getState().settings!.photoCaptionByMonitor!).not.toHaveProperty('MON-064');
+  });
+
+  it('round-43 #91: caption astral-vs-BMP ordering (store) — code-point sort keeps U+FFFD as the 64th key over the astral key', async () => {
+    const runLeg = async (patchCaptions: unknown, backendCaptions: unknown) => {
+      invokeMock.mockClear();
+      useAppStore.setState({
+        settings: { fpsCap: 30, photoCaptionByMonitor: { M9: { time: true, album: false, exif: false } } } as never,
+      });
+      let reads = 0;
+      invokeMock.mockImplementation(async (cmd: string) => {
+        if (cmd === 'settings_update') return null;
+        if (cmd === 'settings_get') {
+          reads += 1;
+          if (reads === 1) throw new Error('verify read transiently down');
+          return { fpsCap: 30, photoCaptionByMonitor: backendCaptions };
+        }
+        return null;
+      });
+      await expect(useAppStore.getState().updateSettings({ photoCaptionByMonitor: patchCaptions } as never)).resolves.toBeUndefined();
+      expect(reads).toBe(2);
+      expect(useAppStore.getState().settings?.photoCaptionByMonitor).toEqual(backendCaptions);
+    };
+    // Code-point order: 'M000'.. < U+FFFD (65533) < U+10000 (65536);
+    // UTF-16 code-unit order inverts the last two (0xD800 < 0xFFFD).
+    // 63 ASCII + BMP + astral = 65 distinct: the backend keeps the
+    // BMP key as #64 and drops the astral one.
+    const bmp = '\uFFFD';
+    const astral = '\u{10000}';
+    const patch: Record<string, { time: boolean; album: boolean; exif: boolean }> = {};
+    patch[astral] = { time: true, album: false, exif: false };
+    patch[bmp] = { time: false, album: true, exif: false };
+    const backend64: Record<string, { time: boolean; album: boolean; exif: boolean }> = {};
+    for (let i = 0; i < 63; i += 1) {
+      const k = `M${String(i).padStart(3, '0')}`;
+      patch[k] = { time: true, album: false, exif: false };
+      backend64[k] = { time: true, album: false, exif: false };
+    }
+    backend64[bmp] = { time: false, album: true, exif: false };
+    await runLeg(patch, backend64);
+    const landed = useAppStore.getState().settings!.photoCaptionByMonitor!;
+    expect(Object.keys(landed)).toHaveLength(64);
+    expect(landed).toHaveProperty(bmp);
+    expect(landed).not.toHaveProperty(astral);
   });
 
   it('cache-limit settings://changed landing: mirror lands after payload generation, payload carries a stale limit, final = latest confirmed', async () => {

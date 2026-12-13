@@ -280,6 +280,126 @@ describe('wallpaper load errors', () => {
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: /^Dismiss:/ })); });
     expect(screen.queryByText(/couldn.t be set as wallpaper/)).toBeNull();
   });
+
+  it('round-43 #96: PlaybackBar fresh-error-mid-retry IDENTITY dismissal — a fresh error landing during the retry survives the settle; an unchanged error is dismissed', async () => {
+    await act(async () => { render(<App />); });
+    await screen.findByRole('button', { name: 'Details for Neon Rain City' });
+    const realApply = useAppStore.getState().applyMonitorSource;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const gatedApply = vi.fn(async () => { await gate; });
+    await act(async () => { useAppStore.setState({ applyMonitorSource: gatedApply }); });
+    try {
+      await fail('GPU lost first43');
+      const firstFailure = useAppStore.getState().wallpaperErrors['DISPLAY-2'];
+      expect(firstFailure).toBeTruthy();
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: /^Try again:/ })); });
+      await vi.waitFor(() => expect(gatedApply).toHaveBeenCalledTimes(1));
+      // A FRESH error object lands mid-retry (a new failure episode).
+      const freshFailure = { wallpaperId: NEON, message: 'GPU lost fresh43' } as never;
+      await act(async () => {
+        useAppStore.setState((s) => ({ wallpaperErrors: { ...s.wallpaperErrors, 'DISPLAY-2': freshFailure } }));
+      });
+      await act(async () => { release(); });
+      await act(async () => {});
+      // Identity settle: the fresh error is NOT the instance captured
+      // at retry start, so it survives — same object, card showing it.
+      expect(useAppStore.getState().wallpaperErrors['DISPLAY-2']).toBe(freshFailure);
+      expect(screen.getByText(/GPU lost fresh43/)).toBeTruthy();
+      // Control: a second retry with NO mid-flight replacement
+      // dismisses the (now captured) fresh error at settle.
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: /^Try again:/ })); });
+      await vi.waitFor(() => expect(useAppStore.getState().wallpaperErrors['DISPLAY-2']).toBeUndefined());
+      expect(screen.queryByText(/couldn.t be set as wallpaper/)).toBeNull();
+    } finally {
+      release();
+      await act(async () => { useAppStore.setState({ applyMonitorSource: realApply }); });
+    }
+  });
+
+  it('round-43 #96: Tray fresh-error-mid-retry IDENTITY dismissal — a fresh error landing during the tray retry survives the settle', async () => {
+    await act(async () => { render(<TrayApp />); });
+    await screen.findByRole('button', { name: 'Next photo' });
+    await act(async () => { useAppStore.getState().selectMonitor('DISPLAY-2'); });
+    const realApply = useAppStore.getState().applyMonitorSource;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const gatedApply = vi.fn(async () => { await gate; });
+    await act(async () => { useAppStore.setState({ applyMonitorSource: gatedApply }); });
+    try {
+      await emit('wallpaper://error', { monitorId: 'DISPLAY-2', wallpaperId: NEON, message: 'Tray GPU lost first43' });
+      expect(await screen.findByText(/couldn.t be set as wallpaper/)).toBeTruthy();
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: /^Try again:/ })); });
+      await vi.waitFor(() => expect(gatedApply).toHaveBeenCalledTimes(1));
+      const freshFailure = { wallpaperId: NEON, message: 'Tray GPU lost fresh43' } as never;
+      await act(async () => {
+        useAppStore.setState((s) => ({ wallpaperErrors: { ...s.wallpaperErrors, 'DISPLAY-2': freshFailure } }));
+      });
+      await act(async () => { release(); });
+      await act(async () => {});
+      expect(useAppStore.getState().wallpaperErrors['DISPLAY-2']).toBe(freshFailure);
+      expect(screen.getByText(/Tray GPU lost fresh43/)).toBeTruthy();
+    } finally {
+      release();
+      await act(async () => { useAppStore.setState({ applyMonitorSource: realApply }); });
+    }
+  });
+
+  it('round-43 #96: Tray retry catch guards — refreshLive REJECTS (apply error still surfaces), seq SWITCHED mid-flight suppresses, CancelledError suppresses', async () => {
+    await act(async () => { render(<TrayApp />); });
+    await screen.findByRole('button', { name: 'Next photo' });
+    await act(async () => { useAppStore.getState().selectMonitor('DISPLAY-2'); });
+    const realApply = useAppStore.getState().applyMonitorSource;
+    const realRefreshLive = useAppStore.getState().refreshLive;
+    const { CancelledError } = await import('../src/store/feedback');
+    try {
+      // (a) refreshLive REJECTS during the catch re-read: the landed
+      // check still runs (error present → not landed) and the APPLY
+      // error surfaces — never the refresh error, never a throw out.
+      await emit('wallpaper://error', { monitorId: 'DISPLAY-2', wallpaperId: NEON, message: 'Tray catch A43' });
+      expect(await screen.findByText(/couldn.t be set as wallpaper/)).toBeTruthy();
+      const failingApply = vi.fn(async () => { throw new Error('apply exploded A43'); });
+      const rejectingRefresh = vi.fn(async () => { throw new Error('refresh exploded A43'); });
+      await act(async () => { useAppStore.setState({ applyMonitorSource: failingApply, refreshLive: rejectingRefresh }); });
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: /^Try again:/ })); });
+      await vi.waitFor(() => expect(document.querySelector('.tray-wallpaper-error')?.textContent).toContain('apply exploded A43'));
+      expect(document.querySelector('.tray-wallpaper-error')?.textContent).not.toContain('refresh exploded A43');
+      await act(async () => { useAppStore.setState({ refreshLive: realRefreshLive }); });
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: /^Dismiss:/ })); });
+
+      // (b) seq SWITCHED mid-flight: display switches while the gated
+      // apply is in flight; its later rejection must NOT publish an
+      // action error onto the newly displayed monitor.
+      await emit('wallpaper://error', { monitorId: 'DISPLAY-2', wallpaperId: NEON, message: 'Tray catch B43' });
+      expect(await screen.findByText(/couldn.t be set as wallpaper/)).toBeTruthy();
+      let rejectGated!: (e: unknown) => void;
+      const gated = new Promise<unknown>((_resolve, reject) => { rejectGated = reject; });
+      const gatedApply = vi.fn(async (): Promise<void> => { await gated; });
+      await act(async () => { useAppStore.setState({ applyMonitorSource: gatedApply }); });
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: /^Try again:/ })); });
+      await vi.waitFor(() => expect(gatedApply).toHaveBeenCalledTimes(1));
+      await act(async () => { useAppStore.getState().selectMonitor('DISPLAY-1'); });
+      await act(async () => { rejectGated(new Error('late apply failure B43')); });
+      await act(async () => {});
+      expect(document.querySelector('.tray-wallpaper-error')?.textContent ?? '').not.toContain('late apply failure B43');
+      await act(async () => { useAppStore.getState().selectMonitor('DISPLAY-2'); });
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: /^Dismiss:/ })); });
+
+      // (c) CancelledError rejection: suppressed like a superseded
+      // attempt — no action error, card kept for a deliberate retry.
+      await emit('wallpaper://error', { monitorId: 'DISPLAY-2', wallpaperId: NEON, message: 'Tray catch C43' });
+      expect(await screen.findByText(/couldn.t be set as wallpaper/)).toBeTruthy();
+      const cancelledApply = vi.fn(async () => { throw new CancelledError(); });
+      await act(async () => { useAppStore.setState({ applyMonitorSource: cancelledApply }); });
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: /^Try again:/ })); });
+      await vi.waitFor(() => expect(cancelledApply).toHaveBeenCalledTimes(1));
+      await act(async () => {});
+      expect(document.querySelector('.tray-wallpaper-error')).toBeNull();
+      expect(screen.getByText(/couldn.t be set as wallpaper/)).toBeTruthy();
+    } finally {
+      await act(async () => { useAppStore.setState({ applyMonitorSource: realApply, refreshLive: realRefreshLive }); });
+    }
+  });
 });
 
 describe('scene report', () => {

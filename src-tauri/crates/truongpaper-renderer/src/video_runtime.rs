@@ -234,28 +234,15 @@ fn prefix_dos_device_stem(name: &str) -> String {
     // device to those layers), then split the stem at the first dot —
     // splitting before folding let a fullwidth `．` hide the extension
     // (`ＣＯＭ１．txt` folded to `COM1.TXT`, never matching `COM1`).
+    // Delegate to the canonical VFS DOS fold (`fold_dos_char`): the full
+    // dot-like set (U+2024/U+2025/U+2026/U+FE19/U+FE52/U+3002/U+FF61/…),
+    // the colon skeletons (U+FE30/…), super/subscript digits, fullwidth
+    // ASCII, dotted/dotless I, Kelvin sign, and Unicode spaces — a
+    // hand-rolled subset here let `COM1․txt` (U+2024) or `COM1﹒txt`
+    // slip past the stem split and name the device downstream.
     let folded: String = name
         .chars()
-        .map(|c| match c {
-            '\u{2070}' | '\u{2080}' => '0',
-            '\u{00B9}' | '\u{2081}' => '1',
-            '\u{00B2}' | '\u{2082}' => '2',
-            '\u{00B3}' | '\u{2083}' => '3',
-            '\u{2074}'..='\u{2079}' => char::from_digit(c as u32 - 0x2070, 10).unwrap_or(c),
-            '\u{2084}'..='\u{2089}' => char::from_digit(c as u32 - 0x2080, 10).unwrap_or(c),
-            '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
-            // Windows filename normalization folds U+3002 (ideographic
-            // full stop) and U+FF61 (halfwidth ideographic full stop) to
-            // `.`, so `COM1。txt` names the COM1 device with a `.txt`
-            // extension just like `COM1.txt` — fold them here too or
-            // the stem split missed the device.
-            '\u{3002}' | '\u{FF61}' => '.',
-            // Turkish dotted/dotless I fold to `I` under Windows filename
-            // normalization (`LPTı`, `PRNİ`... name the devices): fold
-            // here or the stem check missed them.
-            '\u{0130}' | '\u{0131}' => 'I',
-            c => c,
-        })
+        .map(truongpaper_we_formats::fold_dos_char)
         .collect();
     let stem_src = folded.trim_start_matches(|c: char| matches!(c, ' ' | '\t' | '.' | ','));
     let stem = stem_src.split('.').next().unwrap_or(stem_src);

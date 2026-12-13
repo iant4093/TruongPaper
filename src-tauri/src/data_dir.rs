@@ -1990,13 +1990,21 @@ fn persist_premove_link_manifest(root: &Path, new_dir: &Path) -> std::io::Result
     // (`clear_marker`). Fresh moves (no manifest yet) capture below.
     let manifest_path = new_dir.join(LINK_RELS_MANIFEST);
     if std::fs::symlink_metadata(&manifest_path).is_ok_and(|meta| meta.is_file()) {
-        let existing = read_persisted_link_manifest(new_dir);
-        if let Ok(mut guard) = PREMOVE_LINK_RELS.lock() {
-            guard
-                .entry(root.display().to_string())
-                .or_insert_with(|| existing.clone());
+        // Only a *valid* manifest (parseable and non-empty) is trusted
+        // as the complete pre-move snapshot: a torn/corrupt/empty
+        // leftover (interrupted temp rename, truncated write) read
+        // back as `[]` and silently suppressed the recapture below,
+        // losing the moved links' rels the rewrite needs. Invalid
+        // manifests fall through and are recaptured (and overwritten
+        // by the rename below).
+        if let Some(existing) = read_valid_persisted_link_manifest(new_dir) {
+            if let Ok(mut guard) = PREMOVE_LINK_RELS.lock() {
+                guard
+                    .entry(root.display().to_string())
+                    .or_insert_with(|| existing.clone());
+            }
+            return Ok(existing);
         }
-        return Ok(existing);
     }
     // Cap the collected snapshot at ~15 MiB of estimated serialized
     // bytes (the reader refuses manifests over 16 MiB): a pathological
@@ -2066,6 +2074,22 @@ fn persist_premove_link_manifest(root: &Path, new_dir: &Path) -> std::io::Result
         std::fs::File::open(new_dir)?.sync_all()?;
     }
     Ok(rels)
+}
+
+/// Reads the persisted pre-move snapshot only when it is *valid* for
+/// the crash-resume guard in [`persist_premove_link_manifest`]:
+/// parseable JSON and non-empty (a torn/empty leftover must recapture
+/// rather than masquerade as a complete snapshot of zero links).
+fn read_valid_persisted_link_manifest(new_dir: &Path) -> Option<Vec<Vec<String>>> {
+    const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
+    let path = new_dir.join(LINK_RELS_MANIFEST);
+    match std::fs::metadata(&path) {
+        Ok(meta) if meta.is_file() && meta.len() <= MAX_MANIFEST_BYTES => {}
+        _ => return None,
+    }
+    let text = std::fs::read_to_string(&path).ok()?;
+    let rels: Vec<Vec<String>> = serde_json::from_str(&text).ok()?;
+    (!rels.is_empty() && rels.iter().all(|rel| !rel.is_empty())).then_some(rels)
 }
 
 /// Reads the persisted pre-move snapshot under `new_dir` (empty when
@@ -2182,7 +2206,7 @@ fn move_contents(old_dir: &Path, new_dir: &Path, db_name: &str) -> std::io::Resu
             .cmp(&entry_rank(kind_of(b)))
             .then_with(|| a.cmp(b))
     });
-    let mut done: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut done: Vec<MovedEntry> = Vec::new();
     for from in entries {
         let Some(name) = from.file_name() else {
             continue;
@@ -2256,7 +2280,13 @@ fn move_contents(old_dir: &Path, new_dir: &Path, db_name: &str) -> std::io::Resu
                     // back to `from`, and an unrecorded removal would
                     // leave the old folder without its (only) database
                     // copy while the caller keeps using the old folder.
-                    done.push((from, to));
+                    done.push(MovedEntry {
+                        from,
+                        to,
+                        original_link_target: None,
+                        original_link_is_dir: false,
+                        link_text_only: false,
+                    });
                     continue;
                 }
                 rollback(&done);
@@ -2281,6 +2311,198 @@ fn move_contents(old_dir: &Path, new_dir: &Path, db_name: &str) -> std::io::Resu
     Ok(())
 }
 
+/// One entry moved by `move_contents` / `merge_dir_recursive`, recorded
+/// for rollback. `original_link_target` is the PRE-REMAP link target
+/// text captured before the rename: a rollback rename alone would
+/// leave a remapped link pointing at the new root from its old
+/// location, so rollback restores the original text after the rename
+/// back. `link_text_only` marks a remapped descendant link inside an
+/// already-recorded wholesale directory rename: its physical move is
+/// the parent entry's rename, so rollback must not rename it
+/// separately — only restore its target text once the parent is back.
+struct MovedEntry {
+    from: PathBuf,
+    to: PathBuf,
+    original_link_target: Option<PathBuf>,
+    original_link_is_dir: bool,
+    link_text_only: bool,
+}
+
+/// The new-root counterpart of an absolute link `target` pointing into
+/// `old_root`, across every spelling of the old root: the supplied and
+/// canonical spellings (`expanded_dir_variants`, incl. junction-physical
+/// `read_link` variants), and — for targets naming the old root through
+/// an alias component of their own — the canonicalized target matched
+/// against the canonical old root. `None` when the target is not under
+/// the old root in any spelling (external links stay untouched).
+fn mapped_link_target(target: &Path, old_root: &Path, new_root: &Path) -> Option<PathBuf> {
+    let target_text = target.to_string_lossy();
+    let new_text = new_root.display().to_string();
+    let variants = expanded_dir_variants(&[old_root.display().to_string()]);
+    for variant in &variants {
+        let rewritten = path_with_new_prefix(&target_text, variant, &new_text);
+        if rewritten != target_text {
+            return Some(PathBuf::from(rewritten));
+        }
+    }
+    // Canonicalized target vs old-root canonical: resolves alias
+    // components inside the target text itself (a symlinked/junctioned
+    // ancestor naming the old root) that no old-root spelling matches
+    // lexically.
+    let canon_target = canonical_dir_string(target);
+    if canon_target != target_text {
+        for variant in &variants {
+            let rewritten = path_with_new_prefix(&canon_target, variant, &new_text);
+            if rewritten != canon_target {
+                return Some(PathBuf::from(rewritten));
+            }
+        }
+    }
+    None
+}
+
+/// Whether the link described by its OWN `symlink_metadata` is a
+/// directory link (Windows recreation dir-ness): a junction carries the
+/// directory attribute in its own metadata, valid even for a dangling
+/// target where target metadata fails. Never the target's metadata.
+fn link_is_dir_own(meta: &std::fs::Metadata, target: &Path) -> bool {
+    #[allow(unused_mut, unused_assignments)]
+    let mut is_dir = false;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+        is_dir = meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta; // dir-ness is recreation-only-on-Windows
+        is_dir = std::fs::metadata(target)
+            .map(|m| m.is_dir())
+            .unwrap_or(false);
+    }
+    is_dir
+}
+
+fn remove_link_at(path: &Path, is_dir: bool) -> std::io::Result<()> {
+    #[cfg(windows)]
+    if is_dir {
+        return std::fs::remove_dir(path);
+    }
+    #[cfg(not(windows))]
+    let _ = is_dir;
+    std::fs::remove_file(path)
+}
+
+fn create_link_at(target: &Path, link: &Path, is_dir: bool) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let _ = is_dir;
+        std::os::unix::fs::symlink(target, link)
+    }
+    #[cfg(windows)]
+    {
+        if is_dir {
+            std::os::windows::fs::symlink_dir(target, link)
+        } else {
+            std::os::windows::fs::symlink_file(target, link)
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (target, link, is_dir);
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "symlink recreation unsupported on this platform",
+        ))
+    }
+}
+
+/// Recreates the link at `link` with the `mapped` target. On failure the
+/// original target text is restored so the entry is never lost — and a
+/// restore failure surfaces instead of the original error's masking it
+/// (the caller rolls back `done`, which already records this entry).
+fn remap_one_link(
+    link: &Path,
+    target: &Path,
+    target_is_dir: bool,
+    mapped: &Path,
+) -> std::io::Result<()> {
+    remove_link_at(link, target_is_dir)?;
+    if let Err(err) = create_link_at(mapped, link, target_is_dir) {
+        return Err(match create_link_at(target, link, target_is_dir) {
+            Ok(()) => err,
+            Err(restore_err) => restore_err,
+        });
+    }
+    Ok(())
+}
+
+/// Remaps absolute interior links among the DESCENDANTS of a wholesale
+/// renamed directory (`new_dir`, whose pre-rename path was `old_dir`):
+/// the rename moved the whole tree verbatim, so descendant links still
+/// point at the old root. Real subdirectories are walked (symlinked
+/// dirs are leaves, remapped themselves and never descended into),
+/// with a canonical-visited set bounding bind-mount cycles. Each
+/// remapped descendant is recorded `link_text_only` in `done` BEFORE
+/// its recreation, so rollback restores its original target text once
+/// the parent directory rename is undone.
+fn remap_descendant_links(
+    new_dir: &Path,
+    old_dir: &Path,
+    old_root: &Path,
+    new_root: &Path,
+    done: &mut Vec<MovedEntry>,
+) -> std::io::Result<()> {
+    let mut visited: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    if let Ok(canon) = std::fs::canonicalize(new_dir) {
+        visited.insert(canon);
+    }
+    let mut stack: Vec<(PathBuf, PathBuf)> = vec![(new_dir.to_path_buf(), old_dir.to_path_buf())];
+    while let Some((dir_new, dir_old)) = stack.pop() {
+        let entries: Vec<std::fs::DirEntry> =
+            std::fs::read_dir(&dir_new)?.collect::<std::io::Result<Vec<_>>>()?;
+        for entry in entries {
+            let path_new = entry.path();
+            let path_old = dir_old.join(entry.file_name());
+            let Ok(meta) = std::fs::symlink_metadata(&path_new) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                let Some(target) = std::fs::read_link(&path_new).ok() else {
+                    continue;
+                };
+                if !target.is_absolute() {
+                    continue;
+                }
+                let Some(mapped) = mapped_link_target(&target, old_root, new_root) else {
+                    continue;
+                };
+                if mapped == target {
+                    continue;
+                }
+                let target_is_dir = link_is_dir_own(&meta, &target);
+                done.push(MovedEntry {
+                    from: path_old,
+                    to: path_new.clone(),
+                    original_link_target: Some(target.clone()),
+                    original_link_is_dir: target_is_dir,
+                    link_text_only: true,
+                });
+                remap_one_link(&path_new, &target, target_is_dir, &mapped)?;
+            } else if meta.is_dir() {
+                if let Ok(canon) = std::fs::canonicalize(&path_new) {
+                    if !visited.insert(canon) {
+                        continue;
+                    }
+                }
+                stack.push((path_new, path_old));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Moves every entry of `from` that does not exist in `to` into `to`, recursing
 /// into subdirectories present on both sides. Moved pairs are recorded in `done`
 /// so a later failure rolls the merge back like the top-level moves.
@@ -2296,140 +2518,59 @@ fn rename_entry_maybe_remap_link(
     to: &Path,
     old_root: &Path,
     new_root: &Path,
-    done: &mut Vec<(PathBuf, PathBuf)>,
+    done: &mut Vec<MovedEntry>,
 ) -> std::io::Result<()> {
     // Capture the link target (and its dir-ness for Windows recreation)
-    // BEFORE the rename replaces the path.
+    // BEFORE the rename replaces the path. Windows dir-ness comes from
+    // the moved link's OWN `symlink_metadata` (a junction carries the
+    // directory attribute bit there, valid even for a dangling target)
+    // — never from the target's metadata, which describes the target
+    // file, not the link type recreation must reproduce.
     let link_target: Option<(PathBuf, bool)> = match std::fs::symlink_metadata(from) {
-        Ok(meta) if meta.file_type().is_symlink() => std::fs::read_link(from).ok().map(|target| {
-            #[allow(unused_mut, unused_assignments)]
-            let mut is_dir = false;
-            #[cfg(windows)]
-            {
-                // `symlink_metadata` file-type/attributes first: a junction
-                // carries the directory attribute bit in its own metadata,
-                // which stays valid for a dangling junction target where
-                // following `metadata(&target)` fails outright (and would
-                // recreate a directory junction as a file symlink).
-                use std::os::windows::fs::MetadataExt as _;
-                const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
-                is_dir = std::fs::symlink_metadata(&target)
-                    .map(|m| m.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0)
-                    .unwrap_or(false)
-                    || std::fs::metadata(&target)
-                        .map(|m| m.is_dir())
-                        .unwrap_or(false);
-            }
-            #[cfg(not(windows))]
-            {
-                is_dir = std::fs::metadata(&target)
-                    .map(|m| m.is_dir())
-                    .unwrap_or(false);
-            }
-            (target, is_dir)
-        }),
+        Ok(meta) if meta.file_type().is_symlink() => std::fs::read_link(from)
+            .ok()
+            .map(|target| (target.clone(), link_is_dir_own(&meta, &target))),
         _ => None,
     };
+    // A wholesale-renamed REAL directory carries descendant links the
+    // rename moves verbatim; they are walked + remapped after it lands.
+    let was_real_dir = is_real_dir(from);
     std::fs::rename(from, to)?;
     // Record the just-renamed entry in `done` BEFORE any link-remap
     // failure path below: the caller rolls back `done` on error, and an
     // unrecorded entry whose remap failed (link removed, recreate/restore
     // failed) would be stranded at `to` while the rollback believed the
     // move had not happened for it.
-    done.push((from.to_path_buf(), to.to_path_buf()));
-    let Some((target, target_is_dir)) = link_target else {
-        return Ok(());
-    };
-    #[cfg(unix)]
-    let _ = target_is_dir; // only the Windows recreation below needs it
-    if !target.is_absolute() {
-        return Ok(());
-    }
-    let target_text = target.to_string_lossy();
-    let mapped = [
-        old_root.display().to_string(),
-        canonical_dir_string(old_root),
-    ]
-    .iter()
-    .find_map(|old_variant| {
-        let rewritten =
-            path_with_new_prefix(&target_text, old_variant, &new_root.display().to_string());
-        (rewritten != target_text).then_some(PathBuf::from(rewritten))
+    done.push(MovedEntry {
+        from: from.to_path_buf(),
+        to: to.to_path_buf(),
+        original_link_target: link_target.as_ref().map(|(target, _)| target.clone()),
+        original_link_is_dir: link_target.as_ref().is_some_and(|(_, is_dir)| *is_dir),
+        link_text_only: false,
     });
-    let Some(mapped) = mapped else {
-        return Ok(());
-    };
-    // Windows dir-ness for recreation: when the (possibly dangling)
-    // original target gave no directory bit, the mapped new-root
-    // counterpart's own metadata may still prove it — a junction to a
-    // directory must be recreated with `symlink_dir`, not `symlink_file`.
-    #[allow(unused_mut)]
-    let mut effective_target_is_dir = target_is_dir;
-    #[cfg(windows)]
-    if !effective_target_is_dir {
-        use std::os::windows::fs::MetadataExt as _;
-        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
-        effective_target_is_dir = std::fs::symlink_metadata(&mapped)
-            .map(|m| m.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0)
-            .unwrap_or(false)
-            || std::fs::metadata(&mapped)
-                .map(|m| m.is_dir())
-                .unwrap_or(false);
-    }
-    #[cfg(unix)]
-    let _ = effective_target_is_dir; // only the Windows recreation below needs it
-                                     // Recreate the link at `to` with the mapped target. On failure,
-                                     // restore the original target text so the entry is never lost.
-    let remove_link = |path: &Path| -> std::io::Result<()> {
-        #[cfg(windows)]
-        {
-            if effective_target_is_dir {
-                return std::fs::remove_dir(path);
+    // Self-link remap (relative targets resolve identically under the
+    // new root and stay untouched), then — for a wholesale-renamed real
+    // directory — the descendant walk. A self-remap failure skips the
+    // walk: the caller rolls back `done` (parent rename + any recorded
+    // descendant remaps) instead.
+    let mut result: std::io::Result<()> = Ok(());
+    if let Some((target, target_is_dir)) = &link_target {
+        if target.is_absolute() {
+            if let Some(mapped) = mapped_link_target(target, old_root, new_root) {
+                result = remap_one_link(to, target, *target_is_dir, &mapped);
             }
         }
-        std::fs::remove_file(path)
-    };
-    let create_link = |target: &Path, link: &Path| -> std::io::Result<()> {
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(target, link)
-        }
-        #[cfg(windows)]
-        {
-            if effective_target_is_dir {
-                std::os::windows::fs::symlink_dir(target, link)
-            } else {
-                std::os::windows::fs::symlink_file(target, link)
-            }
-        }
-        #[cfg(not(any(unix, windows)))]
-        {
-            let _ = (target, link);
-            Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "symlink recreation unsupported on this platform",
-            ))
-        }
-    };
-    remove_link(to)?;
-    if let Err(err) = create_link(&mapped, to) {
-        // Restore the original link text so the entry is never lost —
-        // and do NOT ignore a restore failure: if the original link
-        // cannot be recreated either, surface that error (the caller
-        // rolls back `done`, which already records this entry, so the
-        // move is undone rather than stranding a missing link at `to`).
-        return Err(match create_link(&target, to) {
-            Ok(()) => err,
-            Err(restore_err) => restore_err,
-        });
     }
-    Ok(())
+    if result.is_ok() && was_real_dir {
+        result = remap_descendant_links(to, from, old_root, new_root, done);
+    }
+    result
 }
 
 fn merge_dir_recursive(
     from: &Path,
     to: &Path,
-    done: &mut Vec<(PathBuf, PathBuf)>,
+    done: &mut Vec<MovedEntry>,
     visited: &mut std::collections::HashSet<PathBuf>,
     depth: usize,
     old_root: &Path,
@@ -2489,9 +2630,38 @@ fn is_real_dir(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
 }
 
-fn rollback(done: &[(PathBuf, PathBuf)]) {
-    for (from, to) in done.iter().rev() {
-        let _ = std::fs::rename(to, from);
+fn rollback(done: &[MovedEntry]) {
+    // Phase 1: physical renames back, reverse order (later moves undo
+    // first). `link_text_only` descendant entries have no rename of
+    // their own — the parent directory rename carries them.
+    for entry in done.iter().rev() {
+        if !entry.link_text_only {
+            let _ = std::fs::rename(&entry.to, &entry.from);
+        }
+    }
+    // Phase 2: restore each remapped link's ORIGINAL target text at its
+    // post-rollback location (`from` — parent renames above have put
+    // descendants back under their old-root paths). A rename-back alone
+    // would leave the link pointing at the new root from the old
+    // location; the recorded pre-remap target is recreated verbatim
+    // (best effort, like the renames).
+    for entry in done.iter().rev() {
+        let Some(original) = &entry.original_link_target else {
+            continue;
+        };
+        let Ok(meta) = std::fs::symlink_metadata(&entry.from) else {
+            continue;
+        };
+        if !meta.file_type().is_symlink() {
+            continue;
+        }
+        if std::fs::read_link(&entry.from).ok().as_ref() == Some(original) {
+            continue;
+        }
+        let current_is_dir = link_is_dir_own(&meta, Path::new(""));
+        if remove_link_at(&entry.from, current_is_dir).is_ok() {
+            let _ = create_link_at(original, &entry.from, entry.original_link_is_dir);
+        }
     }
 }
 
@@ -2770,10 +2940,25 @@ pub fn rewrite_moved_paths(
                 // sets via `same_dir_suffix_canonical`; the rank
                 // comparison here is against that same canonical-resolved
                 // group key.
-                let canonical_suffix = canonical_suffix_cache
-                    .entry(new_suffix.clone())
-                    .or_insert_with(|| canonical_dir_string(Path::new(&new_suffix)))
-                    .clone();
+                // A preserved moved-link suffix (`<new>\link\..\tail`)
+                // is its own canonical form (see
+                // `marker_suffix_after_rewrite`): canonicalizing it
+                // would physically collapse `link\..` to the link
+                // target's parent — outside the new root — and the
+                // merged row would key where no preserved-suffix
+                // reader/grouping (variant keys keep the `..` segment)
+                // ever finds it. The preserved key (`new_key`) is the
+                // canonical key for such merges.
+                let preserved_link_suffix =
+                    moved_link_old_prefix_len(&new_suffix, &new_variants, &link_rels).is_some();
+                let canonical_suffix = if preserved_link_suffix {
+                    new_suffix.clone()
+                } else {
+                    canonical_suffix_cache
+                        .entry(new_suffix.clone())
+                        .or_insert_with(|| canonical_dir_string(Path::new(&new_suffix)))
+                        .clone()
+                };
                 let canonical_key = format!("{marker}:{canonical_suffix}");
                 let head_rank = |k: &str| {
                     if k == canonical_key {
@@ -2804,11 +2989,15 @@ pub fn rewrite_moved_paths(
                 // below; the canonical row is overwritten in place. A
                 // lone rename (no merge participants) keeps `new_key`,
                 // the supplied-new-root spelling its rewrite produced.
-                let merged_key = if !existing_rows.is_empty() || key == canonical_key {
-                    canonical_key.clone()
-                } else {
-                    new_key.clone()
-                };
+                // For a preserved link suffix `canonical_key` IS
+                // `new_key` (above), so preserved-suffix merges key at
+                // the preserved `link\..\` spelling either way.
+                let merged_key =
+                    if preserved_link_suffix || !existing_rows.is_empty() || key == canonical_key {
+                        canonical_key.clone()
+                    } else {
+                        new_key.clone()
+                    };
                 tx.execute(
                     "INSERT OR REPLACE INTO settings (key, value_json) VALUES (?1, ?2)",
                     params![merged_key, final_value],

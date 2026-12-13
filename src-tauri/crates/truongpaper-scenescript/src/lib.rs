@@ -3228,6 +3228,40 @@ globalThis.__WEColor = {
             for (let i36 = 1; i36 < args.length; i36++) out.push(args[i36]);
             return out;
         };
+        // Round-43 (conversion-before-construction precedence):
+        // the known-numeric paths below converted elements in JS
+        // BEFORE delegating, so a receiver/constructor-validity
+        // failure that native raises first (Reflect.construct
+        // IsConstructor(newTarget) + GetPrototypeFromConstructor in
+        // allocation; %TypedArray%.from/of incompatible-receiver /
+        // TypedArrayCreate prologue, incl. a detached or otherwise
+        // unallocatable subclass prototype chain) surfaced only
+        // AFTER element valueOf/toString side effects, BigInt/
+        // Symbol TypeErrors, or our own string-budget RangeError —
+        // wrong error and wrong observable order. The prologue
+        // probes run the SAME intrinsic entry point the delegation
+        // will run, with an EMPTY source, at exactly the native
+        // point: ctor array-like after the single length read/
+        // conversion, from-iterable after the raw list build,
+        // from-array-like after the length step, of before any
+        // argument conversion. An empty probe converts nothing and
+        // its dummy result is discarded, so on a valid receiver the
+        // budgets/conversions are unchanged and in the same order
+        // relative to each other; on an invalid one the native
+        // prologue error now precedes every conversion. Residual
+        // (best-effort, documented): the prologue therefore runs
+        // TWICE on valid receivers, so a `prototype` getter/Proxy
+        // trap on newTarget/`this` that FLIPS between reads (throws
+        // only on the second, or counts reads) can still diverge
+        // from native's single read; the ctor ITERABLE path keeps
+        // round-42's streaming counted wrapper (pull/convert
+        // interleaved during the delegate's list build, before its
+        // allocation prologue) rather than materializing raw like
+        // from-iterable; and a buffer detached BY an element
+        // conversion itself is still only seen at delegation.
+        const __taCtorPrologue43 = (origCtor43, nt43) => { __reflectConstruct(origCtor43, [0], nt43); };
+        const __taFromPrologue43 = (origFrom43, self43) => { __applyVia(origFrom43, self43, [[]]); };
+        const __taOfPrologue43 = (origOf43, self43) => { __applyVia(origOf43, self43, []); };
         const __wrapTypedCtor36 = (origCtor, ctorName) => {
             const wrapper = function (...args) {
                 if (new.target === undefined) return __applyVia(origCtor, undefined, args);
@@ -3288,6 +3322,10 @@ globalThis.__WEColor = {
                 // reaches the intrinsic. BigInt ctors keep the pinned
                 // delegate / raw materialization below unchanged.
                 if (ctorName !== 'BigInt64Array' && ctorName !== 'BigUint64Array') {
+                    // Round-43: allocation prologue (IsConstructor +
+                    // prototype read on nt) BEFORE element conversions,
+                    // after the length step above — native order.
+                    __taCtorPrologue43(origCtor, nt);
                     const mat42 = __taMaterializeMeasured42(arg0, len);
                     return __reflectConstruct(origCtor, __taRestArgs36(args, mat42), nt);
                 }
@@ -3359,6 +3397,12 @@ globalThis.__WEColor = {
                     if (__taKindOf42(self) === false) {
                         const rawList42 = __materializeCappedIterable37(items, method);
                         if (mapFn === undefined) {
+                            // Round-43: native builds the raw list, THEN
+                            // TypedArrayCreate prologue, THEN converts —
+                            // probe the empty prologue before converting.
+                            // (With a mapFn the delegate's own prologue
+                            // already precedes the wrapped conversions.)
+                            __taFromPrologue43(origFrom, self);
                             const state42 = { strTotal42: 0 };
                             const nums42 = [];
                             for (const v42 of rawList42) nums42.push(__taElemToNumber42(v42, state42));
@@ -3387,6 +3431,11 @@ globalThis.__WEColor = {
                 // when a mapFn is present. BigInt / unknown `this`
                 // keep the pinned delegate below unchanged.
                 if (__taKindOf42(self) === false) {
+                    // Round-43: after the length step, before ANY
+                    // element read/conversion (the mapFn branch reads
+                    // raw elements here, which native also does only
+                    // after TypedArrayCreate), run the empty prologue.
+                    __taFromPrologue43(origFrom, self);
                     if (mapFn === undefined) {
                         return __applyVia(origFrom, self, [__taMaterializeMeasured42(items, len), mapFn]);
                     }
@@ -3493,6 +3542,10 @@ globalThis.__WEColor = {
                 const args42 = [];
                 for (let ai42 = 0; ai42 < arguments.length; ai42++) args42.push(arguments[ai42]);
                 if (__taKindOf42(self42) !== false) return __applyVia(__origTaOf42, self42, args42);
+                // Round-43: TypedArrayCreate prologue BEFORE the
+                // budget prescan and every element conversion —
+                // native `of` allocates/validates `this` first.
+                __taOfPrologue43(__origTaOf42, self42);
                 let direct42 = 0;
                 for (const a42 of args42) {
                     if (typeof a42 === 'string') {
@@ -4087,9 +4140,24 @@ globalThis.__WEColor = {
         let regexClass = false;
         let regexAllowed = true;
         let prevSig = '';
+        // Round-43: previous-significant-token VALUE context for
+        // postfix/prefix ++/-- disambiguation (see the fallthrough
+        // below): true after an identifier/literal/`)`/`]`/`}`/
+        // postfix-++-- token, false after operators/openers/keywords
+        // expecting an expression. Whitespace and comments never
+        // change it, exactly as they never change `prevSig`.
+        let prevIsValue43 = false;
         const tplBrace = [];
-        const isIdStart = (cc) => (cc >= 65 && cc <= 90) || (cc >= 97 && cc <= 122) || cc === 95 || cc === 36 || cc > 127;
-        const isIdChar = (cc) => isIdStart(cc) || (cc >= 48 && cc <= 57);
+        // Round-43: JS Unicode separators beyond ASCII space: the Zs
+        // category (NBSP, OGHAM, EN/EM spaces, NNBSP, MMSP, IDEOGRAPHIC)
+        // plus ZWNBSP/BOM and the two non-ASCII LineTerminators. These
+        // are separators after a declaration keyword just like ' ',
+        // and they are NOT identifier characters (the old `cc > 127`
+        // id test swallowed NBSP etc. into the following word).
+        const isUnicodeSep43 = (cc) => cc === 0x00a0 || cc === 0x1680 || (cc >= 0x2000 && cc <= 0x200a) || cc === 0x2028 || cc === 0x2029 || cc === 0x202f || cc === 0x205f || cc === 0x3000 || cc === 0xfeff;
+        const isLineTerm43 = (ch) => ch === '\n' || ch === '\r' || ch === '\u2028' || ch === '\u2029';
+        const isIdStart = (cc) => cc > 127 ? !isUnicodeSep43(cc) : ((cc >= 65 && cc <= 90) || (cc >= 97 && cc <= 122) || cc === 95 || cc === 36);
+        const isIdChar = (cc) => cc > 127 ? !isUnicodeSep43(cc) : ((cc >= 65 && cc <= 90) || (cc >= 97 && cc <= 122) || (cc >= 48 && cc <= 57) || cc === 95 || cc === 36);
         // Round-35 #5: count declarators, not declaration keywords:
         // `let a0,a1,...` is one keyword but thousands of bindings
         // for the native compiler (which no JS hook can interrupt).
@@ -4176,40 +4244,44 @@ globalThis.__WEColor = {
             if (mode === 'single' || mode === 'double') {
                 const quote = mode === 'single' ? '\'' : '"';
                 if (ch === '\\') { i += 2; continue; }
-                if (ch === quote || ch === '\n') { mode = 'code'; regexAllowed = false; prevSig = quote; i++; continue; }
+                if (ch === quote || ch === '\n') { mode = 'code'; regexAllowed = false; prevSig = quote; prevIsValue43 = true; i++; continue; }
                 i++; continue;
             }
             if (mode === 'template') {
                 if (ch === '\\') { i += 2; continue; }
-                if (ch === '`') { mode = 'code'; regexAllowed = false; prevSig = '`'; i++; continue; }
-                if (ch === '$' && src[i + 1] === '{') { tplBrace.push(0); mode = 'code'; regexAllowed = true; prevSig = '${'; i += 2; continue; }
+                if (ch === '`') { mode = 'code'; regexAllowed = false; prevSig = '`'; prevIsValue43 = true; i++; continue; }
+                if (ch === '$' && src[i + 1] === '{') { tplBrace.push(0); mode = 'code'; regexAllowed = true; prevSig = '${'; prevIsValue43 = false; i += 2; continue; }
                 i++; continue;
             }
-            if (mode === 'lineComment') { if (ch === '\n') mode = 'code'; i++; continue; }
+            // Round-43: a // comment ends at ANY LineTerminator
+            // (\r, U+2028, U+2029 as well as \n), not just \n —
+            // otherwise code after a CR/LS/PS-terminated comment was
+            // scanned as comment text and its declarators escaped.
+            if (mode === 'lineComment') { if (isLineTerm43(ch)) mode = 'code'; i++; continue; }
             if (mode === 'blockComment') { if (ch === '*' && src[i + 1] === '/') { mode = 'code'; i += 2; continue; } i++; continue; }
             if (mode === 'regex') {
                 if (ch === '\\') { i += 2; continue; }
                 if (ch === '[') { regexClass = true; i++; continue; }
                 if (ch === ']') { regexClass = false; i++; continue; }
                 if (ch === '\n') { mode = 'code'; regexAllowed = true; i++; continue; }
-                if (ch === '/' && !regexClass) { mode = 'code'; regexAllowed = false; prevSig = '/'; i++; while (i < n && isIdChar(src.charCodeAt(i))) i++; continue; }
+                if (ch === '/' && !regexClass) { mode = 'code'; regexAllowed = false; prevSig = '/'; prevIsValue43 = true; i++; while (i < n && isIdChar(src.charCodeAt(i))) i++; continue; }
                 i++; continue;
             }
             if (ch === '/' && src[i + 1] === '/') { mode = 'lineComment'; i += 2; continue; }
             if (ch === '/' && src[i + 1] === '*') { mode = 'blockComment'; i += 2; continue; }
             if (ch === '/') {
                 if (regexAllowed) { mode = 'regex'; regexClass = false; i++; continue; }
-                prevSig = '/'; regexAllowed = true; i++; continue;
+                prevSig = '/'; regexAllowed = true; prevIsValue43 = false; i++; continue;
             }
             if (ch === '\'') { mode = 'single'; i++; continue; }
             if (ch === '"') { mode = 'double'; i++; continue; }
             if (ch === '`') { mode = 'template'; i++; continue; }
-            if (ch === '{') { if (tplBrace.length) tplBrace[tplBrace.length - 1]++; __declOpen35('{'); prevSig = '{'; regexAllowed = true; i++; continue; }
+            if (ch === '{') { if (tplBrace.length) tplBrace[tplBrace.length - 1]++; __declOpen35('{'); prevSig = '{'; regexAllowed = true; prevIsValue43 = false; i++; continue; }
             if (ch === '}') {
                 if (tplBrace.length && tplBrace[tplBrace.length - 1] === 0) { tplBrace.pop(); mode = 'template'; i++; continue; }
                 if (tplBrace.length) tplBrace[tplBrace.length - 1]--;
                 __declClose35('}');
-                prevSig = '}'; regexAllowed = false; i++; continue;
+                prevSig = '}'; regexAllowed = false; prevIsValue43 = true; i++; continue;
             }
             if (isIdStart(cc)) {
                 let j = i + 1;
@@ -4223,8 +4295,18 @@ globalThis.__WEColor = {
                     const fm0 = __declTopFrame35(ctx0) || ctx0;
                     if (fm0.mode === 'binding') bindingSlot35 = true;
                 }
+                // Round-43: the separator after let/var/const folds ALL
+                // JS separators, not just ASCII whitespace: a comment
+                // (`let/*c*/a`, `let//c\na`) and any Unicode space /
+                // line terminator (NBSP, Zs, ZWNBSP, U+2028/U+2029)
+                // open the declaration frame exactly like ' ' did —
+                // otherwise `let<NBSP>a0,a1,...` (and the comment
+                // forms) counted zero declarators and froze native
+                // compile past the cap.
                 if (isDeclKw35 && prevSig !== '.'
-                    && (after === '' || after === '{' || after === '[' || after === ' ' || after === '\n' || after === '\r' || after === '\t' || after === '\v' || after === '\f')
+                    && (after === '' || after === '{' || after === '[' || after === ' ' || after === '\n' || after === '\r' || after === '\t' || after === '\v' || after === '\f'
+                        || isUnicodeSep43(after.charCodeAt(0))
+                        || (after === '/' && (src[j + 1] === '/' || src[j + 1] === '*')))
                     && !bindingSlot35) {
                     while (__declStack35.length && !__declStack35[__declStack35.length - 1].brackets.length) __declStack35.pop();
                     __declStack35.push({ brackets: [], mode: 'binding', afterColon: false });
@@ -4235,25 +4317,27 @@ globalThis.__WEColor = {
                     fm1.mode = 'afterBinding';
                     fm1.afterColon = false;
                 }
-                if (word === 'return' || word === 'typeof' || word === 'new' || word === 'delete' || word === 'void' || word === 'in' || word === 'instanceof' || word === 'case' || word === 'await' || word === 'yield' || word === 'else' || word === 'do' || word === 'let' || word === 'const' || word === 'var') regexAllowed = true;
-                else regexAllowed = false;
+                if (word === 'return' || word === 'typeof' || word === 'new' || word === 'delete' || word === 'void' || word === 'in' || word === 'instanceof' || word === 'case' || word === 'await' || word === 'yield' || word === 'else' || word === 'do' || word === 'let' || word === 'const' || word === 'var') { regexAllowed = true; prevIsValue43 = false; }
+                else { regexAllowed = false; prevIsValue43 = true; }
                 prevSig = word;
                 i = j; continue;
             }
             if (cc >= 48 && cc <= 57) {
                 let j = i + 1;
                 while (j < n && (isIdChar(src.charCodeAt(j)) || src[j] === '.')) j++;
-                prevSig = '0'; regexAllowed = false; i = j; continue;
+                prevSig = '0'; regexAllowed = false; prevIsValue43 = true; i = j; continue;
             }
-            if (ch === ' ' || ch === '\n' || ch === '\r' || ch === '\t' || ch === '\v' || ch === '\f') {
-                if (ch === '\n' && __declStack35.length) {
+            if (ch === ' ' || ch === '\n' || ch === '\r' || ch === '\t' || ch === '\v' || ch === '\f' || isUnicodeSep43(cc)) {
+                // Round-43: U+2028/U+2029 are LineTerminators, so the
+                // newline-ASI frame pop fires for them exactly as \n.
+                if ((ch === '\n' || ch === '\u2028' || ch === '\u2029') && __declStack35.length) {
                     const ctxN = __declStack35[__declStack35.length - 1];
                     if (!ctxN.brackets.length && (ctxN.mode === 'afterBinding' || ctxN.mode === 'initializer')) {
                         const lastCh = prevSig ? prevSig[prevSig.length - 1] : '';
-                        const complete35 = !!lastCh && (isIdChar(lastCh.charCodeAt(0)) || lastCh === ')' || lastCh === ']' || lastCh === '}' || lastCh === '\'' || lastCh === '"' || lastCh === '`');
+                        const complete35 = !!lastCh && (isIdChar(lastCh.charCodeAt(0)) || lastCh === ')' || lastCh === ']' || lastCh === '}' || lastCh === '\'' || lastCh === '"' || lastCh === '`' || prevSig === '++' || prevSig === '--');
                         if (complete35) {
                             let j2 = i + 1;
-                            while (j2 < n && (src[j2] === ' ' || src[j2] === '\t' || src[j2] === '\r' || src[j2] === '\n' || src[j2] === '\v' || src[j2] === '\f')) j2++;
+                            while (j2 < n && (src[j2] === ' ' || src[j2] === '\t' || src[j2] === '\r' || src[j2] === '\n' || src[j2] === '\v' || src[j2] === '\f' || isUnicodeSep43(src.charCodeAt(j2)))) j2++;
                             if (j2 < n) {
                                 const nc = src[j2];
                                 let nextWord35 = '';
@@ -4270,20 +4354,40 @@ globalThis.__WEColor = {
                 }
                 i++; continue;
             }
-            if (ch === '[') { __declOpen35('['); prevSig = ch; regexAllowed = true; i++; continue; }
-            if (ch === '(') { __declOpen35('('); prevSig = ch; regexAllowed = true; i++; continue; }
-            if (ch === ')' || ch === ']') { __declClose35(ch); prevSig = ch; regexAllowed = false; i++; continue; }
-            if (ch === ',') { __declComma35(); prevSig = ch; regexAllowed = true; i++; continue; }
+            if (ch === '[') { __declOpen35('['); prevSig = ch; regexAllowed = true; prevIsValue43 = false; i++; continue; }
+            if (ch === '(') { __declOpen35('('); prevSig = ch; regexAllowed = true; prevIsValue43 = false; i++; continue; }
+            if (ch === ')' || ch === ']') { __declClose35(ch); prevSig = ch; regexAllowed = false; prevIsValue43 = true; i++; continue; }
+            if (ch === ',') { __declComma35(); prevSig = ch; regexAllowed = true; prevIsValue43 = false; i++; continue; }
             if (ch === ';') {
                 if (__declStack35.length && !__declStack35[__declStack35.length - 1].brackets.length) __declStack35.pop();
-                prevSig = ch; regexAllowed = true; i++; continue;
+                prevSig = ch; regexAllowed = true; prevIsValue43 = false; i++; continue;
             }
             if (ch === '=') {
                 if (src[i + 1] !== '=' && src[i + 1] !== '>') __declEquals35();
-                prevSig = ch; regexAllowed = true; i++; continue;
+                prevSig = ch; regexAllowed = true; prevIsValue43 = false; i++; continue;
             }
-            if (ch === ':') { __declColon35(); prevSig = ch; regexAllowed = true; i++; continue; }
+            if (ch === ':') { __declColon35(); prevSig = ch; regexAllowed = true; prevIsValue43 = false; i++; continue; }
+            // Round-43: ++/-- are ONE token here. Postfix position
+            // (previous significant token is a value: identifier,
+            // literal, `)`, `]`, `}`, or a postfix ++/--) means the
+            // following `/` is DIVISION, so regexAllowed must be
+            // false; only prefix position (expression expected)
+            // allows a following regex. The old per-char fallthrough
+            // set regexAllowed=true after every '+', so
+            // `x++ /let a0,a1,.../`-shaped source was scanned as a
+            // regex body and its declarators escaped the cap. A
+            // single '+'/'-' (next char differs) keeps the old
+            // expression-expected fallthrough. Whitespace/comments
+            // between the operand and ++ do not reset prevIsValue43.
+            if ((ch === '+' || ch === '-') && src[i + 1] === ch) {
+                const postfix43 = prevIsValue43;
+                prevSig = ch + ch;
+                regexAllowed = !postfix43;
+                prevIsValue43 = postfix43;
+                i += 2; continue;
+            }
             regexAllowed = true;
+            prevIsValue43 = false;
             prevSig = ch; i++;
         }
         return count;
@@ -16675,8 +16779,16 @@ export function update(v) { return v; }",
             "L",
             r#"let planted = 0;
                export function init(v) {
+                 // Round-43: the counter lives in `shared` (survives
+                 // re-registration) and init arms the interval only
+                 // once, so a pre-disable timer that was NOT stopped
+                 // stays observable after re-enablement instead of
+                 // being masked by a fresh module's reset counter.
+                 if (shared.tgArmed) return v;
+                 shared.tgArmed = true;
                  engine.setInterval(() => {
                    planted++;
+                   shared.planted = planted;
                    try {
                      Object.defineProperty(__layers, 'tg' + planted, {
                        value: {}, enumerable: true, configurable: false, writable: true,
@@ -16685,7 +16797,7 @@ export function update(v) { return v; }",
                  }, 0);
                  return v;
                }
-               export function update(v) { return '' + planted; }"#,
+               export function update(v) { return '' + (shared.planted || 0); }"#,
             "0",
         )
         .unwrap();
@@ -16711,6 +16823,31 @@ export function update(v) { return v; }",
                 f.slots.iter().all(|(k, v)| !(k == "tplanter" && v != "1")),
                 "planting timer must be stopped, tplanter slots: {:?}",
                 f.slots
+            );
+        }
+        // Round-43 strengthening: the loop above is vacuous while the
+        // slot is disabled (update never runs, so a surviving timer
+        // that keeps planting tg* ghosts is invisible in `slots`).
+        // Re-enable the planter: registration must not re-arm the
+        // interval (the script's one-shot guard), so update can only
+        // report planted=="1" if the pre-disable interval really was
+        // purged by `timersOffAddFor(creator)` at ghost confirmation.
+        // Removing that call leaves the interval firing through the
+        // disabled frames and after re-enablement, driving the shared
+        // counter past "1" and failing here.
+        let back = e.reenable_disabled_slots();
+        assert!(
+            back.iter().any(|(k, v)| k == "tplanter" && v == "0"),
+            "tplanter must re-enable, got {back:?}"
+        );
+        // Full-map `step` (not the diff): an unchanged "1" is
+        // suppressed from diffs, so only a full read can assert it.
+        for _ in 0..2 {
+            let vals = step(&e);
+            assert_eq!(
+                vals.get("tplanter").map(String::as_str),
+                Some("1"),
+                "planting timer must have been stopped before re-enablement (planted must stay 1), got {vals:?}"
             );
         }
     }
@@ -19350,8 +19487,11 @@ export function update(v) { return v; }",
 
     #[test]
     fn round35_eval_scanner_counts_declarators_and_preserve_legit() {
+        // Split across two frame runs: the per-eval declarator cap is
+        // per eval() call, and one frame doing every heavy scan at once
+        // blows the wall-clock frame deadline under parallel test load.
         let e = engine();
-        let out = run(
+        let out1 = run(
             &e,
             "r",
             "L",
@@ -19383,10 +19523,45 @@ export function update(v) { return v; }",
                  return parts.join('|');
                }"#,
         );
-        assert_eq!(
-            out,
-            "XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|NaN|6|15|6|10|3|3|3|a,b,let x|x,y 2|2-4-6|3|11|7"
+        let out2 = run(
+            &e,
+            "r",
+            "L",
+            r#"export function update(v) {
+                 const parts = [];
+                 const att = (f) => { try { return f(); } catch (err) { return 'X' + err.name; } };
+                 const names = (n) => Array.from({ length: n }, (_, i) => 'a' + i).join(',');
+                 // Round-43 scanner bypasses: a declaration keyword
+                 // followed by a comment or a Unicode separator must
+                 // still open the frame; // ends at \r/U+2028/U+2029;
+                 // a postfix ++/-- makes the next `/` division, not a
+                 // regex that hides the declarators after it.
+                 parts.push(att(() => String(eval('let/*c*/' + names(2000) + '; 1'))));
+                 parts.push(att(() => String(eval('let//c\n' + names(2000) + '; 1'))));
+                 parts.push(att(() => String(eval('let//c\r' + names(2000) + '; 1'))));
+                 parts.push(att(() => String(eval('let//c\u2028' + names(2000) + '; 1'))));
+                 parts.push(att(() => String(eval('let//c\u2029' + names(2000) + '; 1'))));
+                 parts.push(att(() => String(eval('let\u00a0' + names(2000) + '; 1'))));
+                 parts.push(att(() => String(eval('let\u2003' + names(2000) + '; 1'))));
+                 parts.push(att(() => String(eval('let\ufeff' + names(2000) + '; 1'))));
+                 parts.push(att(() => String(eval('let\u2028' + names(2000) + '; 1'))));
+                 parts.push(att(() => String(eval('//x\rlet ' + names(2000) + '; 1'))));
+                 parts.push(att(() => String(eval('//x\u2029let ' + names(2000) + '; 1'))));
+                 parts.push(att(() => String(eval('let a=8; a++ / 2; let ' + names(2000) + '; a'))));
+                 parts.push(att(() => String(eval('let a=8; a-- / 2; let ' + names(2000) + '; a'))));
+                 parts.push(String(eval('let/*c*/a=1,b=2; a+b')));
+                 parts.push(String(eval('let\u00a0a=1,b=2; a+b')));
+                 parts.push(String(eval('let//c\ra=1,b=2; a+b')));
+                 parts.push(String(eval('let//c\u2028a=1,b=2; a+b')));
+                 parts.push(String(eval('let a=8; a++ / 2; a')));
+                 parts.push(String(eval('let a=8; a-- / 2; a')));
+                 parts.push(String(eval('let s=/let x,y/; s.source')));
+                 parts.push(String(eval('let a=8; (a++) / /let/.source.length > 2')));
+                 parts.push(String(eval('let y=4; let z=++y / 2; z')));
+                 return parts.join('|');
+               }"#,
         );
+        assert_eq!(format!("{out1}|{out2}"), "XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|NaN|6|15|6|10|3|3|3|a,b,let x|x,y 2|2-4-6|3|11|7|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|3|3|3|3|9|7|let x,y|true|2.5");
     }
     #[test]
     fn round36_concat_and_to_locale_string_cap_spreadable_and_preserve_legit() {
@@ -20417,12 +20592,26 @@ export function update(v) { return v; }",
                  parts.push(BigInt64Array.of('5').join(','));
                  { const mo = MyU8.of('300'); parts.push(String(mo instanceof MyU8 && mo[0] === 44)); }
                  parts.push(Uint8Array.of.name + ':' + Uint8Array.of.length);
+                 // Round-43 #3 (precedence): on known-numeric paths the
+                 // receiver/constructor prologue now runs BEFORE element
+                 // conversions — a fake (tag-only) `this` that the kind
+                 // check recognizes but the intrinsic TypedArrayCreate
+                 // rejects must throw TypeError with ZERO conversions,
+                 // and a newTarget whose `prototype` read throws must
+                 // surface that RangeError before a BigInt/valueOf
+                 // element error/conversion.
+                 { let vc = 0; function Fake(){}; Fake.prototype = { [Symbol.toStringTag]: 'Uint8Array' }; parts.push(att(() => Uint8Array.from.call(Fake, { length: 1, 0: { valueOf() { vc++; return 1; } } })) + ':' + vc); }
+                 { let vc = 0; function Fake(){}; Fake.prototype = { [Symbol.toStringTag]: 'Uint8Array' }; function* g43() { yield { valueOf() { vc++; return 1; } }; } parts.push(att(() => Uint8Array.from.call(Fake, g43())) + ':' + vc); }
+                 { let gc = 0; function Fake(){}; Fake.prototype = { [Symbol.toStringTag]: 'Uint8Array' }; const al = { length: 1 }; Object.defineProperty(al, '0', { configurable: true, get() { gc++; return 1; } }); parts.push(att(() => Uint8Array.from.call(Fake, al, (x) => x)) + ':' + gc); }
+                 { let vc = 0; function Fake(){}; Fake.prototype = { [Symbol.toStringTag]: 'Uint8Array' }; parts.push(att(() => Uint8Array.of.call(Fake, { valueOf() { vc++; return 1; } })) + ':' + vc); }
+                 { let vc = 0; function F43(){}; const nt = new Proxy(F43, { get(t, p, r) { if (p === 'prototype') throw new RangeError('protoBoom'); return Reflect.get(t, p, r); } }); parts.push(att(() => Reflect.construct(Uint8Array, [{ length: 1, 0: { valueOf() { vc++; return 1; } } }], nt)) + ':' + vc); }
+                 { function F43(){}; const nt = new Proxy(F43, { get(t, p, r) { if (p === 'prototype') throw new RangeError('protoBoom'); return Reflect.get(t, p, r); } }); parts.push(att(() => Reflect.construct(Uint8Array, [{ length: 1, 0: 1n }], nt))); }
                  return parts.join('|');
                }"#,
         );
         assert_eq!(
             out,
-            "5|0|5|Infinity|Infinity|NaN|NaN:1|XTypeError|XTypeError|5:number|XRangeError|XRangeError|Infinity|hypot:2|Hi|0|A|B|0|0|65535|62976|55296|A:1|C:number|XTypeError|XTypeError|XRangeError|XRangeError|1|A|128512|0|XRangeError|XRangeError|XRangeError|XRangeError:0|XTypeError|XTypeError|fromCharCode:1:fromCodePoint:1|A|XTypeError|XTypeError|true|true|Symbol(x)|XTypeError|XTypeError|XTypeError|XTypeError|zz|XTypeError|10,2|1.5,2.5|1,255|XTypeError|XRangeError|XRangeError|7:1|5:1|3,4|5,6|9,8:1|XRangeError|XRangeError|NaN,NaN|7,8:1|1,2|5|5|true|10,2|5,6|9,8:1|101|XRangeError|4,5|XRangeError|1,2|1,2|5|true|44|0,10,2,0|9,8,0,0:1|XRangeError|XRangeError|XRangeError:0|1.5,2|1,2|5,0|XTypeError|44,2|10,2|1.5,2|XRangeError|XRangeError|7:1|XTypeError|1,2|5|true|of:0"
+            "5|0|5|Infinity|Infinity|NaN|NaN:1|XTypeError|XTypeError|5:number|XRangeError|XRangeError|Infinity|hypot:2|Hi|0|A|B|0|0|65535|62976|55296|A:1|C:number|XTypeError|XTypeError|XRangeError|XRangeError|1|A|128512|0|XRangeError|XRangeError|XRangeError|XRangeError:0|XTypeError|XTypeError|fromCharCode:1:fromCodePoint:1|A|XTypeError|XTypeError|true|true|Symbol(x)|XTypeError|XTypeError|XTypeError|XTypeError|zz|XTypeError|10,2|1.5,2.5|1,255|XTypeError|XRangeError|XRangeError|7:1|5:1|3,4|5,6|9,8:1|XRangeError|XRangeError|NaN,NaN|7,8:1|1,2|5|5|true|10,2|5,6|9,8:1|101|XRangeError|4,5|XRangeError|1,2|1,2|5|true|44|0,10,2,0|9,8,0,0:1|XRangeError|XRangeError|XRangeError:0|1.5,2|1,2|5,0|XTypeError|44,2|10,2|1.5,2|XRangeError|XRangeError|7:1|XTypeError|1,2|5|true|of:0|XTypeError:0|XTypeError:0|XTypeError:0|XTypeError:0|XRangeError:0|XRangeError"
         );
     }
 }

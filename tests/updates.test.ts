@@ -918,4 +918,34 @@ describe('services/updates', () => {
     expect(() => { p = m.appVersion(); }).not.toThrow();
     await expect(p!).rejects.toThrow('getVersion sync boom42');
   });
+
+  it('round-43 #95: closed-update re-offer with previous=null — a check re-offering an already-closed object with NO pending kept resolves null, no notify, no second close', async () => {
+    const m = await freshModule();
+    const u1 = {
+      version: '2.0.0', currentVersion: '1.0.0', date: '2025-01-02T00:00:00Z', body: 'Notes 2.0.0',
+      download: vi.fn(async () => {}), install: vi.fn(async () => {}), close: vi.fn(async () => {}),
+    };
+    const heard: Array<string | null> = [];
+    const unlisten = m.onUpdateChange((u) => { heard.push(u?.version ?? null); });
+    try {
+      checkMock.mockResolvedValueOnce(u1);
+      await expect(m.checkForUpdate()).resolves.toMatchObject({ version: '2.0.0' });
+      // A null check replaces (and closes) u1: pending is now null.
+      checkMock.mockResolvedValueOnce(null);
+      await expect(m.checkForUpdate()).resolves.toBeNull();
+      expect(u1.close).toHaveBeenCalledTimes(1);
+      expect(m.availableUpdate()).toBeNull();
+      expect(heard).toEqual(['2.0.0', null]);
+      // Re-offer the SAME closed object with previous === null: it
+      // must be skipped entirely — resolves null (nothing kept),
+      // listeners are NOT notified again, no second close.
+      checkMock.mockResolvedValueOnce(u1);
+      await expect(m.checkForUpdate()).resolves.toBeNull();
+      expect(m.availableUpdate()).toBeNull();
+      expect(heard).toEqual(['2.0.0', null]);
+      expect(u1.close).toHaveBeenCalledTimes(1);
+    } finally {
+      unlisten();
+    }
+  });
 });

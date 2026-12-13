@@ -1813,7 +1813,7 @@ impl ParticleSystemInstance {
         ];
         let dirs = emitter.directions_vec3();
 
-        let pos = if emitter.name == "boxrandom" {
+        let pos = if emitter.name.trim().eq_ignore_ascii_case("boxrandom") {
             // Saturating parsers like the sphere path below (`as_f64` +
             // `rand_range_f64`): a huge finite distancemax (1e308) saturates
             // to the f32 range instead of falling back to the 100 default
@@ -2482,7 +2482,24 @@ impl ParticleSystemInstance {
         let uvs = [[0.0f32, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]];
 
         let mut emitted = 0usize;
-        for p in self.particles.iter().filter(|p| p.alive).take(count) {
+        // Non-finite particles (externally mutated public fields) are
+        // skipped: a NaN/inf vertex component poisons the whole quad
+        // (and any downstream blend) instead of drawing one bad sprite.
+        for p in self
+            .particles
+            .iter()
+            .filter(|p| {
+                p.alive
+                    && p.position.is_finite()
+                    && p.velocity.is_finite()
+                    && p.rotation.is_finite()
+                    && p.color.is_finite()
+                    && p.alpha.is_finite()
+                    && p.size.is_finite()
+                    && p.age.is_finite()
+            })
+            .take(count)
+        {
             let base = (emitted * 4) as u16;
             emitted += 1;
             let norm_age = ((p.age / p.lifetime.max(0.0001) as f64).clamp(0.0, 1.0)) as f32;
@@ -2530,6 +2547,16 @@ impl ParticleSystemInstance {
             } else {
                 p_end
             };
+            // Segments touching a non-finite particle (any of the four
+            // emitted positions/sizes/colors) draw nothing.
+            if ![p_start, p_end, p_prev, p_after].iter().all(|p| {
+                p.position.is_finite()
+                    && p.color.is_finite()
+                    && p.size.is_finite()
+                    && p.alpha.is_finite()
+            }) {
+                continue;
+            }
 
             let base = (emitted * 4) as u16;
             emitted += 1;
@@ -2672,7 +2699,16 @@ impl CompiledInitializer {
         };
         // WE `exponent` skew for the uniform draws below (absent = 1.0).
         let exponent = init.get("exponent").and_then(|v| v.as_f64()).unwrap_or(1.0);
-        match init.get("name").and_then(|v| v.as_str()).unwrap_or("") {
+        // Name dispatch is trim + case-folded, like the child-kind and
+        // rope-renderer checks: `" LifeTimeRandom "` names the same
+        // initializer as `"lifetimerandom"`.
+        let name_norm = init
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        match name_norm.as_str() {
             "lifetimerandom" => {
                 // Omitted bounds take the WE defaults (0..1), not the
                 // wider development guesses used before.
@@ -2764,9 +2800,7 @@ impl CompiledInitializer {
                 ]
                 .iter()
                 .any(|k| init.get(*k).and_then(|v| v.as_bool()) == Some(true));
-                if init.get("name").and_then(|v| v.as_str())
-                    == Some("mapsequencearoundcontrolpoint")
-                {
+                if name_norm == "mapsequencearoundcontrolpoint" {
                     Self::MapSequenceAround {
                         control_point: fnum("controlpoint", 0.0).max(0.0) as usize,
                         count: fnum("count", 1.0).max(1.0) as u32,
@@ -2920,7 +2954,15 @@ impl Operator {
         };
         let vec3 = |key: &str, default: Vec3| parse_vec3_json(op.get(key), default);
         let index = |key: &str| op.get(key).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-        match op.get("name").and_then(|v| v.as_str()).unwrap_or("") {
+        // Name dispatch is trim + case-folded (see the initializer
+        // compile): `" Vortex_V2 "` selects the v2 vortex variant.
+        let name_norm = op
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        match name_norm.as_str() {
             "movement" => Self::Movement {
                 gravity: vec3("gravity", Vec3::ZERO),
                 drag: num("drag", 0.0),
@@ -3008,7 +3050,7 @@ impl Operator {
                     speed_inner: num("speedinner", 100.0),
                     speed_outer: num("speedouter", 0.0),
                     flags,
-                    vortex_v2: op.get("name").and_then(|v| v.as_str()) == Some("vortex_v2"),
+                    vortex_v2: name_norm == "vortex_v2",
                     center_force: num("centerforce", 0.0),
                     ring,
                     // WE v2 ring fields (linux-wallpaperengine defaults).

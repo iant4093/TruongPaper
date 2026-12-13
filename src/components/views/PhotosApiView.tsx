@@ -56,6 +56,47 @@ const localDayStamp = (): string => {
 const photoDims = (p: PhotoItem) =>
   p.width && p.height ? `${p.width} × ${p.height}` : 'High-quality JPEG';
 
+/** Guarded error text: a throwing `message` getter or `toString` on the
+ *  caught value must never escape the catch into the caller. */
+const safeErrorText = (error: unknown): string => {
+  try {
+    if (error instanceof Error) {
+      try {
+        const message: unknown = error.message;
+        if (typeof message === 'string' && message) return message;
+      } catch { /* fall through to String(error) */ }
+    }
+  } catch { return 'Unknown error'; }
+  try {
+    const text = String(error);
+    return text || 'Unknown error';
+  } catch { return 'Unknown error'; }
+};
+
+/** Full CSS string escaping for a double-quoted attribute selector value:
+ *  settle keys carry album slugs, which can carry quotes, backslashes,
+ *  LF/CR/FF and other controls that the old quote/backslash-only escape
+ *  left to terminate the string or throw in `querySelector`. */
+const escapeCssAttributeValue = (value: unknown): string => {
+  const raw = typeof value === 'string' ? value : String(value ?? '');
+  try {
+    const css = (globalThis as { CSS?: { escape?: unknown } }).CSS;
+    if (css && typeof css.escape === 'function') return (css.escape as (v: string) => string)(raw);
+  } catch { /* fall through to manual escaping */ }
+  let out = '';
+  for (const ch of raw) {
+    if (ch === '\n') out += '\\a ';
+    else if (ch === '\r') out += '\\d ';
+    else if (ch === '\f') out += '\\c ';
+    else if (ch === '"' || ch === '\\') out += `\\${ch}`;
+    else {
+      const code = ch.codePointAt(0) ?? 0;
+      out += code < 0x20 || code === 0x7f ? `\\${code.toString(16)} ` : ch;
+    }
+  }
+  return out;
+};
+
 /** Canonical key for album-slug identity (merge dedupe + tombstones): the
  *  backend canonicalizes slugs (case/whitespace/URL spellings), so both
  *  sides must be canonicalized before comparing — an exact-string match
@@ -318,14 +359,30 @@ export const PhotosApiView: React.FC = () => {
   // focusin for that key consumes the suppression instead of recording.
   const newPhotosDropdownSuppressRef = useRef(false);
   const settleElForKey = (key: string): HTMLElement | null => {
-    const el = photosRootRef.current?.querySelector<HTMLElement>(`[data-settle-key="${key.replace(/["\\]/g, '\\$&')}"]`) ?? null;
+    const root = photosRootRef.current;
+    if (!root) return null;
+    // Safe query: a selector built from an exotic key must read as "no
+    // match", never throw into the settle machinery; on a miss, fall back
+    // to an attribute-equality scan, which needs no selector parsing.
+    let el: HTMLElement | null = null;
+    try {
+      el = root.querySelector<HTMLElement>(`[data-settle-key="${escapeCssAttributeValue(key)}"]`) ?? null;
+    } catch { el = null; }
+    if (!el) {
+      try {
+        el = [...root.querySelectorAll<HTMLElement>('[data-settle-key]')]
+          .find((candidate) => candidate.getAttribute('data-settle-key') === key) ?? null;
+      } catch { el = null; }
+    }
     if (!el) return null;
     // A key on a wrapper (the New photos Dropdown, whose trigger button
     // carries no key of its own) resolves to the actual focusable control
     // inside it — focusing the wrapper would not restore the control.
     if (!/^(BUTTON|INPUT|SELECT|TEXTAREA)$/.test(el.tagName)) {
-      return el.querySelector<HTMLElement>('button:not(:disabled), input:not(:disabled), select:not(:disabled)')
-        ?? el.querySelector<HTMLElement>('button, input, select, textarea') ?? el;
+      try {
+        return el.querySelector<HTMLElement>('button:not(:disabled), input:not(:disabled), select:not(:disabled)')
+          ?? el.querySelector<HTMLElement>('button, input, select, textarea') ?? el;
+      } catch { return el; }
     }
     return el;
   };
@@ -972,7 +1029,7 @@ export const PhotosApiView: React.FC = () => {
       // the (newer, still-loading) catalog ready or overwrite its error state.
       if (seq === catalogSeq.current) setCatalogReady(true);
     } catch (err) {
-      if (seq === catalogSeq.current) setCatalogError(err instanceof Error ? err.message : String(err));
+      if (seq === catalogSeq.current) setCatalogError(safeErrorText(err));
     }
   };
 
@@ -1177,7 +1234,7 @@ export const PhotosApiView: React.FC = () => {
       // Clear only the text that was submitted; text typed during the flight stays.
       setAlbumInput((current) => (current === submittedInput ? '' : current));
     } catch (err) {
-      setAlbumMsg(err instanceof Error ? err.message : String(err));
+      setAlbumMsg(safeErrorText(err));
       // Global toast too: switching tabs loses the local message (and input),
       // so a failure seen only here would vanish with the view.
       toast.error(err, 'Could not add album');
@@ -1546,10 +1603,22 @@ export const PhotosApiView: React.FC = () => {
             <label className="album-switch">
               <input type="checkbox" className="toggle-switch" aria-label={`Use ${album.displayName}`} checked={album.isEnabled} disabled={photoActionPending || photoStatus?.isRefilling} data-settle-key={`album-toggle:${album.albumSlug}`}
                 onChange={(e) => {
-                  settleFocusKeyRef.current = `album-toggle:${album.albumSlug}`;
                   const slug = album.albumSlug;
                   const next = e.target.checked;
                   const previous = album.isEnabled;
+                  // Live recheck before the optimistic flip (Photo source
+                  // onChange mirror): a photo action started after the
+                  // last render raised pendingActionsRef / a refill landed
+                  // in the store — the render-time `disabled` alone would
+                  // let this toggle flip and fire past it (and roll back
+                  // over the newer flight). Snap the controlled checkbox
+                  // back and refuse; no settle key is recorded, since no
+                  // pending action starts here.
+                  if (photoStatus?.isRefilling || useAppStore.getState().photoStatus?.isRefilling || pendingActionsRef.current > 0) {
+                    e.currentTarget.checked = previous;
+                    return;
+                  }
+                  settleFocusKeyRef.current = `album-toggle:${album.albumSlug}`;
                   // Optimistic flip (featured-only pattern): the toggle
                   // awaits the backend refill before the store lands the
                   // new value, so binding straight to the store snapped

@@ -740,10 +740,27 @@ impl SteamSession {
     }
 
     async fn cancel_logins_inner(&self) {
-        let ids: Vec<u64> = self.logins.lock().drain().collect();
+        // Generation-filtered drain: snapshot the login task ids
+        // registered *now* (the monotonic `next_id` generation stamps)
+        // and abort only those. A successor login registering after
+        // this snapshot (its id is not in `ids`) must stay untouched —
+        // the old `drain()` + unconditional `two_fa_tx = None` cleared
+        // the successor's 2FA channel when it landed during the await
+        // below. Snapshot ids are removed from the registry up front
+        // (as before); later registrations remain.
+        let ids: Vec<u64> = {
+            let mut logins = self.logins.lock();
+            let ids: Vec<u64> = logins.iter().copied().collect();
+            for id in &ids {
+                logins.remove(id);
+            }
+            ids
+        };
         let handles: Vec<_> = {
             let mut tasks = self.tasks.lock();
-            ids.into_iter().filter_map(|id| tasks.remove(&id)).collect()
+            ids.iter()
+                .filter_map(|id| tasks.remove(id))
+                .collect::<Vec<_>>()
         };
         for handle in &handles {
             handle.abort();
@@ -751,7 +768,15 @@ impl SteamSession {
         for handle in handles {
             let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handle).await;
         }
-        *self.two_fa_tx.lock() = None;
+        // Clear the 2FA channel only when its owner is one of this
+        // drain's snapshot ids; a successor's channel stays live.
+        let mut two_fa_tx = self.two_fa_tx.lock();
+        if two_fa_tx
+            .as_ref()
+            .is_some_and(|(owner, _)| ids.contains(owner))
+        {
+            *two_fa_tx = None;
+        }
     }
 
     /// Removes and returns the task handle (the owner awaits/aborts it itself).

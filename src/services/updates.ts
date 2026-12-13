@@ -47,7 +47,11 @@ let installBlockedAfterRestoreFailure = false;
 function closeUpdate(u: Update): void {
   try { closedUpdates.add(u); } catch { /* non-object test double: nothing to track */ }
   try {
-    void u.close?.()?.catch(() => {});
+    // Promise-normalized through the shared swallow pattern: a close()
+    // returning a rejecting promise/thenable (or a non-promise) degrades
+    // to a swallowed settlement instead of an unhandled rejection or a
+    // `.catch`-access throw on a non-promise result.
+    swallowAsyncResult(Promise.resolve(u.close?.()));
   } catch {
     // Already released or a test double without close(): nothing to clean up.
   }
@@ -93,6 +97,18 @@ const safeErrorText = (error: unknown): string => {
     if (error instanceof Error) {
       try {
         const message: unknown = error.message;
+        if (typeof message === 'string' && message) return message;
+      } catch { /* fall through to String(error) */ }
+    }
+  } catch { return 'Unknown error'; }
+  // Plain-object throws (plugin/test-double rejections are not always
+  // `Error` instances): a guarded `.message` read surfaces their text
+  // instead of the useless `[object Object]` String() fallback. A
+  // throwing getter degrades to that fallback, never escapes.
+  try {
+    if (error && typeof error === 'object') {
+      try {
+        const message: unknown = (error as { message?: unknown }).message;
         if (typeof message === 'string' && message) return message;
       } catch { /* fall through to String(error) */ }
     }
@@ -154,18 +170,18 @@ function notify(info: AvailableUpdate | null): void {
 }
 
 /** Whether a check result is a usable `Update`: the install path drives
- *  `update.download(...)` (and may drive `downloadAndInstall(...)`), so a
- *  result with NEITHER callable method can never be installed — offering
- *  it as `pending` would only surface a cryptic "not a function" failure
- *  at install time. Guarded reads: a throwing getter reads as unusable.
+ *  `update.download(...)` AND THEN `update.install()`, so a result missing
+ *  EITHER callable method can never be installed — offering it as
+ *  `pending` would only surface a cryptic "not a function" failure at
+ *  install time. Guarded reads: a throwing getter reads as unusable.
  *  `version` is not required: `summarize` already degrades a missing or
  *  unreadable version to `''`, and nothing on the install path reads it. */
 const hasUsableUpdateMethods = (u: Update): boolean => {
   try {
-    if (typeof u.download === 'function') return true;
-  } catch { /* fall through to the other method */ }
+    if (typeof u.download !== 'function') return false;
+  } catch { return false; }
   try {
-    return typeof u.downloadAndInstall === 'function';
+    return typeof u.install === 'function';
   } catch { return false; }
 };
 
@@ -198,8 +214,8 @@ async function checkWithDiagnosis(): Promise<Update | null> {
 async function checkForUpdateSnapshot(): Promise<AvailableUpdate | null> {
   const previous = pending;
   const checked = await checkWithDiagnosis();
-  // Reject method-less results: a truthy check result with neither a
-  // callable `download` nor `downloadAndInstall` can never be installed,
+  // Reject method-less results: a truthy check result without BOTH a
+  // callable `download` and a callable `install` can never be installed,
   // so it is treated as no update (the usual null path below — previous
   // pending is replaced/closed and listeners are notified `null`) instead
   // of poisoning `pending` with an unusable object.

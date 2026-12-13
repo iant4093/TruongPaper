@@ -175,6 +175,29 @@ describe('GpuPicker', () => {
     }
   });
 
+  it('round-43 #96: unmount MID-BACKOFF — pending retry timer cleared on unmount: no adapter load after unmount across every backoff due time', async () => {
+    vi.useFakeTimers();
+    try {
+      invokeMock.mockResolvedValue([]);
+      const view = render(<GpuPicker value="adapter:Old GPU" onChange={vi.fn()} />);
+      await act(async () => {});
+      const loads = () => invokeMock.mock.calls.filter(([cmd]) => cmd === 'gpu_list_adapters').length;
+      expect(loads()).toBe(1);
+      // Consume the first retry (+500ms lands [] again → next due +1000).
+      await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+      expect(loads()).toBe(2);
+      expect(vi.getTimerCount()).toBeGreaterThan(0); // a retry timer is pending
+      view.unmount();
+      // Cleanup cleared the pending retry: advancing far past every
+      // backoff due time (1000/2000/4000/8000…) loads NOTHING more.
+      expect(vi.getTimerCount()).toBe(0);
+      await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+      expect(loads()).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('rejected adapter list retains the saved name with (couldn\'t load list) and retries with backoff until it lands', async () => {
     vi.useFakeTimers();
     try {

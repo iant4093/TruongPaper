@@ -140,7 +140,6 @@ async fn wait_for_host_quiesce(host: &crate::host::WallpaperHost, caller: &str) 
 /// errors in the URL parser) even when the real feed is healthy.
 fn substitute_updater_endpoint(template: &str, app: &tauri::AppHandle) -> Option<String> {
     use tauri::utils::config::BundleType;
-    use tauri::Manager as _;
     // Plugin `current_target`/`updater_os`: linux/darwin/windows ONLY.
     // Any other OS is unsupported by the plugin (it has no target
     // spelling for it): return `None` so the caller reports a diagnostic
@@ -161,6 +160,9 @@ fn substitute_updater_endpoint(template: &str, app: &tauri::AppHandle) -> Option
         "aarch64" => "aarch64",
         "x86" => "i686",
         "arm" => "armv7",
+        // `ARCH` is "riscv64gc" for riscv64gc targets while the plugin's
+        // `cfg!(target_arch = "riscv64")` arm spells it "riscv64".
+        "riscv64gc" | "riscv64" => "riscv64",
         _ => return None,
     };
     let encoded_version = app.package_info().version.to_string().replace('+', "%2B");
@@ -186,6 +188,17 @@ fn substitute_updater_endpoint(template: &str, app: &tauri::AppHandle) -> Option
             .replace("{{arch}}", arch)
             .replace("{{bundle_type}}", installer),
     )
+}
+
+/// Whether `value` is shaped like the updater plugin's `RemoteRelease`:
+/// the exact deserialization the plugin itself performs on a 200 response
+/// (`serde_json::from_value::<RemoteRelease>`), requiring a parseable
+/// `version` (or its `name` alias) plus either a `platforms` map of
+/// `{url, signature}` entries or a dynamic `url` + `signature` pair. A
+/// bare JSON object (a captive portal's or wrong endpoint's health
+/// payload) is not a healthy feed, however valid its JSON is.
+fn manifest_is_remote_release(value: &serde_json::Value) -> bool {
+    serde_json::from_value::<tauri_plugin_updater::RemoteRelease>(value.clone()).is_ok()
 }
 
 #[tauri::command]
@@ -269,15 +282,30 @@ pub async fn update_feed_status(app: tauri::AppHandle) -> String {
                         }
                     }
                 }
-                // The manifest body must be a JSON OBJECT: an array /
-                // scalar / string answer parses as JSON but is not a
-                // valid updater manifest — a diagnostic, not `ok`.
-                if body_ok
-                    && !body.is_empty()
-                    && serde_json::from_slice::<serde_json::Value>(&body)
-                        .is_ok_and(|value| value.is_object())
-                {
-                    return "ok".into();
+                // The manifest body must be a RemoteRelease-shaped JSON
+                // OBJECT (see `manifest_is_remote_release`): an array /
+                // scalar / wrong-shaped object answer parses as JSON but
+                // is not a valid updater manifest — a diagnostic, not
+                // `ok`. A body that is not JSON at all (captive portal,
+                // wrong endpoint serving HTML) aborts the diagnostic
+                // loop immediately instead of probing every remaining
+                // endpoint against the same interceptor.
+                if body_ok && chunk_failure.is_none() && !body.is_empty() {
+                    match serde_json::from_slice::<serde_json::Value>(&body) {
+                        Ok(value) => {
+                            if value.is_object() && manifest_is_remote_release(&value) {
+                                return "ok".into();
+                            }
+                            // Valid JSON, wrong shape: record the
+                            // diagnostic and let the next endpoint try.
+                        }
+                        Err(_) => {
+                            return "update feed endpoint answered 200 with an unparseable manifest"
+                                .into();
+                        }
+                    }
+                } else if body_ok && chunk_failure.is_none() && body.is_empty() {
+                    return "update feed endpoint answered 200 with an unparseable manifest".into();
                 }
                 if first_failure.is_none() {
                     first_failure = Some(chunk_failure.unwrap_or_else(|| {
@@ -777,4 +805,50 @@ fn macos_app_bundle_root(exe: &std::path::Path) -> Option<std::path::PathBuf> {
         return None;
     }
     Some(bundle_root.to_path_buf())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::manifest_is_remote_release;
+
+    #[test]
+    fn remote_release_shape_requires_version_and_platforms_or_url() {
+        // Static form: version + platforms map with url/signature.
+        assert!(manifest_is_remote_release(&serde_json::json!({
+            "version": "1.2.3",
+            "platforms": {
+                "darwin-aarch64": {
+                    "url": "https://example.com/app.tar.gz",
+                    "signature": "sig"
+                }
+            }
+        })));
+        // Dynamic form: version + top-level url/signature.
+        assert!(manifest_is_remote_release(&serde_json::json!({
+            "version": "1.2.3",
+            "url": "https://example.com/app.tar.gz",
+            "signature": "sig"
+        })));
+        // `name` is the plugin's version alias.
+        assert!(manifest_is_remote_release(&serde_json::json!({
+            "name": "1.2.3",
+            "url": "https://example.com/app.tar.gz",
+            "signature": "sig"
+        })));
+        // A bare object, a missing platform/url, an unparseable version,
+        // and non-objects are not healthy feeds.
+        assert!(!manifest_is_remote_release(&serde_json::json!({})));
+        assert!(!manifest_is_remote_release(
+            &serde_json::json!({"version": "1.2.3"})
+        ));
+        assert!(!manifest_is_remote_release(&serde_json::json!({
+            "version": "not-a-version",
+            "url": "https://example.com/app.tar.gz",
+            "signature": "sig"
+        })));
+        assert!(!manifest_is_remote_release(&serde_json::json!([
+            {"version": "1.2.3"}
+        ])));
+        assert!(!manifest_is_remote_release(&serde_json::json!("ok")));
+    }
 }

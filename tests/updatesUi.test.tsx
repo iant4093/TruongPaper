@@ -381,4 +381,41 @@ describe('SettingsView updates (round-37 #14)', () => {
     await vi.waitFor(() => expect(installBtn().disabled).toBe(false));
     await vi.waitFor(() => expect(document.activeElement).toBe(installBtn()));
   });
+
+  it('round-43 #95: version subtitle wiring — the Settings heading subtitle renders the appVersion() value', async () => {
+    appVersionMock.mockResolvedValue('2.3.4');
+    await renderSettings();
+    await vi.waitFor(() => expect(screen.getByText('TruongPaper v2.3.4')).toBeTruthy());
+    expect(screen.getByRole('heading', { name: 'Settings' })).toBeTruthy();
+  });
+
+  it('round-43 #95: version rejection fallback — a rejecting appVersion() leaves the subtitle absent and the view fully functional', async () => {
+    appVersionMock.mockRejectedValue(new Error('version probe down43'));
+    await renderSettings();
+    // No subtitle, but the Settings body (and its update controls) render.
+    await vi.waitFor(() => expect(screen.getByRole('heading', { name: 'Settings' })).toBeTruthy());
+    await act(async () => {});
+    expect(screen.queryByText(/TruongPaper v/)).toBeNull();
+    checkMock.mockResolvedValue(null);
+    await act(async () => { fireEvent.click(checkBtn()); });
+    await vi.waitFor(() => expect(statusText()).toBe('You are on the latest version'));
+  });
+
+  it('round-43 #96: onUpdateChange off() cleanup — unmount unsubscribes exactly once and a late callback is inert', async () => {
+    const off = vi.fn();
+    let captured: ((u: unknown) => void) | null = null;
+    onUpdateChangeMock.mockImplementation(((fn: (u: unknown) => void) => {
+      captured = fn;
+      return off;
+    }) as never);
+    await renderSettings();
+    expect(captured).toBeTypeOf('function');
+    expect(off).not.toHaveBeenCalled();
+    cleanup();
+    expect(off).toHaveBeenCalledTimes(1);
+    // A late service notification after unmount must not throw (the
+    // setUpdate target is gone) nor resurrect the offer.
+    expect(() => (captured as unknown as (u: unknown) => void)(FAKE_UPDATE)).not.toThrow();
+    expect(screen.queryByRole('button', { name: /Install 9\.9\.9/ })).toBeNull();
+  });
 });

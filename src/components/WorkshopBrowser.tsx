@@ -156,7 +156,17 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
     let cancelled = false;
     const signature = JSON.stringify({ search: query.search, sort: query.sort, days: query.days, tags: query.tags });
     setLoading(true); setError(null);
-    void invoke<WorkshopBrowsePage>('steam_browse_workshop', { query }).then((page) => {
+    // Promise-normalized invocation: a synchronous throw from invoke()
+    // (or a non-promise return) must route into the error handler below
+    // instead of escaping the effect with `loading` stranded true and
+    // no error banner — the call itself stays synchronous.
+    let browsePromise: Promise<WorkshopBrowsePage>;
+    try {
+      browsePromise = Promise.resolve(invoke<WorkshopBrowsePage>('steam_browse_workshop', { query }));
+    } catch (err) {
+      browsePromise = Promise.reject(err);
+    }
+    void browsePromise.then((page) => {
       if (!cancelled) {
         setData(page); setLoading(false);
         setLastGoodTagGroups(page.tagGroups ?? []);

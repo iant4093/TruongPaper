@@ -61,10 +61,15 @@ pub unsafe fn enumerate_monitors_win32() -> Vec<Win32MonitorDesc> {
 }
 
 /// Like [`enumerate_monitors_win32`], plus whether the enumeration was
-/// *complete*: `EnumDisplayMonitors` itself succeeded and every per-monitor
-/// `GetMonitorInfoW` succeeded (success count == reported/callback total).
+/// *complete*: `EnumDisplayMonitors` itself succeeded, every per-monitor
+/// `GetMonitorInfoW` succeeded (success count == reported/callback total),
+/// AND the stable-identity query behind the monitor ids succeeded
+/// (round-43: `display_identities_with_status` — a failed/incomplete
+/// identity query leaves stale/empty fallback ids in the list, so the
+/// snapshot must read incomplete even when the geometry legs all passed).
 /// A partial list must never be treated as an authoritative topology (the
-/// lifecycle watcher gates topology-change payloads on this flag).
+/// lifecycle watcher gates topology-change payloads and its baseline on
+/// this flag).
 ///
 /// # Safety
 /// Calls raw Win32 APIs.
@@ -144,9 +149,17 @@ pub(crate) unsafe fn enumerate_monitors_win32_snapshot() -> (Vec<Win32MonitorDes
     // i.e. list.len() + failures attempts, with zero failures).
     let enumeration_complete = !enum_failed && ctx.failures == 0;
     let mut list = ctx.list;
-    let identities = crate::display_identity::display_identities();
+    // Fold the stable-identity leg into completeness (round-43): the ids
+    // assigned just below come from this very query, so gating on the
+    // geometry legs alone would mark a snapshot complete while its
+    // monitor ids are the stale/empty fallback of a failed query. Every
+    // `monitor_topology_snapshot` consumer (the wndproc `WM_DISPLAYCHANGE`
+    // payload, the watcher's initial baseline, and its poll seeding) is
+    // gated on this flag, so folding it here keeps all three honest
+    // without a second, racy re-query at each site.
+    let (identities, identities_fresh) = crate::display_identity::display_identities_with_status();
     assign_monitor_ids(&mut list, &identities);
-    (list, enumeration_complete)
+    (list, enumeration_complete && identities_fresh)
 }
 
 /// Assigns each monitor its stable id from `identities` (deterministic
@@ -1065,9 +1078,10 @@ static TOPOLOGY_BASELINE: parking_lot::Mutex<Option<TopologyFingerprint>> =
     parking_lot::const_mutex(None);
 
 /// A fingerprint is only trustworthy when the enumeration was complete:
-/// `EnumDisplayMonitors` succeeded and every per-monitor info query
-/// succeeded (`enumeration_complete`, from
-/// [`enumerate_monitors_win32_snapshot`]) — a non-empty list with non-zero
+/// `EnumDisplayMonitors` succeeded, every per-monitor info query
+/// succeeded, and the stable-identity query succeeded
+/// (`enumeration_complete`, from [`enumerate_monitors_win32_snapshot`],
+/// which folds in `identities_fresh` — round-43) — a non-empty list with non-zero
 /// DPIs can still be missing a monitor whose info query failed — plus at
 /// least one monitor and a non-zero effective DPI for every entry. An
 /// incomplete fingerprint must not be treated as a topology change.

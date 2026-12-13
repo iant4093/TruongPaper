@@ -217,18 +217,16 @@ mod sync {
         // re-apply it (the caller also clears its signature on this `Ok(None)`).
         if !still_current_route(state, &monitor.id, &key.0, key.1, &key.2, &key.3) {
             *last = None;
+            // The OS call above already published this stale still, so
+            // `output` is the referenced file now: prune superseded
+            // stills except it (like the success path) instead of
+            // leaving them for a later pass that may never prune.
+            prune_superseded_stills(&folder, &output).await;
             return Ok(None);
         }
         *last = Some(key.clone());
         // Keep the image Windows currently references; replace it with a new filename each time.
-        if let Ok(mut files) = tokio::fs::read_dir(folder).await {
-            while let Ok(Some(file)) = files.next_entry().await {
-                let path = file.path();
-                if !same_canonical_path(&path, &output) && is_generated_still(&path) {
-                    let _ = tokio::fs::remove_file(path).await;
-                }
-            }
-        }
+        prune_superseded_stills(&folder, &output).await;
         Ok(Some(key))
     }
 }
@@ -252,6 +250,22 @@ fn is_generated_still(path: &Path) -> bool {
         && parts[0].parse::<u32>().is_ok()
         && parts[1].parse::<u64>().is_ok()
         && parts[2].parse::<u64>().is_ok()
+}
+
+/// Removes every generated still in `folder` except `keep` (the still the
+/// OS currently references — deleting it would pull the lock-screen image
+/// out from under Windows/a still-pending redo). Shared by the sync pass
+/// and the manual retry so superseded stills are pruned on stale-apply
+/// and failure returns too, not only on the success path.
+async fn prune_superseded_stills(folder: &Path, keep: &Path) {
+    if let Ok(mut files) = tokio::fs::read_dir(folder).await {
+        while let Ok(Some(file)) = files.next_entry().await {
+            let path = file.path();
+            if !same_canonical_path(&path, keep) && is_generated_still(&path) {
+                let _ = tokio::fs::remove_file(path).await;
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -577,16 +591,44 @@ pub async fn wallpaper_set_lock_screen(
     // Encoding and the OS call are both slow and run without the apply lock held, so the
     // generation is re-checked before *and after* applying. If it changed during the OS
     // call, redo once from a fresh capture instead of leaving a stale still behind.
+    // `referenced_output` tracks the still the OS call last published in
+    // this command (attempt 0's stale-applied still, kept across the
+    // redo): failure returns prune superseded stills except it, so the
+    // retry cannot strand a folder-full of full-size JPEGs — and never
+    // deletes the file the lock screen currently references.
+    let mut referenced_output: Option<PathBuf> = None;
     for attempt in 0..2 {
-        let Some((effective_id, generation, wallpaper_id, wallpaper_source, source, root)) =
-            capture_source(&state, &monitor_id).await?
-        else {
-            return Err("This wallpaper has no preview image to use as a still".into());
+        let (effective_id, generation, wallpaper_id, wallpaper_source, source, root) =
+            match capture_source(&state, &monitor_id).await {
+                Ok(Some(captured)) => captured,
+                Ok(None) => {
+                    if let Some(keep) = &referenced_output {
+                        prune_superseded_stills(&folder, keep).await;
+                    }
+                    return Err("This wallpaper has no preview image to use as a still".into());
+                }
+                Err(err) => {
+                    if let Some(keep) = &referenced_output {
+                        prune_superseded_stills(&folder, keep).await;
+                    }
+                    return Err(err);
+                }
+            };
+        let output = match prepare_output(source, root, folder.clone()).await {
+            Ok(output) => output,
+            Err(err) => {
+                if let Some(keep) = &referenced_output {
+                    prune_superseded_stills(&folder, keep).await;
+                }
+                return Err(err);
+            }
         };
-        let output = prepare_output(source, root, folder.clone()).await?;
         if !still_current(&effective_id, generation, &wallpaper_id, &wallpaper_source) {
             let _ = tokio::fs::remove_file(&output).await;
             if attempt == 1 {
+                if let Some(keep) = &referenced_output {
+                    prune_superseded_stills(&folder, keep).await;
+                }
                 return Err(
                     "The wallpaper changed while the still was being prepared; try again".into(),
                 );
@@ -595,10 +637,17 @@ pub async fn wallpaper_set_lock_screen(
         }
         if let Err(error) = apply_still(app.clone(), output.clone()).await {
             let _ = tokio::fs::remove_file(&output).await;
+            if let Some(keep) = &referenced_output {
+                prune_superseded_stills(&folder, keep).await;
+            }
             return Err(error);
         }
         if !still_current(&effective_id, generation, &wallpaper_id, &wallpaper_source) {
+            // The OS now references `output` (just applied): track it as
+            // the referenced file before any prune/redo.
+            referenced_output = Some(output.clone());
             if attempt == 1 {
+                prune_superseded_stills(&folder, &output).await;
                 return Err(
                     "The wallpaper changed while the still was being applied; try again".into(),
                 );
@@ -609,14 +658,7 @@ pub async fn wallpaper_set_lock_screen(
         // Prune superseded stills on every platform (macOS included): retention is the
         // single file just applied, so the folder stays bounded instead of growing a
         // full-size JPEG per lock-screen set.
-        if let Ok(mut files) = tokio::fs::read_dir(&folder).await {
-            while let Ok(Some(file)) = files.next_entry().await {
-                let path = file.path();
-                if !same_canonical_path(&path, &output) && is_generated_still(&path) {
-                    let _ = tokio::fs::remove_file(path).await;
-                }
-            }
-        }
+        prune_superseded_stills(&folder, &output).await;
         return Ok(());
     }
     Err("The wallpaper changed while the still was being prepared; try again".into())

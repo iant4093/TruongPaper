@@ -470,10 +470,44 @@ pub fn list_wallpapers(conn: &Connection) -> DbResult<Vec<WallpaperRow>> {
     Ok(rows)
 }
 
+/// The stored `wallpaper_id` spelling `wallpaper_id` resolves to
+/// (trimmed input, trim-equivalent stored row), exact spelling first —
+/// the wallpaper counterpart of [`resolve_stored_playlist_id`]: legacy
+/// rows stored under a padded spelling stayed invisible to exact-PK
+/// lookups even though callers hand back trimmed ids. The exact-trimmed
+/// probe is the fast path; the Rust-trim scan (below) only runs on a
+/// miss, so hot lookups against canonical rows stay single-query.
+fn resolve_stored_wallpaper_id(conn: &Connection, wallpaper_id: &str) -> DbResult<Option<String>> {
+    let trimmed = wallpaper_id.trim();
+    let exact: Option<String> = conn
+        .query_row(
+            "SELECT wallpaper_id FROM wallpaper_configs WHERE wallpaper_id = ?1",
+            params![trimmed],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(e)?;
+    if exact.is_some() {
+        return Ok(exact);
+    }
+    let mut stmt = conn
+        .prepare("SELECT wallpaper_id FROM wallpaper_configs")
+        .map_err(e)?;
+    let ids = stmt
+        .query_map([], |r| r.get::<_, String>(0))
+        .map_err(e)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(e)?;
+    Ok(sorted_trim_eq_ids(ids, trimmed).into_iter().next())
+}
+
 pub fn get_wallpaper(conn: &Connection, wallpaper_id: &str) -> DbResult<Option<WallpaperRow>> {
+    let Some(stored_id) = resolve_stored_wallpaper_id(conn, wallpaper_id)? else {
+        return Ok(None);
+    };
     conn.query_row(
         &format!("SELECT {WALLPAPER_COLUMNS} FROM wallpaper_configs WHERE wallpaper_id = ?1"),
-        params![wallpaper_id],
+        params![stored_id],
         wallpaper_row,
     )
     .optional()
@@ -498,7 +532,9 @@ pub fn set_user_property(
     let json = serde_json::to_string(&props).map_err(e)?;
     conn.execute(
         "UPDATE wallpaper_configs SET user_properties_json = ?1, updated_at = ?2 WHERE wallpaper_id = ?3",
-        params![json, now_ms(), wallpaper_id],
+        // The resolved stored spelling: a trim-resolved row under a
+        // padded legacy spelling must be updated by its actual PK.
+        params![json, now_ms(), row.wallpaper_id],
     )
     .map_err(e)?;
     Ok(props)
@@ -509,11 +545,11 @@ pub fn set_adjustments(
     wallpaper_id: &str,
     adjustments: &UniversalAdjustments,
 ) -> DbResult<()> {
-    require_wallpaper(conn, wallpaper_id)?;
+    let row = require_wallpaper(conn, wallpaper_id)?;
     let json = serde_json::to_string(adjustments).map_err(e)?;
     conn.execute(
         "UPDATE wallpaper_configs SET adjustments_json = ?1, updated_at = ?2 WHERE wallpaper_id = ?3",
-        params![json, now_ms(), wallpaper_id],
+        params![json, now_ms(), row.wallpaper_id],
     )
     .map_err(e)?;
     Ok(())
@@ -531,19 +567,13 @@ pub fn delete_wallpaper(conn: &Connection, wallpaper_id: &str) -> DbResult<Optio
     // spelling of the same id are scrubbed too (per-table id scan with a
     // Rust-side trim compare, mirroring the monitor scrub).
     let target_id = wallpaper_id.trim();
-    let row = match get_wallpaper(conn, target_id)? {
-        Some(row) => Some(row),
-        None => conn
-            .query_row(
-                &format!(
-                    "SELECT {WALLPAPER_COLUMNS} FROM wallpaper_configs WHERE trim(wallpaper_id) = ?1"
-                ),
-                params![target_id],
-                wallpaper_row,
-            )
-            .optional()
-            .map_err(e)?,
-    };
+    // Trim-resolve through `get_wallpaper`'s Rust-trim scan — never SQL
+    // `trim()`: SQLite's `trim(x)` folds only ASCII spaces, so a row
+    // padded with a tab or a non-ASCII space (which Rust `str::trim`
+    // removes, and which the read paths hand back trimmed) fell through
+    // the SQL fallback and the delete returned no row for a folder it
+    // then deleted below.
+    let row = get_wallpaper(conn, target_id)?;
     let tx = conn.unchecked_transaction().map_err(e)?;
     for table in [
         "wallpaper_presets",
@@ -617,16 +647,24 @@ pub fn set_wallpaper_favorite(
     favorite: bool,
 ) -> DbResult<()> {
     if favorite {
-        require_wallpaper(conn, wallpaper_id)?;
+        let row = require_wallpaper(conn, wallpaper_id)?;
         conn.execute(
             "INSERT OR IGNORE INTO wallpaper_favorites (wallpaper_id, added_at) VALUES (?1, ?2)",
-            params![wallpaper_id, now_ms()],
+            params![row.wallpaper_id, now_ms()],
         )
         .map_err(e)?;
     } else {
+        // Trim-resolve for the delete too: a favorite stored under the
+        // row's padded spelling must be removable by any spelling of
+        // its id (falling back to the trimmed argument when no row
+        // resolves, which simply deletes nothing).
+        let stored_id = resolve_stored_wallpaper_id(conn, wallpaper_id)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| wallpaper_id.trim().to_string());
         conn.execute(
             "DELETE FROM wallpaper_favorites WHERE wallpaper_id = ?1",
-            params![wallpaper_id],
+            params![stored_id],
         )
         .map_err(e)?;
     }
@@ -663,7 +701,9 @@ pub fn save_preset(
     let row = require_wallpaper(conn, wallpaper_id)?;
     let preset = WallpaperPreset {
         preset_id: new_id("preset"),
-        wallpaper_id: wallpaper_id.to_string(),
+        // The resolved stored spelling (see `get_wallpaper`): the preset
+        // row must join the config row it was snapshot from.
+        wallpaper_id: row.wallpaper_id.clone(),
         name: name.to_string(),
         properties: row.user_properties(),
         adjustments: row.adjustments(default_fit),
@@ -700,7 +740,7 @@ pub fn apply_preset(
         .query_row(
             "SELECT user_properties_json, adjustments_json FROM wallpaper_presets
              WHERE preset_id = ?1 AND wallpaper_id = ?2",
-            params![preset_id, wallpaper_id],
+            params![preset_id, row.wallpaper_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()
@@ -748,7 +788,7 @@ pub fn apply_preset(
             "UPDATE wallpaper_configs
              SET user_properties_json = ?1, adjustments_json = ?2, updated_at = ?3
              WHERE wallpaper_id = ?4",
-            params![props, adjustments, now_ms(), wallpaper_id],
+            params![props, adjustments, now_ms(), row.wallpaper_id],
         )
         .map_err(e)?;
     if updated == 0 {
@@ -1046,9 +1086,12 @@ pub fn list_playlists(conn: &Connection) -> DbResult<Vec<Playlist>> {
         .map_err(e)?;
     // Dedupe trim-equivalent rows (`" foo "` legacy row + `"foo"` row are
     // ONE playlist once `playlist_from_row` trims): keep one canonical
-    // winner per trimmed id — the exact spelling (raw == trimmed) wins,
-    // then the shortest raw id, then the first row in query order —
-    // instead of listing the same playlist twice under its trimmed id.
+    // winner per trimmed id instead of listing the same playlist twice
+    // under its trimmed id. The winner ordering is exactly
+    // `sorted_trim_eq_ids`'s — exact spelling first, then byte length,
+    // then lexicographic — so the row the listing shows is the row a
+    // trim-resolving lookup (`get_playlist`) picks (the previous
+    // char-count-then-query-order rule could pick a different twin).
     let mut winner_by_trimmed: std::collections::HashMap<String, usize> =
         std::collections::HashMap::new();
     for (idx, (raw_id, _, _, _, _, _)) in rows.iter().enumerate() {
@@ -1057,11 +1100,9 @@ pub fn list_playlists(conn: &Connection) -> DbResult<Vec<Playlist>> {
             None => true,
             Some(&incumbent_idx) => {
                 let incumbent_raw = &rows[incumbent_idx].0;
-                let challenger_exact = raw_id.trim() == raw_id.as_str();
-                let incumbent_exact = incumbent_raw.trim() == incumbent_raw.as_str();
-                (challenger_exact && !incumbent_exact)
-                    || (challenger_exact == incumbent_exact
-                        && raw_id.chars().count() < incumbent_raw.chars().count())
+                let rank =
+                    |id: &String| (usize::from(id.trim() != id.as_str()), id.len(), id.clone());
+                rank(raw_id) < rank(incumbent_raw)
             }
         };
         if challenger_wins {
@@ -1245,16 +1286,41 @@ pub fn save_playlist(conn: &Connection, mut playlist: Playlist) -> DbResult<Play
         // commit/rollback still decides the savepoint's own fate.
         conn.execute_batch("SAVEPOINT truongpaper_save_playlist")
             .map_err(e)?;
+        // Roll back to (and release) the savepoint, surfacing a rollback
+        // failure instead of discarding it: a swallowed rollback error
+        // left this call's partial writes in the caller's transaction
+        // to be committed as if the save had succeeded.
+        let rollback_savepoint = |conn: &Connection| -> DbResult<()> {
+            conn.execute_batch(
+                "ROLLBACK TO truongpaper_save_playlist; RELEASE truongpaper_save_playlist",
+            )
+            .map_err(e)
+        };
         match write(conn) {
             Ok(()) => {
-                conn.execute_batch("RELEASE truongpaper_save_playlist")
-                    .map_err(e)?;
+                if let Err(release_err) = conn
+                    .execute_batch("RELEASE truongpaper_save_playlist")
+                    .map_err(e)
+                {
+                    // RELEASE failed: the savepoint is still open with
+                    // this call's writes inside the caller's transaction.
+                    // Roll back to it so no partial save is committed,
+                    // and surface the rollback error if that also fails.
+                    return Err(match rollback_savepoint(conn) {
+                        Ok(()) => release_err,
+                        Err(rollback_err) => format!(
+                            "{release_err} (rollback to savepoint also failed: {rollback_err})"
+                        ),
+                    });
+                }
             }
             Err(err) => {
-                let _ = conn.execute_batch(
-                    "ROLLBACK TO truongpaper_save_playlist; RELEASE truongpaper_save_playlist",
-                );
-                return Err(err);
+                return Err(match rollback_savepoint(conn) {
+                    Ok(()) => err,
+                    Err(rollback_err) => {
+                        format!("{err} (rollback to savepoint also failed: {rollback_err})")
+                    }
+                });
             }
         }
     }
@@ -1268,6 +1334,10 @@ pub fn scrub_wallpaper_from_playlists(
     conn: &Connection,
     wallpaper_id: &str,
 ) -> DbResult<Vec<String>> {
+    // Trimmed once: playlist items are read-sanitized to trimmed ids, so
+    // a padded argument (`" workshop:1 "`) must compare trimmed or the
+    // scrub misses every playlist the rotation would still land on.
+    let target_id = wallpaper_id.trim();
     let changed: Vec<Playlist> = list_playlists(conn)?
         .into_iter()
         .filter(|p| {
@@ -1275,7 +1345,7 @@ pub fn scrub_wallpaper_from_playlists(
                 matches!(
                     item,
                     crate::models::PlaylistItem::Workshop { wallpaper_id: id }
-                    if id == wallpaper_id
+                    if id.trim() == target_id
                 )
             })
         })
@@ -1291,7 +1361,7 @@ pub fn scrub_wallpaper_from_playlists(
             !matches!(
                 item,
                 crate::models::PlaylistItem::Workshop { wallpaper_id: id }
-                if id == wallpaper_id
+                if id.trim() == target_id
             )
         });
         changed_ids.push(playlist.playlist_id.clone());

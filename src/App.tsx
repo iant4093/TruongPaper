@@ -213,71 +213,68 @@ export class ShellFeedbackErrorBoundary extends React.Component<
   }
 
   // Catch-time record: the error identity plus the `resetKey`/`toasts`
-  // prop identities AS OF the throwing commit (`componentDidCatch` runs
-  // with that commit's props). The reset in `componentDidUpdate` compares
-  // against THIS record, not `prevProps`: a `resetKey`/`toasts` change
-  // that lands IN the same commit as the throw currently also appears as
-  // a `prevProps` difference in the boundary's post-catch update, and
-  // resetting on it would immediately re-render the throwing children
-  // (retry-looping a persistently throwing surface). Comparing against
-  // the catch-time identities means that same-commit change is skipped —
-  // and a LATER change (current identity differs from the catch record)
-  // still resets exactly once.
+  // prop identities AND the feedback store's toasts identity AS OF the
+  // throwing commit (`componentDidCatch` runs with that commit's props).
+  // There is deliberately NO prevProps fallback reset: the post-catch
+  // `componentDidUpdate` can run BEFORE this record is written, so a
+  // `resetKey`/`toasts` change that lands IN the same commit as the throw
+  // would read as a fresh signal (prevProps differ) and immediately
+  // re-render the throwing children (retry-looping a persistently
+  // throwing surface). Without a record, reset relies on the store
+  // subscription ONLY (below); with a record, prop resets compare against
+  // the record (same-commit change equals it and is suppressed, a later
+  // change resets). Every reset refreshes (clears) the record first, so
+  // no stale record can fire a second reset for the same catch.
   lastCatchError: unknown = undefined;
   private lastCatchResetKey: unknown = undefined;
   private lastCatchToasts: unknown = undefined;
+  private lastCatchStoreToasts: unknown = undefined;
   private hasCatchRecord = false;
+
+  private clearCatchRecord(): void {
+    this.hasCatchRecord = false;
+    this.lastCatchError = undefined;
+    this.lastCatchResetKey = undefined;
+    this.lastCatchToasts = undefined;
+    this.lastCatchStoreToasts = undefined;
+  }
 
   componentDidCatch(error: unknown): void {
     this.lastCatchError = error;
     try { this.lastCatchResetKey = this.props.resetKey; } catch { this.lastCatchResetKey = undefined; }
     try { this.lastCatchToasts = this.props.toasts; } catch { this.lastCatchToasts = undefined; }
+    try { this.lastCatchStoreToasts = useFeedback.getState()?.toasts; } catch { this.lastCatchStoreToasts = undefined; }
     this.hasCatchRecord = true;
     safeConsoleError('A TruongPaper feedback surface failed', error);
   }
 
-  // Reset (mirroring the tray's `StatusBannerErrorBoundary`): a transient
-  // throw must not latch the surface off forever. The latch clears when
-  // the reset signal changes identity AFTER the catch — a NEW toasts
-  // array (a toast arrived or left), a caller `resetKey` rotation (the
-  // shell show epoch: page became visible / window focused) — and ONLY
-  // on such a post-catch change, never merely because the parent
-  // re-rendered, so a persistently throwing surface cannot retry-loop.
-  // A change that arrived in the very commit that threw is recorded at
-  // catch time and does not count (see above); the NEXT change does.
-  componentDidUpdate(prevProps: { resetKey?: unknown; toasts?: unknown }): void {
-    if (!this.state.hasError) {
-      this.hasCatchRecord = false;
-      this.lastCatchError = undefined;
-      this.lastCatchResetKey = undefined;
-      this.lastCatchToasts = undefined;
-      return;
-    }
-    if (!this.hasCatchRecord) {
-      // Latched without a catch record (defensive fallback): the plain
-      // prev-props comparison.
-      if (prevProps.resetKey !== this.props.resetKey || prevProps.toasts !== this.props.toasts) {
-        this.setState({ hasError: false });
+  componentDidUpdate(): void {
+    try {
+      if (!this.state.hasError) {
+        this.clearCatchRecord();
+        return;
       }
-      return;
-    }
-    if (this.props.resetKey !== this.lastCatchResetKey || this.props.toasts !== this.lastCatchToasts) {
-      this.hasCatchRecord = false;
-      this.lastCatchError = undefined;
-      this.lastCatchResetKey = undefined;
-      this.lastCatchToasts = undefined;
+    } catch { return; }
+    // No catch record yet (this post-catch update beat componentDidCatch):
+    // the prevProps fallback is REMOVED — a same-commit prop change must
+    // not reset here. The subscription reset below is the only path until
+    // a record exists; once written, only identities differing from the
+    // record count as post-catch signals.
+    if (!this.hasCatchRecord) return;
+    let currentResetKey: unknown;
+    let currentToasts: unknown;
+    try { currentResetKey = this.props.resetKey; } catch { currentResetKey = undefined; }
+    try { currentToasts = this.props.toasts; } catch { currentToasts = undefined; }
+    if (currentResetKey !== this.lastCatchResetKey || currentToasts !== this.lastCatchToasts) {
+      this.clearCatchRecord();
       this.setState({ hasError: false });
     }
-    // Otherwise skip: `resetKey` still equals the catch-time value and
-    // any `toasts` reference change is the same-commit change recorded
-    // at catch — not a post-catch signal. Once a genuinely new identity
-    // arrives it differs from the record and resets above.
   }
 
-  // Direct-usage reset path (the shell wiring passes `toasts`/`resetKey`
-  // explicitly): also watch the feedback store itself, so a boundary
-  // mounted around a feedback surface without those props still clears
-  // its latch when the toasts list identity changes.
+  // Subscription reset path: watch the feedback store itself, so a boundary
+  // mounted around a feedback surface without props still clears its
+  // latch when the toasts list identity changes AFTER the catch. This is
+  // also the ONLY reset path while no catch record exists (see above).
   private unsubscribeToasts: (() => void) | null = null;
 
   componentDidMount(): void {
@@ -287,10 +284,19 @@ export class ShellFeedbackErrorBoundary extends React.Component<
           if (!this.state.hasError) return;
           const next: unknown = state?.toasts;
           const prev: unknown = prevState?.toasts;
-          if (next !== prev) this.setState({ hasError: false });
+          if (next === prev) return;
+          // Same-commit suppression: the store change that produced the
+          // throwing commit is the catch-recorded identity — not a signal.
+          if (this.hasCatchRecord && next !== undefined
+            && (next === this.lastCatchStoreToasts
+              || (this.lastCatchToasts !== undefined && next === this.lastCatchToasts))) return;
+          // Refresh the record at the reset so this catch can never
+          // reset twice, then clear the latch exactly once.
+          this.clearCatchRecord();
+          this.setState({ hasError: false });
         } catch { /* a hostile store shape never escapes the subscription */ }
       });
-    } catch { /* subscription unavailable: the prop-driven reset still applies */ }
+    } catch { /* subscription unavailable: the latch holds until remount */ }
   }
 
   componentWillUnmount(): void {
@@ -486,23 +492,45 @@ export const App: React.FC = () => {
   const loadParkedHeadingRef = useRef<HTMLElement | null>(null);
   const viewContentRef = useRef<HTMLDivElement>(null);
   const focusViewHeadingEarly = useCallback((): HTMLElement | null => {
-    const target = viewContentRef.current?.querySelector<HTMLElement>('h2[tabindex="-1"], [tabindex="-1"]') ?? null;
-    target?.focus();
+    // Guarded: a throwing ref/querySelector/focus (hostile ref proxy,
+    // detached heading) degrades to no-target instead of escaping the
+    // retry-settle paths that call this.
+    let target: HTMLElement | null = null;
+    try {
+      target = viewContentRef.current?.querySelector<HTMLElement>('h2[tabindex="-1"], [tabindex="-1"]') ?? null;
+    } catch { return null; }
+    try { target?.focus(); } catch { /* the parked target is still reported */ }
     return target;
   }, []);
   const loadFocusStranded = (): boolean => {
-    const active = document.activeElement;
-    return active === document.body || (!!loadParkedHeadingRef.current && active === loadParkedHeadingRef.current);
+    // Guarded reads: an unreadable `activeElement` reads as NOT stranded
+    // (never steal focus on a guess); an unreadable `document.body` or
+    // parked-heading ref simply narrows the comparison to the reads that
+    // did succeed.
+    let active: Element | null;
+    try { active = document.activeElement; } catch { return false; }
+    try {
+      let body: HTMLElement | null = null;
+      try { body = document.body; } catch { body = null; }
+      if (body !== null && active === body) return true;
+    } catch { return false; }
+    let parked: HTMLElement | null = null;
+    try { parked = loadParkedHeadingRef.current; } catch { return false; }
+    return !!parked && active === parked;
   };
   // Failure settle: the replacement Retry button mounts with the new
   // loadError — land focus on it when the parked focus is still stranded.
   useEffect(() => {
     if (!loadError || !loadRetryHadFocusRef.current) return;
     if (!loadFocusStranded()) { loadRetryHadFocusRef.current = false; loadParkedHeadingRef.current = null; return; }
-    if (loadRetryBtnRef.current) {
-      loadRetryBtnRef.current.focus();
-      loadRetryHadFocusRef.current = false;
-      loadParkedHeadingRef.current = null;
+    // Guarded focus, flags cleared ALWAYS: a throwing ref read or focus()
+    // (hostile ref proxy, detached button) must still settle the retry
+    // flags instead of leaving them latched for the next failure.
+    let retryBtn: HTMLButtonElement | null = null;
+    try { retryBtn = loadRetryBtnRef.current; } catch { retryBtn = null; }
+    try { retryBtn?.focus(); } catch { /* focus is best-effort here */ } finally {
+      try { loadRetryHadFocusRef.current = false; } catch { /* ref write guarded */ }
+      try { loadParkedHeadingRef.current = null; } catch { /* ref write guarded */ }
     }
   }, [loadError]);
 
@@ -604,7 +632,11 @@ export const App: React.FC = () => {
     } catch { return false; }
   }, []);
   const focusViewHeading = useCallback(() => {
-    viewContentRef.current?.querySelector<HTMLElement>('h2[tabindex="-1"], [tabindex="-1"]')?.focus();
+    // Guarded: a throwing ref/querySelector/focus must never escape the
+    // close/restore paths that fall back to the heading.
+    try {
+      viewContentRef.current?.querySelector<HTMLElement>('h2[tabindex="-1"], [tabindex="-1"]')?.focus();
+    } catch { /* heading focus is best-effort */ }
   }, []);
   const closeDetails = useCallback(() => {
     setDetailsOpen(false);
@@ -776,7 +808,11 @@ export const App: React.FC = () => {
   useEffect(() => {
     const wasOpen = wasInspectorOpen.current;
     wasInspectorOpen.current = showInspector;
-    if (showInspector && !wasOpen) closeButtonRef.current?.focus();
+    if (showInspector && !wasOpen) {
+      // Guarded: a throwing ref read or focus() must never escape the
+      // drawer-open effect into the root boundary.
+      try { closeButtonRef.current?.focus(); } catch { /* close focus is best-effort */ }
+    }
     else if (wasOpen && !showInspector && !pendingNavFocusRef.current) {
       // The drawer hid without closeDetails (selection loss, or a direct
       // detailsOpen=false): focus was on the close button or dropped to
@@ -800,15 +836,30 @@ export const App: React.FC = () => {
     if (!pendingNavFocusRef.current) return;
     let cancelled = false;
     const tryFocus = (): boolean => {
-      if (cancelled || !pendingNavFocusRef.current) return true;
-      const active = document.activeElement;
-      const inInspector = active instanceof Node && !!inspectorSlotRef.current?.contains(active);
+      // Every read/focus below is individually guarded: a throwing
+      // `activeElement`/`body`/slot/querySelector/focus degrades to a
+      // RETRY (false) instead of escaping the effect, the observer, or
+      // the rAF callback. Success is VERIFIED below (activeElement is
+      // the target) before the pending flag is cleared.
+      try {
+        if (cancelled || !pendingNavFocusRef.current) return true;
+      } catch { return false; }
+      let active: Element | null;
+      try { active = document.activeElement; } catch { return false; }
+      let inInspector = false;
+      try {
+        inInspector = active instanceof Node
+          && !!(inspectorSlotRef.current?.contains(active));
+      } catch { inInspector = false; }
       // Abort if the drawer (re)opened while the heading was loading: focus
       // inside the reopened drawer (its Close button, focused on reopen) is
       // live user focus, not stranded focus — stealing it to the background
       // heading would yank focus out of the drawer.
-      const slot = inspectorSlotRef.current;
-      const drawerOpenNow = showInspector || detailsOpen || (!!slot && !slot.hasAttribute('inert'));
+      let slot: HTMLDivElement | null = null;
+      try { slot = inspectorSlotRef.current; } catch { slot = null; }
+      let slotHasInert = false;
+      try { slotHasInert = !!slot && slot.hasAttribute('inert'); } catch { slotHasInert = false; }
+      const drawerOpenNow = showInspector || detailsOpen || (!!slot && !slotHasInert);
       // Drawer open at nav time must NOT permanently discard the pending
       // landing: closing the drawer before a lazy heading mounts would
       // strand focus on <body> (the heading fallback no-ops while the
@@ -819,28 +870,74 @@ export const App: React.FC = () => {
       // and retry (observer/rAF below, plus the effect re-running when
       // the drawer closes) until the heading mounts with the drawer
       // closed.
-      if (drawerOpenNow && inInspector) { pendingNavFocusRef.current = false; return true; }
+      if (drawerOpenNow && inInspector) {
+        try { pendingNavFocusRef.current = false; } catch { /* ref write guarded */ }
+        return true;
+      }
       if (drawerOpenNow) return false;
-      if (active !== document.body && !inInspector) { pendingNavFocusRef.current = false; return true; }
-      const target = viewContentRef.current?.querySelector<HTMLElement>('h2[tabindex="-1"], h2, [tabindex="-1"]');
+      let body: HTMLElement | null = null;
+      try { body = document.body; } catch { return false; }
+      if (body !== null && active !== body && !inInspector) {
+        try { pendingNavFocusRef.current = false; } catch { /* ref write guarded */ }
+        return true;
+      }
+      let target: HTMLElement | null | undefined;
+      try {
+        target = viewContentRef.current?.querySelector<HTMLElement>('h2[tabindex="-1"], h2, [tabindex="-1"]');
+      } catch { return false; }
       if (!target) return false;
-      target.focus();
-      pendingNavFocusRef.current = false;
+      try { target.focus(); } catch { return false; }
+      // Verify the landing before clearing/succeeding: a focus() that
+      // no-ops (hidden/detached heading) must RETAIN the pending flag so
+      // the observer/rAF legs retry once the heading actually takes focus.
+      let landed = false;
+      try { landed = document.activeElement === target; } catch { landed = false; }
+      if (!landed) return false;
+      try { pendingNavFocusRef.current = false; } catch { /* ref write guarded */ }
       return true;
     };
     if (tryFocus()) return;
+    // Setup legs are guarded INDIVIDUALLY: a throwing MutationObserver
+    // constructor/observe, requestAnimationFrame, or setTimeout degrades
+    // to "that leg absent" instead of aborting the remaining legs (and
+    // the cleanup return below).
     let observer: MutationObserver | null = null;
-    if (typeof MutationObserver !== 'undefined' && viewContentRef.current) {
-      observer = new MutationObserver(() => { if (tryFocus()) observer?.disconnect(); });
-      observer.observe(viewContentRef.current, { childList: true, subtree: true });
-    }
-    const frame = requestAnimationFrame(() => { tryFocus(); });
-    const timer = window.setTimeout(() => {
+    try {
+      if (typeof MutationObserver !== 'undefined') {
+        const observed = viewContentRef.current;
+        if (observed) {
+          observer = new MutationObserver(() => {
+            try {
+              if (tryFocus()) {
+                try { observer?.disconnect(); } catch { /* already gone */ }
+              }
+            } catch { /* a leg callback never escapes */ }
+          });
+          observer.observe(observed, { childList: true, subtree: true });
+        }
+      }
+    } catch { observer = null; }
+    let frame: number | undefined;
+    try {
+      frame = requestAnimationFrame(() => { try { tryFocus(); } catch { /* leg callback guarded */ } });
+    } catch { frame = undefined; }
+    let timer: number | undefined;
+    try {
+      timer = window.setTimeout(() => {
+        cancelled = true;
+        try { observer?.disconnect(); } catch { /* already gone */ }
+        try { pendingNavFocusRef.current = false; } catch { /* ref write guarded */ }
+      }, 3000);
+    } catch { timer = undefined; }
+    return () => {
       cancelled = true;
-      observer?.disconnect();
-      pendingNavFocusRef.current = false;
-    }, 3000);
-    return () => { cancelled = true; cancelAnimationFrame(frame); observer?.disconnect(); window.clearTimeout(timer); };
+      // Each cleanup leg guarded individually: one throwing leg (already
+      // cancelled frame, dead observer, throwing clearTimeout) must not
+      // skip the remaining legs.
+      try { if (frame !== undefined) cancelAnimationFrame(frame); } catch { /* already gone */ }
+      try { observer?.disconnect(); } catch { /* already gone */ }
+      try { if (timer !== undefined) window.clearTimeout(timer); } catch { /* already gone */ }
+    };
   }, [activeTab, detailsOpen, showInspector]);
   // The drawer is a layer in the shared escape stack (under any modal
   // opened over it): its Escape handler only acts while it is the top
@@ -1015,18 +1112,29 @@ export const App: React.FC = () => {
         </header>
         <div className={`workspace-body ${showInspector ? 'with-inspector' : ''}`}>
           <main className="content-viewport" onClickCapture={(event) => {
-            const opener = (event.target as Element).closest?.('.wallpaper-details-button, .wallpaper-select');
-            if (opener instanceof HTMLElement) openerRef.current = opener;
+            // Guarded: a non-Element target, a missing/throwing `closest`,
+            // or a hostile target must never escape the capture handler.
+            try {
+              const opener = (event.target as Element)?.closest?.('.wallpaper-details-button, .wallpaper-select');
+              if (opener instanceof HTMLElement) openerRef.current = opener;
+            } catch { /* opener tracking is best-effort */ }
           }}>
             {loadError && (
               <div role="alert" className="error-banner error-banner-dismissible">
                 <span>{loadError}</span>
                 <button type="button" ref={loadRetryBtnRef} className="button" onClick={() => {
                   // Park focus on the view heading BEFORE the attempt-start
-                  // error clear unmounts this focused button.
-                  const hadFocus = document.activeElement === loadRetryBtnRef.current || document.activeElement === document.body;
-                  loadRetryHadFocusRef.current = hadFocus;
-                  loadParkedHeadingRef.current = hadFocus ? focusViewHeadingEarly() : null;
+                  // error clear unmounts this focused button. Guarded reads:
+                  // a throwing `activeElement`/ref read degrades to no-focus
+                  // (attempt still starts) instead of escaping the click.
+                  let hadFocus = false;
+                  try {
+                    hadFocus = document.activeElement === loadRetryBtnRef.current || document.activeElement === document.body;
+                  } catch { hadFocus = false; }
+                  try { loadRetryHadFocusRef.current = hadFocus; } catch { /* ref write guarded */ }
+                  try {
+                    loadParkedHeadingRef.current = hadFocus ? focusViewHeadingEarly() : null;
+                  } catch { try { loadParkedHeadingRef.current = null; } catch { /* ref write guarded */ } }
                   setLoadAttempt((n) => n + 1);
                 }}>Retry</button>
               </div>

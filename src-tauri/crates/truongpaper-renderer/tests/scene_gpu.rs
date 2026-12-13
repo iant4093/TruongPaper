@@ -249,10 +249,20 @@ fn missing_texture_falls_back_to_transparent() {
                        "clearcolor": "0 0 0" },
         "objects": [ { "name": "Img", "image": "models/img.json", "origin": "32 32 0",
                        "size": "64 64" } ] }"#;
-    let Some((px, _)) = render_hdr_with(&t, scene, 64, true) else {
+    let Some((px, diag)) = render_hdr_with(&t, scene, 64, true) else {
         eprintln!("no GPU adapter; skipping");
         return;
     };
+    // The genericimage2 pass must have COMPILED and run (diagnostics
+    // clean of shader failures): a compile failure falls back to a
+    // plain copy of the placeholder, which would paint the quad
+    // instead of sampling the missing texture as transparent. A
+    // texture-unreadable note is the only legitimate diagnostic here.
+    assert!(
+        diag.iter()
+            .all(|d| d.contains("unreadable") || d.contains("placeholder")),
+        "missing-texture pass was not cleanly compiled: {diag:?}"
+    );
     let mid = ((32 * 64 + 32) * 4) as usize;
     assert!(
         px[mid..mid + 3].iter().all(|v| *v < 0.05),

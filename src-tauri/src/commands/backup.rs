@@ -95,6 +95,11 @@ const MAX_PENDING_WALLPAPER_CUSTOMIZATIONS: usize = 10_000;
 /// serialized size against this budget (starting from the loaded
 /// record's size) and refused past it, tallied like the count cap.
 const MAX_PENDING_SETTINGS_BLOB_BYTES: usize = 10 * 1024 * 1024;
+/// Longest deferred-customization id (characters) admitted to staging:
+/// workshop ids are short generated strings, so an overlong crafted key
+/// is dropped (tallied like the other deferred caps) instead of being
+/// persisted into the pending record where no generated id can match it.
+const MAX_DEFERRED_ID_CHARS: usize = 256;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -170,7 +175,16 @@ struct PendingWallpaperCustomizations {
 /// properties, sibling presets — survives on its remaining fields. A
 /// bogus `fitMode` *variant* previously passed the `is_string` check and
 /// then failed the whole entry's deserialize, dropping everything.
-fn salvage_adjustment_fields(adjustments: Option<&mut Value>) {
+fn salvage_adjustment_fields(adjustments: &mut Value) {
+    // A missing/non-object adjustments value salvages to `{}` (serde
+    // defaults fill every field): preset adjustments are a required
+    // field, so a preset carrying none (or a string/array/null in its
+    // place) previously failed the whole preset's deserialize and took
+    // the preset — and, for pending entries, its sibling fields — with
+    // it. Callers insert `{}` for a *missing* preset key before calling.
+    if !adjustments.is_object() {
+        *adjustments = Value::Object(Map::new());
+    }
     const NUMERIC_FIELDS: [&str; 10] = [
         "volume",
         "audioSensitivity",
@@ -183,7 +197,7 @@ fn salvage_adjustment_fields(adjustments: Option<&mut Value>) {
         "saturation",
         "hueShift",
     ];
-    if let Some(Value::Object(fields)) = adjustments {
+    if let Value::Object(fields) = adjustments {
         fields.retain(|key, value| {
             if value.is_null() {
                 return false;
@@ -248,11 +262,21 @@ fn load_pending_wallpaper_customizations(
     if let Some(wallpapers) = obj.get_mut("wallpapers").and_then(Value::as_object_mut) {
         for entry in wallpapers.values_mut() {
             if let Some(entry_obj) = entry.as_object_mut() {
-                salvage_adjustment_fields(entry_obj.get_mut("adjustments"));
+                // Entry adjustments are optional (`None` = no
+                // customization): salvage a present value in place
+                // (non-object becomes `{}`), leave a missing key absent.
+                if let Some(adjustments) = entry_obj.get_mut("adjustments") {
+                    salvage_adjustment_fields(adjustments);
+                }
                 if let Some(presets) = entry_obj.get_mut("presets").and_then(Value::as_array_mut) {
                     for preset in presets.iter_mut() {
                         if let Some(preset_obj) = preset.as_object_mut() {
-                            salvage_adjustment_fields(preset_obj.get_mut("adjustments"));
+                            // Preset adjustments are required: insert
+                            // `{}` when missing so the preset survives.
+                            let adjustments = preset_obj
+                                .entry("adjustments")
+                                .or_insert_with(|| Value::Object(Map::new()));
+                            salvage_adjustment_fields(adjustments);
                         }
                     }
                 }
@@ -1548,7 +1572,7 @@ pub fn parse_backup(text: &str) -> Result<Backup, String> {
             .and_then(Value::as_object_mut)
         {
             for entry in adjustments.values_mut() {
-                salvage_adjustment_fields(Some(entry));
+                salvage_adjustment_fields(entry);
             }
         }
         if let Some(by_wallpaper) = salvage_obj
@@ -1559,7 +1583,12 @@ pub fn parse_backup(text: &str) -> Result<Backup, String> {
                 if let Some(presets) = presets.as_array_mut() {
                     for preset in presets.iter_mut() {
                         if let Some(preset_obj) = preset.as_object_mut() {
-                            salvage_adjustment_fields(preset_obj.get_mut("adjustments"));
+                            // Required field: insert `{}` when missing
+                            // (see the pending-load salvage above).
+                            let adjustments = preset_obj
+                                .entry("adjustments")
+                                .or_insert_with(|| Value::Object(Map::new()));
+                            salvage_adjustment_fields(adjustments);
                         }
                     }
                 }
@@ -1825,7 +1854,13 @@ pub fn apply_backup(
             if !existing.contains(id) {
                 // Not yet downloaded: defer the favorite instead of
                 // dropping it (cap counts distinct deferred ids only).
-                if deferred_favorites.len() >= MAX_PENDING_WALLPAPER_CUSTOMIZATIONS {
+                // Overlong deferred ids are dropped at staging (tallied
+                // like the count/byte caps below): no generated
+                // workshop id is ever this long, and persisting one
+                // wastes a pending slot on an unmatchable key.
+                if id.chars().count() > MAX_DEFERRED_ID_CHARS {
+                    deferred_truncated = true;
+                } else if deferred_favorites.len() >= MAX_PENDING_WALLPAPER_CUSTOMIZATIONS {
                     deferred_truncated = true;
                 } else {
                     // Byte budget (see `pending_blob_bytes`): refuse
@@ -1888,7 +1923,9 @@ pub fn apply_backup(
                 continue;
             }
             if !deferred_properties.contains_key(id) {
-                if deferred_properties.len() >= MAX_PENDING_WALLPAPER_CUSTOMIZATIONS {
+                if id.chars().count() > MAX_DEFERRED_ID_CHARS {
+                    deferred_truncated = true;
+                } else if deferred_properties.len() >= MAX_PENDING_WALLPAPER_CUSTOMIZATIONS {
                     deferred_truncated = true;
                 } else if !props.is_empty() {
                     // Byte budget: a deferred property map is stored
@@ -1998,6 +2035,7 @@ pub fn apply_backup(
             let id = raw_id.trim();
             if !existing.contains(id) {
                 if !id.is_empty()
+                    && id.chars().count() <= MAX_DEFERRED_ID_CHARS
                     && !deferred_adjustments.contains_key(id)
                     && deferred_adjustments.len() < MAX_PENDING_WALLPAPER_CUSTOMIZATIONS
                 {
@@ -2085,7 +2123,8 @@ pub fn apply_backup(
                 // storing `[]` would block a later whitespace-twin entry
                 // carrying real presets (first trimmed entry wins) and
                 // would overwrite a stored list with `[]` at merge time.
-                if deferred_presets.len() >= MAX_PENDING_WALLPAPER_CUSTOMIZATIONS
+                if id.chars().count() > MAX_DEFERRED_ID_CHARS
+                    || deferred_presets.len() >= MAX_PENDING_WALLPAPER_CUSTOMIZATIONS
                     || deferred_presets_total + presets.len() > MAX_IMPORT_PRESETS_TOTAL
                 {
                     deferred_truncated = true;
@@ -2320,6 +2359,7 @@ pub fn apply_backup(
             // applied + deferred together honor the sources cap.
             if let WallpaperSource::Workshop { wallpaper_id } = &clean_source {
                 if !wallpaper_id.is_empty()
+                    && wallpaper_id.chars().count() <= MAX_DEFERRED_ID_CHARS
                     && !monitor_id.is_empty()
                     && monitor_id.len() <= 256
                     && !seen_deferred_monitors.contains(monitor_id)
@@ -2353,10 +2393,13 @@ pub fn apply_backup(
                         }
                     }
                 } else if !wallpaper_id.is_empty()
-                    && (monitor_id.is_empty() || monitor_id.len() > 256)
+                    && (monitor_id.is_empty()
+                        || monitor_id.len() > 256
+                        || wallpaper_id.chars().count() > MAX_DEFERRED_ID_CHARS)
                 {
-                    // Deferral failed on the monitor key itself: tally it
-                    // (with the bad-key count) instead of vanishing.
+                    // Deferral failed on the monitor key itself (or an
+                    // overlong deferred wallpaper id): tally it (with
+                    // the bad-key count) instead of vanishing.
                     dropped_bad_monitor_keys += 1;
                     dropped_failed_deferrals += 1;
                 }
@@ -2561,16 +2604,31 @@ pub fn apply_backup(
     // whitespace or overlong ids.
     let mut seen_favorites: BTreeSet<String> = BTreeSet::new();
     let mut favorite_ids: Vec<String> = Vec::new();
+    // Distinct-id cap (generous: a real library is orders of magnitude
+    // smaller): bounds the dedupe set + batched restore work a crafted
+    // backup can force, without the old blind 10k pre-cap below.
+    const MAX_PHOTO_FAVORITE_IDS: usize = 200_000;
+    let mut photo_favorites_truncated = false;
     for raw_id in &backup.photo_favorites {
         let id = raw_id.trim();
         if id.is_empty() || id.len() > 256 || !seen_favorites.insert(id.to_string()) {
             continue;
         }
-        // No pre-cap here: the restore's own pending-favorites cap
+        if favorite_ids.len() >= MAX_PHOTO_FAVORITE_IDS {
+            photo_favorites_truncated = true;
+            break;
+        }
+        // No 10k pre-cap here: the restore's own pending-favorites cap
         // (existing pendings included, with its truncation tally) governs
         // how many land — a blind 10k pre-cap would silently drop ids
         // past the cap even when the pending budget had room for them.
         favorite_ids.push(id.to_string());
+    }
+    if photo_favorites_truncated {
+        tracing::warn!(
+            "backup import: photo favorites exceed the {MAX_PHOTO_FAVORITE_IDS} distinct-id cap; \
+             restoring the first {MAX_PHOTO_FAVORITE_IDS}"
+        );
     }
     restore_photo_favorites(conn, &favorite_ids)?;
     if let Some(filter) = &backup.photo_filter {
@@ -2789,6 +2847,17 @@ fn restore_photo_favorites(conn: &Connection, favorite_ids: &[String]) -> Result
         // writeback this call).
         let (loaded_pending, pending_overwrite_ok, raw_blob_dirty) =
             load_pending_photo_favorite_ids(conn)?;
+        // Blacklist set loaded ONCE for the whole restore (pending
+        // normalization + favorite pass below): the per-id EXISTS probes
+        // this replaces turned a large backup into thousands of
+        // single-row queries under the import lock.
+        let blacklisted_ids: BTreeSet<String> = {
+            let mut stmt = conn
+                .prepare("SELECT photo_id FROM photos_blacklist")
+                .map_err(s)?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0)).map_err(s)?;
+            rows.collect::<Result<BTreeSet<_>, _>>().map_err(s)?
+        };
         // Normalize the existing pendings on load: trim, drop empties and
         // overlong ids, dedupe (whitespace-colliding entries are one photo).
         // A changed list is written back below even if no new id is added, so
@@ -2803,14 +2872,7 @@ fn restore_photo_favorites(conn: &Connection, favorite_ids: &[String]) -> Result
             // Blacklisted pendings are dropped on load too (written back
             // via the dirty check below): a blacklisted photo must not
             // become a favorite through the pending mechanism either.
-            let blacklisted: bool = conn
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM photos_blacklist WHERE photo_id = ?1)",
-                    params![id],
-                    |r| r.get(0),
-                )
-                .map_err(s)?;
-            if blacklisted {
+            if blacklisted_ids.contains(id) {
                 continue;
             }
             pending.push(id.to_string());
@@ -2822,28 +2884,45 @@ fn restore_photo_favorites(conn: &Connection, favorite_ids: &[String]) -> Result
         // be rewritten clean for later readers.
         let mut pending_dirty = pending != loaded_pending || raw_blob_dirty;
         let mut dropped = 0usize;
+        // Batched cache-row existence (chunked `IN`, well under SQLite's
+        // variable limit): ids with a cache row are bulk-updated below;
+        // ids without one fall into the pending list in input order.
+        const FAVORITES_BATCH: usize = 500;
+        let existing_ids: BTreeSet<String> = {
+            let mut found: BTreeSet<String> = BTreeSet::new();
+            for chunk in favorite_ids.chunks(FAVORITES_BATCH) {
+                if chunk.is_empty() {
+                    continue;
+                }
+                let marks = vec!["?"; chunk.len()].join(",");
+                let sql = format!("SELECT id FROM photos_cache WHERE id IN ({marks})");
+                let mut stmt = conn.prepare(&sql).map_err(s)?;
+                let rows = stmt
+                    .query_map(
+                        rusqlite::params_from_iter(chunk.iter().map(|id| id.as_str())),
+                        |r| r.get::<_, String>(0),
+                    )
+                    .map_err(s)?;
+                for row in rows {
+                    found.insert(row.map_err(s)?);
+                }
+            }
+            found
+        };
         for photo_id in favorite_ids {
             // A blacklisted photo is never restored as a favorite: skip
             // both the cache-row flag and the pending-favorites list
             // (parity with `photo_set_favorite`, which refuses to
             // favorite a blacklisted photo).
-            let blacklisted: bool = conn
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM photos_blacklist WHERE photo_id = ?1)",
-                    params![photo_id],
-                    |r| r.get(0),
-                )
-                .map_err(s)?;
-            if blacklisted {
+            if blacklisted_ids.contains(photo_id) {
                 continue;
             }
-            let updated = conn
-                .execute(
-                    "UPDATE photos_cache SET is_favorite = 1 WHERE id = ?1",
-                    params![photo_id],
-                )
-                .map_err(s)?;
-            if updated == 0 && !seen_pending.contains(photo_id) {
+            // Existing cache rows are bulk-updated after this loop
+            // (their per-id `updated == 0` check is the existence set).
+            if existing_ids.contains(photo_id) {
+                continue;
+            }
+            if !seen_pending.contains(photo_id) {
                 // The cap accounts the *existing* pending list (loaded above):
                 // ids beyond it are truncated, tallied here and warned once by
                 // the caller instead of being dropped silently.
@@ -2855,6 +2934,24 @@ fn restore_photo_favorites(conn: &Connection, favorite_ids: &[String]) -> Result
                     dropped += 1;
                 }
             }
+        }
+        // Bulk-update the existing, non-blacklisted cache rows in
+        // chunked `IN` statements (one write per chunk, not per id).
+        let existing_favorites: Vec<&String> = favorite_ids
+            .iter()
+            .filter(|id| existing_ids.contains(*id) && !blacklisted_ids.contains(*id))
+            .collect();
+        for chunk in existing_favorites.chunks(FAVORITES_BATCH) {
+            if chunk.is_empty() {
+                continue;
+            }
+            let marks = vec!["?"; chunk.len()].join(",");
+            let sql = format!("UPDATE photos_cache SET is_favorite = 1 WHERE id IN ({marks})");
+            conn.execute(
+                &sql,
+                rusqlite::params_from_iter(chunk.iter().map(|id| id.as_str())),
+            )
+            .map_err(s)?;
         }
         if pending_dirty && pending_overwrite_ok {
             truongpaper_core::set_setting(

@@ -21,6 +21,12 @@ export const TRANSITION_LENGTHS: ReadonlyArray<readonly [number, string]> = [
   [0.5, '0.5 s'], [1, '1 s'], [1.5, '1.5 s'], [2, '2 s'], [3, '3 s'],
 ];
 
+/** Canonical wallpaper-type key (Rust-trim + case-fold): eligibility
+ *  checks must use this, not the raw stored spelling — a padded/cased
+ *  ' Photo ' type is still a photo and must not pose as a workshop pick. */
+const canonicalWallpaperType = (type: unknown): string =>
+  typeof type === 'string' ? rustTrim(type).toLowerCase() : '';
+
 /** Canonical display label for a (possibly padded/cased/unknown) stored
  *  wallpaper type: Rust-trim + case-fold, then the known label for its
  *  canonical key (own-property only, so 'constructor' cannot resolve
@@ -54,12 +60,12 @@ export const PlaylistEditor: React.FC<{
 }> = ({ value: draft, onChange, compact, disabled = false, stash: stashProp, onStashChange }) => {
   const wallpapers = useAppStore((s) => s.wallpapers);
   const photoSeconds = useAppStore((s) => s.settings?.transitionDurationSeconds ?? 1.2);
-  const workshopItems = wallpapers.filter((w) => w.type !== 'photo');
+  const workshopItems = wallpapers.filter((w) => canonicalWallpaperType(w.type) !== 'photo');
   // Library id set for the missing-filter below: precomputed once per
   // library change instead of an O(chosen × library) `.some` scan per
   // render/keystroke.
   const workshopIds = useMemo(
-    () => new Set(wallpapers.filter((w) => w.type !== 'photo').map((w) => w.wallpaperId)),
+    () => new Set(wallpapers.filter((w) => canonicalWallpaperType(w.type) !== 'photo').map((w) => w.wallpaperId)),
     [wallpapers],
   );
   // `chosen` is derived stash-aware below (union of the draft view and the

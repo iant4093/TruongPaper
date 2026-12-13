@@ -5,15 +5,15 @@ import { PresetBar } from './PresetBar';
 import { PropertyInspector } from './PropertyInspector';
 import { SceneReport } from './SceneReport';
 import { Thumb } from './ui';
-import { currentWallpaperForMonitor, useAppStore } from '../store/useAppStore';
+import { currentWallpaperForMonitor, isApplicationWallpaperType, useAppStore } from '../store/useAppStore';
 import { confirmAction, toast } from '../store/feedback';
-import { WALLPAPER_TYPE_LABEL, formatBytes, photoPreviewSrc, plural, rustTrim, wallpaperPreviewSrc } from '../lib/format';
+import { WALLPAPER_TYPE_LABEL, formatBytes, photoPreviewSrc, plural, rustTrim, sourceKey, wallpaperPreviewSrc } from '../lib/format';
 import { PhotoSourceSettings, PlaylistDetails } from './SourceDetails';
 import { ensureApplicationTrusted } from './applicationTrust';
 import { anyModalOpenInDom, beginWallpaperFavorite, beginWallpaperRemoving, endWallpaperFavorite, endWallpaperRemoving, useAnyModalOpen, useWallpaperFavoritePending } from './WallpaperCard';
 import type { PhotoItem, WallpaperSource } from '../types/ipc';
 import type { StudioTab } from '../App';
-import { isSpanEligibleMonitor, routedSpanPhoto, spanSourceMonitor } from './views/MonitorsView';
+import { geometryOriginMonitor, isSpanEligibleMonitor, routedSpanPhoto, spanSourceMonitor } from './views/MonitorsView';
 import { isWorkshopPreviewApplyInFlight } from './WorkshopPreviewModal';
 
 /** Guarded error text for the Remove catch: a throwing `message` getter
@@ -143,6 +143,40 @@ try {
   });
 } catch { /* subscription unavailable: module-load wrap stands */ }
 
+/** Canonical pinned-native test (PlaybackBar `isPinnedNativePlaybackType`
+ *  parity): video/web by Rust-trimmed case-folded type, application via
+ *  the store's trust classifier — a padded/cased stored type still pins. */
+const isPinnedNativeType = (type: unknown): boolean => {
+  const canonical = typeof type === 'string' ? rustTrim(type).toLowerCase() : '';
+  return canonical === 'video' || canonical === 'web' || isApplicationWallpaperType(type);
+};
+
+/** Strong-evidence span gate (PlaybackBar `drawnPlaybackFor` parity):
+ *  `spanSourceMonitor`'s bare-primary return is a last-resort fallback
+ *  with no backend/geometry/group evidence landed yet, so switching the
+ *  drawn photo on it alone would present the primary's photo on a
+ *  display that may draw its own. Switch only on strong evidence: a
+ *  backend `spanSourceId` EQUALS the resolved source, the geometry
+ *  origin is the resolved source, or a routed group (≥2 non-pinned
+ *  displays on the source's exact non-default source — never a default
+ *  `photo_api`/`none` group) shares it. */
+const hasStrongSpanEvidence = (state: ReturnType<typeof useAppStore.getState>, spanSource: NonNullable<ReturnType<typeof spanSourceMonitor>>): boolean => {
+  const backendStampMatches = state.monitors.some((m) => { try { return !!m && !!m.spanSourceId && m.spanSourceId === spanSource.monitorId; } catch { return false; } });
+  const spanKind = (() => { try { return spanSource.activeSource?.kind; } catch { return undefined; } })();
+  const routedGroupSize = spanKind !== 'none' && spanKind !== 'photo_api'
+    ? state.monitors.filter((m) => {
+        try {
+          if (!m || sourceKey(m.activeSource) !== sourceKey(spanSource.activeSource)) return false;
+          const memberItem = currentWallpaperForMonitor(m, state.wallpapers, state.photoStatus).wallpaper;
+          return !(memberItem && isPinnedNativeType(memberItem.type));
+        } catch { return false; }
+      }).length
+    : 0;
+  return backendStampMatches
+    || geometryOriginMonitor(state.monitors)?.monitorId === spanSource.monitorId
+    || routedGroupSize >= 2;
+};
+
 /** The photo a display actually DRAWS, span-routed (PlaybackBar
  *  `drawnPlaybackFor` parity): in span mode the routed span source's
  *  entry (unless this display is pinned to its own native runtime),
@@ -162,13 +196,15 @@ const drawnPhotoForMonitor = (
     let drawsSpan = false;
     if (state.settings?.multiMonitorMode === 'span') {
       const spanSource = spanSourceMonitor(state.monitors, state.wallpapers, state.photoStatus, state.settings?.multiMonitorMode === 'span');
-      if (spanSource) {
+      // Strong-evidence gate (see hasStrongSpanEvidence): the bare-primary
+      // fallback span source is NOT treated as drawn.
+      if (spanSource && hasStrongSpanEvidence(state, spanSource)) {
         if (spanSource.monitorId === monitor.monitorId) {
           drawn = spanSource;
           drawsSpan = true;
         } else {
           const ownItem = currentWallpaperForMonitor(monitor, state.wallpapers, state.photoStatus).wallpaper;
-          const pinnedNative = !!ownItem && (ownItem.type === 'video' || ownItem.type === 'web' || ownItem.type === 'application');
+          const pinnedNative = !!ownItem && isPinnedNativeType(ownItem.type);
           if (!pinnedNative && isSpanEligibleMonitor(spanSource, state.monitors, state.wallpapers, state.photoStatus)) {
             drawn = spanSource;
             drawsSpan = true;
@@ -263,7 +299,14 @@ export const DetailsDrawer: React.FC<{
       // pose as string[] for the render below).
       if (!Object.hasOwn(rec, wid)) return undefined;
       const value: unknown = rec[wid];
-      return Array.isArray(value) ? value as string[] : undefined;
+      if (!Array.isArray(value)) return undefined;
+      // String-elements only: a foreign-seeded array carrying
+      // objects/numbers/null must not reach SceneReport's render
+      // (non-string children throw there). A clean all-string array
+      // keeps its identity (selector stability); a mixed one filters.
+      return value.every((el) => typeof el === 'string')
+        ? value as string[]
+        : value.filter((el): el is string => typeof el === 'string');
     } catch { return undefined; }
   });
   const applyMonitorSource = useAppStore((s) => s.applyMonitorSource);
@@ -703,7 +746,7 @@ export const DetailsDrawer: React.FC<{
     }
     setApplying(true);
     try {
-      if (selected?.type === 'application' && !await ensureApplicationTrusted(selected)) {
+      if (selected && isApplicationWallpaperType(selected.type) && !await ensureApplicationTrusted(selected)) {
         toast.info(`“${selected.title}” was not run — it needs your trust first.`);
         return;
       }

@@ -703,31 +703,14 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
   // re-submitting its form, or inserting spaces into its field. The ul's
   // own `event.repeat` guard can never see those (the ul is gone). Watch
   // capture-phase on document: swallow repeat keydowns of the arming key
-  // that target the opener, swallow the arming press's own keyup there
-  // too, and remove both listeners at that keyup.
+  // and the arming press's own keyup, both regardless of target while
+  // armed, and remove both listeners at that keyup.
   const armRepeatSwallower = useCallback((activationKey: string) => {
-    const rawOpener = openerRef.current;
-    const opener = rawOpener && rawOpener !== document.body && rawOpener !== document.documentElement ? rawOpener : null;
-    // Arm even with no usable opener: closeAndRestore falls back to the view
-    // heading (or <body>), and the held press's repeats/keyup land there —
-    // arming nothing let a held Space scroll the view.
-    const fallbackHeading = (): HTMLElement | null =>
-      document.querySelector<HTMLElement>('.view-content h2[tabindex="-1"]');
-    const targetsOpenerOrFallback = (event: Event): boolean => {
-      const target = event.target;
-      if (target === document.body || target === document.documentElement || target === document) return true;
-      try {
-        if (typeof event.composedPath === 'function') {
-          const path = event.composedPath();
-          if (opener?.isConnected && path.includes(opener)) return true;
-          const heading = fallbackHeading();
-          if (heading && path.includes(heading)) return true;
-        }
-      } catch { /* fall through to the target check */ }
-      const heading = fallbackHeading();
-      if (heading && (target === heading || (target instanceof Node && heading.contains(target)))) return true;
-      return !!opener?.isConnected && (target === opener || (target instanceof Node && opener.contains(target)));
-    };
+    // Armed unconditionally (no opener/fallback targeting): closeAndRestore
+    // may land focus on the opener, the view heading, <body>, or wherever
+    // a synchronous restore/focusin chain settles — the held press's
+    // repeats and its keyup are THE arming press wherever they land, so
+    // both are swallowed target-blind while armed (below).
     function cleanup(): void {
       window.removeEventListener('keydown', onRepeatKeyDown, true);
       window.removeEventListener('keyup', onRepeatKeyUp, true);
@@ -752,11 +735,14 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
     };
     const onRepeatKeyUp = (event: KeyboardEvent): void => {
       if (event.key !== activationKey) return;
-      if (targetsOpenerOrFallback(event)) {
-        event.preventDefault();
-        event.stopPropagation();
-        event.stopImmediatePropagation();
-      }
+      // Swallow the arming press's keyup while armed REGARDLESS of target
+      // (keydown-repeat parity): wherever focus landed during the hold,
+      // this keyup is that same press ending — a Space keyup reaching a
+      // focused button would re-click it, and the opener/fallback
+      // targeting missed every other landing spot. Then disarm.
+      event.preventDefault();
+      event.stopPropagation();
+      event.stopImmediatePropagation();
       cleanup();
     };
     // Safety timeout + blur cleanup: a missed keyup (Alt-Tab away and back)
@@ -777,6 +763,12 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
   // and aborts BEFORE any close/restore, so the menu stays open with the
   // item disabled — never a silent vanish or a stale clipboard write.
   const activateMenuItem = useCallback((item: ContextMenuItem, activationKey?: string) => {
+    // Top-layer gate for CLICKS (the keyboard paths gate at their call
+    // sites): while a newer escape layer (a confirm/modal opened over
+    // this menu) owns the top, a click dispatched on this menu's item
+    // must not close/restore/run underneath it. A null token (first
+    // commit, before the passive push lands) still activates.
+    if (layerRef.current && !isTopEscapeLayer(layerRef.current)) return;
     // Live Next recheck before anything closes: a claim begun meanwhile
     // (another surface advanced first) must toast instead of silently
     // closing+returning at the claim. The refresh effect above normally
@@ -791,6 +783,13 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
         }
       } catch { /* fall through to the disabled/field checks */ }
     }
+    // Verify-first refresh BEFORE the disabled return: the item object
+    // may be stale-disabled from build time (the field/selection behind
+    // the menu changed with no input/selectionchange to refresh it).
+    // Refreshing first repairs the menu item state even when this
+    // activation then aborts on the (stale) disabled flag — otherwise
+    // the item stayed disabled-looking forever with no event to retry.
+    refreshMenuForFieldDrift();
     if (item.disabled) return;
     // Verify-first for ALL field commands (Cut/Copy/Paste/Select all): the
     // field may have become disabled/readOnly/detached (or, for Select all,
@@ -1199,11 +1198,12 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
       aria-activedescendant={highlight >= 0 ? `context-menu-item-${highlight}` : undefined}
       data-keyboard-active={keyboardActive || undefined}
       onPointerMove={syncHighlightFromPointer} onMouseMove={syncHighlightFromPointer}
+      onMouseDown={(event) => event.preventDefault()}
       style={{ left: menu.x, top: menu.y }} onKeyDown={onKeyDown}>
       {menu.items.map((item, i) => (
         <React.Fragment key={item.label}>
           {/* Text editing above, wallpaper controls below. */}
-          {item.label === 'Next wallpaper' && i > 0 && <li role="separator" className="context-menu-separator" />}
+          {item.label === 'Next wallpaper' && i > 0 && <li role="separator" className="context-menu-separator" onMouseDown={(event) => event.preventDefault()} />}
           <li id={`context-menu-item-${i}`} data-menu-index={i} role="menuitem" aria-disabled={item.disabled || undefined}
             className={`${i === highlight ? 'is-highlighted' : ''}${item.disabled ? ' is-disabled' : ''}`}
             onMouseEnter={() => { if (!keyboardActive) setHighlight(item.disabled ? -1 : i); }}

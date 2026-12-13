@@ -721,11 +721,21 @@ describe('round-42 #95 PhotosApi canonical merge / tombstone / featured-landed',
       // Flip ON (next=true); the write gates in flight.
       await act(async () => { fireEvent.click(toggle); });
       expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'photo_set_filter')).toBe(true);
+      // Round-43 #95 strengthen: the SEND args are exact, and the
+      // INTERMEDIATE checked state holds the send value (true) for the
+      // whole flight — before AND after the mid-flight landing below.
+      const filterCalls = invokeMock.mock.calls.filter(([cmd]) => cmd === 'photo_set_filter');
+      expect(filterCalls).toHaveLength(1);
+      expect(filterCalls[0][1]).toEqual({ mode: 'albums', featuredOnly: true });
+      expect(toggle.checked).toBe(true);
       // A status lands DURING the flight carrying persisted=false (the
       // other surface's truth) — a different object from the send-time one.
       const landed = { ...baseStatus };
       landedStatus = landed;
       await act(async () => { useAppStore.setState({ photoStatus: landed as never }); });
+      // Still gated: intermediate checked remains the SEND value — the
+      // landed adoption happens only at settle, not at landing time.
+      expect(toggle.checked).toBe(true);
       await act(async () => { releaseFilter(); });
       // Landed wins: the toggle settles back to the LANDED false instead
       // of remembering the send's true.

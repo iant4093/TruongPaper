@@ -88,7 +88,7 @@ fn render_hdr_with(
     }
     let graph = SceneGraph::load(&vfs, "scene.json", None, Vec2::splat(size as f32)).unwrap();
     let mut renderer = SceneRenderer::new(&device, &queue, HDR_FORMAT, graph.scene_size);
-    renderer.load(&device, &queue, &vfs, &graph);
+    let load_warnings = renderer.load(&device, &queue, &vfs, &graph);
     let target = device.create_texture(&wgpu::TextureDescriptor {
         label: None,
         size: wgpu::Extent3d {
@@ -152,7 +152,12 @@ fn render_hdr_with(
         .chunks_exact(2)
         .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
         .collect();
-    Some((px, renderer.diagnostics()))
+    // Load warnings + render diagnostics together: the A/B test asserts
+    // this combined list is clean on BOTH paths (no skipped pass, no
+    // plain-copy fallback) as positive evidence the intended paths ran.
+    let mut messages = load_warnings;
+    messages.extend(renderer.diagnostics());
+    Some((px, messages))
 }
 
 /// Image layers through the effect layer (no effects, so the plan is a
@@ -186,19 +191,48 @@ fn direct_draw_matches_the_offscreen_path() {
           { "name": "C", "image": "models/img.json", "origin": "44 20 0", "size": "64 64",
             "color": "1 1 1", "brightness": 0.6, "alpha": 0.75 } ] }"#;
     std::env::remove_var("TRUONGPAPER_NO_DIRECT_DRAW");
-    let Some((direct, _)) = render_hdr_with(&t, scene, 64, true) else {
+    let Some((direct, direct_diag)) = render_hdr_with(&t, scene, 64, true) else {
         eprintln!("no GPU adapter; skipping");
         return;
     };
     std::env::set_var("TRUONGPAPER_NO_DIRECT_DRAW", "1");
     let fbo = render_hdr_with(&t, scene, 64, true);
     std::env::remove_var("TRUONGPAPER_NO_DIRECT_DRAW");
-    let (fbo, _) = fbo.expect("adapter vanished");
+    let (fbo, fbo_diag) = fbo.expect("adapter vanished");
     assert_eq!(direct.len(), fbo.len());
+    // Positive intended-path evidence: neither render fell back (no
+    // skipped pass / plain-copy diagnostics or load warnings), and the
+    // direct render actually drew the tinted layers (corner pixel is
+    // the A+B blend, not the clear color) — identical pixels alone
+    // would also pass if both renders silently took the FBO path.
+    assert!(
+        direct_diag.is_empty(),
+        "direct render warnings: {direct_diag:?}"
+    );
+    assert!(fbo_diag.is_empty(), "fbo render warnings: {fbo_diag:?}");
+    // Corner pixel: layer A (tint .8 .3 .1, opaque) with layer B
+    // (.2 .9 .4 at alpha .5) blended over it => (.5, .6, .25); layer C
+    // does not reach the corner. Anything near the (.1, .2, .3) clear
+    // color would mean the layers never drew.
+    let corner = &direct[0..3];
+    assert!(
+        (0.45..0.55).contains(&corner[0])
+            && (0.55..0.65).contains(&corner[1])
+            && (0.2..0.3).contains(&corner[2]),
+        "direct corner should be A+B blend, got {corner:?}"
+    );
+    // NaN-aware diff: a NaN channel on either side counts as a failure
+    // (`f32::max` silently discards NaN operands, hiding poisoned pixels).
     let worst = direct
         .iter()
         .zip(&fbo)
-        .map(|(a, b)| (a - b).abs())
+        .map(|(a, b)| {
+            if a.is_nan() || b.is_nan() {
+                f32::INFINITY
+            } else {
+                (a - b).abs()
+            }
+        })
         .fold(0.0f32, f32::max);
     assert!(worst <= 1.0 / 255.0, "max channel difference {worst}");
 }

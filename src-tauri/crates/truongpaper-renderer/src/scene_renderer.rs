@@ -3809,12 +3809,30 @@ fn decode_container_image(bytes: &[u8]) -> Result<image::RgbaImage, String> {
     let rgba_bytes = px.saturating_mul(4);
     // Only a true RGBA8 buffer is consumed in place below; other 4bpp types (LA16…)
     // still convert while the native buffer is alive, so their peak is native + RGBA.
+    // Embedded-container retained-input charge (mirrors the
+    // we-formats `embedded_retained_bound` the explicit decode path
+    // charges internally): the decoders retain a whole-input copy
+    // (JPEG) or the canvas/ancillary buffers (GIF frames, PNG iCCP/
+    // text chunks) alongside the native+RGBA peak, so charge the raw
+    // input size for those signatures here too. Other signatures
+    // (BMP/WebP/TGA streams) retain no input copy — WebP's retained
+    // buffers are charged separately below.
+    let embedded_charge = if bytes.starts_with(b"\xFF\xD8")
+        || bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+        || bytes.starts_with(b"GIF87a")
+        || bytes.starts_with(b"GIF89a")
+    {
+        (bytes.len() as u64).min(MAX_IMAGE_ALLOC)
+    } else {
+        0
+    };
     let peak_bytes = (if decoder.color_type() == image::ColorType::Rgba8 {
         rgba_bytes
     } else {
         px.saturating_mul(native_bpp).saturating_add(rgba_bytes)
     })
-    .saturating_add(webp_retained_extra(bytes, w, h));
+    .saturating_add(webp_retained_extra(bytes, w, h))
+    .saturating_add(embedded_charge);
     if peak_bytes > MAX_IMAGE_ALLOC {
         return Err(format!(
             "container image {w}x{h} would peak at {peak_bytes} bytes (native {native_bpp}bpp + RGBA), over the {MAX_IMAGE_ALLOC} byte cap"
@@ -3893,7 +3911,16 @@ fn decode_tex_file(bytes: &[u8]) -> Result<TexDecode, String> {
             .get(index)
             .and_then(|i| i.first())
             .ok_or("texture has no mipmaps")?;
-        if tex.free_image_format != FIF_UNKNOWN {
+        if tex.free_image_format == truongpaper_we_formats::binary::FIF_TGA {
+            // TGA carries no magic bytes, so format GUESSING can never
+            // select it: a declared FIF_TGA routes through the
+            // explicit we-formats decode with the declared format
+            // (which also charges its embedded retained-input bound
+            // internally) instead of `decode_container_image`.
+            let rgba = decode_tex_mipmap_to_rgba8(tex.header.format, tex.free_image_format, mip)
+                .map_err(|e| e.to_string())?;
+            Ok((rgba, mip.width.max(1) as u32, mip.height.max(1) as u32))
+        } else if tex.free_image_format != FIF_UNKNOWN {
             let img = decode_container_image(&mip.raw_bytes)?;
             let (w, h) = img.dimensions();
             Ok((img.into_raw(), w, h))

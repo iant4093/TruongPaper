@@ -283,11 +283,15 @@ fn sweep_stale_preview_temps(dir: &Path) {
         if !meta.modified().is_ok_and(|mtime| mtime < session_start) {
             continue;
         }
-        // Confinement re-verified immediately before deleting: if the
-        // pinned dir no longer sits under the pinned photos root
-        // (component swap since the sweep start), abort the whole sweep
-        // instead of deleting anything further.
-        if !pinned.starts_with(&pinned_photos_root) {
+        // Confinement re-verified immediately before deleting, with a
+        // FRESH canonicalization of the pinned dir (not the loop-stable
+        // lexical `pinned` value, whose `starts_with` check could never
+        // fail): if the dir no longer canonicalizes to itself under the
+        // pinned photos root (component swap since the sweep start),
+        // abort the whole sweep instead of deleting anything further.
+        let still_confined = std::fs::canonicalize(&pinned)
+            .is_ok_and(|canon| canon == pinned && canon.starts_with(&pinned_photos_root));
+        if !still_confined {
             deletion_failures += 1;
             break;
         }
@@ -737,24 +741,6 @@ fn verify_final_path(file: &std::fs::File, expected: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// The final (verbatim) path of an opened Windows handle
-/// (`GetFinalPathNameByHandleW`, declared directly). The returned form is
-/// verbatim (`\\?\…` / `\\?\UNC\…`) so it compares equal to
-/// `std::fs::canonicalize` results, which are verbatim on Windows.
-#[cfg(windows)]
-fn final_path_of_handle(file: &std::fs::File) -> io::Result<PathBuf> {
-    let wide = final_path_wide_of_handle(file)?;
-    let final_path = String::from_utf16_lossy(&wide).replace('/', "\\");
-    let verbatim = if final_path.starts_with(r"\\?\") {
-        final_path
-    } else if let Some(rest) = final_path.strip_prefix(r"\\") {
-        format!(r"\\?\UNC\{rest}")
-    } else {
-        format!(r"\\?\{final_path}")
-    };
-    Ok(PathBuf::from(verbatim))
-}
-
 /// Raw wide units of a handle's final path (no lossy conversion), for exact
 /// comparison in `verify_final_path`.
 #[cfg(windows)]
@@ -813,14 +799,18 @@ fn capture_expected_parent(parent: &Path, root: &Path) -> io::Result<PathBuf> {
             ));
         }
         let handle = open_windows_no_follow(&canon)?;
-        let captured = final_path_of_handle(&handle)?;
-        if captured != canon || !captured.starts_with(root) {
-            return Err(io::Error::new(
+        // Exact wide-unit comparison (see `verify_final_path`): a
+        // lossy `String`/`PathBuf` compare of the handle's final path
+        // could equate distinct paths (lone surrogates collapse to
+        // U+FFFD) and bless a swapped parent. `canon` already passed
+        // the `starts_with(root)` confinement check above.
+        verify_final_path(&handle, &canon).map_err(|_| {
+            io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "preview parent changed while being pinned",
-            ));
-        }
-        Ok(captured)
+            )
+        })?;
+        Ok(canon)
     }
     #[cfg(not(windows))]
     {

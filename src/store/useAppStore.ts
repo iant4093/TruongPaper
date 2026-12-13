@@ -557,14 +557,17 @@ function canonicalizeSettingsPatchValue(key: string, value: unknown): unknown {
       return typeof value === 'number' && value > 0 ? Math.min(50, value) : value;
     case 'transitionDurationSeconds': {
       // Stored as Rust f32 clamped to 0.3..=3.0 (default 1.2 when non-finite).
-      // Backend conversion is a Rust f64->f32 cast: magnitudes past f32::MAX
-      // saturate to a non-finite f32 (NOT `Math.fround`'s finite-max), so
-      // they take the same 1.2 default as a non-finite input — never the
-      // 3.0 clamp a finite-max rounding would predict.
+      // Backend conversion is a Rust f64->f32 cast (round-to-nearest-even):
+      // only magnitudes at/past the RTN boundary (f32::MAX + 2^103, where
+      // `Math.fround` itself yields ±Infinity) become a non-finite f32 and
+      // take the 1.2 default. Every finite fround result — including
+      // f32::MAX itself, and |value| slightly past f32::MAX that still
+      // rounds to it — clamps to 0.3..3.0; the boundary test is on the
+      // rounded value, so negative magnitudes past the boundary default
+      // exactly like positive ones (sign preserved in the fround check).
       if (typeof value !== 'number') return Math.fround(1.2);
       const rounded = Math.fround(value);
-      return Number.isFinite(value) && Number.isFinite(rounded)
-        && Math.abs(value) <= 3.4028234663852886e38
+      return Number.isFinite(rounded)
         ? Math.min(3, Math.max(Math.fround(0.3), rounded)) : Math.fround(1.2);
     }
     case 'nextHotkey':
@@ -3593,16 +3596,69 @@ export const useAppStore = create<AppState>((set, get) => {
         clearAlbumMutationStart(urlOrSlug, startedSeq, stampsBeforeStart);
         throw error;
       }
-      noteAlbumMutation(album.albumSlug);
-      noteAlbumCommitted(urlOrSlug);
-      if (album.albumSlug !== urlOrSlug) noteAlbumCommitted(album.albumSlug);
-      setSavedAlbums(upsertSavedAlbum(get().savedAlbums, album));
-      // Refresh status like `toggleAlbum`: the backend refill emit cannot be
-      // relied on here (it is refused+swallowed during the updater install
-      // window), so the add's status change would otherwise never land
-      // locally. Best-effort: the mutation already succeeded.
-      await refreshPhotoStatusBestEffort();
-      return album;
+      // Guard the resolved album: the backend has ALREADY committed by the
+      // time this resolves, so a malformed payload (null/non-object, a
+      // missing/non-string `albumSlug`, or a throwing getter) must never
+      // throw post-commit from the stamp/upsert reads below. Read the slug
+      // ONCE into a local; when it is not a usable string, fall back to the
+      // requested slug for the stamps and for `upsertSavedAlbum`, clear the
+      // START stamp finally-style, and return the synthesized usable album.
+      let resolvedSlug: string | null = null;
+      try {
+        if (album && typeof album === 'object' && !Array.isArray(album)) {
+          const slugValue: unknown = (album as { albumSlug?: unknown }).albumSlug;
+          if (typeof slugValue === 'string' && slugValue) resolvedSlug = slugValue;
+        }
+      } catch { resolvedSlug = null; }
+      const usableAlbum: SavedAlbum = resolvedSlug !== null ? album : (() => {
+        const canonical = parseCanonicalAlbumSlug(urlOrSlug);
+        const fallback: SavedAlbum = {
+          albumSlug: urlOrSlug,
+          displayName: displayName || (canonical ? canonical.replace(/-/g, ' ') : urlOrSlug),
+          albumUrl: `https://iantruongphotography.com/album/${canonical ?? urlOrSlug}`,
+          isEnabled: true,
+          coverThumbnailUrl: null,
+          imageCount: null,
+          addedAt: Date.now(),
+        };
+        try {
+          if (!album || typeof album !== 'object' || Array.isArray(album)) return fallback;
+          const base = { ...(album as unknown as Record<string, unknown>) };
+          return {
+            ...fallback,
+            ...(typeof base.displayName === 'string' && base.displayName ? { displayName: base.displayName } : {}),
+            ...(typeof base.albumUrl === 'string' && base.albumUrl ? { albumUrl: base.albumUrl } : {}),
+            ...(typeof base.isEnabled === 'boolean' ? { isEnabled: base.isEnabled } : {}),
+            ...(typeof base.coverThumbnailUrl === 'string' || base.coverThumbnailUrl === null
+              ? { coverThumbnailUrl: base.coverThumbnailUrl as string | null } : {}),
+            ...(typeof base.imageCount === 'number' || base.imageCount === null
+              ? { imageCount: base.imageCount as number | null } : {}),
+            ...(typeof base.addedAt === 'number' ? { addedAt: base.addedAt } : {}),
+          };
+        } catch { return fallback; }
+      })();
+      try {
+        if (resolvedSlug !== null) {
+          noteAlbumMutation(resolvedSlug);
+          noteAlbumCommitted(urlOrSlug);
+          if (resolvedSlug !== urlOrSlug) noteAlbumCommitted(resolvedSlug);
+        } else {
+          noteAlbumMutation(urlOrSlug);
+          noteAlbumCommitted(urlOrSlug);
+        }
+        setSavedAlbums(upsertSavedAlbum(get().savedAlbums, usableAlbum));
+        // Refresh status like `toggleAlbum`: the backend refill emit cannot be
+        // relied on here (it is refused+swallowed during the updater install
+        // window), so the add's status change would otherwise never land
+        // locally. Best-effort: the mutation already succeeded.
+        await refreshPhotoStatusBestEffort();
+        return usableAlbum;
+      } finally {
+        // Malformed post-commit payload: clear the START stamp (finally-
+        // style, on both the return and any late throw) so the in-flight
+        // start stamp can never strand the migration for this slug.
+        if (resolvedSlug === null) clearAlbumMutationStart(urlOrSlug, startedSeq, stampsBeforeStart);
+      }
     },
 
     toggleAlbum: async (albumSlug, enabled) => {
@@ -3975,7 +4031,14 @@ export const useAppStore = create<AppState>((set, get) => {
         const presentAtStart = new Set(get().wallpapers.map((w) => w.wallpaperId));
         const deleteGenerationsAtCapture = deleteGenerationsAtStart();
         const deleteInFlightAtStart = deleteInFlightIdsAtStart();
-        const listed = await invoke<WallpaperItem[]>('library_list_wallpapers').catch(() => null);
+        const listedResolved = await invoke<WallpaperItem[]>('library_list_wallpapers').catch(() => null);
+        // Guard the resolved value like the migration reload (mirror): a
+        // non-array resolution (or a hostile value `Array.isArray` itself
+        // rejects on) reads exactly like the null re-list-failure path
+        // below — the original delete error and its scrub logic survive
+        // instead of a `.some` TypeError escaping the recovery.
+        let listed: WallpaperItem[] | null = null;
+        try { listed = Array.isArray(listedResolved) ? listedResolved : null; } catch { listed = null; }
         // Backend `library_delete_wallpaper` ordering: pre-row aborts (row not in
         // the library, tombstone/owner-token writes, the row delete itself failing
         // with tombstone rollback) leave EVERYTHING intact — no playlist/monitor

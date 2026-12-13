@@ -120,14 +120,17 @@ export class TrayErrorBoundary extends React.Component<{ children: React.ReactNo
  *  separate `hasError` boolean) and renders null: the tray itself stays up,
  *  only the banner disappears.
  *
- *  Reset (a transient throw must not latch the banner off forever): when
- *  the reset signal changes identity — a NEW toasts array (a toast arrived
- *  or left, i.e. the banner's content moved to a new toast id), a caller
- *  `resetKey` rotation (popover reopen/focus), or a `toasts` prop change —
- *  `componentDidUpdate` clears the latch so the banner remounts and retries
- *  against the new content. The latch clears ONLY on such a change, never
- *  merely because the parent re-rendered, so a persistently throwing
- *  banner cannot retry-loop. */
+ *  Reset (a transient throw must not latch the banner off forever): ALL
+ *  reset signals — a NEW toasts array (a toast arrived or left), a caller
+ *  `resetKey` rotation (popover reopen/focus), a `toasts` prop change, a
+ *  feedback-store change, and a popover show — funnel through the single
+ *  record-checked `resetLatchOnce` below. It resets only on a signal that
+ *  differs from the catch-time record (or a genuine show, which is itself
+ *  a post-catch event), and only once per catch: a signal that lands IN
+ *  the throwing commit equals the record and is suppressed, so a
+ *  persistently throwing banner cannot retry-loop, and duplicate signals
+ *  for one catch (props + subscription + show firing together) collapse
+ *  into one reset. */
 export class StatusBannerErrorBoundary extends React.Component<
   { children: React.ReactNode; resetKey?: unknown; toasts?: unknown },
   { hasError: boolean }
@@ -138,21 +141,88 @@ export class StatusBannerErrorBoundary extends React.Component<
     return { hasError: true };
   }
 
+  // Catch-time record (mirrors the shell boundary): the error identity
+  // plus the `resetKey`/`toasts` prop identities AS OF the throwing
+  // commit. `resetLatchOnce` compares against THIS record, never
+  // `prevProps` — a same-commit prop change appears as a prevProps
+  // difference in the post-catch update (and can be read there BEFORE
+  // this record is written), so a prevProps reset would immediately
+  // re-render the throwing children.
+  lastCatchError: unknown = undefined;
+  private lastCatchResetKey: unknown = undefined;
+  private lastCatchToasts: unknown = undefined;
+  private hasCatchRecord = false;
+  /** True between a funnelled reset and the rerender it produces: every
+   *  further signal for the SAME catch is a duplicate and is dropped. */
+  private latchResetPending = false;
+
+  private clearCatchRecord(): void {
+    this.hasCatchRecord = false;
+    this.lastCatchError = undefined;
+    this.lastCatchResetKey = undefined;
+    this.lastCatchToasts = undefined;
+  }
+
+  /** The single reset funnel for every signal path. `force` is reserved
+   *  for a genuine post-catch show (focus/visible): that event IS the
+   *  change, so it needs no identity diff — but it still resets only
+   *  once per catch (the pending guard). Prop signals are record-checked
+   *  (a same-commit change equals the record and is suppressed); a store
+   *  signal is checked against the record's toasts when a record exists,
+   *  and passes without one (the caller already verified the store
+   *  identity actually changed). */
+  private resetLatchOnce = (force: boolean, nextResetKey?: unknown, nextToasts?: unknown, isStoreSignal = false): void => {
+    try {
+      if (!this.state.hasError) {
+        this.latchResetPending = false;
+        return;
+      }
+      if (this.latchResetPending) return;
+      if (!force) {
+        if (isStoreSignal) {
+          if (this.hasCatchRecord
+            && nextResetKey === this.lastCatchResetKey
+            && nextToasts === this.lastCatchToasts) return;
+        } else {
+          if (!this.hasCatchRecord) return;
+          if (nextResetKey === this.lastCatchResetKey && nextToasts === this.lastCatchToasts) return;
+        }
+      }
+      this.latchResetPending = true;
+      this.clearCatchRecord();
+      this.setState({ hasError: false });
+    } catch { /* a hostile state/props read never escapes a signal path */ }
+  };
+
   componentDidCatch(error: unknown): void {
+    this.lastCatchError = error;
+    try { this.lastCatchResetKey = this.props.resetKey; } catch { this.lastCatchResetKey = undefined; }
+    try { this.lastCatchToasts = this.props.toasts; } catch { this.lastCatchToasts = undefined; }
+    this.hasCatchRecord = true;
+    this.latchResetPending = false;
     safeConsoleError('TruongPaper tray status banner failed', error);
   }
 
-  componentDidUpdate(prevProps: { resetKey?: unknown; toasts?: unknown }): void {
-    if (!this.state.hasError) return;
-    if (prevProps.resetKey !== this.props.resetKey || prevProps.toasts !== this.props.toasts) {
-      this.setState({ hasError: false });
-    }
+  componentDidUpdate(): void {
+    try {
+      if (!this.state.hasError) {
+        this.latchResetPending = false;
+        return;
+      }
+    } catch { return; }
+    let currentResetKey: unknown;
+    let currentToasts: unknown;
+    try { currentResetKey = this.props.resetKey; } catch { currentResetKey = undefined; }
+    try { currentToasts = this.props.toasts; } catch { currentToasts = undefined; }
+    this.resetLatchOnce(false, currentResetKey, currentToasts);
   }
 
   // Direct-usage reset path (the boot wiring passes `toasts`/`resetKey`
   // explicitly): also watch the feedback store itself, so a boundary
   // mounted around `<StatusBanner/>` without those props still clears its
   // latch when the toasts list identity changes (a new toast id arrived).
+  // The store's next toasts ride as the funnel's `toasts` signal, so the
+  // record check suppresses the very change that threw.
   private unsubscribeToasts: (() => void) | null = null;
 
   // Show-signal reset: when this boundary is the OUTERMOST catcher (its
@@ -163,9 +233,7 @@ export class StatusBannerErrorBoundary extends React.Component<
     try {
       if (document.hidden) return;
     } catch { /* visibility unreadable: treat the signal as a show */ }
-    try {
-      if (this.state.hasError) this.setState({ hasError: false });
-    } catch { /* a hostile state read never escapes the listener */ }
+    this.resetLatchOnce(true);
   };
 
   componentDidMount(): void {
@@ -175,10 +243,13 @@ export class StatusBannerErrorBoundary extends React.Component<
           if (!this.state.hasError) return;
           const next: unknown = state?.toasts;
           const prev: unknown = prevState?.toasts;
-          if (next !== prev) this.setState({ hasError: false });
+          if (next === prev) return;
+          let currentResetKey: unknown;
+          try { currentResetKey = this.props.resetKey; } catch { currentResetKey = undefined; }
+          this.resetLatchOnce(false, currentResetKey, next, true);
         } catch { /* a hostile store shape never escapes the subscription */ }
       });
-    } catch { /* subscription unavailable: the prop-driven reset still applies */ }
+    } catch { /* subscription unavailable: the prop/show resets still apply */ }
     try { document.addEventListener('visibilitychange', this.onShowSignal); } catch { /* no document events */ }
     try { window.addEventListener('focus', this.onShowSignal); } catch { /* no window events */ }
   }
@@ -251,7 +322,14 @@ export const TrayStatusBanner: React.FC = () => (
 
 async function boot() {
   // The browser-preview mock is dev-only; production builds do not carry it.
-  if (import.meta.env.DEV) (await import('../dev/mockTauri')).installBrowserPreviewMocksIfNeeded('tray-popover');
+  // Guarded: a preview-import/install rejection (or sync throw) must never
+  // abort boot when the real Tauri IPC is present — the tray below mounts
+  // against it either way.
+  if (import.meta.env.DEV) {
+    try {
+      (await import('../dev/mockTauri')).installBrowserPreviewMocksIfNeeded('tray-popover');
+    } catch { /* preview unavailable: boot continues on the real IPC */ }
+  }
   const root = document.getElementById('tray-root');
   if (!root) throw new Error('The tray root element is missing.');
   ReactDOM.createRoot(root).render(

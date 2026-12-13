@@ -711,6 +711,16 @@ fn tombstone_dir_best_effort(db: &std::sync::Arc<Mutex<rusqlite::Connection>>, d
     for attempt in 0..3 {
         let result = {
             let conn = db.lock();
+            // Clearing the live-row marker in the same critical section
+            // is load-bearing: a marker covering `dir` asserts "the
+            // folder here is the live row's own copy", which makes the
+            // startup sweep treat it as never-pending an aside restore
+            // — licensing a refused copy at `dest` (clearing its
+            // tombstone, discarding the previous-copy aside as
+            // superseded) instead of keeping the tombstone so the
+            // restore can retry. Tombstoning means the copy here is
+            // refused/stranded, so no live-row license may survive it.
+            clear_live_row_overrides_canonical(&conn, &dir.to_string_lossy());
             db::add_pending_delete_dir(&conn, &dir.to_string_lossy()).map_err(|e| e.to_string())
         };
         match result {
@@ -4567,6 +4577,22 @@ mod tests {
         // A fresh marker makes the aside fresh even though the folder itself
         // is old (its own mtime is the contents' last-change time).
         write_import_backup_marker(&aside);
+        // Backdate the *folder* mtime (after the marker write, so the
+        // marker is the only fresh timestamp): creation must still read
+        // fresh from the marker, never from the folder's own mtime —
+        // without the backdate this assertion passes for the wrong
+        // reason on a just-created folder.
+        #[cfg(unix)]
+        {
+            let old = SystemTime::now() - Duration::from_secs(7200);
+            let dir_file = std::fs::File::open(&aside).unwrap();
+            dir_file.set_modified(old).unwrap();
+            let folder_mtime = std::fs::metadata(&aside).unwrap().modified().unwrap();
+            assert!(
+                SystemTime::now().duration_since(folder_mtime).unwrap() > Duration::from_secs(3600),
+                "folder mtime backdated"
+            );
+        }
         let created = import_backup_created_at(&aside).expect("marker written");
         assert!(SystemTime::now().duration_since(created).unwrap() < Duration::from_secs(60));
         assert_eq!(

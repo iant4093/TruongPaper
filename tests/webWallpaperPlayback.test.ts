@@ -4,7 +4,7 @@ import { expect, it, vi } from 'vitest';
 
 const preload = readFileSync(new URL('../src-tauri/src/web-wallpaper-playback.js', import.meta.url), 'utf8');
 
-function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boolean; withEvent?: boolean; injectedToken?: string; withPreExistingShadow?: boolean; withPreExistingClosedShadow?: boolean; withWebkitAudioContext?: boolean; audioContextState?: string; withPreExistingIframe?: boolean; nullDocumentElement?: boolean; withIdleCallback?: boolean; audioContextStateAccessor?: 'readable' | 'throwing' } = {}) {
+function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boolean; withEvent?: boolean; injectedToken?: string; withPreExistingShadow?: boolean; withPreExistingClosedShadow?: boolean; withWebkitAudioContext?: boolean; audioContextState?: string; withPreExistingIframe?: boolean; nullDocumentElement?: boolean; withIdleCallback?: boolean; audioContextStateAccessor?: 'readable' | 'throwing'; observerCtorThrows?: number; observerObserveThrows?: number; throwingDocumentElementGetter?: boolean; volumeNonConfigurable?: boolean; volumeDescriptorThrows?: boolean } = {}) {
   const pending = new Map<number, (time: number) => void>();
   let next = 0;
   // Fake NamedNodeMap (round-25): the preload wraps a tracked element's OWN
@@ -509,6 +509,14 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
       this.paused = false;
       return Promise.resolve();
     }
+  }
+  // Round-43 #93: volume-descriptor rigs — a non-configurable prototype
+  // volume accessor (trap install must skip; syncMedia still drives the
+  // captured native accessors). The throwing-descriptor rig is built at
+  // the sandbox boundary below (Proxy prototype).
+  if (opts.volumeNonConfigurable) {
+    const desc = Object.getOwnPropertyDescriptor(Media.prototype, 'volume')!;
+    Object.defineProperty(Media.prototype, 'volume', { ...desc, configurable: false });
   }
   class AudioNode {
     static nativeConnect = vi.fn();
@@ -1163,8 +1171,17 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
   // Captured MutationObserver instances: the preload constructs one to scan
   // for pre-existing shadow roots; tests fire its callback explicitly.
   const mutationObservers: Array<{ cb: (records: unknown) => void; observe: ReturnType<typeof vi.fn>; disconnect: ReturnType<typeof vi.fn>; takeRecords: ReturnType<typeof vi.fn>; unobserve: ReturnType<typeof vi.fn>; queuedRecords: unknown[] }> = [];
+  // Round-43 #93: mutable observer-fault switches for the install-latch
+  // legs — the preload's guarded ctor/observe must fail the attempt
+  // retryably (latch stays clear), never unwind the IIFE.
+  const observerFaults = { ctorThrowsRemaining: opts.observerCtorThrows ?? 0, observeThrowsRemaining: opts.observerObserveThrows ?? 0 };
   class FakeMutationObserver {
-    observe = vi.fn();
+    observe = vi.fn(() => {
+      if (observerFaults.observeThrowsRemaining > 0) {
+        observerFaults.observeThrowsRemaining -= 1;
+        throw new Error('observer observe exploded (round-43)');
+      }
+    });
     disconnect = vi.fn();
     unobserve = vi.fn();
     // Records queued for the next takeRecords() drain (the preload drains
@@ -1172,7 +1189,13 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
     // record here, then triggers a prune and watches the scan wire its nodes.
     queuedRecords: unknown[] = [];
     takeRecords = vi.fn(() => this.queuedRecords.splice(0));
-    constructor(cb: (records: unknown) => void) { mutationObservers.push({ cb, observe: this.observe, disconnect: this.disconnect, takeRecords: this.takeRecords, unobserve: this.unobserve, queuedRecords: this.queuedRecords }); }
+    constructor(cb: (records: unknown) => void) {
+      if (observerFaults.ctorThrowsRemaining > 0) {
+        observerFaults.ctorThrowsRemaining -= 1;
+        throw new Error('MutationObserver constructor exploded (round-43)');
+      }
+      mutationObservers.push({ cb, observe: this.observe, disconnect: this.disconnect, takeRecords: this.takeRecords, unobserve: this.unobserve, queuedRecords: this.queuedRecords });
+    }
   }
   class FakeAudioContext {
     // Every constructor argument, verbatim (object identity preserved), so a
@@ -1432,6 +1455,22 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
     // defer (MutationObserver on document + DOMContentLoaded backstop).
     (document as { documentElement: unknown }).documentElement = null;
   }
+  // Round-43 #93: throwing documentElement getter rig — the install's
+  // root read must fail the attempt retryably (latch clear, deferred
+  // retry), and healing the getter lets the retry install. The fault
+  // switch is mutable so a leg can heal mid-test.
+  const documentElementFault = { throws: opts.throwingDocumentElementGetter ?? false, value: (document as { documentElement: unknown }).documentElement };
+  if (opts.throwingDocumentElementGetter) {
+    Object.defineProperty(document, 'documentElement', {
+      configurable: true,
+      enumerable: true,
+      get() {
+        if (documentElementFault.throws) throw new Error('documentElement getter exploded (round-43)');
+        return documentElementFault.value;
+      },
+      set(v: unknown) { documentElementFault.value = v; },
+    });
+  }
   const wall = { t: 1_700_000_000_000, fault: '' };
   const date = { now: () => { if (wall.fault === 'throw') throw new Error('date clock exploded'); return wall.t; } };
   // Optional real-constructor sandbox members, fresh per page() call so the
@@ -1510,7 +1549,26 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
   if (opts.injectedToken !== undefined) {
     (win as unknown as Record<string, unknown>).__truongpaper_injected_host_token = opts.injectedToken;
   }
-  runInNewContext(preload, { window: opts.rawWindow ? win : sandboxWindow, document, HTMLMediaElement: Media, AudioNode, Element: FakeElement, AudioContext: AudioContextCtor, Animation: FakeAnimation, SVGSVGElement: FakeSVGSVGElement, Attr: FakeAttr, HTMLSourceElement: FakeSourceElement, performance: clock, Date: FakeDateClass ?? date, Event: FakeEventClass, MutationObserver: FakeMutationObserver });
+  // Round-43 #93: throwing volume-descriptor rig — the sandbox
+  // HTMLMediaElement's prototype is a Proxy whose
+  // getOwnPropertyDescriptor trap throws ONLY for 'volume' (every other
+  // property forwards, so the preload's other prototype wraps still
+  // install on the real Media.prototype). The preload's guarded
+  // descriptor read must degrade to "no trap, no sync" instead of
+  // unwinding the IIFE.
+  let sandboxMediaElement: typeof Media = Media;
+  if (opts.volumeDescriptorThrows) {
+    const throwingProto = new Proxy(Media.prototype, {
+      getOwnPropertyDescriptor(target, prop) {
+        if (prop === 'volume') throw new Error('volume descriptor exploded (round-43)');
+        return Reflect.getOwnPropertyDescriptor(target, prop);
+      },
+    });
+    const FakeMediaCtor = function (this: unknown) { return Reflect.construct(Media, [], Media); } as unknown as typeof Media;
+    FakeMediaCtor.prototype = throwingProto;
+    sandboxMediaElement = FakeMediaCtor;
+  }
+  runInNewContext(preload, { window: opts.rawWindow ? win : sandboxWindow, document, HTMLMediaElement: sandboxMediaElement, AudioNode, Element: FakeElement, AudioContext: AudioContextCtor, Animation: FakeAnimation, SVGSVGElement: FakeSVGSVGElement, Attr: FakeAttr, HTMLSourceElement: FakeSourceElement, performance: clock, Date: FakeDateClass ?? date, Event: FakeEventClass, MutationObserver: FakeMutationObserver });
   // Host controls are token-gated (the wallpaper's own scripts must not be able to
   // unpause/unmute themselves): authenticate like the Rust bridge does, then wrap the
   // controls so existing call sites keep their pre-token signatures. The raw
@@ -1538,7 +1596,7 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
     // callback BEFORE pause cancels its handle, then deliver it stale.
     pendingFrames: pending,
     FakeElement, FakeAudioContext, FakeWebkitAudioContext, FakeAnimation, FakeDateClass, FakeEventClass,
-    FakeShadowRoot, FakeMutationObserver, mutationObservers, preHost, preShadow, preIframe,
+    FakeShadowRoot, FakeMutationObserver, mutationObservers, observerFaults, documentElementFault, preHost, preShadow, preIframe,
     FakeAttr, FakeSourceElement, documentIframes, makeIframe, document, documentSvgs, makeSvg, FakeSvg, FakeSVGSVGElement,
     latestTimer() {
       return [...timerHandles.entries()].at(-1) as [number, { cb: unknown; delay?: number; args: unknown[] }] | undefined;
@@ -9466,5 +9524,375 @@ it('round-42 #93: shadow root where EVERY addEventListener throws — attachShad
     expect(attempts).toBe(3);
   } finally {
     proto.addEventListener = origAdd;
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Round-43 slice 93: volume descriptor faults, observer install latch,
+// rAF immediate-throw / cancel-throw / thaw-throw, shadow prune
+// removeEventListener throw, and clock VALUE recovery asserts.
+
+it('round-43 #93: volume configurable:false — trap install skipped (native writes unscaled), syncMedia still drives the captured native accessors', async () => {
+  const p = page(true, { volumeNonConfigurable: true });
+  const { win, playing } = p;
+  await playing.play();
+  win.__truongpaper_set_volume(0.25);
+  // syncMedia uses the descriptor captured at load (project level 1):
+  expect(playing.outputLevel()).toBeCloseTo(0.25);
+  // A page write lands NATIVELY (no trap records a project level):
+  playing.volume = 0.6;
+  expect(playing.outputLevel()).toBe(0.6);
+  // Next host sync scales the ORIGINAL project level (1), proving the
+  // trap never recorded 0.6 (a trapped write would read 0.6*0.5=0.3).
+  win.__truongpaper_set_volume(0.5);
+  expect(playing.outputLevel()).toBeCloseTo(0.5);
+  // The preload itself survived: pause sweep + thaw replay still work.
+  win.__truongpaper_set_paused(true);
+  expect(playing.paused).toBe(true);
+  win.__truongpaper_set_paused(false);
+  expect(playing.paused).toBe(false);
+});
+
+it('round-43 #93: volume descriptor THROWS (getOwnPropertyDescriptor proxy trap) — preload degrades to no-trap/no-sync instead of unwinding', async () => {
+  const p = page(true, { volumeDescriptorThrows: true });
+  const { win, playing } = p;
+  await playing.play();
+  // syncMedia is a no-op (volume descriptor read threw → null): the
+  // host level never reaches the element.
+  win.__truongpaper_set_volume(0.25);
+  expect(playing.outputLevel()).toBe(1);
+  // Page writes are native; the rest of the preload (wraps installed
+  // after the volume block, via the forwarding proxy) still works.
+  playing.volume = 0.6;
+  expect(playing.outputLevel()).toBe(0.6);
+  win.__truongpaper_set_paused(true);
+  expect(playing.paused).toBe(true);
+  win.__truongpaper_set_paused(false);
+  expect(playing.paused).toBe(false);
+});
+
+it('round-43 #93: MutationObserver CONSTRUCTOR throws once at install — latch stays clear, deferred retry installs, retry observer disconnects, later retries stay latched', () => {
+  const p = page(true, { observerCtorThrows: 1 });
+  const { win } = p;
+  // Attempt 1's ctor refused before recording; only the deferred
+  // retry observer (on document) exists.
+  expect(p.mutationObservers).toHaveLength(1);
+  const retry = p.mutationObservers[0];
+  expect(retry.observe).toHaveBeenCalledTimes(1);
+  // Fire the retry: install succeeds now (ctor healthy), the retry
+  // observer disconnects, and the latch engages.
+  retry.cb([]);
+  expect(p.mutationObservers).toHaveLength(2);
+  expect(retry.disconnect).toHaveBeenCalledTimes(1);
+  expect(p.mutationObservers[1].observe).toHaveBeenCalledTimes(1);
+  retry.cb([]);
+  expect(p.mutationObservers).toHaveLength(2); // latched: no re-construction
+  // The installed observer is live: an insertion scan wires a shadow
+  // root and rate sync reaches its animation.
+  const host = new p.FakeElement();
+  const shadow = host.attachShadow({ mode: 'open' });
+  const anim = {
+    id: 'latch-ctor-anim', playState: 'running', playbackRate: 1,
+    pause() { this.playState = 'paused'; }, play() { this.playState = 'running'; },
+  };
+  shadow.animations.push(anim);
+  p.mutationObservers[1].cb([{ addedNodes: [host] }]);
+  win.__truongpaper_apply_web_adjustments({ playbackSpeed: 2 });
+  expect(anim.playbackRate).toBe(2);
+});
+
+it('round-43 #93: observer OBSERVE throws once at install — attempt fails retryably (observer disconnected), latch clear until the deferred retry succeeds', () => {
+  const p = page(true, { observerObserveThrows: 1 });
+  expect(p.mutationObservers).toHaveLength(2); // failed attempt + retry observer
+  const [failed, retry] = p.mutationObservers;
+  expect(failed.observe).toHaveBeenCalledTimes(1);
+  expect(failed.disconnect).toHaveBeenCalledTimes(1); // catch disconnects the refused observer
+  retry.cb([]);
+  expect(p.mutationObservers).toHaveLength(3); // main observer constructed + latched
+  expect(retry.disconnect).toHaveBeenCalledTimes(1);
+  retry.cb([]);
+  expect(p.mutationObservers).toHaveLength(3); // latched
+});
+
+it('round-43 #93: documentElement getter THROWS at install — attempt fails before construction, latch clear; healing lets the deferred retry install exactly once', () => {
+  const p = page(true, { throwingDocumentElementGetter: true });
+  const { win } = p;
+  // Only the deferred retry observer exists (the install read threw
+  // before any main-observer construction).
+  expect(p.mutationObservers).toHaveLength(1);
+  const retry = p.mutationObservers[0];
+  expect(retry.observe).toHaveBeenCalledTimes(1);
+  p.documentElementFault.throws = false;
+  retry.cb([]);
+  expect(p.mutationObservers).toHaveLength(2);
+  expect(retry.disconnect).toHaveBeenCalledTimes(1);
+  retry.cb([]);
+  expect(p.mutationObservers).toHaveLength(2); // latched
+  // Live install: insertion scan + rate sync reach a shadow animation.
+  const host = new p.FakeElement();
+  const shadow = host.attachShadow({ mode: 'open' });
+  const anim = {
+    id: 'latch-docel-anim', playState: 'running', playbackRate: 1,
+    pause() { this.playState = 'paused'; }, play() { this.playState = 'running'; },
+  };
+  shadow.animations.push(anim);
+  p.mutationObservers[1].cb([{ addedNodes: [host] }]);
+  win.__truongpaper_apply_web_adjustments({ playbackSpeed: 2 });
+  expect(anim.playbackRate).toBe(2);
+});
+
+it('round-43 #93: rAF real-callback IMMEDIATE throw — native request throws for a real function: registration rolls back, throw reaches the page, thaw does not resurrect it, retry works', () => {
+  const p = page();
+  const { win } = p;
+  const cb = vi.fn();
+  p.nativeRequest.mockImplementationOnce(() => { throw new Error('native rAF unavailable (round-43)'); });
+  expect(() => win.requestAnimationFrame(cb)).toThrow(/native rAF unavailable \(round-43\)/);
+  expect(p.pendingFrames.size).toBe(0);
+  // Rolled back: a pause/thaw cycle must not deliver the dead entry.
+  win.__truongpaper_set_paused(true);
+  win.__truongpaper_set_paused(false);
+  p.frame(100);
+  expect(cb).not.toHaveBeenCalled();
+  // A fresh request after the throw works normally.
+  const id = win.requestAnimationFrame(cb);
+  expect(typeof id).toBe('number');
+  p.frame(200);
+  expect(cb).toHaveBeenCalledExactlyOnceWith(200);
+});
+
+it('round-43 #93: frame-cancel throws — PAGE cancel site: native cancel throws, page call does not, entry still deleted (stale delivery inert)', async () => {
+  const p = page();
+  const { win, playing } = p;
+  await playing.play();
+  const cb = vi.fn();
+  const id = win.requestAnimationFrame(cb);
+  const [handle, nativeCb] = [...p.pendingFrames.entries()][0];
+  p.nativeCancel.mockImplementationOnce(() => { throw new Error('native cancel exploded (round-43)'); });
+  expect(() => win.cancelAnimationFrame(id)).not.toThrow();
+  expect(p.nativeCancel).toHaveBeenCalledWith(handle);
+  // The refused native cancel left the native callback pending, but
+  // the preload entry is deleted: stale delivery must not fire it.
+  nativeCb(100);
+  expect(cb).not.toHaveBeenCalled();
+  win.__truongpaper_set_paused(true);
+  win.__truongpaper_set_paused(false);
+  p.frame(200);
+  expect(cb).not.toHaveBeenCalled();
+});
+
+it('round-43 #93: frame-cancel throws — PAUSE SWEEP site: first entry\'s cancel throws, remaining cancels + media pause still land, thaw redelivers both', async () => {
+  const p = page();
+  const { win, playing } = p;
+  await playing.play();
+  const cb1 = vi.fn();
+  const cb2 = vi.fn();
+  win.requestAnimationFrame(cb1);
+  win.requestAnimationFrame(cb2);
+  p.nativeCancel.mockImplementationOnce(() => { throw new Error('pause-sweep cancel exploded (round-43)'); });
+  expect(() => win.__truongpaper_set_paused(true)).not.toThrow();
+  expect(p.nativeCancel).toHaveBeenCalledTimes(2); // second entry still cancelled
+  expect(playing.paused).toBe(true); // sweep continued past the throw
+  expect(p.animation.playState).toBe('paused');
+  win.__truongpaper_set_paused(false);
+  p.frame(200);
+  expect(cb1).toHaveBeenCalledExactlyOnceWith(200);
+  expect(cb2).toHaveBeenCalledExactlyOnceWith(200);
+});
+
+it('round-43 #93: thaw rAF throw — first frame\'s reschedule throws at thaw: replay continues, entry retained for the next thaw', async () => {
+  const p = page();
+  const { win, playing } = p;
+  await playing.play();
+  const cb1 = vi.fn();
+  const cb2 = vi.fn();
+  win.requestAnimationFrame(cb1);
+  win.requestAnimationFrame(cb2);
+  win.__truongpaper_set_paused(true);
+  p.nativeRequest.mockImplementationOnce(() => { throw new Error('thaw rAF unavailable (round-43)'); });
+  expect(() => win.__truongpaper_set_paused(false)).not.toThrow();
+  expect(playing.paused).toBe(false); // media replay not aborted by the frame throw
+  expect(p.animation.playState).toBe('running');
+  p.frame(200);
+  expect(cb1).not.toHaveBeenCalled(); // its reschedule threw
+  expect(cb2).toHaveBeenCalledExactlyOnceWith(200);
+  // Retained entry: the next pause/thaw cycle (native healthy) delivers it.
+  win.__truongpaper_set_paused(true);
+  win.__truongpaper_set_paused(false);
+  p.frame(300);
+  expect(cb1).toHaveBeenCalledExactlyOnceWith(300);
+  expect(cb2).toHaveBeenCalledTimes(1);
+});
+
+it('round-43 #93: shadow prune removeEventListener THROWS on one leg — remaining removals, second root, and rewire still land', () => {
+  const p = page();
+  const { win } = p;
+  const mkRoot = (id: string) => {
+    const host = new p.FakeElement();
+    const shadow = host.attachShadow({ mode: 'open' });
+    const anim = {
+      id, playState: 'running', playbackRate: 1,
+      pause() { this.playState = 'paused'; }, play() { this.playState = 'running'; },
+    };
+    shadow.animations.push(anim);
+    return { host, shadow, anim };
+  };
+  const a = mkRoot('prune-throw-a');
+  const b = mkRoot('prune-throw-b');
+  p.mutationObservers[0].cb([{ addedNodes: [a.host, b.host] }]);
+  expect(a.shadow.handlers.get('play')).toHaveLength(1);
+  expect(b.shadow.handlers.get('play')).toHaveLength(1);
+  // Root A's 'play' removal refuses; everything else must still land.
+  const origRemove = a.shadow.removeEventListener.bind(a.shadow);
+  a.shadow.removeEventListener = ((type: string, handler: (e: { target: unknown }) => void, options?: boolean | { capture?: boolean }) => {
+    if (type === 'play') throw new Error('shadow removeEventListener exploded (round-43)');
+    return origRemove(type, handler, options);
+  }) as never;
+  a.host.isConnected = false;
+  b.host.isConnected = false;
+  expect(() => p.mutationObservers[0].cb([])).not.toThrow();
+  expect(a.shadow.handlers.get('animationstart') ?? []).toHaveLength(0); // remaining legs landed
+  expect(a.shadow.handlers.get('transitionrun') ?? []).toHaveLength(0);
+  expect(a.shadow.handlers.get('play')).toHaveLength(1); // refused removal honestly remains
+  expect(b.shadow.handlers.get('play') ?? []).toHaveLength(0); // second root pruned fully
+  expect(b.shadow.handlers.get('animationstart') ?? []).toHaveLength(0);
+  // A is out of the walks despite the throw:
+  win.__truongpaper_apply_web_adjustments({ playbackSpeed: 3 });
+  expect(a.anim.playbackRate).toBe(1);
+  // Heal + reinsert A: scan mark was forgotten, so it rewires and syncs again.
+  a.shadow.removeEventListener = origRemove;
+  a.host.isConnected = true;
+  a.anim.playbackRate = 1;
+  p.mutationObservers[0].cb([{ addedNodes: [a.host] }]);
+  win.__truongpaper_apply_web_adjustments({ playbackSpeed: 2 });
+  expect(a.anim.playbackRate).toBe(2);
+});
+
+it('round-43 #93: clock VALUE asserts (pause/thaw poison) — per-leg fallbacks produce exact finite page-clock values after heal', () => {
+  // Perf-leg poison at PAUSE (throw and NaN alike): the perf toggle
+  // falls back to 0, so during the pause the page perf clock reads
+  // exactly 0; the healthy DATE leg freezes at its exact toggle value.
+  // After a healed thaw at t=1600 the accumulated perf delta is the
+  // full 1600 (from the 0 fallback), so t=1700 reads perf=100 while
+  // date reads start+700 (healthy 1000ms credit).
+  for (const kind of ['perf-throw', 'perf-nan'] as const) {
+    const p = page();
+    const { win, clock, wall, date } = p;
+    const start = wall.t;
+    clock.t = 600; wall.t = start + 600;
+    if (kind === 'perf-throw') clock.fault = 'throw'; else clock.t = Number.NaN;
+    expect(() => win.__truongpaper_set_paused(true), kind).not.toThrow();
+    clock.fault = ''; clock.t = 1600; wall.t = start + 1600;
+    expect(clock.now(), `${kind} frozen perf`).toBe(0);
+    expect(date.now(), `${kind} frozen date`).toBe(start + 600);
+    win.__truongpaper_set_paused(false);
+    clock.t = 1700; wall.t = start + 1700;
+    expect(clock.now(), `${kind} thawed perf`).toBe(100);
+    // The paused accumulator is SHARED by both legs: the perf leg's
+    // 1600ms fallback credit also subtracts from the date timeline,
+    // so the thawed date reads start+100 (not the healthy start+700).
+    expect(date.now(), `${kind} thawed date`).toBe(start + 100);
+  }
+  // Date-leg poison at PAUSE: the PERF leg is healthy and freezes at
+  // its exact toggle value; after the healed thaw both clocks read
+  // exact values again (perf credit 1000). The date leg's during-pause
+  // fallback value is not pinned beyond finiteness.
+  for (const kind of ['date-throw', 'date-nan'] as const) {
+    const p = page();
+    const { win, clock, wall, date } = p;
+    const start = wall.t;
+    clock.t = 600; wall.t = start + 600;
+    if (kind === 'date-throw') wall.fault = 'throw'; else wall.t = Number.NaN;
+    expect(() => win.__truongpaper_set_paused(true), kind).not.toThrow();
+    wall.fault = ''; clock.t = 1600; wall.t = start + 1600;
+    expect(clock.now(), `${kind} frozen perf`).toBe(600);
+    expect(Number.isFinite(date.now()), `${kind} frozen date finite`).toBe(true);
+    win.__truongpaper_set_paused(false);
+    clock.t = 1700; wall.t = start + 1700;
+    expect(clock.now(), `${kind} thawed perf`).toBe(700);
+    expect(date.now(), `${kind} thawed date`).toBe(start + 700);
+  }
+  // Thaw-perf poison (NaN and throw): the thaw delta falls back to 0 —
+  // the paused stretch earns NO credit, so after heal the clocks read
+  // the raw elapsed values exactly (the documented 0-delta fallback).
+  for (const kind of ['thaw-perf-nan', 'thaw-perf-throw'] as const) {
+    const p = page();
+    const { win, clock, wall, date } = p;
+    const start = wall.t;
+    clock.t = 600; wall.t = start + 600;
+    win.__truongpaper_set_paused(true);
+    expect(p.animation.playState).toBe('paused');
+    clock.t = 1600; wall.t = start + 1600;
+    if (kind === 'thaw-perf-nan') clock.t = Number.NaN; else clock.fault = 'throw';
+    expect(() => win.__truongpaper_set_paused(false), kind).not.toThrow();
+    expect(p.animation.playState, kind).toBe('running');
+    clock.fault = ''; clock.t = 1700; wall.t = start + 1700;
+    expect(clock.now(), `${kind} perf`).toBe(1700);
+    expect(date.now(), `${kind} date`).toBe(start + 1700);
+  }
+});
+
+it('round-43 #93: clock VALUE asserts (single-leg + same-rate poison at adjustments) — poisoned leg keeps last bases, healthy leg recomputes, values exact after heal', () => {
+  // Healthy bases first: speed 2 at t=100 (perf base 100/100,
+  // date base start+100 @ start+100).
+  const seedBases = (p: ReturnType<typeof page>, start: number) => {
+    p.clock.t = 100; p.wall.t = start + 100;
+    p.win.__truongpaper_apply_web_adjustments({ playbackSpeed: 2 });
+  };
+  // Perf-only poison at the speed-3 change: perf bases stay at the
+  // seeded values; the date leg recomputes at the change instant.
+  {
+    const p = page();
+    const { win, clock, wall, date } = p;
+    const start = wall.t;
+    seedBases(p, start);
+    clock.t = 600; wall.t = start + 600;
+    clock.fault = 'throw';
+    expect(() => win.__truongpaper_apply_web_adjustments({ playbackSpeed: 3 })).not.toThrow();
+    expect(p.playing.playbackRate).toBe(3);
+    clock.fault = ''; wall.t = start + 600;
+    // perf: seeded base 100 + (600-100)*3 = 1600; date: recomputed
+    // base (start+100) + (600-100)*2 = start+1100 at wall+600.
+    expect(clock.now()).toBe(1600);
+    expect(date.now()).toBe(start + 1100);
+    clock.t = 700; wall.t = start + 700;
+    expect(clock.now()).toBe(1900);
+    expect(date.now()).toBe(start + 1400);
+  }
+  // Date-only poison at the speed-3 change: date bases stay seeded;
+  // the perf leg recomputes at the change instant.
+  {
+    const p = page();
+    const { win, clock, wall, date } = p;
+    const start = wall.t;
+    seedBases(p, start);
+    clock.t = 600; wall.t = start + 600;
+    wall.fault = 'throw';
+    expect(() => win.__truongpaper_apply_web_adjustments({ playbackSpeed: 3 })).not.toThrow();
+    expect(p.playing.playbackRate).toBe(3);
+    wall.fault = ''; clock.t = 600;
+    // perf: recomputed base 100+(600-100)*2=1100; date: seeded base
+    // start+100 + (600-100)*3 = start+1600 at wall+600.
+    expect(clock.now()).toBe(1100);
+    expect(date.now()).toBe(start + 1600);
+    clock.t = 700; wall.t = start + 700;
+    expect(clock.now()).toBe(1400);
+    expect(date.now()).toBe(start + 1900);
+  }
+  // Same-rate poison (both clocks, throw and NaN variants): the
+  // adjustment is a clock no-op (next === rate) — bases untouched,
+  // values after heal are exactly the seeded-base projections.
+  for (const kind of ['both-throw', 'both-nan'] as const) {
+    const p = page();
+    const { win, clock, wall, date } = p;
+    const start = wall.t;
+    seedBases(p, start);
+    clock.t = 600; wall.t = start + 600;
+    if (kind === 'both-throw') { clock.fault = 'throw'; wall.fault = 'throw'; }
+    else { clock.t = Number.NaN; wall.t = Number.NaN; }
+    expect(() => win.__truongpaper_apply_web_adjustments({ playbackSpeed: 2 }), kind).not.toThrow();
+    expect(p.playing.playbackRate, kind).toBe(2);
+    clock.fault = ''; wall.fault = ''; clock.t = 600; wall.t = start + 600;
+    expect(clock.now(), kind).toBe(1100);
+    expect(date.now(), kind).toBe(start + 1100);
   }
 });

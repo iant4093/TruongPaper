@@ -287,12 +287,24 @@ pub fn parse_mdl_skeleton(
     }
 
     let offsets = bind_offsets(&bones);
-    let animations = match mesh
+    // A truncated MDLA header at the MDLS end (tag + version digits
+    // present, terminator/body cut off) registers no section in
+    // `parse_mdl` (which scans complete cstr tags), so it would
+    // silently read as "no animations" instead of failing Truncated.
+    // Treat a full 8-byte `MDLA####` prefix right after the MDLS
+    // records as a present section and let `parse_mdla` fail on the
+    // truncation; a shorter partial tag stays "no animations".
+    let mdla_offset = mesh
         .sections
         .iter()
         .find(|s| s.tag == "MDLA" && s.offset > mdls.offset)
-    {
-        Some(mdla) => parse_mdla(bytes, mdla.offset, bones_num, mesh.extended_layout)?,
+        .map(|s| s.offset)
+        .or_else(|| {
+            let rest = bytes.get(r.pos..)?;
+            (rest.len() >= 8 && rest.starts_with(b"MDLA")).then_some(r.pos)
+        });
+    let animations = match mdla_offset {
+        Some(offset) => parse_mdla(bytes, offset, bones_num, mesh.extended_layout)?,
         None => Vec::new(),
     };
 
@@ -1527,14 +1539,19 @@ impl FollowingNulTracker {
 /// (score >= 60). Used to keep an anchored winner from preempting
 /// an earlier empty/unknown-mode clip header, which the anchored
 /// scan cannot generate candidates for.
+/// Outer `None` means UNKNOWN: a candidate position could not be
+/// scored because the resync work budget is exhausted
+/// (`score_verdict`'s over-budget `None`), so absence of a header was
+/// NOT established. Inner `None` means genuinely no header in range.
+/// Certification callers must not treat unknown as absence.
 fn nonanchored_header_before(
     bytes: &[u8],
     from: usize,
     limit: usize,
     memo: &mut ResyncMemo,
-) -> Option<usize> {
+) -> Option<Option<usize>> {
     if limit <= from.saturating_add(2) {
-        return None;
+        return Some(None);
     }
     let mut tracker = FollowingNulTracker::new(from);
     let mut best: Option<(i32, usize)> = None;
@@ -1578,16 +1595,22 @@ fn nonanchored_header_before(
         // below): positions scored here are reused by later scans and
         // count against the resync scoring-work budget instead of
         // bypassing both on every call.
-        if let Some(score) = memo.score(bytes, p, false).filter(|s| *s >= 60) {
-            if best.is_none() {
-                window_end = Some(p.saturating_add(4096));
+        match memo.score_verdict(bytes, p, false) {
+            // Over-budget unknown: this position was never scored, so
+            // "no header before the limit" is not established.
+            None => return None,
+            Some(Some(score)) if score >= 60 => {
+                if best.is_none() {
+                    window_end = Some(p.saturating_add(4096));
+                }
+                if best.is_none_or(|(bs, _)| score > bs) {
+                    best = Some((score, p));
+                }
             }
-            if best.is_none_or(|(bs, _)| score > bs) {
-                best = Some((score, p));
-            }
+            _ => {}
         }
     }
-    best.map(|(_, p)| p)
+    Some(best.map(|(_, p)| p))
 }
 
 /// Furthest past the winning exact header a resync scan extends its
@@ -1634,6 +1657,29 @@ struct ResyncMemo {
     certified_successors: Vec<(usize, usize)>,
 }
 
+/// Amortized memo-cap eviction: runs only when the map has actually
+/// reached the cap, in a single retain pass that drops every scored
+/// (`Some`) entry and caps the retained genuine-`None` sentinels at
+/// 3/4 of the cap. The map is then below the cap until it refills by
+/// a quarter of the cap, so the O(n) pass amortizes over those
+/// inserts instead of running on every insert past the cap (the old
+/// per-insert retain kept scanning a full map each time).
+fn evict_memo_at_cap(map: &mut std::collections::HashMap<(usize, bool), Option<i32>>) {
+    if map.len() < MAX_RESYNC_MEMO_ENTRIES {
+        return;
+    }
+    let target = MAX_RESYNC_MEMO_ENTRIES * 3 / 4;
+    let mut kept_none = 0usize;
+    map.retain(|_, v| {
+        if v.is_none() {
+            kept_none += 1;
+            kept_none <= target
+        } else {
+            false
+        }
+    });
+}
+
 impl ResyncMemo {
     /// Verdict for `pos`, distinguishing a CACHED genuine `None`
     /// ("scored, not a header" — the cache entry itself is the
@@ -1658,13 +1704,12 @@ impl ResyncMemo {
         // are cached in `raw_scores` and charged per distinct neighbour
         // instead of bypassing the budget entirely.
         let s = header_score_inner_fold_memo(bytes, pos, require_anchor, true, true, Some(self));
-        if self.scores.len() >= MAX_RESYNC_MEMO_ENTRIES {
-            // Retain genuine-`None` sentinel entries ("scored, not a
-            // header"): clearing them conflated cached verdicts with
-            // never-scored positions (the exact-header veto reads the
-            // distinction) and forced rescans of proven non-headers.
-            self.scores.retain(|_, v| v.is_none());
-        }
+        // Retain genuine-`None` sentinel entries ("scored, not a
+        // header"): clearing them conflated cached verdicts with
+        // never-scored positions (the exact-header veto reads the
+        // distinction) and forced rescans of proven non-headers. The
+        // eviction itself is amortized (see `evict_memo_at_cap`).
+        evict_memo_at_cap(&mut self.scores);
         self.scores.insert((pos, require_anchor), s);
         self.work = self.work.saturating_add(1);
         // Periodic budget check inside the scoring loop (every 4096
@@ -1692,9 +1737,7 @@ impl ResyncMemo {
             return *s;
         }
         let s = header_score_inner_fold(bytes, pos, true, false, fold_empty);
-        if self.raw_scores.len() >= MAX_RESYNC_MEMO_ENTRIES {
-            self.raw_scores.retain(|_, v| v.is_none());
-        }
+        evict_memo_at_cap(&mut self.raw_scores);
         self.raw_scores.insert((pos, fold_empty), s);
         self.work = self.work.saturating_add(1);
         if self.work % 4096 == 0 && self.work > MAX_RESCAN_SCORE_WORK {
@@ -1752,10 +1795,17 @@ fn certified_successor_entries(
             // would win a fresh scan from inside the certified range,
             // so that pair certifies nothing (later pairs start past
             // it and are judged on their own ranges).
-            if nonanchored_header_before(bytes, prev.saturating_add(3), next, memo).is_some() {
-                continue;
+            match nonanchored_header_before(bytes, prev.saturating_add(3), next, memo) {
+                // A non-anchored header sits in the range: no certification.
+                Some(Some(_)) => continue,
+                Some(None) => out.push((prev.saturating_add(3), next)),
+                // Over-budget unknown does NOT certify: the position
+                // was never scored, so a header may hide there. Skip
+                // the certification — a later resync rescans and fails
+                // through the budget `Truncated` path instead of
+                // reusing a successor that was never established.
+                None => continue,
             }
-            out.push((prev.saturating_add(3), next));
         } else {
             break;
         }
@@ -2151,7 +2201,7 @@ fn find_next_header_inner_skip_memo(
     };
     if early_exact_exit {
         if let Some(p) = stream_best_exact {
-            if let Some(q) = nonanchored_header_before(bytes, from, p, memo) {
+            if let Some(Some(q)) = nonanchored_header_before(bytes, from, p, memo) {
                 return (Some(q), false, certified_no_anchor, false);
             }
             if !generation_capped {
@@ -2211,7 +2261,7 @@ fn find_next_header_inner_skip_memo(
         }
     }
     if let Some(p) = best_exact {
-        if let Some(q) = nonanchored_header_before(bytes, from, p, memo) {
+        if let Some(Some(q)) = nonanchored_header_before(bytes, from, p, memo) {
             return (Some(q), false, certified_no_anchor, false);
         }
         if !generation_capped {
@@ -2243,7 +2293,7 @@ fn find_next_header_inner_skip_memo(
     let low_anchored_best = match best {
         Some((bs, p)) if bs < 60 => Some((bs, p)),
         Some((_, p)) => {
-            if let Some(q) = nonanchored_header_before(bytes, from, p, memo) {
+            if let Some(Some(q)) = nonanchored_header_before(bytes, from, p, memo) {
                 return (Some(q), false, certified_no_anchor, false);
             }
             // Anchored-best winner: subset-stable for later starts inside
@@ -2335,7 +2385,7 @@ fn find_next_header_inner_skip_memo(
                 (Some(fb_p), false, certified_no_anchor, false)
             }
             _ => {
-                if let Some(q) = nonanchored_header_before(bytes, from, anchored_p, memo) {
+                if let Some(Some(q)) = nonanchored_header_before(bytes, from, anchored_p, memo) {
                     (Some(q), false, certified_no_anchor, false)
                 } else {
                     (Some(anchored_p), false, certified_no_anchor, true)

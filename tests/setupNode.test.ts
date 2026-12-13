@@ -172,4 +172,54 @@ describe('node-env storage globals (no jsdom window)', () => {
     expect(s.length).toBe(1);
     s.clear();
   });
+
+  it('round-43 #98: sessionStorage named-property fidelity — item keys are named props (get/has/ownKeys/delete) on BOTH providers', () => {
+    // Native Storage is a legacy platform object: stored items surface
+    // as named properties. The setup.ts stub must match exactly — a
+    // plain-object stub (methods + length only) reads `s.foo` as
+    // undefined and hides the item from `in`/Object.keys even though
+    // getItem sees it.
+    const s = nodeGlobal.sessionStorage as StorageLike & Record<string, unknown>;
+    s.clear();
+    s.setItem('named-a', '1');
+    expect(s['named-a']).toBe('1');
+    expect('named-a' in s).toBe(true);
+    expect(Object.keys(s)).toContain('named-a');
+    expect(Object.getOwnPropertyNames(s)).toContain('named-a');
+    // Named WRITE goes through the same store as setItem.
+    s['named-b'] = '2';
+    expect(s.getItem('named-b')).toBe('2');
+    expect(s.length).toBe(2);
+    expect(s.key(1)).toBe('named-b');
+    // Named DELETE removes the item (and the `in`/keys views with it).
+    expect(delete s['named-a']).toBe(true);
+    expect(s.getItem('named-a')).toBeNull();
+    expect(s['named-a']).toBeUndefined();
+    expect('named-a' in s).toBe(false);
+    expect(Object.keys(s)).not.toContain('named-a');
+    expect(s.length).toBe(1);
+    s.clear();
+    expect(s.length).toBe(0);
+    expect(Object.keys(s)).toEqual([]);
+  });
+
+  it('round-43 #98: destructured Storage methods throw Illegal invocation (brand check) on BOTH providers', () => {
+    // Native Storage methods require the Storage receiver: a
+    // destructured call must throw TypeError, not silently operate on
+    // the closure. A permissive stub (arrow methods closing over the
+    // backing Map) accepts the destructured call — pin the throw.
+    const s = nodeGlobal.sessionStorage as StorageLike;
+    s.clear();
+    s.setItem('brand-probe', 'v');
+    const { getItem, setItem, removeItem, clear, key } = s;
+    expect(() => (getItem as (k: string) => string | null)('brand-probe')).toThrow(TypeError);
+    expect(() => (setItem as (k: string, v: string) => void)('x', 'y')).toThrow(TypeError);
+    expect(() => (removeItem as (k: string) => void)('brand-probe')).toThrow(TypeError);
+    expect(() => (clear as () => void)()).toThrow(TypeError);
+    expect(() => (key as (i: number) => string | null)(0)).toThrow(TypeError);
+    // The throwing calls changed nothing; the method-call form works.
+    expect(s.getItem('brand-probe')).toBe('v');
+    expect(s.length).toBe(1);
+    s.clear();
+  });
 });

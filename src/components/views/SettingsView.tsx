@@ -58,6 +58,29 @@ const HOTKEY_SHIFT = /Win/.test(navigator.platform) ? 'Shift+' : '';
 export const rustTrim = (s: string): string =>
   s.replace(/^[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+/, '')
     .replace(/[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+$/, '');
+
+/** Guarded error text: a throwing `message` getter or `toString` on the
+ *  caught value must never escape the update-check catches. */
+const safeErrorText = (error: unknown): string => {
+  try {
+    if (error instanceof Error) {
+      try {
+        const message: unknown = error.message;
+        if (typeof message === 'string' && message) return message;
+      } catch { /* fall through to String(error) */ }
+    }
+  } catch { return 'Unknown error'; }
+  try {
+    const text = String(error);
+    return text || 'Unknown error';
+  } catch { return 'Unknown error'; }
+};
+
+/** Update-check sequencing token, MODULE-shared: a check started before a
+ *  remount (tab switch unmounts Settings) must stay stale after remount —
+ *  a per-instance ref resetting to 0 let the old check's resolution land
+ *  as current on the new instance and overwrite its state. */
+let sharedUpdateCheckSeq = 0;
 /** Away tracking during a busy window (ToggleRow pattern, ui.tsx): while
  *  `busyRef` is set, a pointer/focus/keyboard-scroll move outside `isInside`
  *  — or any wheel/touch/scroll/move, even over the busy control itself —
@@ -360,7 +383,10 @@ export const GpuPicker: React.FC<{ value: string; onChange: (next: string) => vo
     };
     const load = (attempt: number) => {
       const token = ++loadTokenRef.current;
-      invoke<GpuAdapterInfo[]>('gpu_list_adapters')
+      // Promise-normalized invocation: a synchronous throw from invoke()
+      // must route into the catch below (retry path) instead of escaping
+      // load() before any handler attaches and stranding the picker.
+      Promise.resolve().then(() => invoke<GpuAdapterInfo[]>('gpu_list_adapters'))
         .then((list) => {
           if (cancelled || token !== loadTokenRef.current) return;
           // An empty-but-successful list has not landed: the adapter
@@ -399,11 +425,26 @@ export const GpuPicker: React.FC<{ value: string; onChange: (next: string) => vo
     };
   }, [value]);
   const list = adapters ?? [];
-  const recommended = list.find((a) => a.recommended) ?? list.find((a) => a.kind === 'integrated') ?? list[0];
+  // The backend list is untrusted-shaped at runtime: non-object entries
+  // (null/primitives — `.recommended`/`.name` on null throws, `rustTrim`
+  // on a non-string throws) and entries whose name is not a string are
+  // skipped for every derivation below (recommended/offerable/in-use).
+  const isUsableAdapter = (a: unknown): a is GpuAdapterInfo => {
+    try { return !!a && typeof a === 'object' && typeof (a as { name?: unknown }).name === 'string'; }
+    catch { return false; }
+  };
+  const usableList = (Array.isArray(list) ? list : []).filter(isUsableAdapter);
+  const findUsable = (pred: (a: GpuAdapterInfo) => boolean): GpuAdapterInfo | undefined => {
+    try { return usableList.find((a) => { try { return pred(a); } catch { return false; } }); }
+    catch { return undefined; }
+  };
+  const recommended = findUsable((a) => !!a.recommended) ?? findUsable((a) => a.kind === 'integrated') ?? usableList[0];
   const keyOf = (a: GpuAdapterInfo): string => (a === recommended ? 'auto' : `adapter:${a.name}`);
   // Don't offer adapters the backend would reject as a setting: a name over
   // 200 characters (`is_valid_setting`) or whitespace-only (Rust trim).
-  const offerable = list.filter((a) => rustTrim(a.name) !== '' && [...a.name].length <= 200);
+  const offerable = usableList.filter((a) => {
+    try { return rustTrim(a.name) !== '' && [...a.name].length <= 200; } catch { return false; }
+  });
   const options: Array<readonly [string, string]> = offerable.length === 0
     ? [['auto', 'Automatic (recommended)']]
     : offerable.map((a) => [keyOf(a), `${a.name} (${GPU_KIND_LABEL[a.kind]}${a === recommended && offerable.length > 1 ? ', recommended' : ''})`] as const);
@@ -441,7 +482,7 @@ export const GpuPicker: React.FC<{ value: string; onChange: (next: string) => vo
     const suffix = loadFailed ? " (couldn't load list)" : adapters === null ? ' (loading…)' : ' (not found)';
     options.push([selected, selected.replace(/^adapter:/, '') + suffix]);
   }
-  const inUse = list.find((a) => a.inUse);
+  const inUse = findUsable((a) => !!a.inUse);
   // Settle refocus (trigger/heading pattern): a save disables the picker
   // trigger, dropping its focus to <body>. Record trigger focus (blur
   // while disabling must not clear it) and hand focus back on re-enable —
@@ -478,7 +519,7 @@ export const GpuPicker: React.FC<{ value: string; onChange: (next: string) => vo
       <div style={{ fontSize: 13, margin: '14px 0 2px' }}>Graphics card</div>
       <div className="view-subtitle" style={{ marginTop: 0, marginBottom: 8 }}>
         The recommended GPU drives your displays.
-        {list.length === 1 && ' This computer has one GPU.'}
+        {usableList.length === 1 && ' This computer has one GPU.'}
       </div>
       <Dropdown<string> label="Graphics card" value={selected} options={options} disabled={disabled} onChange={(next) => { if (next !== selected) onChange(next); }} />
       {inUse && <div className="view-subtitle" role="status" style={{ marginTop: 6 }}>In use: {inUse.name}</div>}
@@ -873,24 +914,24 @@ export const SettingsView: React.FC = () => {
   // entirely — it must not overwrite the install's message/progress or flip
   // the checking flag under it. Install bumps the token to invalidate any
   // in-flight check and clears checking itself.
-  const updateCheckSeqRef = useRef(0);
+  // (counter lives at module scope — see `sharedUpdateCheckSeq`)
   const runCheck = async () => {
     // Live entry guard (mirror runInstall's quiet refuse): a check already
     // running, or an install/download in flight, owns the update state —
     // a stale-render activation must not start a competing check.
     const liveBusyCheck = getSettingsBusyState();
     if (liveBusyCheck.checking || liveBusyCheck.installing) return;
-    const seq = ++updateCheckSeqRef.current;
+    const seq = ++sharedUpdateCheckSeq;
     setSettingsBusy({ checking: true, updateMsg: null });
     try {
       const found = await checkForUpdate();
-      if (seq !== updateCheckSeqRef.current) return;
+      if (seq !== sharedUpdateCheckSeq) return;
       setSettingsBusy({ updateMsg: found ? `TruongPaper ${found.version} is available` : 'You are on the latest version' });
     } catch (err) {
-      if (seq !== updateCheckSeqRef.current) return;
-      setSettingsBusy({ updateMsg: err instanceof Error ? err.message : String(err) });
+      if (seq !== sharedUpdateCheckSeq) return;
+      setSettingsBusy({ updateMsg: safeErrorText(err) });
     } finally {
-      if (seq === updateCheckSeqRef.current) setSettingsBusy({ checking: false });
+      if (seq === sharedUpdateCheckSeq) setSettingsBusy({ checking: false });
     }
   };
 
@@ -902,13 +943,13 @@ export const SettingsView: React.FC = () => {
     // flight (same-tick duplicate) is running.
     const liveBusyInstall = getSettingsBusyState();
     if (liveBusyInstall.backupAction !== null || liveBusyInstall.downloadingMissing || liveBusyInstall.savingCount > 0 || liveBusyInstall.installing) return;
-    updateCheckSeqRef.current += 1;
+    sharedUpdateCheckSeq += 1;
     setInstalling(true);
     setSettingsBusy({ checking: false, updateMsg: 'Downloading update…' });
     try {
       await installUpdate((downloaded, total) => setSettingsBusy({ progress: { downloaded, total } }));
     } catch (err) {
-      setSettingsBusy({ updateMsg: err instanceof Error ? err.message : String(err), progress: null });
+      setSettingsBusy({ updateMsg: safeErrorText(err), progress: null });
     } finally {
       // Clear progress on success too (not only in the catch): a resolved
       // install that is about to restart must not leave a stale progress

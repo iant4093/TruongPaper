@@ -906,7 +906,20 @@ export const PhotosApiView: React.FC = () => {
   const queue = offlinePhotosForDisplay(photoStatus, activeMonitor, settings?.skipMismatchedOrientation ?? true);
   const favorites = photoStatus?.favoritePhotos ?? [];
 
+  // Gate-refusal settle-key clear, conditioned (never blind): only when
+  // this initiation was the SOLE pending action and no settle transition
+  // is already owed (settlePendingRef false — no refill/shared-claim/other
+  // rendered pending) does the same-tick increment/decrement batch away
+  // with no settle effect to consume the record, so the record this
+  // initiation just made is cleared here. When a settle IS owed, the
+  // record belongs to that pending settle and must survive this refusal.
+  const clearSettleFocusKeyOnGateRefusal = (wasSolePending: boolean) => {
+    try {
+      if (wasSolePending && !settlePendingRef.current) settleFocusKeyRef.current = null;
+    } catch { /* guarded */ }
+  };
   const runPhotoAction = async (action: () => Promise<void>, done?: string): Promise<boolean> => {
+    const wasSolePending = pendingActionsRef.current === 0;
     pendingActionsRef.current += 1;
     setPendingActions((n) => n + 1);
     try {
@@ -917,15 +930,7 @@ export const PhotosApiView: React.FC = () => {
       // when the restore re-inserts the album). Throwing here routes the
       // reason through this action's error toast, like saveSettings.
       if (isBackupImporting()) {
-        // Consume/clear the settle-focus record SYNCHRONOUSLY before
-        // throwing: this gate throws in the same tick as the pending
-        // increment above, so the decrement in `finally` batches into the
-        // same commit (pending never renders true) and the settle effect
-        // never runs for this action — a surviving key would be consumed
-        // by a LATER unrelated settle and steal focus to this stale
-        // control. Clearing here (the record this initiation just made)
-        // removes it before any later settle can see it.
-        settleFocusKeyRef.current = null;
+        clearSettleFocusKeyOnGateRefusal(wasSolePending);
         throw new Error('A backup is being restored — wait for it to finish before changing photos');
       }
       await action();
@@ -995,6 +1000,17 @@ export const PhotosApiView: React.FC = () => {
   };
   const runSharedNextPhoto = (clickedMonitorId: string | undefined) => {
     if (!clickedMonitorId) { clearSharedNextCallerSettleKey(); return; }
+    // Backup-import gate BEFORE acquiring the shared Next claim: a claim
+    // taken here and then refused by runPhotoAction's gate would stay
+    // held until the drawn item changes (never — nothing rotated) or the
+    // 8s failsafe, wedging Next for every surface. Refuse up front,
+    // clearing only this caller's next/show-next settle record.
+    const importingNow = ((): boolean => { try { return isBackupImporting(); } catch { return false; } })();
+    if (importingNow) {
+      clearSharedNextCallerSettleKey();
+      toast.error(new Error('A backup is being restored — wait for it to finish before changing photos'));
+      return;
+    }
     let routingSnap: DrawnRoutingSnapshot;
     try {
       routingSnap = drawnRoutingSnapshotForMonitor(useAppStore.getState(), clickedMonitorId);
@@ -1007,7 +1023,15 @@ export const PhotosApiView: React.FC = () => {
     const held: SharedNextClaim = { monitorId: claimMonitorId, token: claim, snap: routingSnap, timer: null };
     sharedNextClaimsRef.current.set(claimMonitorId, held);
     held.timer = window.setTimeout(() => releaseSharedNextClaim(claimMonitorId, claim), 8000);
-    void runPhotoAction(() => rotateNextPhoto(clickedMonitorId));
+    void runPhotoAction(() => rotateNextPhoto(clickedMonitorId)).then((ok) => {
+      // Belt-and-braces for a gate refusal racing the pre-check above
+      // (an import claimed between the check and the action): release
+      // the claim immediately instead of holding it to the failsafe.
+      if (ok) return;
+      let importing = false;
+      try { importing = isBackupImporting(); } catch { importing = false; }
+      if (importing) releaseSharedNextClaim(claimMonitorId, claim);
+    });
   };
 
   // Settings writes go through the same backup-import gate as SettingsView:
@@ -1049,13 +1073,13 @@ export const PhotosApiView: React.FC = () => {
   // album controls ungated, and a further slider drag started a second,
   // uncounted concurrent write.
   const writeCacheLimit = async (value: number): Promise<void> => {
+    const wasSolePending = pendingActionsRef.current === 0;
     pendingActionsRef.current += 1;
     setPendingActions((n) => n + 1);
     try {
       if (isBackupImporting()) {
-        // Same synchronous-throw settle-key hazard as runPhotoAction: clear
-        // the record here, before the batched increment/decrement commit.
-        settleFocusKeyRef.current = null;
+        // Same conditioned gate-refusal clear as runPhotoAction (never blind).
+        clearSettleFocusKeyOnGateRefusal(wasSolePending);
         throw new Error('A backup is being restored — wait for it to finish before changing photos');
       }
       await setCacheLimit(value);

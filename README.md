@@ -214,6 +214,7 @@ cargo +1.94.0 clippy --workspace --all-targets --locked -- -D warnings
 
 # Renderer smoke test: initializes a wgpu adapter and compiles the compositor and Kawase blur shaders.
 # TRUONGPAPER_SMOKE_PROBE=1 (Windows) also verifies the Progman desktop window is found.
+# CI runs this on Windows (with the Progman probe) and on macOS (Metal pipelines, no probe env).
 TRUONGPAPER_SMOKE_PROBE=1 cargo run --example wallpaper_smoke
 ```
 
@@ -223,7 +224,7 @@ Pull requests and pushes to `main` run:
 
 1. Vitest unit tests, a TypeScript check and a production frontend build.
 2. macOS and Windows builds: `DepotDownloader` sidecar bundling, the mandatory Rust gates (`cargo +1.94.0 fmt --all -- --check` and `cargo +1.94.0 clippy --workspace --all-targets --locked -- -D warnings` on the pinned 1.94.0 toolchain — formatting drift or any clippy warning fails the build), Rust tests and installer packaging.
-3. A Windows wallpaper smoke test that initializes a `wgpu` adapter, compiles the compositor shaders and locates the `Progman` desktop window, failing the build if either step breaks.
+3. A Windows wallpaper smoke test that initializes a `wgpu` adapter, compiles the compositor shaders and locates the `Progman` desktop window, failing the build if either step breaks — and a macOS wallpaper smoke test that initializes a `wgpu` adapter and compiles the compositor and Kawase blur shaders through the Metal pipelines (without the Windows-only `Progman` probe), failing the macOS build if either step breaks.
 
 Pushes to `main` produce test installers in the Actions artifacts. After desktop acceptance testing, manually run **CI** on `main` with **publish** enabled to publish a GitHub Release `v<major>.<minor>.<run number>` containing `TruongPaper-macOS.dmg`, `TruongPaper-Windows-Setup.exe`, the macOS updater archive (`TruongPaper-macOS.app.tar.gz`), `latest.json` (with the update signatures) and `SHA256SUMS`. The release notes are generated from the commit messages since the previous release (capped at the most recent 60 commits, which the release body notes when truncated), and the same list appears in **Settings › Updates** when a user checks for updates. Installed apps find the new version through `latest.json` only when the user chooses **Check for Updates** there — there is no automatic daily or startup check, and no **Settings › About** update section. Pull requests and ordinary pushes never publish, and pull-request builds are unsigned (code-signing secrets are gated to non-`pull_request` events).
 

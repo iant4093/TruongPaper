@@ -255,15 +255,58 @@ const isValidPreset = (p: unknown): p is WallpaperPreset => {
 export const normalizeAlbumSlug = (slug: string): string =>
   parseCanonicalAlbumSlug(slug) ?? rustTrim(slug).toLowerCase();
 
+/** Canonical wallpaper-id MATCH key (round-49): every spelling of the
+ *  same workshop wallpaper compares equal — Rust-trimmed, an optional
+ *  `workshop:` prefix stripped, and purely numeric ids compared by
+ *  value (leading zeros dropped, so `workshop:00123`, `00123` and `123`
+ *  are one wallpaper). Non-numeric ids keep their trimmed spelling
+ *  (prefix-stripped) so local ids still match themselves. */
+const canonicalWallpaperIdKey = (id: unknown): string | null => {
+  try {
+    if (typeof id !== 'string') return null;
+    let key = rustTrim(id);
+    if (key === '') return null;
+    if (/^workshop:/i.test(key)) key = rustTrim(key.slice('workshop:'.length));
+    if (key === '') return null;
+    if (/^\d+$/.test(key)) key = key.replace(/^0+(?=\d)/, '');
+    return key;
+  } catch { return null; }
+};
+
+/** Canonical numeric wallpaper-id VALUE for import parse (round-49): a
+ *  purely numeric id (optionally `workshop:`-prefixed) is rewritten to
+ *  its plain numeric spelling so downstream raw-id writes target the
+ *  installed wallpaper; any other id keeps its trimmed spelling. */
+const canonicalWallpaperIdValue = (id: string): string => {
+  try {
+    const trimmed = rustTrim(id);
+    const match = /^(?:workshop:)?(\d+)$/i.exec(trimmed);
+    return match ? match[1].replace(/^0+(?=\d)/, '') : trimmed;
+  } catch { return id; }
+};
+
 /** Shape-guarded trimmed playlist id for STORE entries during import: a
  *  null / partial / throwing-getter entry (foreign seeded state) yields
  *  null instead of a TypeError from `rustTrim(entry.playlistId)` — the
  *  import loops skip such entries (counted) rather than losing the whole
  *  import summary. An empty trimmed id also reads as malformed (null
- *  OR '' both fail the caller's `!id` check). */
+ *  OR '' both fail the caller's `!id` check). Seq-form store entries
+ *  (round-49) resolve their id through `canonicalizePlaylist` (else the
+ *  raw seq head) so an existing seq-form playlist is FOUND by the
+ *  import prompt/live recheck instead of reading as malformed. */
 const safeTrimmedPlaylistId = (entry: unknown): string | null => {
   try {
     if (!entry || typeof entry !== 'object') return null;
+    if (Array.isArray(entry)) {
+      try {
+        const canonical = canonicalizePlaylist(entry);
+        if (canonical) return rustTrim(canonical.playlistId) || null;
+      } catch { /* fall through to the raw seq head */ }
+      try {
+        const head: unknown = entry[0];
+        return typeof head === 'string' ? rustTrim(head) || null : null;
+      } catch { return null; }
+    }
     const id = (entry as { playlistId?: unknown }).playlistId;
     return typeof id === 'string' ? rustTrim(id) : null;
   } catch { return null; }
@@ -362,18 +405,36 @@ const storedPlaylistExists = (playlistId: unknown): boolean => findStoredPlaylis
 const snapshotPlaylistRow = (entry: unknown): Playlist | null => {
   try {
     if (!entry || typeof entry !== 'object') return null;
+    // Canonicalize FIRST (round-49): a fully valid entry in ANY accepted
+    // spelling (seq-form playlist/items `['workshop', id]` / seq
+    // transition, object-form mode `{photos_only: null}`) snapshots to
+    // its canonical copy, reaching `canonicalizePlaylist` parity
+    // instead of degrading seq items/transition/object-mode away. The
+    // guarded snapshot below remains the fallback for partial entries
+    // the canonicalizer rejects (blank name, bad interval, over-cap),
+    // which still render repairable rows.
+    try {
+      const canonical = canonicalizePlaylist(entry);
+      if (canonical) return canonical;
+    } catch { /* fall through to the guarded snapshot */ }
     const rec = entry as { playlistId?: unknown; name?: unknown; mode?: unknown; intervalSeconds?: unknown; items?: unknown; transition?: unknown };
+    // Seq-form field extraction (canonicalizer-rejected partials): the
+    // `[playlistId, name, mode, intervalSeconds, items, transition]`
+    // positions, each read guarded like the map fields below.
+    const seqField = (index: number): unknown => {
+      try { return Array.isArray(entry) ? entry[index] : undefined; } catch { return undefined; }
+    };
     let rawId: unknown;
-    try { rawId = rec.playlistId; } catch { return null; }
+    try { rawId = Array.isArray(entry) ? seqField(0) : rec.playlistId; } catch { return null; }
     if (typeof rawId !== 'string' || rustTrim(rawId) === '') return null;
     let name: unknown;
-    try { name = rec.name; } catch { name = undefined; }
+    try { name = Array.isArray(entry) ? seqField(1) : rec.name; } catch { name = undefined; }
     let mode: unknown;
-    try { mode = rec.mode; } catch { mode = undefined; }
+    try { mode = Array.isArray(entry) ? seqField(2) : rec.mode; } catch { mode = undefined; }
     let intervalSeconds: unknown;
-    try { intervalSeconds = rec.intervalSeconds; } catch { intervalSeconds = undefined; }
+    try { intervalSeconds = Array.isArray(entry) ? seqField(3) : rec.intervalSeconds; } catch { intervalSeconds = undefined; }
     let rawItems: unknown;
-    try { rawItems = rec.items; } catch { rawItems = undefined; }
+    try { rawItems = Array.isArray(entry) ? seqField(4) : rec.items; } catch { rawItems = undefined; }
     const items: Playlist['items'] = [];
     try {
       if (Array.isArray(rawItems)) {
@@ -382,34 +443,39 @@ const snapshotPlaylistRow = (entry: unknown): Playlist | null => {
           // truncates there too) instead of building an unbounded list.
           if (items.length >= MAX_PLAYLIST_ITEMS) break;
           try {
-            if (!item || typeof item !== 'object') continue;
-            const it = item as { kind?: unknown; wallpaperId?: unknown };
-            const kind = it.kind;
-            if (kind === 'photo_api_draw') items.push({ kind: 'photo_api_draw' });
-            else if (kind === 'workshop' && typeof it.wallpaperId === 'string') {
-              // Mirror the backend read sanitize: blank-after-trim and
-              // over-cap (>512 chars) workshop ids are dropped instead of
-              // being kept as dead items the save path would reject.
-              const trimmedId = rustTrim(it.wallpaperId);
-              if (trimmedId !== '' && charCount(trimmedId) <= MAX_ID_CHARS) items.push({ kind: 'workshop', wallpaperId: trimmedId });
-            }
+            // Canonical item parity (round-49): map form AND seq form
+            // (`['workshop', id]` / `['photo_api_draw']`) canonicalize
+            // alike — blank-after-trim and over-cap (>512 chars)
+            // workshop ids canonicalize to null and drop instead of
+            // being kept as dead items the save path would reject.
+            const canonicalItem = canonicalPlaylistItem(item);
+            if (canonicalItem) items.push(canonicalItem);
           } catch { /* skip the malformed item */ }
         }
       }
     } catch { /* unreadable items read as empty */ }
     let transition: Playlist['transition'];
     try {
-      const rawTransition = rec.transition;
-      if (rawTransition && typeof rawTransition === 'object' && !Array.isArray(rawTransition)) {
+      const rawTransition: unknown = Array.isArray(entry) ? seqField(5) : rec.transition;
+      // Seq-form transition parity (round-49): `[type, durationSeconds]`
+      // reads like the map form below.
+      let typeRaw: unknown;
+      let durationRaw: unknown;
+      if (Array.isArray(rawTransition)) {
+        typeRaw = rawTransition[0];
+        durationRaw = rawTransition[1];
+      } else if (rawTransition && typeof rawTransition === 'object') {
         const tr = rawTransition as { type?: unknown; durationSeconds?: unknown };
-        // Backend sanitize parity: legacy transition spellings
-        // canonicalize (smooth_crossfade -> crossfade,
-        // liquid_glass_morph -> liquid_glass, unknown -> liquid_glass)
-        // instead of dropping the transition outright.
-        if (typeof tr.type === 'string'
-          && typeof tr.durationSeconds === 'number' && Number.isFinite(tr.durationSeconds)) {
-          transition = { type: canonicalTransitionType(tr.type), durationSeconds: tr.durationSeconds };
-        }
+        typeRaw = tr.type;
+        durationRaw = tr.durationSeconds;
+      }
+      // Backend sanitize parity: legacy transition spellings
+      // canonicalize (smooth_crossfade -> crossfade,
+      // liquid_glass_morph -> liquid_glass, unknown -> liquid_glass)
+      // instead of dropping the transition outright.
+      if (typeof typeRaw === 'string'
+        && typeof durationRaw === 'number' && Number.isFinite(durationRaw)) {
+        transition = { type: canonicalTransitionType(typeRaw), durationSeconds: durationRaw };
       }
     } catch { transition = undefined; }
     // Backend read-sanitize parity (`playlist_from_row`): name is
@@ -426,7 +492,10 @@ const snapshotPlaylistRow = (entry: unknown): Playlist | null => {
       }
     } catch { safeName = 'Untitled'; }
     const safeItems = items.length > MAX_PLAYLIST_ITEMS ? items.slice(0, MAX_PLAYLIST_ITEMS) : items;
-    const safeMode: Playlist['mode'] = mode === 'photos_only' || mode === 'workshop_only' || mode === 'mixed' ? mode : 'mixed';
+    // Object-form mode parity (round-49): `{photos_only: null}` reads
+    // as its variant (a missing/invalid mode still falls back to mixed
+    // in this partial-entry snapshot).
+    const safeMode: Playlist['mode'] = canonicalPlaylistMode(mode) ?? 'mixed';
     const effectiveMode: Playlist['mode'] = safeItems.length > 0
       && !safeItems.some((i) => safeMode === 'mixed' ? true : safeMode === 'photos_only' ? i.kind === 'photo_api_draw' : i.kind === 'workshop')
       ? 'mixed'
@@ -506,7 +575,7 @@ export function parsePlaylistExport(raw: string): PlaylistExportFile {
   const rawPresets = Array.isArray(data.presets) ? data.presets : [];
   // Trim ids/names like playlists above: padded values would miss their wallpaper
   // lookup (and the duplicate-name check) downstream.
-  const validPresets = rawPresets.filter(isValidPreset).map((p) => ({ ...p, presetId: rustTrim(p.presetId), wallpaperId: rustTrim(p.wallpaperId), name: rustTrim(p.name) }));
+  const validPresets = rawPresets.filter(isValidPreset).map((p) => ({ ...p, presetId: rustTrim(p.presetId), wallpaperId: canonicalWallpaperIdValue(p.wallpaperId), name: rustTrim(p.name) }));
   // Aggregate budget: stop admitting presets once the total property count
   // would exceed the cap (the rest count as dropped, like invalid ones).
   let totalPresetProperties = 0;
@@ -942,13 +1011,17 @@ export const PlaylistsView: React.FC<{
       const explicitRaw: unknown = draftStash.photosExplicit;
       stashPhotosExplicit = typeof explicitRaw === 'boolean' ? explicitRaw : undefined;
     } catch { return true; }
-    // Guarded items access: a non-array/malformed items list cannot prove
-    // the stash clean against a derived seed, so it reads dirty (with a
-    // stash present) instead of throwing `.some`/`.filter` in render.
-    const originalItems: unknown = draftOriginal.items;
+    // Guarded items/mode access (round-49): a throwing `items`/`mode`
+    // getter on the original cannot prove the stash clean against a
+    // derived seed, so it reads dirty (with a stash present) instead
+    // of throwing out of render. Both reads are snapshotted ONCE here.
+    let originalItems: unknown;
+    let originalMode: unknown;
+    try { originalItems = draftOriginal.items; } catch { return true; }
+    try { originalMode = draftOriginal.mode; } catch { return true; }
     if (!Array.isArray(originalItems)) return true;
     const itemKind = (i: unknown): unknown => { try { return (i as { kind?: unknown } | null)?.kind; } catch { return undefined; } };
-    const derivedPhotosExplicit = originalItems.some((i) => itemKind(i) === 'photo_api_draw') || draftOriginal.mode === 'mixed';
+    const derivedPhotosExplicit = originalItems.some((i) => itemKind(i) === 'photo_api_draw') || originalMode === 'mixed';
     // Normalize a lone synthetic fallback draw out of BOTH sides: going
     // workshop_only -> mixed inserts one forced draw (no real pick), and
     // returning mixed -> workshop_only captures that draw into the stash
@@ -963,7 +1036,8 @@ export const PlaylistsView: React.FC<{
       // index reads in render); stringify guarded like the draft compare.
       const safeWorkshop = Array.isArray(workshop) ? workshop : [];
       const safePhotos = Array.isArray(photos) ? photos : [];
-      const loneDraw = safePhotos.length === 1 && itemKind(safePhotos[0]) === 'photo_api_draw';
+      let loneDraw = false;
+      try { loneDraw = safePhotos.length === 1 && itemKind(safePhotos[0]) === 'photo_api_draw'; } catch { loneDraw = false; }
       return safeJsonStringify({
         workshop: safeWorkshop,
         photos: loneDraw ? [] : safePhotos,
@@ -1421,15 +1495,26 @@ export const PlaylistsView: React.FC<{
     // copies (null for invalid entries — validity below names them)
     // drive the referenced-preset set, the item cap, the duplicate
     // loop, and the written file.
-    const canonicalPlaylists: Array<Playlist | null> = livePlaylists.map((p) => {
-      try { return canonicalizePlaylist(p); } catch { return null; }
-    });
+    // Index loop (round-49): `.map` preserves sparse holes as holes,
+    // and for-of/filter then silently SKIPS them — a hole must read as
+    // an invalid entry (canonical null, refused below), never vanish.
+    const canonicalPlaylists: Array<Playlist | null> = [];
+    for (let playlistIndex = 0; playlistIndex < livePlaylists.length; playlistIndex += 1) {
+      let canonicalEntry: Playlist | null = null;
+      try { canonicalEntry = canonicalizePlaylist(livePlaylists[playlistIndex]); } catch { canonicalEntry = null; }
+      canonicalPlaylists.push(canonicalEntry);
+    }
     const referenced = new Set<string>();
     for (const cp of canonicalPlaylists) {
       if (!cp) continue;
       for (const i of cp.items) {
         try {
-          if (i.kind === 'workshop') referenced.add(rustTrim(i.wallpaperId));
+          // Canonical numeric equivalence (round-49): `workshop:00123`
+          // and `123` reference the same wallpaper's presets.
+          if (i.kind === 'workshop') {
+            const refKey = canonicalWallpaperIdKey(i.wallpaperId);
+            if (refKey !== null) referenced.add(refKey);
+          }
         } catch { /* item unreadable: validity below names its playlist */ }
       }
     }
@@ -1452,18 +1537,26 @@ export const PlaylistsView: React.FC<{
     };
     for (const [id, list] of Object.entries(livePresetsByWallpaper)) {
       let keyMatches = false;
-      try { keyMatches = referenced.has(rustTrim(id)); } catch { keyMatches = false; }
+      try {
+        const keyCanon = canonicalWallpaperIdKey(id);
+        keyMatches = keyCanon !== null && referenced.has(keyCanon);
+      } catch { keyMatches = false; }
       const presetMatches = (preset: unknown): boolean => {
         if (keyMatches) return true;
         try {
           const fieldId: unknown = (preset as { wallpaperId?: unknown } | null)?.wallpaperId;
-          return typeof fieldId === 'string' && referenced.has(rustTrim(fieldId));
+          const fieldCanon = canonicalWallpaperIdKey(fieldId);
+          return fieldCanon !== null && referenced.has(fieldCanon);
         } catch { return false; }
       };
       // A non-array list is preserved as one (invalid) entry so the
       // validity check below names it instead of silently dropping it.
+      // Index loop (round-49): a sparse hole in a REFERENCED list reads
+      // as an (invalid) undefined entry the validity check refuses,
+      // instead of being silently omitted by for-of.
       if (Array.isArray(list)) {
-        for (const preset of list as unknown[]) {
+        for (let presetIndex = 0; presetIndex < (list as unknown[]).length; presetIndex += 1) {
+          const preset: unknown = (list as unknown[])[presetIndex];
           if (presetMatches(preset)) pushExportPreset(preset);
         }
       } else if (presetMatches(list)) pushExportPreset(list);
@@ -1475,7 +1568,12 @@ export const PlaylistsView: React.FC<{
     // raw spellings ('Foo', 'foo', a URL ending '/album/Foo') canonicalize
     // to one slug and would dedupe on re-import, losing an entry.
     const seenCanonicalAlbumSlugs = new Set<string>();
-    const exportAlbumSlugs = liveSavedAlbums.map((a, i) => {
+    // Index loop (round-49): `.map` preserves sparse holes (JSON then
+    // writes them as silent nulls) — a hole must hit the invalid-entry
+    // refusal below instead of vanishing from the file.
+    const exportAlbumSlugs: string[] = [];
+    for (let i = 0; i < liveSavedAlbums.length; i += 1) {
+      const a: unknown = liveSavedAlbums[i];
       let slug: unknown;
       try { slug = (a as { albumSlug?: unknown } | null)?.albumSlug; } catch { slug = undefined; }
       // Name the offending entry (display name, else the raw slug) in the
@@ -1498,8 +1596,8 @@ export const PlaylistsView: React.FC<{
         throw new Error(`Duplicate album slug “${canonicalAlbumSlug}”${label && label !== canonicalAlbumSlug ? ` (album entry #${i + 1} “${label}”)` : ''} could not be saved to a file that can be loaded back: albums with the same canonical slug would be deduped on load, losing one. Fix or remove it first.`);
       }
       seenCanonicalAlbumSlugs.add(canonicalAlbumSlug);
-      return slug as string;
-    });
+      exportAlbumSlugs.push(slug as string);
+    }
     // Fail closed at the import caps (reused verbatim from parsePlaylistExport):
     // writing a full library past them would produce a file the import itself
     // rejects wholesale — a silent unimportable backup. Refuse with the reason
@@ -1599,14 +1697,24 @@ export const PlaylistsView: React.FC<{
     // import validators would be written to the file, toasted as saved, and
     // then silently dropped on re-import — refuse the export up front,
     // naming the offending entries, instead of backing up a lossy file.
-    const invalidPlaylists = livePlaylists.map((p, i) => ({ p, i })).filter(({ p }) => !isValidPlaylist(p));
+    // Index loop (round-49): `.map(...).filter(...)` silently skips
+    // sparse holes, so a hole playlist never reached the refusal.
+    const invalidPlaylists: Array<{ p: unknown; i: number }> = [];
+    for (let i = 0; i < livePlaylists.length; i += 1) {
+      const p: unknown = livePlaylists[i];
+      if (!isValidPlaylist(p)) invalidPlaylists.push({ p, i });
+    }
     if (invalidPlaylists.length > 0) {
       const shown = invalidPlaylists.slice(0, 5).map(({ p, i }) => `“${invalidEntryLabel(p, i)}”`).join(', ');
       const extra = invalidPlaylists.length > 5 ? ` +${invalidPlaylists.length - 5} more` : '';
       toast.error(new Error(`${plural(invalidPlaylists.length, 'playlist')} could not be saved to a file that can be loaded back (${shown}${extra}): ${invalidPlaylists.length === 1 ? 'it is' : 'they are'} invalid. Fix or remove ${invalidPlaylists.length === 1 ? 'it' : 'them'} first.`), 'Could not save the playlists');
       return;
     }
-    const invalidPresets = exportPresets.map((p, i) => ({ p, i })).filter(({ p }) => !isValidPreset(p));
+    const invalidPresets: Array<{ p: unknown; i: number }> = [];
+    for (let i = 0; i < exportPresets.length; i += 1) {
+      const p: unknown = exportPresets[i];
+      if (!isValidPreset(p)) invalidPresets.push({ p, i });
+    }
     if (invalidPresets.length > 0) {
       const shown = invalidPresets.slice(0, 5).map(({ p, i }) => `“${invalidEntryLabel(p, i)}”`).join(', ');
       const extra = invalidPresets.length > 5 ? ` +${invalidPresets.length - 5} more` : '';
@@ -1656,7 +1764,7 @@ export const PlaylistsView: React.FC<{
     // labels (playlist parity above).
     let duplicatePresetCount = 0;
     for (const preset of exportPresets) {
-      const key = `${rustTrim(preset.wallpaperId)}\u0000${rustTrim(preset.name)}`;
+      const key = `${canonicalWallpaperIdKey(preset.wallpaperId) ?? rustTrim(preset.wallpaperId)}\u0000${rustTrim(preset.name)}`;
       if (seenPresetNames.has(key)) {
         duplicatePresetCount += 1;
         const label = `“${rustTrim(preset.name)}”`;
@@ -1675,6 +1783,17 @@ export const PlaylistsView: React.FC<{
       toast.error(new Error(`Duplicate preset names could not be saved to a file that can be loaded back (${shown}${extra}): presets with the same name for the same wallpaper would be deduped on load, losing one. Rename ${duplicatePresetCount === 1 ? 'it' : 'them'} first.`), 'Could not save the playlists');
       return;
     }
+    // Index-looped file build (round-49): a null/hole slot must refuse
+    // (throw into the outer catch's toast), never silently omit a
+    // playlist from the backup via `.filter`.
+    const filePlaylists: Playlist[] = [];
+    for (let playlistIndex = 0; playlistIndex < canonicalPlaylists.length; playlistIndex += 1) {
+      const canonicalEntry = canonicalPlaylists[playlistIndex];
+      if (!canonicalEntry) {
+        throw new Error(`Playlist entry #${playlistIndex + 1} is invalid, so it could not be saved to a file that can be loaded back. Fix or remove it first.`);
+      }
+      filePlaylists.push(canonicalEntry);
+    }
     const file: PlaylistExportFile = {
       format: 'truongpaper-playlists',
       version: 1,
@@ -1683,7 +1802,7 @@ export const PlaylistsView: React.FC<{
       // same normalized copies the duplicate/cap checks judged, so a
       // seq-form store entry cannot round-trip differently than the
       // checks promised (validity above refused every null copy).
-      playlists: canonicalPlaylists.filter((p): p is Playlist => p !== null),
+      playlists: filePlaylists,
       presets: exportPresets,
       albumSlugs: exportAlbumSlugs,
     };
@@ -1774,10 +1893,17 @@ export const PlaylistsView: React.FC<{
       let targetWallpaperId: unknown = wallpaperId;
       try { targetWallpaperId = typeof wallpaperId === 'string' ? rustTrim(wallpaperId) : wallpaperId; } catch { targetWallpaperId = wallpaperId; }
       if (typeof targetWallpaperId !== 'string' || targetWallpaperId === '') return false;
+      // Canonical numeric equivalence (round-49): a preset filed under
+      // `workshop:00123` counts as already saved for `123` (and vice
+      // versa) — trim-only matching restored a duplicate.
+      const targetCanon = canonicalWallpaperIdKey(targetWallpaperId);
       const matchingLists: unknown[] = [];
       for (const [mapKey, listValue] of Object.entries(lists as Record<string, unknown>)) {
         try {
-          if (rustTrim(mapKey) === targetWallpaperId && Array.isArray(listValue)) matchingLists.push(listValue);
+          const mapCanon = canonicalWallpaperIdKey(mapKey);
+          if (mapCanon !== null && targetCanon !== null ? mapCanon === targetCanon : rustTrim(mapKey) === targetWallpaperId) {
+            if (Array.isArray(listValue)) matchingLists.push(listValue);
+          }
         } catch { /* unreadable key: skip this list */ }
       }
       if (matchingLists.length === 0) return false;
@@ -1824,14 +1950,22 @@ export const PlaylistsView: React.FC<{
         if (!Array.isArray(list)) return undefined;
         // Trim-match BOTH sides: a padded stored wallpaperId still
         // matches its trimmed preset counterpart (and vice versa).
+        // Canonical numeric equivalence (round-49): `workshop:00123`
+        // in the file matches installed `123` (installed check).
         let targetWallpaperId: string | null = null;
         try { targetWallpaperId = typeof wallpaperId === 'string' ? rustTrim(wallpaperId) : null; } catch { targetWallpaperId = null; }
         if (!targetWallpaperId) return undefined;
+        const targetCanon = canonicalWallpaperIdKey(targetWallpaperId);
         return list.find((w) => {
           try {
             if (!w || typeof w !== 'object') return false;
             const entryId: unknown = (w as { wallpaperId?: unknown }).wallpaperId;
-            return typeof entryId === 'string' && rustTrim(entryId) === targetWallpaperId;
+            if (typeof entryId !== 'string') return false;
+            if (targetCanon !== null) {
+              const entryCanon = canonicalWallpaperIdKey(entryId);
+              if (entryCanon !== null) return entryCanon === targetCanon;
+            }
+            return rustTrim(entryId) === targetWallpaperId;
           }
           catch { return false; }
         }) as WallpaperItem | undefined;

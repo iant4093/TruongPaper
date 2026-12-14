@@ -470,6 +470,55 @@ describe('round-44 #96 WriteQueue sibling-prefix boundary + key constructors', (
       vi.useRealTimers();
     }
   });
+
+  it('round-49 #96: PENDING-superseded failure VISIBILITY — a recorded failure becomes invisible to firstFailureSince while its superseding write is still PENDING (debouncing), a drain started then WAITS for the pending write and resolves on its success; if the pending write fails instead, drain + firstFailureSince surface the NEW error (seq advanced)', async () => {
+    const q = new WriteQueue(60_000);
+    const boom1 = new Error('first failure49');
+    const first = q.schedule('prop:w:pend49', vi.fn(async () => { throw boom1; }));
+    const firstOutcome = first.then(() => 'resolved', (e: unknown) => e);
+    q.flush('prop:');
+    await expect(firstOutcome).resolves.toBe(boom1);
+    expect(q.failureGeneration()).toBe(1);
+    expect(q.firstFailureSince('prop:', 0)).toEqual({ error: boom1, seq: 1, writeSeq: 1 });
+    // Superseding write scheduled but still PENDING (not flushed): the
+    // recorded failure is superseded-invisible — firstFailureSince
+    // must NOT keep reporting boom1 while its replacement is in flight.
+    let releaseSecond!: () => void;
+    const secondGate = new Promise<void>((resolve) => { releaseSecond = resolve; });
+    const write2 = vi.fn(async () => { await secondGate; });
+    const second = q.schedule('prop:w:pend49', write2);
+    expect(q.hasPending('prop:')).toBe(true);
+    expect(write2).not.toHaveBeenCalled(); // still debouncing
+    expect(q.firstFailureSince('prop:', 0)).toBeUndefined(); // invisible while pending
+    expect(q.failureGeneration()).toBe(1); // no new failure recorded yet
+    // A drain started NOW waits for the pending write instead of
+    // rejecting immediately with the superseded boom1.
+    let drainSettled: string | null = null;
+    const draining = q.drain('prop:').then(() => { drainSettled = 'resolved'; }, () => { drainSettled = 'rejected'; });
+    await actTick();
+    expect(drainSettled).toBeNull();
+    q.flush('prop:');
+    expect(write2).toHaveBeenCalledTimes(1);
+    releaseSecond();
+    await expect(second).resolves.toBeUndefined();
+    await draining;
+    expect(drainSettled).toBe('resolved');
+    expect(q.firstFailureSince('prop:', 0)).toBeUndefined();
+    expect(q.failureGeneration()).toBe(1);
+    // Twin: the superseding write FAILS — the NEW failure (seq 2)
+    // becomes the visible one and a fresh drain rejects with it.
+    const boom2 = new Error('second failure49');
+    const third = q.schedule('prop:w:pend49', vi.fn(async () => { throw boom2; }));
+    // While the failing write is still pending, the old record stays
+    // invisible (superseded by the pending write's seq).
+    expect(q.firstFailureSince('prop:', 0)).toBeUndefined();
+    const thirdOutcome = third.then(() => 'resolved', (e: unknown) => e);
+    q.flush('prop:');
+    await expect(thirdOutcome).resolves.toBe(boom2);
+    expect(q.failureGeneration()).toBe(2);
+    expect(q.firstFailureSince('prop:', 0)).toEqual({ error: boom2, seq: 2, writeSeq: 3 });
+    await expect(q.drain('prop:')).resolves.toBeUndefined(); // pre-drain boundary: seq == start is excluded
+  });
 });
 
 // Flush pending microtasks without advancing any timer.

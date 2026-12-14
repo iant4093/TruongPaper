@@ -1157,3 +1157,145 @@ describe('round-45 #95 LocalImport throwing rect/timer doubles', () => {
     expect(invokeMock).toHaveBeenCalledWith('library_import_local', { path: '/Users/me/clip.mp4' });
   });
 });
+
+describe('round-49 #95 LocalImport listener + foreign-dialog legs', () => {
+  it('throwing document.addEventListener on ONE mount leg (wheel) does not abort the remaining registrations: trigger renders, away pointerdown still closes the menu, unmount is clean', async () => {
+    const realAdd = document.addEventListener.bind(document);
+    const addSpy = vi.spyOn(document, 'addEventListener').mockImplementation((type: string, listener: EventListenerOrEventListenerObject, options?: boolean | AddEventListenerOptions) => {
+      if (type === 'wheel') throw new Error('wheel add exploded49');
+      realAdd(type, listener, options);
+    });
+    try {
+      const view = render(<LocalImport />);
+      const trigger = screen.getByRole('button', { name: /Import from computer/ });
+      expect(trigger).toBeTruthy();
+      // The pointerdown away leg SURVIVED the throwing wheel leg:
+      // open the menu, pointerdown outside closes it.
+      await act(async () => { fireEvent.click(trigger); });
+      expect(screen.getByRole('menu')).toBeTruthy();
+      await act(async () => { fireEvent.pointerDown(document.body); });
+      expect(screen.queryByRole('menu')).toBeNull();
+      // Later legs registered too (keydown): reopen and Escape closes.
+      await act(async () => { fireEvent.click(trigger); });
+      expect(screen.getByRole('menu')).toBeTruthy();
+      await act(async () => { fireEvent.keyDown(document, { key: 'Escape' }); });
+      expect(screen.queryByRole('menu')).toBeNull();
+      expect(() => view.unmount()).not.toThrow();
+    } finally {
+      addSpy.mockRestore();
+    }
+  });
+
+  it('throwing MENU-effect addEventListener (pointerup) does not abort later menu legs: Escape still closes the open menu', async () => {
+    const realAdd = document.addEventListener.bind(document);
+    let armed = false;
+    const addSpy = vi.spyOn(document, 'addEventListener').mockImplementation((type: string, listener: EventListenerOrEventListenerObject, options?: boolean | AddEventListenerOptions) => {
+      if (armed && type === 'pointerup') throw new Error('pointerup add exploded49');
+      realAdd(type, listener, options);
+    });
+    try {
+      render(<LocalImport />);
+      armed = true; // only the menu-open effect's registrations throw
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Import from computer/ })); });
+      expect(screen.getByRole('menu')).toBeTruthy();
+      // The keydown leg registered AFTER pointerup still closes on Escape.
+      await act(async () => { fireEvent.keyDown(document, { key: 'Escape' }); });
+      expect(screen.queryByRole('menu')).toBeNull();
+    } finally {
+      addSpy.mockRestore();
+    }
+  });
+
+  it('throwing removeEventListener on cleanup does not skip the remaining removals or the trailing state clear: unmount + menu-close are clean and a remount works', async () => {
+    const realRemove = document.removeEventListener.bind(document);
+    const removeSpy = vi.spyOn(document, 'removeEventListener').mockImplementation((type: string, listener: EventListenerOrEventListenerObject, options?: boolean | EventListenerOptions) => {
+      if (type === 'pointerdown') throw new Error('pointerdown remove exploded49');
+      realRemove(type, listener, options);
+    });
+    try {
+      const view = render(<LocalImport />);
+      const trigger = screen.getByRole('button', { name: /Import from computer/ });
+      await act(async () => { fireEvent.click(trigger); });
+      expect(screen.getByRole('menu')).toBeTruthy();
+      // Close via trigger: the menu-effect cleanup runs with a throwing
+      // pointerdown removal — the trailing clear + later removals must
+      // still run and nothing escapes.
+      await act(async () => { fireEvent.click(trigger); });
+      expect(screen.queryByRole('menu')).toBeNull();
+      // Every later menu-effect removal was still ATTEMPTED after the
+      // throwing pointerdown leg (keydown/focusout/focusin/visibilitychange).
+      const removedTypes = removeSpy.mock.calls.map(([type]) => type);
+      expect(removedTypes).toContain('keydown');
+      expect(removedTypes).toContain('focusout');
+      expect(() => view.unmount()).not.toThrow();
+    } finally {
+      removeSpy.mockRestore();
+    }
+    // Remount after the throwing cleanups: away/Escape legs all work.
+    render(<LocalImport />);
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Import from computer/ })); });
+    expect(screen.getByRole('menu')).toBeTruthy();
+    await act(async () => { fireEvent.pointerDown(document.body); });
+    expect(screen.queryByRole('menu')).toBeNull();
+  });
+
+  it('foreign DIALOG result shapes: number/object/array-of-non-strings resolve as silent cancel (no import invoke, no error status, busy released); array-of-string imports its first element; throwing index getter surfaces the error status with no import', async () => {
+    const silentShapes: Array<{ label: string; value: unknown }> = [
+      { label: 'number 42', value: 42 },
+      { label: 'plain object', value: { path: '/Users/me/clip.mp4' } },
+      { label: 'array of number', value: [42] },
+      { label: 'empty string in array', value: [''] },
+      { label: 'empty array', value: [] },
+      { label: 'boolean true', value: true },
+    ];
+    for (const { label, value } of silentShapes) {
+      const status = vi.fn();
+      openMock.mockReset();
+      openMock.mockResolvedValue(value as never);
+      invokeMock.mockClear();
+      render(<LocalImport onStatus={status} />);
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Import from computer/ })); });
+      await act(async () => { fireEvent.click(screen.getByRole('menuitem', { name: 'Video file' })); });
+      expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'library_import_local'), label).toBe(false);
+      expect(status, label).not.toHaveBeenCalled();
+      // Busy released: trigger live again with the default label.
+      const trigger = screen.getByRole('button', { name: /Import from computer/ }) as HTMLButtonElement;
+      expect(trigger.disabled, label).toBe(false);
+      expect(screen.queryByRole('menu'), label).toBeNull();
+      cleanup();
+    }
+    // Array-of-string (multiple-selection shape): the FIRST element is
+    // the path and imports normally.
+    {
+      const status = vi.fn();
+      openMock.mockReset();
+      openMock.mockResolvedValue(['/Users/me/from-array.mp4', '/Users/me/second.mp4'] as never);
+      invokeMock.mockClear();
+      render(<LocalImport onStatus={status} />);
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Import from computer/ })); });
+      await act(async () => { fireEvent.click(screen.getByRole('menuitem', { name: 'Video file' })); });
+      expect(invokeMock).toHaveBeenCalledWith('library_import_local', { path: '/Users/me/from-array.mp4' });
+      cleanup();
+    }
+    // Throwing array-index getter: extraction failure surfaces via the
+    // error status channel, imports nothing, and busy releases.
+    {
+      const status = vi.fn();
+      const hostileArray: unknown[] = ['/unused.mp4'];
+      Object.defineProperty(hostileArray, '0', {
+        configurable: true, enumerable: true,
+        get() { throw new Error('dialog index getter exploded49'); },
+      });
+      openMock.mockReset();
+      openMock.mockResolvedValue(hostileArray as never);
+      invokeMock.mockClear();
+      render(<LocalImport onStatus={status} />);
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Import from computer/ })); });
+      await act(async () => { fireEvent.click(screen.getByRole('menuitem', { name: 'Video file' })); });
+      expect(status).toHaveBeenCalledWith(expect.stringContaining('dialog index getter exploded49'));
+      expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'library_import_local')).toBe(false);
+      expect((screen.getByRole('button', { name: /Import from computer/ }) as HTMLButtonElement).disabled).toBe(false);
+      cleanup();
+    }
+  });
+});

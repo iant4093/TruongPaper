@@ -328,6 +328,36 @@ pub fn store_album_titles<'a>(
             }
         }
     }
+    // Truncate an oversized loaded map BEFORE the cap checks in the
+    // insert loop below: with the loaded map already over a cap, every
+    // incoming entry — even a replacement of an existing key, which
+    // adds no new entry — failed `new_count`/`new_total` and was
+    // skipped, so fresh catalog titles never landed and the post-loop
+    // truncation then kept (or dropped) the stale titles instead.
+    if titles.len() > MAX_ALBUM_TITLE_ENTRIES
+        || titles
+            .iter()
+            .map(|(slug, title)| slug.len() + title.len())
+            .sum::<usize>()
+            > MAX_ALBUM_TITLE_BYTES
+    {
+        let mut keys: Vec<String> = titles.keys().cloned().collect();
+        keys.sort();
+        let mut kept: HashMap<String, String> = HashMap::new();
+        let mut kept_bytes = 0usize;
+        for key in keys {
+            let title = titles.remove(&key).unwrap_or_default();
+            let entry_bytes = key.len() + title.len();
+            if kept.len() >= MAX_ALBUM_TITLE_ENTRIES
+                || kept_bytes.saturating_add(entry_bytes) > MAX_ALBUM_TITLE_BYTES
+            {
+                continue;
+            }
+            kept_bytes += entry_bytes;
+            kept.insert(key, title);
+        }
+        titles = kept;
+    }
     let mut total_bytes: usize = titles
         .iter()
         .map(|(slug, title)| slug.len() + title.len())
@@ -357,26 +387,6 @@ pub fn store_album_titles<'a>(
         }
         total_bytes = new_total;
         titles.insert(slug, title);
-    }
-    // A pre-existing oversized map (loaded above over both caps) is
-    // truncated deterministically (sorted keys) so the re-save is bounded.
-    if titles.len() > MAX_ALBUM_TITLE_ENTRIES || total_bytes > MAX_ALBUM_TITLE_BYTES {
-        let mut keys: Vec<String> = titles.keys().cloned().collect();
-        keys.sort();
-        let mut kept: HashMap<String, String> = HashMap::new();
-        let mut kept_bytes = 0usize;
-        for key in keys {
-            let title = titles.remove(&key).unwrap_or_default();
-            let entry_bytes = key.len() + title.len();
-            if kept.len() >= MAX_ALBUM_TITLE_ENTRIES
-                || kept_bytes.saturating_add(entry_bytes) > MAX_ALBUM_TITLE_BYTES
-            {
-                continue;
-            }
-            kept_bytes += entry_bytes;
-            kept.insert(key, title);
-        }
-        titles = kept;
     }
     if let Err(err) = set_setting(conn, SETTING_ALBUM_TITLES, &titles) {
         tracing::warn!("could not store album titles: {err}");

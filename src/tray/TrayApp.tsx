@@ -74,7 +74,13 @@ export const TrayApp: React.FC = () => {
       // error when the caller's landed check passes against the fresh state.
       if (landed) {
         try { await refreshLive(); } catch { /* fall through to the live check */ }
-        if (seq === refreshSeqRef.current && landed(useAppStore.getState())) return;
+        // The landed check itself is wrapped safe: a throwing `getState()`
+        // or a hostile state/entry read inside the caller's landed body
+        // degrades to "not landed" (the original error still surfaces
+        // below) instead of escaping this catch as an unhandled rejection.
+        let landedOk = false;
+        try { landedOk = seq === refreshSeqRef.current && landed(useAppStore.getState()); } catch { landedOk = false; }
+        if (landedOk) return;
       }
       if (seq === refreshSeqRef.current && !(error instanceof CancelledError)) setActionError(String(error));
     });
@@ -214,6 +220,32 @@ export const TrayApp: React.FC = () => {
   const isPaused = ((): boolean => {
     try { return !!activeMonitor?.userPaused; } catch { return false; }
   })();
+  // Guarded monitor snapshot for the display dropdown / name below: the
+  // list and each entry's `monitorId`/`name` are read under their own
+  // guards (a throwing getter degrades that FIELD to '' — the entry, and
+  // therefore the dropdown's count, is preserved, mirroring App's
+  // monitorKey encoding) instead of escaping render. Mirrors the guarded
+  // `activeMonitor` derivation above.
+  const guardedMonitorOptions = ((): Array<readonly [string, string]> => {
+    const out: Array<readonly [string, string]> = [];
+    try {
+      if (!Array.isArray(monitors)) return out;
+      for (const monitor of monitors) {
+        let id: unknown;
+        try { id = monitor?.monitorId; } catch { id = undefined; }
+        let name: unknown;
+        try { name = monitor?.name; } catch { name = undefined; }
+        out.push([typeof id === 'string' ? id : '', typeof name === 'string' ? name : ''] as const);
+      }
+    } catch { /* hostile list iteration: keep the entries read so far */ }
+    return out;
+  })();
+  const activeMonitorName = ((): string | undefined => {
+    try {
+      const name: unknown = activeMonitor?.name;
+      return typeof name === 'string' ? name : undefined;
+    } catch { return undefined; }
+  })();
   const { wallpaper: currentWallpaper, photo: currentPhoto } =
     currentWallpaperForMonitor(activeMonitor, wallpapers, photoStatus);
   const activeSourceKind = ((): string | undefined => {
@@ -222,13 +254,72 @@ export const TrayApp: React.FC = () => {
   const isPlaylist = activeSourceKind === 'playlist';
   const canRotate = isPlaylist || activeSourceKind === 'photo_api';
   const albumTitles = useAppStore((s) => s.photoStatus?.albumTitles);
-  const currentTitle = currentWallpaper?.title ?? (currentPhoto ? photoAlbumTitle(currentPhoto, albumTitles) : 'No wallpaper selected');
-  const currentPreview = wallpaperPreviewSrc(currentWallpaper) || photoPreviewSrc(currentPhoto);
-  const currentDetails = currentWallpaper
-    ? `${WALLPAPER_TYPE_LABEL[currentWallpaper.type]} · ${formatBytes(currentWallpaper.bytes)}`
-    : currentPhoto?.width && currentPhoto?.height
-      ? `${currentPhoto.width} × ${currentPhoto.height} · ${formatBytes(currentPhoto.bytes)}`
-      : null;
+  // Guarded current-item derivations: every field read (`title`,
+  // `albumSlug`, `filePath` via the preview helpers, `type`/`bytes`,
+  // photo dims/`isFavorite`) is captured under its own guard — a throwing
+  // getter on a seeded/foreign entry degrades that leg to its fallback
+  // instead of escaping render into the tray boundary.
+  const currentPhotoIsFavorite = ((): boolean => {
+    try { return !!currentPhoto?.isFavorite; } catch { return false; }
+  })();
+  const currentTitle = ((): string => {
+    let wallpaperTitle: unknown;
+    try { wallpaperTitle = currentWallpaper?.title; } catch { wallpaperTitle = undefined; }
+    if (typeof wallpaperTitle === 'string') return wallpaperTitle;
+    if (currentPhoto) {
+      try {
+        const photoTitle: unknown = photoAlbumTitle(currentPhoto, albumTitles);
+        if (typeof photoTitle === 'string') return photoTitle;
+      } catch { /* fall through to the default */ }
+    }
+    return 'No wallpaper selected';
+  })();
+  const currentPreview = ((): string | undefined => {
+    try {
+      const wallpaperSrc = wallpaperPreviewSrc(currentWallpaper);
+      if (wallpaperSrc) return wallpaperSrc;
+    } catch { /* fall through to the photo preview */ }
+    try { return photoPreviewSrc(currentPhoto); } catch { return undefined; }
+  })();
+  const currentDetails = ((): string | null => {
+    try {
+      if (currentWallpaper) {
+        let typeLabel: string | undefined;
+        try {
+          const type: unknown = currentWallpaper.type;
+          typeLabel = typeof type === 'string' && Object.hasOwn(WALLPAPER_TYPE_LABEL, type)
+            ? WALLPAPER_TYPE_LABEL[type as keyof typeof WALLPAPER_TYPE_LABEL] : undefined;
+        } catch { typeLabel = undefined; }
+        let bytes: unknown;
+        try { bytes = currentWallpaper.bytes; } catch { bytes = undefined; }
+        return `${typeLabel ?? 'Wallpaper'} · ${formatBytes(typeof bytes === 'number' ? bytes : 0)}`;
+      }
+      let width: unknown;
+      let height: unknown;
+      try { width = currentPhoto?.width; } catch { width = undefined; }
+      try { height = currentPhoto?.height; } catch { height = undefined; }
+      if (width && height) {
+        let bytes: unknown;
+        try { bytes = currentPhoto?.bytes; } catch { bytes = undefined; }
+        return `${String(width)} × ${String(height)} · ${formatBytes(typeof bytes === 'number' ? bytes : 0)}`;
+      }
+      return null;
+    } catch { return null; }
+  })();
+  // Guarded photo-status legs for the cache line below (throwing
+  // `cachedBytes`/`offline` getters degrade to 0/false, never render).
+  const hasPhotoStatus = ((): boolean => {
+    try { return !!photoStatus; } catch { return false; }
+  })();
+  const photoCachedBytes = ((): number => {
+    try {
+      const value: unknown = photoStatus?.cachedBytes;
+      return typeof value === 'number' ? value : 0;
+    } catch { return 0; }
+  })();
+  const photoOffline = ((): boolean => {
+    try { return !!photoStatus?.offline; } catch { return false; }
+  })();
 
   const loadFailure = ((): typeof wallpaperErrors[string] | undefined => {
     try {
@@ -354,9 +445,18 @@ export const TrayApp: React.FC = () => {
         // kinds); if the item tuple moved, the advance worked — don't show
         // the rejection as a failure.
         try { await refreshLive(); } catch { /* fall through to the tuple check */ }
-        const fresh = useAppStore.getState();
-        const freshMonitor = fresh.monitors.find((m) => m.monitorId === monitorId);
-        if (freshMonitor && itemTuple(freshMonitor, fresh.photoStatus) !== beforeTuple) {
+        const fresh = ((): ReturnType<typeof useAppStore.getState> | null => {
+          try { return useAppStore.getState(); } catch { return null; }
+        })();
+        const freshMonitor = ((): MonitorInfo | undefined => {
+          if (!fresh) return undefined;
+          try {
+            return Array.isArray(fresh.monitors)
+              ? fresh.monitors.find((m) => { try { return m?.monitorId === monitorId; } catch { return false; } })
+              : undefined;
+          } catch { return undefined; }
+        })();
+        if (fresh && freshMonitor && itemTuple(freshMonitor, fresh.photoStatus) !== beforeTuple) {
           clearSwitchMark();
           return;
         }
@@ -400,7 +500,13 @@ export const TrayApp: React.FC = () => {
     if (pending.size === 0) return;
     const cleared: string[] = [];
     pending.forEach((before, monitorId) => {
-      const monitor = monitors.find((m) => m.monitorId === monitorId);
+      const monitor = ((): MonitorInfo | undefined => {
+        try {
+          return Array.isArray(monitors)
+            ? monitors.find((m) => { try { return m?.monitorId === monitorId; } catch { return false; } })
+            : undefined;
+        } catch { return undefined; }
+      })();
       if (!monitor || itemTuple(monitor, photoStatus) !== before.tuple) cleared.push(monitorId);
     });
     if (cleared.length === 0) return;
@@ -420,7 +526,14 @@ export const TrayApp: React.FC = () => {
   const hidePhoto = async () => {
     if (!activeMonitorId || !currentPhoto || switching || retryingLoad) return;
     const monitorId = activeMonitorId;
-    const photoId = currentPhoto.id;
+    // Guarded capture: a throwing/non-string `id` getter on the current
+    // photo aborts the hide instead of escaping the click handler.
+    let photoId: string;
+    try {
+      const capturedId: unknown = currentPhoto.id;
+      if (typeof capturedId !== 'string' || !capturedId) return;
+      photoId = capturedId;
+    } catch { return; }
     const seq = ++refreshSeqRef.current;
     setActionError(null);
     setSwitchingMonitorIds((set) => new Set(set).add(monitorId));
@@ -431,11 +544,25 @@ export const TrayApp: React.FC = () => {
       // photo has moved on from the hidden one, the skip worked — no error
       // over a successful hide.
       try { await refreshLive(); } catch { /* fall through to the live check */ }
-      const fresh = useAppStore.getState();
-      const freshMonitor = fresh.monitors.find((m) => m.monitorId === monitorId);
-      const freshPhotoId = freshMonitor
-        ? currentWallpaperForMonitor(freshMonitor, fresh.wallpapers, fresh.photoStatus).photo?.id ?? null
-        : null;
+      const fresh = ((): ReturnType<typeof useAppStore.getState> | null => {
+        try { return useAppStore.getState(); } catch { return null; }
+      })();
+      const freshMonitor = ((): MonitorInfo | undefined => {
+        if (!fresh) return undefined;
+        try {
+          return Array.isArray(fresh.monitors)
+            ? fresh.monitors.find((m) => { try { return m?.monitorId === monitorId; } catch { return false; } })
+            : undefined;
+        } catch { return undefined; }
+      })();
+      const freshPhotoId = ((): string | null => {
+        if (!fresh || !freshMonitor) return null;
+        try {
+          const freshPhoto = currentWallpaperForMonitor(freshMonitor, fresh.wallpapers, fresh.photoStatus).photo;
+          const freshId: unknown = freshPhoto?.id;
+          return typeof freshId === 'string' ? freshId : null;
+        } catch { return photoId; }
+      })();
       const advanced = !!freshMonitor && freshPhotoId !== photoId;
       if (!advanced && seq === refreshSeqRef.current && !(error instanceof CancelledError)) setActionError(String(error));
     } finally {
@@ -484,9 +611,9 @@ export const TrayApp: React.FC = () => {
         </div>
       </div>
 
-      {monitors.length > 1 && (
+      {guardedMonitorOptions.length > 1 && (
         <Dropdown label="Display" className="tray-display" value={activeMonitorId ?? ''}
-          options={monitors.map((m) => [m.monitorId, m.name] as const)} onChange={switchDisplay} />
+          options={guardedMonitorOptions} onChange={switchDisplay} />
       )}
 
       <div className="card tray-wallpaper-card">
@@ -536,21 +663,53 @@ export const TrayApp: React.FC = () => {
                 aria-busy={favoritePendingId !== null}
                 onClick={() => {
                   if (favoritePendingId !== null) return;
-                  const photoId = currentPhoto.id;
-                  const target = !currentPhoto.isFavorite;
+                  // Guarded capture: a throwing/non-string `id` (or an
+                  // unreadable `isFavorite`) aborts the click instead of
+                  // escaping the handler.
+                  let photoId: string;
+                  let target: boolean;
+                  try {
+                    const capturedId: unknown = currentPhoto.id;
+                    if (typeof capturedId !== 'string' || !capturedId) return;
+                    photoId = capturedId;
+                    target = !currentPhotoIsFavorite;
+                  } catch { return; }
                   setFavoritePendingId(photoId);
                   run(() => setPhotoFavorite(photoId, target).finally(() => {
                     setFavoritePendingId((pending) => (pending === photoId ? null : pending));
                   }), (state) => {
-                    const ps = state.photoStatus;
-                    if (!ps) return false;
-                    const inFavorites = ps.favoritePhotos?.some((p) => p.id === photoId);
-                    if (target) return !!inFavorites;
-                    const entry = [...Object.values(ps.currentPhotoByMonitor ?? {}), ...(ps.unusedQueue ?? [])].find((p) => p?.id === photoId);
-                    return !inFavorites && entry?.isFavorite !== true;
+                    // Guarded landed body: hostile photo-status reads
+                    // (throwing getters, non-array lists, throwing entry
+                    // ids) degrade to "not landed" instead of escaping
+                    // run()'s catch.
+                    try {
+                      const ps = state.photoStatus;
+                      if (!ps) return false;
+                      let favoritePhotos: unknown;
+                      try { favoritePhotos = ps.favoritePhotos; } catch { favoritePhotos = undefined; }
+                      const inFavorites = Array.isArray(favoritePhotos)
+                        ? favoritePhotos.some((p) => { try { return !!p && p.id === photoId; } catch { return false; } })
+                        : false;
+                      if (target) return !!inFavorites;
+                      let currentByMonitor: unknown;
+                      try { currentByMonitor = ps.currentPhotoByMonitor; } catch { currentByMonitor = undefined; }
+                      let currentEntries: unknown[] = [];
+                      try {
+                        currentEntries = currentByMonitor && typeof currentByMonitor === 'object'
+                          ? Object.values(currentByMonitor) : [];
+                      } catch { currentEntries = []; }
+                      let unusedQueue: unknown;
+                      try { unusedQueue = ps.unusedQueue; } catch { unusedQueue = undefined; }
+                      const queueEntries: unknown[] = Array.isArray(unusedQueue) ? unusedQueue : [];
+                      const entry = [...currentEntries, ...queueEntries]
+                        .find((p) => { try { return !!p && (p as { id?: unknown }).id === photoId; } catch { return false; } }) as { isFavorite?: unknown } | undefined;
+                      let entryIsFavorite = false;
+                      try { entryIsFavorite = entry?.isFavorite === true; } catch { entryIsFavorite = false; }
+                      return !inFavorites && !entryIsFavorite;
+                    } catch { return false; }
                   });
                 }}>
-                {currentPhoto.isFavorite ? '★ Favorited' : '☆ Favorite'}
+                {currentPhotoIsFavorite ? '★ Favorited' : '☆ Favorite'}
               </button>
               <button
                 type="button"
@@ -574,7 +733,7 @@ export const TrayApp: React.FC = () => {
           )}
           {loadFailure && activeMonitorId && (
             <LoadErrorCard className="tray-load-error" title={failedTitle} message={loadFailureMessage}
-              monitorName={monitors.length > 1 ? activeMonitor?.name : undefined}
+              monitorName={guardedMonitorOptions.length > 1 ? activeMonitorName : undefined}
               retrying={retryingLoad}
               actionsDisabled={switching}
               onRetry={retryLoad} onDismiss={() => dismissWallpaperError(activeMonitorId)} />
@@ -583,13 +742,19 @@ export const TrayApp: React.FC = () => {
         </div>
       </div>
 
-      {photoStatus && (
+      {hasPhotoStatus && (
         <div className="tray-cache-status">
-          {formatBytes(photoStatus.cachedBytes)} cached
-          {photoStatus.offline && (
+          {formatBytes(photoCachedBytes)} cached
+          {photoOffline && (
             <div className="tray-offline" role="status">
               {OFFLINE_NOTICE}{' '}
-              <button type="button" className="button button-quiet" onClick={() => run(retryPhotoNow, (state) => !!state.photoStatus && !state.photoStatus.offline)}>Retry now</button>
+              <button type="button" className="button button-quiet" onClick={() => run(retryPhotoNow, (state) => {
+                try {
+                  const ps = state.photoStatus;
+                  if (!ps) return false;
+                  try { return !ps.offline; } catch { return false; }
+                } catch { return false; }
+              })}>Retry now</button>
             </div>
           )}
         </div>

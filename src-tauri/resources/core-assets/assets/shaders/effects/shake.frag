@@ -20,8 +20,10 @@ uniform vec2 g_Bounds; // {"material":"bounds","label":"ui_editor_properties_bou
 // (x: moving out, y: coming back); bounds clip the swing range.
 #if NOISE
 float TpShakeWave(float tt) { return (sin(tt) + 0.5 * sin(tt * 2.17 + 1.3) + 0.25 * sin(tt * 4.31 + 2.1)) / 1.75; }
+float TpShakeWaveDeriv(float tt) { return (cos(tt) + 0.5 * 2.17 * cos(tt * 2.17 + 1.3) + 0.25 * 4.31 * cos(tt * 4.31 + 2.1)) / 1.75; }
 #else
 float TpShakeWave(float tt) { return sin(tt); }
+float TpShakeWaveDeriv(float tt) { return cos(tt); }
 #endif
 
 void main() {
@@ -33,10 +35,12 @@ void main() {
 	float t = g_Speed * g_Time + phase;
 	float wave = TpShakeWave(t);
 	float s = wave * 0.5 + 0.5;
-	// Friction branch by the wave's own direction of travel: the numeric
+	// Friction branch by the wave's own direction of travel: the analytic
 	// derivative sign of the (possibly multi-sine NOISE) wave, not cos(t)
-	// (whose sign only matches d/dt sin(t)).
-	float wave_deriv = TpShakeWave(t + 0.001) - wave;
+	// (whose sign only matches d/dt sin(t)). No finite-difference step: the
+	// 0.001 probe quantised the branch near wave extrema where the true
+	// derivative crosses zero within one step.
+	float wave_deriv = TpShakeWaveDeriv(t);
 	s = mix(1.0 - pow(1.0 - s, max(g_Friction.x, 0.01)), pow(s, max(g_Friction.y, 0.01)), step(0.0, wave_deriv));
 	s = saturate((s - g_Bounds.x) / max(g_Bounds.y - g_Bounds.x, 0.0001));
 #if DIRECTION == 1

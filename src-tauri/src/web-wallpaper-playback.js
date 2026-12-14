@@ -1758,8 +1758,24 @@
       return Promise.resolve();
     }
     trackMedia(this);
-    const result = play.call(this);
-    result?.catch(() => { if (this.paused) activeMedia.delete(this); });
+    // Sync native throw (round-49): a native `play()` that throws
+    // synchronously instead of returning a rejected promise must not
+    // leave this element in `activeMedia` (added by `trackMedia`
+    // above) as if it were playing — clean it out, then rethrow so
+    // the page still sees the native failure. Mirrors the internal
+    // replay sites' catch-delete.
+    let result;
+    try {
+      result = play.call(this);
+    } catch (err) {
+      activeMedia.delete(this);
+      throw err;
+    }
+    // Guarded `paused` read in the rejection leg (round-49, mirroring
+    // the internal replay sites): a throwing getter must not escape
+    // the rejection handler as an unhandled rejection; on throw the
+    // element simply stays tracked for this sweep.
+    result?.catch(() => { try { if (this.paused) activeMedia.delete(this); } catch {} });
     return result;
   };
 
@@ -2850,7 +2866,16 @@
         // (round-37, via the guarded helper): a throwing `id` getter
         // skips only this animation's reveal check, never the sweep.
         if (isRevealAnimation(animation)) continue;
-        if (animation.playState === 'running') {
+        // Guarded `playState` read (round-49, twin of the seek-trap
+        // read in `wrapAnimationPause`): a throwing getter must not
+        // fall into the per-animation catch and skip this animation
+        // entirely — unknown state reads as running, so it is still
+        // host-paused below (`hostPauseAnimation` also installs the
+        // seek traps via `wrapAnimationPause`) instead of running
+        // through the host pause untrapped.
+        let playState;
+        try { playState = animation.playState; } catch { playState = 'running'; }
+        if (playState === 'running') {
           hostPauseAnimation(animation);
         } else {
           // Idle/finished (and page-paused) animations are not tracked
@@ -2882,8 +2907,18 @@
           // rate at creation (the `animationstart` listener would only catch it later,
           // and only for CSS-driven starts).
           if (rate !== 1) syncAnimationRate(animation);
+          // Guarded `playState` read (round-49, as in the pause
+          // sweep): unknown (throwing) reads as running, so a
+          // just-started animation is still host-paused below
+          // (installing the seek traps too) instead of escaping
+          // through the outer catch untrapped. Read only while
+          // paused, preserving the original short-circuit.
+          let playState;
+          if (paused) {
+            try { playState = animation.playState; } catch { playState = 'running'; }
+          }
           // The host's reveal exemption, as in the pause sweep: never freeze it.
-          if (paused && animation.playState === 'running') {
+          if (paused && playState === 'running') {
             try {
               hostPauseAnimation(animation);
             } catch {}
@@ -2931,7 +2966,16 @@
                 this.playbackRate = sign * rate;
               } catch {}
             }
-            if (paused && this.playState === 'running') {
+            // Guarded `playState` read (round-49, as in the pause
+            // sweep): unknown reads as running, so the just-started
+            // animation is still host-paused (seek traps installed
+            // by `wrapAnimationPause` inside it) instead of escaping
+            // through the outer catch running through the pause.
+            let playState;
+            if (paused) {
+              try { playState = this.playState; } catch { playState = 'running'; }
+            }
+            if (paused && playState === 'running') {
               try { hostPauseAnimation(this); } catch {}
             } else if (paused) {
               try { wrapAnimationPause(this); } catch {}
@@ -2956,7 +3000,16 @@
       try {
         if (animation && !isRevealAnimation(animation)) {
           if (rate !== 1) syncAnimationRate(animation);
-          if (paused && animation.playState === 'running') {
+          // Guarded `playState` read (round-49, as in the pause
+          // sweep): unknown reads as running, so the autoplaying
+          // animation is still host-paused (seek traps installed)
+          // instead of escaping through the outer catch running
+          // through the pause.
+          let playState;
+          if (paused) {
+            try { playState = animation.playState; } catch { playState = 'running'; }
+          }
+          if (paused && playState === 'running') {
             try { hostPauseAnimation(animation); } catch {}
           } else if (paused) {
             try { wrapAnimationPause(animation); } catch {}
@@ -3936,7 +3989,15 @@
         // (OfflineAudioContext, tracked via a node's `context`) are
         // skipped, not fatal.
         try {
-          if (context.state === 'running' && typeof context.suspend === 'function') {
+          // Guarded `state` read (round-49, twin of the connect/ctor
+          // wraps above): a throwing getter must not skip this
+          // context through the outer catch — unknown state reads as
+          // running, so the context is still added to the host
+          // suspended set and host-suspended (suspending a non-running
+          // context is a no-op) instead of sounding through the pause.
+          let running;
+          try { running = context.state === 'running'; } catch { running = true; }
+          if (running && typeof context.suspend === 'function') {
             addSuspendedContext(context);
             callHostSuspend(context).catch(() => {});
           }
@@ -4065,6 +4126,14 @@
             element.play()?.catch(() => {});
           } else if (!ended) {
             element.play()?.catch(() => {});
+          } else {
+            // Ended without a deferred-restart intent: the replay is
+            // skipped and the intent is spent (round-49), but no
+            // `ended` event will refire to drop this element from
+            // `activeMedia` — delete it here, mirroring the
+            // ended-reattach cleanup, instead of leaving it tracked
+            // for every later volume/rate sweep.
+            activeMedia.delete(element);
           }
         } catch {
           clearDeferredPlay(element);

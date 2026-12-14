@@ -2411,6 +2411,23 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
     groupMembersByKey.set(groupKey, members);
   }
 
+  // Guarded adjustment numerics (round-49): a foreign adjustments
+  // object (non-numeric playbackSpeed/volume, a throwing getter)
+  // must render with numeric fallbacks instead of throwing on
+  // `.toFixed` or posing a non-numeric slider value.
+  const safeVolume: number = ((): number => {
+    try {
+      const v: unknown = (adjustments as { volume?: unknown } | null | undefined)?.volume;
+      return typeof v === 'number' && Number.isFinite(v) ? v : 1;
+    } catch { return 1; }
+  })();
+  const safePlaybackSpeed: number = ((): number => {
+    try {
+      const v: unknown = (adjustments as { playbackSpeed?: unknown } | null | undefined)?.playbackSpeed;
+      return typeof v === 'number' && Number.isFinite(v) ? v : 1;
+    } catch { return 1; }
+  })();
+
   return (
     <div className="property-inspector">
       {typeof project.type === 'string' && project.type.trim().toLowerCase() === 'scene' && (
@@ -2429,7 +2446,7 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
         <label className="property-field">
           <span className="property-row">
             <span>Master Volume</span>
-            <span className="property-value" aria-hidden="true">{Math.round(adjustments.volume * 100)}%</span>
+            <span className="property-value" aria-hidden="true">{Math.round(safeVolume * 100)}%</span>
           </span>
           <input
             type="range"
@@ -2437,7 +2454,7 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
             min={0}
             max={1}
             step={0.01}
-            value={adjustments.volume}
+            value={safeVolume}
             onChange={(e) => handleAdjustmentChange({ volume: Number(e.target.value) })}
             {...flushHandlers}
           />
@@ -2445,15 +2462,15 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
         <label className="property-field">
           <span className="property-row">
             <span>Playback Speed</span>
-            <span className="property-value" aria-hidden="true">{adjustments.playbackSpeed.toFixed(2)}x</span>
+            <span className="property-value" aria-hidden="true">{safePlaybackSpeed.toFixed(2)}x</span>
           </span>
           <input
             type="range"
             className="slider"
             min={0.1}
-            max={Math.max(2, adjustments.playbackSpeed)}
+            max={Math.max(2, safePlaybackSpeed)}
             step={0.05}
-            value={adjustments.playbackSpeed}
+            value={safePlaybackSpeed}
             onChange={(e) => handleAdjustmentChange({ playbackSpeed: Number(e.target.value) })}
             {...flushHandlers}
           />

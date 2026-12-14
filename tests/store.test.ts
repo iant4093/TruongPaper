@@ -24,7 +24,7 @@ vi.mock('@tauri-apps/api/event', () => ({
   emit: vi.fn(async () => undefined),
 }));
 
-import { compareSavedAlbums, legacyAlbumsToMigrate, mergeNewWallpapers, useAppStore } from '../src/store/useAppStore';
+import { compareSavedAlbums, currentWallpaperForMonitor, legacyAlbumsToMigrate, mergeNewWallpapers, useAppStore } from '../src/store/useAppStore';
 import { useFeedback } from '../src/store/feedback';
 import { IPC_COMMANDS } from '../src/types/ipc';
 
@@ -8266,5 +8266,368 @@ describe('round-48 #91 store/mock legs', () => {
     await runGatedPhase(() => {
       diagnostics({ payload: { wallpaperId: 'workshop:gone48', messages: ['arrived48'] } });
     }, true);
+  });
+});
+
+describe('round-49 #91 store legs', () => {
+  it('currentWallpaperForMonitor per-half legs (direct import): throwing activeWallpaperId keeps the photo half; throwing monitorId keeps the wallpaper half; throwing source kind / throwing entry id / throwing photo map each degrade only their half', () => {
+    const photo = { id: 'photo-49', albumSlug: 'album-49' } as never;
+    const photoStatus = { ...status, currentPhotoByMonitor: { M1: photo } } as never;
+    const goodWallpaper = { wallpaperId: 'w-good49', title: 'Good49', type: 'video' } as never;
+    const wallpapers = [goodWallpaper] as never;
+    // Control: both halves resolve independently.
+    expect(currentWallpaperForMonitor(
+      { monitorId: 'M1', activeWallpaperId: 'w-good49', activeSource: { kind: 'workshop', wallpaperId: 'w-good49' } } as never,
+      wallpapers, photoStatus,
+    )).toEqual({ wallpaper: goodWallpaper, photo: undefined });
+    expect(currentWallpaperForMonitor(
+      { monitorId: 'M1', activeWallpaperId: null, activeSource: { kind: 'photo_api' } } as never,
+      wallpapers, photoStatus,
+    ).photo).toBe(photo);
+    // A — throwing activeWallpaperId: wallpaper half lost, PHOTO half lands.
+    {
+      const monitor: Record<string, unknown> = { monitorId: 'M1', activeSource: { kind: 'photo_api' } };
+      Object.defineProperty(monitor, 'activeWallpaperId', { configurable: true, get() { throw new Error('activeWallpaperId exploded49'); } });
+      const resolved = currentWallpaperForMonitor(monitor as never, wallpapers, photoStatus);
+      expect(resolved.wallpaper).toBeUndefined();
+      expect(resolved.photo).toBe(photo);
+    }
+    // B — throwing monitorId: PHOTO half lost, wallpaper half lands.
+    {
+      const monitor: Record<string, unknown> = { activeWallpaperId: 'w-good49', activeSource: { kind: 'photo_api' } };
+      Object.defineProperty(monitor, 'monitorId', { configurable: true, get() { throw new Error('monitorId exploded49'); } });
+      const resolved = currentWallpaperForMonitor(monitor as never, wallpapers, photoStatus);
+      expect(resolved.wallpaper).toBe(goodWallpaper);
+      expect(resolved.photo).toBeUndefined();
+    }
+    // C — throwing activeSource getter: photo half lost, wallpaper lands.
+    {
+      const monitor: Record<string, unknown> = { monitorId: 'M1', activeWallpaperId: 'w-good49' };
+      Object.defineProperty(monitor, 'activeSource', { configurable: true, get() { throw new Error('activeSource exploded49'); } });
+      const resolved = currentWallpaperForMonitor(monitor as never, wallpapers, photoStatus);
+      expect(resolved.wallpaper).toBe(goodWallpaper);
+      expect(resolved.photo).toBeUndefined();
+    }
+    // D — throwing wallpaperId entry AHEAD of the good entry: the find
+    // skips it per-entry and still resolves the good wallpaper.
+    {
+      const throwingEntry: Record<string, unknown> = { title: 'Boom49' };
+      Object.defineProperty(throwingEntry, 'wallpaperId', { configurable: true, get() { throw new Error('entry wallpaperId exploded49'); } });
+      const resolved = currentWallpaperForMonitor(
+        { monitorId: 'M1', activeWallpaperId: 'w-good49', activeSource: { kind: 'workshop', wallpaperId: 'w-good49' } } as never,
+        [throwingEntry, goodWallpaper] as never, photoStatus,
+      );
+      expect(resolved.wallpaper).toBe(goodWallpaper);
+    }
+    // E — throwing currentPhotoByMonitor read: photo lost, wallpaper lands.
+    {
+      const hostileStatus: Record<string, unknown> = { ...status };
+      Object.defineProperty(hostileStatus, 'currentPhotoByMonitor', { configurable: true, get() { throw new Error('photo map exploded49'); } });
+      const resolved = currentWallpaperForMonitor(
+        { monitorId: 'M1', activeWallpaperId: null, activeSource: { kind: 'photo_api' } } as never,
+        wallpapers, hostileStatus as never,
+      );
+      expect(resolved.photo).toBeUndefined();
+      const withWallpaper = currentWallpaperForMonitor(
+        { monitorId: 'M1', activeWallpaperId: 'w-good49', activeSource: { kind: 'workshop', wallpaperId: 'w-good49' } } as never,
+        wallpapers, hostileStatus as never,
+      );
+      expect(withWallpaper.wallpaper).toBe(goodWallpaper);
+    }
+    // F — undefined monitor / null photoStatus: both halves undefined, no throw.
+    expect(currentWallpaperForMonitor(undefined, wallpapers, photoStatus)).toEqual({ wallpaper: undefined, photo: undefined });
+    expect(currentWallpaperForMonitor(
+      { monitorId: 'M1', activeWallpaperId: null, activeSource: { kind: 'photo_api' } } as never,
+      wallpapers, null,
+    ).photo).toBeUndefined();
+    // G — workshop/'none' sources suppress the photo half even with an entry.
+    for (const kind of ['workshop', 'none'] as const) {
+      const resolved = currentWallpaperForMonitor(
+        { monitorId: 'M1', activeWallpaperId: null, activeSource: { kind } } as never,
+        wallpapers, photoStatus,
+      );
+      expect(resolved.photo, kind).toBeUndefined();
+    }
+  });
+
+  it('steam_account RESOLVED-malformed (42/{}/true) at all 3 landings: prior account kept (refreshAll slice, QR login resolution, credentials resolution), sign-in surface still settles, valid string control lands', async () => {
+    const landedShow = { ...status, cachedBytes: 494949 };
+    // Landing 1 — refreshAll's steam_account slice.
+    for (const garbage of [42, {}, true] as const) {
+      useAppStore.setState({ steamAccount: 'prior-user49', loaded: false, loadFailed: false });
+      responses.steam_account = garbage as never;
+      responses.photo_get_status = landedShow;
+      await expect(useAppStore.getState().refreshAll()).resolves.toBeUndefined();
+      const s = useAppStore.getState();
+      expect(s.steamAccount, String(garbage)).toBe('prior-user49'); // never the malformed value
+      expect(s.loaded).toBe(true);
+      expect(s.photoStatus?.cachedBytes).toBe(494949); // other slices still land
+      delete responses.steam_account;
+      delete responses.photo_get_status;
+    }
+    // Control: a string resolution DOES land at landing 1.
+    useAppStore.setState({ steamAccount: 'prior-user49' });
+    responses.steam_account = 'landed-user49';
+    await useAppStore.getState().refreshAll();
+    expect(useAppStore.getState().steamAccount).toBe('landed-user49');
+    delete responses.steam_account;
+    // Landing 2 — QR login resolution.
+    for (const garbage of [42, {}, true] as const) {
+      useAppStore.setState({ steamAccount: 'prior-user49', steamSigningIn: false, authModalOpen: false, steamAuthError: 'stale-error49' });
+      invokeMock.mockImplementation(async (cmd: string) => {
+        if (cmd === 'steam_login_qr') return garbage;
+        return responses[cmd] ?? null;
+      });
+      await useAppStore.getState().startSteamQrLogin();
+      const s = useAppStore.getState();
+      expect(s.steamAccount, `qr ${String(garbage)}`).toBe('prior-user49');
+      expect(s.steamSigningIn, `qr ${String(garbage)}`).toBe(false);
+      expect(s.authModalOpen, `qr ${String(garbage)}`).toBe(false);
+      expect(s.steamAuthError, `qr ${String(garbage)}`).toBeNull();
+    }
+    // Landing 3 — credentials resolution.
+    for (const garbage of [42, {}, true] as const) {
+      useAppStore.setState({ steamAccount: 'prior-user49', steamSigningIn: false, authModalOpen: false, steamAuthError: 'stale-error49' });
+      invokeMock.mockImplementation(async (cmd: string) => {
+        if (cmd === 'steam_login_credentials') return garbage;
+        return responses[cmd] ?? null;
+      });
+      await useAppStore.getState().submitSteamCredentials('ian49', 'pw49');
+      const s = useAppStore.getState();
+      expect(s.steamAccount, `creds ${String(garbage)}`).toBe('prior-user49');
+      expect(s.steamSigningIn, `creds ${String(garbage)}`).toBe(false);
+      expect(s.authModalOpen, `creds ${String(garbage)}`).toBe(false);
+      expect(s.steamAuthError, `creds ${String(garbage)}`).toBeNull();
+    }
+    // Controls: string resolutions land at landings 2+3.
+    useAppStore.setState({ steamAccount: 'prior-user49' });
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'steam_login_qr') return 'qr-user49';
+      return responses[cmd] ?? null;
+    });
+    await useAppStore.getState().startSteamQrLogin();
+    expect(useAppStore.getState().steamAccount).toBe('qr-user49');
+    useAppStore.setState({ steamAccount: 'prior-user49' });
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'steam_login_credentials') return 'creds-user49';
+      return responses[cmd] ?? null;
+    });
+    await useAppStore.getState().submitSteamCredentials('ian49', 'pw49');
+    expect(useAppStore.getState().steamAccount).toBe('creds-user49');
+  });
+
+  it('migration shape-throw retry legs: slug validation passes but the snapshot capture throws (displayName / isEnabled) — MIGRATED_KEY unset, legacy keys kept, no add calls; after heal the retry migrates and writes the flag', async () => {
+    const LEGACY_ALBUMS = 'truongpaper.savedAlbums';
+    const LEGACY_PRESETS = 'truongpaper.presets';
+    const MIGRATED = 'truongpaper.backendListsMigrated';
+    const legacy = { albumSlug: 'shape-throw-legacy49', displayName: 'Shape Legacy49', albumUrl: '', isEnabled: true, addedAt: 1 };
+    const runShapeThrowPhase = async (field: 'displayName' | 'isEnabled') => {
+      localStorage.clear();
+      localStorage.setItem(LEGACY_ALBUMS, JSON.stringify([legacy]));
+      localStorage.setItem(LEGACY_PRESETS, JSON.stringify([{ presetId: 'p-stale49' }]));
+      expect(localStorage.getItem(MIGRATED)).toBeNull();
+      const hostileBackendAlbum: Record<string, unknown> = {
+        albumSlug: 'backend-hostile49', albumUrl: '', addedAt: 2,
+      };
+      Object.defineProperty(hostileBackendAlbum, field, {
+        configurable: true, enumerable: true,
+        get() { throw new Error(`${field} snapshot getter exploded49`); },
+      });
+      // Slug readable => isValidAlbumList passes (validation reads only
+      // the slug); the migration snapshot reads displayName+isEnabled
+      // and throws => distinguished shape-throw (retryable).
+      responses.photo_list_albums = [hostileBackendAlbum as never];
+      invokeMock.mockClear();
+      await useAppStore.getState().refreshAll();
+      // Let the fire-and-forget migration settle.
+      await new Promise((r) => setTimeout(r, 0));
+      await new Promise((r) => setTimeout(r, 0));
+      expect(localStorage.getItem(MIGRATED), field).toBeNull();
+      expect(localStorage.getItem(LEGACY_ALBUMS), field).not.toBeNull();
+      expect(localStorage.getItem(LEGACY_PRESETS), field).not.toBeNull();
+      expect(calls().some(([cmd]) => cmd === 'photo_add_album'), field).toBe(false);
+      // Heal the hostile field and relaunch: migration runs, flag written,
+      // legacy keys removed.
+      Object.defineProperty(hostileBackendAlbum, field, {
+        configurable: true, enumerable: true, writable: true,
+        value: field === 'displayName' ? 'Hostile49' : true,
+      });
+      if (field === 'displayName') hostileBackendAlbum.isEnabled = true;
+      else hostileBackendAlbum.displayName = 'Hostile49';
+      responses.photo_list_albums = [hostileBackendAlbum as never];
+      invokeMock.mockClear();
+      await useAppStore.getState().refreshAll();
+      await vi.waitFor(() => expect(localStorage.getItem(MIGRATED)).toBe('true'));
+      expect(localStorage.getItem(LEGACY_ALBUMS)).toBeNull();
+      expect(localStorage.getItem(LEGACY_PRESETS)).toBeNull();
+      expect(calls()).toContainEqual(['photo_add_album', { urlOrSlug: 'shape-throw-legacy49', displayName: 'Shape Legacy49' }]);
+      delete responses.photo_list_albums;
+    };
+    await runShapeThrowPhase('displayName');
+    await runShapeThrowPhase('isEnabled');
+  });
+
+  it('snapshotValidWallpaperList throwing-sibling semantics: a throwing NON-id/title field is DROPPED from the sanitized copy (list valid, lands); a throwing title/id fails the WHOLE list (prior kept) — full + light loads', async () => {
+    const prior = [{ wallpaperId: 'w-prior49', title: 'Prior49', userProperties: {}, adjustments: {} } as never];
+    const makeThrowingFieldEntry = (field: string) => {
+      const entry: Record<string, unknown> = { wallpaperId: 'w-sib49', title: 'Sibling49', userProperties: { rain: 1 }, adjustments: {} };
+      Object.defineProperty(entry, field, {
+        configurable: true, enumerable: true,
+        get() { throw new Error(`${field} sibling getter exploded49`); },
+      });
+      return entry;
+    };
+    // Full load — throwing `type` sibling: dropped, list lands sanitized.
+    {
+      useAppStore.setState({ wallpapers: prior, loaded: false, loadFailed: false });
+      responses.library_list_wallpapers = [makeThrowingFieldEntry('type')];
+      await useAppStore.getState().refreshAll();
+      const landed = useAppStore.getState().wallpapers.find((w) => w.wallpaperId === 'w-sib49') as unknown as Record<string, unknown>;
+      expect(landed, 'full sibling lands').toBeTruthy();
+      expect(landed.title).toBe('Sibling49');
+      expect('type' in landed).toBe(false); // unreadable field dropped from the copy
+      expect(landed.userProperties).toEqual({ rain: 1 });
+      delete responses.library_list_wallpapers;
+    }
+    // Full load — throwing TITLE: whole-payload fail, prior kept by identity.
+    {
+      useAppStore.setState({ wallpapers: prior, loaded: false, loadFailed: false });
+      responses.library_list_wallpapers = [makeThrowingFieldEntry('title')];
+      await useAppStore.getState().refreshAll();
+      expect(useAppStore.getState().wallpapers).toBe(prior);
+      expect(useAppStore.getState().loaded).toBe(true);
+      delete responses.library_list_wallpapers;
+    }
+    // Light load — throwing sibling `bytes` field: dropped, list lands.
+    {
+      useAppStore.setState({ wallpapers: prior });
+      responses.library_list_wallpapers = [makeThrowingFieldEntry('bytes')];
+      await useAppStore.getState().refreshAll({ light: true });
+      const landed = useAppStore.getState().wallpapers.find((w) => w.wallpaperId === 'w-sib49') as unknown as Record<string, unknown>;
+      expect(landed, 'light sibling lands').toBeTruthy();
+      expect('bytes' in landed).toBe(false);
+      delete responses.library_list_wallpapers;
+    }
+    // Light load — throwing wallpaperId on the SECOND entry: whole list
+    // fails (whole-payload rule), prior kept, good first entry never lands.
+    {
+      useAppStore.setState({ wallpapers: prior });
+      const badId: Record<string, unknown> = { title: 'Bad49' };
+      Object.defineProperty(badId, 'wallpaperId', {
+        configurable: true, enumerable: true,
+        get() { throw new Error('wallpaperId sibling exploded49'); },
+      });
+      responses.library_list_wallpapers = [{ wallpaperId: 'w-first49', title: 'First49' }, badId];
+      await useAppStore.getState().refreshAll({ light: true });
+      expect(useAppStore.getState().wallpapers).toBe(prior);
+      delete responses.library_list_wallpapers;
+    }
+  });
+
+  it('wallpaper://changed deferred-flush snapshot identity/throw-at-flush: the flush lands the CAPTURE-TIME snapshot copy (id/title/fields), never re-reading the mutated/throwing source object', async () => {
+    await useAppStore.getState().initAppListeners();
+    const target = 'workshop:changed-snap49';
+    useAppStore.setState({
+      wallpapers: [
+        { wallpaperId: target, title: 'Original49', type: 'scene', userProperties: {}, adjustments: {} } as never,
+        { wallpaperId: 'workshop:other49', title: 'Other49', userProperties: {}, adjustments: {} } as never,
+      ],
+      monitors: [{ monitorId: 'M1', userPaused: false, activeSource: { kind: 'workshop', wallpaperId: target }, activeWallpaperId: target } as never],
+      playlists: [],
+    });
+    let rejectDelete!: (error: Error) => void;
+    const deleteGate = new Promise<never>((_resolve, reject) => { rejectDelete = reject; });
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'library_delete_wallpaper') return deleteGate;
+      if (cmd === 'library_list_wallpapers') {
+        return [{ wallpaperId: 'workshop:other49', title: 'Other49' }, null];
+      }
+      return responses[cmd] ?? null;
+    });
+    invokeMock.mockClear();
+    const deleting = useAppStore.getState().deleteWallpaper(target);
+    await vi.waitFor(() => expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'library_delete_wallpaper')).toBe(true));
+    const sourceItem: Record<string, unknown> = {
+      wallpaperId: target, title: 'DeferredSnap49', type: 'video', extra49: 'at-capture',
+    };
+    listeners.get('wallpaper://changed')!({
+      payload: {
+        monitorId: 'M1',
+        source: { kind: 'workshop', wallpaperId: target },
+        currentItem: sourceItem,
+        transitionUsed: 'crossfade',
+      } as never,
+    });
+    // Mutate + poison the source AFTER capture: a flush re-reading it
+    // would see the new field value or throw on id/title.
+    sourceItem.extra49 = 'after-capture';
+    sourceItem.type = 'scene';
+    for (const field of ['wallpaperId', 'title'] as const) {
+      Object.defineProperty(sourceItem, field, {
+        configurable: true, enumerable: true,
+        get() { throw new Error(`${field} flush-time getter exploded49`); },
+      });
+    }
+    expect(useAppStore.getState().wallpapers.find((w) => w.wallpaperId === target)?.title).toBe('Original49'); // deferred, not yet flushed
+    rejectDelete(new Error('delete exploded49'));
+    await expect(deleting).rejects.toThrow('delete exploded49');
+    const landed = useAppStore.getState().wallpapers.find((w) => w.wallpaperId === target) as unknown as Record<string, unknown>;
+    // The CAPTURE-TIME snapshot landed: id/title/fields from capture,
+    // and the stored row is the snapshot COPY, never the source object.
+    expect(landed).toBeTruthy();
+    expect(landed.title).toBe('DeferredSnap49');
+    expect(landed.type).toBe('video');
+    expect(landed.extra49).toBe('at-capture');
+    expect(Object.is(landed, sourceItem)).toBe(false);
+  });
+
+  it('dismiss-replace re-seeded token NOT settled: the replace fallback drops the ask entry unreadably, a subscriber re-seeds the SAME entry during the replace notification — the dropped-settle pass must protect it (ask stays pending, answerable afterwards)', async () => {
+    useFeedback.setState({ toasts: [], confirm: null, confirmQueue: [] });
+    const asked = useFeedback.getState().ask({ title: 'Replace49?', confirmLabel: 'Yes49' });
+    let settledWith: boolean | null = null;
+    void asked.then((v) => { settledWith = v; });
+    const droppedEntry = useFeedback.getState().confirm!;
+    expect(droppedEntry).toBeTruthy();
+    const targetId = useFeedback.getState().push({ tone: 'success', message: 'target49' });
+    const keepId = useFeedback.getState().push({ tone: 'success', message: 'keep49' });
+    // Poisoned live state: a fresh copy installed replace-mode, then its
+    // `confirm` field made an enumerable THROWING getter directly on the
+    // live object (no notification for the mutation itself). Every merge
+    // dismiss attempts then throws during Object.assign, exhausting the
+    // guarded + force attempts into the replace fallback, whose field
+    // read of `confirm` defaults to null and DROPS the live ask entry.
+    const poisoned = { ...useFeedback.getState() };
+    useFeedback.setState(poisoned, true);
+    Object.defineProperty(useFeedback.getState(), 'confirm', {
+      configurable: true, enumerable: true,
+      get() { throw new Error('confirm getter exploded49'); },
+    });
+    let reseeded = false;
+    const unsubscribe = useFeedback.subscribe((state) => {
+      if (reseeded) return;
+      let toasts: unknown;
+      try { toasts = state.toasts; } catch { return; }
+      if (!Array.isArray(toasts)) return;
+      const ids = (toasts as Array<{ id?: unknown }>).map((t) => t?.id);
+      if (!ids.includes(targetId) && ids.includes(keepId)) {
+        reseeded = true;
+        useFeedback.setState({ confirm: droppedEntry });
+      }
+    });
+    try {
+      useFeedback.getState().dismiss(targetId);
+      expect(reseeded).toBe(true);
+      expect(useFeedback.getState().toasts.map((t) => t.id)).toEqual([keepId]);
+      await Promise.resolve();
+      await Promise.resolve();
+      // Re-seeded token protected: still pending, entry present.
+      expect(settledWith).toBeNull();
+      expect(useFeedback.getState().confirm).toBe(droppedEntry);
+      // And still answerable through the real action.
+      useFeedback.getState().answer(false, droppedEntry.id);
+      await expect(asked).resolves.toBe(false);
+    } finally {
+      unsubscribe();
+    }
   });
 });

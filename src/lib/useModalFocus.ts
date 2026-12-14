@@ -118,7 +118,14 @@ function flatElements(root: Element): Element[] {
     seen.add(node);
     out.push(node);
     const el = node as HTMLElement;
-    if (el.tagName === 'SLOT') {
+    // Per-element guarded reads (round-49): one hostile element
+    // (throwing tagName/nodeType) is SKIPPED for SLOT detection /
+    // descent-kind purposes instead of aborting the whole walk —
+    // `tabbableIn`'s flat-position map must survive a hostile child
+    // so the trap still orders its remaining focusables.
+    let tagName = '';
+    try { tagName = el.tagName; } catch { tagName = ''; }
+    if (tagName === 'SLOT') {
       let assigned: Node[] = [];
       try {
         const slot = el as unknown as HTMLSlotElement;
@@ -127,7 +134,11 @@ function flatElements(root: Element): Element[] {
       if (assigned.length > 0) {
         for (const child of assigned) {
           if (out.length >= MAX_DESCENT_NODES) return;
-          if (child.nodeType === 1) visit(child as Element, depth + 1);
+          let isElementChild = false;
+          try { isElementChild = child.nodeType === 1; } catch { isElementChild = false; }
+          if (isElementChild) {
+            try { visit(child as Element, depth + 1); } catch { /* skip the hostile assigned node */ }
+          }
         }
         return;
       }
@@ -139,18 +150,19 @@ function flatElements(root: Element): Element[] {
       try { shadowKids = [...shadow.children]; } catch { shadowKids = []; }
       for (const child of shadowKids) {
         if (out.length >= MAX_DESCENT_NODES) return;
-        visit(child, depth + 1);
+        try { visit(child, depth + 1); } catch { /* skip the hostile shadow child */ }
       }
       return;
     }
     let kids: Element[] = [];
     try { kids = [...el.children]; } catch { kids = []; }
+    if (!Array.isArray(kids)) kids = [];
     for (const child of kids) {
       if (out.length >= MAX_DESCENT_NODES) return;
-      visit(child, depth + 1);
+      try { visit(child, depth + 1); } catch { /* skip the hostile child */ }
     }
   };
-  visit(root, 0);
+  try { visit(root, 0); } catch { /* unreadable root: collected prefix stands */ }
   return out;
 }
 
@@ -808,7 +820,7 @@ function hasAuthorRuleForPropertyUncached(el: Element, property: string): boolea
  *  editing a sampled rule's content, changes the signature and
  *  invalidates the entry, while the per-check cost stays
  *  O(sheets × sample). */
-const authorRulePropertyCache = new WeakMap<Element, Map<string, { signature: string; value: boolean }>>();
+const authorRulePropertyCache = new WeakMap<Element, Map<string, { signature: string; cheapKey?: string; value: boolean }>>();
 /** @media/@supports condition text of a rule, mirroring the uncached
  *  scan's conditionTextOf/mediaTextOf extraction (conditionText, then
  *  condition, then mediaText / media.mediaText / media[0]). */
@@ -1260,6 +1272,34 @@ function hasAuthorRuleForProperty(el: Element, property: string): boolean {
   // missed a grandparent attribute flip.
   let ancestorFp = '-';
   try {
+    // Sibling index of ONE node among its parent's element children
+    // (round-49): parent-children identity scan first, previous-
+    // sibling identity walk as fallback — property reads on siblings
+    // are never fingerprinted here, only identities walked.
+    const siblingIndexOf = (node: Element): string => {
+      try {
+        const parentEl = composedParent(node);
+        if (parentEl) {
+          try {
+            const kids = [...parentEl.children];
+            const at = kids.indexOf(node);
+            if (at >= 0) return String(at);
+          } catch { /* fall through to the identity walk */ }
+        }
+      } catch { /* fall through to the identity walk */ }
+      try {
+        let idx = 0;
+        const seenSibs = new Set<Element>();
+        for (let s: Element | null = node.previousElementSibling; s && !seenSibs.has(s) && seenSibs.size < 10000;) {
+          seenSibs.add(s);
+          idx += 1;
+          let prev: Element | null = null;
+          try { prev = s.previousElementSibling; } catch { prev = null; }
+          s = prev;
+        }
+        return String(idx);
+      } catch { return '?'; }
+    };
     const parts: string[] = [];
     let ancestor: Element | null = null;
     try { ancestor = composedParent(el); } catch { ancestor = null; }
@@ -1268,13 +1308,77 @@ function hasAuthorRuleForProperty(el: Element, property: string): boolean {
     while (ancestor && depth < 4 && !seenAncestors.has(ancestor)) {
       seenAncestors.add(ancestor);
       depth += 1;
-      parts.push(nodeFingerprint(ancestor, 6, depth === 1));
+      // Each ancestor's SIBLING INDEX rides along (round-49): a
+      // wrapper moved among its siblings flips :nth-child/sibling-
+      // combinator matches for descendants even when every sampled
+      // attribute/class stays identical.
+      parts.push(`${nodeFingerprint(ancestor, 6, depth === 1)}@${siblingIndexOf(ancestor)}`);
       let nextAncestor: Element | null = null;
       try { nextAncestor = composedParent(ancestor); } catch { nextAncestor = null; }
       ancestor = nextAncestor;
     }
     ancestorFp = parts.length > 0 ? parts.join('>') : '-';
   } catch { ancestorFp = '?'; }
+  // Cheap cache lookup BEFORE the full sibling signature (round-49):
+  // sheets+viewport+el+ancestor (with sibling indices) plus the
+  // cheap sibling part (identity index/total + first/last/prev/next
+  // shallow fingerprints) is computed first; a cached verdict keyed
+  // by exactly that cheap string returns WITHOUT walking and
+  // fingerprinting every sibling. Only a cheap miss pays for the
+  // full all-siblings walk below.
+  const cheapKey = ((): string => {
+    let cheapSib = '?';
+    try {
+      let cheapIdx = '?';
+      let cheapTotal = '?';
+      let prevSibC: Element | null = null;
+      let nextSibC: Element | null = null;
+      try { prevSibC = (el as Element).previousElementSibling; } catch { prevSibC = null; }
+      try { nextSibC = (el as Element).nextElementSibling; } catch { nextSibC = null; }
+      try {
+        const parentEl = composedParent(el);
+        if (parentEl) {
+          const kids = [...parentEl.children];
+          const at = kids.indexOf(el as Element);
+          if (at >= 0) { cheapIdx = String(at); cheapTotal = String(kids.length); }
+        }
+      } catch { /* identity-walk fallback below */ }
+      if (cheapIdx === '?') {
+        // Identity-only counts (no per-sibling fingerprint reads):
+        let prevCount = 0;
+        const seenP = new Set<Element>();
+        for (let s: Element | null = prevSibC; s && !seenP.has(s) && seenP.size < 10000;) {
+          seenP.add(s); prevCount += 1;
+          let p: Element | null = null;
+          try { p = s.previousElementSibling; } catch { p = null; }
+          s = p;
+        }
+        let nextCount = 0;
+        const seenN = new Set<Element>();
+        for (let s: Element | null = nextSibC; s && !seenN.has(s) && seenN.size < 10000;) {
+          seenN.add(s); nextCount += 1;
+          let n: Element | null = null;
+          try { n = s.nextElementSibling; } catch { n = null; }
+          s = n;
+        }
+        cheapIdx = String(prevCount);
+        cheapTotal = String(prevCount + 1 + nextCount);
+      }
+      let firstC = '-';
+      let lastC = '-';
+      try {
+        const parentEl = composedParent(el);
+        firstC = nodeFingerprint(parentEl?.firstElementChild ?? null, 4, false);
+        lastC = nodeFingerprint(parentEl?.lastElementChild ?? null, 4, false);
+      } catch { firstC = '?'; lastC = '?'; }
+      cheapSib = `idx:${cheapIdx}|total:${cheapTotal}|first:${firstC}|last:${lastC}|prev:${nodeFingerprint(prevSibC, 8)}|next:${nodeFingerprint(nextSibC, 8)}`;
+    } catch { cheapSib = '?'; }
+    return `${signature}|el:${elFp}|anc:${ancestorFp}|cheap:${cheapSib}`;
+  })();
+  try {
+    const cheapHit = authorRulePropertyCache.get(el)?.get(property);
+    if (cheapHit && cheapHit.cheapKey !== undefined && cheapHit.cheapKey === cheapKey) return cheapHit.value;
+  } catch { /* cache unreadable: fall through to the full signature */ }
   let siblingFp = '?';
   try {
     const prevSib = (el as Element).previousElementSibling;
@@ -1317,9 +1421,29 @@ function hasAuthorRuleForProperty(el: Element, property: string): boolean {
       }
       totalPart = String(idx + 1 + nextCount);
       const allSiblingsText = [...prevParts.reverse(), nodeFingerprint(el, 0, false), ...nextParts].join('|');
+      // Length + SAMPLED WINDOWS hash (round-49): hashing only the
+      // first 8192 chars made a tail-only sibling change (same total
+      // length) invisible. The sampled windows cover the head, the
+      // TAIL, and strided quarter windows, so a change in any region
+      // of a long sibling text moves the hash (length already pins
+      // the total size) without hashing the whole joined string.
       let allHash = 5381;
-      const hashProbeLimit = Math.min(allSiblingsText.length, 8192);
-      for (let i = 0; i < hashProbeLimit; i += 1) allHash = ((allHash * 33) ^ allSiblingsText.charCodeAt(i)) >>> 0;
+      const hashWindow = (from: number, to: number): void => {
+        const start = Math.max(0, from);
+        const end = Math.min(allSiblingsText.length, to);
+        for (let i = start; i < end; i += 1) allHash = ((allHash * 33) ^ allSiblingsText.charCodeAt(i)) >>> 0;
+        // Window separator: mixing the boundary keeps a window shift
+        // from aliasing with the neighbouring window's content.
+        allHash = ((allHash * 33) ^ 35) >>> 0;
+      };
+      hashWindow(0, 8192);
+      if (allSiblingsText.length > 8192) {
+        hashWindow(allSiblingsText.length - 8192, allSiblingsText.length);
+        for (const fraction of [0.25, 0.5, 0.75]) {
+          const center = Math.floor(allSiblingsText.length * fraction);
+          hashWindow(center - 1024, center + 1024);
+        }
+      }
       allHashPart = `${allSiblingsText.length}:${allHash.toString(36)}`;
       try {
         const parentEl = composedParent(el);
@@ -1329,7 +1453,7 @@ function hasAuthorRuleForProperty(el: Element, property: string): boolean {
     } catch { /* parts above keep their '?' defaults */ }
     siblingFp = `all:${allHashPart}|idx:${idxPart}|total:${totalPart}|first:${firstPart}|last:${lastPart}|prev:${nodeFingerprint(prevSib, 8)}|next:${nodeFingerprint(nextSib, 8)}`;
   } catch { siblingFp = '?'; }
-  signature += `|el:${elFp}|anc:${ancestorFp}|sib:${siblingFp}`;
+  signature = `${cheapKey}|sib:${siblingFp}`;
   try {
     const hit = authorRulePropertyCache.get(el)?.get(property);
     if (hit && hit.signature === signature) return hit.value;
@@ -1341,7 +1465,7 @@ function hasAuthorRuleForProperty(el: Element, property: string): boolean {
       byProperty = new Map();
       authorRulePropertyCache.set(el, byProperty);
     }
-    byProperty.set(property, { signature, value });
+    byProperty.set(property, { signature, cheapKey, value });
   } catch { /* cache write best-effort */ }
   return value;
 }
@@ -1616,7 +1740,13 @@ function allTreeElements(root: Element): Element[] {
     seen.add(node);
     out.push(node);
     const el = node as HTMLElement;
-    if (el.tagName === 'SLOT') {
+    // Per-element guarded reads (round-49, flatElements parity): a
+    // throwing tagName/nodeType skips only this descent leg, never
+    // the whole tree scan (popover gathering in tabbableIn rides on
+    // this walk).
+    let tagName = '';
+    try { tagName = el.tagName; } catch { tagName = ''; }
+    if (tagName === 'SLOT') {
       let assigned: Node[] = [];
       try {
         const slot = el as unknown as HTMLSlotElement;
@@ -1624,7 +1754,11 @@ function allTreeElements(root: Element): Element[] {
       } catch { assigned = []; }
       for (const child of assigned) {
         if (out.length >= MAX_DESCENT_NODES) return;
-        if (child.nodeType === 1) visit(child as Element, depth + 1);
+        let isElementChild = false;
+        try { isElementChild = child.nodeType === 1; } catch { isElementChild = false; }
+        if (isElementChild) {
+          try { visit(child as Element, depth + 1); } catch { /* skip the hostile assigned node */ }
+        }
       }
     }
     let shadow: ShadowRoot | null = null;
@@ -1634,17 +1768,18 @@ function allTreeElements(root: Element): Element[] {
       try { shadowKids = [...shadow.children]; } catch { shadowKids = []; }
       for (const child of shadowKids) {
         if (out.length >= MAX_DESCENT_NODES) return;
-        visit(child, depth + 1);
+        try { visit(child, depth + 1); } catch { /* skip the hostile shadow child */ }
       }
     }
     let kids: Element[] = [];
     try { kids = [...el.children]; } catch { kids = []; }
+    if (!Array.isArray(kids)) kids = [];
     for (const child of kids) {
       if (out.length >= MAX_DESCENT_NODES) return;
-      visit(child, depth + 1);
+      try { visit(child, depth + 1); } catch { /* skip the hostile child */ }
     }
   };
-  visit(root, 0);
+  try { visit(root, 0); } catch { /* unreadable root: collected prefix stands */ }
   return out;
 }
 
@@ -2678,7 +2813,7 @@ function tabbableIn(root: HTMLElement, includeForOrder?: HTMLElement | null): HT
   // containing-scope item that merely shares a first flat appearance.
   type ScopedEntry = { el: HTMLElement; index: number; rank: number; flatPos: number };
   const flatPosByElement = new Map<Element, number>();
-  flatElements(root).forEach((el, i) => flatPosByElement.set(el, i));
+  try { flatElements(root).forEach((el, i) => flatPosByElement.set(el, i)); } catch { /* partial flat map stands: ordering below still runs */ }
   const flatPosOf = (el: Element): number => flatPosByElement.get(el) ?? Number.POSITIVE_INFINITY;
   // A caller may ask for one extra element's SEQUENTIAL position (the
   // focused-but-not-tabbable neighbour case): it joins the ordering
@@ -2690,11 +2825,17 @@ function tabbableIn(root: HTMLElement, includeForOrder?: HTMLElement | null): HT
     : groupFiltered;
   const scoped = new Map<object, ScopedEntry[]>();
   orderingItems.forEach((el, index) => {
-    const parsed = parsedTabIndex(el);
-    const rankValue = parsed ?? el.tabIndex;
-    const scope = focusScopeOwner(el);
-    if (!scoped.has(scope)) scoped.set(scope, []);
-    scoped.get(scope)!.push({ el, index, rank: rankValue > 0 ? rankValue : Number.POSITIVE_INFINITY, flatPos: flatPosOf(el) });
+    // Per-element guarded (round-49): one hostile element (throwing
+    // getAttribute/tabIndex/scope reads) is SKIPPED from the ordering
+    // instead of aborting tabbableIn — the trap still orders and
+    // cycles every remaining focusable.
+    try {
+      const parsed = parsedTabIndex(el);
+      const rankValue = parsed ?? el.tabIndex;
+      const scope = focusScopeOwner(el);
+      if (!scoped.has(scope)) scoped.set(scope, []);
+      scoped.get(scope)!.push({ el, index, rank: rankValue > 0 ? rankValue : Number.POSITIVE_INFINITY, flatPos: flatPosOf(el) });
+    } catch { /* hostile element skipped */ }
   });
   const scopeOwnerElement = (scope: object): HTMLElement | null => {
     try {
@@ -2863,6 +3004,33 @@ function tabbableIn(root: HTMLElement, includeForOrder?: HTMLElement | null): HT
     const entryEls = new Set(entries.map((e) => e.el));
     const scopeOwnerEl = scopeOwnerElement(scope);
     const readingFlow = scopeOwnerEl ? isReadingFlowContainer(scopeOwnerEl) : false;
+    // Effective-order keys PRECOMPUTED once per sort (round-49): the
+    // comparators below must not re-run `effectiveReadingOrderOf` /
+    // `effectiveCssOrderOf` (and their author-rule fingerprint reads)
+    // per comparison — each distinct element's keys are computed ONCE
+    // here (entries upfront; scope-event anchors lazily on first use
+    // below, still once per element per scope emission).
+    const readingOrderKeyByEl = new Map<Element | null, number>();
+    const cssOrderKeyByEl = new Map<Element | null, number>();
+    const readingKeyOf = (el: Element | null): number => {
+      if (!readingOrderKeyByEl.has(el)) {
+        let value = 0;
+        try { value = effectiveReadingOrderOf(el, scopeOwnerEl); } catch { value = 0; }
+        readingOrderKeyByEl.set(el, value);
+      }
+      return readingOrderKeyByEl.get(el) ?? 0;
+    };
+    const cssKeyOf = (el: Element | null): number => {
+      if (!cssOrderKeyByEl.has(el)) {
+        let value = 0;
+        try { value = effectiveCssOrderOf(el, scopeOwnerEl); } catch { value = 0; }
+        cssOrderKeyByEl.set(el, value);
+      }
+      return cssOrderKeyByEl.get(el) ?? 0;
+    };
+    if (readingFlow) {
+      for (const entry of entries) { readingKeyOf(entry.el); cssKeyOf(entry.el); }
+    }
     const byReadingOrder = (a: ScopedEntry, b: ScopedEntry): number => {
       if (readingFlow) {
         // Effective `reading-order` (nearest explicit ancestor-or-self
@@ -2870,9 +3038,9 @@ function tabbableIn(root: HTMLElement, includeForOrder?: HTMLElement | null): HT
         // container (spec traversal); ties break by order-modified
         // source order (CSS `order`, then flat/source position) — never
         // by visual rect, which misorders source/grid-order flows.
-        const orderDiff = effectiveReadingOrderOf(a.el, scopeOwnerEl) - effectiveReadingOrderOf(b.el, scopeOwnerEl);
+        const orderDiff = readingKeyOf(a.el) - readingKeyOf(b.el);
         if (orderDiff !== 0) return orderDiff;
-        const cssOrderDiff = effectiveCssOrderOf(a.el, scopeOwnerEl) - effectiveCssOrderOf(b.el, scopeOwnerEl);
+        const cssOrderDiff = cssKeyOf(a.el) - cssKeyOf(b.el);
         if (cssOrderDiff !== 0) return cssOrderDiff;
       }
       return (a.flatPos - b.flatPos) || (a.index - b.index);
@@ -2893,6 +3061,15 @@ function tabbableIn(root: HTMLElement, includeForOrder?: HTMLElement | null): HT
     const anchorByChildScope = new Map<object, HTMLElement | null>(
       childScopes.map((key) => [key, effectiveAnchorForScopeIn(key, scope)]),
     );
+    if (readingFlow) {
+      // Precompute scope-event anchor/owner keys once (see above) so
+      // `compareByReading` never re-reads a fingerprint per comparison.
+      for (const key of childScopes) {
+        const anchorEl = anchorByChildScope.get(key) ?? scopeOwnerElement(key);
+        readingKeyOf(anchorEl);
+        cssKeyOf(anchorEl);
+      }
+    }
     // An anchor outside this root (e.g. a popover trigger beyond the dialog)
     // has no flat position here: fall back to the scope owner's own position.
     const anchorPosOf = (key: object): number => {
@@ -2933,9 +3110,9 @@ function tabbableIn(root: HTMLElement, includeForOrder?: HTMLElement | null): HT
       event.kind === 'item' ? event.entry.el : (anchorByChildScope.get(event.key) ?? scopeOwnerElement(event.key));
     const compareByReading = (a: ScopeEvent, b: ScopeEvent): number => {
       if (readingFlow) {
-        const orderDiff = effectiveReadingOrderOf(eventEl(a), scopeOwnerEl) - effectiveReadingOrderOf(eventEl(b), scopeOwnerEl);
+        const orderDiff = readingKeyOf(eventEl(a)) - readingKeyOf(eventEl(b));
         if (orderDiff !== 0) return orderDiff;
-        const cssOrderDiff = effectiveCssOrderOf(eventEl(a), scopeOwnerEl) - effectiveCssOrderOf(eventEl(b), scopeOwnerEl);
+        const cssOrderDiff = cssKeyOf(eventEl(a)) - cssKeyOf(eventEl(b));
         if (cssOrderDiff !== 0) return cssOrderDiff;
       }
       return (a.pos - b.pos) || (a.seq - b.seq);
@@ -3328,6 +3505,19 @@ function ensureFocusOutsideTracker(): void {
         if (isModalDialogStop(node)) return;
         node = composedParent(node);
       }
+      // Ignore transient inside-rescue focus (round-49): focus landing
+      // inside ANY still-open modal scope — e.g. the boundary guard's
+      // rescue focus after an inaccessible-frame exit — is not an
+      // outside opener, even when that dialog is not classified as a
+      // modal stop by the ancestor walk above. Storing it would
+      // clobber the tracked pre-mount opener with an element that
+      // unmounts with the dialog.
+      try {
+        for (const scope of openModalScopes) {
+          const scopeDialog = safeDialogRefElement(scope.dialogRef);
+          if (scopeDialog && composedContains(scopeDialog, el)) return;
+        }
+      } catch { /* scope scan unavailable: the stop walk above stands */ }
       lastFocusOutsideDialog = el;
     } catch { /* tracking is best-effort */ }
   }, true);
@@ -4609,6 +4799,20 @@ export function useModalFocus(
           }
         }
       }
+      // Restore the tracker opener record (round-49): the exit
+      // focusin that brought us here already overwrote
+      // `lastFocusOutsideDialog` with the transient outside exit
+      // target (the tracker runs before this boundary handler), and
+      // the rescue focusin below is inside-dialog focus the tracker
+      // ignores — without this restore the exit target would pose
+      // as the pre-mount opener for the next modal's fallback.
+      try {
+        const prevEl = previous as HTMLElement | null;
+        if (prevEl && prevEl.isConnected && prevEl !== document.body && prevEl !== document.documentElement
+          && boundaryDialog && !composedContains(boundaryDialog, prevEl)) {
+          lastFocusOutsideDialog = prevEl;
+        }
+      } catch { /* tracker restore is best-effort */ }
       if (!rescue || rescue === frame) {
         // No tabbable rescue exists (e.g. the dialog holds only this
         // tabindex=-1 frame): leaving focus outside would escape the

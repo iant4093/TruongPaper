@@ -729,7 +729,25 @@ mod imp {
                         };
                         if let Some(rgb) = rgb {
                             if PHOTO_SEQ.load(Ordering::Acquire) == seq {
-                                apply_tracked(rgb, Some(seq), Some(&app));
+                                // Recheck that the primary still draws this
+                                // photo (like `refresh`'s drawn-holds check):
+                                // a runtime landing during the decode that
+                                // does not bump `PHOTO_SEQ` must not let this
+                                // stale decode's color broadcast over it.
+                                let still_draws_photo = app
+                                    .try_state::<AppState>()
+                                    .and_then(|state| {
+                                        current_primary_id(&app).and_then(|primary| {
+                                            drawn_entry_holds_photo(&state, &primary, &path)
+                                                .then_some(())
+                                        })
+                                    })
+                                    .is_some();
+                                if still_draws_photo {
+                                    apply_tracked(rgb, Some(seq), Some(&app));
+                                } else {
+                                    supersede_queued_broadcasts_gated(Some(seq));
+                                }
                             }
                         } else {
                             // No color from this photo: supersede queued broadcasts

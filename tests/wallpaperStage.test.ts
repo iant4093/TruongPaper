@@ -1614,3 +1614,64 @@ it('round-46 #93: cover.remove RE-ENTRANCY — a synchronous reveal from inside 
   }
 });
 
+it('round-49 #93: reveal REENTRANCY during the documentElement READ — the guard is armed BEFORE the root read, so an accessor that re-calls reveal mid-read is turned away (zero animate/remove/dispatch observed at re-entry time); the outer reveal then completes exactly once', () => {
+  const p = page({ throwingDocumentElementGetter: true });
+  p.documentElementFault.throws = false; // load conceal succeeded; root readable
+  let reentered = false;
+  let animateAtReentry = -1;
+  let dispatchedAtReentry: string[] = [];
+  Object.defineProperty(p.document, 'documentElement', {
+    configurable: true,
+    enumerable: true,
+    get() {
+      if (!reentered) {
+        reentered = true;
+        // Mid-read re-entry: the inner call must be a pure no-op HERE
+        // (guard already armed) — record the world at that instant.
+        p.reveal();
+        animateAtReentry = p.root.animate.mock.calls.length;
+        dispatchedAtReentry = [...p.dispatched];
+      }
+      return p.documentElementFault.value;
+    },
+    set(v: unknown) { p.documentElementFault.value = v; },
+  });
+  p.reveal();
+  expect(reentered).toBe(true);
+  // At re-entry time the inner reveal had done NOTHING (no fade, no
+  // dispatch yet) — an unarmed-before-read guard would have run the
+  // whole inner reveal inside the getter (animate+dispatch = 1 there).
+  expect(animateAtReentry).toBe(0);
+  expect(dispatchedAtReentry).toEqual([]);
+  // The outer reveal then completes exactly once and latches.
+  expect(p.root.animate).toHaveBeenCalledTimes(1);
+  expect(p.cover.remove).toHaveBeenCalledTimes(1);
+  expect(p.dispatched).toEqual(['truongpaper:revealed']);
+  p.reveal(); // latched: no second fade/dispatch
+  expect(p.root.animate).toHaveBeenCalledTimes(1);
+  expect(p.dispatched).toEqual(['truongpaper:revealed']);
+});
+
+it('round-49 #93: methodless-parent re-append fallback (R48 typeof guards present) — a captured parent with NON-FUNCTION insertBefore/append is skipped via typeof checks and falls through to root.insertBefore; success retry appends nothing', () => {
+  const p = page({ coverParentRig: true, rootInsertBefore: true });
+  expect(p.root.append).toHaveBeenCalledTimes(1); // conceal
+  // Replace the rigged parent with a METHODLESS one: non-function
+  // members must be skipped by the typeof guards (a truthiness-only
+  // branch would call the string/number and throw into the root.append
+  // catch instead of taking the root.insertBefore branch).
+  (p.cover as unknown as Record<string, unknown>).parentNode = {
+    insertBefore: 'not-a-function',
+    append: 42,
+  };
+  armDispatchThrowOnce(p);
+  expect(() => p.reveal()).toThrow(/dispatch exploded \(round-42\)/);
+  expect(p.rootInsertBefore).toHaveBeenCalledTimes(1);
+  expect(p.rootInsertBefore).toHaveBeenCalledWith(p.cover, p.coverNextSibling);
+  expect(p.root.append).toHaveBeenCalledTimes(1); // root.append fallback NOT used
+  expect(p.getComputedStyle(p.root)).toEqual({ opacity: '0' }); // concealed for retry
+  expect(p.dispatched).toEqual([]);
+  p.reveal();
+  expect(p.dispatched).toEqual(['truongpaper:revealed']);
+  expect(p.rootInsertBefore).toHaveBeenCalledTimes(1); // success appends nothing
+});
+

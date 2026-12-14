@@ -24,6 +24,18 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 /// Undocumented `Progman` message that spawns the wallpaper `WorkerW` behind the desktop icons.
 const WM_SPAWN_WORKERW: u32 = 0x052C;
 
+/// Generous cap for sibling z-order walks (`GW_HWNDNEXT` chains):
+/// a sibling list is finite and `GetWindow` eventually returns `None`,
+/// so the walk normally ends at the match or the end of the list long
+/// before this bound. The old bound of 64 false-failed legs whose
+/// target sat past 64 unrelated siblings (`Progman` children plus the
+/// wallpaper windows accumulate well past that on multi-monitor
+/// desktops); 10k siblings is far beyond any real desktop (and costs
+/// only read-only queries), so reaching the cap means a pathological
+/// cycle rather than a legitimate placement — the walk's only
+/// remaining false-fail/read-guard.
+const MAX_SIBLING_WALK: u32 = 10_000;
+
 #[derive(Debug, Clone, Copy)]
 pub struct DesktopHandles {
     pub progman: HWND,
@@ -497,7 +509,11 @@ pub(crate) unsafe fn raised_order_ok(defview: HWND, hwnd: HWND, worker_w: HWND) 
     let mut cur = GetWindow(defview, GW_HWNDNEXT).ok();
     let mut hops = 0;
     while let Some(h) = cur {
-        if h.0.is_null() || hops > 64 {
+        // Walk until the match or the end of the sibling list (the
+        // generous cap above only guards a pathological cycle), so a
+        // legitimate placement past 64 siblings is not false-failed
+        // (round-49).
+        if h.0.is_null() || hops > MAX_SIBLING_WALK {
             return false;
         }
         if h == hwnd {
@@ -545,7 +561,9 @@ fn read_window_exstyle(hwnd: HWND) -> Option<u32> {
 /// the desktop is classic. An OS-level property, so a *successful*
 /// detection is cached together with the HWND it was read from. The
 /// cached handle is revalidated on every call by re-finding Progman and
-/// comparing HWNDs (plus the class check) *and re-reading its style*: an
+/// comparing HWNDs (plus the class check) *and re-reading its style*
+/// (with alive/class revalidated again after that read before the
+/// verdict is cached/returned, round-49): an
 /// Explorer restart can recycle HWND values (a new Progman at the same
 /// HWND value must not inherit the old generation's bit), and a Progman
 /// that died between the lookup and the style read yields a failed
@@ -565,10 +583,23 @@ fn progman_is_raised_layered_proven() -> Option<bool> {
             match read_window_exstyle(hwnd) {
                 Some(style) => {
                     let fresh = style & WS_EX_NOREDIRECTIONBITMAP.0 != 0;
-                    if fresh != raised {
-                        *cache = Some((hwnd_addr, fresh));
+                    // Revalidate the handle after the ex-style read
+                    // before caching/returning the verdict (round-49,
+                    // mirroring the fresh-detection leg's
+                    // death-between-find-and-read guard below):
+                    // Progman may have died (or its HWND been recycled
+                    // by a restarted Explorer) between the find above
+                    // and this read, and caching the bit read from the
+                    // dying handle would misclassify the new generation.
+                    // On failure drop the cache and fall through to
+                    // redetect instead of returning the stale verdict.
+                    if find_progman_hwnd() == Some(hwnd) && window_class_is(hwnd, "Progman") {
+                        if fresh != raised {
+                            *cache = Some((hwnd_addr, fresh));
+                        }
+                        return Some(fresh);
                     }
-                    return Some(fresh);
+                    *cache = None;
                 }
                 // Dying handle (failed read): trust neither the cached bit
                 // nor the zero read — drop and redetect below.
@@ -660,7 +691,11 @@ pub(crate) unsafe fn desktop_parent_order_ok(hwnd: HWND) -> bool {
     let mut cur = GetWindow(parent, GW_CHILD).ok();
     let mut hops = 0;
     while let Some(h) = cur {
-        if h.0.is_null() || hops > 64 {
+        // Walk until the match or the end of the sibling list (the
+        // generous cap above only guards a pathological cycle), so a
+        // `Progman` child past 64 siblings is not false-failed
+        // (round-49, twin of `raised_order_ok`).
+        if h.0.is_null() || hops > MAX_SIBLING_WALK {
             return false;
         }
         if h == hwnd {
@@ -1588,7 +1623,9 @@ fn spawn_desktop_lifecycle_watcher_impl(
 /// Names of the GPUs that have displays connected (DXGI adapters with outputs attached to
 /// the desktop), the one with the most displays first; ties keep DXGI's order, which lists
 /// the primary display's GPU first. Drawing on another GPU costs a copy across the PCIe bus
-/// every frame.
+/// every frame. Only `DXGI_ERROR_NOT_FOUND` ends enumeration normally; a transient
+/// enumeration error stops it and returns the names collected so far (logged), and a
+/// per-adapter description failure skips only that adapter (round-49).
 pub fn display_gpu_names() -> Vec<String> {
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
     // SAFETY: plain DXGI enumeration; every interface is released when dropped.
@@ -1598,7 +1635,32 @@ pub fn display_gpu_names() -> Vec<String> {
         };
         let mut found: Vec<(String, u32)> = Vec::new();
         let mut i = 0;
-        while let Ok(adapter) = factory.EnumAdapters1(i) {
+        // `DXGI_ERROR_NOT_FOUND` (0x887A0002) is the ONLY error that
+        // ends adapter enumeration normally (index past the last
+        // adapter). Any other error (device removed/unstable driver
+        // mid-enumeration, …) also stops the loop — retrying the same
+        // index could spin forever — but it must not silently truncate
+        // the list: log it loudly and return the names already
+        // collected (round-49). This API has no completeness flag to
+        // report the truncation through, so the warn log is the signal;
+        // a per-adapter `GetDesc1` failure below likewise only skips
+        // that adapter instead of ending all enumeration.
+        const DXGI_ERROR_NOT_FOUND: u32 = 0x887A_0002;
+        loop {
+            let adapter = match factory.EnumAdapters1(i) {
+                Ok(adapter) => adapter,
+                Err(err) => {
+                    if err.code().0 as u32 != DXGI_ERROR_NOT_FOUND {
+                        tracing::warn!(
+                            "DXGI adapter enumeration stopped on transient error \
+                             {:#010x}; returning {} GPU name(s) collected so far",
+                            err.code().0 as u32,
+                            found.len()
+                        );
+                    }
+                    break;
+                }
+            };
             i += 1;
             // Count only outputs attached to the desktop: an adapter whose
             // connectors are all disconnected (or disabled) has no displays
@@ -1617,8 +1679,20 @@ pub fn display_gpu_names() -> Vec<String> {
             if outputs == 0 {
                 continue;
             }
-            let Ok(desc) = adapter.GetDesc1() else {
-                continue;
+            // A `GetDesc1` failure skips only this adapter (round-49):
+            // its outputs were counted, but without a description it
+            // cannot be named, and dropping every later adapter too
+            // would truncate the list for one bad read.
+            let desc = match adapter.GetDesc1() {
+                Ok(desc) => desc,
+                Err(err) => {
+                    tracing::warn!(
+                        "DXGI adapter {} description read failed ({err}); \
+                         skipping that adapter",
+                        i - 1
+                    );
+                    continue;
+                }
             };
             let len = desc
                 .Description

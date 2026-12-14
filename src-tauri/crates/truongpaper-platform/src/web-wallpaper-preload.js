@@ -1098,7 +1098,15 @@
               break;
             }
             if (payloadGeneration(name) === generationAtRecord) break;
+            // Generation moved after marking (round-49): the fn was
+            // never invoked with this stale payload, so roll the
+            // just-flipped called records back to never-called before
+            // recapturing the fresh generation below — leaving them
+            // called would claim a delivery this fn never received
+            // (and suppress the fresh replay that checks them).
             deliveryCalled = false;
+            markDeliveryCalled(listener, name, effectiveFn, invocationPayload, false);
+            markWatcherReplayCalled(listener, name, invocationPayload, false);
           }
           const freshPayload =
             name === 'applyUserProperties' ? cachedProps : cachedGeneral;
@@ -1982,21 +1990,27 @@
         return typeof fn === 'function' ? fn : undefined;
       } catch (err) { return directoryFnUnknown; }
     };
+    // Baselines are captured ONLY after the first successful
+    // reconcile (round-49): eagerly capturing the handler/source
+    // identities at watcher start (the old shape) made the first tick
+    // see "nothing changed" and skip — relying on the registration-time
+    // reconcile (the `wallpaperPropertyListener` setter's
+    // `deliverDirectorySnapshotToListener`) having already delivered.
+    // When that initial reconcile failed (a throwing getter aborting
+    // it), the change was lost forever: every later tick still matched
+    // the captured baselines. Leaving every `hasLast*` unset until a
+    // reconcile actually succeeds forces the first tick to reconcile
+    // (idempotently — the delivered sets dedupe a snapshot the
+    // registration path already delivered) and to retry on every tick
+    // until one succeeds; only then do the `last*` baselines below
+    // take over change detection.
     let lastAdded;
     let lastRemoved;
     let hasLastAdded = false;
     let hasLastRemoved = false;
-    try {
-      const resolved = resolveDirectoryFn('userDirectoryFilesAddedOrChanged');
-      if (resolved !== directoryFnUnknown) { lastAdded = resolved; hasLastAdded = true; }
-    } catch (err) { hasLastAdded = false; }
-    try {
-      const resolved = resolveDirectoryFn('userDirectoryFilesRemoved');
-      if (resolved !== directoryFnUnknown) { lastRemoved = resolved; hasLastRemoved = true; }
-    } catch (err) { hasLastRemoved = false; }
     let lastSource;
     let hasLastSource = false;
-    try { lastSource = readFilesByPropSource(); hasLastSource = true; } catch (err) { hasLastSource = false; }
+    let hasEstablishedBaseline = false;
     let stopped = false;
     let timer;
     const stop = () => {
@@ -2046,7 +2060,10 @@
           const sourceChanged = !hasLastSource || source !== lastSource;
           const addedChanged = !hasLastAdded || currentAdded !== lastAdded;
           const removedChanged = !hasLastRemoved || currentRemoved !== lastRemoved;
-          if (!addedChanged && !removedChanged && !sourceChanged) return;
+          // Until the first successful reconcile establishes the
+          // baselines (round-49), never take this no-change exit:
+          // retry the reconcile every tick instead.
+          if (hasEstablishedBaseline && !addedChanged && !removedChanged && !sourceChanged) return;
           // The reconcile itself forgets the delivered set when the
           // Added handler appeared/was replaced since its last run
           // (see `directoryAddedFnByListener`), so a changed fn here
@@ -2066,6 +2083,7 @@
           hasLastAdded = true;
           lastRemoved = currentRemoved;
           hasLastRemoved = true;
+          hasEstablishedBaseline = true;
         } catch (err) { /* the watcher must never break the page */ }
       }, 50);
     } catch (err) {
@@ -2315,7 +2333,13 @@
                   break;
                 }
                 if (payloadGeneration(name) === generationAtRecord) break;
+                // Generation moved after marking (round-49, as in
+                // `deliverProperties`): roll the just-flipped called
+                // records back to never-called before recapturing —
+                // this fn was never invoked with the stale payload.
                 deliveryCalled = false;
+                markDeliveryCalled(listener, name, current, payload, false);
+                markWatcherReplayCalled(listener, name, payload, false);
               }
               const freshPayload = name === 'applyUserProperties' ? cachedProps
                 : name === 'setPaused' ? (hostPaused ? true : null)
@@ -2730,7 +2754,13 @@
                 break;
               }
               if (payloadGeneration(name) === generationAtRecord) break;
+              // Generation moved after marking (round-49, as in
+              // `deliverProperties`): roll the just-flipped called
+              // records back to never-called before recapturing —
+              // this fn was never invoked with the stale payload.
               deliveryCalled = false;
+              markDeliveryCalled(listener, name, effectiveFn, payload, false);
+              markWatcherReplayCalled(listener, name, payload, false);
             }
             const freshPayload = name === 'setPaused'
               ? (hostPaused ? true : null)
@@ -2948,7 +2978,18 @@
               // payload already reached the target — suppress this
               // stale reentrant call instead of resurrecting the old
               // args after it. The `finally` still restores state.
-              if (args.length && payloadGeneration(name) !== generationAtEntry) return undefined;
+              // Listener-identity recheck too (round-49, twin below),
+              // and roll the record back to never-called on either
+              // suppress: the target was never invoked, so leaving it
+              // called (the record's default) would claim a delivery
+              // that never happened.
+              if (propertyListener !== listener
+                  || (args.length && payloadGeneration(name) !== generationAtEntry)) {
+                if (args.length) {
+                  markDeliveryCalled(listener, name, target, canonicalDeliveredPayload(args[0]), false);
+                }
+                return undefined;
+              }
               const result = target.apply(this, args);
               return result;
             } catch (err) {
@@ -2974,6 +3015,14 @@
             // target or its replacement — so suppress this stale call
             // before recording anything under the new generation.
             if (args.length && payloadGeneration(name) !== generationAtEntry) return undefined;
+            // Listener-identity recheck before applying (round-49,
+            // mirroring the dispatch/watcher/accessor rechecks): the
+            // resolve above can run a page getter that reassigns the
+            // current listener (its setter replay already delivered to
+            // the new listener) without bumping this payload's
+            // generation. Suppress the stale call before recording
+            // anything under the superseded listener.
+            if (propertyListener !== listener) return undefined;
             // Record under the resolved (unwrapped) target actually called,
             // not under this wrapper: dispatch/setter replays that resolve
             // to `target` must recognise a payload already delivered
@@ -3005,7 +3054,23 @@
               // recheck, and the record here is the last page-code step
               // before the call.
               if (args.length) recordDelivery(listener, name, target, canonicalDeliveredPayload(args[0]));
-              if (args.length && payloadGeneration(name) !== generationAtEntry) return undefined;
+              // Listener-identity recheck before applying (round-49):
+              // the record above can run a page getter that reassigns
+              // the current listener without bumping this payload's
+              // generation — the generation recheck alone would pass
+              // and invoke the superseded listener's target. On either
+              // suppress, roll the just-written record back to
+              // never-called: it was recorded with the default
+              // `called: true`, but the target is never invoked on
+              // this path, so a later return of this listener must not
+              // read it as delivered.
+              if (propertyListener !== listener
+                  || (args.length && payloadGeneration(name) !== generationAtEntry)) {
+                if (args.length) {
+                  markDeliveryCalled(listener, name, target, canonicalDeliveredPayload(args[0]), false);
+                }
+                return undefined;
+              }
               const result = target.apply(this, args);
               return result;
             } catch (err) {

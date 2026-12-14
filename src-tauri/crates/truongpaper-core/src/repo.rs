@@ -677,11 +677,15 @@ fn preview_files_bytes(conn: &Connection, app_data_dir: &Path) -> CoreResult<u64
 /// the per-eviction credit must include both or they squat outside the
 /// budget (the `.fp` is small but permanent).
 fn preview_sidecar_bytes(full_path: &Path) -> u64 {
-    std::fs::metadata(photo_preview_path(full_path))
+    // `symlink_metadata` (non-following): eviction unlinks the sidecar
+    // entry itself, so a sidecar symlinked to a large external file
+    // frees only the link, not its target's bytes — following it would
+    // credit phantom bytes against the cache budget.
+    std::fs::symlink_metadata(photo_preview_path(full_path))
         .map(|m| m.len())
         .unwrap_or(0)
         .saturating_add(
-            std::fs::metadata(photo_preview_fingerprint_path(full_path))
+            std::fs::symlink_metadata(photo_preview_fingerprint_path(full_path))
                 .map(|m| m.len())
                 .unwrap_or(0),
         )
@@ -707,23 +711,40 @@ fn kept_bytes_for_paths(rel_paths: &[String], app_data_dir: &Path) -> HashMap<Pa
     }
     let mut out: HashMap<PathBuf, u64> = HashMap::new();
     for (dir, finals) in by_dir {
+        // Match entries by known final-file name prefix (mirroring
+        // `surviving_sibling_bytes`): an entry is credited to a final
+        // file only when its name is exactly `{final}.kept` or starts
+        // with `{final}.kept-`. Splitting at the first `.kept` in the
+        // entry name mis-credited/missed finals whose own names contain
+        // `.kept` (e.g. final `a.kept.jpg`, entry `a.kept.jpg.kept`).
+        // The longest matching final name wins when one final's name
+        // prefixes another's kept entry.
+        let final_names: Vec<String> = finals
+            .iter()
+            .filter_map(|full| {
+                full.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(str::to_string)
+            })
+            .collect();
         let mut kept_by_final_name: HashMap<String, u64> = HashMap::new();
         if let Ok(entries) = std::fs::read_dir(&dir) {
             for entry in entries.flatten() {
                 let Some(name) = entry.file_name().to_str().map(str::to_string) else {
                     continue;
                 };
-                let Some(pos) = name.find(".kept") else {
+                let matched = final_names
+                    .iter()
+                    .filter(|final_name| {
+                        name.strip_prefix(final_name.as_str())
+                            .is_some_and(|suffix| suffix == ".kept" || suffix.starts_with(".kept-"))
+                    })
+                    .max_by_key(|final_name| final_name.len());
+                let Some(final_name) = matched else {
                     continue;
                 };
-                let suffix = &name[pos..];
-                if suffix != ".kept" && !suffix.starts_with(".kept-") {
-                    continue;
-                }
                 let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                let total = kept_by_final_name
-                    .entry(name[..pos].to_string())
-                    .or_insert(0);
+                let total = kept_by_final_name.entry(final_name.clone()).or_insert(0);
                 *total = total.saturating_add(len);
             }
         }
@@ -1007,6 +1028,17 @@ pub fn restore_favorites(conn: &Connection, photo_ids: &[String]) -> CoreResult<
             "UPDATE photos_cache SET is_favorite = 1 WHERE id = ?1",
             params![trimmed_id],
         )?;
+        if updated > 0 {
+            // The favorite landed on the cached row, so any pending
+            // twin for this id is consumed: leaving it would let a
+            // later download re-fire it (and resurrect the favorite
+            // after a later explicit unfavorite, whose own purge can
+            // only remove what is still recorded here).
+            while let Some(at) = pending.iter().position(|id| id.trim() == trimmed_id) {
+                pending.swap_remove(at);
+                pending_dirty = true;
+            }
+        }
         // Store the sanitized spelling (trimmed; junk ids skipped) so
         // the writeback round-trips through the same rules the reader
         // applies in `sanitize_pending_favorite_ids`.
@@ -2324,11 +2356,38 @@ pub fn plan_clear_cache(
 
 /// Pins / unpins a cached photo (favorites are never evicted).
 pub fn set_favorite(conn: &Connection, photo_id: &str, favorite: bool) -> CoreResult<()> {
-    conn.execute(
-        "UPDATE photos_cache SET is_favorite = ?1 WHERE id = ?2",
-        params![i32::from(favorite), photo_id],
-    )?;
-    Ok(())
+    // An explicit favorite decision consumes any pending twin for this
+    // id (in the same transaction when autocommitting; joining the
+    // caller's transaction otherwise, e.g. the download-upsert consume
+    // path): on an unfavorite, a surviving pending entry would
+    // re-favorite the photo when it next downloads, silently undoing
+    // the user's unpin. The id is trimmed once so the cache update and
+    // the pending purge name the same canonical id.
+    let photo_id = photo_id.trim();
+    fn apply(conn: &Connection, photo_id: &str, favorite: bool) -> CoreResult<()> {
+        conn.execute(
+            "UPDATE photos_cache SET is_favorite = ?1 WHERE id = ?2",
+            params![i32::from(favorite), photo_id],
+        )?;
+        let (mut pending, pending_overwrite_ok) = pending_favorites_salvaged(conn)?;
+        let mut purged = false;
+        while let Some(at) = pending.iter().position(|id| id.trim() == photo_id) {
+            pending.swap_remove(at);
+            purged = true;
+        }
+        if purged && pending_overwrite_ok {
+            set_setting(conn, SETTING_PENDING_FAVORITES, &pending)?;
+        }
+        Ok(())
+    }
+    if conn.is_autocommit() {
+        let tx = conn.unchecked_transaction()?;
+        apply(&tx, photo_id, favorite)?;
+        tx.commit()?;
+        Ok(())
+    } else {
+        apply(conn, photo_id, favorite)
+    }
 }
 
 /// "Hide / never show again": records the blacklist row and marks the cached file gone.

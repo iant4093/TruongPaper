@@ -339,8 +339,11 @@ const WallpaperCardBase: React.FC<WallpaperCardProps> = ({
   const starHadFocusRef = useRef(false);
   const starModalSuppressedRef = useRef(false);
   const favoritePendingRenderRef = useRef(false);
-  favoritePendingRenderRef.current = favoritePending;
+  // `removing` disables the star exactly like a favorite write (below), so
+  // its disable-blur keeps the recovery record the same way pending does.
+  favoritePendingRenderRef.current = favoritePending || removing;
   const prevFavoritePendingRef = useRef(false);
+  const prevRemovingRef = useRef(false);
   const modalOpenPresent = useAnyModalOpen();
   // Star focus recovery mirrors Apply's guards: disabling the star drops
   // its focus to <body>; on settle hand it back only when focus was
@@ -350,10 +353,14 @@ const WallpaperCardBase: React.FC<WallpaperCardProps> = ({
   useEffect(() => {
     const wasPending = prevFavoritePendingRef.current;
     prevFavoritePendingRef.current = favoritePending;
+    // `removing` disables the star too (611 below): its settle is a star
+    // settle for focus-recovery purposes, so track it alongside pending.
+    const wasRemoving = prevRemovingRef.current;
+    prevRemovingRef.current = removing;
     // Own cycle-start reset: a stale star away record from an earlier cycle
     // must not block this cycle's recovery.
-    if (!wasPending && favoritePending) starAwayRef.current = false;
-    const settled = wasPending && !favoritePending;
+    if ((!wasPending && favoritePending) || (!wasRemoving && removing)) starAwayRef.current = false;
+    const settled = (wasPending || wasRemoving) && !favoritePending && !removing;
     if (modalOpenPresent || anyModalOpenInDom()) {
       if (settled) starModalSuppressedRef.current = true;
       return;
@@ -375,7 +382,7 @@ const WallpaperCardBase: React.FC<WallpaperCardProps> = ({
     }
     if (starAwayRef.current) { starAwayRef.current = false; return; }
     if (activeEl === document.body) starRef.current?.focus();
-  }, [favoritePending, modalOpenPresent]);
+  }, [favoritePending, removing, modalOpenPresent]);
   // Focus inside a modal (the Application trust prompt opened from Apply)
   // is modal-owned, not a user move away: recovery rights survive it and
   // are merely suppressed while the modal is open. DOM presence of any
@@ -424,7 +431,7 @@ const WallpaperCardBase: React.FC<WallpaperCardProps> = ({
     // Unconditional pre-flight records poisoned the NEXT flight's cycle —
     // a scroll before any flight set the away flags, and cycle-start
     // clearing keyed on effect transitions missed remount/in-flight starts.
-    const inFlight = () => !!applyingRef.current || isWallpaperFavoritePending(idRef.current);
+    const inFlight = () => !!applyingRef.current || isWallpaperFavoritePending(idRef.current) || isWallpaperRemoving(idRef.current);
     // Wheel-away cancels focus recovery like pointer-away: scrolling outside
     // the card during an apply is a deliberate move away, so the settle must
     // not reclaim focus to the tile.
@@ -447,7 +454,7 @@ const WallpaperCardBase: React.FC<WallpaperCardProps> = ({
       const key = (event as KeyboardEvent).key;
       if (key !== 'PageDown' && key !== 'PageUp' && key !== 'Home' && key !== 'End' && key !== ' ' && key !== 'Spacebar'
         && key !== 'ArrowLeft' && key !== 'ArrowRight' && key !== 'ArrowUp' && key !== 'ArrowDown') return;
-      if (!applyingRef.current && !isWallpaperFavoritePending(idRef.current)) return;
+      if (!applyingRef.current && !isWallpaperFavoritePending(idRef.current) && !isWallpaperRemoving(idRef.current)) return;
       if (document.activeElement !== document.body && event.target !== document.body) return;
       if (inModal(event.target as Node)) return;
       applyAwayRef.current = true;
@@ -496,7 +503,7 @@ const WallpaperCardBase: React.FC<WallpaperCardProps> = ({
   // is on <body> recovers — as does the re-enable settle after a disabled
   // spell (applying flips off), which the prior-disabled flag still covers.
   useEffect(() => {
-    const applyDisabled = !canApply || !!active || !!applying;
+    const applyDisabled = !canApply || !!active || !!applying || removing;
     const wasDisabled = wasApplyDisabledRef.current;
     wasApplyDisabledRef.current = applyDisabled;
     // A new apply cycle starts here: a click-away registered BEFORE it
@@ -549,7 +556,7 @@ const WallpaperCardBase: React.FC<WallpaperCardProps> = ({
       modalSuppressedRecoveryRef.current = false;
       tileRef.current?.focus();
     }
-  }, [canApply, active, applying, modalOpenPresent]);
+  }, [canApply, active, applying, removing, modalOpenPresent]);
   return (
     <article ref={cardRef} className={`wallpaper-card${active ? ' is-current' : ''}`} data-wallpaper-id={id}
       onBlurCapture={(event) => {

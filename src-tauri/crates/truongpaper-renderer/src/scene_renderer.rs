@@ -706,13 +706,26 @@ pub fn map_material_constants(
         if meta.glsl_type == "sampler2D" {
             continue;
         }
-        let value = meta
-            .material
-            .as_deref()
-            .and_then(|k| constants.get(k))
-            .or_else(|| constants.get(&meta.name))
-            .or(meta.default.as_ref());
-        if let Some(mut f) = value.and_then(json_value_floats) {
+        // First PARSEABLE candidate wins: a present-but-unparseable
+        // material value (wrong-typed, out-of-range floats) must fall
+        // back to the name-keyed value, then the metadata default,
+        // instead of suppressing the uniform entirely (a 0.0) — the
+        // old chain selected the present value and failed closed.
+        let mut parsed: Option<Vec<f32>> = None;
+        for candidate in [
+            meta.material.as_deref().and_then(|k| constants.get(k)),
+            constants.get(&meta.name),
+            meta.default.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let Some(f) = json_value_floats(candidate) {
+                parsed = Some(f);
+                break;
+            }
+        }
+        if let Some(mut f) = parsed {
             // A scalar (e.g. a user slider bound to a `vec2` scale) fills every component.
             let n = type_components(&meta.glsl_type);
             if f.len() == 1 && (2..=4).contains(&n) && !meta.glsl_type.starts_with('m') {
@@ -3156,7 +3169,13 @@ fn parse_tex_header_dims_with_cancel(
     // Container resolution, mirroring `read_container` in truongpaper-we-formats.
     const FIF_UNKNOWN: i32 = -1;
     const FIF_MP4: i32 = 35;
+    const FIF_WEBP: i32 = 36;
     let valid_fif = |f: i32| f == FIF_UNKNOWN || (0..=35).contains(&f);
+    // WE 2.6+ conditional TEXB0004 condition-record count (0 = plain):
+    // the records sit between this header and the first image, and each
+    // mipmap's payload is followed by its patch groups (skipped in the
+    // march below), mirroring `read_container` in truongpaper-we-formats.
+    let mut condition_count: u32 = 0;
     let (version, fif) = match container.as_str() {
         "TEXB0001" => (1u32, FIF_UNKNOWN),
         "TEXB0002" => (2, FIF_UNKNOWN),
@@ -3172,22 +3191,49 @@ fn parse_tex_header_dims_with_cancel(
             if !valid_fif(fmt) {
                 return None;
             }
-            let is_video = i32_at(&mut pos)? == 1;
-            let fif = if fmt == FIF_UNKNOWN && is_video {
-                FIF_MP4
-            } else if fmt == FIF_MP4 && !is_video {
-                25 // FIF_WEBP
+            let second = i32_at(&mut pos)?;
+            // Legacy MP4 marker discrimination (the count==1 / fmt in
+            // {-1, 35} ambiguity is unresolvable in the wild and stays
+            // read as the legacy video layout, exactly like the real
+            // parser): per-mip param/condition prefix, version 4.
+            if second == 1 && (fmt == FIF_UNKNOWN || fmt == FIF_MP4) {
+                (4, FIF_MP4)
+            } else if second < 0 {
+                return None;
             } else {
-                fmt
-            };
-            (if fif == FIF_MP4 { 4 } else { 3 }, fif)
+                // Condition count: raw 35 with a ZERO count is WEBP;
+                // with a nonzero count the overloaded 35 stays MP4
+                // here and the payload `ftyp` sniff below resolves it.
+                let fif = if fmt == FIF_MP4 && second == 0 {
+                    FIF_WEBP
+                } else {
+                    fmt
+                };
+                condition_count = second as u32;
+                // Skip the option records `{group, id, blend, NUL JSON}`
+                // before the first image (each at least 13 bytes); a
+                // count past the remaining bytes cannot be real.
+                let remaining = bytes.len().saturating_sub(pos);
+                if second as usize > remaining / 13 {
+                    return None;
+                }
+                for _ in 0..second {
+                    i32_at(&mut pos)?;
+                    i32_at(&mut pos)?;
+                    i32_at(&mut pos)?;
+                    cstr(&mut pos, 4096)?;
+                }
+                (3, fif)
+            }
         }
         _ => return None,
     };
-    // TEXB0003 format 35 is overloaded (MP4 or WEBP, decided by the payload `ftyp`
-    // sniff in the real parser): track it so the estimator resolves it the same way
-    // instead of always treating a WEBP as a tiny MP4 placeholder.
-    let texb0003_fif35 = container == "TEXB0003" && fif == FIF_MP4;
+    // TEXB0003 format 35 — and conditional TEXB0004 with raw 35 — is
+    // overloaded (MP4 or WEBP, decided by the payload `ftyp` sniff in
+    // the real parser): track it so the estimator resolves it the same
+    // way instead of always treating a WEBP as a tiny MP4 placeholder.
+    let texb0003_fif35 =
+        matches!(container.as_str(), "TEXB0003" | "TEXB0004") && fif == FIF_MP4 && version == 3;
     let mut dims = TexHeaderDims {
         texture_width,
         texture_height,
@@ -3325,6 +3371,45 @@ fn parse_tex_header_dims_with_cancel(
             match pos.checked_add(byte_count as usize) {
                 Some(next) if next <= bytes.len() => pos = next,
                 _ => break 'images,
+            }
+            // Conditional TEXB0004: this mipmap's patch groups follow
+            // its payload (`u32` group count, per group `u32` patch
+            // count, per patch eight `u32` words with the stored size
+            // last, then the stored bytes) — skip them so the next mip
+            // header stays aligned, bounded like the real parser
+            // (counts capped absolutely and by remaining bytes; a
+            // malformed group ends the march with the partial total).
+            if condition_count > 0 {
+                let skip_patch_groups = |pos: &mut usize| -> Option<()> {
+                    let groups = i32_at(pos)?;
+                    if !(0..=4096).contains(&groups)
+                        || groups as usize > bytes.len().saturating_sub(*pos) / 4
+                    {
+                        return None;
+                    }
+                    for _ in 0..groups {
+                        let patches = i32_at(pos)?;
+                        if !(0..=4096).contains(&patches)
+                            || patches as usize > bytes.len().saturating_sub(*pos) / 32
+                        {
+                            return None;
+                        }
+                        for _ in 0..patches {
+                            for _ in 0..7 {
+                                i32_at(pos)?;
+                            }
+                            let size = i32_at(pos)?;
+                            if size < 0 || size as usize > bytes.len().saturating_sub(*pos) {
+                                return None;
+                            }
+                            *pos += size as usize;
+                        }
+                    }
+                    Some(())
+                };
+                if skip_patch_groups(&mut pos).is_none() {
+                    break 'images;
+                }
             }
         }
     }
@@ -3856,35 +3941,44 @@ fn decode_container_image(bytes: &[u8]) -> Result<image::RgbaImage, String> {
     // copy, so the peak is native + RGBA (e.g. an L8 frame at 256 MiB native
     // converts to a 1 GiB RGBA buffer: ~1.25 GiB peak against a 512 MiB cap).
     // RGBA8 inputs are reused in place below, so their peak is the RGBA alone.
-    let probe = make_reader()?;
-    let decoder = probe.into_decoder().map_err(|e| e.to_string())?;
-    let (w, h) = decoder.dimensions();
-    if w > MAX_IMAGE_DIMENSION || h > MAX_IMAGE_DIMENSION {
-        return Err(format!(
-            "container image {w}x{h} exceeds the {MAX_IMAGE_DIMENSION}px side cap"
-        ));
-    }
-    let native_bpp = (decoder.color_type().bytes_per_pixel() as u64).max(1);
-    let px = u64::from(w).saturating_mul(u64::from(h));
-    let rgba_bytes = px.saturating_mul(4);
-    // Only a true RGBA8 buffer is consumed in place below; other 4bpp types (LA16…)
-    // still convert while the native buffer is alive, so their peak is native + RGBA.
-    // Embedded-container retained-input charge (mirrors the
-    // we-formats `embedded_retained_bound` the explicit decode path
-    // charges internally): the decoders retain a whole-input copy
-    // (JPEG) or the canvas/ancillary buffers (GIF frames, PNG iCCP/
-    // text chunks) alongside the native+RGBA peak, so charge the raw
-    // input size for those signatures here too. Other signatures
-    // (BMP/WebP/TGA streams) retain no input copy — WebP's retained
-    // buffers are charged separately below.
-    let embedded_charge = retained_bound.min(MAX_IMAGE_ALLOC);
-    let peak_bytes = (if decoder.color_type() == image::ColorType::Rgba8 {
-        rgba_bytes
-    } else {
-        px.saturating_mul(native_bpp).saturating_add(rgba_bytes)
-    })
-    .saturating_add(webp_retained_extra(bytes, w, h))
-    .saturating_add(embedded_charge);
+    // Probe in a scope: the probe decoder's retained buffers drop at
+    // the end of the block, BEFORE the second (real) decode below, so
+    // the two decoders' native/retained allocations never coexist
+    // (the peak charge accounts one decode's peak) — mirroring the
+    // we-formats `decode_container_image_bounded` probe scope.
+    let (w, h, native_bpp, peak_bytes) = {
+        let probe = make_reader()?;
+        let decoder = probe.into_decoder().map_err(|e| e.to_string())?;
+        let (w, h) = decoder.dimensions();
+        if w > MAX_IMAGE_DIMENSION || h > MAX_IMAGE_DIMENSION {
+            return Err(format!(
+                "container image {w}x{h} exceeds the {MAX_IMAGE_DIMENSION}px side cap"
+            ));
+        }
+        let native_bpp = (decoder.color_type().bytes_per_pixel() as u64).max(1);
+        let px = u64::from(w).saturating_mul(u64::from(h));
+        let rgba_bytes = px.saturating_mul(4);
+        // Only a true RGBA8 buffer is consumed in place below; other 4bpp types (LA16…)
+        // still convert while the native buffer is alive, so their peak is native + RGBA.
+        // Embedded-container retained-input charge (mirrors the
+        // we-formats `embedded_retained_bound` the explicit decode path
+        // charges internally): the decoders retain a whole-input copy
+        // (JPEG) or the canvas/ancillary buffers (GIF frames, PNG iCCP/
+        // text chunks) alongside the native+RGBA peak, so charge the raw
+        // input size for those signatures here too. Other signatures
+        // (BMP/WebP/TGA streams) retain no input copy — WebP's retained
+        // buffers are charged separately below.
+        let embedded_charge = retained_bound.min(MAX_IMAGE_ALLOC);
+        let peak_bytes = (if decoder.color_type() == image::ColorType::Rgba8 {
+            rgba_bytes
+        } else {
+            px.saturating_mul(native_bpp).saturating_add(rgba_bytes)
+        })
+        .saturating_add(webp_retained_extra(bytes, w, h))
+        .saturating_add(embedded_charge);
+        (w, h, native_bpp, peak_bytes)
+        // `decoder` (and the probe reader behind it) drop here.
+    };
     if peak_bytes > MAX_IMAGE_ALLOC {
         return Err(format!(
             "container image {w}x{h} would peak at {peak_bytes} bytes (native {native_bpp}bpp + RGBA), over the {MAX_IMAGE_ALLOC} byte cap"
@@ -7021,17 +7115,26 @@ impl SceneRenderer {
         {
             return None;
         }
-        // Validate with the same f64 product path the direct draw uploads
-        // (`direct_tint`): an f32 product can round a >1 tint down to
-        // exactly 1.0 (or overflow), passing this gate for a draw the FBO
-        // path would produce differently. The gate must prove the clamped
-        // f64 product equals the exact product, per component.
-        let tint_ok = [layer.color.x, layer.color.y, layer.color.z]
-            .iter()
-            .all(|&c| {
-                let v = c as f64 * layer.brightness as f64;
-                v.is_finite() && (0.0..=1.0).contains(&v)
-            });
+        // Validate per FACTOR, not just the f64 product: the FBO path
+        // saturates each factor (colour, then brightness) into the
+        // 8-bit round trip, so compensating extremes whose product
+        // lands in [0, 1] (`100 * 0.005`, `-2 * -0.25`) produce a
+        // different pixel there than the direct draw's clamped
+        // product. Each factor must itself be finite and in [0, 1]
+        // (then the product is too — the f64 product check is kept
+        // as the exactness proof for the uploaded tint).
+        let factor_ok = |v: f32| {
+            let v = v as f64;
+            v.is_finite() && (0.0..=1.0).contains(&v)
+        };
+        let tint_ok = factor_ok(layer.brightness)
+            && [layer.color.x, layer.color.y, layer.color.z]
+                .iter()
+                .all(|&c| {
+                    factor_ok(c)
+                        && ((c as f64 * layer.brightness as f64).is_finite()
+                            && (0.0..=1.0).contains(&(c as f64 * layer.brightness as f64)))
+                });
         let alpha_ok = {
             let a = layer.alpha as f64;
             a.is_finite() && (0.0..=1.0).contains(&a)
@@ -10146,5 +10249,70 @@ mod round13_tests {
         // MP4 box header still does.
         assert!(!tex_payload_is_mp4(b"RIFFftypWEBP"));
         assert!(tex_payload_is_mp4(b"\x00\x00\x00\x18ftypisom"));
+    }
+
+    #[test]
+    fn round49_texb0004_conditional_layout_march() {
+        // WE 2.6+ conditional TEXB0004: the second word is a condition
+        // COUNT (not a video bool): option records sit before the
+        // first image and patch groups follow each mip payload. The
+        // estimator must skip both to stay aligned.
+        fn texb0004(second: i32, with_patch_groups: bool) -> Vec<u8> {
+            let mut b: Vec<u8> = Vec::new();
+            let mut cstr = |b: &mut Vec<u8>, s: &str| {
+                b.extend_from_slice(s.as_bytes());
+                b.push(0);
+            };
+            let mut i32s = |b: &mut Vec<u8>, v: i32| b.extend_from_slice(&v.to_le_bytes());
+            cstr(&mut b, "TEXV0005");
+            cstr(&mut b, "TEXI0001");
+            for v in [0, 0, 64, 64, 64, 64, 0] {
+                i32s(&mut b, v);
+            }
+            cstr(&mut b, "TEXB0004");
+            i32s(&mut b, 1); // image count
+            i32s(&mut b, 25); // fmt
+            i32s(&mut b, second);
+            if second > 0 {
+                for _ in 0..second {
+                    i32s(&mut b, 1);
+                    i32s(&mut b, 2);
+                    i32s(&mut b, 0);
+                    cstr(&mut b, "{}");
+                }
+            }
+            i32s(&mut b, 2); // mip count
+                             // mip 0: 64x64, uncompressed, 4 payload bytes + patch groups
+            for v in [64, 64, 0, 0, 4] {
+                i32s(&mut b, v);
+            }
+            b.extend_from_slice(&[9, 9, 9, 9]);
+            if with_patch_groups {
+                i32s(&mut b, 1); // groups
+                i32s(&mut b, 1); // patches
+                for _ in 0..7 {
+                    i32s(&mut b, 0);
+                }
+                i32s(&mut b, 3); // stored size
+                b.extend_from_slice(&[7, 7, 7]);
+            }
+            // mip 1: 32x32, uncompressed, 2 payload bytes + patch groups
+            for v in [32, 32, 0, 0, 2] {
+                i32s(&mut b, v);
+            }
+            b.extend_from_slice(&[5, 5]);
+            if with_patch_groups {
+                i32s(&mut b, 0); // groups
+            }
+            b
+        }
+        let dims = parse_tex_header_dims_with_probe(&texb0004(2, true), false)
+            .expect("conditional TEXB0004 header marches");
+        assert_eq!(dims.mip_width, 64);
+        assert_eq!(dims.mip_total_bytes, 64 * 64 * 4 + 32 * 32 * 4);
+        assert_eq!(dims.payload_total_bytes, 6);
+        assert!(!dims.is_mp4);
+        // A negative condition count is not a readable container.
+        assert!(parse_tex_header_dims_with_probe(&texb0004(-1, false), false).is_none());
     }
 }

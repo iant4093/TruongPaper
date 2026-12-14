@@ -890,6 +890,14 @@ fn is_jpeg(bytes: &[u8]) -> bool {
     let mut pos = 2usize; // past SOI
     let mut saw_sos = false;
     let mut saw_sof = false;
+    // SOF2 (progressive) vs SOF0 (baseline) for the SOS Ss/Se/AhAl
+    // validation: sequential scans must carry the defaults, progressive
+    // scans carry spectral-selection/successive-approximation ranges.
+    let mut sof_progressive = false;
+    // Restart interval from the latest DRI segment before SOS (0 = none
+    // defined): RSTn markers in the entropy stream are only legal when
+    // a restart interval > 0 was defined.
+    let mut restart_interval: u32 = 0;
     // Our encoder always emits quantization (DQT) and Huffman (DHT)
     // tables before the scan: entropy data without either table is
     // not a preview we wrote (see the SOS gate below).
@@ -998,6 +1006,25 @@ fn is_jpeg(bytes: &[u8]) -> bool {
                         return false;
                     }
                 }
+                // Ss/Se/AhAl (the final three header bytes): spectral
+                // selection bounds 0..=63 in order, successive-
+                // approximation nibbles 0..=13, a DC scan (Ss = 0)
+                // covers only the DC coefficient (Se = 0), and a
+                // sequential (baseline) scan carries exactly the
+                // defaults Ss=0, Se=63, Ah=Al=0.
+                let ss_at = at + 3 + 2 * ns;
+                let (ss, se, ah_al) = (bytes[ss_at], bytes[ss_at + 1], bytes[ss_at + 2]);
+                let (ah, al) = (ah_al >> 4, ah_al & 0x0F);
+                if ss > 63 || se > 63 || ss > se || ah > 13 || al > 13 {
+                    return false;
+                }
+                if sof_progressive {
+                    if ss == 0 && se != 0 {
+                        return false;
+                    }
+                } else if ss != 0 || se != 63 || ah != 0 || al != 0 {
+                    return false;
+                }
                 saw_sos = true;
                 // Entropy scan: FF00 is a stuffed FF, FFDn are restarts,
                 // FFD9 must be the closing EOI at the very end.
@@ -1005,7 +1032,17 @@ fn is_jpeg(bytes: &[u8]) -> bool {
                 while i + 1 < bytes.len() {
                     if bytes[i] == 0xFF {
                         match bytes[i + 1] {
-                            0x00 | 0xD0..=0xD7 => i += 2,
+                            0x00 => i += 2,
+                            // Restart markers occur only between restart
+                            // units of a defined restart interval: with no
+                            // DRI (or Ri = 0) seen before this SOS, an
+                            // RSTn in the entropy data is not decodable.
+                            0xD0..=0xD7 => {
+                                if restart_interval == 0 {
+                                    return false;
+                                }
+                                i += 2
+                            }
                             0xFF => i += 1, // padding
                             0xD9 => return i + 2 == bytes.len(),
                             _ => return false,
@@ -1084,8 +1121,14 @@ fn is_jpeg(bytes: &[u8]) -> bool {
                         // A Huffman table defines at most 256 symbols
                         // (one per byte value): a count sum above that
                         // is not a table any encoder wrote, however
-                        // well the segment bounds fit it.
-                        if symbols == 0 || symbols > 256 || off + 17 + symbols > end {
+                        // well the segment bounds fit it. A DC-class
+                        // table defines only the difference-category
+                        // symbols (at most 15), never a full byte alphabet.
+                        if symbols == 0
+                            || symbols > 256
+                            || (class == 0 && symbols > 15)
+                            || off + 17 + symbols > end
+                        {
                             return false;
                         }
                         // Kraft oversubscription: a prefix code's code
@@ -1114,6 +1157,16 @@ fn is_jpeg(bytes: &[u8]) -> bool {
                         return false;
                     }
                     saw_dht = true;
+                }
+                if marker == 0xDD {
+                    // DRI: exactly the 2-byte restart interval. Recorded
+                    // for the SOS entropy scan's RSTn gate below (a later
+                    // DRI before SOS overrides an earlier one).
+                    if len != 4 {
+                        return false;
+                    }
+                    restart_interval =
+                        u32::from(u16::from_be_bytes([bytes[at + 2], bytes[at + 3]]));
                 }
                 if matches!(marker, 0xC0 | 0xC2) {
                     // Exactly one frame header: a second SOF is a
@@ -1184,6 +1237,7 @@ fn is_jpeg(bytes: &[u8]) -> bool {
                     }
                     sof_components = ids;
                     sof_quant_ids = quant_ids;
+                    sof_progressive = marker == 0xC2;
                     saw_sof = true;
                 }
                 pos = at + len;

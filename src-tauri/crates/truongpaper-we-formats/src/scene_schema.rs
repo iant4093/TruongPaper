@@ -53,13 +53,22 @@ where
         | serde_json::Value::Bool(_) => v,
         other => failure_value_member_unwrap(other),
     };
-    Ok(match v {
-        serde_json::Value::Null => None,
-        serde_json::Value::String(s) => Some(s),
-        serde_json::Value::Number(n) => Some(n.to_string()),
-        serde_json::Value::Bool(b) => Some(b.to_string()),
-        _ => None,
-    })
+    // Only a scalar (or explicit null, handled above as absent) may stand
+    // as the condition. A non-scalar that survives the failure-unwrap —
+    // an array, an empty object, or an object without a `value` member —
+    // FAILS the conditional spec instead of degrading to an
+    // unconditional (None) condition: the untagged enum then falls back
+    // and the binding resolves to its authored default. Scalar null /
+    // absent stays `None` (unconditional) per the existing semantics.
+    match v {
+        serde_json::Value::Null => Ok(None),
+        serde_json::Value::String(s) => Ok(Some(s)),
+        serde_json::Value::Number(n) => Ok(Some(n.to_string())),
+        serde_json::Value::Bool(b) => Ok(Some(b.to_string())),
+        _ => Err(serde::de::Error::custom(
+            "conditional condition must be a scalar or null",
+        )),
+    }
 }
 
 /// Conditional `name` accepts the same single-key `{"value": …}` wrapper
@@ -1353,6 +1362,30 @@ where
 {
     let (candidate, had_value_step) = sole_root_unwrapped(value.clone());
     if candidate == value {
+        // Multi-key root wrapper (`{"value": {…}, "extra": …}`): the
+        // sole/binding unwrap above leaves it untouched, and parsing it
+        // as `T` would silently succeed with ignored unknown keys —
+        // the failure-unwrap candidate gets its turn, masked exactly
+        // like the sole-`value` case below (an original parse whose
+        // serialization carries a `value` key is data, not a wrapper).
+        let failure_candidate = sole_root_unwrapped(failure_value_member_unwrap(value.clone())).0;
+        if failure_candidate != value {
+            if let Ok(orig) = serde_json::from_value::<T>(value.clone()) {
+                if let Ok(serialized) = serde_json::to_value(&orig) {
+                    if matches!(serialized, serde_json::Value::Object(ref obj) if obj.contains_key("value"))
+                    {
+                        return Ok(orig);
+                    }
+                }
+                if let Ok(converted) = serde_json::from_value::<T>(failure_candidate) {
+                    return Ok(converted);
+                }
+                return Ok(orig);
+            }
+            if let Ok(converted) = serde_json::from_value::<T>(failure_candidate) {
+                return Ok(converted);
+            }
+        }
         return serde_json::from_value(value);
     }
     if had_value_step {
@@ -1610,6 +1643,55 @@ fn unwrap_list_field(v: serde_json::Value) -> serde_json::Value {
     }
 }
 
+/// Entry-level unwrap for the tolerant list parsers: sole-`value`/
+/// binding layers and sole-element arrays repeatedly (the historic
+/// entry unwrap), plus the multi-key `{"value": …, "extra": …}`
+/// failure-unwrap — taken ONLY when the primary entry parse fails or
+/// yields exactly the placeholder default (the wrapper object parsed
+/// as a struct entry with every field defaulted is precisely that
+/// failure: the real entry sits in its `value` member) and the entry
+/// carries none of `data_keys` (the target type's own field names: an
+/// entry that arrived with real data keys is data, not a wrapper,
+/// however default-valued). `failure_value_member_unwrap` itself
+/// repeats through further wrapper layers after each extraction.
+fn failure_unwrap_tolerant_entry<T>(
+    mut e: serde_json::Value,
+    data_keys: &[&str],
+) -> serde_json::Value
+where
+    T: DeserializeOwned + Default + Serialize,
+{
+    let default_json = serde_json::to_value(T::default()).ok();
+    loop {
+        e = unwrap_authored_value(e);
+        match &e {
+            serde_json::Value::Array(inner) if inner.len() == 1 => {
+                e = unwrap_authored_value(inner[0].clone());
+            }
+            serde_json::Value::Object(obj)
+                if obj.contains_key("value") && !data_keys.iter().any(|k| obj.contains_key(*k)) =>
+            {
+                let placeholder_or_err = match serde_json::from_value::<T>(e.clone()) {
+                    Ok(parsed) => {
+                        default_json.is_some() && serde_json::to_value(&parsed).ok() == default_json
+                    }
+                    Err(_) => true,
+                };
+                if placeholder_or_err {
+                    let unwrapped = failure_value_member_unwrap(e.clone());
+                    if unwrapped != e {
+                        e = unwrapped;
+                        continue;
+                    }
+                }
+                break;
+            }
+            _ => break,
+        }
+    }
+    e
+}
+
 /// Treats an explicit JSON `null` like a missing field.
 /// Plain optional field that Wallpaper Engine may also write as a user-property binding
 /// (`{ "user": "...", "value": ... }`, e.g. `parallaxDepth` in 3233141951): takes the binding's
@@ -1723,6 +1805,30 @@ where
     };
     let unwrapped = unwrap_authored_value(v.clone());
     if unwrapped == v {
+        // Multi-key section wrapper (`{"value": {…}, "extra": …}`): the
+        // sole/binding unwrap leaves it untouched and parsing it as `T`
+        // would silently yield the default section — failure-unwrap to
+        // the `value` member (masked like the sole-`value` branch below:
+        // an original parse re-serializing with a `value` key is data).
+        let failure_candidate = sole_root_unwrapped(failure_value_member_unwrap(v.clone())).0;
+        if failure_candidate != v {
+            if let Ok(orig) = serde_json::from_value::<T>(v.clone()) {
+                if let Ok(j) = serde_json::to_value(&orig) {
+                    if matches!(j, serde_json::Value::Object(ref obj) if obj.contains_key("value"))
+                    {
+                        return Ok(orig);
+                    }
+                }
+                if let Ok(converted) = serde_json::from_value::<T>(failure_candidate.clone()) {
+                    return Ok(converted);
+                }
+                return Ok(orig);
+            }
+            if let Ok(converted) = serde_json::from_value::<T>(failure_candidate) {
+                return Ok(converted);
+            }
+            return Ok(T::default());
+        }
         let converted = serde_json::from_value(v.clone())
             .ok()
             .or_else(|| try_sole_array(&v));
@@ -1864,16 +1970,14 @@ where
                 .map(|e| {
                     // Sole-element array entries unwrap like the renderer's raw
                     // parser (binding-shaped cameras/objects), instead of
-                    // deserializing to a default placeholder.
-                    let mut e = unwrap_authored_value(e.clone());
-                    loop {
-                        match &e {
-                            serde_json::Value::Array(inner) if inner.len() == 1 => {
-                                e = unwrap_authored_value(inner[0].clone());
-                            }
-                            _ => break,
-                        }
-                    }
+                    // deserializing to a default placeholder; a multi-key
+                    // `{"value": …, "extra": …}` entry whose primary parse
+                    // yields only the placeholder failure-unwraps too
+                    // (unless it carries real SceneEffectRef data keys).
+                    let e = failure_unwrap_tolerant_entry::<SceneEffectRef>(
+                        e.clone(),
+                        &["file", "name", "visible", "passes"],
+                    );
                     serde_json::from_value(e).unwrap_or_default()
                 })
                 .collect()
@@ -1889,7 +1993,7 @@ where
 fn tolerant_list<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
 where
     D: Deserializer<'de>,
-    T: DeserializeOwned + Default,
+    T: DeserializeOwned + Default + Serialize,
 {
     // Round-47 slice-86: multi-key whole-field wrapper failure-unwrap.
     let v = unwrap_list_field(serde_json::Value::deserialize(deserializer)?);
@@ -1917,16 +2021,11 @@ where
                 .map(|e| {
                     // Complete entry unwrap (like `effects_or_empty`):
                     // sole-`value` layers and sole-element arrays,
-                    // repeatedly, down to the entry object.
-                    let mut e = unwrap_authored_value(e.clone());
-                    loop {
-                        match &e {
-                            serde_json::Value::Array(inner) if inner.len() == 1 => {
-                                e = unwrap_authored_value(inner[0].clone());
-                            }
-                            _ => break,
-                        }
-                    }
+                    // repeatedly, down to the entry object; a multi-key
+                    // `{"value": …, "extra": …}` entry whose primary
+                    // parse fails or yields only the placeholder default
+                    // failure-unwraps to its `value` member instead.
+                    let e = failure_unwrap_tolerant_entry::<T>(e.clone(), &[]);
                     serde_json::from_value(e).unwrap_or_default()
                 })
                 .collect()
@@ -1966,19 +2065,19 @@ where
             }
             arr.iter()
                 .filter_map(|e| {
-                    // Entry unwrap: sole-`value` layers and sole-element
-                    // arrays repeatedly (like `tolerant_list` entries), so
-                    // a wrapped bind entry's raw `index` is judged on the
-                    // real entry object.
-                    let mut e = unwrap_authored_value(e.clone());
-                    loop {
-                        match &e {
-                            serde_json::Value::Array(inner) if inner.len() == 1 => {
-                                e = unwrap_authored_value(inner[0].clone());
-                            }
-                            _ => break,
-                        }
-                    }
+                    // Entry unwrap BEFORE the index guard below:
+                    // sole-`value` layers and sole-element arrays
+                    // repeatedly (like `tolerant_list` entries), plus the
+                    // multi-key `{"value": …, "extra": …}` failure-unwrap
+                    // (taken when the wrapper object parses only to the
+                    // placeholder default and carries no real
+                    // `index`/`name` data keys), so a wrapped bind
+                    // entry's raw `index` is judged on the real entry
+                    // object — never defaulted to slot 0 by the wrapper.
+                    let e = failure_unwrap_tolerant_entry::<EffectBindSlot>(
+                        e.clone(),
+                        &["index", "name"],
+                    );
                     // Judge the RAW index first: the struct's tolerant field would
                     // default an out-of-range index (e.g. 1e30) to 0, which reads as
                     // a valid first slot. A present-but-unusable or ≥ 8 index skips
@@ -2904,6 +3003,15 @@ pub struct EffectBindSlot {
     pub index: usize,
 }
 
+impl Default for EffectBindSlot {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            index: 0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MaterialFile {
     #[serde(default, deserialize_with = "tolerant_list")]
@@ -3475,6 +3583,105 @@ mod tests {
             &props,
         );
         assert_eq!(resolved, serde_json::json!(true));
+    }
+
+    #[test]
+    fn round49_condition_entry_and_root_multi_key_failure_unwraps() {
+        // de_condition: a non-scalar condition without a usable `value`
+        // member (array / empty object / object without `value`) fails
+        // the conditional spec instead of degrading to unconditional.
+        for bad in [
+            serde_json::json!([1, 2]),
+            serde_json::json!({}),
+            serde_json::json!({"mode": "2"}),
+            serde_json::json!({"value": [2], "extra": 1}),
+            serde_json::json!({"value": {"nested": 1}, "extra": 1}),
+        ] {
+            let spec = serde_json::from_value::<UserConditionSpec>(serde_json::json!({
+                "name": "mode",
+                "condition": bad,
+            }));
+            assert!(spec.is_err(), "condition {bad} must fail the spec");
+        }
+        // Scalar null stays None (unconditional), absent stays None, and
+        // a multi-key wrapper around a scalar still unwraps.
+        for (condition, expected) in [
+            (serde_json::Value::Null, None),
+            (serde_json::json!("2"), Some("2")),
+            (serde_json::json!({"value": "2", "extra": 1}), Some("2")),
+        ] {
+            let spec: UserConditionSpec = serde_json::from_value(serde_json::json!({
+                "name": "mode",
+                "condition": condition,
+            }))
+            .unwrap();
+            match spec {
+                UserConditionSpec::Conditional { condition, .. } => {
+                    assert_eq!(condition.as_deref(), expected)
+                }
+                other => panic!("expected Conditional, got {other:?}"),
+            }
+        }
+        // At the binding level the failed conditional spec falls back to
+        // the binding default (user spec dropped, authored value kept).
+        let bound: UserBoundValue<bool> = serde_json::from_value(serde_json::json!({
+            "user": {"name": "mode", "condition": [2]},
+            "value": true,
+        }))
+        .unwrap();
+        let mut props = UserPropertyMap::new();
+        props.insert("mode".to_string(), serde_json::json!(3));
+        assert!(resolve_bound_bool(&bound, &props));
+
+        // bind_slots entries: a multi-key wrapper entry failure-unwraps
+        // BEFORE the index guard, so the real entry's index is judged
+        // (and an out-of-range real index still skips the entry).
+        let effect = parse_effect_json(
+            r#"{"passes":[{"material":"m","bind":[
+                {"value":{"name":"g_Texture2","index":2},"extra":1},
+                {"value":{"name":"g_Texture3","index":9},"extra":1},
+                {"name":"g_Texture1","index":1}
+            ]}]}"#,
+        )
+        .unwrap();
+        let binds = &effect.passes[0].bind;
+        assert_eq!(binds.len(), 2);
+        assert_eq!((binds[0].index, binds[0].name.as_str()), (2, "g_Texture2"));
+        assert_eq!(binds[1].index, 1);
+
+        // effects_or_empty / tolerant_list entries: multi-key wrapper
+        // entries failure-unwrap to the real entry object (the wrapper
+        // would otherwise parse as a placeholder default entry).
+        let scene = parse_scene_json(
+            r#"{"objects":[{"name":"o","effects":[
+                {"value":{"file":"fx.json","name":"fx"},"extra":true}
+            ]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(scene.objects[0].effects.len(), 1);
+        assert_eq!(scene.objects[0].effects[0].file, "fx.json");
+        let effect =
+            parse_effect_json(r#"{"passes":[{"value":{"material":"m.json"},"extra":1}]}"#).unwrap();
+        assert_eq!(effect.passes.len(), 1);
+        assert_eq!(effect.passes[0].material.as_deref(), Some("m.json"));
+
+        // Root multi-key wrapper: from_value_root failure-unwraps to the
+        // real scene instead of an all-default SceneFile.
+        let scene = parse_scene_json(r#"{"value":{"objects":[{"name":"a"}]},"extra":1}"#).unwrap();
+        assert_eq!(scene.objects.len(), 1);
+        assert_eq!(scene.objects[0].name, "a");
+        // A map root carrying a literal `value` key is data (masking
+        // check): the original parse is kept verbatim.
+        let map: std::collections::HashMap<String, serde_json::Value> =
+            parse_value_first(r#"{"value":123,"other":456}"#).unwrap();
+        assert_eq!(map["value"], serde_json::json!(123));
+        assert_eq!(map["other"], serde_json::json!(456));
+
+        // Section multi-key wrapper: null_as_default failure-unwraps to
+        // the real camera section instead of the default camera.
+        let scene =
+            parse_scene_json(r#"{"camera":{"value":{"center":"1 2 3"},"extra":1}}"#).unwrap();
+        assert_eq!(scene.camera.center, "1 2 3");
     }
 
     #[test]

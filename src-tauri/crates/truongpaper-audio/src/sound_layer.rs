@@ -1830,12 +1830,18 @@ fn ogg_metadata_lengths_dangerous(slice: &[u8]) -> bool {
     let mut starts: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
     // OggFLAC identification state (per serial): the first completed
     // packet of a serial decides it, and a BOS page re-arms that
-    // decision for a chained stream — but the recorded verdict is
-    // only REPLACED on a successful OggFLAC detect (a `fLaC` /
-    // `\x7FFLAC` identification packet): a BOS whose first packet is
-    // not an identification packet retains the previous stream's
-    // verdict instead of clearing it, so a bare metadata block after
-    // a spurious/compromised BOS is still judged as OggFLAC content.
+    // decision for a chained stream. The recorded verdict is REPLACED
+    // by the chained stream's first packet either way: a `fLaC` /
+    // `\x7FFLAC` identification packet sets it, and a successful
+    // non-FLAC first packet (a completed, non-empty packet that is not
+    // an identification packet) CLEARS it — the new stream is a
+    // different codec (symphonia re-probes format per stream on BOS),
+    // so its audio packets must not be judged with the previous
+    // stream's bare-FLAC-metadata rules. A bare metadata block
+    // smuggled after a spurious BOS as the first packet is still
+    // judged under the OLD verdict (the detect below runs after that
+    // packet's own check), and symphonia's per-stream re-probe rejects
+    // the unrecognized first packet before any such stream decodes.
     let mut flac_by_serial: std::collections::HashMap<u32, bool> = std::collections::HashMap::new();
     let mut first_by_serial: std::collections::HashMap<u32, bool> =
         std::collections::HashMap::new();
@@ -1853,10 +1859,10 @@ fn ogg_metadata_lengths_dangerous(slice: &[u8]) -> bool {
         }
         if page.flags & 0x02 != 0 {
             // BOS: a new (chained) stream starts here. Re-arm the
-            // first-packet detect for this serial, but do NOT reset
-            // the recorded OggFLAC verdict here: it is replaced only
-            // when the new stream's first packet successfully
-            // detects as OggFLAC (see the packet-completion arm).
+            // first-packet detect for this serial; the recorded
+            // OggFLAC verdict is replaced by that first packet's
+            // detect (set on identification, cleared on a successful
+            // non-FLAC detection — see the packet-completion arm).
             bos_first_pending.insert(serial);
             partials.remove(&serial);
             starts.remove(&serial);
@@ -1879,11 +1885,12 @@ fn ogg_metadata_lengths_dangerous(slice: &[u8]) -> bool {
                     return true;
                 }
                 // First-packet detect: the serial's first-ever packet,
-                // or the first packet after a BOS page, may replace
-                // the recorded verdict — and only on a successful
-                // OggFLAC identification. A non-identification first
-                // packet consumes the re-arm but retains the previous
-                // verdict.
+                // or the first packet after a BOS page, decides the
+                // verdict for the (new) stream. Identification sets it;
+                // a successful non-FLAC detection after BOS — a
+                // completed non-empty first packet that is not an
+                // identification packet — clears any verdict recorded
+                // for the previous chained stream on this serial.
                 let awaiting_bos_first = bos_first_pending.remove(&serial);
                 let first_packet = first_by_serial.entry(serial).or_insert(true);
                 let first_ever = *first_packet;
@@ -1892,6 +1899,8 @@ fn ogg_metadata_lengths_dangerous(slice: &[u8]) -> bool {
                     && (packet.starts_with(b"fLaC") || packet.starts_with(b"\x7FFLAC"))
                 {
                     flac_by_serial.insert(serial, true);
+                } else if awaiting_bos_first && !packet.is_empty() {
+                    flac_by_serial.remove(&serial);
                 }
                 packet.clear();
                 packet_start = page.pos;
@@ -3749,16 +3758,22 @@ fn mp3_frame_header(bytes: &[u8], pos: usize) -> Option<(usize, u64)> {
     (frame_len >= 4).then_some((frame_len, samples))
 }
 
-/// MP3 bound by walking frame headers (slice-only, no allocation): exact
-/// total samples over every frame header found. The walk RESYNCS like the
-/// symphonia demuxer: junk between frames (embedded tags, padding, a
-/// false sync) is scanned past byte-by-byte for the next valid header
-/// instead of stalling — a stall used to refuse at `u64::MAX` and discard
-/// legitimate layers whose sync the strict walk lost, while counting only
-/// ever OVER-counts a false sync (the safe direction, backed by the
-/// capped streaming decode). The walk refuses at `u64::MAX` as soon as the
-/// counted samples bust the per-sound cap (crafted VBR with a
-/// high-bitrate first frame followed by a long low-bitrate tail).
+/// MP3 bound by charging frame-header candidates (slice-only, no
+/// allocation): every gate-valid candidate at every byte offset from the
+/// first sync onward contributes its frame's samples. Charging per
+/// candidate (instead of jumping `frame_len` past each accepted frame)
+/// is what covers symphonia's resync re-reads: its strict probe rejects
+/// a candidate whose following header is not similar and rescans from
+/// the candidate's second byte, and the demuxer/decoder likewise resync
+/// byte-by-byte past rejected frames — every candidate any of those
+/// advances can visit (including ones nested inside a rejected
+/// candidate's body, which a jump-walk never sees) is a subset of all
+/// candidates charged here, and each visit re-reads a body and may
+/// decode a frame's worth of samples. Counting only ever OVER-counts a
+/// false sync (the safe direction, backed by the capped streaming
+/// decode). The walk refuses at `u64::MAX` as soon as the counted
+/// samples bust the per-sound cap (crafted VBR with a high-bitrate
+/// first frame followed by a long low-bitrate tail).
 fn mp3_decoded_bound(bytes: &[u8]) -> Option<u64> {
     // Skip an ID3v2 tag, then scan a bounded prefix for the first sync.
     let mut start = 0usize;
@@ -3782,23 +3797,18 @@ fn mp3_decoded_bound(bytes: &[u8]) -> Option<u64> {
     if pos + 4 > scan_end {
         return None;
     }
+    // Charge per candidate advance: every offset is a potential resync
+    // landing spot, so every gate-valid header from the first sync
+    // onward is charged its frame's samples (see the doc comment).
     let mut samples: u64 = 0;
     while pos + 4 <= bytes.len() {
-        match mp3_frame_header(bytes, pos) {
-            Some((frame_len, frame_samples)) => {
-                samples = samples.saturating_add(frame_samples);
-                if samples.saturating_mul(DECODED_FRAME_BYTES) > MAX_DECODED_SOUND_BYTES {
-                    return Some(u64::MAX);
-                }
-                match pos.checked_add(frame_len) {
-                    Some(next) if next > pos => pos = next,
-                    _ => break,
-                }
+        if let Some((_frame_len, frame_samples)) = mp3_frame_header(bytes, pos) {
+            samples = samples.saturating_add(frame_samples);
+            if samples.saturating_mul(DECODED_FRAME_BYTES) > MAX_DECODED_SOUND_BYTES {
+                return Some(u64::MAX);
             }
-            // Resync: byte-scan to the next valid frame header (like the
-            // demuxer), so junk/tags between frames do not stall the walk.
-            None => pos += 1,
         }
+        pos += 1;
     }
     Some(samples.saturating_mul(DECODED_FRAME_BYTES))
 }
@@ -6765,6 +6775,18 @@ mod tests {
                 !ogg_metadata_lengths_dangerous(&control),
                 "bare block without OggFLAC identification is not metadata"
             );
+            // Chained stream on the same serial whose first packet
+            // successfully detects as non-FLAC (a Vorbis identification
+            // packet): the previous stream's OggFLAC verdict is cleared,
+            // so a later bare-block-shaped audio packet in the NEW
+            // stream is not judged as FLAC metadata.
+            let mut chained = ogg_page_flags(b"fLaC", 2);
+            chained.extend_from_slice(&ogg_page_flags(b"\x01vorbis", 2));
+            chained.extend_from_slice(&ogg_page_flags(&bare, 0));
+            assert!(
+                !ogg_metadata_lengths_dangerous(&chained),
+                "successful non-FLAC detection after BOS clears the serial verdict"
+            );
         }
     }
 
@@ -7276,6 +7298,30 @@ mod tests {
             stream.extend(valid_frame());
         }
         assert_eq!(mp3_decoded_bound(&stream), Some(5 * 1152 * 8));
+    }
+
+    #[test]
+    fn mp3_bound_charges_candidates_nested_in_rejected_frame_bodies() {
+        // A candidate whose following bytes are not a similar frame is
+        // rejected by symphonia's strict probe, which rescans from its
+        // second byte — candidates nested INSIDE its body are then
+        // visited (and their bodies re-read). The bound charges per
+        // candidate, so the nested candidate counts on top of the
+        // outer frame it hides in.
+        fn frame384() -> Vec<u8> {
+            let mut f = vec![0u8; 384];
+            f[..4].copy_from_slice(&[0xFF, 0xFB, 0x94, 0x00]); // MPEG1 L3 128k @48k
+            f
+        }
+        let mut stream = frame384();
+        // Nested candidate inside the first frame's body (a jump-walk
+        // would skip its 384 bytes entirely).
+        stream[100..104].copy_from_slice(&[0xFF, 0xFB, 0x94, 0x00]);
+        for _ in 0..4 {
+            stream.extend(frame384());
+        }
+        // outer (1) + nested (1) + trailing real frames (4) = 6 frames.
+        assert_eq!(mp3_decoded_bound(&stream), Some(6 * 1152 * 8));
     }
 
     #[test]

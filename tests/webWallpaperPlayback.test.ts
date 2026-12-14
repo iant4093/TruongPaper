@@ -10996,3 +10996,284 @@ it('round-48 #93: prune-DRAIN hostile SHAPE legs — (A) up-front takeRecords th
     expect(p3.playing.paused).toBe(false);
   }
 });
+
+// ---------------------------------------------------------------------
+// Round-49 #93 legs: pauseMedia/wrapped-play throwing-`paused` element-
+// itself semantics (R48 guards), reattach poisoned-capture park
+// survival + throw-below-capture re-park (R47), and ended-restart
+// flag consumption downstream at all 3 sites (thaw, reattach-ended,
+// reattach-nonended).
+// ---------------------------------------------------------------------
+
+// A throwing `paused` getter that must still let the FAKE NATIVE
+// pause() work: a real native pause() bypasses the JS accessor (it
+// drives the internal slot), so the fake's own read is the one frame
+// allowed through in 'allow' mode — and the one frame forced to throw
+// in 'throw-in-native' mode (a native pause() that throws). Every
+// other read throws while armed.
+const armPausedGetter49 = (
+  el: InstanceType<ReturnType<typeof page>['Media']>,
+  mode: 'allow' | 'throw-in-native',
+) => {
+  let underlying = el.paused;
+  let armed = true;
+  Object.defineProperty(el, 'paused', {
+    configurable: true,
+    enumerable: true,
+    get() {
+      const inNativePause = (new Error().stack ?? '').includes('Media.pause');
+      if (armed && (mode === 'allow' ? !inNativePause : inNativePause)) {
+        throw new Error('paused getter exploded49');
+      }
+      return underlying;
+    },
+    set(v: boolean) { underlying = v; },
+  });
+  return {
+    heal: () => { armed = false; },
+    readUnderlying: () => underlying,
+  };
+};
+
+it('round-49 #93: pauseMedia throwing `paused` ELEMENT-ITSELF leg — the throwing tracked element itself is paused (native pause lands) AND its intent replays at thaw (not merely "siblings continued" as in round-36 #25a)', async () => {
+  const p = page();
+  const throwing = new p.Media();
+  throwing.tagName = 'VIDEO';
+  await throwing.play(); // tracked + natively playing
+  expect(throwing.paused).toBe(false);
+  await p.playing.play(); // control
+  const armed = armPausedGetter49(throwing, 'allow');
+  expect(() => throwing.paused).toThrow(/exploded49/); // precondition: ordinary reads throw
+  expect(() => p.win.__truongpaper_set_paused(true)).not.toThrow();
+  armed.heal();
+  // pauseMedia proceeded under the unknown=not-paused guard: intent
+  // recorded AND the native pause landed on the element ITSELF.
+  expect(throwing.paused).toBe(true);
+  expect(p.playing.paused).toBe(true); // control
+  p.win.__truongpaper_set_paused(false);
+  expect(throwing.paused).toBe(false); // replayed from its recorded intent
+  expect(p.playing.paused).toBe(false);
+});
+
+it('round-49 #93: wrapped play() throwing `paused` TWIN — an already-playing element whose paused getter throws: no escape into the page, pauseMedia still pauses it (unknown = not-paused, R48), thaw replays without a restart seek', async () => {
+  const p = page();
+  const { win, playing } = p;
+  const el = new p.Media();
+  el.tagName = 'VIDEO';
+  el.paused = false; // natively playing (autoplay), never wrapped-played
+  el.currentTime = 44;
+  const armed = armPausedGetter49(el, 'allow');
+  expect(() => el.paused).toThrow(/exploded49/); // precondition
+  win.__truongpaper_set_paused(true);
+  await playing.play(); // control
+  await expect(el.play()).resolves.toBeUndefined(); // no escape into the page
+  armed.heal();
+  expect(el.paused).toBe(true); // pauseMedia ran despite the throwing read
+  expect(el.playCurrentTimes).toEqual([]); // wrapped-suppressed: native play not called
+  win.__truongpaper_set_paused(false);
+  expect(el.paused).toBe(false); // replayed at thaw
+  expect(el.currentTime).toBe(44); // NO restart seek (throwing read minted no flag)
+  expect(el.playCurrentTimes).toEqual([44]);
+  expect(playing.paused).toBe(false);
+});
+
+it('round-49 #93: reattach POISONED ended/paused capture — parks SURVIVE a capture throw (both parks intact, nothing unparked/played); after heal the same reinsertion reattaches and plays', async () => {
+  // Phase A — throwing `ended` at capture.
+  {
+    const p = page();
+    const { win, playing } = p;
+    const observer = p.mutationObservers[0];
+    const el = new p.Media();
+    el.tagName = 'VIDEO';
+    el.ended = true;
+    el.currentTime = 77;
+    win.__truongpaper_set_paused(true);
+    await playing.play();
+    await el.play(); // ended-deferred restart intent
+    el.isConnected = false;
+    observer.cb([{ target: p.root, addedNodes: [], removedNodes: [el] }] as never); // park detached-resume
+    win.__truongpaper_set_paused(false); // thaw passes while detached: nothing plays off-DOM
+    expect(el.paused).toBe(true);
+    Object.defineProperty(el, 'ended', {
+      configurable: true, enumerable: true,
+      get() { throw new Error('reattach ended getter exploded49'); },
+    });
+    el.isConnected = true;
+    observer.cb([{ target: p.root, addedNodes: [el], removedNodes: [] }] as never); // poisoned reattach attempt
+    // Parks intact: no seek, no play, still paused — the intent was
+    // NOT consumed by the failed capture.
+    expect(el.paused).toBe(true);
+    expect(el.currentTime).toBe(77);
+    expect(el.playCurrentTimes).toEqual([]);
+    delete (el as unknown as Record<string, unknown>).ended;
+    el.ended = true; // heal
+    observer.cb([{ target: p.root, addedNodes: [el], removedNodes: [] }] as never); // retry reinsertion
+    expect(el.currentTime).toBe(0); // restart survived the poisoned attempt
+    expect(el.paused).toBe(false);
+    expect(el.playCurrentTimes).toEqual([0]);
+    expect(playing.paused).toBe(false);
+  }
+  // Phase B — throwing `paused` at capture.
+  {
+    const p = page();
+    const { win, playing } = p;
+    const observer = p.mutationObservers[0];
+    const el = new p.Media();
+    el.tagName = 'VIDEO';
+    el.currentTime = 66;
+    win.__truongpaper_set_paused(true);
+    await playing.play();
+    await el.play(); // deferred intent (no restart flag: not ended)
+    el.isConnected = false;
+    observer.cb([{ target: p.root, addedNodes: [], removedNodes: [el] }] as never);
+    win.__truongpaper_set_paused(false); // thaw while detached
+    Object.defineProperty(el, 'paused', {
+      configurable: true, enumerable: true,
+      get() { throw new Error('reattach paused getter exploded49'); },
+    });
+    el.isConnected = true;
+    observer.cb([{ target: p.root, addedNodes: [el], removedNodes: [] }] as never); // poisoned attempt
+    expect(el.playCurrentTimes).toEqual([]); // nothing played off the poisoned capture
+    expect(el.currentTime).toBe(66);
+    Object.defineProperty(el, 'paused', { configurable: true, writable: true, enumerable: true, value: true }); // heal (still suppressed-paused)
+    observer.cb([{ target: p.root, addedNodes: [el], removedNodes: [] }] as never); // retry
+    expect(el.paused).toBe(false); // plain replay landed
+    expect(el.currentTime).toBe(66); // no restart seek (no flag was recorded)
+    expect(el.playCurrentTimes).toEqual([66]);
+    expect(playing.paused).toBe(false);
+  }
+});
+
+it('round-49 #93: reattach THROW-BELOW-CAPTURE re-park — a native pause() throwing inside pauseMedia (below the pre-unpark capture) re-parks the was-playing intent; the next reinsertion restores tracking and pauses for real', async () => {
+  const p = page();
+  const { win, playing } = p;
+  const observer = p.mutationObservers[0];
+  win.__truongpaper_set_paused(true);
+  await playing.play(); // control
+  const el = new p.Media();
+  el.tagName = 'VIDEO';
+  el.paused = false; // natively playing while host-paused (autoplay pool voice)
+  el.isConnected = false;
+  observer.cb([{ target: p.root, addedNodes: [], removedNodes: [el] }] as never); // park was-playing
+  // The native pause will THROW (only inside the fake pause frame);
+  // every earlier read (capture, pauseMedia guard) returns the value.
+  const armed = armPausedGetter49(el, 'throw-in-native');
+  el.isConnected = true;
+  observer.cb([{ target: p.root, addedNodes: [el], removedNodes: [] }] as never); // reattach attempt: capture OK, pauseMedia's native pause throws
+  // The throw landed BELOW the capture/unpark: the catch must re-park
+  // the was-playing intent in stead of losing it.
+  expect(el.playCurrentTimes).toEqual([]);
+  armed.heal();
+  expect(el.paused).toBe(false); // the throwing native pause never landed
+  // Next reinsertion: the re-parked intent reattaches, pauseMedia now
+  // pauses for real, and the recorded intent replays at thaw.
+  observer.cb([{ target: p.root, addedNodes: [el], removedNodes: [] }] as never);
+  expect(el.paused).toBe(true); // pauseMedia landed this time (still host-paused)
+  win.__truongpaper_set_paused(false);
+  expect(el.paused).toBe(false); // replayed at thaw
+  expect(playing.paused).toBe(false);
+});
+
+it('round-49 #93: ended-restart SPENT-NESS downstream at all 3 consumption sites — after the flag is consumed (thaw / reattach-ended / reattach-nonended), a later detach+reattach ending again must NOT seek again (no double restart)', async () => {
+  // Site 1 — THAW consumption (4052): flag recorded, thaw under a
+  // throwing `ended` getter plain-replays (unknown = not-ended) and
+  // consumes; a later detach (was-playing) + reattach while genuinely
+  // ended must stay spent (no seek, no second play).
+  {
+    const p = page();
+    const { win, playing } = p;
+    const observer = p.mutationObservers[0];
+    const el = new p.Media();
+    el.tagName = 'VIDEO';
+    el.ended = true;
+    el.currentTime = 55;
+    win.__truongpaper_set_paused(true);
+    await playing.play();
+    await el.play(); // ended-deferred restart intent (flag set)
+    Object.defineProperty(el, 'ended', {
+      configurable: true, enumerable: true,
+      get() { throw new Error('thaw ended getter exploded49'); },
+    });
+    win.__truongpaper_set_paused(false); // thaw: plain replay, no seek, flag consumed
+    expect(el.paused).toBe(false);
+    expect(el.currentTime).toBe(55);
+    expect(el.playCurrentTimes).toEqual([55]);
+    delete (el as unknown as Record<string, unknown>).ended;
+    el.ended = false; // heal to a normally-playing element
+    el.isConnected = false;
+    observer.cb([{ target: p.root, addedNodes: [], removedNodes: [el] }] as never); // park was-playing
+    el.ended = true; // ends while detached
+    el.isConnected = true;
+    observer.cb([{ target: p.root, addedNodes: [el], removedNodes: [] }] as never); // reattach unpaused, genuinely ended
+    // SPENT: no second restart seek/play from the consumed flag.
+    expect(el.currentTime).toBe(55);
+    expect(el.playCurrentTimes).toEqual([55]);
+    expect(playing.paused).toBe(false);
+  }
+  // Site 2 — REATTACH-ENDED consumption: restart intent parked while
+  // detached, thaw passes, unpaused reattach seeks+plays and consumes;
+  // a later detach+reattach ending again must not seek a second time.
+  {
+    const p = page();
+    const { win, playing } = p;
+    const observer = p.mutationObservers[0];
+    const el = new p.Media();
+    el.tagName = 'VIDEO';
+    el.ended = true;
+    el.currentTime = 77;
+    win.__truongpaper_set_paused(true);
+    await playing.play();
+    await el.play(); // restart intent
+    el.isConnected = false;
+    observer.cb([{ target: p.root, addedNodes: [], removedNodes: [el] }] as never); // park resume
+    win.__truongpaper_set_paused(false); // thaw while detached
+    el.isConnected = true;
+    observer.cb([{ target: p.root, addedNodes: [el], removedNodes: [] }] as never); // unpaused reattach: seek 0 + play, flag consumed
+    expect(el.currentTime).toBe(0);
+    expect(el.playCurrentTimes).toEqual([0]);
+    el.ended = false; // playing normally again
+    el.isConnected = false;
+    observer.cb([{ target: p.root, addedNodes: [], removedNodes: [el] }] as never); // park was-playing
+    el.ended = true;
+    el.currentTime = 77; // ended again at a later position
+    el.isConnected = true;
+    observer.cb([{ target: p.root, addedNodes: [el], removedNodes: [] }] as never);
+    expect(el.currentTime).toBe(77); // SPENT: no second seek
+    expect(el.playCurrentTimes).toEqual([0]); // and no second native play
+    expect(playing.paused).toBe(false);
+  }
+  // Site 3 — REATTACH-NONENDED consumption: restart flag recorded, but
+  // the element is NOT ended at unpaused reattach (plain replay play()
+  // spends the flag); a later detach+reattach ending again must not
+  // seek (the flag must not survive to seek a never-ended-deferred play).
+  {
+    const p = page();
+    const { win, playing } = p;
+    const observer = p.mutationObservers[0];
+    const el = new p.Media();
+    el.tagName = 'VIDEO';
+    el.ended = true;
+    el.currentTime = 66;
+    win.__truongpaper_set_paused(true);
+    await playing.play();
+    await el.play(); // restart intent recorded while ended
+    el.isConnected = false;
+    observer.cb([{ target: p.root, addedNodes: [], removedNodes: [el] }] as never); // park resume
+    win.__truongpaper_set_paused(false); // thaw while detached
+    el.ended = false; // healed: NOT ended at reattach
+    el.isConnected = true;
+    observer.cb([{ target: p.root, addedNodes: [el], removedNodes: [] }] as never); // plain replay, flag consumed here
+    expect(el.paused).toBe(false);
+    expect(el.currentTime).toBe(66); // plain replay: no seek
+    expect(el.playCurrentTimes).toEqual([66]);
+    el.isConnected = false;
+    observer.cb([{ target: p.root, addedNodes: [], removedNodes: [el] }] as never); // park was-playing
+    el.ended = true; // ends while detached
+    el.isConnected = true;
+    observer.cb([{ target: p.root, addedNodes: [el], removedNodes: [] }] as never);
+    expect(el.currentTime).toBe(66); // SPENT: leaked flag would seek to 0 here
+    expect(el.playCurrentTimes).toEqual([66]);
+    expect(playing.paused).toBe(false);
+  }
+});
+

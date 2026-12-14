@@ -1513,21 +1513,41 @@ export const App: React.FC = () => {
   useEffect(() => {
     if (!showInspector) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+      // Guarded event reads: a throwing `key`/`defaultPrevented`/
+      // `isComposing`/`keyCode`/`repeat` getter (or a hostile event
+      // object) fails CLOSED — no close — instead of escaping the handler
+      // or, worse, falling through to close on an unreadable event.
+      let key: unknown;
+      try { key = event?.key; } catch { return; }
+      if (key !== 'Escape') return;
+      let defaultPrevented: unknown;
+      let isComposing: unknown;
+      let keyCode: unknown;
+      let repeat: unknown;
+      try { defaultPrevented = event.defaultPrevented; } catch { return; }
+      if (defaultPrevented) return;
+      try { isComposing = event.isComposing; } catch { return; }
+      if (isComposing) return;
+      try { keyCode = event.keyCode; } catch { return; }
+      if (keyCode === 229) return;
       // Held-Escape auto-repeat: the first press already closed whatever
       // was on top; repeats of that same held press must not cascade
       // into closing the drawer underneath a modal it just closed.
-      if (event.repeat) return;
+      try { repeat = event.repeat; } catch { return; }
+      if (repeat) return;
       // Guarded ref read + top-layer probe: a throwing layer-ref getter
       // (or a hostile `isTopEscapeLayer` read) degrades to "no layer
       // recorded" instead of escaping the keydown handler.
       let layer: symbol | null = null;
       try { layer = drawerEscapeLayerRef.current; } catch { layer = null; }
-      if (layer) {
-        let isTop = false;
-        try { isTop = isTopEscapeLayer(layer); } catch { isTop = false; }
-        if (!isTop) return;
-      }
+      // Fail closed when no layer is recorded (null/unknown): without a
+      // recorded layer this handler cannot prove it is the top escape
+      // layer, so it must NOT close the drawer — a modal above it (or no
+      // layer at all) owns the press.
+      if (!layer) return;
+      let isTop = false;
+      try { isTop = isTopEscapeLayer(layer); } catch { isTop = false; }
+      if (!isTop) return;
       closeDetails();
     };
     try { document.addEventListener('keydown', onKeyDown); } catch { /* no document events */ }
@@ -1548,7 +1568,11 @@ export const App: React.FC = () => {
       let m: unknown;
       for (const x of monitors) {
         try {
-          if (x?.monitorId === selectedMonitorId) { m = x; break; }
+          const entryId: unknown = x?.monitorId;
+          // String-id guard (like `showingCurrent` above): only a non-empty
+          // STRING entry id equal to the captured selection matches — a
+          // missing/foreign id on both sides must never pair up.
+          if (typeof entryId === 'string' && entryId.length > 0 && entryId === selectedMonitorId) { m = x; break; }
         } catch { /* keep scanning */ }
       }
       if (m === undefined) {
@@ -1593,7 +1617,26 @@ export const App: React.FC = () => {
       return false;
     } catch { return false; }
   });
-  const activeId = monitors.find(([id]) => id === selectedMonitorId)?.[0] ?? monitors[0]?.[0] ?? '';
+  const activeId = ((): string => {
+    // Non-empty STRING id match only (no empty-string pairing when the
+    // selection itself is ''/null), falling back to the first entry with a
+    // usable id — never blindly `monitors[0]`, whose id may be ''.
+    try {
+      for (const entry of monitors) {
+        try {
+          const id: unknown = entry?.[0];
+          if (typeof id === 'string' && id.length > 0 && id === selectedMonitorId) return id;
+        } catch { /* keep scanning */ }
+      }
+      for (const entry of monitors) {
+        try {
+          const id: unknown = entry?.[0];
+          if (typeof id === 'string' && id.length > 0) return id;
+        } catch { /* keep scanning */ }
+      }
+    } catch { /* fall through to '' */ }
+    return '';
+  })();
   // Shared navigation focus landing: switching views moves focus to the
   // destination heading (the pending-nav effect above) instead of dropping
   // it to <body> when the outgoing view unmounts.

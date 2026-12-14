@@ -304,6 +304,122 @@ async fn sweep_stale_parts(photos_dir: &Path) {
     }
 }
 
+/// Verdict for one kept file in [`sweep_kept_files`]: keep it, delete only
+/// this file (unusable/aged sibling), or delete every kept copy of the
+/// photo (blacklisted, a usable final already exists, or the photo no
+/// longer matches the active filter).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KeptSweepDecision {
+    Keep,
+    DeleteFile,
+    DeleteId,
+}
+
+/// Classifies one kept file against the CURRENT row/classification under
+/// `conn`: the row (album/featured/favorite) is fetched fresh here, never
+/// reused from an earlier snapshot, so callers can re-run this immediately
+/// before deleting a file whose verdict was computed earlier.
+fn kept_sweep_decision(
+    conn: &Connection,
+    photos_dir: &Path,
+    id: &str,
+    len: Option<u64>,
+    modified: Option<SystemTime>,
+    filter: &PhotoFilter,
+    valid_slugs: &[String],
+    currently_displayed_ids: &[String],
+) -> KeptSweepDecision {
+    // Unusable kept copy (empty/oversized): can never be promoted.
+    // Per-FILE: only this bad sibling goes — a usable alternate kept
+    // copy of the same photo must survive. A metadata error (`None`)
+    // is unknown, not empty: it deletes nothing by itself.
+    if let Some(len) = len {
+        if len == 0 || len > MAX_IMAGE_BYTES as u64 {
+            return KeptSweepDecision::DeleteFile;
+        }
+    }
+    // A DB error is not "no row": keep the file (the per-file rule
+    // above already handled provably unusable copies).
+    let row = match get_cached_photo(conn, id) {
+        Ok(row) => row,
+        Err(_) => return KeptSweepDecision::Keep,
+    };
+    let blacklisted = classify_candidate(
+        conn,
+        id,
+        row.as_ref().map(|r| r.width),
+        row.as_ref().map(|r| r.height),
+        filter.required_orientation.as_deref(),
+        currently_displayed_ids,
+    )
+    .map(|status| status == CandidateStatus::Blacklisted)
+    .unwrap_or(false);
+    if blacklisted {
+        return KeptSweepDecision::DeleteId;
+    }
+    // A usable final already on disk makes every kept copy a duplicate.
+    let final_path = photos_dir.join(format!("{id}.jpg"));
+    let final_usable = std::fs::metadata(&final_path)
+        .map(|m| m.is_file() && m.len() > 0 && m.len() <= MAX_IMAGE_BYTES as u64)
+        .unwrap_or(false);
+    if final_usable {
+        return KeptSweepDecision::DeleteId;
+    }
+    let aged_out = modified
+        .and_then(|m| SystemTime::now().duration_since(m).ok())
+        .is_some_and(|age| age > KEPT_ORPHAN_MAX_AGE);
+    match &row {
+        // Filtered out: only decidable when a cached row carries the metadata.
+        Some(row) => {
+            let filtered_out = (filter.featured_only && !row.featured)
+                // Canonical orientation (`portrait` only maps to
+                // Portrait; anything else is Landscape) — compare
+                // typed values, not the raw filter string against
+                // the stored one (`PORTRAIT`/`bogus` spellings).
+                || filter
+                    .orientation()
+                    .is_some_and(|req| Orientation::parse(&row.orientation) != Some(req))
+                || (!filter.album_slugs.is_empty()
+                    && !valid_slugs.iter().any(|s| s == &row.album_slug));
+            if currently_displayed_ids.iter().any(|d| d == id) || row.is_favorite {
+                // Displayed/favorite guard (mirrors the no-row arm
+                // below): a currently-displayed or favorited photo's
+                // kept copies are never swept, however aged or
+                // filtered-out its row is — favorites are pinned and
+                // must survive filter changes.
+                KeptSweepDecision::Keep
+            } else if filtered_out {
+                KeptSweepDecision::DeleteId
+            } else if aged_out {
+                // Aged kept copies are reconciled. A young kept copy
+                // of an evicted row (`file_present = 0`) is NOT
+                // deleted for that alone: it may be the sole copy
+                // awaiting its promotion chance on a later attempt,
+                // exactly like the no-row arm's young-orphan guard
+                // below. Per-FILE: only this aged sibling goes, so a
+                // young kept copy of the same photo survives.
+                KeptSweepDecision::DeleteFile
+            } else {
+                KeptSweepDecision::Keep
+            }
+        }
+        // No row: nothing can match the filter and no favorite flag
+        // exists to protect (favorites live on the row). Reconcile
+        // only past the age bound and only off-screen: a young kept
+        // copy may still be the sole copy awaiting its retry, and an
+        // on-screen photo's kept copy backs what is displayed.
+        // Per-FILE: only aged siblings are deleted; young or
+        // unknown-age (`modified` unavailable) siblings are kept.
+        None => {
+            if aged_out && !currently_displayed_ids.iter().any(|d| d == id) {
+                KeptSweepDecision::DeleteFile
+            } else {
+                KeptSweepDecision::Keep
+            }
+        }
+    }
+}
+
 /// Reconciles kept replacements at refill start. A kept file is only worth keeping
 /// while it is the ONLY copy of a photo a later attempt may still need: it is deleted
 /// when the photo is blacklisted, when a cached row exists and the photo no longer
@@ -360,101 +476,59 @@ async fn sweep_kept_files(
         let mut delete = HashSet::new();
         let mut delete_paths = HashSet::new();
         for (id, path, len, modified) in &candidates {
-            // Unusable kept copy (empty/oversized): can never be promoted.
-            // Per-FILE: only this bad sibling goes — a usable alternate kept
-            // copy of the same photo must survive. A metadata error (`None`)
-            // is unknown, not empty: it deletes nothing by itself.
-            if let Some(len) = len {
-                if *len == 0 || *len > MAX_IMAGE_BYTES as u64 {
-                    delete_paths.insert(path.clone());
-                    continue;
-                }
-            }
             if delete.contains(id) {
                 continue;
             }
-            // A DB error is not "no row": keep the file (the per-file rule
-            // above already handled provably unusable copies).
-            let row = match get_cached_photo(&conn, id) {
-                Ok(row) => row,
-                Err(_) => continue,
-            };
-            let blacklisted = classify_candidate(
+            match kept_sweep_decision(
                 &conn,
+                photos_dir,
                 id,
-                row.as_ref().map(|r| r.width),
-                row.as_ref().map(|r| r.height),
-                filter.required_orientation.as_deref(),
+                *len,
+                *modified,
+                filter,
+                &valid_slugs,
                 currently_displayed_ids,
-            )
-            .map(|status| status == CandidateStatus::Blacklisted)
-            .unwrap_or(false);
-            if blacklisted {
-                delete.insert(id.clone());
-                continue;
-            }
-            // A usable final already on disk makes every kept copy a duplicate.
-            let final_path = photos_dir.join(format!("{id}.jpg"));
-            let final_usable = std::fs::metadata(&final_path)
-                .map(|m| m.is_file() && m.len() > 0 && m.len() <= MAX_IMAGE_BYTES as u64)
-                .unwrap_or(false);
-            if final_usable {
-                delete.insert(id.clone());
-                continue;
-            }
-            let aged_out = modified
-                .and_then(|m| SystemTime::now().duration_since(m).ok())
-                .is_some_and(|age| age > KEPT_ORPHAN_MAX_AGE);
-            match &row {
-                // Filtered out: only decidable when a cached row carries the metadata.
-                Some(row) => {
-                    let filtered_out = (filter.featured_only && !row.featured)
-                        // Canonical orientation (`portrait` only maps to
-                        // Portrait; anything else is Landscape) — compare
-                        // typed values, not the raw filter string against
-                        // the stored one (`PORTRAIT`/`bogus` spellings).
-                        || filter
-                            .orientation()
-                            .is_some_and(|req| Orientation::parse(&row.orientation) != Some(req))
-                        || (!filter.album_slugs.is_empty()
-                            && !valid_slugs.iter().any(|s| s == &row.album_slug));
-                    if currently_displayed_ids.contains(id) || row.is_favorite {
-                        // Displayed/favorite guard (mirrors the no-row arm
-                        // below): a currently-displayed or favorited photo's
-                        // kept copies are never swept, however aged or
-                        // filtered-out its row is — favorites are pinned and
-                        // must survive filter changes.
-                    } else if filtered_out {
-                        delete.insert(id.clone());
-                    } else if aged_out {
-                        // Aged kept copies are reconciled. A young kept copy
-                        // of an evicted row (`file_present = 0`) is NOT
-                        // deleted for that alone: it may be the sole copy
-                        // awaiting its promotion chance on a later attempt,
-                        // exactly like the no-row arm's young-orphan guard
-                        // below. Per-FILE: only this aged sibling goes, so a
-                        // young kept copy of the same photo survives.
-                        delete_paths.insert(path.clone());
-                    }
+            ) {
+                KeptSweepDecision::DeleteId => {
+                    delete.insert(id.clone());
                 }
-                // No row: nothing can match the filter and no favorite flag
-                // exists to protect (favorites live on the row). Reconcile
-                // only past the age bound and only off-screen: a young kept
-                // copy may still be the sole copy awaiting its retry, and an
-                // on-screen photo's kept copy backs what is displayed.
-                // Per-FILE: only aged siblings are deleted; young or
-                // unknown-age (`modified` unavailable) siblings are kept.
-                None => {
-                    if aged_out && !currently_displayed_ids.contains(id) {
-                        delete_paths.insert(path.clone());
-                    }
+                KeptSweepDecision::DeleteFile => {
+                    delete_paths.insert(path.clone());
                 }
+                KeptSweepDecision::Keep => {}
             }
         }
         (delete, delete_paths)
     };
     for (id, path, _, _) in &candidates {
-        if delete_ids.contains(id) || delete_paths.contains(path) {
+        if !(delete_ids.contains(id) || delete_paths.contains(path)) {
+            continue;
+        }
+        // Re-check before deleting: the classification pass released the
+        // DB lock, and a favorite toggle, blacklist change, or a
+        // metadata refresh (album/featured) landing since then must not
+        // let the now-stale verdict delete a kept copy its current
+        // classification protects. The row and the classification are
+        // fetched fresh (and the file re-stated) under a new lock for
+        // every single deletion.
+        let (len, modified) = match tokio::fs::metadata(path).await {
+            Ok(m) => (Some(m.len()), m.modified().ok()),
+            Err(_) => (None, None),
+        };
+        let still_delete = {
+            let conn = db.lock();
+            kept_sweep_decision(
+                &conn,
+                photos_dir,
+                id,
+                len,
+                modified,
+                filter,
+                &valid_slugs,
+                currently_displayed_ids,
+            ) != KeptSweepDecision::Keep
+        };
+        if still_delete {
             let _ = tokio::fs::remove_file(path).await;
         }
     }
@@ -2135,6 +2209,13 @@ async fn refill_queue_limited<T: PhotoTransport>(
                             history_dups = 0;
                             consecutive_queue_dups = 0;
                             queue_dups_total = 0;
+                            // The retry is a fresh fetch budget like the
+                            // attempt reset above: rejections counted
+                            // before the reset must not instantly trip
+                            // the MAX_API_REJECTIONS gate at the retry's
+                            // first loop top (attempts was exhausting the
+                            // same pass that accumulated them).
+                            api_rejections = 0;
                             continue;
                         }
                         return Ok(RefillOutcome::SmallPoolFullyQueued { unused_count: 0 });
@@ -4104,6 +4185,126 @@ mod tests {
         // exhausted small pool at zero.
         assert_eq!(out, RefillOutcome::SmallPoolFullyQueued { unused_count: 1 });
         assert_eq!(unused_count(&db, &filter(&[])).unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn random_refill_zero_requeue_retry_resets_api_rejection_count() {
+        // The first pass exhausts its attempts with history dups, and
+        // its final MAX_API_REJECTIONS fetches are API rejections: at
+        // the attempts-cap loop top the rejection count already sits
+        // at the cap. The zero-requeue reset retry must reset that
+        // count too (like the attempt budget), or its very first loop
+        // top trips MAX_API_REJECTIONS and returns RetryCapReached
+        // instead of fetching the newly eligible photo.
+        let dir = TempDir::new();
+        let db = new_db();
+        seed_shown(&db, &dir.0, &["old1"], "a", 100);
+        {
+            let conn = db.lock();
+            conn.execute("DELETE FROM photos_cache WHERE id = 'old1'", [])
+                .unwrap();
+        }
+        let _ = std::fs::remove_file(dir.0.join("wallpapers/photos/old1.jpg"));
+        let img = make_jpeg(64, 48);
+        let (t, _counters) = fake(
+            |n| {
+                if n >= MAX_REFILL_ATTEMPTS - MAX_API_REJECTIONS && n < MAX_REFILL_ATTEMPTS {
+                    HttpResponse::json(404, r#"{"error":"no_photos"}"#)
+                } else {
+                    HttpResponse::json(200, &meta_json("old1", "a", 64, 48, 100))
+                }
+            },
+            img,
+        );
+        let out = refill_queue(
+            &t,
+            &SlidingRateLimiter::new(),
+            &db,
+            &dir.0,
+            &filter(&[]),
+            1 << 30,
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(out, RefillOutcome::SmallPoolFullyQueued { unused_count: 1 });
+        assert_eq!(unused_count(&db, &filter(&[])).unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn sweep_kept_files_uses_fresh_row_classification_not_stale() {
+        // The sweep must judge a kept file by the row's CURRENT
+        // album/featured/favorite classification: a row refreshed to
+        // the active filter (or favorited) after an earlier verdict
+        // protects the kept copy instead of deleting it on the stale
+        // classification.
+        let dir = TempDir::new();
+        let db = new_db();
+        let photos_dir = dir.0.join("wallpapers/photos");
+        std::fs::create_dir_all(&photos_dir).unwrap();
+        {
+            let conn = db.lock();
+            upsert_cached_photo(
+                &conn,
+                &NewCachedPhoto {
+                    id: "p1".into(),
+                    rel_path: "wallpapers/photos/p1.jpg".into(),
+                    album_slug: "nature".into(),
+                    album_url: "https://iantruongphotography.com/album/nature".into(),
+                    featured: false,
+                    fallback_used: false,
+                    width: 100,
+                    height: 50,
+                    bytes: 100,
+                    downloaded_at: 1,
+                },
+            )
+            .unwrap();
+        }
+        let kept = photos_dir.join("p1.jpg.kept");
+        let city = filter(&["city"]);
+        // Stale-era row (album nature) under a city filter: swept.
+        std::fs::write(&kept, vec![0u8; 100]).unwrap();
+        sweep_kept_files(&photos_dir, &db, &city, &[]).await;
+        assert!(!kept.exists(), "filtered-out kept copy must be swept");
+        // Row refreshed to the active album: the same kept copy is now
+        // classification-current and must survive the next sweep.
+        {
+            let conn = db.lock();
+            refresh_cached_photo_metadata(
+                &conn,
+                "p1",
+                "city",
+                "https://iantruongphotography.com/album/city",
+                false,
+            )
+            .unwrap();
+        }
+        std::fs::write(&kept, vec![0u8; 100]).unwrap();
+        sweep_kept_files(&photos_dir, &db, &city, &[]).await;
+        assert!(
+            kept.exists(),
+            "refreshed-to-matching kept copy must survive"
+        );
+        // Favorited rows are protected even when filtered out again.
+        {
+            let conn = db.lock();
+            refresh_cached_photo_metadata(
+                &conn,
+                "p1",
+                "nature",
+                "https://iantruongphotography.com/album/nature",
+                false,
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE photos_cache SET is_favorite = 1 WHERE id = 'p1'",
+                [],
+            )
+            .unwrap();
+        }
+        sweep_kept_files(&photos_dir, &db, &city, &[]).await;
+        assert!(kept.exists(), "favorite kept copy must survive");
     }
 
     #[tokio::test]

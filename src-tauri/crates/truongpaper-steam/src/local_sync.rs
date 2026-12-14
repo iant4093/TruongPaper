@@ -27,6 +27,28 @@ pub struct DiscoveredWorkshopWallpaper {
     pub project_json: serde_json::Value,
 }
 
+/// Registry `SteamPath` value as an absolute Windows root, or `None` when
+/// the value is not fully absolute. The registry value must never be
+/// adopted relative to the process CWD: `.`, `Steam`, `..\Steam`, and a
+/// drive-relative `C:Steam` (a drive letter with no root separator, which
+/// resolves against that drive's current directory) are all rejected —
+/// only a drive-rooted path (`C:\Steam`, forward slashes normalized) or a
+/// UNC path (`\\server\share\Steam`) qualifies. Pure string logic (compiled
+/// on every platform) so the acceptance rules are testable off-Windows.
+#[allow(dead_code)]
+fn steam_registry_root(path: &str) -> Option<PathBuf> {
+    let normalized = path.replace('/', "\\");
+    let bytes = normalized.as_bytes();
+    let drive_rooted =
+        bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\';
+    let unc = bytes.len() >= 3
+        && bytes[0] == b'\\'
+        && bytes[1] == b'\\'
+        && bytes[2] != b'\\'
+        && normalized[2..].contains('\\');
+    (drive_rooted || unc).then(|| PathBuf::from(normalized))
+}
+
 /// Returns candidate root Steam installation directories on macOS and Windows.
 pub fn find_default_steam_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
@@ -52,9 +74,13 @@ pub fn find_default_steam_roots() -> Vec<PathBuf> {
             .open_subkey(r"Software\Valve\Steam")
         {
             if let Ok(path) = key.get_value::<String, _>("SteamPath") {
-                let candidate = PathBuf::from(path.replace('/', "\\"));
-                if candidate.is_dir() {
-                    roots.push(candidate);
+                // Absolute-only (see `steam_registry_root`): a relative or
+                // drive-relative registry value must not resolve against
+                // the process CWD into an adopted Steam root.
+                if let Some(candidate) = steam_registry_root(&path) {
+                    if candidate.is_dir() {
+                        roots.push(candidate);
+                    }
                 }
             }
         }
@@ -734,19 +760,28 @@ pub fn find_local_we_core_assets_dir() -> Option<PathBuf> {
         }
     }
     let libraries = discover_all_steam_libraries();
+    // Capture the signature BEFORE the completeness walk and recheck it
+    // after: a signature taken only afterwards would bless a result
+    // computed from a layout that changed mid-walk (the walk reads files
+    // over time) as if it described the new layout, serving it from the
+    // memo until TTL expiry. If anything moved during the walk, skip the
+    // memo entirely — the next call recomputes against the live layout.
+    let signature_before = core_assets_signature(&libraries);
     let result = libraries
         .iter()
         .find_map(|lib| we_core_assets_in_library(lib));
-    let entry = CoreAssetsDirCacheEntry {
-        signature: core_assets_signature(&libraries),
-        result: result.clone(),
-        libraries,
-        expires: Instant::now() + CORE_ASSETS_DIR_CACHE_TTL,
-    };
-    let mut cache = CORE_ASSETS_DIR_CACHE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    *cache = Some(entry);
+    if core_assets_signature(&libraries) == signature_before {
+        let entry = CoreAssetsDirCacheEntry {
+            signature: signature_before,
+            result: result.clone(),
+            libraries,
+            expires: Instant::now() + CORE_ASSETS_DIR_CACHE_TTL,
+        };
+        let mut cache = CORE_ASSETS_DIR_CACHE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *cache = Some(entry);
+    }
     result
 }
 
@@ -1446,6 +1481,35 @@ mod tests {
 	"1"		"E:\\Games\\Steam"
 }
 "#;
+
+    #[test]
+    fn steam_registry_root_accepts_only_fully_absolute_windows_paths() {
+        // Drive-rooted (either slash) and UNC values qualify.
+        assert_eq!(
+            steam_registry_root(r"C:\Program Files (x86)\Steam"),
+            Some(PathBuf::from(r"C:\Program Files (x86)\Steam"))
+        );
+        assert_eq!(
+            steam_registry_root("C:/Steam"),
+            Some(PathBuf::from(r"C:\Steam"))
+        );
+        assert!(steam_registry_root(r"\\server\share\Steam").is_some());
+        // Relative, dot, and drive-relative (`C:Steam` resolves against
+        // that drive's CWD) values are rejected, never CWD-adopted.
+        for rejected in [
+            "",
+            ".",
+            "..",
+            "Steam",
+            r"..\Steam",
+            "C:Steam",
+            "C:",
+            r"\Steam",
+            r"D:SteamLibrary\Steam",
+        ] {
+            assert_eq!(steam_registry_root(rejected), None, "{rejected:?}");
+        }
+    }
 
     #[test]
     fn parses_modern_libraryfolders() {

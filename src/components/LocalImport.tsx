@@ -148,7 +148,34 @@ export const LocalImport: React.FC<{
     try { el?.focus(); } catch { /* focus guarded */ }
   };
   const safeBoundingRect = (el: Element): DOMRect | null => {
-    try { return el.getBoundingClientRect(); } catch { return null; }
+    // Snapshot numeric fields (round-49): a foreign/hostile rect whose
+    // left/right/top/bottom getters throw (or read non-numeric) must
+    // degrade to the null-rect path — callers treat null as outside
+    // and still clear the press state instead of escaping pointerup
+    // mid-handler with the press stranded.
+    try {
+      const rect = el.getBoundingClientRect();
+      if (!rect || typeof rect !== 'object') return null;
+      const numField = (key: string): number | null => {
+        try {
+          const value: unknown = (rect as unknown as Record<string, unknown>)[key];
+          return typeof value === 'number' && Number.isFinite(value) ? value : null;
+        } catch { return null; }
+      };
+      const left = numField('left');
+      const right = numField('right');
+      const top = numField('top');
+      const bottom = numField('bottom');
+      if (left === null || right === null || top === null || bottom === null) return null;
+      return {
+        left, right, top, bottom,
+        x: numField('x') ?? left,
+        y: numField('y') ?? top,
+        width: numField('width') ?? right - left,
+        height: numField('height') ?? bottom - top,
+        toJSON: () => ({ x: left, y: top, width: right - left, height: bottom - top, left, right, top, bottom }),
+      } as DOMRect;
+    } catch { return null; }
   };
   // Guarded containment: a throwing `contains` (foreign element/mock)
   // reads as NOT contained instead of escaping the handler that asked.
@@ -767,7 +794,16 @@ export const LocalImport: React.FC<{
       // vice versa).
       if (importedItem) {
         try { onImported?.(importedItem); } catch { /* success already landed */ }
-        try { onStatus?.(`Imported “${importedItem.title}”.`); } catch { /* status only */ }
+        // Guarded success title (round-49): a throwing/non-string
+        // `title` must still SEND the success status (with a generic
+        // fallback) instead of the template throwing into the catch
+        // and swallowing the confirmation entirely.
+        let importedTitle = 'wallpaper';
+        try {
+          const rawTitle: unknown = (importedItem as { title?: unknown }).title;
+          if (typeof rawTitle === 'string' && rawTitle.trim() !== '') importedTitle = rawTitle;
+        } catch { importedTitle = 'wallpaper'; }
+        try { onStatus?.(`Imported “${importedTitle}”.`); } catch { /* status only */ }
       }
     } finally {
       // importInFlightRef is NOT cleared here: refocusTrigger clears it

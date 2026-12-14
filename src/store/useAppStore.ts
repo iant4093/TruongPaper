@@ -535,6 +535,22 @@ function snapshotSettingsPatch(partial: Partial<AppSettings>): Partial<AppSettin
   } catch { return raw as Partial<AppSettings>; }
 }
 
+/** Guarded spread of a settings value: a base whose getter throws (or a
+ *  hostile proxy) must never escape a rollback/synthesis spread into the
+ *  caller's catch. The plain spread is tried first; on throw, each own
+ *  key is copied under its own guard (unreadable fields drop from the
+ *  copy) so the result is always a plain, safely-readable object. */
+function guardedSettingsSpread(base: AppSettings): AppSettings {
+  try { return { ...base }; } catch { /* per-key guarded copy below */ }
+  const out: Record<string, unknown> = {};
+  try {
+    for (const key of Object.keys(base)) {
+      try { out[key] = (base as unknown as Record<string, unknown>)[key]; } catch { /* unreadable field drops */ }
+    }
+  } catch { return out as unknown as AppSettings; }
+  return out as unknown as AppSettings;
+}
+
 /**
  * The value the backend `sanitize_settings` stores for one field, decided
  * by its WIRE form (see `wireSettingsPatchValue`): returns
@@ -1000,7 +1016,7 @@ export const useAppStore = create<AppState>((set, get) => {
   /** `wallpaper://changed` re-adds deferred while a delete invoke is in
    *  flight (declared here so the tombstone-spend helper below can drop a
    *  deferral a fresher landing has superseded). */
-  const pendingWallpaperChangedReAdds = new Map<string, { item: WallpaperItem; favoriteEpochAtCapture: FavoriteEpochSnapshot }>();
+  const pendingWallpaperChangedReAdds = new Map<string, { item: WallpaperItem; favoriteEpochAtCapture: FavoriteEpochSnapshot; writeScheduleSeqAtCapture: number; propKeysPendingAtCapture: string[]; adjustmentsPendingAtCapture: boolean }>();
   /** Counts of `library_delete_wallpaper` invokes not yet settled, per id.
    *  A snapshot landing spends tombstones only for ids whose delete invoke has
    *  already settled: a snapshot read while that delete was still in flight
@@ -1339,6 +1355,61 @@ export const useAppStore = create<AppState>((set, get) => {
       return ids;
     } catch { return null; }
   };
+  /** Validated monitor-list SNAPSHOT for `loadAll`: sanitized plain copies
+   *  of every entry plus the captured ids, or `null` when the value is
+   *  malformed (not an array, a non-plain entry, a missing/non-string id,
+   *  or a throwing `monitorId` read — the whole-payload fail rule of
+   *  `validMonitorIdsOf`). `volume`/`userPaused`/`policyState` are read
+   *  ONCE here during validation and the copies carry those captured
+   *  values: a throwing getter on any of them soft-fails the WHOLE
+   *  monitors slice (`null` — prior monitors/policy kept, other slices
+   *  still land, the load resolves) instead of escaping the merge inside
+   *  the publish `set` and rejecting the load, and a per-read-varying
+   *  getter can never pair the validation verdict with a second read's
+   *  value in `mergeLiveMonitors`/`mergePolicySeed`. Every other own
+   *  field is copied with its own guard (a throwing sibling drops that
+   *  field from the copy). Landing sites merge THESE copies — never the
+   *  raw resolution. */
+  const snapshotValidMonitors = (value: unknown): { items: MonitorInfo[]; ids: string[] } | null => {
+    try {
+      if (!Array.isArray(value)) return null;
+      const items: MonitorInfo[] = [];
+      const ids: string[] = [];
+      for (const entry of value) {
+        if (!isPlainObjectValue(entry)) return null;
+        let monitorId: unknown;
+        let volume: unknown;
+        let userPaused: unknown;
+        let policyState: unknown;
+        try {
+          monitorId = entry.monitorId;
+          if (typeof monitorId !== 'string' || monitorId.length === 0) return null;
+          volume = entry.volume;
+          userPaused = entry.userPaused;
+          policyState = entry.policyState;
+        } catch { return null; }
+        const snap: Record<string, unknown> = {};
+        let keys: string[] = [];
+        try { keys = Object.keys(entry); } catch { keys = []; }
+        for (const key of keys) {
+          if (key === 'monitorId') { snap[key] = monitorId; continue; }
+          if (key === 'volume') { snap[key] = volume; continue; }
+          if (key === 'userPaused') { snap[key] = userPaused; continue; }
+          if (key === 'policyState') { snap[key] = policyState; continue; }
+          try { snap[key] = entry[key]; } catch { /* sanitized copy: drop the unreadable field */ }
+        }
+        snap.monitorId = monitorId;
+        // Captured critical fields are carried even when non-enumerable on
+        // the source (present-but-hidden), exactly as validated.
+        try { if (Object.hasOwn(entry, 'volume')) snap.volume = volume; } catch { /* presence probe guarded */ }
+        try { if (Object.hasOwn(entry, 'userPaused')) snap.userPaused = userPaused; } catch { /* presence probe guarded */ }
+        try { if (Object.hasOwn(entry, 'policyState')) snap.policyState = policyState; } catch { /* presence probe guarded */ }
+        items.push(snap as unknown as MonitorInfo);
+        ids.push(monitorId);
+      }
+      return { items, ids };
+    } catch { return null; }
+  };
   /** One listed-wallpaper entry: a plain object keyed by a non-empty string
    *  `wallpaperId`; a PRESENT `title` must be a string (the sorted upsert
    *  compares titles with string operations — a non-string title would
@@ -1469,12 +1540,18 @@ export const useAppStore = create<AppState>((set, get) => {
    *  and that earlier write's own synthesis, seq-gated out by this write's
    *  note, can then never repair the rollback target or the local value. */
   const withEarlierLandedSettingsPatches = (base: AppSettings, currentSeq: number): AppSettings => {
-    const verifiedSeq = settingsWriteConfirmedSeq;
+    // Fully guarded: a throwing getter on `base` (its spread), a hostile
+    // landed patch, or a throwing patch read must degrade to `base` (or
+    // the partial merge) instead of escaping — synthesis/rollback call
+    // this inside their catch, and a throw there would mask the original
+    // write error and skip the rollback publish.
     let merged: AppSettings | null = null;
+    try {
+    const verifiedSeq = settingsWriteConfirmedSeq;
     const ordered = [...landedUnverifiedSettingsPatches].sort((a, b) => a.seq - b.seq);
     for (const landedPatch of ordered) {
       if (landedPatch.seq >= currentSeq || landedPatch.seq <= verifiedSeq) continue;
-      merged ??= { ...base };
+      merged ??= guardedSettingsSpread(base);
       for (const [key, intended] of Object.entries(landedPatch.patch)) {
         if (intended === undefined) continue;
         // Backend merge ignores non-AppSettings keys: never let a stray key
@@ -1489,6 +1566,7 @@ export const useAppStore = create<AppState>((set, get) => {
         (merged as unknown as Record<string, unknown>)[key] = canonical;
       }
     }
+    } catch { /* hostile base/patch: fall through to the partial merge */ }
     return merged ?? base;
   };
   /** Merge the latest confirmed cache limit into a settings value whose read predates
@@ -1946,7 +2024,21 @@ export const useAppStore = create<AppState>((set, get) => {
     spendDeletedWallpaperTombstones([wallpaperId]);
     liveWallpapersLandedSeq += 1;
     set((state) => {
-      if (state.wallpapers.some((w) => w.wallpaperId === wallpaperId) && hasPendingWrites(wallpaperId)) {
+      // Skip the raw upsert when the local item exists AND owns fresher
+      // values than the deferred payload: either a write is still pending
+      // now, or a write SCHEDULED since the deferral was captured has
+      // since settled during the delete flight (no longer pending, so
+      // `hasPendingWrites` alone misses it — `keysScheduledSince` against
+      // the capture-time schedule generation still sees it). The settled
+      // local values win, mirroring `mergeListedWallpapers`.
+      const writeScheduledSinceCapture = (() => {
+        try {
+          if (pending.propKeysPendingAtCapture.length > 0 || pending.adjustmentsPendingAtCapture) return true;
+          if (wallpaperWrites.keysScheduledSince(`prop:${wallpaperId}:`, pending.writeScheduleSeqAtCapture).length > 0) return true;
+          return wallpaperWrites.scheduledSince(adjustmentWriteKey(wallpaperId), pending.writeScheduleSeqAtCapture);
+        } catch { return false; }
+      })();
+      if (state.wallpapers.some((w) => w.wallpaperId === wallpaperId) && (hasPendingWrites(wallpaperId) || writeScheduledSinceCapture)) {
         return state;
       }
       // A favorite that landed/settled during the delete flight (after the
@@ -2051,22 +2143,47 @@ export const useAppStore = create<AppState>((set, get) => {
     volumeScheduledSinceSeq?: number,
   ): MonitorInfo[] =>
     fresh.map((monitor) => {
-      const existing = current.find((m) => m.monitorId === monitor.monitorId);
-      if (!existing) return monitor;
-      // Whole-key matching (see `pendingVolumeMonitorIds`). Union of the set captured
-      // at fetch start, the set pending now, and writes that started-and-settled during
-      // the flight (schedule generation): the snapshot read predates all of them, so
-      // none may make its pre-write volume win over the local value.
-      const volumePending = (pendingVolumeAtFetchStart?.has(monitor.monitorId) ?? false)
-        || pendingVolumeMonitorIds().has(monitor.monitorId)
-        || (volumeScheduledSinceSeq !== undefined
-          && (wallpaperWrites.scheduledSince(monitorVolumeWriteKey(monitor.monitorId), volumeScheduledSinceSeq)
-            || wallpaperWrites.scheduledSince(`monitor-volume:${monitor.monitorId}`, volumeScheduledSinceSeq)));
-      const userPaused = preservePaused ? existing.userPaused : monitor.userPaused;
-      const volume = volumePending ? existing.volume : monitor.volume;
-      return userPaused === monitor.userPaused && volume === monitor.volume
-        ? monitor
-        : { ...monitor, userPaused, volume };
+      // Per-entry guarded merge: `loadAll` passes snapshot-validated
+      // copies (their `volume`/`userPaused` were captured during
+      // validation, so a throwing getter there soft-failed the monitors
+      // slice before this merge ever runs), and the remaining raw reads
+      // here — the existing entry's fields, a hostile `current` list —
+      // degrade per entry to the fresh entry instead of escaping the
+      // publish `set` and rejecting the whole load.
+      try {
+        let monitorId: unknown;
+        try { monitorId = monitor.monitorId; } catch { return monitor; }
+        const existing = ((): MonitorInfo | undefined => {
+          try {
+            return Array.isArray(current)
+              ? current.find((m) => { try { return m?.monitorId === monitorId; } catch { return false; } })
+              : undefined;
+          } catch { return undefined; }
+        })();
+        if (!existing) return monitor;
+        // Whole-key matching (see `pendingVolumeMonitorIds`). Union of the set captured
+        // at fetch start, the set pending now, and writes that started-and-settled during
+        // the flight (schedule generation): the snapshot read predates all of them, so
+        // none may make its pre-write volume win over the local value.
+        const volumePending = typeof monitorId === 'string' && ((pendingVolumeAtFetchStart?.has(monitorId) ?? false)
+          || pendingVolumeMonitorIds().has(monitorId)
+          || (volumeScheduledSinceSeq !== undefined
+            && (wallpaperWrites.scheduledSince(monitorVolumeWriteKey(monitorId), volumeScheduledSinceSeq)
+              || wallpaperWrites.scheduledSince(`monitor-volume:${monitorId}`, volumeScheduledSinceSeq))));
+        let freshUserPaused: unknown;
+        try { freshUserPaused = monitor.userPaused; } catch { freshUserPaused = undefined; }
+        let freshVolume: unknown;
+        try { freshVolume = monitor.volume; } catch { freshVolume = undefined; }
+        let existingUserPaused: unknown;
+        try { existingUserPaused = existing.userPaused; } catch { existingUserPaused = freshUserPaused; }
+        let existingVolume: unknown;
+        try { existingVolume = existing.volume; } catch { existingVolume = freshVolume; }
+        const userPaused = preservePaused ? existingUserPaused : freshUserPaused;
+        const volume = volumePending ? existingVolume : freshVolume;
+        return userPaused === freshUserPaused && volume === freshVolume
+          ? monitor
+          : { ...monitor, userPaused: userPaused as boolean, volume: volume as number | undefined };
+      } catch { return monitor; }
     });
 
   /**
@@ -2716,16 +2833,34 @@ export const useAppStore = create<AppState>((set, get) => {
   ): Record<string, string> => {
     const next: Record<string, string> = {};
     const inSnapshot = new Set<string>();
-    for (const m of monitors) {
-      inSnapshot.add(m.monitorId);
-      if (Object.hasOwn(current, m.monitorId)) next[m.monitorId] = current[m.monitorId];
-      else if (m.policyState) next[m.monitorId] = m.policyState;
-    }
-    for (const [monitorId, state] of Object.entries(current)) {
-      if (inSnapshot.has(monitorId)) continue;
-      if ((policyEventSeqByMonitor.get(monitorId) ?? 0) > snapshotPolicySeq) next[monitorId] = state;
-      else policyEventSeqByMonitor.delete(monitorId);
-    }
+    // Per-entry guarded reads: `loadAll` passes snapshot-validated copies
+    // (their `policyState` was captured during validation — a throwing
+    // getter soft-failed the monitors slice there), and any remaining
+    // raw/hostile entry here degrades to "not in snapshot / no seed"
+    // instead of escaping the publish `set`.
+    try {
+      for (const m of monitors) {
+        try {
+          const monitorId: unknown = m?.monitorId;
+          if (typeof monitorId !== 'string' || !monitorId) continue;
+          inSnapshot.add(monitorId);
+          let known: unknown;
+          let hasKnown = false;
+          try { hasKnown = Object.hasOwn(current, monitorId); if (hasKnown) known = current[monitorId]; } catch { hasKnown = false; }
+          if (hasKnown) { next[monitorId] = known as string; continue; }
+          let policyState: unknown;
+          try { policyState = m.policyState; } catch { policyState = undefined; }
+          if (policyState) next[monitorId] = policyState as string;
+        } catch { /* hostile entry: keep seeding the rest */ }
+      }
+    } catch { /* hostile list iteration: prune against what was read */ }
+    try {
+      for (const [monitorId, state] of Object.entries(current)) {
+        if (inSnapshot.has(monitorId)) continue;
+        if ((policyEventSeqByMonitor.get(monitorId) ?? 0) > snapshotPolicySeq) next[monitorId] = state;
+        else policyEventSeqByMonitor.delete(monitorId);
+      }
+    } catch { /* hostile current map: keep the snapshot seeds */ }
     return next;
   };
 
@@ -2835,15 +2970,44 @@ export const useAppStore = create<AppState>((set, get) => {
         // Displays this snapshot removes (captured pre-landing): their per-monitor
         // landed seqs bump with the landing too, so an in-flight per-display list
         // fetch for one cannot re-insert it (same rule as `refreshLive`).
-        const validSnapshotMonitorIds = validMonitorIdsOf(monitors);
-const monitorsValid = validSnapshotMonitorIds !== null;
-const snapshotMonitorIds = new Set(monitorsValid ? validSnapshotMonitorIds : []);
-        const removedMonitorIds = monitorsStale || !monitorsValid
-        ? []
-          : get().monitors.map((m) => m.monitorId).filter((id) => !snapshotMonitorIds.has(id));
-        const selectedBeforeLanding = get().selectedMonitorId;
-        const selectedWasKnownBeforeLanding = selectedBeforeLanding !== null
-          && get().monitors.some((m) => m.monitorId === selectedBeforeLanding);
+        // Monitor snapshot validated ONCE (ids + volume/userPaused/
+        // policyState captures): a throwing critical getter soft-fails
+        // ONLY this slice (`monitorsValid` false — prior monitors/policy
+        // kept below) instead of rejecting the whole load in the merge.
+        const monitorsSnapshot = snapshotValidMonitors(monitors);
+        const monitorsValid = monitorsSnapshot !== null;
+        const validSnapshotMonitorIds = monitorsSnapshot?.ids ?? [];
+        const monitorsForMerge = monitorsSnapshot?.items ?? [];
+        const snapshotMonitorIds = new Set(validSnapshotMonitorIds);
+        const removedMonitorIds = ((): string[] => {
+          if (monitorsStale || !monitorsValid) return [];
+          try {
+            const priorMonitors: unknown = get().monitors;
+            if (!Array.isArray(priorMonitors)) return [];
+            const removed: string[] = [];
+            for (const m of priorMonitors) {
+              try {
+                const id: unknown = (m as { monitorId?: unknown } | null)?.monitorId;
+                if (typeof id === 'string' && id && !snapshotMonitorIds.has(id)) removed.push(id);
+              } catch { /* hostile prior entry: not a removable known id */ }
+            }
+            return removed;
+          } catch { return []; }
+        })();
+        const selectedBeforeLanding = ((): string | null => {
+          try {
+            const value: unknown = get().selectedMonitorId;
+            return typeof value === 'string' ? value : null;
+          } catch { return null; }
+        })();
+        const selectedWasKnownBeforeLanding = ((): boolean => {
+          if (selectedBeforeLanding === null) return false;
+          try {
+            const priorMonitors: unknown = get().monitors;
+            return Array.isArray(priorMonitors)
+              && priorMonitors.some((m) => { try { return (m as { monitorId?: unknown } | null)?.monitorId === selectedBeforeLanding; } catch { return false; } });
+          } catch { return false; }
+        })();
         set((state) => {
           // Landed-empty is landed: a slice whose landed seq moved during the
           // flight keeps its (possibly empty) live value — array emptiness is
@@ -2853,8 +3017,8 @@ const snapshotMonitorIds = new Set(monitorsValid ? validSnapshotMonitorIds : [])
           return {
             loaded: true,
             photoStatus: photoStale && state.photoStatus ? state.photoStatus : (photoStatusValid ? photoStatus : state.photoStatus),
-            monitors: keepLiveMonitors ? state.monitors : mergeLiveMonitors(state.monitors, monitors, false, pendingVolumes, pendingVolumeSeq),
-            policyStateByMonitor: keepLiveMonitors ? state.policyStateByMonitor : mergePolicySeed(state.policyStateByMonitor, monitors, startPolicySeq),
+            monitors: keepLiveMonitors ? state.monitors : mergeLiveMonitors(state.monitors, monitorsForMerge, false, pendingVolumes, pendingVolumeSeq),
+            policyStateByMonitor: keepLiveMonitors ? state.policyStateByMonitor : mergePolicySeed(state.policyStateByMonitor, monitorsForMerge, startPolicySeq),
             wallpapers: effectiveWallpapers,
             // Diagnostics are keyed by wallpaper: ids the landed list no longer
             // contains are stale and dropped with the landing — unless they arrived
@@ -2869,9 +3033,9 @@ const snapshotMonitorIds = new Set(monitorsValid ? validSnapshotMonitorIds : [])
             ),
             settings: settingsStale || !settingsValid ? state.settings : settings,
             selectedMonitorId: keepLiveMonitors ? state.selectedMonitorId
-              : monitors.some((m) => m.monitorId === state.selectedMonitorId)
+              : state.selectedMonitorId !== null && snapshotMonitorIds.has(state.selectedMonitorId)
                 ? state.selectedMonitorId
-                : monitors[0]?.monitorId ?? null,
+                : validSnapshotMonitorIds[0] ?? null,
           };
         });
         // Seq-ordered by the READ's start seq, never the landing-time
@@ -2967,16 +3131,44 @@ const snapshotMonitorIds = new Set(monitorsValid ? validSnapshotMonitorIds : [])
       const capturedWallpaperIds = wallpapersSnapshot?.ids ?? [];
       // Displays this snapshot removes (captured pre-landing): bumped with the
       // landing below so an in-flight per-display fetch cannot re-insert them
-      // (same rule as the light path / `refreshLive`).
-      const validSnapshotMonitorIds = validMonitorIdsOf(monitors);
-const monitorsValid = validSnapshotMonitorIds !== null;
-const snapshotMonitorIds = new Set(monitorsValid ? validSnapshotMonitorIds : []);
-      const removedMonitorIds = monitorsStale || !monitorsValid
-      ? []
-        : get().monitors.map((m) => m.monitorId).filter((id) => !snapshotMonitorIds.has(id));
-      const selectedBeforeLanding = get().selectedMonitorId;
-      const selectedWasKnownBeforeLanding = selectedBeforeLanding !== null
-        && get().monitors.some((m) => m.monitorId === selectedBeforeLanding);
+      // (same rule as the light path / `refreshLive`). Monitor snapshot
+      // validated ONCE (light-path rule): captured ids plus
+      // volume/userPaused/policyState copies — a throwing critical getter
+      // soft-fails ONLY the monitors slice, never rejects the load.
+      const monitorsSnapshot = snapshotValidMonitors(monitors);
+      const monitorsValid = monitorsSnapshot !== null;
+      const validSnapshotMonitorIds = monitorsSnapshot?.ids ?? [];
+      const monitorsForMerge = monitorsSnapshot?.items ?? [];
+      const snapshotMonitorIds = new Set(validSnapshotMonitorIds);
+      const removedMonitorIds = ((): string[] => {
+        if (monitorsStale || !monitorsValid) return [];
+        try {
+          const priorMonitors: unknown = get().monitors;
+          if (!Array.isArray(priorMonitors)) return [];
+          const removed: string[] = [];
+          for (const m of priorMonitors) {
+            try {
+              const id: unknown = (m as { monitorId?: unknown } | null)?.monitorId;
+              if (typeof id === 'string' && id && !snapshotMonitorIds.has(id)) removed.push(id);
+            } catch { /* hostile prior entry: not a removable known id */ }
+          }
+          return removed;
+        } catch { return []; }
+      })();
+      const selectedBeforeLanding = ((): string | null => {
+        try {
+          const value: unknown = get().selectedMonitorId;
+          return typeof value === 'string' ? value : null;
+        } catch { return null; }
+      })();
+      const selectedWasKnownBeforeLanding = ((): boolean => {
+        if (selectedBeforeLanding === null) return false;
+        try {
+          const priorMonitors: unknown = get().monitors;
+          return Array.isArray(priorMonitors)
+            && priorMonitors.some((m) => { try { return (m as { monitorId?: unknown } | null)?.monitorId === selectedBeforeLanding; } catch { return false; } });
+        } catch { return false; }
+      })();
       set((state) => {
         // Landed-empty is landed (see the light path): the landed seq moving
         // during the flight means a live landing owns the slice, empty or not.
@@ -3020,13 +3212,13 @@ const snapshotMonitorIds = new Set(monitorsValid ? validSnapshotMonitorIds : [])
           steamAccount: (typeof steamAccount !== 'string' && steamAccount !== null) || steamAccountLandedSeq !== startSteamAccountLandedSeq
             ? state.steamAccount : steamAccount,
           photoStatus: photoStale && state.photoStatus ? state.photoStatus : (photoStatusValid ? photoStatus : state.photoStatus),
-          monitors: keepLiveMonitors ? state.monitors : mergeLiveMonitors(state.monitors, monitors, false, pendingVolumes, pendingVolumeSeq),
-          policyStateByMonitor: keepLiveMonitors ? state.policyStateByMonitor : mergePolicySeed(state.policyStateByMonitor, monitors, startPolicySeq),
+          monitors: keepLiveMonitors ? state.monitors : mergeLiveMonitors(state.monitors, monitorsForMerge, false, pendingVolumes, pendingVolumeSeq),
+          policyStateByMonitor: keepLiveMonitors ? state.policyStateByMonitor : mergePolicySeed(state.policyStateByMonitor, monitorsForMerge, startPolicySeq),
           // A display can disappear between refreshes, so drop a stale selection.
           selectedMonitorId: keepLiveMonitors ? state.selectedMonitorId
-            : monitors.some((m) => m.monitorId === state.selectedMonitorId)
+            : state.selectedMonitorId !== null && snapshotMonitorIds.has(state.selectedMonitorId)
               ? state.selectedMonitorId
-              : monitors[0]?.monitorId ?? null,
+              : validSnapshotMonitorIds[0] ?? null,
           wallpapers: effectiveWallpapers,
           // Diagnostics keyed by wallpaper ids the landed list dropped are stale,
           // with the same during-flight arrival guard as the light path.
@@ -3758,6 +3950,17 @@ const snapshotMonitorIds = new Set(monitorsValid ? validSnapshotMonitorIds : [])
           const favoriteEpochAtArrival: FavoriteEpochSnapshot = wallpaper && eventWallpaperId
             ? favoriteEpochsFor(eventWallpaperId)
             : { seq: 0, settled: 0 };
+          // Write-schedule state at this payload's ARRIVAL (same snapshot
+          // point as the favorite epoch): the deferred-flush guard needs
+          // both the schedule generation (writes STARTED after arrival,
+          // settled or not, stay visible via `keysScheduledSince`) and
+          // the writes still PENDING at arrival (settling during the
+          // delete flight makes them fresher than this payload too).
+          const writeScheduleSeqAtArrival = eventWallpaperId ? wallpaperWrites.scheduleGeneration() : 0;
+          const propKeysPendingAtArrival: string[] = eventWallpaperId
+            ? wallpaperWrites.pendingKeys(`prop:${eventWallpaperId}:`) : [];
+          const adjustmentsPendingAtArrival = eventWallpaperId
+            ? wallpaperWrites.hasPending(adjustmentWriteKey(eventWallpaperId)) : false;
           updateDisplay(() => {
             // Photo landed-epoch gate: a photo landing that arrived after
             // this event (landed seq advanced since ARRIVAL — e.g. during
@@ -3790,6 +3993,15 @@ const snapshotMonitorIds = new Set(monitorsValid ? validSnapshotMonitorIds : [])
               pendingWallpaperChangedReAdds.set(eventWallpaperId, {
                 item: wallpaper,
                 favoriteEpochAtCapture: favoriteEpochAtArrival,
+                // Write-schedule state at capture (the payload's arrival):
+                // a property/adjustment write that starts (and settles)
+                // after it during the delete flight — or was already
+                // pending at arrival and settles during the flight — is
+                // fresher than the deferred item; the flush consults
+                // both via `keysScheduledSince` and these pending keys.
+                writeScheduleSeqAtCapture: writeScheduleSeqAtArrival,
+                propKeysPendingAtCapture: propKeysPendingAtArrival,
+                adjustmentsPendingAtCapture: adjustmentsPendingAtArrival,
               });
             }
             if (wallpaper && eventWallpaperId && !wallpaperBlocked && !wallpaperDeferred && !(get().wallpapers.some((w) => w.wallpaperId === eventWallpaperId) && hasPendingWrites(eventWallpaperId))) {
@@ -6222,7 +6434,10 @@ const snapshotMonitorIds = new Set(monitorsValid ? validSnapshotMonitorIds : [])
                 // out and lose its patch from both the published settings
                 // and the confirmed rollback target. The tracked
                 // landed-but-unverified patches are the base here.
-                const intendedSettings: AppSettings = { ...withEarlierLandedSettingsPatches(intendedBase, seq) };
+                // Guarded spread: a throwing getter on the (possibly
+                // just-returned) base must not escape this rollback catch
+                // and mask the original verification failure.
+                const intendedSettings: AppSettings = guardedSettingsSpread(withEarlierLandedSettingsPatches(intendedBase, seq));
                 for (const [key, intended] of Object.entries(partialSnapshot)) {
                   if (intended === undefined) continue;
                   // Known AppSettings keys only: the backend merge ignores

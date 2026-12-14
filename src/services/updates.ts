@@ -45,7 +45,13 @@ let installBlockedAfterRestoreFailure = false;
  *  check resolving it again afterwards is recognised as closed wherever the
  *  close was issued from — immediate replace or install-finally alike. */
 function closeUpdate(u: Update): void {
-  try { closedUpdates.add(u); } catch { /* non-object test double: nothing to track */ }
+  // Exactly-once: an update already recorded closed is never closed again,
+  // whichever path (immediate replace, post-download gate, install-finally
+  // deferred close) asks — a second close double-releases plugin resources.
+  try {
+    if (closedUpdates.has(u)) return;
+    closedUpdates.add(u);
+  } catch { /* non-object test double: nothing to track */ }
   try {
     // Promise-normalized through the shared swallow pattern: a close()
     // returning a rejecting promise/thenable (or a non-promise) degrades
@@ -282,8 +288,16 @@ async function checkForUpdateSnapshot(): Promise<AvailableUpdate | null> {
   // Release the replaced Update instead of leaking its plugin resources. While an
   // install is running against it, defer the close until that install settles.
   if (previous && previous !== pending) {
-    if (installingUpdate === previous) deferredClose.add(previous);
-    else closeUpdate(previous);
+    // A check that was in flight while a NEWER gate (the install's
+    // post-download usable-methods gate) already closed this previous
+    // pending update must not close/defer it again here — guard on
+    // `closedUpdates` before either the deferred add or the close.
+    let previousAlreadyClosed = false;
+    try { previousAlreadyClosed = closedUpdates.has(previous); } catch { previousAlreadyClosed = false; }
+    if (!previousAlreadyClosed) {
+      if (installingUpdate === previous) deferredClose.add(previous);
+      else closeUpdate(previous);
+    }
   }
   // A check RE-OFFERED the very object an in-flight install deferred a
   // close for: it is the live pending update again, so the deferred
@@ -449,6 +463,11 @@ async function installSnapshot(onProgress: (downloaded: number, total: number | 
       pending = null;
       notify(null);
     }
+    // Release the dropped update exactly once (`closeUpdate` is
+    // closedUpdates-idempotent, so the install-finally deferred close
+    // below cannot double-close it): dropping `pending` without closing
+    // would leak its plugin resources.
+    closeUpdate(update);
     throw new Error('No update available');
   }
   // Detach the desktop wallpaper hosts before the installer replaces the executable.

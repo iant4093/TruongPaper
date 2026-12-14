@@ -197,7 +197,32 @@ pub struct PassMatrices {
 pub fn finite_inverse(m: &Mat4) -> Mat4 {
     let inv = m.inverse();
     if inv.is_finite() && inv.to_cols_array().iter().any(|v| *v != 0.0) {
-        return inv;
+        // Roundtrip/diagonal verification: a finite f32 inverse with some
+        // nonzero entries can still have lost a nonzero diagonal entry to
+        // overflow/underflow in its determinant/cofactor quotients (the
+        // mixed-scale case the all-zero check above misses). The f64
+        // product against the identity exposes any lost entry (its
+        // diagonal lands at 0 instead of 1), and a diagonal matrix whose
+        // inverse diagonal entry rounded to zero is caught directly.
+        let cols = m.to_cols_array();
+        let is_diagonal = (0..4).all(|c| (0..4).all(|r| r == c || cols[c * 4 + r] == 0.0));
+        let lost_diagonal = is_diagonal
+            && (0..4).any(|i| cols[i * 4 + i] != 0.0 && inv.to_cols_array()[i * 4 + i] == 0.0);
+        if !lost_diagonal {
+            let m64 = DMat4::from_cols_array(&cols.map(|v| v as f64));
+            let inv64 = DMat4::from_cols_array(&inv.to_cols_array().map(|v| v as f64));
+            let prod = m64 * inv64;
+            let pcols = prod.to_cols_array();
+            let roundtrip_ok = (0..4).all(|c| {
+                (0..4).all(|r| {
+                    let want = if r == c { 1.0 } else { 0.0 };
+                    (pcols[c * 4 + r] - want).abs() <= 1e-3
+                })
+            });
+            if roundtrip_ok {
+                return inv;
+            }
+        }
     }
     let m64 = DMat4::from_cols_array(&m.to_cols_array().map(|v| v as f64));
     let det64 = m64.determinant();
@@ -302,6 +327,34 @@ mod tests {
             finite_inverse(&Mat4::from_scale(Vec3::ZERO)),
             Mat4::IDENTITY
         );
+    }
+
+    #[test]
+    fn round49_finite_inverse_roundtrips_mixed_scale_diagonals() {
+        // Mixed extreme scales: whatever path `finite_inverse` takes, the
+        // result must roundtrip (a diagonal entry lost to f32
+        // overflow/underflow shows up as a 0 on the product diagonal).
+        for scale in [
+            Vec3::new(1e38, 1.0, 1e-38),
+            Vec3::new(1e38, 1e38, 1.0),
+            Vec3::new(1e-38, 1e38, 1e20),
+            Vec3::new(1e30, 1e-30, 1.0),
+        ] {
+            let m = Mat4::from_scale(scale);
+            let inv = finite_inverse(&m);
+            assert!(inv.is_finite(), "{scale:?} -> {inv}");
+            let prod = DMat4::from_cols_array(&m.to_cols_array().map(|v| v as f64))
+                * DMat4::from_cols_array(&inv.to_cols_array().map(|v| v as f64));
+            let p = prod.to_cols_array();
+            for i in 0..4 {
+                let want = 1.0;
+                assert!(
+                    (p[i * 4 + i] - want).abs() < 1e-3,
+                    "{scale:?} diagonal {i} product {} (inv {inv})",
+                    p[i * 4 + i]
+                );
+            }
+        }
     }
 
     #[test]

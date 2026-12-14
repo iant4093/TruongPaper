@@ -861,7 +861,7 @@ pub fn locale_defaults_to_12_hour(locale: &str) -> bool {
             Some(
                 "aao" | "abh" | "abv" | "acm" | "acq" | "acw" | "acx" | "acy" | "adf" | "aeb"
                 | "aec" | "afb" | "ajp" | "apc" | "apd" | "arb" | "arq" | "ars" | "ary" | "arz"
-                | "auz" | "avl" | "ayh" | "ayl" | "ayn" | "ayp" | "pga" | "shu" | "ssh",
+                | "auz" | "avl" | "ayh" | "ayl" | "ayn" | "ayp" | "bbz" | "pga" | "shu" | "ssh",
             ),
         )
         | (
@@ -1704,6 +1704,13 @@ mod tests {
         assert!(!locale_defaults_to_12_hour("zh-cmn")); // cmn -> zh -> CN
         assert!(locale_defaults_to_12_hour("zh-hak-Hant")); // hak_Hant -> TW
         assert!(!locale_defaults_to_12_hour("ar-abh")); // abh -> TJ
+                                                        // `bbz` is a registered `ar` extlang too (round-49): it promotes
+                                                        // like the others, so a following region is read after it
+                                                        // (`ar-bbz-DE` -> DE, 24-hour) instead of the bare `ar` -> EG
+                                                        // (12-hour) result; bare `ar-bbz` has no likely-region entry
+                                                        // here and keeps the US 12-hour fallback.
+        assert!(locale_defaults_to_12_hour("ar-bbz"));
+        assert!(!locale_defaults_to_12_hour("ar-bbz-DE"));
         assert!(!locale_defaults_to_12_hour("ms-min")); // min -> ID, not MY
         assert!(!locale_defaults_to_12_hour("ms-bjn-Latn")); // bjn -> ID
         assert!(!locale_defaults_to_12_hour("lv-ltg")); // ltg -> LV

@@ -1836,7 +1836,12 @@ fn cached_row_matches_filter(row: &CachedPhotoRow, filter: &PhotoFilter) -> bool
         return false;
     }
     if let Some(required) = filter.orientation() {
-        if row.orientation != required.as_str() {
+        // Mirror `filter_clause`: zero/unknown dimensions are UNKNOWN
+        // orientation — a row stored with `width = 0`/`height = 0`
+        // carries a derived/default orientation that must not exclude
+        // it from either orientation's queue.
+        let unknown_dims = row.width == 0 || row.height == 0;
+        if !unknown_dims && row.orientation != required.as_str() {
             return false;
         }
     }
@@ -2037,7 +2042,10 @@ async fn rotate_photo_targets(
         // Downloads happen first, without the rotation lock: a slow refill for one display must
         // not hold up Next on another that has photos ready.
         refill_for_rotation(
+            app,
             state,
+            mid.as_str(),
+            *is_portrait,
             &base_filter,
             max_cache_bytes,
             &displayed_ids,
@@ -2592,7 +2600,10 @@ fn pick_for_rotation(
 /// Downloads new photos when no unseen one is ready for `filter`. Errors are logged: rotation
 /// then falls back to photos already on disk.
 async fn refill_for_rotation(
+    app: &AppHandle,
     state: &PhotoServiceState,
+    monitor_id: &str,
+    is_portrait: bool,
     filter: &PhotoFilter,
     // Entry-time limit snapshot: only a pre-lock hint now — the refill
     // itself re-reads filter/limits after the refill-mutex wait below.
@@ -2632,13 +2643,33 @@ async fn refill_for_rotation(
         // (and any refill ahead of us) can span a settings edit, and
         // refilling with the entry-time snapshot would download for a
         // filter the user just changed (budget/limit/displayed set
-        // included). The caller's per-display orientation/width carry
-        // over; displayed ids union with the caller's set.
+        // included). The caller's image width carries over, but the
+        // skip-mismatched setting and the monitor's live orientation
+        // are re-read here (mirroring the pick-time reload in
+        // `rotate_photo_targets`): a settings edit or a monitor
+        // rotation during the wait must not refill for the stale
+        // entry orientation. Displayed ids union with the caller's set.
         let (effective_filter, effective_max_cache_bytes, effective_displayed) =
             match state.load_active_filter(None) {
                 Ok((_, mut fresh_filter, fresh_max_cache_bytes, fresh_displayed)) => {
                     fresh_filter.image_width = filter.image_width.clone();
-                    fresh_filter.required_orientation = filter.required_orientation.clone();
+                    let skip_now = match reload_skip_mismatched_setting(state) {
+                        Ok(fresh) => fresh,
+                        Err(err) => {
+                            tracing::warn!("photo refill failed to reload skip-mismatched: {err}");
+                            filter.required_orientation.is_some()
+                        }
+                    };
+                    fresh_filter.required_orientation = if skip_now {
+                        let portrait_now = live_monitor_orientations(app)
+                            .iter()
+                            .find(|(live_id, _)| live_id == monitor_id)
+                            .map(|(_, portrait)| *portrait)
+                            .unwrap_or(is_portrait);
+                        Some(display_orientation(portrait_now).as_str().into())
+                    } else {
+                        None
+                    };
                     let mut displayed = displayed_ids.to_vec();
                     for id in fresh_displayed {
                         if !displayed.contains(&id) {

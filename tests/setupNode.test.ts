@@ -582,6 +582,67 @@ describe('node-env storage globals (no jsdom window)', () => {
     expect(s.getItem('nc-round47')).toBeNull();
   });
 
+  it('round-49 #98: global descriptor shapes match the providers — sessionStorage is an ACCESSOR (get/set, enumerable, configurable), Storage is a non-enumerable data property (BOTH providers)', () => {
+    // Node native + vitest jsdom populate both expose the storages
+    // as accessors; Node's Storage global is enumerable:false. The
+    // setup.ts stub (Node 22 path) must define the same shapes —
+    // a writable data descriptor (sessionStorage) or an enumerable
+    // Storage diverged on assignment shape and global key views.
+    const ssDesc = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage');
+    expect(typeof ssDesc?.get, 'sessionStorage get').toBe('function');
+    expect(typeof ssDesc?.set, 'sessionStorage set').toBe('function');
+    expect(ssDesc?.enumerable).toBe(true);
+    expect(ssDesc?.configurable).toBe(true);
+    expect('value' in (ssDesc ?? {})).toBe(false);
+    expect('writable' in (ssDesc ?? {})).toBe(false);
+    const stDesc = Object.getOwnPropertyDescriptor(globalThis, 'Storage');
+    expect(typeof stDesc?.value, 'Storage value').toBe('function');
+    expect(stDesc?.writable).toBe(true);
+    expect(stDesc?.enumerable).toBe(false);
+    expect(stDesc?.configurable).toBe(true);
+    expect(Object.keys(globalThis)).not.toContain('Storage');
+  });
+
+  it('round-49 #98: reserved reads gated on the ACTUAL prototype — setPrototypeOf(null) un-reserves names (item reads/keys/descriptor win, interface members gone) on BOTH providers', () => {
+    // Native Storage resolves named reads through the CURRENT
+    // prototype chain: nulling it drops the interface (length/
+    // getItem/toString read as items or undefined), while items
+    // keep working through the Map-backed named views. A stub
+    // hard-coding the reserved set would keep serving interface
+    // members after the chain was cut.
+    const s = nodeGlobal.sessionStorage as StorageLike & Record<string, unknown>;
+    const protoBefore = Object.getPrototypeOf(s);
+    s.clear();
+    s.setItem('length', 'ITEMLEN49');
+    s.setItem('toString', 'ITEMTS49');
+    s.setItem('plain49', 'plain-value');
+    // Sanity: with the real chain the interface wins.
+    expect(typeof s.length).toBe('number');
+    expect(s.length).toBe(3);
+    try {
+      Object.setPrototypeOf(s, null);
+      expect(Object.getPrototypeOf(s)).toBeNull();
+      // Un-reserved: the ITEMS now win the named reads.
+      expect(s.length).toBe('ITEMLEN49');
+      expect(s.toString).toBe('ITEMTS49');
+      expect(s.getItem).toBeUndefined();
+      expect(s.plain49).toBe('plain-value');
+      // Own-key/descriptor/has views follow the same un-reservation.
+      expect(Object.keys(s)).toEqual(expect.arrayContaining(['length', 'toString', 'plain49']));
+      expect(Object.getOwnPropertyDescriptor(s, 'length')).toMatchObject({ value: 'ITEMLEN49', enumerable: true, configurable: true, writable: true });
+      expect('toString' in s).toBe(true);
+      expect('getItem' in s).toBe(false);
+    } finally {
+      Object.setPrototypeOf(s, protoBefore);
+    }
+    // Restored chain: interface wins again, items reachable via getItem.
+    expect(typeof s.length).toBe('number');
+    expect(typeof s.getItem).toBe('function');
+    expect(s.getItem('length')).toBe('ITEMLEN49');
+    s.clear();
+    expect(s.length).toBe(0);
+  });
+
   it('round-48 #98: reserved-name defineProperty with explicit configurable:false — define succeeds as item write, interface wins reads (LAST leg: stub shadow backing persists)', () => {
     // Native: the define routes to item creation; 'length' still
     // reads as the numeric count and 'getItem' still reads as the

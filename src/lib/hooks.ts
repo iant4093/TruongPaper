@@ -22,11 +22,21 @@ export function useSlashToFocus(ref: RefObject<HTMLInputElement | null>) {
 
 /** False while the window is hidden (for example Studio closed to the tray). */
 export function usePageVisible(): boolean {
-  const [visible, setVisible] = useState(() => typeof document === 'undefined' || !document.hidden);
+  // Guarded reads throughout: a throwing `document.hidden` getter (or a
+  // missing/throwing `document`) degrades to "visible" instead of escaping
+  // the initializer/effect into render, and add/remove are each tried so a
+  // throwing listener registration cannot strand the cleanup.
+  const readVisible = (): boolean => {
+    try { return typeof document === 'undefined' || !document.hidden; } catch { return true; }
+  };
+  const [visible, setVisible] = useState(readVisible);
   useEffect(() => {
-    const onChange = () => setVisible(!document.hidden);
-    document.addEventListener('visibilitychange', onChange);
-    return () => document.removeEventListener('visibilitychange', onChange);
+    const onChange = () => setVisible(readVisible());
+    try { document.addEventListener('visibilitychange', onChange); } catch { /* no document events */ }
+    return () => {
+      try { document.removeEventListener('visibilitychange', onChange); } catch { /* already gone */ }
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   return visible;
 }

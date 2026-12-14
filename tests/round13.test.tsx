@@ -553,3 +553,83 @@ describe('round-48 #94 landed-write malformed VERIFY-read legs', () => {
     }
   });
 });
+
+describe('round-49 #94 landed-write rollback legs', () => {
+  it('REJECTED update with re-read == INTENDED: still REJECTS with the original update error (stored==intended coincidence proves nothing landed), publishes the re-read value, and notes it confirmed (follow-up failure rolls back to it)', async () => {
+    useAppStore.setState({ settings: { fpsCap: 30 } as never });
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'settings_update') throw new Error('update refused49');
+      if (cmd === 'settings_get') return { fpsCap: 60, transitionType: 'crossfade' };
+      return null;
+    });
+    // The update never landed (invoke rejected): even though the
+    // rollback re-read shows exactly the intended canonical value,
+    // the write must REJECT with the original error — resolving here
+    // would let a refused same-value save pose as a landed write.
+    // The re-read value still publishes (backend truth).
+    await expect(useAppStore.getState().updateSettings({ fpsCap: 60 } as never)).rejects.toThrow('update refused49');
+    expect(useAppStore.getState().settings).toEqual({ fpsCap: 60, transitionType: 'crossfade' });
+    expect(invokeMock.mock.calls).toEqual([
+      ['settings_update', { settings: { fpsCap: 60 } }],
+      ['settings_get', undefined],
+    ]);
+    // The re-read was noted confirmed: a follow-up write failing both
+    // ways rolls back to 60 (not the pre-write 30).
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'settings_update') throw new Error('followup refused49');
+      if (cmd === 'settings_get') throw new Error('followup re-read down49');
+      return null;
+    });
+    await expect(useAppStore.getState().updateSettings({ fpsCap: 120 } as never)).rejects.toThrow('followup refused49');
+    expect(useAppStore.getState().settings).toEqual({ fpsCap: 60, transitionType: 'crossfade' });
+  });
+
+  it('SUPERSEDED LANDED write rollback with a NEWER re-read value: the landed write RESOLVES (no false failure), its rollback re-read does NOT publish over the newer write optimistic value, and the newer write then lands clean', async () => {
+    useAppStore.setState({ settings: { fpsCap: 30, transitionType: 'crossfade' } as never });
+    let rejectVerify1!: (err: Error) => void;
+    const verifyGate1 = new Promise<unknown>((_resolve, reject) => { rejectVerify1 = reject; });
+    let releaseUpdate2!: () => void;
+    const updateGate2 = new Promise<void>((resolve) => { releaseUpdate2 = resolve; });
+    let updates = 0;
+    let gets = 0;
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'settings_update') {
+        updates += 1;
+        if (updates === 2) await updateGate2; // write2's invoke held: its verify cannot race write1's rollback
+        return null; // both updates LAND
+      }
+      if (cmd === 'settings_get') {
+        gets += 1;
+        if (gets === 1) return verifyGate1; // write1 verify read: gated, will reject
+        if (gets === 2) return { fpsCap: 120, transitionType: 'crossfade' }; // write1 rollback re-read: NEWER value (write2's fps)
+        return { fpsCap: 120, transitionType: 'blur_dissolve' }; // write2 verify read: its intended
+      }
+      return null;
+    });
+    const first = useAppStore.getState().updateSettings({ fpsCap: 60 } as never);
+    await vi.waitFor(() => expect(gets).toBe(1)); // write1 landed, verify read in flight
+    // Write2 starts (supersedes) while write1's verify is gated: its
+    // optimistic value shows immediately.
+    const second = useAppStore.getState().updateSettings({ fpsCap: 120, transitionType: 'blur_dissolve' } as never);
+    expect(useAppStore.getState().settings).toMatchObject({ fpsCap: 120, transitionType: 'blur_dissolve' });
+    // Write1's verify fails; its rollback re-read shows the NEWER value
+    // (120/crossfade — write2's fps, not write2's transition). Write1
+    // LANDED, so it must RESOLVE (not throw the verify error over a
+    // superseded-but-landed write) and must NOT publish the re-read
+    // over write2's optimistic transition.
+    rejectVerify1(new Error('write1 verify down49'));
+    await expect(first).resolves.toBeUndefined();
+    expect(useAppStore.getState().settings).toMatchObject({ fpsCap: 120, transitionType: 'blur_dissolve' });
+    // Write2 now lands clean and publishes its verified read.
+    releaseUpdate2();
+    await expect(second).resolves.toBeUndefined();
+    expect(useAppStore.getState().settings).toEqual({ fpsCap: 120, transitionType: 'blur_dissolve' });
+    expect(invokeMock.mock.calls).toEqual([
+      ['settings_update', { settings: { fpsCap: 60 } }],
+      ['settings_get', undefined],
+      ['settings_update', { settings: { fpsCap: 120, transitionType: 'blur_dissolve' } }],
+      ['settings_get', undefined],
+      ['settings_get', undefined],
+    ]);
+  });
+});

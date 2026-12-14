@@ -189,9 +189,15 @@ const ensurePhotoFilterWriteTracking = (): void => {
         try {
           if (photoStatusLandedStamp !== landedStampAtSend) {
             const landedStatus = useAppStore.getState().photoStatus;
+            // NO remembered-mirror fallback (round-49): a landed status
+            // without a persisted preference (and outside albums mode)
+            // carries NO landed preference — falling back to
+            // `storedAlbumsFeaturedOnly()` manufactured a landed-wins
+            // verdict out of the stale mirror (the pre-send value),
+            // which then remembered that stale value and skipped the
+            // restamp below, reverting a genuinely landed write.
             landedValue = persistedAlbumsFeaturedOnly(landedStatus)
-              ?? (landedStatus?.filterMode === 'albums' ? landedStatus.featuredOnly : null)
-              ?? storedAlbumsFeaturedOnly();
+              ?? (landedStatus?.filterMode === 'albums' ? landedStatus.featuredOnly : null);
           }
         } catch { landedValue = null; }
         const landedWins = landedValue !== null && landedValue !== featuredOnly;
@@ -921,19 +927,48 @@ const parkedPlaylistDrafts = new Map<string, ParkedPlaylistDraft>();
 const parkedDraftFor = (playlistId: unknown): ParkedPlaylistDraft | null => {
   try {
     if (typeof playlistId !== 'string') return null;
-    const exact = parkedPlaylistDrafts.get(playlistId);
-    if (exact) return exact;
     const trimmed = rustTrim(playlistId);
     if (trimmed === '') return null;
-    if (trimmed !== playlistId) {
-      const trimmedHit = parkedPlaylistDrafts.get(trimmed);
-      if (trimmedHit) return trimmedHit;
-    }
+    // Highest-writeTick wins across ALL trim variants (round-49): the
+    // exact key used to shadow a NEWER park written under a padded/
+    // trimmed spelling (a stale park reseeded over the fresh one).
+    // Candidates are collected exact → trimmed → remaining variants
+    // (exact preference breaks ties, including all-unstamped parks).
+    const candidates: ParkedPlaylistDraft[] = [];
+    const consider = (park: ParkedPlaylistDraft | undefined): void => {
+      if (park && !candidates.includes(park)) candidates.push(park);
+    };
+    consider(parkedPlaylistDrafts.get(playlistId));
+    if (trimmed !== playlistId) consider(parkedPlaylistDrafts.get(trimmed));
     for (const [key, park] of parkedPlaylistDrafts) {
-      try { if (typeof key === 'string' && rustTrim(key) === trimmed) return park; } catch { /* skip the unreadable key */ }
+      try { if (typeof key === 'string' && rustTrim(key) === trimmed) consider(park); } catch { /* skip the unreadable key */ }
     }
-    return null;
+    if (candidates.length === 0) return null;
+    let best = candidates[0];
+    let bestTick = typeof best.writeTick === 'number' && Number.isFinite(best.writeTick) ? best.writeTick : 0;
+    for (const park of candidates.slice(1)) {
+      const tick = typeof park.writeTick === 'number' && Number.isFinite(park.writeTick) ? park.writeTick : 0;
+      if (tick > bestTick) { best = park; bestTick = tick; }
+    }
+    return best;
   } catch { return null; }
+};
+
+/** Purge every park keyed by a trim-variant of `keepKey` (round-49):
+ *  a park WRITE under one spelling must not leave a stale park under
+ *  another spelling of the same id for a later lookup to resurrect
+ *  (the lookup now picks the highest writeTick, so a surviving older
+ *  variant could still win after the fresh park is consumed). */
+const purgeTrimVariantParksExcept = (keepKey: string): void => {
+  try {
+    if (typeof keepKey !== 'string') return;
+    const trimmed = rustTrim(keepKey);
+    if (trimmed === '') return;
+    for (const key of [...parkedPlaylistDrafts.keys()]) {
+      if (key === keepKey) continue;
+      try { if (typeof key === 'string' && rustTrim(key) === trimmed) parkedPlaylistDrafts.delete(key); } catch { /* skip the unreadable key */ }
+    }
+  } catch { /* park purge is best-effort */ }
 };
 /** Trim-keyed park purge (round-48): deletes the exact key, the trimmed
  *  key, and every park keyed by a padding variant of the same id — a
@@ -1060,10 +1095,25 @@ const playlistLatestBaseTickById = new Map<string, number>();
  *  lookup must still resolve the trimmed entry (raw fallback kept). */
 const latestPlaylistBaseTickIfAny = (playlistId: string): number | undefined => {
   try {
-    const exact = playlistLatestBaseTickById.get(playlistId);
-    if (exact !== undefined) return exact;
+    // Trimmed-key MAX vs exact (round-49): ticks are mirrored under
+    // both spellings at advance time, but a later advance under ONE
+    // spelling (its mirror is the other) can leave the exact key
+    // holding an OLDER tick — returning exact first under-reported
+    // the latest base advance. The max over exact, trimmed, and
+    // every trim-variant key is the true latest tick.
+    let best: number | undefined;
+    const consider = (value: unknown): void => {
+      if (typeof value === 'number' && Number.isFinite(value) && (best === undefined || value > best)) best = value;
+    };
+    consider(playlistLatestBaseTickById.get(playlistId));
     const trimmed = typeof playlistId === 'string' ? rustTrim(playlistId) : '';
-    return trimmed !== '' && trimmed !== playlistId ? playlistLatestBaseTickById.get(trimmed) : undefined;
+    if (trimmed !== '' && trimmed !== playlistId) consider(playlistLatestBaseTickById.get(trimmed));
+    if (trimmed !== '') {
+      for (const [key, tick] of playlistLatestBaseTickById) {
+        try { if (typeof key === 'string' && rustTrim(key) === trimmed) consider(tick); } catch { /* skip the unreadable key */ }
+      }
+    }
+    return best;
   } catch { return undefined; }
 };
 const latestPlaylistBaseTick = (playlistId: string): number => latestPlaylistBaseTickIfAny(playlistId) ?? 0;
@@ -1639,6 +1689,7 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
         && existingPark.baseJson !== baseJsonRef.current
         && (existingPark.writeTick ?? 0) >= baseSeqRef.current;
       const baseJson = preferSaveParkBase ? existingPark.baseJson : baseJsonRef.current;
+      purgeTrimVariantParksExcept(current.playlistId);
       parkedPlaylistDrafts.set(current.playlistId, {
         draft: clonePlaylistDraft(current),
         baseJson,
@@ -1962,6 +2013,7 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
         const stashForSaving = editorStashRef.current && trimmedPlaylistIdsEqual(editorStashRef.current.playlistId, savingFor)
           ? clonePlaylistStash(editorStashRef.current)
           : (existingPark?.stash ? clonePlaylistStash(existingPark.stash) : null);
+        purgeTrimVariantParksExcept(savingFor);
         parkedPlaylistDrafts.set(savingFor, {
           draft: untouched || !currentForSaving ? clonePlaylistDraft(effectiveReturned) : clonePlaylistDraft(currentForSaving),
           baseJson: playlistJson(effectiveReturned),
@@ -2059,13 +2111,18 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
     // captured-wallpaper check): a null selection after a switch AWAY
     // during the flight is not our scrub.
     const selectionAtStart = ((): { playlistId: string | null; wallpaperId: string | null; photo: boolean } => {
-      // Guarded capture (round-48): a throwing getState/selection read
-      // must not escape remove() before its try/finally registry arms —
-      // an unreadable start selection reads as null (no own-scrub).
-      try {
-        const s = useAppStore.getState();
-        return { playlistId: s.selectedPlaylistId, wallpaperId: s.selectedWallpaperId, photo: s.selectedPhotoSource };
-      } catch { return { playlistId: null, wallpaperId: null, photo: false }; }
+      // Guarded capture (round-48, per-field round-49): a throwing
+      // getState/selection read must not escape remove() before its
+      // try/finally registry arms — an unreadable field reads as null
+      // (no own-scrub for that field) instead of voiding the capture.
+      let s: ReturnType<typeof useAppStore.getState> | null = null;
+      try { s = useAppStore.getState(); } catch { s = null; }
+      const field = <T,>(read: () => T, fallback: T): T => { try { return read(); } catch { return fallback; } };
+      return {
+        playlistId: s ? field(() => s.selectedPlaylistId, null) : null,
+        wallpaperId: s ? field(() => s.selectedWallpaperId, null) : null,
+        photo: s ? field(() => s.selectedPhotoSource, false) : false,
+      };
     })();
     // Open state at delete start, latched against a close during the
     // flight: the success onClose is gated on the drawer STILL being
@@ -2081,13 +2138,31 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
     const trimmedIdsEqual = trimmedPlaylistIdsEqual;
     const shouldCloseAfterDelete = (): boolean => {
       if (!drawerOpenAtDeleteStart || !activeRef.current || deleteClosedWhileFlightRef.current) return false;
-      const now = useAppStore.getState();
-      const stillShowing = trimmedIdsEqual(now.selectedPlaylistId, deletingFor)
-        && !now.selectedWallpaperId && !now.selectedPhotoSource;
+      // Guarded settle read (round-49): a throwing getState/field
+      // getter must not escape the success path (it read as a FAILED
+      // delete and stranded the drawer latch) — an unreadable live
+      // selection falls back to the START-captured selection: the
+      // delete started showing this playlist with no other selection
+      // in place, so the close is our own scrub's.
+      let live: { playlistId: unknown; wallpaperId: unknown; photo: unknown } | null = null;
+      try {
+        const now = useAppStore.getState();
+        live = {
+          playlistId: now.selectedPlaylistId,
+          wallpaperId: now.selectedWallpaperId,
+          photo: now.selectedPhotoSource,
+        };
+      } catch { live = null; }
+      if (!live) {
+        return trimmedIdsEqual(selectionAtStart.playlistId, deletingFor)
+          && !selectionAtStart.wallpaperId && !selectionAtStart.photo;
+      }
+      const stillShowing = trimmedIdsEqual(live.playlistId, deletingFor)
+        && !live.wallpaperId && !live.photo;
       const ownScrub = trimmedIdsEqual(selectionAtStart.playlistId, deletingFor)
-        && !now.selectedPlaylistId && !now.selectedWallpaperId && !now.selectedPhotoSource
-        && trimmedIdsEqual(now.selectedWallpaperId, selectionAtStart.wallpaperId)
-        && now.selectedPhotoSource === selectionAtStart.photo;
+        && !live.playlistId && !live.wallpaperId && !live.photo
+        && trimmedIdsEqual(live.wallpaperId, selectionAtStart.wallpaperId)
+        && live.photo === selectionAtStart.photo;
       return stillShowing || ownScrub;
     };
     // Guarded name snapshot for every delete/undo toast below: a

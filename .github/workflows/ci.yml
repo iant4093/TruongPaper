@@ -15,8 +15,14 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # Round-49 #100: workflow_dispatch runs get their OWN group keyed by
+  # run_id, so a later push (or dispatch) can never cancel — or replace as
+  # the pending run, which GitHub does to a queued run when a newer run
+  # joins its group — a publish run in flight or queued. Push/PR runs
+  # group by event+ref; cancel-in-progress applies only to push/PR, never
+  # to a dispatch.
+  group: ${{ github.event_name == 'workflow_dispatch' && format('ci-dispatch-{0}-{1}', github.ref, github.run_id) || format('ci-{0}-{1}', github.event_name, github.ref) }}
+  cancel-in-progress: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -246,8 +252,10 @@ jobs:
     # Round-36 #27: publish runs in its OWN concurrency group, never
     # cancelled-grouped with ci — a new ci push must never cancel an
     # in-flight release publish (and vice versa).
+    # Round-49 #100: keyed by run_id as well, so a queued publish job can
+    # never be replaced by a later dispatch joining the same group.
     concurrency:
-      group: publish-${{ github.ref }}
+      group: publish-${{ github.ref }}-${{ github.run_id }}
       cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -388,6 +396,42 @@ jobs:
           # draft; the edit path must pass --draft=false (publish the draft,
           # per `gh release edit --help`) alongside --latest, otherwise the
           # draft can never become latest and its links stay stale.
+          # Round-49 #100: --latest guard — only pass --latest when this
+          # run's version is the newest (no published release yet, this
+          # release itself already latest on a rerun completing it, or a
+          # strictly newer version than the current latest tag). An
+          # obsolete rerun (its older run number re-dispatched after a
+          # newer release shipped) must publish WITHOUT --latest so it
+          # cannot regress the latest pointer back to the older release.
+          version_gt() {
+            local IFS=.
+            local -a parts_a=($1) parts_b=($2)
+            local i va vb
+            for i in 0 1 2 3 4 5; do
+              va=${parts_a[i]:-0}; vb=${parts_b[i]:-0}
+              va=${va%%[!0-9]*}; vb=${vb%%[!0-9]*}
+              [ -n "$va" ] || va=0; [ -n "$vb" ] || vb=0
+              if [ "$va" -gt "$vb" ]; then return 0; fi
+              if [ "$va" -lt "$vb" ]; then return 1; fi
+            done
+            return 1
+          }
+          latest_args=()
+          if latest_tag=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 1 --json tagName --jq '.[0].tagName // empty' 2>/dev/null); then
+            if [ -z "$latest_tag" ]; then
+              latest_args=(--latest)
+            else
+              latest_version="${latest_tag#v}"
+              if [ "$VERSION" = "$latest_version" ] || version_gt "$VERSION" "$latest_version"; then
+                latest_args=(--latest)
+                echo "v${VERSION} is the newest version (latest is ${latest_tag}); publishing with --latest."
+              else
+                echo "Newer release ${latest_tag} already exists; publishing v${VERSION} WITHOUT --latest so this obsolete rerun cannot regress the latest pointer."
+              fi
+            fi
+          else
+            echo "::warning::Could not list releases to verify the latest tag; publishing WITHOUT --latest rather than guessing."
+          fi
           if gh release view "v${VERSION}" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "Release v${VERSION} already exists (rerun after partial publish); reusing it with --clobber upload."
             gh release upload "v${VERSION}" release-assets/* \
@@ -398,12 +442,12 @@ jobs:
               --title "TruongPaper ${VERSION}" \
               --notes-file release-body.md \
               --draft=false \
-              --latest
+              "${latest_args[@]}"
           else
             gh release create "v${VERSION}" release-assets/* \
               --repo "$GITHUB_REPOSITORY" \
               --target "$GITHUB_SHA" \
               --title "TruongPaper ${VERSION}" \
               --notes-file release-body.md \
-              --latest
+              "${latest_args[@]}"
           fi

@@ -297,7 +297,10 @@ fn json_f32(v: &Value, key: &str, default: f32) -> f32 {
     // Saturate overflow to the signed f32 bound (`1e300` -> `f32::MAX`)
     // instead of rejecting to the default: the value was authored, and a
     // huge rate/lifetime is that value clamped, not the preset default.
+    // `{value}` wrappers unwrap first (sole, binding-shaped, and
+    // multi-key failure wrappers via `scalar_unwrapped`).
     v.get(key)
+        .map(crate::scene_assets::scalar_unwrapped)
         .and_then(Value::as_f64)
         .and_then(|n| (!n.is_nan()).then_some(clamp_f64_to_f32(n)))
         .unwrap_or(default)
@@ -305,6 +308,7 @@ fn json_f32(v: &Value, key: &str, default: f32) -> f32 {
 
 fn json_u32(v: &Value, key: &str, default: u32) -> u32 {
     v.get(key)
+        .map(crate::scene_assets::scalar_unwrapped)
         .and_then(Value::as_f64)
         .filter(|n| n.is_finite())
         .map(|n| n.max(0.0) as u32)
@@ -313,13 +317,19 @@ fn json_u32(v: &Value, key: &str, default: u32) -> u32 {
 
 fn json_string(v: &Value, key: &str, default: &str) -> String {
     v.get(key)
+        .map(crate::scene_assets::scalar_unwrapped)
         .and_then(Value::as_str)
         .unwrap_or(default)
         .to_string()
 }
 
 fn json_array<'a>(v: &'a Value, key: &str) -> &'a [Value] {
-    v.get(key).and_then(Value::as_array).unwrap_or(&[])
+    // Whole-field `{value}` / multi-key failure unwrap: a list held
+    // behind `{"value": […], "extra": …}` is the authored list.
+    match v.get(key).map(crate::scene_assets::scalar_unwrapped) {
+        Some(Value::Array(items)) => items,
+        _ => &[],
+    }
 }
 
 /// WE emitter `sign` (ivec3): parsed from a `"x y z"` string, a scalar
@@ -729,6 +739,16 @@ pub struct ParticleSystemInstance {
     /// residuals (and clamped huge rates to f32::MAX debt) across frames.
     pub emit_accumulators: Vec<f64>,
     pub control_points: [Vec3; 8],
+    /// Per-control-point velocity (units/sec) over the last step:
+    /// `(now - previous) / dt` for cursor/script-moved points, zero
+    /// for static ones. Read by `inheritcontrolpointvelocity`
+    /// spawns.
+    pub(crate) control_point_velocities: [Vec3; 8],
+    /// The parent particle this (child) instance follows or was
+    /// spawned by, for `inherit(value|initialvalue)fromevent`
+    /// copies. Set by the tree at creation and refreshed per step
+    /// for follow children; bursts keep their birth snapshot.
+    pub(crate) event_parent: Option<Box<SingleParticle>>,
     pub rng_state: u64,
     pub elapsed_time: f32,
     /// Authoritative clock (the f32 field above is its mirror for API compatibility;
@@ -762,6 +782,12 @@ pub struct ParticleSystemInstance {
     /// Layer-space positions of particles spawned / dead during the last step.
     pub(crate) spawn_events: Vec<Vec3>,
     pub(crate) death_events: Vec<Vec3>,
+    /// Parent-particle snapshots parallel to `spawn_events` /
+    /// `death_events` (same order, pushed in the same places), for
+    /// event children inheriting values from the particle that
+    /// spawned or died at each event.
+    pub(crate) spawn_event_parents: Vec<SingleParticle>,
+    pub(crate) death_event_parents: Vec<SingleParticle>,
     pub(crate) groups: Vec<crate::particle_tree::ChildGroup>,
     /// Free child-instance slots shared by the whole particle tree.
     pub(crate) budget: std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -774,16 +800,19 @@ pub struct ParticleSystemInstance {
     /// `particle_budget` (sole record of the slots this instance holds;
     /// every refund decrements it, `Drop` refunds the remainder).
     pub(crate) charged_particles: usize,
-    /// Ids of the charged particles above, by identity (not position):
-    /// external edits to the public `particles` list (reorder, remove,
-    /// push) used to make the first-`charged_particles` positional
-    /// guess refund the wrong particle's death (and leak the real
-    /// charged slot). Spawns insert their fresh id, the step retain
-    /// removes dead charged ids, and `reconcile_particle_charge`
-    /// prunes/backfills the set against the live list. Duplicate ids
-    /// (an externally cloned particle) share one entry — membership
-    /// is per-particle, the count above stays the slot record.
-    pub(crate) charged_ids: std::collections::HashSet<u64>,
+    /// Charged-particle identity counts (id -> charged occurrences),
+    /// by identity (not position): external edits to the public
+    /// `particles` list (reorder, remove, push) used to make the
+    /// first-`charged_particles` positional guess refund the wrong
+    /// particle's death (and leak the real charged slot). Spawns
+    /// increment their fresh id's count, deaths decrement it, and
+    /// `reconcile_particle_charge` prunes/backfills the counts
+    /// against the live list. Duplicate ids (an externally cloned
+    /// particle) refcount: each charged occurrence holds its own
+    /// count, so one duplicate's death cannot drop the identity of
+    /// the survivor still holding a slot. The counts sum to
+    /// `charged_particles` whenever the identity record is reconciled.
+    pub(crate) charged_ids: std::collections::HashMap<u64, usize>,
     /// Remaining prewarm particle-steps shared by the whole tree: each instance
     /// used to budget its own 50k independently, so a deep tree prewarmed
     /// 50k-steps *per child* (and re-entered through every parent's step).
@@ -945,18 +974,42 @@ impl ParticleSystemInstance {
         // uncharged B — transfers the slot to B instead of leaving
         // the count pointing at a phantom identity).
         {
-            let present: std::collections::HashSet<u64> =
-                self.particles.iter().map(|p| p.id).collect();
-            self.charged_ids.retain(|id| present.contains(id));
-            let mut need = self
-                .charged_particles
-                .saturating_sub(self.charged_ids.len());
+            // Occurrence counts per id in the live list: a charged id
+            // keeps at most as many occurrences as are present
+            // (duplicate ids refcount — a count above the live
+            // occurrence count is capped, an absent id is pruned),
+            // then slots beyond the represented occurrences backfill
+            // onto the next unrepresented occurrences in list order.
+            let mut present_counts: std::collections::HashMap<u64, usize> =
+                std::collections::HashMap::new();
+            for p in &self.particles {
+                *present_counts.entry(p.id).or_insert(0) += 1;
+            }
+            self.charged_ids.retain(|id, count| {
+                let present = present_counts.get(id).copied().unwrap_or(0);
+                if present == 0 {
+                    return false;
+                }
+                *count = (*count).min(present);
+                true
+            });
+            let represented: usize = self.charged_ids.values().sum();
+            let mut need = self.charged_particles.saturating_sub(represented);
             if need > 0 {
+                let mut seen: std::collections::HashMap<u64, usize> =
+                    std::collections::HashMap::new();
                 for p in &self.particles {
                     if need == 0 {
                         break;
                     }
-                    if self.charged_ids.insert(p.id) {
+                    let occurrence = {
+                        let e = seen.entry(p.id).or_insert(0);
+                        *e += 1;
+                        *e
+                    };
+                    let charged_for_id = self.charged_ids.get(&p.id).copied().unwrap_or(0);
+                    if occurrence > charged_for_id {
+                        *self.charged_ids.entry(p.id).or_insert(0) += 1;
                         need -= 1;
                     }
                 }
@@ -981,16 +1034,24 @@ impl ParticleSystemInstance {
                 Ok(prev) => prev.min(external),
                 Err(prev) => prev.min(external),
             };
-            // Record the granted identities (in list order): the
-            // ungranted remainder stays uncharged by identity, so
-            // its later death cannot refund a granted slot.
+            // Record the granted identities (in list order, by
+            // occurrence — a granted duplicate id increments the
+            // refcount): the ungranted remainder stays uncharged by
+            // identity, so its later death cannot refund a granted
+            // slot.
             let mut left = granted;
+            let mut seen: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
             for p in &self.particles {
                 if left == 0 {
                     break;
                 }
-                if !self.charged_ids.contains(&p.id) {
-                    self.charged_ids.insert(p.id);
+                let occurrence = {
+                    let e = seen.entry(p.id).or_insert(0);
+                    *e += 1;
+                    *e
+                };
+                if occurrence > self.charged_ids.get(&p.id).copied().unwrap_or(0) {
+                    *self.charged_ids.entry(p.id).or_insert(0) += 1;
                     left -= 1;
                 }
             }
@@ -1038,13 +1099,15 @@ impl ParticleSystemInstance {
             instance_seed,
             spawn_events: Vec::new(),
             death_events: Vec::new(),
+            spawn_event_parents: Vec::new(),
+            death_event_parents: Vec::new(),
             groups: Vec::new(),
             budget: crate::particle_tree::new_budget(),
             particle_budget: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(
                 MAX_TREE_PARTICLES,
             )),
             charged_particles: 0,
-            charged_ids: std::collections::HashSet::new(),
+            charged_ids: std::collections::HashMap::new(),
             prewarm_budget: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(50_000)),
             prewarming: false,
             prewarm_driven: false,
@@ -1057,6 +1120,8 @@ impl ParticleSystemInstance {
             // particles actually spawn.
             particles: Vec::with_capacity(max_count.min(64)),
             control_points,
+            control_point_velocities: [Vec3::ZERO; 8],
+            event_parent: None,
             rng_state,
             elapsed_time: 0.0,
             elapsed_time_f64: 0.0,
@@ -1352,6 +1417,7 @@ impl ParticleSystemInstance {
             sub(cursor_layer_pos.y, self.anchor.y),
             sub(cursor_layer_pos.z, self.anchor.z),
         );
+        let prev_control_points = self.control_points;
         for cp in &self.spec.controlpoint {
             if cp.id < 8 && (cp.locktopointer || (cp.flags & 1) != 0) {
                 // Cursor + offset in f64, clamped: the f32 sum overflowed
@@ -1363,6 +1429,22 @@ impl ParticleSystemInstance {
                     clamp_f64_to_f32(cursor_local.z as f64 + off.z as f64),
                 );
             }
+        }
+        // Control-point velocities for this step (`inheritcontrolpointvelocity`
+        // spawns below read them): displacement over the step in f64,
+        // clamped; a non-positive/non-finite dt zeroes them.
+        if dt.is_finite() && dt > 0.0 {
+            for i in 0..8 {
+                let cur = self.control_points[i];
+                let prev = prev_control_points[i];
+                self.control_point_velocities[i] = Vec3::new(
+                    clamp_f64_to_f32((cur.x as f64 - prev.x as f64) / dt as f64),
+                    clamp_f64_to_f32((cur.y as f64 - prev.y as f64) / dt as f64),
+                    clamp_f64_to_f32((cur.z as f64 - prev.z as f64) / dt as f64),
+                );
+            }
+        } else {
+            self.control_point_velocities = [Vec3::ZERO; 8];
         }
 
         // 2. Spawn new particles from emitters
@@ -1735,12 +1817,13 @@ impl ParticleSystemInstance {
                 p.id = self.next_id;
                 // Charged at admission above (`try_charge_particle`):
                 // record the identity now that the id exists.
-                self.charged_ids.insert(p.id);
+                *self.charged_ids.entry(p.id).or_insert(0) += 1;
                 self.spawn_events.push(if self.worldspace {
                     p.position
                 } else {
                     anchored(p.position)
                 });
+                self.spawn_event_parents.push(p.clone());
                 self.particles.push(p);
             }
             // Spend only the instantaneous spawns this emitter actually produced: a
@@ -1822,6 +1905,7 @@ impl ParticleSystemInstance {
         // `apply_with_center_offset`).
         let center_offset = if worldspace { anchor } else { Vec3::ZERO };
         let mut deaths = Vec::new();
+        let mut death_parents: Vec<SingleParticle> = Vec::new();
         // Charged identity is by particle id (`charged_ids`), not by
         // position: external edits to the public list (reorder /
         // insert / remove) made the first-`charged_particles`
@@ -1831,8 +1915,20 @@ impl ParticleSystemInstance {
         // dying here must not refund somebody else's budget.
         let mut charged_removed = 0usize;
         let mut charged_removed_ids: Vec<u64> = Vec::new();
+        // Per-id occurrence counter for this pass: with duplicate ids
+        // refcounted in `charged_ids`, only the first `count`
+        // occurrences of an id are charged — a second duplicate dying
+        // in the same pass beyond the refcount must not refund a
+        // slot it never held.
+        let mut charged_occurrences: std::collections::HashMap<u64, usize> =
+            std::collections::HashMap::new();
         self.particles.retain_mut(|p| {
-            let charged = self.charged_ids.contains(&p.id);
+            let occurrence = {
+                let e = charged_occurrences.entry(p.id).or_insert(0);
+                *e += 1;
+                *e
+            };
+            let charged = occurrence <= self.charged_ids.get(&p.id).copied().unwrap_or(0);
             p.age += dt as f64;
             let death_pos = if worldspace {
                 p.position
@@ -1851,6 +1947,7 @@ impl ParticleSystemInstance {
             // the flag kept dead particles simulating and drawing.
             if !p.alive || p.age >= p.lifetime as f64 {
                 deaths.push(death_pos);
+                death_parents.push(p.clone());
                 if charged {
                     charged_removed += 1;
                     charged_removed_ids.push(p.id);
@@ -1860,7 +1957,15 @@ impl ParticleSystemInstance {
             let life_frac = ((p.age / p.lifetime.max(0.0001) as f64).clamp(0.0, 1.0)) as f32;
 
             for op in operators.iter() {
-                op.apply_with_center_offset(p, dt, life_frac, time, &cps, center_offset);
+                op.apply_with_parent(
+                    p,
+                    dt,
+                    life_frac,
+                    time,
+                    &cps,
+                    center_offset,
+                    self.event_parent.as_deref(),
+                );
             }
             // A NaN / inf from a bad expression would corrupt the vertex buffer.
             // Age/lifetime ride along: a NaN lifetime never satisfies
@@ -1894,6 +1999,7 @@ impl ParticleSystemInstance {
                     if pos.y.is_finite() { pos.y } else { 0.0 },
                     if pos.z.is_finite() { pos.z } else { 0.0 },
                 ));
+                death_parents.push(p.clone());
                 if charged {
                     charged_removed += 1;
                     charged_removed_ids.push(p.id);
@@ -1902,10 +2008,18 @@ impl ParticleSystemInstance {
             }
             true
         });
-        // Drop the dead charged identities (a stale id must not
-        // re-charge a later externally cloned particle on reconcile).
+        // Drop the dead charged occurrences (a stale id must not
+        // re-charge a later externally cloned particle on reconcile):
+        // decrement the refcount per charged death, removing the
+        // identity only when its last charged occurrence died — a
+        // surviving duplicate keeps its charged identity.
         for id in charged_removed_ids {
-            self.charged_ids.remove(&id);
+            if let Some(count) = self.charged_ids.get_mut(&id) {
+                *count -= 1;
+                if *count == 0 {
+                    self.charged_ids.remove(&id);
+                }
+            }
         }
         // Refund the tree budget only for charged removals, clamped to
         // this instance's remaining charge.
@@ -1913,6 +2027,7 @@ impl ParticleSystemInstance {
             self.refund_particles(charged_removed);
         }
         self.death_events = deaths;
+        self.death_event_parents = death_parents;
     }
 
     fn spawn_one_particle(&mut self, emitter: &ParticleEmitterSpec) -> SingleParticle {
@@ -2039,7 +2154,28 @@ impl ParticleSystemInstance {
         } else {
             let r_min = emitter.distancemin.as_f64().unwrap_or(0.0);
             let r_max = emitter.distancemax.as_f64().unwrap_or(100.0);
-            let radius = self.rand_range_f64(r_min, r_max);
+            // Distribution dimension from the particle-file flags:
+            // bit 2 is `perspective` — set = 3D volume distribution
+            // (radius^(1/3), whole sphere), clear (ortho) = planar
+            // 2D distribution (radius^(1/2), disk in the XY plane).
+            // The radius draw is uniform in the dim-volume between
+            // the bounds: `u^(1/dim)` mapped over `[min^dim, max^dim]`
+            // (a plain uniform radius over-densifies the centre).
+            let dim: f64 = if self.spec.flags & 4 != 0 { 3.0 } else { 2.0 };
+            let planar = dim == 2.0;
+            let radius = if r_min >= 0.0 && r_max >= r_min && r_min.is_finite() && r_max.is_finite()
+            {
+                let u = self.rand01() as f64;
+                let lo_pow = r_min.powf(dim);
+                let hi_pow = r_max.powf(dim);
+                if hi_pow.is_finite() && lo_pow.is_finite() {
+                    clamp_f64_to_f32((lo_pow + (hi_pow - lo_pow) * u).max(0.0).powf(1.0 / dim))
+                } else {
+                    self.rand_range_f64(r_min, r_max)
+                }
+            } else {
+                self.rand_range_f64(r_min, r_max)
+            };
             let theta = self.rand_range(0.0, std::f32::consts::TAU);
             // WE sphere `cone` (0..1, applied to spawn positions, not
             // velocity): `0` = whole sphere (the legacy uniform-sphere
@@ -2051,7 +2187,12 @@ impl ParticleSystemInstance {
             } else {
                 0.0
             };
-            let unit = if cone <= 0.0 {
+            let unit = if planar {
+                // Ortho/planar distribution: direction in the XY
+                // plane only (the cone cap below is a 3D shape; the
+                // `sign` forcing after still applies per axis).
+                [theta.cos() as f64, theta.sin() as f64, 0.0]
+            } else if cone <= 0.0 {
                 let phi = self.rand_range(-1.0, 1.0).acos();
                 [
                     phi.sin() as f64 * theta.cos() as f64,
@@ -2519,6 +2660,137 @@ impl ParticleSystemInstance {
                         p.initial_size = clamp_f64_to_f32(p.initial_size as f64 * factor);
                     }
                 }
+                CompiledInitializer::HsvColorRandom {
+                    hue_min,
+                    hue_max,
+                    hue_steps,
+                    saturation_min,
+                    saturation_max,
+                    value_min,
+                    value_max,
+                } => {
+                    let hue = if *hue_steps > 1 {
+                        let range = hue_max - hue_min;
+                        let turns = range.round();
+                        let whole = turns != 0.0 && (range - turns).abs() <= 1.0 / 360.0;
+                        let step = if whole {
+                            range / *hue_steps as f64
+                        } else {
+                            range / (*hue_steps as f64 - 1.0)
+                        };
+                        let idx = ((self.rand01() as f64 * *hue_steps as f64) as i32)
+                            .min(hue_steps.saturating_sub(1));
+                        hue_min + step * idx.max(0) as f64
+                    } else {
+                        self.rand_range_f64(*hue_min, *hue_max) as f64
+                    };
+                    let sat = self.rand_range_f64(*saturation_min, *saturation_max) as f64;
+                    let val = self.rand_range_f64(*value_min, *value_max) as f64;
+                    let rgb = hsv_to_rgb(hue, sat, val);
+                    p.color = mul_vec3(p.color, rgb);
+                    p.initial_color = mul_vec3(p.initial_color, rgb);
+                }
+                CompiledInitializer::ColorList {
+                    colors,
+                    hue_noise,
+                    saturation_noise,
+                    value_noise,
+                } => {
+                    if !colors.is_empty() {
+                        let idx = ((self.rand01() as f64 * colors.len() as f64) as usize)
+                            .min(colors.len() - 1);
+                        let entry = colors[idx];
+                        let hsv = rgb_to_hsv(entry);
+                        let noisy = |centre: f64, noise: f64, rng: &mut Self| -> f64 {
+                            let lo = (centre - noise).max(0.0);
+                            let hi = (centre + noise).min(1.0);
+                            if hi > lo {
+                                lo + (hi - lo) * rng.rand01() as f64
+                            } else {
+                                lo
+                            }
+                        };
+                        let h = noisy(hsv[0], *hue_noise, self);
+                        let s = noisy(hsv[1], *saturation_noise, self);
+                        let v = noisy(hsv[2], *value_noise, self);
+                        let rgb = hsv_to_rgb(h, s, v);
+                        p.color = mul_vec3(p.color, rgb);
+                        p.initial_color = mul_vec3(p.initial_color, rgb);
+                    }
+                }
+                CompiledInitializer::InheritControlPointVelocity {
+                    control_point,
+                    min,
+                    max,
+                } => {
+                    let cp_vel = self
+                        .control_point_velocities
+                        .get(*control_point)
+                        .copied()
+                        .unwrap_or(Vec3::ZERO);
+                    if cp_vel.x != 0.0 || cp_vel.y != 0.0 || cp_vel.z != 0.0 {
+                        let share = self.rand_range_f64(*min, *max) as f64;
+                        p.velocity = Vec3::new(
+                            clamp_f64_to_f32(p.velocity.x as f64 + cp_vel.x as f64 * share),
+                            clamp_f64_to_f32(p.velocity.y as f64 + cp_vel.y as f64 * share),
+                            clamp_f64_to_f32(p.velocity.z as f64 + cp_vel.z as f64 * share),
+                        );
+                    }
+                }
+                CompiledInitializer::PositionOffsetRandom {
+                    distance,
+                    scale,
+                    time_scale,
+                    octaves,
+                    directions,
+                    sign,
+                } => {
+                    let time = self.elapsed_time_f64 * time_scale;
+                    let pos = p.position;
+                    let mut shift = [
+                        fbm2(pos.x as f64 * scale, time, *octaves),
+                        fbm2(time, pos.y as f64 * scale, *octaves),
+                        fbm2(pos.z as f64 * scale, -time, *octaves),
+                    ];
+                    let dirs = [
+                        directions.x as f64,
+                        directions.y as f64,
+                        directions.z as f64,
+                    ];
+                    let signs = [sign.x, sign.y, sign.z];
+                    for axis in 0..3 {
+                        shift[axis] *= dirs[axis] * distance;
+                        if signs[axis] > 0.0 {
+                            shift[axis] = shift[axis].abs();
+                        } else if signs[axis] < 0.0 {
+                            shift[axis] = -shift[axis].abs();
+                        }
+                    }
+                    p.position = Vec3::new(
+                        clamp_f64_to_f32(pos.x as f64 + shift[0]),
+                        clamp_f64_to_f32(pos.y as f64 + shift[1]),
+                        clamp_f64_to_f32(pos.z as f64 + shift[2]),
+                    );
+                    p.initial_position = p.position;
+                }
+                CompiledInitializer::RemapInitialValue { config } => {
+                    let cps = self.control_points;
+                    remap_apply(
+                        config,
+                        &mut p,
+                        0.0,
+                        self.elapsed_time_f64,
+                        &cps,
+                        Vec3::ZERO,
+                        true,
+                    );
+                }
+                CompiledInitializer::InheritInitialValueFromEvent { quantity, mode } => {
+                    if let Some(parent) = &self.event_parent {
+                        let parent = (**parent).clone();
+                        apply_inherit(&mut p, &parent, *quantity, *mode, true);
+                    }
+                }
                 CompiledInitializer::Other => {}
             }
         }
@@ -2722,6 +2994,979 @@ impl ParticleSystemInstance {
     }
 }
 
+/// Quantity a `remapvalue`/`remapinitialvalue` record reads or writes
+/// (the loader's quantity table, in order).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RemapQuantity {
+    LifetimeFraction,
+    MaxLifetime,
+    Size,
+    Opacity,
+    Speed,
+    Rotation,
+    AngularSpeed,
+    DistanceToControlPoint,
+    PositionBetweenTwoControlPoints,
+    Runtime,
+    TimeOfDay,
+    ParticleSystemTime,
+    LayerTime,
+    Color,
+    Position,
+    Velocity,
+    ControlPoint,
+    DeltaToControlPoint,
+    DirectionToControlPoint,
+    LayerOrigin,
+    Unknown,
+}
+
+fn remap_quantity(name: &str) -> RemapQuantity {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "lifetimefraction" => RemapQuantity::LifetimeFraction,
+        "maxlifetime" => RemapQuantity::MaxLifetime,
+        "size" => RemapQuantity::Size,
+        "opacity" => RemapQuantity::Opacity,
+        "speed" => RemapQuantity::Speed,
+        "rotation" => RemapQuantity::Rotation,
+        "angularspeed" => RemapQuantity::AngularSpeed,
+        "distancetocontrolpoint" => RemapQuantity::DistanceToControlPoint,
+        "positionbetweentwocontrolpoints" => RemapQuantity::PositionBetweenTwoControlPoints,
+        "runtime" => RemapQuantity::Runtime,
+        "timeofday" => RemapQuantity::TimeOfDay,
+        "particlesystemtime" => RemapQuantity::ParticleSystemTime,
+        "layertime" => RemapQuantity::LayerTime,
+        "color" => RemapQuantity::Color,
+        "position" => RemapQuantity::Position,
+        "velocity" => RemapQuantity::Velocity,
+        "controlpoint" => RemapQuantity::ControlPoint,
+        "deltatocontrolpoint" => RemapQuantity::DeltaToControlPoint,
+        "directiontocontrolpoint" => RemapQuantity::DirectionToControlPoint,
+        "layerorigin" => RemapQuantity::LayerOrigin,
+        _ => RemapQuantity::Unknown,
+    }
+}
+
+/// Parsed `remapvalue` (operator) / `remapinitialvalue` (initializer)
+/// record shared by both paths. `operation`: 0 remap/assign,
+/// 1 multiply, 2 add, 3 subtract (other writes nothing). Components:
+/// 0 all, 1 x, 2 y, 3 z, 4 sum, 5 average, 6 max, 7 min (9 = other).
+/// Transform: 0 none, 1 sine, 2 square, 3 saw, 4 triangle,
+/// 5 simplex noise, 6 fbm noise. Flags: bit 0 (1) clamps the
+/// normalised input, bit 1 (2) limits the output to 0..1.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct RemapConfig {
+    operation: u8,
+    input: RemapQuantity,
+    output: RemapQuantity,
+    input_component: u8,
+    output_component: u8,
+    transform: u8,
+    flags: u32,
+    input_min: Vec3,
+    input_max: Vec3,
+    output_min: Vec3,
+    output_max: Vec3,
+    input_point0: usize,
+    input_point1: usize,
+    output_point0: usize,
+    output_point1: usize,
+    input_scale: f64,
+    octaves: u32,
+}
+
+fn remap_range(record: &Value, key: &str, fallback: f32) -> Vec3 {
+    // A range key: a number fills all lanes, a string or array gives
+    // up to three lane values (missing lanes 0).
+    match record.get(key).map(crate::scene_assets::scalar_unwrapped) {
+        Some(Value::Number(n) | Value::BigNumber(n, _)) => Vec3::splat(clamp_f64_to_f32(*n)),
+        Some(Value::String(s)) => {
+            let mut lanes = [0.0f64; 3];
+            for (slot, tok) in lanes.iter_mut().zip(s.split_whitespace()) {
+                if let Ok(v) = tok.parse::<f64>() {
+                    *slot = v;
+                }
+            }
+            Vec3::new(
+                clamp_f64_to_f32(lanes[0]),
+                clamp_f64_to_f32(lanes[1]),
+                clamp_f64_to_f32(lanes[2]),
+            )
+        }
+        Some(Value::Array(items)) => {
+            let mut lanes = [0.0f64; 3];
+            for (slot, item) in lanes.iter_mut().zip(items.iter()) {
+                if let Some(v) = crate::scene_assets::scalar_unwrapped(item).as_f64() {
+                    *slot = v;
+                }
+            }
+            Vec3::new(
+                clamp_f64_to_f32(lanes[0]),
+                clamp_f64_to_f32(lanes[1]),
+                clamp_f64_to_f32(lanes[2]),
+            )
+        }
+        _ => Vec3::splat(fallback),
+    }
+}
+
+fn remap_config_from_json(record: &Value) -> RemapConfig {
+    let text = |key: &str, fallback: &str| -> String {
+        record
+            .get(key)
+            .map(crate::scene_assets::scalar_unwrapped)
+            .and_then(Value::as_str)
+            .unwrap_or(fallback)
+            .trim()
+            .to_ascii_lowercase()
+    };
+    let number = |key: &str, fallback: f64| -> f64 {
+        record
+            .get(key)
+            .map(crate::scene_assets::scalar_unwrapped)
+            .and_then(Value::as_f64)
+            .filter(|n| n.is_finite())
+            .unwrap_or(fallback)
+    };
+    let component = |key: &str| -> u8 {
+        match text(key, "all").as_str() {
+            "all" => 0,
+            "x" => 1,
+            "y" => 2,
+            "z" => 3,
+            "sum" => 4,
+            "average" => 5,
+            "max" => 6,
+            "min" => 7,
+            _ => 9,
+        }
+    };
+    let point = |keys: &[&str], fallback: f64| -> usize {
+        for key in keys {
+            if let Some(v) = record
+                .get(key)
+                .map(crate::scene_assets::scalar_unwrapped)
+                .and_then(Value::as_f64)
+                .filter(|n| n.is_finite())
+            {
+                return v.clamp(0.0, 7.0) as usize;
+            }
+        }
+        fallback.clamp(0.0, 7.0) as usize
+    };
+    let operation = match text("operation", "multiply").as_str() {
+        "remap" | "assign" => 0,
+        "multiply" => 1,
+        "add" => 2,
+        "subtract" => 3,
+        _ => 4,
+    };
+    let transform = match text("transformfunction", "none").as_str() {
+        "none" => 0,
+        "sine" => 1,
+        "square" => 2,
+        "saw" => 3,
+        "triangle" => 4,
+        "simplexnoise" | "simplex" => 5,
+        "fbmnoise" | "organicfbmnoise" | "organicfbm" => 6,
+        _ => 8,
+    };
+    // Flags: the loader's bitmask when authored; otherwise the
+    // boolean spellings (clamp-input defaults on, limit-output off).
+    let flags = match record
+        .get("flags")
+        .map(crate::scene_assets::scalar_unwrapped)
+        .and_then(Value::as_f64)
+        .filter(|n| n.is_finite())
+    {
+        Some(v) => v.max(0.0) as u32,
+        None => {
+            let clamp_input = record
+                .get("clampinputvalue")
+                .map(crate::scene_assets::scalar_unwrapped)
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let limit_output = ["limitoutputto01", "limitoutputvalue", "limitoutput"]
+                .iter()
+                .any(|k| {
+                    record
+                        .get(*k)
+                        .map(crate::scene_assets::scalar_unwrapped)
+                        .and_then(Value::as_bool)
+                        == Some(true)
+                });
+            (clamp_input as u32) | ((limit_output as u32) << 1)
+        }
+    };
+    RemapConfig {
+        operation,
+        input: remap_quantity(&text("input", "lifetimefraction")),
+        output: remap_quantity(&text("output", "size")),
+        input_component: component("inputcomponent"),
+        output_component: component("outputcomponent"),
+        transform,
+        flags,
+        input_min: remap_range(record, "inputrangemin", 0.0),
+        input_max: remap_range(record, "inputrangemax", 1.0),
+        output_min: remap_range(record, "outputrangemin", 0.0),
+        output_max: remap_range(record, "outputrangemax", 1.0),
+        input_point0: point(&["inputcontrolpoint0", "inputcontrolpoint"], 0.0),
+        input_point1: point(&["inputcontrolpoint1"], 1.0),
+        output_point0: point(&["outputcontrolpoint0", "outputcontrolpoint"], 0.0),
+        output_point1: point(&["outputcontrolpoint1"], 1.0),
+        input_scale: number("transforminputscale", 1.0),
+        octaves: number("transformoctaves", 3.0).max(0.0) as u32,
+    }
+}
+
+fn remap_point_at(cps: &[Vec3], index: usize, center_offset: Vec3) -> Vec3 {
+    let cp = cps.get(index).copied().unwrap_or(Vec3::ZERO);
+    Vec3::new(
+        clamp_f64_to_f32(cp.x as f64 + center_offset.x as f64),
+        clamp_f64_to_f32(cp.y as f64 + center_offset.y as f64),
+        clamp_f64_to_f32(cp.z as f64 + center_offset.z as f64),
+    )
+}
+
+/// 1D value-noise in 0..1 at `x` under `seed` (fbm sums octaves):
+/// deterministic stand-in for the simplex/FBM transforms.
+fn remap_noise1(x: f64, seed: f32, lane: usize, octaves: u32, fbm: bool) -> f64 {
+    if !x.is_finite() {
+        return 0.5;
+    }
+    let hash = |i: f64, salt: f64| -> f64 {
+        let s = (i * 127.1 + salt * 311.7 + seed as f64 * 74.7 + lane as f64 * 19.19).sin()
+            * 43758.5453;
+        s - s.floor()
+    };
+    let noise_at = |xx: f64, salt: f64| -> f64 {
+        let xi = xx.floor();
+        let xf = xx - xi;
+        let u = xf * xf * (3.0 - 2.0 * xf);
+        hash(xi, salt) * (1.0 - u) + hash(xi + 1.0, salt) * u
+    };
+    if !fbm {
+        return noise_at(x, 0.0);
+    }
+    let mut sum = 0.0f64;
+    let mut amp = 1.0f64;
+    let mut norm = 0.0f64;
+    let mut freq = 1.0f64;
+    for i in 0..octaves.clamp(1, 8) {
+        sum += amp * noise_at(x * freq, i as f64 * 13.7);
+        norm += amp;
+        amp *= 0.5;
+        freq *= 2.0;
+    }
+    if norm > 0.0 {
+        (sum / norm).clamp(0.0, 1.0)
+    } else {
+        0.5
+    }
+}
+
+fn remap_transform_value(config: &RemapConfig, n: f64, lane: usize, p: &SingleParticle) -> f64 {
+    let s = config.input_scale;
+    match config.transform {
+        1 => 0.5 + 0.5 * (std::f64::consts::PI * s * n - std::f64::consts::PI / 2.0).sin(),
+        2 => {
+            let x = s * n;
+            x.round_ties_even() - x.trunc().round_ties_even() + if x < 0.0 { 1.0 } else { 0.0 }
+        }
+        3 => {
+            let x = s * n;
+            x - x.trunc() + if n < 0.0 { 1.0 } else { 0.0 }
+        }
+        4 => {
+            let a = (s * n).abs();
+            1.0 - ((a - a.trunc()) * 2.0 - 1.0).abs()
+        }
+        5 | 6 => {
+            0.5 + 0.5
+                * (2.0
+                    * remap_noise1(
+                        s * n,
+                        p.noise_seed,
+                        lane,
+                        config.octaves,
+                        config.transform == 6,
+                    )
+                    - 1.0)
+        }
+        _ => n,
+    }
+}
+
+/// Applies one remap record to `p`: read the input quantity, normalise
+/// by the input range (clamped when flags bit 0), transform, scale
+/// into the output range (limited to 0..1 when flags bit 1), and
+/// combine into the output quantity. `birth` (the initializer) also
+/// writes the initial-value fields a restart re-reads. Control-point
+/// centres are `cps` shifted by `center_offset` (the worldspace
+/// anchor, ZERO in the spawn frame).
+#[allow(clippy::too_many_arguments)]
+fn remap_apply(
+    config: &RemapConfig,
+    p: &mut SingleParticle,
+    life_frac: f32,
+    time: f64,
+    cps: &[Vec3],
+    center_offset: Vec3,
+    birth: bool,
+) {
+    if config.input == RemapQuantity::Unknown || config.output == RemapQuantity::Unknown {
+        return;
+    }
+    let pos64 = [
+        p.position.x as f64,
+        p.position.y as f64,
+        p.position.z as f64,
+    ];
+    let input_vec: [f64; 3] = match config.input {
+        RemapQuantity::LifetimeFraction => [life_frac as f64; 3],
+        RemapQuantity::MaxLifetime => [p.lifetime as f64; 3],
+        RemapQuantity::Size => [p.size as f64; 3],
+        RemapQuantity::Opacity => [p.alpha as f64; 3],
+        RemapQuantity::Speed => {
+            let v = velocity_len64(p.velocity);
+            [v; 3]
+        }
+        RemapQuantity::Rotation => [p.rotation.z as f64; 3],
+        RemapQuantity::AngularSpeed => [p.angular_velocity.z as f64; 3],
+        RemapQuantity::DistanceToControlPoint => {
+            let c = remap_point_at(cps, config.input_point0, center_offset);
+            let d = dist3(pos64, [c.x as f64, c.y as f64, c.z as f64]);
+            [d; 3]
+        }
+        RemapQuantity::PositionBetweenTwoControlPoints => {
+            let a = remap_point_at(cps, config.input_point0, center_offset);
+            let b = remap_point_at(cps, config.input_point1, center_offset);
+            [segment_fraction(pos64, vec3_to_arr(a), vec3_to_arr(b)); 3]
+        }
+        RemapQuantity::Runtime | RemapQuantity::ParticleSystemTime | RemapQuantity::LayerTime => {
+            [clamp_f64_to_f32(time) as f64; 3]
+        }
+        RemapQuantity::TimeOfDay => [0.0; 3],
+        RemapQuantity::Color => vec3_to_arr(p.color),
+        RemapQuantity::Position => pos64,
+        RemapQuantity::Velocity => vec3_to_arr(p.velocity),
+        RemapQuantity::ControlPoint => {
+            vec3_to_arr(remap_point_at(cps, config.input_point0, center_offset))
+        }
+        RemapQuantity::DeltaToControlPoint => {
+            let c = remap_point_at(cps, config.input_point0, center_offset);
+            [
+                c.x as f64 - pos64[0],
+                c.y as f64 - pos64[1],
+                c.z as f64 - pos64[2],
+            ]
+        }
+        RemapQuantity::DirectionToControlPoint => {
+            let c = remap_point_at(cps, config.input_point0, center_offset);
+            let d = [
+                c.x as f64 - pos64[0],
+                c.y as f64 - pos64[1],
+                c.z as f64 - pos64[2],
+            ];
+            normalize_arr(d)
+        }
+        RemapQuantity::LayerOrigin => [0.0; 3],
+        RemapQuantity::Unknown => [0.0; 3],
+    };
+    let is_vector_input = matches!(
+        config.input,
+        RemapQuantity::Color
+            | RemapQuantity::Position
+            | RemapQuantity::Velocity
+            | RemapQuantity::ControlPoint
+            | RemapQuantity::DeltaToControlPoint
+            | RemapQuantity::DirectionToControlPoint
+            | RemapQuantity::LayerOrigin
+    );
+    let reduced: [f64; 3] = if is_vector_input {
+        match config.input_component {
+            1 => [input_vec[0]; 3],
+            2 => [input_vec[1]; 3],
+            3 => [input_vec[2]; 3],
+            4 => {
+                let s = input_vec[0] + input_vec[1] + input_vec[2];
+                [s; 3]
+            }
+            5 => {
+                let s = (input_vec[0] + input_vec[1] + input_vec[2]) / 3.0;
+                [s; 3]
+            }
+            6 => [input_vec[0].max(input_vec[1]).max(input_vec[2]); 3],
+            7 => [input_vec[0].min(input_vec[1]).min(input_vec[2]); 3],
+            _ => input_vec,
+        }
+    } else {
+        input_vec
+    };
+    let in_min = vec3_to_arr(config.input_min);
+    let in_range = [
+        in_range_lane(config.input_max.x, config.input_min.x),
+        in_range_lane(config.input_max.y, config.input_min.y),
+        in_range_lane(config.input_max.z, config.input_min.z),
+    ];
+    let out_min = vec3_to_arr(config.output_min);
+    let out_range = [
+        config.output_max.x as f64 - config.output_min.x as f64,
+        config.output_max.y as f64 - config.output_min.y as f64,
+        config.output_max.z as f64 - config.output_min.z as f64,
+    ];
+    let mut value = [0.0f64; 3];
+    for lane in 0..3 {
+        let mut n = (reduced[lane] - in_min[lane]) / in_range[lane];
+        if config.flags & 1 != 0 {
+            n = n.clamp(0.0, 1.0);
+        }
+        let mut v = out_min[lane] + remap_transform_value(config, n, lane, p) * out_range[lane];
+        if config.flags & 2 != 0 {
+            v = v.clamp(0.0, 1.0);
+        }
+        value[lane] = v;
+    }
+    if config.operation > 3 {
+        return;
+    }
+    let combine = |current: f64, v: f64| -> f64 {
+        match config.operation {
+            0 => v,
+            1 => current * v,
+            2 => current + v,
+            _ => current - v,
+        }
+    };
+    let combine3 = |current: [f64; 3]| -> [f64; 3] {
+        [
+            combine(current[0], value[0]),
+            combine(current[1], value[1]),
+            combine(current[2], value[2]),
+        ]
+    };
+    let lanes = |current: [f64; 3], combined: [f64; 3]| -> [f64; 3] {
+        match config.output_component {
+            1 => [combined[0], current[1], current[2]],
+            2 => [current[0], combined[1], current[2]],
+            3 => [current[0], current[1], combined[2]],
+            _ => combined,
+        }
+    };
+    let x = value[0];
+    match config.output {
+        RemapQuantity::MaxLifetime => {
+            p.lifetime = clamp_f64_to_f32(combine(p.lifetime as f64, x).max(0.001));
+        }
+        RemapQuantity::Size => {
+            p.size = clamp_f64_to_f32(combine(p.size as f64, x));
+            if birth {
+                p.initial_size = p.size;
+            }
+        }
+        RemapQuantity::Opacity => {
+            p.alpha = clamp_f64_to_f32(combine(p.alpha as f64, x));
+            if birth {
+                p.initial_alpha = p.alpha;
+            }
+        }
+        RemapQuantity::Speed => {
+            let speed = velocity_len64(p.velocity);
+            let now = combine(speed, x);
+            p.velocity = if speed > 0.0 {
+                scale_vec3(p.velocity, now / speed)
+            } else {
+                scale_vec3(p.velocity, now)
+            };
+        }
+        RemapQuantity::Rotation => {
+            p.rotation.z = clamp_f64_to_f32(combine(p.rotation.z as f64, x));
+        }
+        RemapQuantity::AngularSpeed => {
+            p.angular_velocity.z = clamp_f64_to_f32(combine(p.angular_velocity.z as f64, x));
+        }
+        RemapQuantity::DistanceToControlPoint => {
+            let centre = remap_point_at(cps, config.output_point0, center_offset);
+            let rel = [
+                pos64[0] - centre.x as f64,
+                pos64[1] - centre.y as f64,
+                pos64[2] - centre.z as f64,
+            ];
+            let len = arr_len(rel);
+            let dir = if len > 0.0 && len.is_finite() {
+                [rel[0] / len, rel[1] / len, rel[2] / len]
+            } else {
+                [0.0; 3]
+            };
+            let target = combine(len, x);
+            p.position = arr_to_vec3([
+                centre.x as f64 + dir[0] * target,
+                centre.y as f64 + dir[1] * target,
+                centre.z as f64 + dir[2] * target,
+            ]);
+            if birth {
+                p.initial_position = p.position;
+            }
+        }
+        RemapQuantity::PositionBetweenTwoControlPoints => {
+            let a = remap_point_at(cps, config.output_point0, center_offset);
+            let b = remap_point_at(cps, config.output_point1, center_offset);
+            let a64 = vec3_to_arr(a);
+            let ab = [
+                b.x as f64 - a64[0],
+                b.y as f64 - a64[1],
+                b.z as f64 - a64[2],
+            ];
+            let len = arr_len(ab);
+            let dir = normalize_arr(ab);
+            let rel = [pos64[0] - a64[0], pos64[1] - a64[1], pos64[2] - a64[2]];
+            let along = rel[0] * dir[0] + rel[1] * dir[1] + rel[2] * dir[2];
+            let perp = [
+                rel[0] - dir[0] * along,
+                rel[1] - dir[1] * along,
+                rel[2] - dir[2] * along,
+            ];
+            let t = if len > 0.0 && len.is_finite() {
+                along / len
+            } else {
+                0.0
+            };
+            let new_along = combine(t, x) * len;
+            p.position = arr_to_vec3([
+                a64[0] + perp[0] + dir[0] * new_along,
+                a64[1] + perp[1] + dir[1] * new_along,
+                a64[2] + perp[2] + dir[2] * new_along,
+            ]);
+            if birth {
+                p.initial_position = p.position;
+            }
+        }
+        RemapQuantity::Color => {
+            let combined = lanes(vec3_to_arr(p.color), combine3(vec3_to_arr(p.color)));
+            p.color = arr_to_vec3(combined);
+            if birth {
+                p.initial_color = p.color;
+            }
+        }
+        RemapQuantity::Position => {
+            let combined = lanes(pos64, combine3(pos64));
+            p.position = arr_to_vec3(combined);
+            if birth {
+                p.initial_position = p.position;
+            }
+        }
+        RemapQuantity::Velocity => {
+            let combined = lanes(vec3_to_arr(p.velocity), combine3(vec3_to_arr(p.velocity)));
+            p.velocity = arr_to_vec3(combined);
+        }
+        RemapQuantity::DeltaToControlPoint => {
+            let centre = remap_point_at(cps, config.output_point0, center_offset);
+            let delta = [
+                centre.x as f64 - pos64[0],
+                centre.y as f64 - pos64[1],
+                centre.z as f64 - pos64[2],
+            ];
+            let now = lanes(delta, combine3(delta));
+            p.position = arr_to_vec3([
+                centre.x as f64 - now[0],
+                centre.y as f64 - now[1],
+                centre.z as f64 - now[2],
+            ]);
+            if birth {
+                p.initial_position = p.position;
+            }
+        }
+        RemapQuantity::DirectionToControlPoint => {
+            let centre = remap_point_at(cps, config.output_point0, center_offset);
+            let delta = [
+                centre.x as f64 - pos64[0],
+                centre.y as f64 - pos64[1],
+                centre.z as f64 - pos64[2],
+            ];
+            let dist = arr_len(delta);
+            let dir = normalize_arr(delta);
+            let now = lanes(dir, combine3(dir));
+            let len = arr_len(now);
+            let scaled = if len > 0.0 && len.is_finite() {
+                [
+                    now[0] * (dist / len),
+                    now[1] * (dist / len),
+                    now[2] * (dist / len),
+                ]
+            } else {
+                [0.0; 3]
+            };
+            p.position = arr_to_vec3([
+                centre.x as f64 - scaled[0],
+                centre.y as f64 - scaled[1],
+                centre.z as f64 - scaled[2],
+            ]);
+            if birth {
+                p.initial_position = p.position;
+            }
+        }
+        // ControlPoint outputs need a writable destination the apply
+        // signature cannot provide; the time/lifetime-fraction and
+        // layer-origin quantities have no destination at all.
+        RemapQuantity::ControlPoint
+        | RemapQuantity::LifetimeFraction
+        | RemapQuantity::Runtime
+        | RemapQuantity::TimeOfDay
+        | RemapQuantity::ParticleSystemTime
+        | RemapQuantity::LayerTime
+        | RemapQuantity::LayerOrigin
+        | RemapQuantity::Unknown => {}
+    }
+}
+
+fn in_range_lane(max: f32, min: f32) -> f64 {
+    let r = max as f64 - min as f64;
+    if r == 0.0 {
+        1.1920929e-7
+    } else {
+        r
+    }
+}
+
+fn vec3_to_arr(v: Vec3) -> [f64; 3] {
+    [v.x as f64, v.y as f64, v.z as f64]
+}
+
+fn arr_to_vec3(a: [f64; 3]) -> Vec3 {
+    Vec3::new(
+        clamp_f64_to_f32(a[0]),
+        clamp_f64_to_f32(a[1]),
+        clamp_f64_to_f32(a[2]),
+    )
+}
+
+fn arr_len(a: [f64; 3]) -> f64 {
+    (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt()
+}
+
+fn normalize_arr(a: [f64; 3]) -> [f64; 3] {
+    let len = arr_len(a);
+    if len > 0.0 && len.is_finite() {
+        [a[0] / len, a[1] / len, a[2] / len]
+    } else {
+        [0.0; 3]
+    }
+}
+
+fn dist3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    arr_len([a[0] - b[0], a[1] - b[1], a[2] - b[2]])
+}
+
+fn velocity_len64(v: Vec3) -> f64 {
+    arr_len(vec3_to_arr(v))
+}
+
+fn scale_vec3(v: Vec3, k: f64) -> Vec3 {
+    Vec3::new(
+        clamp_f64_to_f32(v.x as f64 * k),
+        clamp_f64_to_f32(v.y as f64 * k),
+        clamp_f64_to_f32(v.z as f64 * k),
+    )
+}
+
+fn segment_fraction(pos: [f64; 3], a: [f64; 3], b: [f64; 3]) -> f64 {
+    let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+    let len2 = ab[0] * ab[0] + ab[1] * ab[1] + ab[2] * ab[2];
+    if len2 > 0.0 && len2.is_finite() {
+        ((pos[0] - a[0]) * ab[0] + (pos[1] - a[1]) * ab[1] + (pos[2] - a[2]) * ab[2]) / len2
+    } else {
+        0.0
+    }
+}
+
+/// What an `inherit…fromevent` selector copies from the parent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InheritQuantity {
+    Color,
+    Opacity,
+    ColorOpacity,
+    Velocity,
+    Size,
+    Rotation,
+    AngularVelocity,
+}
+
+/// How the copied quantity combines: set, multiply (colour/opacity/
+/// size), or add (velocity/rotation/angular velocity).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InheritMode {
+    Set,
+    Multiply,
+    Add,
+}
+
+fn parse_inherit_selector(name: &str) -> Option<(InheritQuantity, InheritMode)> {
+    use InheritMode::*;
+    use InheritQuantity::*;
+    Some(match name.trim().to_ascii_lowercase().as_str() {
+        "setcolor" => (Color, Set),
+        "multiplycolor" => (Color, Multiply),
+        "setopacity" => (Opacity, Set),
+        "multiplyopacity" => (Opacity, Multiply),
+        "setcoloropacity" => (ColorOpacity, Set),
+        "multiplycoloropacity" => (ColorOpacity, Multiply),
+        "setvelocity" => (Velocity, Set),
+        "addvelocity" => (Velocity, Add),
+        "setsize" => (Size, Set),
+        "multiplyscale" => (Size, Multiply),
+        "setrotation" => (Rotation, Set),
+        "addrotation" => (Rotation, Add),
+        "setangularvelocity" => (AngularVelocity, Set),
+        "addangularvelocity" => (AngularVelocity, Add),
+        _ => return None,
+    })
+}
+
+fn mul_vec3(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3::new(
+        clamp_f64_to_f32(a.x as f64 * b.x as f64),
+        clamp_f64_to_f32(a.y as f64 * b.y as f64),
+        clamp_f64_to_f32(a.z as f64 * b.z as f64),
+    )
+}
+
+fn add_vec3(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3::new(
+        clamp_f64_to_f32(a.x as f64 + b.x as f64),
+        clamp_f64_to_f32(a.y as f64 + b.y as f64),
+        clamp_f64_to_f32(a.z as f64 + b.z as f64),
+    )
+}
+
+/// Takes `quantity` of `parent` into `child`. At birth the initial
+/// values change too; the operator form only writes running values.
+fn apply_inherit(
+    child: &mut SingleParticle,
+    parent: &SingleParticle,
+    quantity: InheritQuantity,
+    mode: InheritMode,
+    birth: bool,
+) {
+    let assign = mode == InheritMode::Set;
+    match quantity {
+        InheritQuantity::Color => {
+            if birth {
+                if assign {
+                    child.color = parent.color;
+                    child.initial_color = parent.color;
+                } else {
+                    child.color = mul_vec3(child.color, parent.color);
+                    child.initial_color = mul_vec3(child.initial_color, parent.color);
+                }
+            } else if assign {
+                child.color = parent.color;
+            } else {
+                child.color = mul_vec3(child.color, parent.color);
+            }
+        }
+        InheritQuantity::Opacity => {
+            if birth {
+                if assign {
+                    child.alpha = parent.alpha;
+                    child.initial_alpha = parent.alpha;
+                } else {
+                    child.alpha = clamp_f64_to_f32(child.alpha as f64 * parent.alpha as f64);
+                    child.initial_alpha =
+                        clamp_f64_to_f32(child.initial_alpha as f64 * parent.alpha as f64);
+                }
+            } else if assign {
+                child.alpha = parent.alpha;
+            } else {
+                child.alpha = clamp_f64_to_f32(child.alpha as f64 * parent.alpha as f64);
+            }
+        }
+        InheritQuantity::ColorOpacity => {
+            apply_inherit(child, parent, InheritQuantity::Color, mode, birth);
+            apply_inherit(child, parent, InheritQuantity::Opacity, mode, birth);
+        }
+        InheritQuantity::Velocity => {
+            if assign {
+                child.velocity = parent.velocity;
+            } else {
+                child.velocity = add_vec3(child.velocity, parent.velocity);
+            }
+        }
+        InheritQuantity::Size => {
+            if birth {
+                if assign {
+                    child.size = parent.size;
+                    child.initial_size = parent.size;
+                } else {
+                    child.size = clamp_f64_to_f32(child.size as f64 * parent.size as f64);
+                    child.initial_size =
+                        clamp_f64_to_f32(child.initial_size as f64 * parent.size as f64);
+                }
+            } else if assign {
+                child.size = parent.size;
+            } else {
+                child.size = clamp_f64_to_f32(child.size as f64 * parent.size as f64);
+            }
+        }
+        InheritQuantity::Rotation => {
+            if assign {
+                child.rotation = parent.rotation;
+            } else {
+                child.rotation = add_vec3(child.rotation, parent.rotation);
+            }
+        }
+        InheritQuantity::AngularVelocity => {
+            if assign {
+                child.angular_velocity = parent.angular_velocity;
+            } else {
+                child.angular_velocity = add_vec3(child.angular_velocity, parent.angular_velocity);
+            }
+        }
+    }
+}
+
+/// `colorlist` entries: numbers from a string (`"r g b r g b …"`) or
+/// an array of numbers/strings, read three to an entry (at most ten
+/// entries; collection stops at 30 numbers). Nothing usable is one
+/// white entry. Values are 0..1, unscaled.
+fn parse_color_list(val: Option<&Value>) -> Vec<Vec3> {
+    const MAX_NUMBERS: usize = 30;
+    let mut numbers: Vec<f64> = Vec::new();
+    let take_text = |text: &str, numbers: &mut Vec<f64>| {
+        for tok in text.split_whitespace() {
+            if numbers.len() >= MAX_NUMBERS {
+                break;
+            }
+            if let Ok(v) = tok.parse::<f64>() {
+                if v.is_finite() {
+                    numbers.push(v);
+                }
+            }
+        }
+    };
+    match val.map(crate::scene_assets::scalar_unwrapped) {
+        Some(Value::String(s)) => take_text(s, &mut numbers),
+        Some(Value::Array(items)) => {
+            for item in items {
+                if numbers.len() >= MAX_NUMBERS {
+                    break;
+                }
+                match crate::scene_assets::scalar_unwrapped(item) {
+                    Value::String(s) => take_text(s, &mut numbers),
+                    Value::Number(n) | Value::BigNumber(n, _) => {
+                        if n.is_finite() {
+                            numbers.push(*n);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    let mut entries: Vec<Vec3> = Vec::new();
+    let mut i = 0usize;
+    while i + 2 < numbers.len() && entries.len() < 10 {
+        entries.push(Vec3::new(
+            clamp_f64_to_f32(numbers[i]),
+            clamp_f64_to_f32(numbers[i + 1]),
+            clamp_f64_to_f32(numbers[i + 2]),
+        ));
+        i += 3;
+    }
+    if entries.is_empty() {
+        entries.push(Vec3::ONE);
+    }
+    entries
+}
+
+/// Standard HSV (hue in turns) to RGB conversion, lanes clamped.
+fn hsv_to_rgb(h: f64, s: f64, v: f64) -> Vec3 {
+    let h = h - h.floor();
+    let s = s.clamp(0.0, 1.0);
+    let v = v.clamp(0.0, 1.0);
+    let c = v * s;
+    let x = c * (1.0 - ((h * 6.0) % 2.0 - 1.0).abs());
+    let m = v - c;
+    let (r, g, b) = if h < 1.0 / 6.0 {
+        (c, x, 0.0)
+    } else if h < 2.0 / 6.0 {
+        (x, c, 0.0)
+    } else if h < 3.0 / 6.0 {
+        (0.0, c, x)
+    } else if h < 4.0 / 6.0 {
+        (0.0, x, c)
+    } else if h < 5.0 / 6.0 {
+        (x, 0.0, c)
+    } else {
+        (c, 0.0, x)
+    };
+    Vec3::new(
+        clamp_f64_to_f32(r + m),
+        clamp_f64_to_f32(g + m),
+        clamp_f64_to_f32(b + m),
+    )
+}
+
+/// RGB to HSV (hue in turns), lanes in 0..1.
+fn rgb_to_hsv(color: Vec3) -> [f64; 3] {
+    let (r, g, b) = (color.x as f64, color.y as f64, color.z as f64);
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let delta = max - min;
+    let hue = if delta == 0.0 {
+        0.0
+    } else if max == r {
+        (((g - b) / delta) % 6.0) / 6.0
+    } else if max == g {
+        ((b - r) / delta + 2.0) / 6.0
+    } else {
+        ((r - g) / delta + 4.0) / 6.0
+    };
+    let hue = if hue < 0.0 { hue + 1.0 } else { hue };
+    let sat = if max == 0.0 { 0.0 } else { delta / max };
+    [hue, sat.clamp(0.0, 1.0), max.clamp(0.0, 1.0)]
+}
+
+/// 2D value-noise fbm in -1..1 (smooth-step lattice interpolation of
+/// a sin-hash), for `positionoffsetrandom`.
+fn fbm2(x: f64, y: f64, octaves: u32) -> f64 {
+    if !x.is_finite() || !y.is_finite() {
+        return 0.0;
+    }
+    let hash = |i: f64, j: f64| -> f64 {
+        let s = (i * 127.1 + j * 311.7).sin() * 43758.5453;
+        (s - s.floor()) * 2.0 - 1.0
+    };
+    let noise_at = |xx: f64, yy: f64| -> f64 {
+        let xi = xx.floor();
+        let yi = yy.floor();
+        let xf = xx - xi;
+        let yf = yy - yi;
+        let u = xf * xf * (3.0 - 2.0 * xf);
+        let v = yf * yf * (3.0 - 2.0 * yf);
+        let a = hash(xi, yi);
+        let b = hash(xi + 1.0, yi);
+        let c = hash(xi, yi + 1.0);
+        let d = hash(xi + 1.0, yi + 1.0);
+        a + (b - a) * u + (c - a) * v + (a - b - c + d) * u * v
+    };
+    let mut sum = 0.0f64;
+    let mut amp = 1.0f64;
+    let mut norm = 0.0f64;
+    let mut freq = 1.0f64;
+    for _ in 0..octaves.clamp(1, 16) {
+        sum += amp * noise_at(x * freq, y * freq);
+        norm += amp;
+        amp *= 0.5;
+        freq *= 2.0;
+    }
+    if norm > 0.0 {
+        (sum / norm).clamp(-1.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
 /// A particle initializer parsed once from its JSON object (defaults
 /// match the per-spawn reads it replaces, `/255` color scaling included).
 #[derive(Debug, Clone, PartialEq)]
@@ -2805,25 +4050,78 @@ pub(crate) enum CompiledInitializer {
         arc_direction: Vec3,
         size_reduction_amount: f32,
     },
+    /// `hsvcolorrandom`: hue drawn from discrete steps across the
+    /// hue range, saturation/brightness uniform in their ranges;
+    /// the resulting RGB multiplies the particle colour.
+    HsvColorRandom {
+        hue_min: f64,
+        hue_max: f64,
+        hue_steps: i32,
+        saturation_min: f64,
+        saturation_max: f64,
+        value_min: f64,
+        value_max: f64,
+    },
+    /// `colorlist`: one entry of the authored colour list, chosen
+    /// at random, with per-channel HSV noise; multiplies the colour.
+    ColorList {
+        colors: Vec<Vec3>,
+        hue_noise: f64,
+        saturation_noise: f64,
+        value_noise: f64,
+    },
+    /// `inheritcontrolpointvelocity`: the newborn particle gains a
+    /// random share (`min..max`) of the control point's velocity.
+    InheritControlPointVelocity {
+        control_point: usize,
+        min: f64,
+        max: f64,
+    },
+    /// `positionoffsetrandom`: an fbm noise offset from the spawn
+    /// position, per-axis gated by `directions` and forced by `sign`.
+    PositionOffsetRandom {
+        distance: f64,
+        scale: f64,
+        time_scale: f64,
+        octaves: u32,
+        directions: Vec3,
+        sign: Vec3,
+    },
+    /// `remapinitialvalue`: the shared remap record applied once at
+    /// spawn (birth semantics).
+    RemapInitialValue {
+        config: RemapConfig,
+    },
+    /// `inheritinitialvaluefromevent`: copy one quantity from the
+    /// parent particle at birth (birth semantics).
+    InheritInitialValueFromEvent {
+        quantity: InheritQuantity,
+        mode: InheritMode,
+    },
     Other,
 }
 
 impl CompiledInitializer {
     fn compile(init: &Value) -> Self {
+        let numkey = |key: &str, default: f64| -> f64 {
+            init.get(key)
+                .map(crate::scene_assets::scalar_unwrapped)
+                .and_then(Value::as_f64)
+                .filter(|n| n.is_finite())
+                .unwrap_or(default)
+        };
         let range = |key_min: &str, key_max: &str, dmin: f64, dmax: f64| {
-            (
-                init.get(key_min).and_then(|v| v.as_f64()).unwrap_or(dmin),
-                init.get(key_max).and_then(|v| v.as_f64()).unwrap_or(dmax),
-            )
+            (numkey(key_min, dmin), numkey(key_max, dmax))
         };
         // WE `exponent` skew for the uniform draws below (absent = 1.0).
-        let exponent = init.get("exponent").and_then(|v| v.as_f64()).unwrap_or(1.0);
+        let exponent = numkey("exponent", 1.0);
         // Name dispatch is trim + case-folded, like the child-kind and
         // rope-renderer checks: `" LifeTimeRandom "` names the same
         // initializer as `"lifetimerandom"`.
         let name_norm = init
             .get("name")
-            .and_then(|v| v.as_str())
+            .map(crate::scene_assets::scalar_unwrapped)
+            .and_then(Value::as_str)
             .unwrap_or("")
             .trim()
             .to_ascii_lowercase();
@@ -2952,8 +4250,146 @@ impl CompiledInitializer {
                     }
                 }
             }
+            "hsvcolorrandom" => Self::HsvColorRandom {
+                hue_min: numkey("huemin", 0.0),
+                hue_max: numkey("huemax", 1.0),
+                hue_steps: numkey("huesteps", 6.0) as i32,
+                saturation_min: numkey("saturationmin", 0.5),
+                saturation_max: numkey("saturationmax", 1.0),
+                value_min: numkey("valuemin", 0.5),
+                value_max: numkey("valuemax", 1.0),
+            },
+            "colorlist" => Self::ColorList {
+                colors: parse_color_list(init.get("colors")),
+                hue_noise: numkey("huenoise", 0.0),
+                saturation_noise: numkey("saturationnoise", 0.0),
+                value_noise: numkey("valuenoise", 0.0),
+            },
+            "inheritcontrolpointvelocity" => {
+                let share = |keys: &[&str], default: f64| -> f64 {
+                    for k in keys {
+                        if let Some(v) = init
+                            .get(k)
+                            .map(crate::scene_assets::scalar_unwrapped)
+                            .and_then(Value::as_f64)
+                            .filter(|n| n.is_finite())
+                        {
+                            return v;
+                        }
+                    }
+                    default
+                };
+                Self::InheritControlPointVelocity {
+                    control_point: numkey("controlpoint", 0.0).max(0.0) as usize,
+                    min: share(&["min", "speedmin"], 0.1),
+                    max: share(&["max", "speedmax"], 0.2),
+                }
+            }
+            "positionoffsetrandom" => Self::PositionOffsetRandom {
+                distance: numkey("distance", 100.0),
+                scale: numkey("scale", 0.001),
+                time_scale: numkey("timescale", 1.0),
+                octaves: numkey("octaves", 6.0).clamp(1.0, 16.0) as u32,
+                directions: parse_vec3_json(init.get("directions"), Vec3::new(1.0, 1.0, 0.0)),
+                sign: parse_vec3_json(init.get("sign"), Vec3::ZERO),
+            },
+            "remapinitialvalue" => Self::RemapInitialValue {
+                config: remap_config_from_json(init),
+            },
+            "inheritinitialvaluefromevent" => {
+                let selector = init
+                    .get("input")
+                    .map(crate::scene_assets::scalar_unwrapped)
+                    .and_then(Value::as_str)
+                    .unwrap_or("setcolor");
+                match parse_inherit_selector(selector) {
+                    Some((quantity, mode)) => Self::InheritInitialValueFromEvent { quantity, mode },
+                    None => Self::Other,
+                }
+            }
             _ => Self::Other,
         }
+    }
+}
+
+/// Collision response shared by the collision operators
+/// (`collisionbehavior`, default bounce).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CollisionBehavior {
+    Bounce,
+    Slide,
+    Stop,
+    Delete,
+}
+
+fn collision_behavior_of(op: &Value) -> CollisionBehavior {
+    let name = op
+        .get("collisionbehavior")
+        .map(crate::scene_assets::scalar_unwrapped)
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match name.as_str() {
+        "slide" => CollisionBehavior::Slide,
+        "stop" => CollisionBehavior::Stop,
+        "delete" => CollisionBehavior::Delete,
+        _ => CollisionBehavior::Bounce,
+    }
+}
+
+fn op_flags_of(op: &Value) -> u32 {
+    op.get("flags")
+        .map(crate::scene_assets::scalar_unwrapped)
+        .and_then(Value::as_f64)
+        .filter(|n| n.is_finite())
+        .map(|n| n.max(0.0) as u32)
+        .unwrap_or(0)
+}
+
+/// Operator blending window (`blendinstart`/`blendinend`/
+/// `blendoutstart`/`blendoutend`, lifetime fractions): the operator's
+/// strength fades in between the blend-in edges and back out between
+/// the blend-out edges. Defaults (0, 0, 1, 1) keep full strength for
+/// the whole life.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct OperatorBlend {
+    blend_in_start: f32,
+    blend_in_end: f32,
+    blend_out_start: f32,
+    blend_out_end: f32,
+}
+
+impl OperatorBlend {
+    fn is_default(&self) -> bool {
+        self.blend_in_start == 0.0
+            && self.blend_in_end == 0.0
+            && self.blend_out_start == 1.0
+            && self.blend_out_end == 1.0
+    }
+
+    /// Strength weight at lifetime fraction `t` in 0..1: fade-in ramp
+    /// times fade-out ramp, each clamped (a degenerate edge is a step
+    /// at that edge, so the defaults weigh 1 everywhere).
+    fn weight(&self, t: f32) -> f32 {
+        let t = t.clamp(0.0, 1.0) as f64;
+        let (in_s, in_e) = (self.blend_in_start as f64, self.blend_in_end as f64);
+        let (out_s, out_e) = (self.blend_out_start as f64, self.blend_out_end as f64);
+        let fade_in = if in_e > in_s {
+            ((t - in_s) / (in_e - in_s)).clamp(0.0, 1.0)
+        } else if t >= in_e {
+            1.0
+        } else {
+            0.0
+        };
+        let fade_out = if out_e > out_s {
+            ((out_e - t) / (out_e - out_s)).clamp(0.0, 1.0)
+        } else if t <= out_s {
+            1.0
+        } else {
+            0.0
+        };
+        (fade_in * fade_out).clamp(0.0, 1.0) as f32
     }
 }
 
@@ -3062,6 +4498,86 @@ pub(crate) enum Operator {
         origin: Vec3,
         scale: f32,
         threshold: f32,
+        /// `flags`: bit 0 deletes particles arriving within
+        /// `delete_threshold` of the centre, bit 1 caps the pull at
+        /// the centre distance (near-centre damp).
+        flags: u32,
+        delete_threshold: f32,
+    },
+    /// `capvelocity`: clamp each particle's speed to `max_speed`.
+    CapVelocity {
+        max_speed: f32,
+    },
+    /// `remapvalue`: the shared remap record applied every step.
+    RemapValue {
+        config: RemapConfig,
+    },
+    /// `maintaindistancetocontrolpoint`: keep particles at
+    /// `distance` from the control point (`variable_strength` 0 =
+    /// exact, above 0 pulls toward the shell at that rate).
+    MaintainDistanceToControlPoint {
+        control_point: usize,
+        distance: f32,
+        variable_strength: f32,
+    },
+    /// `maintaindistancebetweencontrolpoints`: lock particles onto
+    /// the segment between the two control points.
+    MaintainDistanceBetweenControlPoints {
+        control_point_start: usize,
+        control_point_end: usize,
+    },
+    /// `reducemovementnearcontrolpoint`: damp velocity by a
+    /// reduction rate lerped between the inner/outer distances.
+    ReduceMovementNearControlPoint {
+        control_point: usize,
+        distance_inner: f32,
+        distance_outer: f32,
+        reduction_inner: f32,
+        reduction_outer: f32,
+    },
+    /// `collisionplane`: endless wall through `distance` along the
+    /// (normalised) `plane` axis; particles stay on its front side.
+    CollisionPlane {
+        plane: Vec3,
+        distance: f32,
+        behavior: CollisionBehavior,
+        bounce_factor: f32,
+        flags: u32,
+        control_point: usize,
+    },
+    /// `collisionsphere`: spherical collider at `origin`.
+    CollisionSphere {
+        origin: Vec3,
+        radius: f32,
+        behavior: CollisionBehavior,
+        bounce_factor: f32,
+        flags: u32,
+        control_point: usize,
+    },
+    /// `collisionquad`: one-sided rectangle (`size` width/height in
+    /// the `forward`/`right` axes) at `origin` facing `plane`.
+    CollisionQuad {
+        origin: Vec3,
+        plane: Vec3,
+        forward: Vec3,
+        size: Vec3,
+        behavior: CollisionBehavior,
+        bounce_factor: f32,
+        flags: u32,
+        control_point: usize,
+    },
+    /// `inheritvaluefromevent`: copy one quantity from the parent
+    /// particle every step (running values only).
+    InheritValueFromEvent {
+        quantity: InheritQuantity,
+        mode: InheritMode,
+    },
+    /// An operator seen through its blending window: the inner
+    /// operator's result is lerped from the pre-operator state by
+    /// the window weight at the particle's lifetime fraction.
+    Blended {
+        inner: Box<Operator>,
+        blend: OperatorBlend,
     },
     /// Unknown operator: ignored.
     Other,
@@ -3073,21 +4589,41 @@ impl Operator {
             // Saturating like `json_f32`: overflow clamps to the signed
             // f32 bound rather than falling back to the operator default.
             op.get(key)
-                .and_then(|v| v.as_f64())
+                .map(crate::scene_assets::scalar_unwrapped)
+                .and_then(Value::as_f64)
                 .and_then(|n| (!n.is_nan()).then_some(clamp_f64_to_f32(n)))
                 .unwrap_or(default)
         };
         let vec3 = |key: &str, default: Vec3| parse_vec3_json(op.get(key), default);
-        let index = |key: &str| op.get(key).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let index = |key: &str| {
+            op.get(key)
+                .map(crate::scene_assets::scalar_unwrapped)
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize
+        };
+        let num_first = |keys: &[&str], default: f32| -> f32 {
+            for key in keys {
+                if let Some(n) = op
+                    .get(key)
+                    .map(crate::scene_assets::scalar_unwrapped)
+                    .and_then(Value::as_f64)
+                    .filter(|n| !n.is_nan())
+                {
+                    return clamp_f64_to_f32(n);
+                }
+            }
+            default
+        };
         // Name dispatch is trim + case-folded (see the initializer
         // compile): `" Vortex_V2 "` selects the v2 vortex variant.
         let name_norm = op
             .get("name")
-            .and_then(|v| v.as_str())
+            .map(crate::scene_assets::scalar_unwrapped)
+            .and_then(Value::as_str)
             .unwrap_or("")
             .trim()
             .to_ascii_lowercase();
-        match name_norm.as_str() {
+        let compiled = match name_norm.as_str() {
             "movement" => Self::Movement {
                 gravity: vec3("gravity", Vec3::ZERO),
                 drag: num("drag", 0.0),
@@ -3150,7 +4686,7 @@ impl Operator {
             "vortex" | "vortex_v2" => {
                 let inner = num("distanceinner", 0.0);
                 let outer = num("distanceouter", 250.0);
-                let flags = op.get("flags").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                let flags = op_flags_of(op);
                 // `ring` is a radius when numeric, a centred band when
                 // boolean true / set by the ring flag, and off otherwise.
                 let ring_numeric = match op.get("ring") {
@@ -3189,9 +4725,103 @@ impl Operator {
                 control_point: index("controlpoint"),
                 origin: vec3("origin", Vec3::ZERO),
                 scale: num("scale", 200.0),
-                threshold: num("threshold", 512.0),
+                // The misspelled `threadhold` spelling occurs in the wild.
+                threshold: if op.get("threshold").is_some() {
+                    num("threshold", 512.0)
+                } else {
+                    num("threadhold", 512.0)
+                },
+                flags: op_flags_of(op),
+                delete_threshold: num("deletethreshold", 15.0),
             },
+            "capvelocity" => Self::CapVelocity {
+                max_speed: num_first(
+                    &["maxspeed", "maximumspeed", "maxvelocity", "speedmax"],
+                    100.0,
+                ),
+            },
+            "remapvalue" => Self::RemapValue {
+                config: remap_config_from_json(op),
+            },
+            "maintaindistancetocontrolpoint" => Self::MaintainDistanceToControlPoint {
+                control_point: index("controlpoint"),
+                distance: num("distance", 200.0),
+                variable_strength: num("variablestrength", 0.0),
+            },
+            "maintaindistancebetweencontrolpoints" => Self::MaintainDistanceBetweenControlPoints {
+                control_point_start: index("controlpointstart"),
+                control_point_end: if op.get("controlpointend").is_some() {
+                    index("controlpointend")
+                } else {
+                    1
+                },
+            },
+            // Both the canonical spelling and the common misspelling
+            // (`reducemevement…`) select this operator.
+            "reducemovementnearcontrolpoint" | "reducemevementnearcontrolpoint" => {
+                Self::ReduceMovementNearControlPoint {
+                    control_point: index("controlpoint"),
+                    distance_inner: num("distanceinner", 100.0),
+                    distance_outer: num("distanceouter", 350.0),
+                    reduction_inner: num("reductioninner", 100.0),
+                    reduction_outer: num("reductionouter", 0.0),
+                }
+            }
+            "collisionplane" => Self::CollisionPlane {
+                plane: normalize_vec3_f64(vec3("plane", Vec3::Y)),
+                distance: num("distance", -150.0),
+                behavior: collision_behavior_of(op),
+                bounce_factor: num("bouncefactor", 0.5),
+                flags: op_flags_of(op),
+                control_point: index("controlpoint"),
+            },
+            "collisionsphere" => Self::CollisionSphere {
+                origin: vec3("origin", Vec3::new(0.0, -200.0, 0.0)),
+                radius: num("radius", 50.0),
+                behavior: collision_behavior_of(op),
+                bounce_factor: num("bouncefactor", 0.5),
+                flags: op_flags_of(op),
+                control_point: index("controlpoint"),
+            },
+            "collisionquad" => Self::CollisionQuad {
+                origin: vec3("origin", Vec3::new(0.0, -150.0, 0.0)),
+                plane: normalize_vec3_f64(vec3("plane", Vec3::Y)),
+                forward: normalize_vec3_f64(vec3("forward", Vec3::Z)),
+                size: vec3("size", Vec3::new(200.0, 200.0, 0.0)),
+                behavior: collision_behavior_of(op),
+                bounce_factor: num("bouncefactor", 0.5),
+                flags: op_flags_of(op),
+                control_point: index("controlpoint"),
+            },
+            "inheritvaluefromevent" => {
+                let selector = op
+                    .get("input")
+                    .map(crate::scene_assets::scalar_unwrapped)
+                    .and_then(Value::as_str)
+                    .unwrap_or("setcoloropacity");
+                match parse_inherit_selector(selector) {
+                    Some((quantity, mode)) => Self::InheritValueFromEvent { quantity, mode },
+                    None => Self::Other,
+                }
+            }
             _ => Self::Other,
+        };
+        // Operator blending window: a non-default window wraps the
+        // compiled operator so its strength fades by lifetime
+        // fraction at apply time (see `OperatorBlend`).
+        let blend = OperatorBlend {
+            blend_in_start: num("blendinstart", 0.0),
+            blend_in_end: num("blendinend", 0.0),
+            blend_out_start: num("blendoutstart", 1.0),
+            blend_out_end: num("blendoutend", 1.0),
+        };
+        if blend.is_default() || matches!(compiled, Self::Other) {
+            compiled
+        } else {
+            Self::Blended {
+                inner: Box::new(compiled),
+                blend,
+            }
         }
     }
 
@@ -3217,6 +4847,52 @@ impl Operator {
         cps: &[Vec3; 8],
         center_offset: Vec3,
     ) {
+        self.apply_inner(p, dt, life_frac, time, cps, center_offset, None);
+    }
+
+    /// [`Self::apply_with_center_offset`] with the event parent
+    /// particle (for `inheritvaluefromevent`): `None` outside an
+    /// event-child instance, where that operator is inert.
+    #[allow(clippy::too_many_arguments)]
+    fn apply_with_parent(
+        &self,
+        p: &mut SingleParticle,
+        dt: f32,
+        life_frac: f32,
+        time: f64,
+        cps: &[Vec3; 8],
+        center_offset: Vec3,
+        parent: Option<&SingleParticle>,
+    ) {
+        self.apply_inner(p, dt, life_frac, time, cps, center_offset, parent);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_inner(
+        &self,
+        p: &mut SingleParticle,
+        dt: f32,
+        life_frac: f32,
+        time: f64,
+        cps: &[Vec3; 8],
+        center_offset: Vec3,
+        parent: Option<&SingleParticle>,
+    ) {
+        // Blending window first (the boxed inner cannot be matched
+        // by value): run the inner operator, then lerp the particle
+        // state back toward its pre-operator snapshot by the window
+        // weight at this lifetime fraction.
+        if let Self::Blended { inner, blend } = self {
+            let w = blend.weight(life_frac);
+            if w >= 1.0 {
+                inner.apply_inner(p, dt, life_frac, time, cps, center_offset, parent);
+            } else if w > 0.0 {
+                let before = p.clone();
+                inner.apply_inner(p, dt, life_frac, time, cps, center_offset, parent);
+                blend_particle_into(p, &before, w);
+            }
+            return;
+        }
         match *self {
             Self::Movement { gravity, drag } => {
                 // f64 accumulation clamped to f32: in f32 a huge gravity*dt
@@ -3596,6 +5272,8 @@ impl Operator {
                 origin,
                 scale,
                 threshold,
+                flags,
+                delete_threshold,
             } => {
                 // Separation in f64 end to end: the f32 subtraction overflowed
                 // to infinity for opposite-huge centre/particle positions
@@ -3610,17 +5288,315 @@ impl Operator {
                 let dist = (dx * dx + dy * dy + dz * dz).sqrt();
                 if dist > 0.001 && dist < threshold as f64 {
                     let falloff = 1.0 - dist / threshold as f64;
-                    let k = scale as f64 * falloff * dt as f64 / dist;
+                    let mut k = scale as f64 * falloff * dt as f64 / dist;
+                    // Flags bit 1 (near-centre damp): cap the pull's
+                    // velocity change at the centre distance (the
+                    // delta magnitude is `dist * k`, so `k <= 1`).
+                    if flags & 2 != 0 && k > 0.0 {
+                        k = k.min(1.0);
+                    }
                     p.velocity = Vec3::new(
                         clamp_f64_to_f32(p.velocity.x as f64 + dx * k),
                         clamp_f64_to_f32(p.velocity.y as f64 + dy * k),
                         clamp_f64_to_f32(p.velocity.z as f64 + dz * k),
                     );
                 }
+                // Flags bit 0 (delete in centre): arriving within
+                // `delete_threshold` of the centre kills the particle.
+                if flags & 1 != 0 && delete_threshold > 0.0 && dist < delete_threshold as f64 {
+                    p.alive = false;
+                }
             }
+            Self::CapVelocity { max_speed } => {
+                let speed = velocity_len64(p.velocity);
+                let cap = (max_speed as f64).max(0.0);
+                if speed > cap && speed > 0.0 && speed.is_finite() {
+                    let k = cap / speed;
+                    p.velocity = Vec3::new(
+                        clamp_f64_to_f32(p.velocity.x as f64 * k),
+                        clamp_f64_to_f32(p.velocity.y as f64 * k),
+                        clamp_f64_to_f32(p.velocity.z as f64 * k),
+                    );
+                }
+            }
+            Self::RemapValue { config } => {
+                remap_apply(&config, p, life_frac, time, cps, center_offset, false);
+            }
+            Self::MaintainDistanceToControlPoint {
+                control_point,
+                distance,
+                variable_strength,
+            } => {
+                let centre = remap_point_at(cps, control_point, center_offset);
+                let rel = [
+                    p.position.x as f64 - centre.x as f64,
+                    p.position.y as f64 - centre.y as f64,
+                    p.position.z as f64 - centre.z as f64,
+                ];
+                let len = arr_len(rel);
+                if len > 0.0 && len.is_finite() {
+                    let amount = if variable_strength == 0.0 {
+                        1.0
+                    } else {
+                        (variable_strength as f64 * dt as f64).clamp(0.0, 1.0)
+                    };
+                    if amount > 0.0 {
+                        let k = distance as f64 / len;
+                        p.position = Vec3::new(
+                            clamp_f64_to_f32(p.position.x as f64 + (rel[0] * k - rel[0]) * amount),
+                            clamp_f64_to_f32(p.position.y as f64 + (rel[1] * k - rel[1]) * amount),
+                            clamp_f64_to_f32(p.position.z as f64 + (rel[2] * k - rel[2]) * amount),
+                        );
+                    }
+                }
+            }
+            Self::MaintainDistanceBetweenControlPoints {
+                control_point_start,
+                control_point_end,
+            } => {
+                let a = remap_point_at(cps, control_point_start, center_offset);
+                let b = remap_point_at(cps, control_point_end, center_offset);
+                let pos = vec3_to_arr(p.position);
+                let t = segment_fraction(pos, vec3_to_arr(a), vec3_to_arr(b)).clamp(0.0, 1.0);
+                p.position = Vec3::new(
+                    clamp_f64_to_f32(a.x as f64 + (b.x as f64 - a.x as f64) * t),
+                    clamp_f64_to_f32(a.y as f64 + (b.y as f64 - a.y as f64) * t),
+                    clamp_f64_to_f32(a.z as f64 + (b.z as f64 - a.z as f64) * t),
+                );
+            }
+            Self::ReduceMovementNearControlPoint {
+                control_point,
+                distance_inner,
+                distance_outer,
+                reduction_inner,
+                reduction_outer,
+            } => {
+                let centre = remap_point_at(cps, control_point, center_offset);
+                let dist = arr_len([
+                    p.position.x as f64 - centre.x as f64,
+                    p.position.y as f64 - centre.y as f64,
+                    p.position.z as f64 - centre.z as f64,
+                ]);
+                let inner = distance_inner as f64;
+                let outer = distance_outer as f64;
+                let s = if outer > inner {
+                    ((dist - inner) / (outer - inner)).clamp(0.0, 1.0)
+                } else if dist > inner {
+                    1.0
+                } else {
+                    0.0
+                };
+                let span = reduction_outer as f64 - reduction_inner as f64;
+                let reduction = ((reduction_inner as f64 + s * span) * dt as f64).clamp(0.0, 1.0);
+                if reduction > 0.0 {
+                    let keep = 1.0 - reduction;
+                    p.velocity = Vec3::new(
+                        clamp_f64_to_f32(p.velocity.x as f64 * keep),
+                        clamp_f64_to_f32(p.velocity.y as f64 * keep),
+                        clamp_f64_to_f32(p.velocity.z as f64 * keep),
+                    );
+                }
+            }
+            Self::CollisionPlane {
+                plane,
+                distance,
+                behavior,
+                bounce_factor,
+                flags,
+                control_point,
+            } => {
+                let normal = normalize_vec3_f64(plane);
+                if normal != Vec3::ZERO {
+                    let n = vec3_to_arr(normal);
+                    let offset = if flags & 1 != 0 {
+                        let centre = remap_point_at(cps, control_point, center_offset);
+                        n[0] * centre.x as f64 + n[1] * centre.y as f64 + n[2] * centre.z as f64
+                    } else {
+                        distance as f64
+                    };
+                    let pos = vec3_to_arr(p.position);
+                    let depth = pos[0] * n[0] + pos[1] * n[1] + pos[2] * n[2] - offset;
+                    if depth < 0.0 && depth.is_finite() {
+                        p.position = arr_to_vec3([
+                            pos[0] - n[0] * depth,
+                            pos[1] - n[1] * depth,
+                            pos[2] - n[2] * depth,
+                        ]);
+                        collision_respond(p, n, behavior, bounce_factor, flags);
+                    }
+                }
+            }
+            Self::CollisionSphere {
+                origin,
+                radius,
+                behavior,
+                bounce_factor,
+                flags,
+                control_point,
+            } => {
+                let centre = if flags & 1 != 0 {
+                    remap_point_at(cps, control_point, center_offset)
+                } else {
+                    origin
+                };
+                let rel = [
+                    p.position.x as f64 - centre.x as f64,
+                    p.position.y as f64 - centre.y as f64,
+                    p.position.z as f64 - centre.z as f64,
+                ];
+                let len = arr_len(rel);
+                if len > 0.0 && len.is_finite() && len < radius as f64 {
+                    let n = [rel[0] / len, rel[1] / len, rel[2] / len];
+                    p.position = arr_to_vec3([
+                        centre.x as f64 + n[0] * radius as f64,
+                        centre.y as f64 + n[1] * radius as f64,
+                        centre.z as f64 + n[2] * radius as f64,
+                    ]);
+                    collision_respond(p, n, behavior, bounce_factor, flags);
+                }
+            }
+            Self::CollisionQuad {
+                origin,
+                plane,
+                forward,
+                size,
+                behavior,
+                bounce_factor,
+                flags,
+                control_point,
+            } => {
+                let normal_v = normalize_vec3_f64(plane);
+                if normal_v != Vec3::ZERO {
+                    let centre = if flags & 1 != 0 {
+                        remap_point_at(cps, control_point, center_offset)
+                    } else {
+                        origin
+                    };
+                    let n = vec3_to_arr(normal_v);
+                    let f = vec3_to_arr(normalize_vec3_f64(forward));
+                    let r = normalize_arr([
+                        n[1] * f[2] - n[2] * f[1],
+                        n[2] * f[0] - n[0] * f[2],
+                        n[0] * f[1] - n[1] * f[0],
+                    ]);
+                    let up = normalize_arr([
+                        r[1] * n[2] - r[2] * n[1],
+                        r[2] * n[0] - r[0] * n[2],
+                        r[0] * n[1] - r[1] * n[0],
+                    ]);
+                    let pos = vec3_to_arr(p.position);
+                    let rel = [
+                        pos[0] - centre.x as f64,
+                        pos[1] - centre.y as f64,
+                        pos[2] - centre.z as f64,
+                    ];
+                    let d = rel[0] * n[0] + rel[1] * n[1] + rel[2] * n[2];
+                    // One-sided: only a particle that was in front of
+                    // the quad (its spawn side — the tracked previous
+                    // position proxy available here) and is now on or
+                    // behind it collides.
+                    let init = vec3_to_arr(p.initial_position);
+                    let was = (init[0] - centre.x as f64) * n[0]
+                        + (init[1] - centre.y as f64) * n[1]
+                        + (init[2] - centre.z as f64) * n[2];
+                    let along_r = rel[0] * r[0] + rel[1] * r[1] + rel[2] * r[2];
+                    let along_up = rel[0] * up[0] + rel[1] * up[1] + rel[2] * up[2];
+                    if was > 0.0
+                        && d <= 0.0
+                        && along_r.abs() < size.x as f64 * 0.5
+                        && along_up.abs() < size.y as f64 * 0.5
+                    {
+                        p.position = arr_to_vec3([
+                            pos[0] - n[0] * 1.05 * d,
+                            pos[1] - n[1] * 1.05 * d,
+                            pos[2] - n[2] * 1.05 * d,
+                        ]);
+                        collision_respond(p, n, behavior, bounce_factor, flags);
+                    }
+                }
+            }
+            Self::InheritValueFromEvent { quantity, mode } => {
+                if let Some(parent) = parent {
+                    apply_inherit(p, parent, quantity, mode, false);
+                }
+            }
+            // Handled by the early return in `apply_inner`.
+            Self::Blended { .. } => unreachable!("blended operators return above"),
             Self::Other => {}
         }
     }
+}
+
+/// Shared collision response after a particle was put back outside
+/// its collider along `normal` (unit, f64 lanes): bounce reflects the
+/// normal velocity scaled by `bounce_factor`, slide removes it,
+/// stop zeroes the velocity, delete kills the particle; flags bit 1
+/// also zeroes angular velocity.
+fn collision_respond(
+    p: &mut SingleParticle,
+    normal: [f64; 3],
+    behavior: CollisionBehavior,
+    bounce_factor: f32,
+    flags: u32,
+) {
+    let vel = vec3_to_arr(p.velocity);
+    let along = vel[0] * normal[0] + vel[1] * normal[1] + vel[2] * normal[2];
+    match behavior {
+        CollisionBehavior::Bounce => {
+            let k = (1.0 + bounce_factor as f64) * along;
+            p.velocity = arr_to_vec3([
+                vel[0] - normal[0] * k,
+                vel[1] - normal[1] * k,
+                vel[2] - normal[2] * k,
+            ]);
+        }
+        CollisionBehavior::Slide => {
+            p.velocity = arr_to_vec3([
+                vel[0] - normal[0] * along,
+                vel[1] - normal[1] * along,
+                vel[2] - normal[2] * along,
+            ]);
+        }
+        CollisionBehavior::Stop => {
+            p.velocity = Vec3::ZERO;
+        }
+        CollisionBehavior::Delete => {
+            p.alive = false;
+        }
+    }
+    if flags & 2 != 0 {
+        p.angular_velocity = Vec3::ZERO;
+    }
+}
+
+/// Lerps `p` back toward its pre-operator snapshot `before` by weight
+/// `w` (the blending window): numeric fields mix in f64 and clamp
+/// once; identity/lifetime fields and `alive` keep the snapshot's
+/// values (a partial-strength operator does not kill yet).
+fn blend_particle_into(p: &mut SingleParticle, before: &SingleParticle, w: f32) {
+    let w = w.clamp(0.0, 1.0) as f64;
+    let mix3 = |a: Vec3, b: Vec3| -> Vec3 {
+        Vec3::new(
+            clamp_f64_to_f32(a.x as f64 + (b.x as f64 - a.x as f64) * w),
+            clamp_f64_to_f32(a.y as f64 + (b.y as f64 - a.y as f64) * w),
+            clamp_f64_to_f32(a.z as f64 + (b.z as f64 - a.z as f64) * w),
+        )
+    };
+    let mix = |a: f32, b: f32| clamp_f64_to_f32(a as f64 + (b as f64 - a as f64) * w);
+    p.position = mix3(before.position, p.position);
+    p.initial_position = mix3(before.initial_position, p.initial_position);
+    p.velocity = mix3(before.velocity, p.velocity);
+    p.rotation = mix3(before.rotation, p.rotation);
+    p.angular_velocity = mix3(before.angular_velocity, p.angular_velocity);
+    p.color = mix3(before.color, p.color);
+    p.initial_color = mix3(before.initial_color, p.initial_color);
+    p.alpha = mix(before.alpha, p.alpha);
+    p.initial_alpha = mix(before.initial_alpha, p.initial_alpha);
+    p.size = mix(before.size, p.size);
+    p.initial_size = mix(before.initial_size, p.initial_size);
+    p.oscillate_base_alpha = mix(before.oscillate_base_alpha, p.oscillate_base_alpha);
+    p.oscillate_base_size = mix(before.oscillate_base_size, p.oscillate_base_size);
+    p.alive = before.alive;
 }
 
 pub fn parse_vec3_str(s: &str, default: Vec3) -> Vec3 {
@@ -3680,8 +5656,10 @@ pub fn parse_vec3_str(s: &str, default: Vec3) -> Vec3 {
 fn parse_vec3_json(val: Option<&Value>, default: Vec3) -> Vec3 {
     // Top-level wrapped spelling (`{"value": "1 2 3"}` /
     // `{"value": [1, 2, 3]}`): unwrap before matching, like the
-    // array-element path below.
-    let val = val.map(crate::scene_assets::unwrap_value);
+    // array-element path below — including the multi-key failure
+    // unwrap (`{"value": [1,2,3], "extra": …}`), since a vec3 field
+    // position cannot be satisfied by the raw wrapper object.
+    let val = val.map(crate::scene_assets::scalar_unwrapped);
     match val {
         Some(Value::String(s)) => parse_vec3_str(s, default),
         Some(Value::Array(items)) => parse_vec3_json_array(items, default),
@@ -3706,31 +5684,63 @@ fn parse_vec3_json(val: Option<&Value>, default: Vec3) -> Vec3 {
 /// later component); the f64 value is always finite (the JSON
 /// parser rejects overflow), so the token saturates identically.
 fn parse_vec3_json_array(items: &[Value], default: Vec3) -> Vec3 {
-    fn collect(v: &Value, depth: usize, out: &mut Vec<String>) {
-        if depth > 4 {
+    // Bounded collection: `parse_vec3_str` examines at most its first
+    // 64 scanned tokens (and skips tokens over 128 chars unparsed), so
+    // collecting past that window — or joining an unbounded crafted
+    // array/string into one giant token string — can never change the
+    // result. `scanned` counts every token encountered (pushed or
+    // skipped-oversized) so the 64-token window matches the string
+    // parser's exactly; collection stops the moment it fills.
+    const MAX_SCANNED_TOKENS: usize = 64;
+    const MAX_TOKEN_LEN: usize = 128;
+    fn collect(v: &Value, depth: usize, out: &mut Vec<String>, scanned: &mut usize) {
+        if depth > 4 || *scanned >= MAX_SCANNED_TOKENS {
             return;
         }
-        match crate::scene_assets::unwrap_value(v) {
+        match crate::scene_assets::scalar_unwrapped(v) {
             // Exponent rendering: the plain `Display` form of a large
             // magnitude (`1e200`) is a 200-digit token that the string
             // parser's token-length cap then skips unparsed, shifting
             // every later component into the wrong axis. `{:e}` keeps
             // the token short (and saturates exactly like the string
             // spelling) at every magnitude.
-            Value::Number(n) => out.push(format!("{n:e}")),
-            Value::BigNumber(n, _) => out.push(format!("{n:e}")),
-            Value::String(s) => out.extend(s.split_whitespace().map(str::to_string)),
+            Value::Number(n) => {
+                *scanned += 1;
+                out.push(format!("{n:e}"));
+            }
+            Value::BigNumber(n, _) => {
+                *scanned += 1;
+                out.push(format!("{n:e}"));
+            }
+            Value::String(s) => {
+                for tok in s.split_whitespace() {
+                    if *scanned >= MAX_SCANNED_TOKENS {
+                        break;
+                    }
+                    *scanned += 1;
+                    if tok.len() <= MAX_TOKEN_LEN {
+                        out.push(tok.to_string());
+                    }
+                }
+            }
             Value::Array(inner) => {
                 for item in inner {
-                    collect(item, depth + 1, out);
+                    if *scanned >= MAX_SCANNED_TOKENS {
+                        break;
+                    }
+                    collect(item, depth + 1, out, scanned);
                 }
             }
             _ => {}
         }
     }
     let mut tokens = Vec::new();
+    let mut scanned = 0usize;
     for item in items {
-        collect(item, 0, &mut tokens);
+        if scanned >= MAX_SCANNED_TOKENS {
+            break;
+        }
+        collect(item, 0, &mut tokens, &mut scanned);
     }
     parse_vec3_str(&tokens.join(" "), default)
 }
@@ -3740,8 +5750,9 @@ fn parse_vec3_json_array(items: &[Value], default: Vec3) -> Vec3 {
 /// values to the default — the boxrandom counterpart of the sphere path's
 /// `as_f64` distances.
 fn parse_vec3_json_saturating(val: Option<&Value>, default: Vec3) -> Vec3 {
-    // Top-level wrapped spelling, like `parse_vec3_json`.
-    let val = val.map(crate::scene_assets::unwrap_value);
+    // Top-level wrapped spelling, like `parse_vec3_json` (multi-key
+    // failure unwrap included).
+    let val = val.map(crate::scene_assets::scalar_unwrapped);
     match val {
         // Delegate to the string parser so literal `inf`/`nan` tokens
         // drop (shifting later components) exactly as there, while
@@ -4012,6 +6023,121 @@ mod override_tests {
     }
 
     #[test]
+    fn round49_cap_velocity_blend_and_remap() {
+        let cps = [Vec3::ZERO; 8];
+        let mut p = particle();
+        p.velocity = Vec3::new(100.0, 0.0, 0.0);
+        let cap = compile(r#"{"name":"capvelocity","maxspeed":10}"#);
+        cap.apply(&mut p, 0.1, 0.5, 0.0, &cps);
+        assert!((p.velocity.x - 10.0).abs() < 1e-5, "{:?}", p.velocity);
+        // Blending window: at life_frac 0.25 of a 0..0.5 fade-in the
+        // capped result (10) is lerped halfway from the uncapped
+        // velocity (100) -> 55.
+        let mut p = particle();
+        p.velocity = Vec3::new(100.0, 0.0, 0.0);
+        let blended =
+            compile(r#"{"name":"capvelocity","maxspeed":10,"blendinstart":0,"blendinend":0.5}"#);
+        blended.apply(&mut p, 0.1, 0.25, 0.0, &cps);
+        assert!((p.velocity.x - 55.0).abs() < 1e-4, "{:?}", p.velocity);
+        // Past the fade-in the cap is at full strength; before it, inert.
+        let mut p = particle();
+        p.velocity = Vec3::new(100.0, 0.0, 0.0);
+        blended.apply(&mut p, 0.1, 0.0, 0.0, &cps);
+        assert!((p.velocity.x - 100.0).abs() < 1e-5, "{:?}", p.velocity);
+        // Remap: lifetimefraction 0.5 mapped 0..1 -> 10..20 assigns size 15.
+        let mut p = particle();
+        let remap = compile(
+            r#"{"name":"remapvalue","input":"lifetimefraction","output":"size","operation":"remap","inputrangemin":0,"inputrangemax":1,"outputrangemin":10,"outputrangemax":20,"flags":1}"#,
+        );
+        remap.apply(&mut p, 0.0, 0.5, 0.0, &cps);
+        assert!((p.size - 15.0).abs() < 1e-5, "{:?}", p.size);
+    }
+
+    #[test]
+    fn round49_maintain_reduce_and_collision_operators() {
+        let cps = [Vec3::ZERO; 8];
+        // Maintain distance: pulled exactly onto the 10-unit shell.
+        let mut p = particle();
+        p.position = Vec3::new(100.0, 0.0, 0.0);
+        let maintain =
+            compile(r#"{"name":"maintaindistancetocontrolpoint","controlpoint":0,"distance":10}"#);
+        maintain.apply(&mut p, 0.1, 0.5, 0.0, &cps);
+        assert!(
+            (p.position.length() - 10.0).abs() < 1e-4,
+            "{:?}",
+            p.position
+        );
+        // Between points: projected onto the segment.
+        let mut cps2 = [Vec3::ZERO; 8];
+        cps2[1] = Vec3::new(100.0, 0.0, 0.0);
+        let mut p = particle();
+        p.position = Vec3::new(40.0, 30.0, 0.0);
+        let between = compile(
+            r#"{"name":"maintaindistancebetweencontrolpoints","controlpointstart":0,"controlpointend":1}"#,
+        );
+        between.apply(&mut p, 0.1, 0.5, 0.0, &cps2);
+        assert!(
+            (p.position - Vec3::new(40.0, 0.0, 0.0)).length() < 1e-4,
+            "{:?}",
+            p.position
+        );
+        // Reduce movement near the centre: full inward reduction at dt.
+        let mut p = particle();
+        p.position = Vec3::new(10.0, 0.0, 0.0);
+        p.velocity = Vec3::new(100.0, 0.0, 0.0);
+        let reduce = compile(
+            r#"{"name":"reducemovementnearcontrolpoint","controlpoint":0,"distanceinner":100,"distanceouter":350,"reductioninner":100,"reductionouter":0}"#,
+        );
+        reduce.apply(&mut p, 0.005, 0.5, 0.0, &cps);
+        assert!((p.velocity.x - 50.0).abs() < 1e-4, "{:?}", p.velocity);
+        // Collision plane bounce: pushed to y=0, vy reflected scaled.
+        let mut p = particle();
+        p.position = Vec3::new(0.0, -10.0, 0.0);
+        p.velocity = Vec3::new(3.0, -4.0, 0.0);
+        let plane = compile(
+            r#"{"name":"collisionplane","plane":"0 1 0","distance":0,"collisionbehavior":"bounce","bouncefactor":0.5}"#,
+        );
+        plane.apply(&mut p, 0.1, 0.5, 0.0, &cps);
+        assert!((p.position.y - 0.0).abs() < 1e-5, "{:?}", p.position);
+        assert!((p.velocity.y - 2.0).abs() < 1e-5, "{:?}", p.velocity);
+        assert!((p.velocity.x - 3.0).abs() < 1e-5, "{:?}", p.velocity);
+        // Collision quad: crossed from the front, pushed out by 1.05*depth.
+        let mut p = particle();
+        p.initial_position = Vec3::new(0.0, 10.0, 0.0);
+        p.position = Vec3::new(0.0, -5.0, 0.0);
+        p.velocity = Vec3::new(0.0, -4.0, 0.0);
+        let quad = compile(
+            r#"{"name":"collisionquad","origin":"0 0 0","plane":"0 1 0","forward":"0 0 1","size":"200 200 0","collisionbehavior":"slide"}"#,
+        );
+        quad.apply(&mut p, 0.1, 0.5, 0.0, &cps);
+        assert!((p.position.y - 0.25).abs() < 1e-4, "{:?}", p.position);
+        assert!((p.velocity.y - 0.0).abs() < 1e-5, "{:?}", p.velocity);
+    }
+
+    #[test]
+    fn round49_hsv_and_colorlist_initializers() {
+        let mk = |init: &str| -> ParticleSystemInstance {
+            let spec = ParticleFile::from_json_str(&format!(
+                r#"{{"maxcount":10,"emitter":[{{"name":"sphererandom","rate":0,"instantaneous":1,"distancemax":0}}],"initializer":[{init}]}}"#
+            ))
+            .unwrap();
+            let mut sys = ParticleSystemInstance::new_unwarmed(std::sync::Arc::new(spec));
+            sys.step(0.01, Vec3::ZERO);
+            sys
+        };
+        let hsv = mk(
+            r#"{"name":"hsvcolorrandom","huemin":0,"huemax":0,"huesteps":1,"saturationmin":1,"saturationmax":1,"valuemin":1,"valuemax":1}"#,
+        );
+        assert_eq!(hsv.particles.len(), 1);
+        let c = hsv.particles[0].color;
+        assert!((c - Vec3::new(1.0, 0.0, 0.0)).length() < 1e-4, "{c:?}");
+        let list = mk(r#"{"name":"colorlist","colors":"0 1 0"}"#);
+        assert_eq!(list.particles.len(), 1);
+        let c = list.particles[0].color;
+        assert!((c - Vec3::new(0.0, 1.0, 0.0)).length() < 1e-4, "{c:?}");
+    }
+
+    #[test]
     fn compiled_operators_move_and_fade_a_particle() {
         let cps = [Vec3::ZERO; 8];
         let mut p = particle();
@@ -4073,6 +6199,8 @@ mod override_tests {
             origin: Vec3::ZERO,
             scale: 100.0,
             threshold: f32::INFINITY,
+            flags: 0,
+            delete_threshold: 15.0,
         };
         attract.apply(&mut p, 0.01, 0.0, 0.0, &cps);
         assert!(
@@ -4499,6 +6627,8 @@ mod round13_tests {
             origin: Vec3::ZERO,
             scale: 200.0,
             threshold: 512.0,
+            flags: 0,
+            delete_threshold: 15.0,
         };
         let mut p = particle(Vec3::new(110.0, 0.0, 0.0));
         cps[0] = Vec3::ZERO;
@@ -4790,14 +6920,14 @@ mod round13_tests {
             sys.charged_particles, 2,
             "uncharged death must not refund a charged slot"
         );
-        assert!(!sys.charged_ids.contains(&999));
+        assert!(!sys.charged_ids.contains_key(&999));
         // A charged particle dying refunds by id regardless of order.
         sys.particles.reverse();
         let dead_id = sys.particles[0].id;
         sys.particles[0].alive = false;
         sys.step(0.01, Vec3::ZERO);
         assert_eq!(sys.charged_particles, 1, "charged death refunds");
-        assert!(!sys.charged_ids.contains(&dead_id));
+        assert!(!sys.charged_ids.contains_key(&dead_id));
     }
 
     #[test]

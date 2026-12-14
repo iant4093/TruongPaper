@@ -1559,7 +1559,13 @@ describe('Tray popover', () => {
 
       await act(async () => { fireEvent.click(trayUi.getByRole('button', { name: 'Use photos' })); });
       expect(trayUi.queryByText('Lo-fi Train Window')).toBeNull();
-      expect(trayUi.getByRole('button', { name: 'Next photo' })).toBeTruthy();
+      // Round-49 #92: switch-back label + selection asserts — the tray
+      // is back on photos FOR DISPLAY-1 (exact Next photo label,
+      // selected display unchanged). (The persisted localStorage key
+      // is pinned by the tray combobox drive leg in uiFeatures, where
+      // the selection actually CHANGES and selectMonitor writes it.)
+      expect(trayUi.getByRole('button', { name: 'Next photo' }).textContent).toContain('Next photo');
+      expect(useAppStore.getState().selectedMonitorId).toBe('DISPLAY-1');
     } finally {
       // Round-39 #10: restore via the independent-ops helper — a throwing
       // restore must never mask the original failure.

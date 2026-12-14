@@ -74,6 +74,7 @@ export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) =>
   const [msg, setMsg] = useState<string | null>(null);
   const [msgError, setMsgError] = useState(false);
   const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
   const nameRef = useRef('');
   const selectedRef = useRef('');
   const applySeq = useRef(0);
@@ -279,8 +280,9 @@ export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) =>
     const submittedName = rustTrim(nameRef.current);
     // Busy by OTHERS only: our own preset claims holding the registry must
     // not block a further preset write queuing behind them in the chain.
-    if (!submittedName || saving || (ownPresetClaims() === 0 && isAnyPlaylistsBusy())) return;
+    if (!submittedName || saving || savingRef.current || (ownPresetClaims() === 0 && isAnyPlaylistsBusy())) return;
     const selectedAtStart = selectedRef.current;
+    savingRef.current = true;
     setSaving(true);
     // Register in the shared busy registry BEFORE the first await (the
     // guard above saw it free synchronously, so no external holder can
@@ -302,12 +304,23 @@ export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) =>
       // for a retry and surface an error here instead of clearing the
       // name and then throwing into the catch as a failed save.
       const nameSnapshotBeforeClear = nameRef.current;
+      // Single guarded snapshot (round-49): presetId/name are read
+      // ONCE each here and reused for every completion decision below
+      // (live-list check, applied target, selection, message) — a
+      // getter returning different values per read must not smuggle
+      // a second id/name past the malformed guard.
+      let savedPresetId = '';
+      let savedPresetName = '';
       let malformedPreset = false;
       try {
         const rec = preset as unknown as { presetId?: unknown; name?: unknown } | null;
+        const presetIdRaw: unknown = rec && typeof rec === 'object' && !Array.isArray(rec) ? rec.presetId : undefined;
+        if (typeof presetIdRaw === 'string') savedPresetId = presetIdRaw;
+        const presetNameRaw: unknown = rec && typeof rec === 'object' && !Array.isArray(rec) ? rec.name : undefined;
+        if (typeof presetNameRaw === 'string') savedPresetName = presetNameRaw;
         malformedPreset = !rec || typeof rec !== 'object' || Array.isArray(rec)
-          || typeof rec.presetId !== 'string' || rustTrim(rec.presetId) === ''
-          || typeof rec.name !== 'string' || rustTrim(rec.name) === '';
+          || typeof presetIdRaw !== 'string' || rustTrim(savedPresetId) === ''
+          || typeof presetNameRaw !== 'string' || rustTrim(savedPresetName) === '';
       } catch { malformedPreset = true; }
       if (malformedPreset) {
         // Keep the typed name exactly as-is (the snapshot above is the
@@ -331,13 +344,13 @@ export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) =>
       let savedPresetStillLive = false;
       try {
         const livePresets: unknown = useAppStore.getState().presetsByWallpaper?.[wallpaperId];
-        if (Array.isArray(livePresets) && livePresets.some((p) => { try { return !!p && typeof p === 'object' && (p as { presetId?: unknown }).presetId === preset.presetId; } catch { return false; } })) {
-          appliedIdRef.current = preset.presetId;
+        if (Array.isArray(livePresets) && livePresets.some((p) => { try { return !!p && typeof p === 'object' && (p as { presetId?: unknown }).presetId === savedPresetId; } catch { return false; } })) {
+          appliedIdRef.current = savedPresetId;
           savedPresetStillLive = true;
         }
       } catch { /* unreadable list: leave the applied target unchanged */ }
-      if (savedPresetStillLive && selectedRef.current === selectedAtStart) setSelected(preset.presetId);
-      setMsg(`Saved "${preset.name}"`);
+      if (savedPresetStillLive && selectedRef.current === selectedAtStart) setSelected(savedPresetId);
+      setMsg(`Saved "${savedPresetName}"`);
       setMsgError(false);
     } catch (err) {
       // A declined trust prompt (CancelledError) is not an alert —
@@ -354,6 +367,7 @@ export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) =>
       }
     } finally {
       releasePresetBusy(busyToken);
+      savingRef.current = false;
       setSaving(false);
     }
   };
@@ -435,7 +449,9 @@ export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) =>
           try {
             const pid: unknown = (preset as { presetId?: unknown } | null)?.presetId;
             const pname: unknown = (preset as { name?: unknown } | null)?.name;
-            if (typeof pid === 'string' && pid !== '' && typeof pname === 'string') {
+            // Rust-trim-empty id/name skip (round-49): a whitespace-only
+            // id/name poses as an unselectable/blank option today.
+            if (typeof pid === 'string' && rustTrim(pid) !== '' && typeof pname === 'string' && rustTrim(pname) !== '') {
               options.push([pid, `Preset: ${pname}`] as const);
             }
           } catch { /* skip the malformed entry */ }

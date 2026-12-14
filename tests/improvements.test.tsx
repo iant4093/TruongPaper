@@ -268,6 +268,34 @@ describe('wallpaper load errors', () => {
     expect(screen.getByText(/Neon Rain City couldn.t be set as wallpaper/)).toBeTruthy();
   });
 
+  it('round-49 #96: PlaybackBar throwing WALLPAPERID entry — a wallpapers entry whose wallpaperId getter throws, AHEAD of the failed wallpaper, does not break the load-error card title lookup (the good entry matches and titles the card; bar survives)', async () => {
+    await act(async () => { render(<App />); });
+    await screen.findByRole('button', { name: 'Details for Neon Rain City' });
+    const originalWallpapers = useAppStore.getState().wallpapers;
+    const throwingEntry: Record<string, unknown> = { title: 'Boom49', type: 'video' };
+    Object.defineProperty(throwingEntry, 'wallpaperId', {
+      configurable: true, enumerable: true,
+      get() { throw new Error('wallpaperId entry getter exploded49'); },
+    });
+    // The throwing entry sits FIRST: a raw find(w => w.wallpaperId === id)
+    // would throw on it and take the whole card (or bar) down; the
+    // per-entry guarded find must skip it and match NEON by its title.
+    await act(async () => {
+      useAppStore.setState({
+        wallpapers: [throwingEntry as never, ...originalWallpapers],
+        wallpaperErrors: { 'DISPLAY-2': { wallpaperId: NEON, message: 'GPU lost wpe49' } } as never,
+      });
+    });
+    await act(async () => {});
+    expect(screen.getByText(/Neon Rain City couldn.t be set as wallpaper/)).toBeTruthy();
+    expect(screen.getByText('GPU lost wpe49')).toBeTruthy();
+    expect(document.querySelector('.playback-bar')).toBeTruthy(); // the bar itself survives
+    // Heal: the original list renders the same card (no wedge).
+    await act(async () => { useAppStore.setState({ wallpapers: originalWallpapers }); });
+    await act(async () => {});
+    expect(screen.getByText(/Neon Rain City couldn.t be set as wallpaper/)).toBeTruthy();
+  });
+
   it('round-46 #96: PlaybackBar hostile activeSource — a throwing/null activeSource on the selected monitor degrades to no-rotation info (bar renders, Next disabled, hint shows); healing restores rotation', async () => {
     await act(async () => { render(<App />); });
     await screen.findByRole('button', { name: 'Details for Neon Rain City' });

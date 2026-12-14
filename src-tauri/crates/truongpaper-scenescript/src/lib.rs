@@ -4194,6 +4194,16 @@ globalThis.__WEColor = {
         // put `extends` at statement start, where it is a bare
         // identifier, not the class-heritage keyword.
         let __sawLTsinceToken48 = false;
+        // Round-49 #4: depth snapshot per '{' (parallel to
+        // __braceKind45), so a '#' directly in a class body (no nested
+        // bracket/brace/template since the class '{') can be told from
+        // a '#' in a field initializer or method body. __hashCtx49 is
+        // captured at each '#' fallthrough token; __awaitMember49
+        // records whether the latest `await` word was a member name
+        // (`o.await`, round-49 #2's ASI continuation guard).
+        const __braceSnap49 = [];
+        let __hashCtx49 = null;
+        let __awaitMember49 = false;
         // Round-43: JS Unicode separators beyond ASCII space: the Zs
         // category (NBSP, OGHAM, EN/EM spaces, NNBSP, MMSP, IDEOGRAPHIC)
         // plus ZWNBSP/BOM and the two non-ASCII LineTerminators. These
@@ -4482,6 +4492,138 @@ globalThis.__WEColor = {
             }
             return k44;
         };
+        // Round-49 #3/#4: identifier/string lookahead helpers shared by
+        // the module-import counter and the private-name `in` test.
+        // __identEnd49 returns the end of the IdentifierName at pos
+        // (plain chars and \uXXXX/\u{...} escapes, round-48 #3) or pos
+        // itself; __identIs49 tests an exact (escape-decoded) word
+        // without building a string via a script-visible global.
+        const __identEnd49 = (pos49) => {
+            let k49 = pos49;
+            let first49 = true;
+            while (k49 < n) {
+                if (src[k49] === '\\') {
+                    const e49 = __unicodeEscape48(k49);
+                    if (!e49 || !isIdChar(e49[0])) break;
+                    if (first49 && !isIdStart(e49[0])) return pos49;
+                    first49 = false;
+                    k49 = e49[1];
+                    continue;
+                }
+                const cc49 = src.charCodeAt(k49);
+                if (!isIdChar(cc49)) break;
+                if (first49 && !isIdStart(cc49)) return pos49;
+                first49 = false;
+                k49++;
+            }
+            return first49 ? pos49 : k49;
+        };
+        const __identIs49 = (pos49, target49) => {
+            let k49 = pos49;
+            for (let t49 = 0; t49 < target49.length; t49++) {
+                if (k49 >= n) return false;
+                if (src[k49] === '\\') {
+                    const e49 = __unicodeEscape48(k49);
+                    if (!e49 || e49[0] !== target49.charCodeAt(t49)) return false;
+                    k49 = e49[1];
+                } else if (src[k49] !== target49[t49]) return false;
+                else k49++;
+            }
+            if (k49 < n && src[k49] === '\\') {
+                const e49 = __unicodeEscape48(k49);
+                return !e49 || !isIdChar(e49[0]);
+            }
+            return k49 >= n || !isIdChar(src.charCodeAt(k49));
+        };
+        const __skipString49 = (pos49) => {
+            const quote49 = src[pos49];
+            let k49 = pos49 + 1;
+            while (k49 < n) {
+                const c49 = src[k49];
+                if (c49 === '\\') { k49 += 2; continue; }
+                if (c49 === quote49) return k49 + 1;
+                if (c49 === '\n' || c49 === '\r') return k49;
+                k49++;
+            }
+            return k49;
+        };
+        // Round-49 #3: a module `import` declaration's LOCAL bindings
+        // (default, namespace, and each named specifier's local name)
+        // are declarators for the native compiler, so they charge the
+        // declarator cap like let/const/var bindings (the prescan is
+        // this same scanner, so module registration is covered too).
+        // The lookahead only charges once the declaration tail (`from`)
+        // confirms a real import declaration: dynamic `import(...)`,
+        // `import.meta`, an object key/method/shorthand `import`, and
+        // a bare sloppy `import` identifier never reach a charge. A
+        // side-effect `import "m"` binds nothing.
+        const __countImport49 = (pos49) => {
+            let k49 = __paramLookaheadAfter44(pos49);
+            if (k49 >= n) return;
+            const c49 = src[k49];
+            if (c49 === '"' || c49 === '\'' || c49 === '(' || c49 === '.') return;
+            const namedCount49 = () => {
+                // src[k49] === '{'
+                let cnt49 = 0;
+                k49++;
+                while (k49 < n) {
+                    k49 = __paramLookaheadAfter44(k49);
+                    if (k49 >= n) return -1;
+                    if (src[k49] === '}') { k49++; return cnt49; }
+                    if (src[k49] === ',') { k49++; continue; }
+                    if (src[k49] === '"' || src[k49] === '\'') k49 = __skipString49(k49);
+                    else {
+                        const nameEnd49 = __identEnd49(k49);
+                        if (nameEnd49 === k49) return -1;
+                        k49 = nameEnd49;
+                    }
+                    const afterName49 = __paramLookaheadAfter44(k49);
+                    if (__identIs49(afterName49, 'as')) {
+                        const localEnd49 = __identEnd49(__paramLookaheadAfter44(afterName49 + 2));
+                        if (localEnd49 === __paramLookaheadAfter44(afterName49 + 2)) return -1;
+                        k49 = localEnd49;
+                    }
+                    cnt49++;
+                    k49 = __paramLookaheadAfter44(k49);
+                    if (src[k49] === ',') { k49++; continue; }
+                    if (src[k49] === '}') { k49++; return cnt49; }
+                    return -1;
+                }
+                return -1;
+            };
+            const namespaceCount49 = () => {
+                // src[k49] === '*'
+                k49 = __paramLookaheadAfter44(k49 + 1);
+                if (!__identIs49(k49, 'as')) return -1;
+                const nsEnd49 = __identEnd49(__paramLookaheadAfter44(k49 + 2));
+                if (nsEnd49 === __paramLookaheadAfter44(k49 + 2)) return -1;
+                k49 = nsEnd49;
+                return 1;
+            };
+            let pending49 = 0;
+            if (c49 === '{') {
+                pending49 = namedCount49();
+            } else if (c49 === '*') {
+                pending49 = namespaceCount49();
+            } else {
+                const defEnd49 = __identEnd49(k49);
+                if (defEnd49 === k49) return;
+                const afterDef49 = __paramLookaheadAfter44(defEnd49);
+                if (src[afterDef49] === ',') {
+                    pending49 = 1;
+                    k49 = __paramLookaheadAfter44(afterDef49 + 1);
+                    const rest49 = src[k49] === '{' ? namedCount49() : src[k49] === '*' ? namespaceCount49() : -1;
+                    if (rest49 < 0) return;
+                    pending49 += rest49;
+                } else if (__identIs49(afterDef49, 'from')) {
+                    pending49 = 1;
+                    k49 = afterDef49;
+                } else return;
+            }
+            if (pending49 < 0) return;
+            if (!__identIs49(__paramLookaheadAfter44(k49), 'from')) return;
+            for (let b49 = 0; b49 < pending49; b49++) __bumpDecl35();
+        };
         const __paramOpen44 = (opener) => {
             const parent = __paramTop44();
             if (opener === '(') {
@@ -4492,6 +4634,10 @@ globalThis.__WEColor = {
                 __pendingFnBodyKind46 = '';
                 __bracketStack44.push({
                     opener, kind: 'paren', definite: definite44, fnBodyKind46, prevSigBefore: prevSig,
+                    // Round-49 #1: enclosing brace kind at the '(' (the
+                    // close is balanced, so it is the context the
+                    // following '{' calls a method body or a block).
+                    braceKind49: __braceTop45(),
                     memberCall44: __paramLastIdentMember44,
                     commas: 0, patternExtra: 0, hasContent: false, elemStarted: false, lastComma: false,
                     mode: 'binding', afterColon: false,
@@ -4539,6 +4685,17 @@ globalThis.__WEColor = {
                     if (!control44 && ps44) {
                         if (ps44 === ']' || ps44 === '\'' || ps44 === '"' || ps44 === '`' || ps44 === '0') countIt44 = true;
                         else if (__sigIsIdStart48(ps44) && !fr.memberCall44) countIt44 = true;
+                    } else if (ps44 && ps44 !== 'catch' && !fr.memberCall44) {
+                        // Round-49 #1: `if`/`for`/`while`/`switch`/`with`
+                        // are IdentifierNames too. Inside an object
+                        // literal or a class body the '(' is a method
+                        // (or get/set/async/generator/static) DEFINITION
+                        // named that keyword, so its parameters charge
+                        // like any other method's; in a statement block
+                        // it is a control head and stays uncharged.
+                        // `catch` keeps its declarator rescue below.
+                        const braceCtx44 = fr.braceKind49 !== undefined ? fr.braceKind49 : __braceTop45();
+                        if (braceCtx44 === 'object' || braceCtx44 === 'classBlock' || braceCtx44 === 'classExprBlock') countIt44 = true;
                     }
                 }
             }
@@ -4642,7 +4799,7 @@ globalThis.__WEColor = {
             if (ch === '\'') { mode = 'single'; __paramMark44(); __paramPendingFn44 = false; __pendingDeclName45 = ''; __arrowBody45 = false; i++; continue; }
             if (ch === '"') { mode = 'double'; __paramMark44(); __paramPendingFn44 = false; __pendingDeclName45 = ''; __arrowBody45 = false; i++; continue; }
             if (ch === '`') { mode = 'template'; __paramMark44(); __paramPendingFn44 = false; __pendingDeclName45 = ''; __arrowBody45 = false; i++; continue; }
-            if (ch === '{') { if (tplBrace.length) tplBrace[tplBrace.length - 1]++; const braceKind45 = __braceKindForOpen45(); __braceKind45.push(braceKind45); __bracketDepth45++; __braceDepth46++; __restricted46 = ''; __restrictedLT46 = false; __declOpen35('{'); __paramOpen44('{'); __pendingDeclName45 = ''; __arrowBody45 = false; prevSig = '{'; regexAllowed = true; prevIsValue43 = false; i++; continue; }
+            if (ch === '{') { if (tplBrace.length) tplBrace[tplBrace.length - 1]++; const braceKind45 = __braceKindForOpen45(); __braceKind45.push(braceKind45); __bracketDepth45++; __braceDepth46++; __braceSnap49.push({ kind: braceKind45, bracketDepth: __bracketDepth45, braceDepth: __braceDepth46, tplDepth: tplBrace.length }); __restricted46 = ''; __restrictedLT46 = false; __declOpen35('{'); __paramOpen44('{'); __pendingDeclName45 = ''; __arrowBody45 = false; prevSig = '{'; regexAllowed = true; prevIsValue43 = false; i++; continue; }
             if (ch === '}') {
                 if (tplBrace.length && tplBrace[tplBrace.length - 1] === 0) { tplBrace.pop(); __paramClose44('}'); __pendingDeclName45 = ''; __arrowBody45 = false; mode = 'template'; i++; continue; }
                 if (tplBrace.length) tplBrace[tplBrace.length - 1]--;
@@ -4653,6 +4810,7 @@ globalThis.__WEColor = {
                 // (function/class expression or arrow body) is a value,
                 // like an object close, so the following `/` divides.
                 const braceKind45 = __braceKind45.length ? __braceKind45.pop() : 'object';
+                if (__braceSnap49.length) __braceSnap49.pop();
                 if (__bracketDepth45 > 0) __bracketDepth45--;
                 if (__braceDepth46 > 0) __braceDepth46--;
                 __restricted46 = ''; __restrictedLT46 = false;
@@ -4693,6 +4851,19 @@ globalThis.__WEColor = {
                     const fm0 = __declTopFrame35(ctx0) || ctx0;
                     if (fm0.mode === 'binding') bindingSlot35 = true;
                 }
+                // Round-49 #3: module import local bindings charge the
+                // declarator cap (see __countImport49).
+                if (word === 'import' && !memberPrefix45 && !bindingSlot35) __countImport49(j);
+                // Round-49 #4: a `#name` directly in a class body
+                // (element-start predecessor, class-body depths) is a
+                // private field/method/accessor definition and charges
+                // one declarator; `this.#x` member uses ('.' before
+                // '#', or a method-body brace) and `#x in obj` brand
+                // checks (expression predecessor, or the `in` tail)
+                // never do.
+                if (prevSigBefore44 === '#' && __hashCtx49 && __hashCtx49.classTop49 && __hashCtx49.prevSig !== '.'
+                    && (__hashCtx49.prevIsValue43 || __hashCtx49.prevSig === '{' || __hashCtx49.prevSig === ';' || __hashCtx49.prevSig === '*')
+                    && !__identIs49(__paramLookaheadAfter44(j), 'in')) __bumpDecl35();
                 // Round-43: the separator after let/var/const folds ALL
                 // JS separators, not just ASCII whitespace: a comment
                 // (`let/*c*/a`, `let//c\na`) and any Unicode space /
@@ -4732,7 +4903,7 @@ globalThis.__WEColor = {
                 if (word === 'async' && !wasDeclName45) {
                     __asyncCtx45 = !memberPrefix45 ? [prevSigBefore44, prevIsValueBefore45, __braceTop45(), __lastColonBlock45, __restricted46, __restrictedLT46] : null;
                 }
-                if (word === 'await') __forAwait45 = prevSigBefore44 === 'for';
+                if (word === 'await') { __forAwait45 = prevSigBefore44 === 'for'; __awaitMember49 = memberPrefix45; }
                 if (isFnClassKw45) {
                     let effSig45 = prevSigBefore44;
                     let effVal45 = prevIsValueBefore45;
@@ -4923,9 +5094,16 @@ globalThis.__WEColor = {
                                 const fnHeadPending48 = __paramPendingFn44;
                                 const classHead48 = __classHeadTop46();
                                 const classHeadPending48 = !!classHead48 && classHead48.braceDepth === __braceDepth46 && classHead48.bracketDepth === __bracketDepth45 && classHead48.tplDepth === tplBrace.length;
+                                // Round-49 #2: a genuine `await`/`typeof`
+                                // operator is operand-expecting, so a
+                                // newline before its `{`/identifier operand
+                                // is a continuation, not ASI (a member
+                                // `o.await` is a complete value and pops).
+                                const awaitOperand49 = prevSig === 'await' && !__awaitMember49;
                                 const cont35 = nc === '.' || nc === ',' || nc === '=' || nc === '?' || nc === ':' || nc === '+' || nc === '-' || nc === '*' || nc === '/' || nc === '%' || nc === '<' || nc === '>' || nc === '&' || nc === '|' || nc === '^' || nc === '!' || nc === '~' || nc === '(' || nc === '[' || nc === '`'
-                                    || (nc === '{' && (fnBodyPending48 || classHeadPending48 || prevSig === 'typeof'))
-                                    || (nextIsId35 && (fnHeadPending48 || classHeadPending48 || prevSig === 'typeof' || prevSig === 'extends'));
+                                    || (nc === '{' && (fnBodyPending48 || classHeadPending48 || prevSig === 'typeof' || awaitOperand49))
+                                    || (nextIsId35 && (fnHeadPending48 || classHeadPending48 || prevSig === 'typeof' || prevSig === 'extends' || awaitOperand49))
+                                    || (awaitOperand49 && (nc === '"' || nc === '\'' || (nc >= '0' && nc <= '9')));
                                 if (!cont35 && nextWord35 !== 'in' && nextWord35 !== 'instanceof') __declStack35.pop();
                             }
                         }
@@ -4999,6 +5177,16 @@ globalThis.__WEColor = {
             // `function` and its parameter '(': generator syntax.
             // A '.' never marks an element started (so `...[a]` still
             // opens a rest pattern), matching the open handler.
+            // Round-49 #4: snapshot the context at a '#' token for the
+            // identifier branch's private-definition charge.
+            if (ch === '#') {
+                const snap49 = __braceSnap49.length ? __braceSnap49[__braceSnap49.length - 1] : null;
+                __hashCtx49 = {
+                    prevSig, prevIsValue43,
+                    classTop49: !!snap49 && (snap49.kind === 'classBlock' || snap49.kind === 'classExprBlock')
+                        && snap49.bracketDepth === __bracketDepth45 && snap49.braceDepth === __braceDepth46 && snap49.tplDepth === tplBrace.length,
+                };
+            }
             if (ch !== '*') __paramPendingFn44 = false;
             if (ch !== '*') __pendingDeclName45 = '';
             if (!(ch === '>' && src[i - 1] === '=')) __arrowBody45 = false;
@@ -20746,6 +20934,276 @@ export function update(v) { return v; }",
             format!("{out1}|{out2}|{out3}|{out4}|{out5}"),
             "XRangeError|XRangeError|XRangeError|4|XTypeError|function|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|function|function|undefined|function|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|3|7|3|function|function|XTypeError|3|5|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|3|7|3|XRangeError|XTypeError|XRangeError|XRangeError|XRangeError|function"
         );
+    }
+
+    #[test]
+    fn round49_scanner_control_method_params_await_asi_imports_private_names() {
+        // Round-49 scanner cap bypasses:
+        // #1 a parameter list named if/for/while/switch/with followed
+        // by `{` charges the param cap when the brace context is an
+        // object literal/class body (a method/getter/setter definition
+        // named that keyword), but statement heads stay uncharged.
+        // #2 `await` is an operand-expecting continuation like
+        // `typeof` for the newline-ASI declaration-frame pop (module
+        // prescan and AsyncFunction bodies included).
+        // #3 module import local bindings (named/default/namespace)
+        // charge the declarator cap in the prescan.
+        // #4 `#name` class-body definitions (fields/methods/accessors)
+        // charge one declarator each; private-in checks and member
+        // uses never do.
+        let e = engine();
+        e.set_frame_budget(Duration::from_secs(30));
+        let out1 = run(
+            &e,
+            "r",
+            "L",
+            r#"export function update(v) {
+                 const parts = [];
+                 const att = (f) => { try { return f(); } catch (err) { return 'X' + err.name; } };
+                 const names = (n) => Array.from({ length: n }, (_, i) => 'a' + i).join(',');
+                 parts.push(att(() => String(eval('let o={if(' + names(2000) + '){return a0}}; o.if'))));
+                 parts.push(att(() => String(eval('let o={for(' + names(2000) + '){return a0}}; o.for'))));
+                 parts.push(att(() => String(eval('let o={while(' + names(2000) + '){return a0}}; o.while'))));
+                 parts.push(att(() => String(eval('let o={switch(' + names(2000) + '){return a0}}; o.switch'))));
+                 parts.push(att(() => String(eval('let o={with(' + names(2000) + '){return a0}}; o.with'))));
+                 parts.push(att(() => String(eval('class C{if(' + names(2000) + '){return a0}} typeof C'))));
+                 parts.push(att(() => String(eval('class C{static for(' + names(2000) + '){return a0}} typeof C'))));
+                 parts.push(att(() => String(eval('let o={async while(' + names(2000) + '){return a0}}; typeof o.while'))));
+                 parts.push(att(() => String(eval('let o={*switch(' + names(2000) + '){yield a0}}; typeof o.switch'))));
+                 parts.push(att(() => String(eval('let a=[' + Array.from({ length: 2000 }, () => '({set if(v){}})').join(',') + ']; 1'))));
+                 parts.push(att(() => String(eval('function f(){return {for(' + names(2000) + '){return a0}}} typeof f'))));
+                 parts.push(att(() => String(eval('class C{#if(' + names(2000) + '){return a0}} typeof C'))));
+                 parts.push(att(() => String(eval('let o={catch(' + names(2000) + '){return a0}}; o.catch'))));
+                 parts.push(att(() => String(eval('class C{static async *while(' + names(2000) + '){yield a0}} typeof C'))));
+                 return parts.join('|');
+               }"#,
+        );
+        let out2 = run(
+            &e,
+            "r",
+            "L2",
+            r#"export function update(v) {
+                 const parts = [];
+                 const att = (f) => { try { return f(); } catch (err) { return 'X' + err.name; } };
+                 const nums = (n) => Array.from({ length: n }, () => '0').join(',');
+                 const nums1 = (n) => Array.from({ length: n }, (_, i) => i === n - 1 ? '1' : '0').join(',');
+                 parts.push(String(eval('if(' + nums1(2000) + '){7}else{8}')));
+                 parts.push(String(eval('let s=0; while(' + nums1(2000) + '){s++;break} s')));
+                 parts.push(String(eval('let s=0; for((' + nums(2000) + ');s<1;s++){s=5} s')));
+                 parts.push(String(eval('let r=0; switch(' + nums1(2000) + '){default:r=7} r')));
+                 parts.push(String(eval('let r=0; with(' + nums(2000) + ',{x:9}){r=x} r')));
+                 parts.push(String(eval('try{throw {a:3}}catch({a}){a}')));
+                 parts.push(String(eval('let o={if(a,b){return a+b},for(a){return a*2},while(a){return a+1},switch(a){return a+2},with(a){return a+3}}; o.if(1,2)+o.for(3)+o.while(4)+o.switch(5)+o.with(6)')));
+                 parts.push(String(eval('let o={_v:0,get if(){return 4},set for(v){this._v=v}}; o.for=8; o.if+o._v')));
+                 parts.push(String(eval('let o={get(){return 5},set(v){this._v=v},m(){return this.get()}}; o.set(3); o.m()+o._v')));
+                 parts.push(String(eval('class C{if(a){return a+1} static while(a){return a+2}}; new C().if(1)+C.while(2)')));
+                 parts.push(String(eval('let o={if(...a){return a.length}}; o.if(' + nums(2000) + ')')));
+                 parts.push(String(eval('let o={m(){ if(' + nums1(2000) + '){return 7} return 8}}; o.m()')));
+                 parts.push(String(eval('class C{static{ if(' + nums1(2000) + '){this.x=7} }}; C.x')));
+                 return parts.join('|');
+               }"#,
+        );
+        let out3 = run(
+            &e,
+            "r",
+            "L3",
+            r#"export function update(v) {
+                 const parts = [];
+                 const att = (f) => { try { return f(); } catch (err) { return 'X' + err.name; } };
+                 const names = (n) => Array.from({ length: n }, (_, i) => 'a' + i).join(',');
+                 parts.push(att(() => String(eval('async function f(){ let x=await\n{}, ' + names(2000) + '; return 1 } typeof f'))));
+                 parts.push(att(() => String(eval('async function f(){ let x=await\nPromise, ' + names(2000) + '; return 1 } typeof f'))));
+                 parts.push(att(() => String((async function(){}).constructor('let x=await\n{}, ' + names(2000) + '; return x'))));
+                 parts.push(att(() => String((async function(){}).constructor('let x=await\nPromise, ' + names(2000) + '; return x'))));
+                 parts.push(String(eval('async function f(){ let x=await\nPromise.resolve(7), y=8; return x } typeof f')));
+                 parts.push(att(() => String((async function(){}).constructor('let x=await\nPromise.resolve(7), y=8; return x')())));
+                 parts.push(String(eval('var await=8; let x=await\n,y=2; x+y')));
+                 parts.push(att(() => String(eval('async function f(){ let x=await\nfunction(){}, ' + names(2000) + '; return 1 } typeof f'))));
+                 parts.push(att(() => String(eval('async function f(){ let x=await\n"y", ' + names(2000) + '; return 1 } typeof f'))));
+                 parts.push(att(() => String((async function(){}).constructor('let x=await\n42, ' + names(2000) + '; return x'))));
+                 return parts.join('|');
+               }"#,
+        );
+        let out4 = run(
+            &e,
+            "r",
+            "L4",
+            r#"export function update(v) {
+                 const parts = [];
+                 const att = (f) => { try { return f(); } catch (err) { return 'X' + err.name; } };
+                 parts.push(att(() => String(eval('class C{' + Array.from({ length: 2000 }, (_, i) => '#f' + i + ';').join('') + '} typeof C'))));
+                 parts.push(att(() => String(eval('class C{' + Array.from({ length: 2000 }, (_, i) => '#m' + i + '(){}').join('') + '} typeof C'))));
+                 parts.push(att(() => String(eval('class C{' + Array.from({ length: 2000 }, (_, i) => 'static #s' + i + ';').join('') + '} typeof C'))));
+                 parts.push(att(() => String(eval('class C{' + Array.from({ length: 600 }, (_, i) => 'get #g' + i + '(){return 1} set #g' + i + '(v){}').join('') + '} typeof C'))));
+                 parts.push(att(() => String(eval('class C{' + Array.from({ length: 600 }, (_, i) => 'async #a' + i + '(){} *#h' + i + '(){}').join('') + '} typeof C'))));
+                 parts.push(att(() => String(eval('let C=class{' + Array.from({ length: 2000 }, (_, i) => '#f' + i + ';').join('') + '}; typeof C'))));
+                 parts.push(att(() => String(eval('class C{' + Array.from({ length: 600 }, (_, i) => 'static get #sg' + i + '(){return 1} static set #sg' + i + '(v){}').join('') + '} typeof C'))));
+                 parts.push(att(() => String(eval('class C{' + Array.from({ length: 2000 }, (_, i) => '#f' + i + '=1\n').join('') + '} typeof C'))));
+                 parts.push(att(() => String(eval('class C{' + Array.from({ length: 2000 }, (_, i) => '#\\u0066' + i + ';').join('') + '} typeof C'))));
+                 return parts.join('|');
+               }"#,
+        );
+        let out5 = run(
+            &e,
+            "r",
+            "L5",
+            r#"export function update(v) {
+                 const parts = [];
+                 const att = (f) => { try { return f(); } catch (err) { return 'X' + err.name; } };
+                 const nums = (n) => Array.from({ length: n }, () => '0').join(',');
+                 parts.push(String(eval('class C{#x=1;m(o){return ' + Array.from({ length: 2000 }, () => '#x in o').join('&&') + '}}; new C().m(new C())')));
+                 parts.push(String(eval('let g={}; class C{#x=1; #b=' + Array.from({ length: 2000 }, () => '#x in g').join('&&') + '; m(){return this.#b}}; new C().m()')));
+                 parts.push(String(eval('class C{#x=1;m(){return ' + Array.from({ length: 2000 }, () => 'this.#x').join('+') + '}}; new C().m()')));
+                 parts.push(String(eval('class C{#x=2;#m(){return this.#x} get #g(){return this.#m()} pub(){return this.#g}}; new C().pub()')));
+                 parts.push(String(eval('class C{static #x=5; static m(){return this.#x}}; C.m()')));
+                 parts.push(att(() => String(eval('import {' + Array.from({ length: 2000 }, (_, i) => 'x as a' + i).join(',') + '} from "m"; 1'))));
+                 parts.push(att(() => String(eval('import {x as a} from "m"; 1'))));
+                 parts.push(String(eval('let o={import(...a){return a.length}}; o.import(' + nums(2000) + ')')));
+                 parts.push(String(eval('let o={import:41}; o.import+1')));
+                 parts.push(String(eval('class C{static #s=1; static{ this.y=' + Array.from({ length: 2000 }, () => '#s in this').join('&&') + ' }}; C.y')));
+                 return parts.join('|');
+               }"#,
+        );
+        assert_eq!(
+            format!("{out1}|{out2}|{out3}|{out4}|{out5}"),
+            "XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|7|1|6|7|9|3|30|12|8|6|2000|7|7|XRangeError|XRangeError|XRangeError|XRangeError|function|[object Promise]|10|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|true|false|2000|2|5|XRangeError|XSyntaxError|2000|42|true"
+        );
+        // #3/#2/#4 through the registration prescan.
+        let joined = |n: usize, f: &dyn Fn(usize) -> String| -> String {
+            (0..n).map(|i| f(i)).collect::<Vec<_>>().join(",")
+        };
+        let named_as = joined(2000, &|i| format!("x as a{i}"));
+        let err = e
+            .register_property_script(
+                "bigimpnamed49",
+                "L",
+                &format!("import {{{named_as}}} from 'WEColor'; export function update(v) {{ return v; }}"),
+                "0",
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("RangeError"), "{err}");
+        let named_plain = joined(2000, &|i| format!("a{i}"));
+        let err = e
+            .register_property_script(
+                "bigimpplain49",
+                "L",
+                &format!(
+                    "import {{{named_plain}}} from 'm'; export function update(v) {{ return v; }}"
+                ),
+                "0",
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("RangeError"), "{err}");
+        let mixed = joined(1500, &|i| format!("a{i}"));
+        let err = e
+            .register_property_script(
+                "bigimpmix49",
+                "L",
+                &format!(
+                    "import def49, {{{mixed}}} from 'm'; export function update(v) {{ return v; }}"
+                ),
+                "0",
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("RangeError"), "{err}");
+        let defaults = (0..2000)
+            .map(|i| format!("import d{i} from 'WEColor';"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let err = e
+            .register_property_script(
+                "bigimpdef49",
+                "L",
+                &format!("{defaults} export function update(v) {{ return v; }}"),
+                "0",
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("RangeError"), "{err}");
+        let namespaces = (0..2000)
+            .map(|i| format!("import * as ns{i} from 'WEColor';"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let err = e
+            .register_property_script(
+                "bigimpns49",
+                "L",
+                &format!("{namespaces} export function update(v) {{ return v; }}"),
+                "0",
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("RangeError"), "{err}");
+        let mixed_ns = (0..600)
+            .map(|i| format!("import md{i}, * as mns{i} from 'WEColor';"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let err = e
+            .register_property_script(
+                "bigimpmixns49",
+                "L",
+                &format!("{mixed_ns} export function update(v) {{ return v; }}"),
+                "0",
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("RangeError"), "{err}");
+        let string_named = joined(2000, &|i| format!("\"m{i}\" as a{i}"));
+        let err = e
+            .register_property_script(
+                "bigimpstr49",
+                "L",
+                &format!("import {{{string_named}}} from 'WEColor'; export function update(v) {{ return v; }}"),
+                "0",
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("RangeError"), "{err}");
+        let await_top = format!(
+            "let x49 = await\n{{}}, {}; export function update(v) {{ return v; }}",
+            joined(2000, &|i| format!("a{i}"))
+        );
+        let err = e
+            .register_property_script("bigawait49", "L", &await_top, "0")
+            .unwrap_err();
+        assert!(err.to_string().contains("RangeError"), "{err}");
+        let await_top_ident = "let x49 = await\nfoo49, ".to_string()
+            + &joined(2000, &|i| format!("a{i}"))
+            + "; export function update(v){ return v; }";
+        let err = e
+            .register_property_script("bigawaitid49", "L", &await_top_ident, "0")
+            .unwrap_err();
+        assert!(err.to_string().contains("RangeError"), "{err}");
+        let await_async = "async function f49(){ let x49 = await\nfoo, ".to_string()
+            + &joined(2000, &|i| format!("a{i}"))
+            + "; return 1; } export function update(v){ return v; }";
+        let err = e
+            .register_property_script("bigawaitfn49", "L", &await_async, "0")
+            .unwrap_err();
+        assert!(err.to_string().contains("RangeError"), "{err}");
+        let priv_fields = (0..2000)
+            .map(|i| format!("#f{i};"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let err = e
+            .register_property_script(
+                "bigpriv49",
+                "L",
+                &format!("class C49 {{ {priv_fields} }} export function update(v) {{ return v; }}"),
+                "0",
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("RangeError"), "{err}");
+        // Small imports (all forms plus a side-effect import), a small
+        // await-newline operand, and a small private-in check all
+        // register cleanly.
+        e.register_property_script(
+            "okimp49",
+            "L",
+            "import * as WEMath from 'WEMath'; import { Vec3 as V3 } from 'WEVector'; import WEColor from 'WEColor'; import 'WEMath';\n\
+             async function f49(){ let x = await\nPromise.resolve(1), y = 2; return x + y; }\n\
+             class C49 { #x = 3; m(o){ return #x in o; } }\n\
+             const o49 = { if(a, b){ return a + b; } };\n\
+             export function update(v){ return v + o49.if(1, 2); }",
+            "0",
+        )
+        .unwrap();
     }
 
     #[test]

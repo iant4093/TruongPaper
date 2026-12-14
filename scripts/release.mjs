@@ -288,6 +288,31 @@ function mergeConfigPatches(target, source) {
   return target;
 }
 
+/** One TOML string-scan step at `text[i]`: quote state is `''` (outside any
+ *  string), `"`/`'` (single-line basic/literal), or `"""`/`'''` (multiline).
+ *  Returns the next state and how many chars to advance. Escapes consume the
+ *  next char inside basic strings only (literal strings have none); a
+ *  multiline string closes only on its matching triple delimiter, so a
+ *  lone `'`/`"` inside `'''…'''`/`"""…"""` content never toggles state.
+ *  @param {string} quote @param {string} text @param {number} i
+ *  @returns {[string, number]} */
+function tomlQuoteStep(quote, text, i) {
+  const ch = text[i];
+  if (quote === '"""' || quote === "'''") {
+    if (text.startsWith(quote, i)) return ['', 3];
+    if (quote === '"""' && ch === '\\' && i + 1 < text.length) return [quote, 2];
+    return [quote, 1];
+  }
+  if (quote) {
+    if (ch === '\\' && quote === '"') return [quote, i + 1 < text.length ? 2 : 1];
+    if (ch === quote) return ['', 1];
+    return [quote, 1];
+  }
+  if (text.startsWith('"""', i)) return ['"""', 3];
+  if (text.startsWith("'''", i)) return ["'''", 3];
+  if (ch === '"' || ch === "'") return [ch, 1];
+  return ['', 1];
+}
 /** Split `text` on `separator` occurrences that sit outside strings and
  *  nested brackets — the TOML array/inline-table splitter.
  *  @param {string} text @param {string} separator @returns {string[]} */
@@ -299,11 +324,16 @@ function splitTopLevel(text, separator) {
   for (let i = 0; i < text.length; i += 1) {
     const ch = text[i];
     if (quote) {
-      if (ch === '\\' && quote === '"') i += 1;
-      else if (ch === quote) quote = '';
+      const [nextQuote, advance] = tomlQuoteStep(quote, text, i);
+      quote = nextQuote;
+      i += advance - 1;
       continue;
     }
-    if (ch === '"' || ch === "'") quote = ch;
+    if (ch === '"' || ch === "'") {
+      const [nextQuote, advance] = tomlQuoteStep(quote, text, i);
+      quote = nextQuote;
+      i += advance - 1;
+    }
     else if (ch === '[' || ch === '{') depth += 1;
     else if (ch === ']' || ch === '}') depth -= 1;
     else if (ch === separator && depth === 0) {
@@ -317,18 +347,53 @@ function splitTopLevel(text, separator) {
 /** @param {string} text @returns {unknown} */
 function parseTomlScalarOrComposite(text) {
   const value = text.trim();
+  if (!value) throw new Error('unsupported TOML empty value (minimal TOML subset)');
+  // Multiline literal string: content between the triple quotes is taken
+  // verbatim (no escapes); an immediate newline after the opening
+  // delimiter is trimmed (TOML spec). Checked before the single-line
+  // literal branch, which would otherwise peel only one quote each side.
+  if (value.startsWith("'''")) {
+    if (value.length < 6 || !value.endsWith("'''")) {
+      throw new Error(`unsupported TOML multiline literal string ${value} (unterminated or trailing content, minimal TOML subset)`);
+    }
+    let inner = value.slice(3, -3);
+    if (inner.startsWith('\r\n')) inner = inner.slice(2);
+    else if (inner.startsWith('\n')) inner = inner.slice(1);
+    return inner;
+  }
   if (value.startsWith('"')) {
     try { return JSON.parse(value); } catch { throw new Error(`unsupported TOML string ${value} (minimal TOML subset)`); }
   }
-  if (value.startsWith("'") && value.endsWith("'") && value.length >= 2) return value.slice(1, -1);
+  if (value.startsWith("'")) {
+    // Single-line literal: the closing quote must be the last char and
+    // the content may not contain a quote (a quote inside means the
+    // string already closed and the rest is trailing junk).
+    if (value.length < 2 || !value.endsWith("'") || value.slice(1, -1).includes("'")) {
+      throw new Error(`unsupported TOML string ${value} (unterminated or trailing content, minimal TOML subset)`);
+    }
+    return value.slice(1, -1);
+  }
   if (value === 'true') return true;
   if (value === 'false') return false;
-  if (value.startsWith('[') && value.endsWith(']')) {
+  if (value.startsWith('[')) {
+    if (!value.endsWith(']')) {
+      throw new Error(`unsupported TOML array ${value} (truncated or trailing content, minimal TOML subset)`);
+    }
     const inner = value.slice(1, -1).trim();
     if (!inner) return [];
-    return splitTopLevel(inner, ',').map((p) => p.trim()).filter((p) => p.length > 0).map(parseTomlScalarOrComposite);
+    const parts = splitTopLevel(inner, ',').map((p) => p.trim());
+    // A trailing comma yields one final empty part (allowed in TOML
+    // arrays); any other empty element (`[1,,2]`, `[,1]`) is an error.
+    if (parts.length > 0 && parts[parts.length - 1] === '') parts.pop();
+    if (parts.some((p) => p.length === 0)) {
+      throw new Error(`unsupported TOML array ${value} (empty element, minimal TOML subset)`);
+    }
+    return parts.map(parseTomlScalarOrComposite);
   }
-  if (value.startsWith('{') && value.endsWith('}')) {
+  if (value.startsWith('{')) {
+    if (!value.endsWith('}')) {
+      throw new Error(`unsupported TOML inline table ${value} (truncated or trailing content, minimal TOML subset)`);
+    }
     const inner = value.slice(1, -1).trim();
     /** @type {Record<string, unknown>} */
     const out = {};
@@ -344,11 +409,17 @@ function parseTomlScalarOrComposite(text) {
         for (let ei = 0; ei < part.length; ei += 1) {
           const ech = part[ei];
           if (eqQuote) {
-            if (ech === '\\' && eqQuote === '"') ei += 1;
-            else if (ech === eqQuote) eqQuote = '';
+            const [nextQuote, advance] = tomlQuoteStep(eqQuote, part, ei);
+            eqQuote = nextQuote;
+            ei += advance - 1;
             continue;
           }
-          if (ech === '"' || ech === "'") { eqQuote = ech; continue; }
+          if (ech === '"' || ech === "'") {
+            const [nextQuote, advance] = tomlQuoteStep(eqQuote, part, ei);
+            eqQuote = nextQuote;
+            ei += advance - 1;
+            continue;
+          }
           if (ech === '=') { eq = ei; break; }
         }
         if (eq < 0) throw new Error(`unsupported TOML inline-table entry "${part.trim()}" (minimal TOML subset)`);
@@ -368,7 +439,17 @@ function parseTomlScalarOrComposite(text) {
   }
   if (/^[+-]?[\d_]+(?:\.[\d_]+)?(?:[eE][+-]?[\d_]+)?$/.test(value)) return Number(value.replaceAll('_', ''));
   // Bare tokens (datetimes and other TOML scalars a config may carry):
-  // keep the literal text rather than guessing a conversion.
+  // keep the literal text rather than guessing a conversion — but only a
+  // single bare token: whitespace inside the value is trailing junk
+  // (`1 garbage`, `true false`), except the space separator of an
+  // RFC 3339 datetime (`1979-05-27 07:32:00`).
+  if (/\s/.test(value)) {
+    if (/^\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:\d{2})?$/.test(value)) return value;
+    throw new Error(`unsupported TOML value ${value} (trailing content after the value, minimal TOML subset)`);
+  }
+  if (!/^[A-Za-z0-9_+.:-]+$/.test(value)) {
+    throw new Error(`unsupported TOML value ${value} (minimal TOML subset)`);
+  }
   return value;
 }
 /** @param {string} dottedKey @returns {string[]} */
@@ -480,19 +561,35 @@ function ensureTomlArrayTable(target, dottedKey) {
   throw new Error(`unsupported TOML array-of-tables header "${dottedKey}": "${lastKey}" is already a ${existing === null ? 'null' : typeof existing}, not an array of tables (minimal TOML subset)`);
 }
 /** Strip a `#` comment that sits outside any string (per physical line).
- *  @param {string} line @returns {string} */
-function stripTomlComment(line) {
+ *  `state.triple` carries an open multiline delimiter (`"""`/`'''`) across
+ *  lines: content lines of a multiline string are kept verbatim (a `#`
+ *  there is string content, never a comment), and scanning resumes after
+ *  the closing triple on the line that carries it.
+ *  @param {string} line @param {{ triple: string }} state @returns {string} */
+function stripTomlComment(line, state) {
   let quote = '';
+  let triple = state.triple;
   for (let i = 0; i < line.length; i += 1) {
     const ch = line[i];
+    if (triple) {
+      if (line.startsWith(triple, i)) { triple = ''; i += 2; }
+      continue;
+    }
     if (quote) {
-      if (ch === '\\' && quote === '"') i += 1;
-      else if (ch === quote) quote = '';
+      const [nextQuote, advance] = tomlQuoteStep(quote, line, i);
+      quote = nextQuote;
+      i += advance - 1;
+      continue;
+    }
+    if (line.startsWith('"""', i) || line.startsWith("'''", i)) {
+      triple = line.slice(i, i + 3);
+      i += 2;
       continue;
     }
     if (ch === '"' || ch === "'") quote = ch;
-    else if (ch === '#') return line.slice(0, i);
+    else if (ch === '#') { state.triple = triple; return line.slice(0, i); }
   }
+  state.triple = triple;
   return line;
 }
 /** Minimal TOML subset sufficient for Tauri config files: table headers
@@ -505,7 +602,8 @@ function parseTomlMinimal(text, label) {
   /** @type {Record<string, unknown>} */
   const root = {};
   let current = root;
-  const lines = text.split(/\r?\n/).map(stripTomlComment);
+  const commentState = { triple: '' };
+  const lines = text.split(/\r?\n/).map((line) => stripTomlComment(line, commentState));
   let pending = '';
   /** @param {string} line */
   const flushLine = (line) => {
@@ -531,11 +629,17 @@ function parseTomlMinimal(text, label) {
     for (let ei = 0; ei < trimmed.length; ei += 1) {
       const ech = trimmed[ei];
       if (eqQuote) {
-        if (ech === '\\' && eqQuote === '"') ei += 1;
-        else if (ech === eqQuote) eqQuote = '';
+        const [nextQuote, advance] = tomlQuoteStep(eqQuote, trimmed, ei);
+        eqQuote = nextQuote;
+        ei += advance - 1;
         continue;
       }
-      if (ech === '"' || ech === "'") { eqQuote = ech; continue; }
+      if (ech === '"' || ech === "'") {
+        const [nextQuote, advance] = tomlQuoteStep(eqQuote, trimmed, ei);
+        eqQuote = nextQuote;
+        ei += advance - 1;
+        continue;
+      }
       if (ech === '=') { eq = ei; break; }
     }
     if (eq < 0) throw new Error(`${label}: unsupported TOML line "${trimmed}" (minimal TOML subset)`);
@@ -549,20 +653,34 @@ function parseTomlMinimal(text, label) {
     for (let i = 0; i < pending.length; i += 1) {
       const ch = pending[i];
       if (quote) {
-        if (ch === '\\' && quote === '"') i += 1;
-        else if (ch === quote) quote = '';
+        const [nextQuote, advance] = tomlQuoteStep(quote, pending, i);
+        quote = nextQuote;
+        i += advance - 1;
         continue;
       }
-      if (ch === '"' || ch === "'") quote = ch;
+      if (ch === '"' || ch === "'") {
+        const [nextQuote, advance] = tomlQuoteStep(quote, pending, i);
+        quote = nextQuote;
+        i += advance - 1;
+      }
       else if (ch === '[' || ch === '{') depth += 1;
       else if (ch === ']' || ch === '}') depth -= 1;
+    }
+    if (depth < 0) {
+      throw new Error(`${label}: unbalanced TOML brackets/braces in "${pending.trim()}" (minimal TOML subset)`);
     }
     if (depth <= 0 && !quote) {
       flushLine(pending);
       pending = '';
     }
   }
-  if (pending.trim()) flushLine(pending);
+  // Anything left unflushed is truncated by definition (the loop above
+  // only carries a line forward while a bracket depth is open or a
+  // string is unterminated): an explicit error, never a bare-token
+  // flush that silently misreads `[1, 2` or `'abc` as a literal value.
+  if (pending.trim()) {
+    throw new Error(`${label}: truncated TOML value (unterminated string or unbalanced brackets): "${pending.trim()}" (minimal TOML subset)`);
+  }
   return root;
 }
 /** Minimal JSON5 fallback: strip comments (string-aware), drop trailing
@@ -592,6 +710,9 @@ function parseJson5Minimal(text, label) {
     if (ch === '/' && next === '*') {
       i += 2;
       while (i < text.length && !(text[i] === '*' && text[i + 1] === '/')) i += 1;
+      if (i >= text.length) {
+        throw new Error(`${label}: unterminated block comment in JSON5 (minimal subset)`);
+      }
       i += 1;
       withoutComments += ' ';
       continue;

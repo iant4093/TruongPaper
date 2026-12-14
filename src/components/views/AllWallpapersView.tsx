@@ -1538,11 +1538,15 @@ export const AllWallpapersView: React.FC<{
   const softFailedRetryInFlightRef = useRef(false);
   const [softFailedRetrying, setSoftFailedRetrying] = useState(false);
   const onLoadFailedRetry = (event: React.MouseEvent<HTMLButtonElement>) => {
+    // Guarded activeElement read BEFORE setting the in-flight guard: a
+    // throwing read must not strand the guard (every later Retry dead).
+    let activeElAtClick: unknown = null;
+    try { activeElAtClick = document.activeElement; } catch { activeElAtClick = null; }
     if (loadFailedRetrying || loadFailedRetryInFlightRef.current) return;
     loadFailedRetryInFlightRef.current = true;
     const flight = ++loadFailedRetrySeqRef.current;
     const retryButton = event.currentTarget;
-    const hadFocusAtInitiation = document.activeElement === event.currentTarget || loadFailedHadFocusRef.current;
+    const hadFocusAtInitiation = activeElAtClick === event.currentTarget || loadFailedHadFocusRef.current;
     loadFailedHadFocusRef.current = hadFocusAtInitiation;
     loadFailedInitiationHadFocusRef.current = hadFocusAtInitiation;
     setLoadFailedRetrying(true);
@@ -1555,7 +1559,15 @@ export const AllWallpapersView: React.FC<{
         if (loadFailedRetrySeqRef.current !== flight) return;
         loadFailedRetryInFlightRef.current = false;
         setLoadFailedRetrying(false);
-        if (!rejected) return;
+        if (!rejected) {
+          // Resolved but the block persists (loadFailed still standing in
+          // the store — superseded/seeded): the success unmount path owns
+          // nothing here, so fall through to the same refocus-Retry +
+          // initiation-clear recovery as a rejection instead of stranding
+          // focus on <body> with stale initiation refs.
+          const persists = ((): boolean => { try { return !!useAppStore.getState().loadFailed; } catch { return false; } })();
+          if (!persists) return;
+        }
         // Disabled-now focus recovery on rejection (mirroring the
         // Workshop Installed retry): the focused button's disable-drop
         // stranded focus on <body>; hand it back to the re-enabled Retry
@@ -1578,11 +1590,15 @@ export const AllWallpapersView: React.FC<{
       });
   };
   const onSoftFailedRetry = (event: React.MouseEvent<HTMLButtonElement>) => {
+    // Guarded activeElement read BEFORE setting the in-flight guard (see
+    // onLoadFailedRetry): a throwing read must not strand the guard.
+    let activeElAtClick: unknown = null;
+    try { activeElAtClick = document.activeElement; } catch { activeElAtClick = null; }
     if (softFailedRetrying || softFailedRetryInFlightRef.current) return;
     softFailedRetryInFlightRef.current = true;
     const flight = ++softFailedRetrySeqRef.current;
     const retryButton = event.currentTarget;
-    const hadFocusAtInitiation = document.activeElement === event.currentTarget || softFailedHadFocusRef.current;
+    const hadFocusAtInitiation = activeElAtClick === event.currentTarget || softFailedHadFocusRef.current;
     softFailedHadFocusRef.current = hadFocusAtInitiation;
     softFailedInitiationHadFocusRef.current = hadFocusAtInitiation;
     setSoftFailedRetrying(true);
@@ -1595,7 +1611,18 @@ export const AllWallpapersView: React.FC<{
         if (softFailedRetrySeqRef.current !== flight) return;
         softFailedRetryInFlightRef.current = false;
         setSoftFailedRetrying(false);
-        if (!rejected) return;
+        if (!rejected) {
+          // Resolved but the soft block persists (playlistsLoaded still
+          // false in the fresh store state): same refocus-Retry +
+          // initiation-clear recovery as a rejection (see load-failed).
+          const persists = ((): boolean => {
+            try {
+              const s = useAppStore.getState();
+              return !!s.loaded && !s.loadFailed && !s.playlistsLoaded;
+            } catch { return false; }
+          })();
+          if (!persists) return;
+        }
         const shouldRecover = hadFocusAtInitiation && softFailedInitiationHadFocusRef.current;
         softFailedHadFocusRef.current = false;
         softFailedInitiationHadFocusRef.current = false;
@@ -1787,15 +1814,17 @@ export const AllWallpapersView: React.FC<{
               // alone would re-enable Retry during a store-level refill).
               if (offlineRetryInFlightRef.current || useAppStore.getState().photoStatus?.isRefilling) return;
               const flight = ++offlineRetryFlightRef.current;
+              const retryButton = event.currentTarget;
               const hadFocus = document.activeElement === event.currentTarget || offlineRetryHadFocusRef.current;
               offlineRetryInFlightRef.current = true;
               setOfflineRetrying(true);
               offlineRetryAwayRef.current = false;
+              let rejected = false;
               let retryPromise2: Promise<void>;
               try { retryPromise2 = Promise.resolve(retryPhotoNow()); }
               catch (err) { retryPromise2 = Promise.reject(err); }
               void retryPromise2
-                .catch((e) => toast.error(e, 'Could not reconnect'))
+                .catch((e) => { rejected = true; toast.error(e, 'Could not reconnect'); })
                 .finally(() => {
                   if (offlineRetryFlightRef.current !== flight) return;
                   offlineRetryInFlightRef.current = false;
@@ -1807,6 +1836,9 @@ export const AllWallpapersView: React.FC<{
                   // initiation snapshot (a focusin-outside + blur before the
                   // settle is the disable-drop simulation); away trackers
                   // clear it again on any move after this scheduling.
+                  // Still offline / rejected: the notice (and its Retry)
+                  // survives and re-enables — return focus to that Retry,
+                  // and go to search ONLY on a landed success.
                   if (hadFocus) offlineRetryHadFocusRef.current = true;
                   if (hadFocus) requestAnimationFrame(() => {
                     // Recheck the had-focus record at frame time: the flight
@@ -1814,7 +1846,12 @@ export const AllWallpapersView: React.FC<{
                     // pointerdown/focusin only clears this ref (the away
                     // flag, gated on the flight, never sees it).
                     if (!offlineRetryHadFocusRef.current) return;
-                    if (document.activeElement === document.body && !offlineRetryAwayRef.current) searchRef.current?.focus();
+                    if (document.activeElement !== document.body || offlineRetryAwayRef.current) return;
+                    const stillOffline = ((): boolean => {
+                      try { return useAppStore.getState().photoStatus?.offline === true; } catch { return false; }
+                    })();
+                    if ((rejected || stillOffline) && retryButton.isConnected && !retryButton.disabled) retryButton.focus();
+                    else searchRef.current?.focus();
                   });
                 });
             }}>Retry now</button>

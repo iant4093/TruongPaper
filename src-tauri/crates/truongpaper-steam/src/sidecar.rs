@@ -1379,7 +1379,19 @@ fn windows_cim_csv() -> Option<String> {
             }
             _ => {
                 let _ = child.kill();
-                let _ = child.wait();
+                // Bounded reap: never an unbounded `wait()` — a killed
+                // child that somehow wedges in exit would otherwise hang
+                // the kill path forever (mirrors `run_bounded_command`).
+                let reap_deadline = Instant::now() + Duration::from_millis(500);
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(_)) => break,
+                        Ok(None) if Instant::now() < reap_deadline => {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        _ => break,
+                    }
+                }
                 // Bounded wait for the reader, then detach by dropping `rx`.
                 let _ = rx.recv_timeout(Duration::from_millis(500));
                 return None;

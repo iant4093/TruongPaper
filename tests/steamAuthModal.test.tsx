@@ -572,6 +572,58 @@ describe('<SteamAuthModal />', () => {
     expect(invokeMock).toHaveBeenCalledWith('steam_login_qr', undefined);
   });
 
+  it('round-49 #95: QR DRAW-FAILURE legs — null 2d context and throwing draw each flip to the retry button (never a blank canvas posing as ready); a fresh usable matrix after heal redraws; retry click starts a session', async () => {
+    const usableMatrix = [[true, false], [false, true]];
+    // Phase A — getContext returns NULL: retry state, no ready text.
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(() => null as never);
+    await act(async () => {
+      useAppStore.setState({ authModalOpen: true, qrMatrix: usableMatrix as never });
+      render(<SteamAuthModal />);
+    });
+    expect(document.querySelector('canvas'), 'null ctx').toBeNull();
+    expect(screen.queryByText('QR code ready'), 'null ctx').toBeNull();
+    expect(screen.getByRole('button', { name: /QR code/ }), 'null ctx retry offered').toBeTruthy();
+    expect(ctx.rects, 'null ctx drew nothing').toEqual([]);
+    cleanup();
+    // Phase B — getContext THROWS: same retry state, no escape.
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(() => { throw new Error('getContext exploded49'); });
+    await act(async () => {
+      useAppStore.setState({ authModalOpen: true, qrMatrix: usableMatrix as never });
+      render(<SteamAuthModal />);
+    });
+    expect(document.querySelector('canvas'), 'throwing ctx').toBeNull();
+    expect(screen.getByRole('button', { name: /QR code/ }), 'throwing ctx retry offered').toBeTruthy();
+    cleanup();
+    // Phase C — context DRAW throws (fillRect): retry state.
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(
+      () => ({ fillStyle: '', fillRect: () => { throw new Error('fillRect exploded49'); } }) as never,
+    );
+    await act(async () => {
+      useAppStore.setState({ authModalOpen: true, qrMatrix: usableMatrix as never });
+      render(<SteamAuthModal />);
+    });
+    expect(document.querySelector('canvas'), 'throwing fillRect').toBeNull();
+    expect(screen.queryByText('QR code ready'), 'throwing fillRect').toBeNull();
+    expect(screen.getByRole('button', { name: /QR code/ }), 'throwing fillRect retry offered').toBeTruthy();
+    // Retry click starts a fresh QR session from the failure state.
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /QR code/ })); });
+    expect(invokeMock).toHaveBeenCalledWith('steam_login_qr', undefined);
+    cleanup();
+    // Phase D — heal: a NEW usable matrix resets the draw-failure state
+    // and redraws for real (canvas + ready, rects painted).
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(
+      () => ctx as unknown as CanvasRenderingContext2D,
+    );
+    ctx.rects.length = 0;
+    await act(async () => {
+      useAppStore.setState({ authModalOpen: true, qrMatrix: [[false, true], [true, false]] as never });
+      render(<SteamAuthModal />);
+    });
+    expect(document.querySelector('canvas'), 'healed redraw').toBeTruthy();
+    expect(screen.getByText('QR code ready'), 'healed redraw').toBeTruthy();
+    expect(ctx.rects.length).toBeGreaterThan(0);
+  });
+
   it('round-45 #95: usableQrMatrix corrupt shapes — non-array/empty/empty-row/corrupt-row/all-light/single-light/throwing-cell all render the retry state, never a canvas', async () => {
     const throwingCellRow: unknown[] = [true];
     Object.defineProperty(throwingCellRow, '0', {

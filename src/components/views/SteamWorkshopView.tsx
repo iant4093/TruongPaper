@@ -618,8 +618,17 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
       // keeps blocking, via the check below.
       if (focusedId && focusedId !== id) {
         const escaped = escapeCssAttributeValue(focusedId);
-        const mounted = !!downloadsById && focusedId in downloadsById
-          && !!safeQuerySelector(`.download-card[data-workshop-id="${escaped}"]`);
+        // Non-object map guard: `focusedId in downloadsById` throws on a
+        // null/primitive (string/number) map — only an object/function map
+        // can contain the id; a throwing `in`/query reads as not mounted.
+        const mounted = ((): boolean => {
+          try {
+            const map: unknown = downloadsById;
+            if (!map || (typeof map !== 'object' && typeof map !== 'function')) return false;
+            return focusedId in (map as Record<string, unknown>)
+              && !!safeQuerySelector(`.download-card[data-workshop-id="${escaped}"]`);
+          } catch { return false; }
+        })();
         if (!mounted) { focusedDownloadIdRef.current = null; focusedId = null; }
       }
       if (focusedId && focusedId !== id) return false;
@@ -833,7 +842,18 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
                   try { retryPromise = Promise.resolve(downloadWorkshopItem(d.workshopId)); }
                   catch (err) { retryPromise = Promise.reject(err); }
                   void retryPromise
-                    .catch((e) => { if (!isCancelMessage(e)) toast.error(e, 'Download failed'); })
+                    .catch((e) => {
+                      // Generation check like the cancel legs: a retry whose
+                      // flight was dismissed/superseded while pending (the
+                      // dismiss bumped the generation, or a newer flight
+                      // claimed it) must not toast over that settlement.
+                      let genNow = flightGen;
+                      try { genNow = downloadFlightGenRef.current.get(d.workshopId) ?? 0; } catch { genNow = flightGen; }
+                      if (genNow !== flightGen) return;
+                      let cancelledMsg = false;
+                      try { cancelledMsg = isCancelMessage(e); } catch { cancelledMsg = false; }
+                      if (!cancelledMsg) toast.error(e, 'Download failed');
+                    })
                     .finally(() => {
                       const genNow = downloadFlightGenRef.current.get(d.workshopId) ?? 0;
                       const ownsFlight = genNow === flightGen

@@ -5303,3 +5303,96 @@ describe('round-48 #91 mockTauri legs (shell|open + verbatim trust)', () => {
     }
   });
 });
+
+describe('round-49 #91 mockTauri legs (playlist_save seq-form + svgThumb escape)', () => {
+  it('playlist_save SEQ-form: full seq (playlist + items + transition) normalizes to map form and stores; truncated seq takes defaults; over-long/holey/empty-items seqs reject without storing', () => {
+    const backend = createMockBackend(() => {}, () => {});
+    // Full seq form: [id, name, mode, interval, items(seq), transition(seq)].
+    const saved = backend.handle('playlist_save', {
+      playlist: [
+        'pl-seq49', 'Seq49', 'mixed', 120,
+        [['workshop', ' workshop:2841928371 '], ['photo_api_draw']],
+        ['crossfade', 1.5],
+      ],
+    }) as { playlistId: string; name: string; mode: string; intervalSeconds: number; items: unknown[]; transition: unknown };
+    expect(saved.playlistId).toBe('pl-seq49');
+    expect(saved.name).toBe('Seq49');
+    expect(saved.mode).toBe('mixed');
+    expect(saved.intervalSeconds).toBe(120);
+    expect(saved.items).toEqual([
+      { kind: 'workshop', wallpaperId: 'workshop:2841928371' },
+      { kind: 'photo_api_draw' },
+    ]);
+    expect(saved.transition).toEqual({ type: 'crossfade', durationSeconds: 1.5 });
+    const listed = backend.handle('playlist_list', {}) as Array<{ playlistId: string }>;
+    expect(listed.some((p) => p.playlistId === 'pl-seq49')).toBe(true);
+    // Truncated seq (no transition element): defaults apply.
+    const truncated = backend.handle('playlist_save', {
+      playlist: ['pl-trunc49', 'Trunc49', 'photos_only', 60, [['photo_api_draw']]],
+    }) as { playlistId: string; intervalSeconds: number; items: unknown[]; transition?: unknown };
+    expect(truncated.playlistId).toBe('pl-trunc49');
+    expect(truncated.intervalSeconds).toBe(60);
+    expect(truncated.items).toEqual([{ kind: 'photo_api_draw' }]);
+    expect(truncated.transition).toBeUndefined();
+    // Over-long seq (>6 fields) rejects and stores nothing.
+    expect(() => backend.handle('playlist_save', {
+      playlist: ['pl-long49', 'Long49', 'mixed', 60, [['photo_api_draw']], null, 'extra'],
+    })).toThrow(/at most 6 fields/);
+    // Seq with a HOLE at the items index (serializes as null) rejects.
+    const holey: unknown[] = ['pl-hole49', 'Hole49', 'mixed', 60];
+    holey.length = 5; // index 4 is a hole
+    expect(() => backend.handle('playlist_save', { playlist: holey })).toThrow(/items must be an array/);
+    // Truncated seq missing items entirely: empty-items rejection.
+    expect(() => backend.handle('playlist_save', {
+      playlist: ['pl-noitems49', 'NoItems49'],
+    })).toThrow(/at least one item/);
+    const after = backend.handle('playlist_list', {}) as Array<{ playlistId: string }>;
+    expect(after.some((p) => p.playlistId === 'pl-long49')).toBe(false);
+    expect(after.some((p) => p.playlistId === 'pl-hole49')).toBe(false);
+    expect(after.some((p) => p.playlistId === 'pl-noitems49')).toBe(false);
+  });
+
+  it('playlist_save SEQ-form single-read elements: a per-read-varying element getter is read ONCE (first value wins, read count 1); a throwing element getter surfaces without storing', () => {
+    const backend = createMockBackend(() => {}, () => {});
+    const seq: unknown[] = ['pl-vary49', '', 'photos_only', 60, [['photo_api_draw']]];
+    let nameReads = 0;
+    Object.defineProperty(seq, '1', {
+      configurable: true, enumerable: true,
+      get() {
+        nameReads += 1;
+        return nameReads === 1 ? 'First49' : 'Second49-EVIL';
+      },
+    });
+    const saved = backend.handle('playlist_save', { playlist: seq }) as { playlistId: string; name: string };
+    expect(saved.name).toBe('First49');
+    expect(nameReads).toBe(1);
+    // Throwing element getter: handle throws, nothing stored.
+    const badSeq: unknown[] = ['pl-throw49', 'Throw49', 'mixed', 60, [['photo_api_draw']]];
+    Object.defineProperty(badSeq, '2', {
+      configurable: true, enumerable: true,
+      get() { throw new Error('seq element getter exploded49'); },
+    });
+    expect(() => backend.handle('playlist_save', { playlist: badSeq })).toThrow(/seq element getter exploded49/);
+    const listed = backend.handle('playlist_list', {}) as Array<{ playlistId: string }>;
+    expect(listed.some((p) => p.playlistId === 'pl-throw49')).toBe(false);
+  });
+
+  it('svgThumb previewPath XML-escape: a local-import file stem carrying XML metacharacters is escaped in the decoded SVG (no raw tag injection, & and " entity-escaped)', () => {
+    const backend = createMockBackend(() => {}, () => {});
+    const imported = backend.handle('library_import_local', {
+      path: '/tmp/<script>&"x.mp4',
+    }) as { previewPath?: string; title?: string };
+    expect(typeof imported.previewPath).toBe('string');
+    const prefix = 'data:image/svg+xml;charset=utf-8,';
+    expect(imported.previewPath!.startsWith(prefix)).toBe(true);
+    const decoded = decodeURIComponent(imported.previewPath!.slice(prefix.length));
+    // The label is the first 12 code points of the stem: `<script>&"x`
+    // must arrive ENTITY-escaped, never as raw markup.
+    expect(decoded).not.toContain('<script>');
+    expect(decoded).toContain('&lt;script&gt;&amp;&quot;x');
+    // `&` in the stem escapes to &amp; (ampersand-first ordering: a
+    // late-escape mutant would double-escape the &lt; sequences).
+    expect(decoded).toContain('&amp;');
+    expect(decoded).not.toContain('&amp;lt;');
+  });
+});

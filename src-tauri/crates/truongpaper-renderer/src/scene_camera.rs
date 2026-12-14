@@ -271,6 +271,21 @@ pub fn collect_camera_objects(raw_scene: &Value) -> Vec<CameraObjectRef> {
                         continue;
                     }
                 }
+                return v;
+            }
+            // Multi-key wrapper at the scene root or an `objects`
+            // entry (`{"value": {…}, "extra": …}`): both positions
+            // (root, entry) require an object payload, so
+            // failure-unwrap when the `value` member actually is an
+            // object/array instead of losing the whole scene/entry.
+            if matches!(v, Value::Object(_)) {
+                let failed = crate::scene_assets::failure_value_member_unwrap(v);
+                if !std::ptr::eq(failed, v)
+                    && (failed.is_object() || matches!(failed, Value::Array(_)))
+                {
+                    v = failed;
+                    continue;
+                }
             }
             return v;
         }
@@ -321,9 +336,14 @@ pub fn collect_camera_objects(raw_scene: &Value) -> Vec<CameraObjectRef> {
         .enumerate()
         .filter_map(|(object_index, o)| {
             let o = unwrap_wrappers(o);
+            // Presence check failure-unwraps too: a multi-key
+            // `{"value": null, "extra": …}` camera is an absent
+            // camera (the raw object is not null, so the plain
+            // unwrap reported a camera that does not exist), and
+            // `{"value": {…}, "extra": …}` is a present one.
             let is_camera = o
                 .get("camera")
-                .map(unwrap_camera_value)
+                .map(crate::scene_assets::scalar_unwrapped)
                 .is_some_and(|c| !c.is_null());
             is_camera.then(|| CameraObjectRef {
                 object_index,

@@ -365,6 +365,34 @@ pub fn poll_desktop_cursor_macos(
     Some((norm_x, norm_y, left_pressed))
 }
 
+/// Sanity bound for a macOS normal-window bounds component
+/// (round-49): finite but absurd magnitudes (a corrupt/hostile
+/// `CFNumber` reading back `1e308`, say) are beyond any plausible
+/// display geometry — a virtual desktop is at most tens of thousands
+/// of points across — so a component past this generous cap is
+/// rejected as an incomplete-list case (counted unknown) instead of
+/// admitting a rect that covers (or misses) everything.
+#[cfg(any(target_os = "macos", test))]
+const MACOS_WINDOW_BOUNDS_MAX_MAGNITUDE: f64 = 1_000_000.0;
+
+/// Whether one macOS normal-window bounds reading is plausible:
+/// finite, non-degenerate (`w`/`h > 1`, as before), and every
+/// component within [`MACOS_WINDOW_BOUNDS_MAX_MAGNITUDE`]. Pure so
+/// the magnitude cap is testable off macOS.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn macos_normal_window_bounds_plausible(x: f64, y: f64, w: f64, h: f64) -> bool {
+    w > 1.0
+        && h > 1.0
+        && x.is_finite()
+        && y.is_finite()
+        && w.is_finite()
+        && h.is_finite()
+        && x.abs() <= MACOS_WINDOW_BOUNDS_MAX_MAGNITUDE
+        && y.abs() <= MACOS_WINDOW_BOUNDS_MAX_MAGNITUDE
+        && w <= MACOS_WINDOW_BOUNDS_MAX_MAGNITUDE
+        && h <= MACOS_WINDOW_BOUNDS_MAX_MAGNITUDE
+}
+
 /// The collected bounds are `Some` (known) only when no window was
 /// skipped for a missing/unreadable `kCGWindowLayer` or missing
 /// bounds (round-39; layer, round-44): such a window could be an
@@ -564,18 +592,14 @@ pub fn query_normal_window_bounds_macos() -> Option<Vec<ScreenRect>> {
         if let (Some(x), Some(y), Some(w), Some(h)) =
             (get_f64(&k_x), get_f64(&k_y), get_f64(&k_w), get_f64(&k_h))
         {
-            // Finite bounds only (round-43): a non-finite component, or a
-            // degenerate `w`/`h <= 1`, is the same incomplete-list case as
-            // a missing bounds entry — counted below so the list reads
-            // unknown (`None`) instead of silently dropping a possible
-            // cover (or pushing an infinite rect `w > 1.0` would admit).
-            if w > 1.0
-                && h > 1.0
-                && x.is_finite()
-                && y.is_finite()
-                && w.is_finite()
-                && h.is_finite()
-            {
+            // Finite, plausible-magnitude bounds only (round-43, cap
+            // round-49): a non-finite or absurd-magnitude finite
+            // component, or a degenerate `w`/`h <= 1`, is the same
+            // incomplete-list case as a missing bounds entry — counted
+            // below so the list reads unknown (`None`) instead of
+            // silently dropping a possible cover (or pushing an
+            // infinite/absurd rect `w > 1.0` would admit).
+            if macos_normal_window_bounds_plausible(x, y, w, h) {
                 rects.push(ScreenRect::new(x, y, w, h));
             } else {
                 skipped_incomplete += 1;
@@ -697,6 +721,58 @@ mod tests {
         assert_eq!(macos_window_list_or_unknown(vec![], 1), None);
         let some_rects = vec![ScreenRect::new(0.0, 0.0, 100.0, 100.0)];
         assert_eq!(macos_window_list_or_unknown(some_rects, 2), None);
+    }
+
+    #[test]
+    fn macos_normal_window_bounds_reject_absurd_magnitudes() {
+        // Ordinary and generously large window geometry passes.
+        assert!(macos_normal_window_bounds_plausible(
+            0.0, 0.0, 1920.0, 1080.0
+        ));
+        assert!(macos_normal_window_bounds_plausible(
+            -20_000.0, -10_000.0, 30_000.0, 20_000.0
+        ));
+        assert!(macos_normal_window_bounds_plausible(
+            1_000_000.0,
+            -1_000_000.0,
+            1_000_000.0,
+            1_000_000.0
+        ));
+        // Absurd finite magnitudes (round-49) are rejected in every
+        // component, however finite they are.
+        assert!(!macos_normal_window_bounds_plausible(
+            1e308, 0.0, 100.0, 100.0
+        ));
+        assert!(!macos_normal_window_bounds_plausible(
+            0.0, -1e12, 100.0, 100.0
+        ));
+        assert!(!macos_normal_window_bounds_plausible(
+            0.0,
+            0.0,
+            2_000_000.0,
+            100.0
+        ));
+        assert!(!macos_normal_window_bounds_plausible(
+            0.0,
+            0.0,
+            100.0,
+            1_000_001.0
+        ));
+        // Non-finite and degenerate readings stay rejected (round-43).
+        assert!(!macos_normal_window_bounds_plausible(
+            f64::NAN,
+            0.0,
+            100.0,
+            100.0
+        ));
+        assert!(!macos_normal_window_bounds_plausible(
+            0.0,
+            0.0,
+            f64::INFINITY,
+            100.0
+        ));
+        assert!(!macos_normal_window_bounds_plausible(0.0, 0.0, 1.0, 100.0));
+        assert!(!macos_normal_window_bounds_plausible(0.0, 0.0, 100.0, 0.0));
     }
 
     #[test]

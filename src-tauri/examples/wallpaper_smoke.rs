@@ -1022,11 +1022,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     // Bloom halo: red bleed OUTSIDE the child's rect
                     // (child is 8x8 centred near (48, 32): cols
-                    // ~44..52, rows ~28..36). A red-dominant pixel a
-                    // few px past the edge can only come from the
-                    // bloom blur/combine, not the tint pass itself.
+                    // 44..=51, rows 28..=36), bounded to a halo band
+                    // around that rect — within 8px on every side,
+                    // above and below included — so red elsewhere in
+                    // the frame (a far-away red pixel in the same row
+                    // band) cannot fake a halo. A red-dominant pixel
+                    // in the band can only come from the bloom
+                    // blur/combine, not the tint pass itself.
                     let (x, y) = ((idx % 64) as i32, (idx / 64) as i32);
-                    let outside_child = !(44..=51).contains(&x) && (26..=37).contains(&y);
+                    let dx = if x < 44 {
+                        44 - x
+                    } else if x > 51 {
+                        x - 51
+                    } else {
+                        0
+                    };
+                    let dy = if y < 28 {
+                        28 - y
+                    } else if y > 36 {
+                        y - 36
+                    } else {
+                        0
+                    };
+                    let outside_child = (dx > 0 || dy > 0) && dx <= 8 && dy <= 8;
                     if outside_child && r > halo_max {
                         halo_max = r;
                     }

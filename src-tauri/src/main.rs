@@ -130,7 +130,11 @@ fn split_directives(raw: &str) -> Vec<&str> {
             }
         }
         match ch {
-            '"' if quote_starts_field_value(prev_significant, stack.last() == Some(&'{')) => {
+            '"' if quote_starts_field_value(
+                prev_significant,
+                brace_depth == 1 && stack.last() == Some(&'{'),
+            ) =>
+            {
                 in_quote = true;
             }
             '[' => {
@@ -274,9 +278,23 @@ fn trim_punctuation_padding(directive: &str) -> String {
     // the escaped char instead of the pre-escape char, so e.g. `=\a"..."`
     // missed that the quote starts a field value.
     let mut prev_significant: Option<char> = None;
+    // Verbose (`(?x)`) state per `(` frame (+ base state), so `#`
+    // comment content is preserved verbatim and pushes/pops nothing,
+    // toggles no quotes, and its whitespace is never trimmed.
+    let mut verbose_frames: Vec<(bool, bool)> = Vec::new();
+    let mut base_verbose = false;
+    let mut in_comment = false;
     let mut i = 0;
     while i < chars.len() {
         let ch = chars[i];
+        if in_comment {
+            out.push(ch);
+            if ch == '\n' {
+                in_comment = false;
+            }
+            i += 1;
+            continue;
+        }
         if in_quote {
             out.push(ch);
             if escaped {
@@ -320,6 +338,18 @@ fn trim_punctuation_padding(directive: &str) -> String {
                 }
             }
         }
+        if ch == '#' && !matches!(stack.last(), Some(Frame::Class)) {
+            let current_verbose = verbose_frames
+                .last()
+                .map(|frame| frame.0)
+                .unwrap_or(base_verbose);
+            if current_verbose {
+                in_comment = true;
+                out.push(ch);
+                i += 1;
+                continue;
+            }
+        }
         if ch == '\\' {
             escaped = true;
             out.push(ch);
@@ -332,7 +362,10 @@ fn trim_punctuation_padding(directive: &str) -> String {
             // mid-value quote is regex content (see
             // `quote_starts_field_value`).
             let stack_top_is_brace = matches!(stack.last(), Some(Frame::Brace));
-            if quote_starts_field_value(prev_significant, stack_top_is_brace) {
+            if quote_starts_field_value(
+                prev_significant,
+                stack_top_is_brace && brace_in_values.len() == 1,
+            ) {
                 in_quote = true;
             }
             prev_significant = Some('"');
@@ -444,6 +477,11 @@ fn trim_punctuation_padding(directive: &str) -> String {
             }
             '(' => {
                 if !matches!(stack.last(), Some(Frame::Class)) {
+                    let enclosing = verbose_frames
+                        .last()
+                        .map(|frame| frame.0)
+                        .unwrap_or(base_verbose);
+                    verbose_frames.push(group_verbose_state(&chars, i + 1, enclosing));
                     stack.push(Frame::Paren);
                     class_stage.push(2);
                 }
@@ -467,6 +505,14 @@ fn trim_punctuation_padding(directive: &str) -> String {
                 if matches!(stack.last(), Some(Frame::Paren)) {
                     stack.pop();
                     class_stage.pop();
+                    if let Some((frame_verbose, flag_directive)) = verbose_frames.pop() {
+                        if flag_directive {
+                            match verbose_frames.last_mut() {
+                                Some(parent) => parent.0 = frame_verbose,
+                                None => base_verbose = frame_verbose,
+                            }
+                        }
+                    }
                 }
             }
             '}' => {
@@ -593,7 +639,11 @@ fn level_separator_index(directive: &str) -> Option<usize> {
             }
         }
         match ch {
-            '"' if quote_starts_field_value(prev_significant, stack.last() == Some(&'{')) => {
+            '"' if quote_starts_field_value(
+                prev_significant,
+                brace_depth == 1 && stack.last() == Some(&'{'),
+            ) =>
+            {
                 in_quote = true;
             }
             '[' => {
@@ -696,7 +746,18 @@ fn directive_has_unbalanced(segment: &str) -> bool {
     let mut in_quote = false;
     let mut escaped = false;
     let mut prev_significant: Option<char> = None;
-    for ch in segment.chars() {
+    // Verbose (`(?x)`) state per `(` frame (+ base state), so `#`
+    // comment content pushes/pops nothing and toggles no quotes.
+    let mut verbose_frames: Vec<(bool, bool)> = Vec::new();
+    let mut base_verbose = false;
+    let mut in_comment = false;
+    for (i, ch) in segment.char_indices() {
+        if in_comment {
+            if ch == '\n' {
+                in_comment = false;
+            }
+            continue;
+        }
         if in_quote {
             if escaped {
                 escaped = false;
@@ -735,8 +796,22 @@ fn directive_has_unbalanced(segment: &str) -> bool {
                 }
             }
         }
+        if ch == '#' && !in_class {
+            let current_verbose = verbose_frames
+                .last()
+                .map(|frame| frame.0)
+                .unwrap_or(base_verbose);
+            if current_verbose {
+                in_comment = true;
+                continue;
+            }
+        }
         match ch {
-            '"' if quote_starts_field_value(prev_significant, stack.last() == Some(&'{')) => {
+            '"' if quote_starts_field_value(
+                prev_significant,
+                brace_depth == 1 && stack.last() == Some(&'{'),
+            ) =>
+            {
                 in_quote = true;
             }
             '[' => {
@@ -750,6 +825,11 @@ fn directive_has_unbalanced(segment: &str) -> bool {
                 prev_significant = Some(ch);
             }
             '(' if !in_class => {
+                let enclosing = verbose_frames
+                    .last()
+                    .map(|frame| frame.0)
+                    .unwrap_or(base_verbose);
+                verbose_frames.push(group_header_verbose_str(&segment[i + 1..], enclosing));
                 stack.push(ch);
                 class_stage.push(2);
                 prev_significant = Some(ch);
@@ -768,6 +848,14 @@ fn directive_has_unbalanced(segment: &str) -> bool {
             ')' if stack.last() == Some(&'(') => {
                 stack.pop();
                 class_stage.pop();
+                if let Some((frame_verbose, flag_directive)) = verbose_frames.pop() {
+                    if flag_directive {
+                        match verbose_frames.last_mut() {
+                            Some(parent) => parent.0 = frame_verbose,
+                            None => base_verbose = frame_verbose,
+                        }
+                    }
+                }
                 prev_significant = Some(ch);
             }
             '}' if stack.last() == Some(&'{') => {
@@ -800,7 +888,19 @@ fn split_salvage_pieces(segment: &str) -> Vec<&str> {
     let mut escaped = false;
     let mut prev_significant: Option<char> = None;
     let mut start = 0;
+    // Verbose (`(?x)`) state per `(` frame (+ base state), so `#`
+    // comment content splits nothing, pushes/pops nothing, and
+    // toggles no quotes.
+    let mut verbose_frames: Vec<(bool, bool)> = Vec::new();
+    let mut base_verbose = false;
+    let mut in_comment = false;
     for (i, ch) in segment.char_indices() {
+        if in_comment {
+            if ch == '\n' {
+                in_comment = false;
+            }
+            continue;
+        }
         if in_quote {
             if escaped {
                 escaped = false;
@@ -835,9 +935,23 @@ fn split_salvage_pieces(segment: &str) -> Vec<&str> {
                 }
             }
         }
+        if ch == '#' && !in_class {
+            let current_verbose = verbose_frames
+                .last()
+                .map(|frame| frame.0)
+                .unwrap_or(base_verbose);
+            if current_verbose {
+                in_comment = true;
+                continue;
+            }
+        }
         match ch {
             '\\' => escaped = true,
-            '"' if quote_starts_field_value(prev_significant, stack.last() == Some(&'{')) => {
+            '"' if quote_starts_field_value(
+                prev_significant,
+                brace_depth == 1 && stack.last() == Some(&'{'),
+            ) =>
+            {
                 in_quote = true;
             }
             '[' => {
@@ -851,6 +965,11 @@ fn split_salvage_pieces(segment: &str) -> Vec<&str> {
                 prev_significant = Some(ch);
             }
             '(' if !in_class => {
+                let enclosing = verbose_frames
+                    .last()
+                    .map(|frame| frame.0)
+                    .unwrap_or(base_verbose);
+                verbose_frames.push(group_header_verbose_str(&segment[i + 1..], enclosing));
                 stack.push(ch);
                 class_stage.push(2);
                 prev_significant = Some(ch);
@@ -869,6 +988,14 @@ fn split_salvage_pieces(segment: &str) -> Vec<&str> {
             ')' if stack.last() == Some(&'(') => {
                 stack.pop();
                 class_stage.pop();
+                if let Some((frame_verbose, flag_directive)) = verbose_frames.pop() {
+                    if flag_directive {
+                        match verbose_frames.last_mut() {
+                            Some(parent) => parent.0 = frame_verbose,
+                            None => base_verbose = frame_verbose,
+                        }
+                    }
+                }
                 prev_significant = Some(ch);
             }
             '}' if stack.last() == Some(&'{') => {
@@ -1245,7 +1372,11 @@ fn find_span_close(s: &str, open: usize) -> Option<usize> {
             }
         }
         match ch {
-            '"' if quote_starts_field_value(prev_significant, stack.last() == Some(&'{')) => {
+            '"' if quote_starts_field_value(
+                prev_significant,
+                brace_depth == 1 && stack.last() == Some(&'{'),
+            ) =>
+            {
                 in_quote = true;
             }
             '[' => {
@@ -1704,34 +1835,36 @@ fn group_header_verbose_str(rest: &str, enclosing: bool) -> (bool, bool) {
 /// unspaced forms are the zero-whitespace case. Lookbehinds
 /// (`(?<=…)` / `(?<!…)`, spaced or not) and backreferences
 /// (`(?P=name)`) are not named openings.
-fn spaced_named_group_end(atom: &str, open: usize) -> Option<usize> {
+fn spaced_named_group_end(atom: &str, open: usize, enclosing_verbose: bool) -> Option<usize> {
     // Single-pass index scan over `atom[open..]` (no suffix Vec per
     // `(`: `noncapturing_named_copy` probes every `(` in an atom, so
     // collecting the remaining suffix per probe was O(n^2) on a
-    // paren-dense atom). Spaced forms keep their unconditional
-    // whitespace/comment skipping (verbose is passed as true).
+    // paren-dense atom). Whitespace/comment skipping between header
+    // tokens only happens when the enclosing context is verbose
+    // (`(?x)` in force): in non-verbose mode `( ?P<x>a){2}` is not a
+    // named opening and must not be rewritten to `(?:`.
     let rest = atom.get(open..)?;
     let mut pos = 0usize;
-    skip_ws_comments_str(rest, &mut pos, true);
+    skip_ws_comments_str(rest, &mut pos, enclosing_verbose);
     if str_char_at(rest, pos) != Some('(') {
         return None;
     }
     pos += 1;
-    skip_ws_comments_str(rest, &mut pos, true);
+    skip_ws_comments_str(rest, &mut pos, enclosing_verbose);
     if str_char_at(rest, pos) != Some('?') {
         return None;
     }
     pos += 1;
-    skip_ws_comments_str(rest, &mut pos, true);
+    skip_ws_comments_str(rest, &mut pos, enclosing_verbose);
     if str_char_at(rest, pos) == Some('P') {
         pos += 1;
-        skip_ws_comments_str(rest, &mut pos, true);
+        skip_ws_comments_str(rest, &mut pos, enclosing_verbose);
     }
     if str_char_at(rest, pos) != Some('<') {
         return None;
     }
     pos += 1;
-    skip_ws_comments_str(rest, &mut pos, true);
+    skip_ws_comments_str(rest, &mut pos, enclosing_verbose);
     if matches!(str_char_at(rest, pos), Some('=') | Some('!')) {
         return None; // lookbehind, not a named group
     }
@@ -1752,15 +1885,32 @@ fn spaced_named_group_end(atom: &str, open: usize) -> Option<usize> {
 /// regex crate rejects). The first copy keeps its name verbatim;
 /// repeats are match-identical without the capture. Character-class
 /// content and escaped chars are never treated as group openings.
-fn noncapturing_named_copy(atom: &str) -> String {
+fn noncapturing_named_copy(atom: &str, enclosing_verbose: bool) -> String {
     let mut out = String::with_capacity(atom.len());
     let mut i = 0usize;
     // Per-depth class stages (0 = just opened, 1 = after leading `^`,
     // 2 = content), mirroring the directive scanners: `]` at stage < 2
     // is literal, and a nested `[` pushes a fresh stage.
     let mut class_stages: Vec<u8> = Vec::new();
+    // Verbose (`(?x)`) state per `(` frame (+ base state), passed to
+    // `spaced_named_group_end`: spaced named forms only rewrite under
+    // an enclosing x-mode, and `#` comment content is never a group.
+    // The base state is the caller's enclosing frame state at the
+    // quantifier (the atom alone may carry no `(?x)` of its own, e.g.
+    // `(?x)(? P <x> a){2}`).
+    let mut verbose_frames: Vec<(bool, bool)> = Vec::new();
+    let mut base_verbose = enclosing_verbose;
+    let mut in_comment = false;
     while i < atom.len() {
         let ch = atom[i..].chars().next().unwrap();
+        if in_comment {
+            out.push(ch);
+            if ch == '\n' {
+                in_comment = false;
+            }
+            i += ch.len_utf8();
+            continue;
+        }
         if ch == '\\' {
             out.push(ch);
             i += ch.len_utf8();
@@ -1799,13 +1949,42 @@ fn noncapturing_named_copy(atom: &str) -> String {
             i += ch.len_utf8();
             continue;
         }
+        if ch == '#' {
+            let current_verbose = verbose_frames
+                .last()
+                .map(|frame| frame.0)
+                .unwrap_or(base_verbose);
+            if current_verbose {
+                in_comment = true;
+                out.push(ch);
+                i += ch.len_utf8();
+                continue;
+            }
+        }
         // Named openings, including the x-mode spaced forms
-        // (`(? P <name>` — see `spaced_named_group_end`).
+        // (`(? P <name>` — see `spaced_named_group_end`), rewritten
+        // only when the enclosing context admits the spaced form.
         if ch == '(' {
-            if let Some(end) = spaced_named_group_end(atom, i) {
+            let enclosing = verbose_frames
+                .last()
+                .map(|frame| frame.0)
+                .unwrap_or(base_verbose);
+            if let Some(end) = spaced_named_group_end(atom, i, enclosing) {
+                verbose_frames.push(group_header_verbose_str(&atom[i + 1..], enclosing));
                 out.push_str("(?:");
                 i = end;
                 continue;
+            }
+            verbose_frames.push(group_header_verbose_str(&atom[i + 1..], enclosing));
+        }
+        if ch == ')' {
+            if let Some((frame_verbose, flag_directive)) = verbose_frames.pop() {
+                if flag_directive {
+                    match verbose_frames.last_mut() {
+                        Some(parent) => parent.0 = frame_verbose,
+                        None => base_verbose = frame_verbose,
+                    }
+                }
             }
         }
         out.push(ch);
@@ -2269,7 +2448,7 @@ fn rewrite_field_value(value: &str) -> Option<String> {
                             if index == 0 {
                                 atom.clone()
                             } else {
-                                noncapturing_named_copy(&atom)
+                                noncapturing_named_copy(&atom, quant_verbose)
                             }
                         };
                         let mut expansion = String::new();

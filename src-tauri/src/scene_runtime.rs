@@ -133,7 +133,9 @@ fn slot_bool_value(value: &str) -> bool {
     match value.trim().trim_matches('"') {
         "true" => true,
         "false" => false,
-        other => other.parse::<f32>().is_ok_and(|n| n != 0.0),
+        // NaN parses as an f32 but is not a truthy number: it must read
+        // as false, not as "non-zero" (`NaN != 0.0` is true).
+        other => other.parse::<f32>().is_ok_and(|n| n != 0.0 && !n.is_nan()),
     }
 }
 
@@ -181,14 +183,18 @@ fn wedger_disabled_for(
 
 /// JS expression for a slot's initial value: `register_property_script` evaluates it as code.
 fn initial_value_expr(prop: Option<ScriptProperty>, raw: &str) -> String {
-    let raw = raw.trim();
+    // Trimming is only for the numeric/boolean/vector spellings below:
+    // a Text property (and any unparsable string constant) keeps its
+    // authored leading/trailing whitespace as content.
+    let trimmed = raw.trim();
+    // String constants keep the untrimmed authored value.
     let js_string = || serde_json::to_string(raw).unwrap_or_else(|_| "\"\"".into());
     // Vector string form: the Vec constructors split the string on
     // whitespace only, so a comma-authored vector (`"960,540,0"`) read
     // as one NaN token — normalize commas to spaces (the separators
     // are equivalent spellings of the same vector) before encoding.
     let vec_js_string =
-        || serde_json::to_string(&raw.replace(',', " ")).unwrap_or_else(|_| "\"\"".into());
+        || serde_json::to_string(&trimmed.replace(',', " ")).unwrap_or_else(|_| "\"\"".into());
     match prop {
         Some(
             ScriptProperty::Origin
@@ -197,7 +203,7 @@ fn initial_value_expr(prop: Option<ScriptProperty>, raw: &str) -> String {
             | ScriptProperty::Color,
         ) => format!("new Vec3({})", vec_js_string()),
         Some(ScriptProperty::Size) => format!("new Vec2({})", vec_js_string()),
-        Some(ScriptProperty::Alpha | ScriptProperty::Brightness) => raw
+        Some(ScriptProperty::Alpha | ScriptProperty::Brightness) => trimmed
             .trim_matches('"')
             .parse::<f32>()
             .ok()
@@ -205,7 +211,7 @@ fn initial_value_expr(prop: Option<ScriptProperty>, raw: &str) -> String {
             .map_or_else(|| "0".to_string(), |n| format!("{n}")),
         Some(ScriptProperty::Text) => js_string(),
         Some(ScriptProperty::Visible) => {
-            let visible = match raw.trim_matches('"') {
+            let visible = match trimmed.trim_matches('"') {
                 "false" => false,
                 "true" => true,
                 // Unparsable values default to visible; any non-zero number is visible.
@@ -216,7 +222,7 @@ fn initial_value_expr(prop: Option<ScriptProperty>, raw: &str) -> String {
         // Effect constants: `0.3` is a number, `"1 0 0"` a `Vec2`/`Vec3`/`Vec4`
         // (comma separators are equivalent: `"1,0,0"` is the same vector).
         None => {
-            let nums: Option<Vec<f32>> = raw
+            let nums: Option<Vec<f32>> = trimmed
                 .trim_matches('"')
                 .split(|c: char| c == ',' || c.is_whitespace())
                 .filter(|p| !p.is_empty())
@@ -779,9 +785,16 @@ impl SceneRuntime {
     /// [`Self::add_diagnostics`], such as the renderer's skipped effect passes). Deduplicated
     /// and capped at 50 entries.
     pub fn diagnostics(&self) -> Vec<String> {
-        let mut log = self.graph.diagnostics.clone();
+        // Reserve cap room for the script notes appended below: the
+        // graph log alone can already sit at the 50-entry cap, and
+        // pushing the skipped/disabled notes after it silently dropped
+        // them (the log's cap check). Script notes are collected first
+        // and the graph part is admitted only within the remaining
+        // budget, so every script note is within the cap; external
+        // notes then fill whatever room is left.
+        let mut script_notes: Vec<String> = Vec::new();
         for slot in &self.skipped_slots {
-            log.push(format!(
+            script_notes.push(format!(
                 "SceneScript {slot} skipped: failed to compile or start"
             ));
         }
@@ -798,9 +811,27 @@ impl SceneRuntime {
                 }
             });
             if let Some(reason) = reason {
-                log.push(format!("SceneScript {slot} disabled: {reason}"));
+                script_notes.push(format!("SceneScript {slot} disabled: {reason}"));
             }
         }
+        // Admit the graph notes within the budget the script notes
+        // leave (deduped against the script notes themselves via the
+        // log), then the script notes, then external notes filling
+        // any remaining room.
+        let graph_budget = truongpaper_renderer::MAX_DIAGNOSTICS.saturating_sub(
+            script_notes
+                .len()
+                .min(truongpaper_renderer::MAX_DIAGNOSTICS),
+        );
+        let mut log = DiagnosticsLog::default();
+        log.extend(
+            self.graph
+                .diagnostics
+                .to_vec()
+                .into_iter()
+                .take(graph_budget),
+        );
+        log.extend(script_notes);
         log.extend(self.extra_diagnostics.to_vec());
         log.to_vec()
     }
@@ -1725,20 +1756,21 @@ impl SceneRuntime {
     /// registration pushed — with the script-side `text` scratch carried
     /// over from the last synced state, exactly like script layers in
     /// `push_layers` (a group's text is never graph state).
-    fn group_layer_state(&self, object_index: usize, key: &str) -> LayerState {
+    fn group_layer_state(
+        &self,
+        object_index: usize,
+        key: &str,
+        authored_visible: Option<bool>,
+    ) -> LayerState {
         // Live authored/scripted visibility for this object when the
-        // graph still has it; `None` (object gone) falls back to the
-        // last synced visibility below. Carrying the synced value only
-        // as that fallback — not over a live graph value — keeps
-        // host-side visibility changes (user-bound `visible`, script
-        // writes pulled into the node) detectable by the push
-        // change-check against `group_synced`.
-        let authored_visible = self
-            .graph
-            .camera_node_states()
-            .get(object_index)
-            .and_then(|state| *state)
-            .map(|state| state.3);
+        // graph still has it (hoisted by `push_layers` from a single
+        // `camera_node_states()` snapshot per push — recomputing it
+        // per group rebuilt the whole node map per layer); `None`
+        // (object gone) falls back to the last synced visibility
+        // below. Carrying the synced value only as that fallback — not
+        // over a live graph value — keeps host-side visibility changes
+        // (user-bound `visible`, script writes pulled into the node)
+        // detectable by the push change-check against `group_synced`.
         let mut state = match self.graph.object_node(object_index) {
             Some((_, t)) => LayerState {
                 name: key.to_string(),
@@ -1893,6 +1925,38 @@ impl SceneRuntime {
         layer_equals(l, st)
     }
 
+    /// Accepts read-back-trapped layers whose owner is gone (drained by
+    /// the trap strikes, or skipped/ownerless from the start) exactly
+    /// like the mismatch path accepts a drained-owner freeze: tombstone
+    /// the layer into `wedged_layers` and mark the host snapshot synced,
+    /// returning the layers still trapped with an enabled owner. Without
+    /// this, a trapping read-back whose strike disabled its owner (or an
+    /// ownerless layer whose trap strikes nobody) bails every frame
+    /// forever behind a slot that can no longer change anything.
+    fn accept_trapped_without_owner(
+        &mut self,
+        trapped: Vec<String>,
+        changed: &[LayerState],
+    ) -> Vec<String> {
+        let mut still_trapped = Vec::new();
+        for name in trapped {
+            if self.layer_has_enabled_owner(&name) {
+                still_trapped.push(name);
+                continue;
+            }
+            match changed.iter().find(|s| s.name == name) {
+                Some(s) => {
+                    if !self.wedged_layers.contains(&name) {
+                        self.wedged_layers.push(name.clone());
+                    }
+                    self.record_synced(s);
+                }
+                None => still_trapped.push(name),
+            }
+        }
+        still_trapped
+    }
+
     /// Sends host-side changes (script outputs, user properties) to the script context.
     fn push_layers(&mut self) -> anyhow::Result<()> {
         let mut changed: Vec<LayerState> = (0..self.script_layers.len())
@@ -1926,8 +1990,16 @@ impl SceneRuntime {
         // Compared against the last-pushed group state (`group_synced`);
         // confirmed pushes below update it via `record_synced`, and a
         // failed/trapped read-back leaves the group dirty for the next push.
+        // One `camera_node_states()` snapshot for the whole push: the
+        // per-group lookup previously rebuilt the all-nodes map once
+        // per pseudo-group.
+        let object_states = self.graph.camera_node_states();
         for (object_index, key) in &self.group_objects {
-            let state = self.group_layer_state(*object_index, key);
+            let authored_visible = object_states
+                .get(*object_index)
+                .and_then(|state| *state)
+                .map(|state| state.3);
+            let state = self.group_layer_state(*object_index, key, authored_visible);
             if self.group_synced.get(key).is_none_or(|st| st != &state) {
                 changed.push(state);
             }
@@ -2023,6 +2095,11 @@ impl SceneRuntime {
             // the engine; re-issue the read trigger once (token-guarded)
             // so any slot it disables drains here.
             self.strike_layer_exchange();
+            // Trapped layers whose owner that strike drained (or that
+            // never had an enabled owner) are accepted like a mismatch
+            // freeze (see `accept_trapped_without_owner`) instead of
+            // bailing behind the trap forever.
+            trapped = self.accept_trapped_without_owner(trapped, &changed);
         }
         if !failed.is_empty() {
             // The sync above struck the wedger/owner for each rejected
@@ -2180,6 +2257,9 @@ impl SceneRuntime {
             }
             failed = still_failed;
         }
+        // The mismatch re-strike loop above may itself have drained a
+        // trapped layer's owner: accept those now too, before the bail.
+        trapped = self.accept_trapped_without_owner(trapped, &changed);
         if failed.is_empty() && trapped.is_empty() {
             Ok(())
         } else {
@@ -2379,7 +2459,7 @@ impl SceneRuntime {
                     layer_is_text && s.text != prev.text,
                 );
             }
-            if self.graph.apply_layer_state(
+            let mut pulled_applied = self.graph.apply_layer_state(
                 &s.name,
                 s.origin.into(),
                 s.scale.into(),
@@ -2388,24 +2468,58 @@ impl SceneRuntime {
                 s.color.into(),
                 s.alpha,
                 s.visible,
-            ) {
+            );
+            if !pulled_applied {
+                // Collision-fallback group keys (`#p#`, `##p#`… — see
+                // registration) are not resolvable by the graph's
+                // name/id/`#index` resolution, so the write above
+                // missed its node. Retry under the canonical `#index`
+                // spelling when that spelling resolves to no real
+                // layer (a literal `#index` layer would win the graph
+                // lookup and must not be written through instead).
+                if let Some((object_index, _)) =
+                    self.group_objects.iter().find(|(_, key)| key == &s.name)
+                {
+                    let canonical = format!("#{object_index}");
+                    if canonical != s.name && self.graph.find_layer(&canonical).is_none() {
+                        pulled_applied = self.graph.apply_layer_state(
+                            &canonical,
+                            s.origin.into(),
+                            s.scale.into(),
+                            s.angles.into(),
+                            s.size.into(),
+                            s.color.into(),
+                            s.alpha,
+                            s.visible,
+                        );
+                    }
+                }
+            }
+            if pulled_applied {
                 applied += 1;
             }
             if layer_is_text {
                 self.graph.apply_layer_text(&s.name, &s.text);
             }
-            match self.synced.get_mut(&s.name) {
-                Some(cur) => *cur = s.clone(),
-                None => {
-                    self.synced.insert(s.name.clone(), s.clone());
+            // Mark synced only when the pull actually landed — for a
+            // pseudo-group whose (fallback) key still does not resolve,
+            // marking `synced`/`group_synced` would silently absorb the
+            // script's write as if it were on the node; leaving it
+            // unmarked keeps the host state dirty for the next push.
+            if pulled_applied || !self.group_synced.contains_key(&s.name) {
+                match self.synced.get_mut(&s.name) {
+                    Some(cur) => *cur = s.clone(),
+                    None => {
+                        self.synced.insert(s.name.clone(), s.clone());
+                    }
                 }
-            }
-            // A pulled pseudo-group write landed on the node (and in
-            // `synced` above): keep the last-pushed group state in step so
-            // the next push does not re-push the pre-pull transform over
-            // the script's own group state.
-            if self.group_synced.contains_key(&s.name) {
-                self.group_synced.insert(s.name.clone(), s.clone());
+                // A pulled pseudo-group write landed on the node (and in
+                // `synced` above): keep the last-pushed group state in step so
+                // the next push does not re-push the pre-pull transform over
+                // the script's own group state.
+                if self.group_synced.contains_key(&s.name) {
+                    self.group_synced.insert(s.name.clone(), s.clone());
+                }
             }
             // Sync only the fields this pull changed, from the graph values just applied.
             for prop in changed_props {

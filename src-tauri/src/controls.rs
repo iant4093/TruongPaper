@@ -19,7 +19,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::collections::BTreeMap;
 use tauri::{AppHandle, Emitter, Listener, Manager};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
-use truongpaper_core::{get_setting, set_setting, CoreResult};
+use truongpaper_core::{get_setting, set_setting, CoreError, CoreResult};
 
 /// `settings` key of the persisted user pause.
 pub const SETTING_USER_PAUSE: &str = "user_pause";
@@ -138,7 +138,26 @@ pub fn validate_volume(volume: f32) -> Result<f32, String> {
 /// id). Data already stored under the new id wins (for the single-valued selection, a value
 /// already naming the new id is left alone). Used once at startup on Windows, where ids moved
 /// from GDI names (`\\.\DISPLAY5`) to stable monitor ids.
-pub fn migrate_monitor_ids(conn: &Connection, renames: &[(String, String)]) -> CoreResult<usize> {
+///
+/// `enumeration_complete` gates the whole move: the renames are only as
+/// good as the display-identity enumeration they were derived from, and
+/// an incomplete enumeration (a failed or partial query, whose list may
+/// miss a display or name a stale target) must not move anything — the
+/// caller would then persist the migrated flag over data it never read
+/// correctly, orphaning the missing display's records permanently.
+/// An incomplete enumeration is an `Err` before any read or write, so
+/// the startup caller leaves the migrated flag unset and retries next
+/// launch, when the enumeration may succeed.
+pub fn migrate_monitor_ids(
+    conn: &Connection,
+    renames: &[(String, String)],
+    enumeration_complete: bool,
+) -> CoreResult<usize> {
+    if !enumeration_complete {
+        return Err(CoreError::InvalidInput(
+            "display identity enumeration was incomplete; not migrating monitor ids".to_string(),
+        ));
+    }
     let mut moved = 0;
     // Result loaders: a failed read must surface as an error (the caller
     // then leaves the migrated flag unset and retries next launch) instead
@@ -196,8 +215,18 @@ pub fn migrate_monitor_ids(conn: &Connection, renames: &[(String, String)]) -> C
 /// reports `true` — `false` is returned only on definitive reads showing
 /// nothing to move, so the startup caller can persist the migrated flag on
 /// a `false` (and on a successful [`migrate_monitor_ids`]) without ever
-/// enshrining an unread legacy row as migrated.
-pub fn monitor_id_migration_pending(conn: &Connection, renames: &[(String, String)]) -> bool {
+/// enshrining an unread legacy row as migrated. An incomplete identity
+/// enumeration (`enumeration_complete == false`) likewise reports `true`
+/// without any DB read: the renames may be missing a display entirely, so
+/// "nothing pending" under them is not definitive.
+pub fn monitor_id_migration_pending(
+    conn: &Connection,
+    renames: &[(String, String)],
+    enumeration_complete: bool,
+) -> bool {
+    if !enumeration_complete {
+        return true;
+    }
     monitor_id_migration_pending_result(conn, renames).unwrap_or(true)
 }
 
@@ -232,9 +261,16 @@ fn monitor_id_migration_pending_result(
     Ok(false)
 }
 
-/// `(GDI name, stable id)` for every connected Windows display whose id changed.
-pub fn legacy_monitor_id_renames() -> Vec<(String, String)> {
-    renames_from_identities(&truongpaper_platform::display_identity::display_identities())
+/// `(GDI name, stable id)` for every connected Windows display whose id changed, plus
+/// whether the identity enumeration behind the list was complete. `false` means the
+/// enumeration failed or was incomplete (the returned renames are partial or stale):
+/// the caller must not migrate under them or persist the migrated flag — both
+/// [`migrate_monitor_ids`] and [`monitor_id_migration_pending`] fail closed on
+/// `false`, so the migration retries next launch.
+pub fn legacy_monitor_id_renames() -> (Vec<(String, String)>, bool) {
+    let (identities, enumeration_complete) =
+        truongpaper_platform::display_identity::display_identities_with_status();
+    (renames_from_identities(&identities), enumeration_complete)
 }
 
 /// [`legacy_monitor_id_renames`] over a given identity set. Cloned
@@ -1950,7 +1986,7 @@ mod tests {
             // Data already under the stable id wins over the legacy row.
             (r"\\.\DISPLAY6".to_string(), kept.clone()),
         ];
-        assert!(migrate_monitor_ids(&conn, &renames).unwrap() > 0);
+        assert!(migrate_monitor_ids(&conn, &renames, true).unwrap() > 0);
 
         let source = |id: &str| -> Option<String> {
             conn.query_row(
@@ -1980,7 +2016,7 @@ mod tests {
             "the persisted Studio selection moves to the stable id"
         );
         // Running again changes nothing.
-        assert_eq!(migrate_monitor_ids(&conn, &renames[..1]).unwrap(), 0);
+        assert_eq!(migrate_monitor_ids(&conn, &renames[..1], true).unwrap(), 0);
     }
 
     #[test]
@@ -1989,29 +2025,29 @@ mod tests {
         let old = r"\\.\DISPLAY5".to_string();
         let new = "DISPLAY#STABLE".to_string();
         let renames = vec![(old.clone(), new.clone())];
-        assert!(!monitor_id_migration_pending(&conn, &renames));
+        assert!(!monitor_id_migration_pending(&conn, &renames, true));
         conn.execute(
             "INSERT INTO monitor_assignments (monitor_id, source_json, updated_at)
              VALUES (?1, 'a', 0)",
             rusqlite::params![old],
         )
         .unwrap();
-        assert!(monitor_id_migration_pending(&conn, &renames));
-        migrate_monitor_ids(&conn, &renames).unwrap();
+        assert!(monitor_id_migration_pending(&conn, &renames, true));
+        migrate_monitor_ids(&conn, &renames, true).unwrap();
         // After the move the retry guard reports nothing pending, so a leftover
         // unsaved migrated-flag cannot re-run the move.
-        assert!(!monitor_id_migration_pending(&conn, &renames));
+        assert!(!monitor_id_migration_pending(&conn, &renames, true));
         // A pause entry under the old id alone is still pending work.
         persist_pause(&conn, Some(&old), true).unwrap();
-        assert!(monitor_id_migration_pending(&conn, &renames));
+        assert!(monitor_id_migration_pending(&conn, &renames, true));
 
         // The persisted selection naming the old id alone is pending too,
         // and moving it clears the pending state.
         let conn = test_db();
         set_setting(&conn, SETTING_SELECTED_MONITOR_ID, &Some(old.clone())).unwrap();
-        assert!(monitor_id_migration_pending(&conn, &renames));
-        migrate_monitor_ids(&conn, &renames).unwrap();
-        assert!(!monitor_id_migration_pending(&conn, &renames));
+        assert!(monitor_id_migration_pending(&conn, &renames, true));
+        migrate_monitor_ids(&conn, &renames, true).unwrap();
+        assert!(!monitor_id_migration_pending(&conn, &renames, true));
         assert_eq!(
             get_setting::<String>(&conn, SETTING_SELECTED_MONITOR_ID).unwrap(),
             Some(new.clone())
@@ -2026,12 +2062,12 @@ mod tests {
         // move itself errors instead of reporting a successful no-op.
         let conn = test_db();
         conn.execute("DROP TABLE settings", []).unwrap();
-        assert!(monitor_id_migration_pending(&conn, &renames));
-        assert!(migrate_monitor_ids(&conn, &renames).is_err());
+        assert!(monitor_id_migration_pending(&conn, &renames, true));
+        assert!(migrate_monitor_ids(&conn, &renames, true).is_err());
         // Row tables unreadable (settings fine): also fail-closed.
         let conn = test_db();
         conn.execute("DROP TABLE monitor_assignments", []).unwrap();
-        assert!(monitor_id_migration_pending(&conn, &renames));
+        assert!(monitor_id_migration_pending(&conn, &renames, true));
     }
 
     #[test]
@@ -2054,11 +2090,11 @@ mod tests {
             )
             .unwrap();
             assert!(
-                monitor_id_migration_pending(&conn, &renames),
+                monitor_id_migration_pending(&conn, &renames, true),
                 "{key} corrupt must read as pending (fail-closed)"
             );
             assert!(
-                migrate_monitor_ids(&conn, &renames).is_err(),
+                migrate_monitor_ids(&conn, &renames, true).is_err(),
                 "{key} corrupt must make the move error, not silently no-op"
             );
         }
@@ -2072,8 +2108,49 @@ mod tests {
             rusqlite::params![SETTING_USER_PAUSE],
         )
         .unwrap();
-        assert!(monitor_id_migration_pending(&conn, &renames));
-        assert!(migrate_monitor_ids(&conn, &renames).is_err());
+        assert!(monitor_id_migration_pending(&conn, &renames, true));
+        assert!(migrate_monitor_ids(&conn, &renames, true).is_err());
+    }
+
+    #[test]
+    fn migration_is_gated_on_complete_enumeration() {
+        let renames = vec![(r"\\.\DISPLAY5".to_string(), "DISPLAY#STABLE".to_string())];
+        let old = r"\\.\DISPLAY5";
+        // Incomplete enumeration: pending reports true and the move errors
+        // without touching any row, so the caller cannot persist the
+        // migrated flag and the migration retries next launch. This holds
+        // even on an empty DB, where a complete enumeration would read as
+        // a definitive nothing-to-move.
+        let empty = test_db();
+        assert!(monitor_id_migration_pending(&empty, &renames, false));
+        assert!(migrate_monitor_ids(&empty, &renames, false).is_err());
+
+        let conn = test_db();
+        conn.execute(
+            "INSERT INTO monitor_assignments (monitor_id, source_json, updated_at)
+             VALUES (?1, 'a', 0)",
+            rusqlite::params![old],
+        )
+        .unwrap();
+        let err = migrate_monitor_ids(&conn, &renames, false).unwrap_err();
+        assert!(
+            err.to_string().contains("incomplete"),
+            "incomplete enumeration must be the reported reason: {err}"
+        );
+        // Nothing moved: the legacy row is still under the old id.
+        let source: Option<String> = conn
+            .query_row(
+                "SELECT source_json FROM monitor_assignments WHERE monitor_id = ?1",
+                [old],
+                |r| r.get(0),
+            )
+            .ok();
+        assert_eq!(source.as_deref(), Some("a"));
+        assert!(monitor_id_migration_pending(&conn, &renames, false));
+        // A complete enumeration migrates the same data normally.
+        assert!(!monitor_id_migration_pending(&empty, &renames, true));
+        assert!(migrate_monitor_ids(&conn, &renames, true).unwrap() > 0);
+        assert!(!monitor_id_migration_pending(&conn, &renames, true));
     }
 
     #[test]

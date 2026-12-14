@@ -196,10 +196,13 @@ export function drawnPlaybackFor(state: PlaybackState, monitorId: string | undef
             return !(memberItem && isPinnedNativePlaybackType(memberItem.type));
           }).length
         : 0;
-      hasStrongSpanEvidence = backendStampMatches
-        || (spanSourceId !== undefined
-          && safeRead(() => monitorIdOf(geometryOriginMonitor(state.monitors)), undefined) === spanSourceId)
-        || routedGroupSize >= 2;
+      // Geometry clause requires a non-null (non-empty string) monitorId
+      // EQUALITY: a null/empty spanSourceId trivially "equals" a missing
+      // geometry id and must not strong-evidence a fallback span source.
+      const geometryMatches = !backendStampMatches
+        && typeof spanSourceId === 'string' && spanSourceId !== ''
+        && safeRead(() => monitorIdOf(geometryOriginMonitor(state.monitors)), undefined) === spanSourceId;
+      hasStrongSpanEvidence = backendStampMatches || geometryMatches || routedGroupSize >= 2;
     }
     if (spanSource && hasStrongSpanEvidence) {
       if (spanSourceId !== undefined && spanSourceId === monitorIdOf(monitor)) {
@@ -283,7 +286,15 @@ function usePlaybackInfo() {
         return map && typeof map === 'object' && typeof id === 'string' && Object.hasOwn(map as Record<string, unknown>, id)
           ? (map as Record<string, string>)[id] : undefined;
       }, undefined) : undefined;
-      const autoPaused = s.systemPowerReasons.length > 0 || (!!monitor && !!policy && policy !== 'playing');
+      // Structural guard (fallback-leg parity): a non-array
+      // systemPowerReasons (string/null/foreign) reads as no power pause
+      // here instead of throwing the whole selector into the fallback leg
+      // (or counting a string's `.length` as reasons).
+      const systemPowerPaused = safeRead(() => {
+        const reasons: unknown = s.systemPowerReasons;
+        return Array.isArray(reasons) && reasons.length > 0;
+      }, false);
+      const autoPaused = systemPowerPaused || (!!monitor && !!policy && policy !== 'playing');
       // Title/monitor-name string guards: a non-string stored title or
       // name must fall back to the label, never render as a React child.
       const wallpaperTitle = stringFieldOf(safeRead(() => wallpaper?.title, undefined));
@@ -703,7 +714,17 @@ export const PlaybackBar: React.FC = () => {
       // (and vice versa), and keying the clicked carrier let both fire.
       const stateAtClaim = useAppStore.getState();
       const drawnAtClaim = drawnPlaybackFor(stateAtClaim, clickedMonitorId);
-      const claimMonitorId = drawnAtClaim.monitor?.monitorId ?? clickedMonitorId;
+      // Per-field guarded claim-time snapshot: each drawn-entry field is
+      // read ONCE (a throwing/changing getter on monitorId/activeSource/
+      // activeWallpaperId/photo.id degrades that field alone instead of
+      // throwing the claim into the catch with a wrong toast).
+      const drawnMonitorAtClaim = safeRead(() => drawnAtClaim.monitor, undefined);
+      const drawnMonitorIdRaw: unknown = safeRead(() => drawnMonitorAtClaim?.monitorId, undefined);
+      const drawnMonitorIdAtClaim = typeof drawnMonitorIdRaw === 'string' && drawnMonitorIdRaw ? drawnMonitorIdRaw : undefined;
+      const drawnActiveSourceAtClaim: unknown = safeRead(() => drawnMonitorAtClaim?.activeSource, null);
+      const drawnActiveWallpaperIdRaw: unknown = safeRead(() => drawnMonitorAtClaim?.activeWallpaperId, undefined);
+      const drawnPhotoIdRaw: unknown = safeRead(() => safeRead(() => drawnAtClaim.photo, null)?.id, undefined);
+      const claimMonitorId = drawnMonitorIdAtClaim ?? clickedMonitorId;
       const claimToken = tryBeginPlaybackNext(claimMonitorId);
       if (claimToken === null) return;
       claimed = true;
@@ -722,10 +743,12 @@ export const PlaybackBar: React.FC = () => {
       }, 8000);
       snap = {
         monitorId: clickedMonitorId,
-        drawnMonitorId: drawnAtClaim.monitor?.monitorId,
-        drawsSpan: drawnAtClaim.drawsSpan,
-        routingEpoch: `${drawnAtClaim.monitor?.monitorId ?? ''}:${safeJsonStringify(drawnAtClaim.monitor?.activeSource ?? null) ?? ''}`,
-        itemId: drawnAtClaim.monitor?.activeWallpaperId ?? drawnAtClaim.photo?.id ?? null,
+        drawnMonitorId: drawnMonitorIdAtClaim,
+        drawsSpan: safeRead(() => drawnAtClaim.drawsSpan === true, false),
+        routingEpoch: `${drawnMonitorIdAtClaim ?? ''}:${safeJsonStringify(drawnActiveSourceAtClaim) ?? ''}`,
+        itemId: typeof drawnActiveWallpaperIdRaw === 'string'
+          ? drawnActiveWallpaperIdRaw
+          : typeof drawnPhotoIdRaw === 'string' ? drawnPhotoIdRaw : null,
       };
       const flightSnap = snap;
       nextSnapshotRef.current = snap;

@@ -2341,15 +2341,19 @@ export function createMockBackend(
       throw new Error('Invalid adjustments: adjustments must be an object');
     }
     // Serde seq arity: extra elements beyond the 12 struct fields reject,
-    // like the caption-parts seq handler — never silently dropped.
-    if (Array.isArray(input) && input.length > 12) {
+    // like the caption-parts seq handler — never silently dropped. The seq
+    // length is captured ONCE: a per-read-varying length getter must not
+    // pair the arity verdict with a different bound in the field map below.
+    const inputIsArray = Array.isArray(input);
+    const seqLength = inputIsArray ? input.length : 0;
+    if (inputIsArray && seqLength > 12) {
       throw new Error('Invalid adjustments: adjustments must have at most 12 fields');
     }
-    const raw: Record<string, unknown> = Array.isArray(input)
+    const raw: Record<string, unknown> = inputIsArray
       ? Object.fromEntries(
         (['volume', 'muted', 'audioSensitivity', 'playbackSpeed', 'fitMode', 'zoom',
           'offsetX', 'offsetY', 'brightness', 'contrast', 'saturation', 'hueShift'] as const)
-          .map((key, index) => [key, index < input.length ? (input[index] ?? null) : undefined] as const)
+          .map((key, index) => [key, index < seqLength ? (input[index] ?? null) : undefined] as const)
           .filter(([, value]) => value !== undefined),
       )
       // Map form: JSON-drop snapshot (own keys only; function/symbol fields
@@ -2946,13 +2950,16 @@ export function createMockBackend(
       // array length serialize as null and reject below like wrong-typed fields.
       const queryArray = Array.isArray(args.query) ? args.query : null;
       // Serde seq arity: extra elements beyond the 5 struct fields reject.
-      if (queryArray && queryArray.length > 5) {
+      // The seq length is captured ONCE so a per-read-varying length getter
+      // cannot pair the arity verdict with a different bound in the map.
+      const querySeqLength = queryArray ? queryArray.length : 0;
+      if (queryArray && querySeqLength > 5) {
         throw new Error('Workshop browse query must have at most 5 fields');
       }
       const query = (queryArray
         ? Object.fromEntries(
           (['search', 'sort', 'page', 'days', 'tags'] as const)
-            .map((key, index) => [key, index < queryArray.length ? (queryArray[index] ?? null) : undefined] as const)
+            .map((key, index) => [key, index < querySeqLength ? (queryArray[index] ?? null) : undefined] as const)
             .filter(([, value]) => value !== undefined),
         )
         // Map form: JSON-drop snapshot (own keys only; function/symbol
@@ -2982,15 +2989,22 @@ export function createMockBackend(
       }
       const tags = query.tags === undefined ? [] : query.tags;
       // Checked BY INDEX, not `.some`: a sparse hole serializes as null on the
-      // wire and must reject — `.some` would skip the hole entirely.
-      let tagsInvalid = !Array.isArray(tags) || tags.length > 16;
+      // wire and must reject — `.some` would skip the hole entirely. Each
+      // entry is read ONCE into the validated snapshot (with the length
+      // captured once) and the filter below matches against THAT snapshot:
+      // re-reading the live array would pair the verdict with a second,
+      // possibly different per-read value.
+      const tagsLength = Array.isArray(tags) ? tags.length : 0;
+      let tagsInvalid = !Array.isArray(tags) || tagsLength > 16;
+      const validatedTags: string[] = [];
       if (Array.isArray(tags) && !tagsInvalid) {
-        for (let i = 0; i < tags.length; i += 1) {
+        for (let i = 0; i < tagsLength; i += 1) {
           const tag: unknown = tags[i] ?? null;
           if (typeof tag !== 'string' || !tag || [...tag].length > 80 || hasControl(tag)) {
             tagsInvalid = true;
             break;
           }
+          validatedTags.push(tag);
         }
       }
       if (tagsInvalid) {
@@ -3006,7 +3020,7 @@ export function createMockBackend(
       // matches the unpadded title text, and a whitespace-only search
       // filters nothing.
       const trimmedSearch = rustTrim(search);
-      const items = samples.filter((item) => (!trimmedSearch || item.title.toLowerCase().includes(trimmedSearch.toLowerCase())) && tags.every((t) => item.tags.includes(t)));
+      const items = samples.filter((item) => (!trimmedSearch || item.title.toLowerCase().includes(trimmedSearch.toLowerCase())) && validatedTags.every((t) => item.tags.includes(t)));
       return { items: page === 1 ? items : [...items].reverse(), page, totalPages: items.length ? 3 : 1, totalItems: items.length * 3,
         tagGroups: [{name: 'Type', tags: ['Scene','Video','Web','Application'].map((tag) => ({tag, label: tag}))}, {name:'Genre', tags:['Nature','City','Abstract'].map((tag) => ({tag,label:tag}))}, {name:'Resolution', tags:[{tag:'1920 x 1080',label:'1920 x 1080'}]}, {name:'Miscellaneous', tags:[{tag:'Audio responsive',label:'Audio responsive'}]}, {name:'Age Rating', tags:[{tag:'Everyone',label:'Everyone'}]}] };
     },
@@ -3015,16 +3029,26 @@ export function createMockBackend(
       // or any non-string entry fails deserialization instead of defaulting/coercing.
       // Checked BY INDEX: a sparse hole serializes as null and must reject —
       // `.some` would skip it.
-      let workshopIdsInvalid = !Array.isArray(args.workshopIds);
-      if (Array.isArray(args.workshopIds) && !workshopIdsInvalid) {
-        for (let i = 0; i < args.workshopIds.length; i += 1) {
-          if (typeof (args.workshopIds[i] ?? null) !== 'string') { workshopIdsInvalid = true; break; }
+      // The ids are read ONCE into a validated snapshot (length captured
+      // once, each entry read once): the length cap and the result map
+      // below consume that snapshot, never the live array — a
+      // per-read-varying entry/length getter must not pair the validation
+      // verdict with a second read's values.
+      const rawWorkshopIds: unknown = args.workshopIds;
+      const workshopIdsLength = Array.isArray(rawWorkshopIds) ? rawWorkshopIds.length : 0;
+      let workshopIdsInvalid = !Array.isArray(rawWorkshopIds);
+      const validatedWorkshopIds: string[] = [];
+      if (Array.isArray(rawWorkshopIds) && !workshopIdsInvalid) {
+        for (let i = 0; i < workshopIdsLength; i += 1) {
+          const workshopId: unknown = rawWorkshopIds[i] ?? null;
+          if (typeof workshopId !== 'string') { workshopIdsInvalid = true; break; }
+          validatedWorkshopIds.push(workshopId);
         }
       }
       if (workshopIdsInvalid) {
         throw new Error('steam_guest_availability: workshopIds must be an array of strings');
       }
-      const ids = args.workshopIds as string[];
+      const ids = validatedWorkshopIds;
       if (ids.length > 30) throw new Error('Check at most 30 wallpapers at a time.');
       // Backend (`guest_download::valid_guest_id`): only a canonical Workshop id
       // (ASCII digits, leading zeros stripped, 6–12 significant digits, non-zero)
@@ -4137,11 +4161,15 @@ export function createMockBackend(
         throw new Error('Playlist items must be an array');
       }
       const rawItems = Array.isArray(input.items) ? input.items : [];
-      if (rawItems.length > 1000) throw new Error(`Playlist has too many items (${rawItems.length} > 1000)`);
+      // Loop bound captured ONCE: the cap verdict, its message, and the
+      // by-index loop below all use this one length read — a
+      // per-read-varying length getter must not move the bound mid-loop.
+      const rawItemsLength = rawItems.length;
+      if (rawItemsLength > 1000) throw new Error(`Playlist has too many items (${rawItemsLength} > 1000)`);
       // Checked BY INDEX, not `.map`: a sparse hole serializes as null on
       // the wire and must reject — `.map` would skip it, leaving a hole.
       const items: Playlist['items'] = [];
-      for (let i = 0; i < rawItems.length; i += 1) {
+      for (let i = 0; i < rawItemsLength; i += 1) {
         const rawItem: unknown = rawItems[i] ?? null;
         if (Array.isArray(rawItem)) {
           // Serde seq form (internally-tagged enum): `[kind]` for the unit
@@ -4362,7 +4390,10 @@ export function createMockBackend(
               // construction would pair a per-read-varying element getter's
               // second read with the first read's validation verdict.
               const partValues = Array.from(parts);
-              if (parts.length > 3 || partValues.some((part) => typeof part !== 'boolean')) {
+              // Arity comes from the Array.from SNAPSHOT length (the one
+              // length read that produced `partValues`), never a second
+              // `parts.length` read a varying getter could move.
+              if (partValues.length > 3 || partValues.some((part) => typeof part !== 'boolean')) {
                 throw new Error('Invalid settings: photoCaptionByMonitor values need boolean time/album/exif');
               }
               normalizedParts = { time: partValues[0] === true, album: partValues[1] === true, exif: partValues[2] === true };
@@ -4892,7 +4923,11 @@ function installBrowserPreviewMocksSync(currentLabel: string, invokeProbeState: 
             try { timeoutId = setTimeout(() => { settleProbe(true); }, INVOKE_PROBE_TIMEOUT_MS); } catch { timeoutId = undefined; }
             try {
               void Promise.resolve(probeResult as PromiseLike<unknown>).then(
-                () => { settleProbe(false); },
+                // The probe command is `plugin:app|version`, for which the
+                // real shell and this mock both resolve a non-empty string
+                // ('1.0.0'): a resolution that is undefined/empty/non-string
+                // is a dead invoke exactly like a rejection, not a pass.
+                (probeValue: unknown) => { settleProbe(!(typeof probeValue === 'string' && probeValue.length > 0)); },
                 () => { settleProbe(true); },
               );
             } catch { settleProbe(true); }
@@ -5574,9 +5609,9 @@ function installBrowserPreviewMocksSync(currentLabel: string, invokeProbeState: 
  *  new backend + event bus under `currentLabel` (default `'main'`; the
  *  tray passes `'tray-popover'`, which becomes the current window label
  *  instead of `'main'`). Safe to call when nothing is installed. */
-export function resetBrowserPreviewMocks(currentLabel: string = 'main'): void {
+export function resetBrowserPreviewMocks(currentLabel: string = 'main'): Promise<void> {
   if (typeof window === 'undefined') {
-    return;
+    return Promise.resolve();
   }
   try { clearMocks(); } catch { /* field deletion below still runs */ }
   try {
@@ -5594,5 +5629,9 @@ export function resetBrowserPreviewMocks(currentLabel: string = 'main'): void {
       delete internals.callbacks;
     }
   } catch { /* the installer below re-checks invoke presence */ }
-  installBrowserPreviewMocksIfNeeded(currentLabel);
+  // Return (await) the installer promise: the synchronous install lands
+  // immediately as before, but callers awaiting the reset also wait out
+  // the invoke version probe (a dead/undefined-resolving invoke forces
+  // its reinstall before this settles) instead of racing it.
+  return installBrowserPreviewMocksIfNeeded(currentLabel);
 }

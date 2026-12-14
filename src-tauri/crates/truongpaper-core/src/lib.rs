@@ -728,8 +728,10 @@ fn windows_file_identity(path: &Path) -> Option<(u32, u64)> {
         return None;
     }
     // BY_HANDLE_FILE_INFORMATION (52 bytes): file attributes (0),
-    // three FILETIMEs (4, 12, 20), volume serial (28), file index
-    // high/low (32, 36).
+    // three FILETIMEs (4, 12, 20), volume serial (28), file size
+    // high/low (32, 36), link count (40), file index high/low (44, 48).
+    // Reading the index at 32/36 would compare file *sizes* — two
+    // distinct files of equal size would collide as one identity.
     let mut info = [0u8; 52];
     // SAFETY: `info` outlives the call and is sized for the struct.
     let ok = unsafe { GetFileInformationByHandle(handle, info.as_mut_ptr()) };
@@ -749,7 +751,7 @@ fn windows_file_identity(path: &Path) -> Option<(u32, u64)> {
         ])
     };
     let volume = word(28);
-    let index = ((u64::from(word(32))) << 32) | u64::from(word(36));
+    let index = ((u64::from(word(44))) << 32) | u64::from(word(48));
     Some((volume, index))
 }
 
@@ -1063,33 +1065,41 @@ fn type_affinity_matches(declared: &str, definition: &str) -> bool {
     }
 }
 
-/// `(name, declared type, pk position)` for every column of `table`
-/// via `PRAGMA table_xinfo` (`pk` is 0 for non-PK columns, else the
-/// column's 1-based position in the primary key).
-fn table_xinfo(conn: &Connection, table: &str) -> rusqlite::Result<Vec<(String, String, i64)>> {
-    let mut stmt = conn.prepare("SELECT name, type, pk FROM pragma_table_xinfo(?1)")?;
+/// `(name, declared type, pk position, hidden flag)` for every column
+/// of `table` via `PRAGMA table_xinfo` (`pk` is 0 for non-PK columns,
+/// else the column's 1-based position in the primary key; `hidden` is
+/// 0 for a normal column and non-zero for a hidden/generated one —
+/// the stamped schema has none).
+fn table_xinfo(
+    conn: &Connection,
+    table: &str,
+) -> rusqlite::Result<Vec<(String, String, i64, i64)>> {
+    let mut stmt = conn.prepare("SELECT name, type, pk, hidden FROM pragma_table_xinfo(?1)")?;
     let rows = stmt.query_map([table], |r| {
         Ok((
             r.get::<_, String>(0)?,
             r.get::<_, Option<String>>(1)?.unwrap_or_default(),
             r.get::<_, i64>(2)?,
+            r.get::<_, i64>(3)?,
         ))
     })?;
     rows.collect()
 }
 
-/// `(name, unique, origin)` for every index on `table` via
+/// `(name, unique, origin, partial)` for every index on `table` via
 /// `PRAGMA index_list` (`origin` is `c` for CREATE INDEX, `pk`/`u` for
-/// a PK/UNIQUE-constraint autoindex). `table` always comes from the
-/// const expectations above, never user input (the pragma takes no
-/// bound parameter).
-fn index_list(conn: &Connection, table: &str) -> rusqlite::Result<Vec<(String, i64, String)>> {
+/// a PK/UNIQUE-constraint autoindex; `partial` is 1 for a partial
+/// index with a `WHERE` clause). `table` always comes from the const
+/// expectations above, never user input (the pragma takes no bound
+/// parameter).
+fn index_list(conn: &Connection, table: &str) -> rusqlite::Result<Vec<(String, i64, String, i64)>> {
     let mut stmt = conn.prepare(&format!("PRAGMA index_list({table})"))?;
     let rows = stmt.query_map([], |r| {
         Ok((
             r.get::<_, String>(1)?,
             r.get::<_, i64>(2)?,
             r.get::<_, String>(3)?,
+            r.get::<_, Option<i64>>(4)?.unwrap_or(0),
         ))
     })?;
     rows.collect()
@@ -1104,22 +1114,214 @@ fn index_list(conn: &Connection, table: &str) -> rusqlite::Result<Vec<(String, i
 /// mixed index, as just its plain columns). Only the rowid
 /// pseudo-column row (`cid = -1`, present on rowid-table autoindexes)
 /// is skipped: it is not an indexed column.
-fn index_columns(conn: &Connection, index: &str) -> rusqlite::Result<Vec<String>> {
-    let mut stmt = conn.prepare("SELECT cid, name FROM pragma_index_xinfo(?1) ORDER BY seqno")?;
+fn index_columns(
+    conn: &Connection,
+    index: &str,
+) -> rusqlite::Result<Vec<(String, i64, String, i64)>> {
+    let mut stmt = conn.prepare(
+        "SELECT cid, name, \"desc\", coll, key FROM pragma_index_xinfo(?1) ORDER BY seqno",
+    )?;
     let rows = stmt.query_map([index], |r| {
         Ok((
             r.get::<_, i64>(0)?,
             r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+            r.get::<_, i64>(2)?,
+            r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+            r.get::<_, i64>(4)?,
         ))
     })?;
     let mut columns = Vec::new();
     for row in rows {
-        let (cid, name) = row?;
+        let (cid, name, desc, coll, key) = row?;
         if cid >= 0 || cid == -2 {
-            columns.push(name);
+            columns.push((name, desc, coll, key));
         }
     }
     Ok(columns)
+}
+
+/// A defect description when `detailed` (from [`index_columns`]) does
+/// not exactly match `expected` column names in order, or any entry
+/// deviates from the stamped definitions: every stamped index is
+/// ascending (`desc = 0`), `BINARY`-collated, and key-only (`key = 1`)
+/// — a descending, collated (`COLLATE NOCASE`), or auxiliary-column
+/// index with the right column names is a different index the heal
+/// path cannot recreate in place.
+fn index_columns_defect(
+    index: &str,
+    detailed: &[(String, i64, String, i64)],
+    expected: &[String],
+) -> Option<String> {
+    let names: Vec<&str> = detailed
+        .iter()
+        .map(|(name, _, _, _)| name.as_str())
+        .collect();
+    if names.len() != expected.len()
+        || names
+            .iter()
+            .zip(expected)
+            .any(|(actual, expected)| !actual.eq_ignore_ascii_case(expected))
+    {
+        return Some(format!(
+            "index {index} covers [{}], expected [{}]",
+            names.join(", "),
+            expected.join(", ")
+        ));
+    }
+    for (name, desc, coll, key) in detailed {
+        if *desc != 0 || !coll.eq_ignore_ascii_case("BINARY") || *key != 1 {
+            return Some(format!(
+                "index {index} column {name} has desc={desc} collation='{coll}' key={key}, \
+                 expected an ascending BINARY key column"
+            ));
+        }
+    }
+    None
+}
+
+/// The declared collation of `column` in `table`'s `CREATE TABLE`
+/// definition (`None` when the column carries no explicit `COLLATE`
+/// clause — the `BINARY` default — or cannot be located). SQLite
+/// exposes no per-column collation pragma (`table_xinfo` has none;
+/// `index_xinfo` covers only indexed columns), so this reads the
+/// stored definition: split the body on top-level commas, match the
+/// column chunk by name, and look for a `COLLATE` token outside
+/// string literals. The stamped schema declares no `COLLATE` anywhere,
+/// so any non-`BINARY` collation on an expected column is a defect.
+fn declared_column_collation(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+) -> rusqlite::Result<Option<String>> {
+    let sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?1 COLLATE NOCASE",
+            [table],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten();
+    let Some(sql) = sql else {
+        return Ok(None);
+    };
+    let (Some(start), Some(end)) = (sql.find('('), sql.rfind(')')) else {
+        return Ok(None);
+    };
+    if end <= start {
+        return Ok(None);
+    }
+    let body = &sql[start + 1..end];
+    // Split on top-level commas, respecting strings and parens.
+    let mut chunks: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut chars = body.chars().peekable();
+    while let Some(c) = chars.next() {
+        if in_str {
+            current.push(c);
+            if c == '\'' {
+                if chars.peek() == Some(&'\'') {
+                    current.push(chars.next().expect("peeked quote"));
+                } else {
+                    in_str = false;
+                }
+            }
+            continue;
+        }
+        match c {
+            '\'' => {
+                in_str = true;
+                current.push(c);
+            }
+            '(' => {
+                depth += 1;
+                current.push(c);
+            }
+            ')' => {
+                depth -= 1;
+                current.push(c);
+            }
+            ',' if depth == 0 => {
+                chunks.push(std::mem::take(&mut current));
+            }
+            _ => current.push(c),
+        }
+    }
+    if !current.trim().is_empty() {
+        chunks.push(current);
+    }
+    for chunk in chunks {
+        let Some(first) = chunk.trim_start().split_whitespace().next() else {
+            continue;
+        };
+        let name = first.trim_matches(|c| matches!(c, '"' | '`' | '[' | ']'));
+        if !name.eq_ignore_ascii_case(column) {
+            continue;
+        }
+        // Strip single-quoted literals so a `COLLATE` word inside a
+        // default string never reads as a clause.
+        let mut cleaned = String::with_capacity(chunk.len());
+        let mut in_literal = false;
+        let mut lit_chars = chunk.chars().peekable();
+        while let Some(c) = lit_chars.next() {
+            if in_literal {
+                if c == '\'' {
+                    if lit_chars.peek() == Some(&'\'') {
+                        lit_chars.next();
+                    } else {
+                        in_literal = false;
+                    }
+                }
+                cleaned.push(' ');
+                continue;
+            }
+            if c == '\'' {
+                in_literal = true;
+                cleaned.push(' ');
+            } else {
+                cleaned.push(c);
+            }
+        }
+        let tokens: Vec<String> = cleaned
+            .split_whitespace()
+            .map(|t| {
+                t.trim_matches(|c| matches!(c, ',' | '(' | ')' | ';'))
+                    .to_string()
+            })
+            .collect();
+        for pair in tokens.windows(2) {
+            if pair[0].eq_ignore_ascii_case("COLLATE") {
+                return Ok(Some(
+                    pair[1]
+                        .trim_matches(|c| matches!(c, '"' | '`' | '[' | ']'))
+                        .to_string(),
+                ));
+            }
+        }
+        return Ok(None);
+    }
+    Ok(None)
+}
+
+/// `(referenced table, from column, to column, on_delete)` for every
+/// foreign key on `table` via `PRAGMA foreign_key_list`.
+fn foreign_key_list(
+    conn: &Connection,
+    table: &str,
+) -> rusqlite::Result<Vec<(String, String, String, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT \"table\", \"from\", \"to\", on_delete FROM pragma_foreign_key_list(?1)",
+    )?;
+    let rows = stmt.query_map([table], |r| {
+        Ok((
+            r.get::<_, Option<String>>(0)?.unwrap_or_default(),
+            r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+            r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+            r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+        ))
+    })?;
+    rows.collect()
 }
 
 /// Whether a database stamped at [`SCHEMA_VERSION`] actually carries the
@@ -1160,10 +1362,10 @@ fn stamped_schema_check(conn: &Connection) -> rusqlite::Result<SchemaIntact> {
             let position = position as i64 + 1;
             match columns
                 .iter()
-                .find(|(name, _, _)| name.eq_ignore_ascii_case(expected))
+                .find(|(name, _, _, _)| name.eq_ignore_ascii_case(expected))
             {
-                Some((_, _, pk)) if *pk == position => {}
-                Some((name, _, pk)) => {
+                Some((_, _, pk, _)) if *pk == position => {}
+                Some((name, _, pk, _)) => {
                     return Ok(SchemaIntact::IdentityDefect(format!(
                         "table {table} primary key column {name} is at position {pk}, expected {position}"
                     )));
@@ -1175,9 +1377,19 @@ fn stamped_schema_check(conn: &Connection) -> rusqlite::Result<SchemaIntact> {
                 }
             }
         }
-        // Exact PK membership: no column outside the expected key may
-        // carry a `pk` position.
-        for (name, _, pk) in &columns {
+        // Exact PK membership + no hidden/generated columns: no column
+        // outside the expected key may carry a `pk` position, and no
+        // column of a stamped table may be hidden (`table_xinfo`
+        // `hidden != 0` — the stamped schema has only normal columns;
+        // a generated column alters reads/writes the heal path's
+        // `ADD COLUMN` cannot undo).
+        for (name, _, pk, hidden) in &columns {
+            if *hidden != 0 {
+                return Ok(SchemaIntact::IdentityDefect(format!(
+                    "table {table} column {name} is hidden/generated (hidden={hidden}), \
+                     expected a normal column"
+                )));
+            }
             if *pk > 0
                 && !pk_columns
                     .iter()
@@ -1188,26 +1400,39 @@ fn stamped_schema_check(conn: &Connection) -> rusqlite::Result<SchemaIntact> {
                 )));
             }
         }
-        // The PK's unique autoindex: origin `pk`, unique, covering
-        // exactly the expected columns in order.
-        let pk_index = index_list(conn, table)?
+        let indexes = index_list(conn, table)?;
+        // No extra UNIQUE-constraint autoindex: the stamped schema
+        // declares uniqueness only through primary keys (origin `pk`),
+        // so an origin-`u` autoindex is an altered identity (a `UNIQUE`
+        // column constraint added in place) the heal path cannot drop.
+        if let Some((extra_name, _, _, _)) = indexes
+            .iter()
+            .find(|(_, _, origin, _)| origin.eq_ignore_ascii_case("u"))
+        {
+            return Ok(SchemaIntact::IdentityDefect(format!(
+                "table {table} has an unexpected unique autoindex {extra_name} \
+                 (origin 'u'); the stamped schema has no UNIQUE constraints"
+            )));
+        }
+        // The PK's unique autoindex: origin `pk`, unique, non-partial,
+        // covering exactly the expected columns in order (ascending,
+        // BINARY, key-only — see `index_columns_defect`).
+        let pk_index = indexes
             .into_iter()
-            .find(|(_, _, origin)| origin.eq_ignore_ascii_case("pk"));
+            .find(|(_, _, origin, _)| origin.eq_ignore_ascii_case("pk"));
         match pk_index {
-            Some((index_name, unique, _)) if unique == 1 => {
+            Some((index_name, unique, _, partial)) if unique == 1 => {
+                if partial != 0 {
+                    return Ok(SchemaIntact::IdentityDefect(format!(
+                        "table {table} primary key index {index_name} is partial, \
+                         expected a full index"
+                    )));
+                }
                 let indexed = index_columns(conn, &index_name)?;
                 let expected: Vec<String> = pk_columns.iter().map(|c| c.to_string()).collect();
-                if indexed.len() != expected.len()
-                    || indexed
-                        .iter()
-                        .zip(&expected)
-                        .any(|(actual, expected)| !actual.eq_ignore_ascii_case(expected))
-                {
+                if let Some(defect) = index_columns_defect(&index_name, &indexed, &expected) {
                     return Ok(SchemaIntact::IdentityDefect(format!(
-                        "table {table} primary key index {index_name} covers \
-                         [{}], expected [{}]",
-                        indexed.join(", "),
-                        expected.join(", ")
+                        "table {table} primary key index {index_name}: {defect}"
                     )));
                 }
             }
@@ -1227,18 +1452,29 @@ fn stamped_schema_check(conn: &Connection) -> rusqlite::Result<SchemaIntact> {
         // Case-insensitive column-name match (see
         // `stamped_schema_tables_exist`), with the declared type's
         // affinity verified against the expected definition.
-        let declared: Option<String> = conn
+        let declared: Option<(String, i64)> = conn
             .query_row(
-                "SELECT type FROM pragma_table_xinfo(?1) WHERE name = ?2 COLLATE NOCASE",
+                "SELECT type, hidden FROM pragma_table_xinfo(?1) WHERE name = ?2 COLLATE NOCASE",
                 [table, column],
-                |r| r.get(0),
+                |r| {
+                    Ok((
+                        r.get::<_, Option<String>>(0)?.unwrap_or_default(),
+                        r.get::<_, i64>(1)?,
+                    ))
+                },
             )
             .optional()?;
         match declared {
             // Collect and keep scanning (see the full-scan note above):
             // a later column/index defect still wins over this gap.
             None => healable = true,
-            Some(declared) if !type_affinity_matches(&declared, definition) => {
+            Some((_, hidden)) if hidden != 0 => {
+                return Ok(SchemaIntact::IdentityDefect(format!(
+                    "table {table} column {column} is hidden/generated \
+                     (hidden={hidden}), expected a normal column"
+                )));
+            }
+            Some((declared, _)) if !type_affinity_matches(&declared, definition) => {
                 return Ok(SchemaIntact::IdentityDefect(format!(
                     "table {table} column {column} has type '{declared}', \
                      expected a {}-affinity type",
@@ -1247,36 +1483,81 @@ fn stamped_schema_check(conn: &Connection) -> rusqlite::Result<SchemaIntact> {
             }
             Some(_) => {}
         }
+        // Column collation: the stamped schema declares none (the
+        // BINARY default everywhere), so a declared non-BINARY
+        // collation on an expected column (read from the stored
+        // definition, see `declared_column_collation`) is an altered
+        // identity the heal path cannot rewrite in place.
+        if declared.is_some() {
+            if let Some(collation) = declared_column_collation(conn, table, column)? {
+                if !collation.eq_ignore_ascii_case("BINARY") {
+                    return Ok(SchemaIntact::IdentityDefect(format!(
+                        "table {table} column {column} has collation '{collation}', \
+                         expected the BINARY default"
+                    )));
+                }
+            }
+        }
     }
     for (index, table, expected_columns) in EXPECTED_INDEXES {
         // `PRAGMA index_list` takes a table name, not a bound parameter;
         // both values come from the const list above, never user input.
         let found = index_list(conn, table)?
             .into_iter()
-            .find(|(name, _, _)| name.eq_ignore_ascii_case(index));
+            .find(|(name, _, _, _)| name.eq_ignore_ascii_case(index));
         match found {
             None => healable = true,
-            Some((actual_name, unique, origin)) => {
+            Some((actual_name, unique, origin, partial)) => {
                 if unique != 0 || !origin.eq_ignore_ascii_case("c") {
                     return Ok(SchemaIntact::IdentityDefect(format!(
                         "index {index} on {table} has unique={unique} origin='{origin}', \
                          expected a non-unique CREATE INDEX"
                     )));
                 }
-                let indexed = index_columns(conn, &actual_name)?;
-                if indexed.len() != expected_columns.len()
-                    || indexed
-                        .iter()
-                        .zip(*expected_columns)
-                        .any(|(actual, expected)| !actual.eq_ignore_ascii_case(expected))
-                {
+                // Partial flag: `idx_photos_unused_fifo` is the one
+                // stamped partial index (`WHERE file_present = 1 AND
+                // last_shown_at IS NULL` in `indexes_sql`); dropping
+                // its `WHERE` (or adding one to a full index) changes
+                // which rows the index covers — a different index the
+                // heal path's `CREATE INDEX IF NOT EXISTS` cannot fix.
+                let expected_partial = i64::from(*index == "idx_photos_unused_fifo");
+                if partial != expected_partial {
                     return Ok(SchemaIntact::IdentityDefect(format!(
-                        "index {index} on {table} covers [{}], expected [{}]",
-                        indexed.join(", "),
-                        expected_columns.join(", ")
+                        "index {index} on {table} has partial={partial}, \
+                         expected partial={expected_partial}"
+                    )));
+                }
+                let indexed = index_columns(conn, &actual_name)?;
+                let expected: Vec<String> =
+                    expected_columns.iter().map(|c| c.to_string()).collect();
+                if let Some(defect) = index_columns_defect(&actual_name, &indexed, &expected) {
+                    return Ok(SchemaIntact::IdentityDefect(format!(
+                        "index {index} on {table}: {defect}"
                     )));
                 }
             }
+        }
+    }
+    // Foreign-key identity: `wallpaper_presets` is the one stamped
+    // table carrying a foreign key (`wallpaper_id` →
+    // `wallpaper_configs(wallpaper_id) ON DELETE CASCADE`, see
+    // `tables_sql`). A missing or altered FK silently drops the
+    // cascade the preset cleanup relies on, and `ALTER TABLE` cannot
+    // add one in place — fail closed like the other identity defects.
+    if !missing_tables.contains("wallpaper_presets") {
+        let fks = foreign_key_list(conn, "wallpaper_presets")?;
+        let fk_ok = fks.len() == 1
+            && fks[0].0.eq_ignore_ascii_case("wallpaper_configs")
+            && fks[0].1.eq_ignore_ascii_case("wallpaper_id")
+            && fks[0].2.eq_ignore_ascii_case("wallpaper_id")
+            && fks[0].3.eq_ignore_ascii_case("CASCADE");
+        if !fk_ok {
+            return Ok(SchemaIntact::IdentityDefect(format!(
+                "table wallpaper_presets foreign key is missing or altered \
+                 ({:?}), expected wallpaper_id REFERENCES \
+                 wallpaper_configs(wallpaper_id) ON DELETE CASCADE",
+                fks
+            )));
         }
     }
     Ok(if healable {

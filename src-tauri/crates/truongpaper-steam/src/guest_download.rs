@@ -2980,9 +2980,15 @@ mod tests {
         // candidate (the zip crate rejects it too): the scan fails closed with an
         // over-cap count, and the pre-parse cap rejects without opening the archive.
         let huge = build(99999);
-        assert!(
+        // The scan must fail closed with an explicit over-cap count —
+        // `Some(c > MAX_ENTRIES)` — not `None`, which callers could
+        // mistake for "no usable EOCD" rather than a proven over-cap claim.
+        let (count, _offset) =
             zip_entry_count_eocd(&huge, &std::sync::atomic::AtomicBool::new(false))
-                .is_none_or(|(c, _)| c > MAX_ENTRIES as u64)
+                .expect("over-cap ZIP64 claim must resolve to Some(over-cap count)");
+        assert!(
+            count > MAX_ENTRIES as u64,
+            "count {count} must exceed the cap"
         );
         assert!(validate_archive(&huge, &std::sync::atomic::AtomicBool::new(false)).is_err());
     }

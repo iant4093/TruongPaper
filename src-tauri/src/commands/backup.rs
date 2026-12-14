@@ -1546,26 +1546,39 @@ pub(crate) fn list_presets(
     conn: &Connection,
     wallpaper_id: &str,
 ) -> Result<Vec<WallpaperPreset>, String> {
+    // Resolve the stored wallpaper id trim/leading-zero like preset
+    // apply (`resolve_stored_wallpaper_id` via `require_wallpaper` in
+    // `db::apply_preset`): the input may name a padded or zero-padded
+    // twin of the stored row, and presets may themselves be stored
+    // under any equivalent spelling. An exact `WHERE wallpaper_id = ?1`
+    // missed every preset stored under a twin spelling.
+    let resolved_id = db::resolve_stored_wallpaper_id(conn, wallpaper_id)
+        .map_err(s)?
+        .unwrap_or_else(|| wallpaper_id.trim().to_string());
+    let resolved_key = db::wallpaper_id_canonical_key(&resolved_id);
     let mut stmt = conn
         .prepare(
-            "SELECT preset_id, preset_name, user_properties_json, adjustments_json
-             FROM wallpaper_presets WHERE wallpaper_id = ?1 ORDER BY created_at, preset_id",
+            "SELECT preset_id, wallpaper_id, preset_name, user_properties_json, adjustments_json
+             FROM wallpaper_presets ORDER BY created_at, preset_id",
         )
         .map_err(s)?;
     let rows = stmt
-        .query_map([wallpaper_id], |r| {
+        .query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
                 r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
             ))
         })
         .map_err(s)?
         .collect::<Result<Vec<_>, _>>()
-        .map_err(s)?;
-    Ok(rows
+        .map_err(s)?
         .into_iter()
+        .filter(|(_, stored_id, _, _, _)| db::wallpaper_id_canonical_key(stored_id) == resolved_key)
+        .map(|(preset_id, _, name, props, adj)| (preset_id, name, props, adj));
+    Ok(rows
         .map(|(preset_id, name, props, adj)| {
             // Tolerant per-field salvage for the properties blob, like
             // the wallpaper-level `user_properties` reader: a strict
@@ -1590,7 +1603,7 @@ pub(crate) fn list_presets(
             };
             WallpaperPreset {
                 preset_id,
-                wallpaper_id: wallpaper_id.to_string(),
+                wallpaper_id: resolved_id.clone(),
                 name,
                 properties,
                 // `from_stored_json` already sanitizes; the explicit
@@ -2399,6 +2412,15 @@ pub fn apply_backup(
             let id = raw_id.trim();
             let canonical_key = db::wallpaper_id_canonical_key(id);
             let Some(stored_id) = existing.get(&canonical_key) else {
+                // A default/no-op adjustments entry is exempt (like an
+                // empty properties map / empty preset list on their
+                // deferral paths): it stages nothing and must not claim
+                // the canonical key, or a later twin entry carrying
+                // real adjustments for the same wallpaper is blocked.
+                let sanitized = adj.clone().sanitized();
+                if sanitized == UniversalAdjustments::default() {
+                    continue;
+                }
                 if !id.is_empty()
                     && id.chars().count() <= MAX_DEFERRED_ID_CHARS
                     && !deferred_adjustment_keys.contains(&canonical_key)
@@ -2409,7 +2431,6 @@ pub fn apply_backup(
                     // f32 serializes as `null` into the pending record,
                     // and the whole record then fails to load, dropping
                     // every other deferred customization with it.
-                    let sanitized = adj.clone().sanitized();
                     // Merge-aware delta charge (see the
                     // deferred-properties charge above).
                     if charge_pending_wallpaper_field(
@@ -2429,7 +2450,18 @@ pub fn apply_backup(
                 }
                 continue;
             };
-            if !seen_adjustment_ids.insert(canonical_key.clone()) {
+            // Seen is only recorded once this entry is actually stored
+            // (below), and a default/no-op entry is exempt entirely
+            // (like the properties pass's empty-cleaned exemption and
+            // the presets pass's empty-list exemption): applying the
+            // default here and claiming the canonical key would block a
+            // later canonical-twin entry carrying real adjustments for
+            // the same wallpaper.
+            if seen_adjustment_ids.contains(&canonical_key) {
+                continue;
+            }
+            let sanitized = adj.sanitized();
+            if sanitized == UniversalAdjustments::default() {
                 continue;
             }
             if stored_adjustments >= MAX_IMPORT_WALLPAPER_PROPERTIES {
@@ -2439,7 +2471,8 @@ pub fn apply_backup(
                 adjustments_truncated = true;
                 continue;
             }
-            db::set_adjustments(conn, stored_id, &adj.sanitized())?;
+            db::set_adjustments(conn, stored_id, &sanitized)?;
+            seen_adjustment_ids.insert(canonical_key.clone());
             touched.insert(canonical_key);
             stored_adjustments += 1;
         }
@@ -3036,18 +3069,40 @@ pub fn apply_backup(
         if existing.contains_key(&db::wallpaper_id_canonical_key(&entry.wallpaper_id)) {
             continue;
         }
-        let Some(raw_id) = entry.workshop_id.as_ref() else {
+        // Fallback: when `workshop_id` is `None`/invalid, parse the
+        // `workshop:<digits>` spelling from `wallpaper_id` itself (the
+        // deterministic key exported entries carry) instead of losing
+        // the missing-download offer.
+        let valid_digits = |candidate: &str| -> bool {
+            let stripped = candidate.trim_start_matches('0');
+            !candidate.is_empty()
+                && candidate.bytes().all(|b| b.is_ascii_digit())
+                && (6..=12).contains(&stripped.len())
+        };
+        let workshop_candidate = entry.workshop_id.as_ref().map(|v| v.trim().to_string());
+        let wallpaper_digits = entry
+            .wallpaper_id
+            .trim()
+            .strip_prefix("workshop:")
+            .map(|digits| digits.trim().to_string());
+        let candidate = workshop_candidate
+            .as_deref()
+            .filter(|candidate| valid_digits(candidate))
+            .or_else(|| {
+                wallpaper_digits
+                    .as_deref()
+                    .filter(|candidate| valid_digits(candidate))
+            });
+        let Some(trimmed) = candidate else {
+            // An entry that attempted a workshop id (in either field)
+            // but carried no valid one is tallied like before; a
+            // purely local entry stays a silent skip.
+            if entry.workshop_id.is_some() || wallpaper_digits.is_some() {
+                dropped_missing_ids += 1;
+            }
             continue;
         };
-        let trimmed = raw_id.trim();
         let stripped = trimmed.trim_start_matches('0');
-        let valid = !trimmed.is_empty()
-            && trimmed.bytes().all(|b| b.is_ascii_digit())
-            && (6..=12).contains(&stripped.len());
-        if !valid {
-            dropped_missing_ids += 1;
-            continue;
-        }
         if !seen_missing.insert(stripped.to_string()) {
             continue;
         }
@@ -3084,12 +3139,20 @@ pub fn apply_backup(
     let loaded_over_cap = loaded_pending.wallpapers.len() > MAX_PENDING_WALLPAPER_CUSTOMIZATIONS
         || loaded_pending.monitor_sources.len() > MAX_PENDING_WALLPAPER_CUSTOMIZATIONS
         || json_blob_len(&loaded_pending) > MAX_PENDING_SETTINGS_BLOB_BYTES;
+    // A loaded pending source for a monitor this import directly
+    // applied is superseded by the direct apply: the merge below
+    // removes it, so the gate must also open when that removal is the
+    // only pending-record change this import makes.
+    let loaded_pending_for_applied = applied_sources
+        .iter()
+        .any(|(monitor_id, _)| loaded_pending.monitor_sources.contains_key(monitor_id));
     if !deferred_favorites.is_empty()
         || !deferred_properties.is_empty()
         || !deferred_adjustments.is_empty()
         || !deferred_presets.is_empty()
         || !deferred_monitor_sources.is_empty()
         || loaded_over_cap
+        || loaded_pending_for_applied
     {
         let mut pending = loaded_pending;
         // Collapse canonical twins already in the loaded record at
@@ -3196,6 +3259,16 @@ pub fn apply_backup(
             } else if !presets.is_empty() {
                 merge_truncated = true;
             }
+        }
+        // Remove every loaded pending source for a monitor this import
+        // directly applied: the direct apply supersedes the deferred
+        // intent, and keeping the loaded entry would let a later
+        // pending reapply revert the monitor off the imported choice.
+        // (This import's own deferred sources are disjoint from its
+        // directly applied monitors, so merging them below cannot
+        // resurrect a removed entry.)
+        for (monitor_id, _) in &applied_sources {
+            pending.monitor_sources.remove(monitor_id);
         }
         for (monitor_id, source) in &deferred_monitor_sources {
             if pending.monitor_sources.contains_key(monitor_id)
@@ -3691,7 +3764,14 @@ pub(crate) fn list_all_presets(
         .collect::<Result<Vec<_>, _>>()
         .map_err(s)?;
     let mut out = BTreeMap::new();
+    // One entry per canonical wallpaper: `list_presets` resolves
+    // canonical twins, so iterating every distinct stored spelling
+    // would repeat the same resolved list under each twin key.
+    let mut seen_keys: BTreeSet<String> = BTreeSet::new();
     for id in ids {
+        if !seen_keys.insert(db::wallpaper_id_canonical_key(&id)) {
+            continue;
+        }
         let presets = list_presets(conn, &id)?;
         out.insert(id, presets);
     }

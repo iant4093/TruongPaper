@@ -538,6 +538,74 @@ it('installed Apply Now with an UNREADABLE fingerprint aborts BEFORE the trust p
   expect(again.disabled).toBe(false);
 });
 
+it('round-49 #95: installed Apply Now SPARSE-entry legs — missing/non-string/throwing wallpaperId refuses with the no-longer-available toast (no select/apply, preview stays, busy clears); a sparse-but-valid id (no title/type) applies normally', async () => {
+  const seedSparse = (entry: Record<string, unknown>) => {
+    useFeedback.setState({ toasts: [] });
+    useAppStore.setState({
+      inspectedWorkshop: item,
+      wallpapers: [entry as never],
+      monitors: [{ monitorId: 'M1' }] as never,
+      selectedMonitorId: 'M1',
+      guestAvailability: { '1234567890': 'available' },
+      downloadsById: {},
+    });
+  };
+  const throwingIdEntry = (): Record<string, unknown> => {
+    const entry: Record<string, unknown> = { workshopId: item.workshopId, title: item.title, type: 'scene', userProperties: {}, adjustments: {} };
+    Object.defineProperty(entry, 'wallpaperId', {
+      configurable: true, enumerable: true,
+      get() { throw new Error('installed wallpaperId getter exploded49'); },
+    });
+    return entry;
+  };
+  const refusalLegs: Array<{ label: string; entry: () => Record<string, unknown> }> = [
+    { label: 'missing wallpaperId', entry: () => ({ workshopId: item.workshopId, title: item.title, type: 'scene' }) },
+    { label: 'numeric wallpaperId', entry: () => ({ workshopId: item.workshopId, wallpaperId: 42, title: item.title, type: 'scene' }) },
+    { label: 'empty wallpaperId', entry: () => ({ workshopId: item.workshopId, wallpaperId: '', title: item.title, type: 'scene' }) },
+    { label: 'throwing wallpaperId getter', entry: throwingIdEntry },
+  ];
+  for (const { label, entry } of refusalLegs) {
+    seedSparse(entry());
+    const selectWallpaper = vi.fn();
+    const applyMonitorSource = vi.fn(async () => {});
+    useAppStore.setState({ selectWallpaper, applyMonitorSource });
+    invokeMock.mockImplementation(async (cmd: string) => cmd === 'steam_guest_availability' ? { '1234567890': 'available' } : {});
+    render(<WorkshopPreviewModal />);
+    expect(screen.getByText('Added to your library'), label).toBeTruthy();
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Apply Now' })); });
+    await vi.waitFor(() => expect(useFeedback.getState().toasts.at(-1), label).toMatchObject({
+      tone: 'error',
+      message: 'Could not set the wallpaper: That wallpaper is no longer available.',
+    }));
+    // No bogus id ever reaches select/apply; the preview stays open
+    // and the busy mark clears so Apply Now can be retried.
+    expect(selectWallpaper, label).not.toHaveBeenCalled();
+    expect(applyMonitorSource, label).not.toHaveBeenCalled();
+    expect(useAppStore.getState().inspectedWorkshop, label).toMatchObject({ workshopId: item.workshopId });
+    expect(screen.getByRole('dialog', { name: 'Workshop Preview' }), label).toBeTruthy();
+    const again = await screen.findByRole('button', { name: 'Apply Now' }) as HTMLButtonElement;
+    expect(again.disabled, label).toBe(false);
+    cleanup();
+  }
+  // Sparse-but-valid: only workshopId + wallpaperId present (no title,
+  // no type) — applies normally with the captured id, no trust IPC.
+  {
+    seedSparse({ workshopId: item.workshopId, wallpaperId: INSTALLED_ID });
+    const selectWallpaper = vi.fn();
+    const applyMonitorSource = vi.fn(async () => {});
+    useAppStore.setState({ selectWallpaper, applyMonitorSource });
+    invokeMock.mockImplementation(async (cmd: string) => cmd === 'steam_guest_availability' ? { '1234567890': 'available' } : {});
+    render(<WorkshopPreviewModal />);
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Apply Now' })); });
+    expect(selectWallpaper).toHaveBeenCalledWith(INSTALLED_ID);
+    expect(applyMonitorSource).toHaveBeenCalledWith('M1', { kind: 'workshop', wallpaperId: INSTALLED_ID });
+    await vi.waitFor(() => expect(useAppStore.getState().inspectedWorkshop).toBeNull());
+    expect(invokeMock.mock.calls.some(([cmd]) => String(cmd).startsWith('application_'))).toBe(false);
+    expect(useFeedback.getState().toasts).toEqual([]);
+    cleanup();
+  }
+});
+
 it('installed Apply Now monitor fallback chain ends at the FIRST display when the selection is also gone', async () => {
   useFeedback.setState({ toasts: [] });
   seedInstalledPreview('application', [{ monitorId: 'M1' }], 'M1');
@@ -1883,6 +1951,43 @@ it('round-47 #95: totalPages-MALFORMED legs — NaN / fractional / negative / st
   await act(async () => { fireEvent.click(screen.getByRole('combobox', { name: 'Workshop sort' })); });
   await act(async () => { fireEvent.click(await screen.findByRole('option', { name: 'Newest' })); });
   expect(await screen.findByRole('button', { name: 'Preview Test mountain' })).toBeTruthy();
+});
+
+it('round-49 #95: fractional/negative PAGE + totalItems legs — 1.5/-1/string/null/Infinity page or totalItems each surface "Unexpected response"+Retry (no tiles, aria-busy released, results line never renders fractional counts); healed Retry browses', async () => {
+  let payload: unknown = { ...page, page: 1.5 };
+  invokeMock.mockImplementation(async (cmd: string) => (cmd === 'steam_browse_workshop' ? payload : { residentBytes: 32 * 1024 * 1024 }));
+  render(<WorkshopBrowser />);
+  const browses = () => invokeMock.mock.calls.filter(([cmd]) => cmd === 'steam_browse_workshop').length;
+  expect(await screen.findByRole('alert')).toBeTruthy();
+  expect(screen.getByRole('alert').textContent).toContain('Unexpected response from Steam Workshop.');
+  const badPayloads: Array<{ label: string; payload: unknown }> = [
+    { label: 'page 1.5', payload: { ...page, page: 1.5 } },
+    { label: 'page -1', payload: { ...page, page: -1 } },
+    { label: 'page string', payload: { ...page, page: '1' } },
+    { label: 'page null', payload: { ...page, page: null } },
+    { label: 'page Infinity', payload: { ...page, page: Number.POSITIVE_INFINITY } },
+    { label: 'totalItems 90.5', payload: { ...page, totalItems: 90.5 } },
+    { label: 'totalItems -5', payload: { ...page, totalItems: -5 } },
+    { label: 'totalItems string', payload: { ...page, totalItems: '90' } },
+    { label: 'totalItems null', payload: { ...page, totalItems: null } },
+    { label: 'totalItems Infinity', payload: { ...page, totalItems: Number.POSITIVE_INFINITY } },
+  ];
+  for (const { label, payload: bad } of badPayloads) {
+    payload = bad;
+    const before = browses();
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Retry' })); });
+    await waitFor(() => expect(browses(), label).toBe(before + 1));
+    expect(screen.getByRole('alert').textContent, label).toContain('Unexpected response from Steam Workshop.');
+    expect(screen.queryByRole('button', { name: 'Preview Test mountain' }), label).toBeNull();
+    expect(document.querySelector('.workshop-browse-grid')?.getAttribute('aria-busy'), label).toBe('false');
+    // The results line must never render the fractional/negative counts.
+    expect(document.querySelector('.workshop-results-info')?.textContent ?? '', label).not.toMatch(/1\.5|90\.5|-5/);
+  }
+  // Heal: the same Retry lands the good page and clears the banner.
+  payload = page;
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Retry' })); });
+  expect(await screen.findByRole('button', { name: 'Preview Test mountain' })).toBeTruthy();
+  expect(screen.queryByRole('alert')).toBeNull();
 });
 
 it('round-47 #95: item/tag-ENTRY malformed legs — null/id-less items skipped (good tiles render, numeric title degrades), malformed tag groups/tags sanitized without throwing', async () => {

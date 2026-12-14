@@ -65,6 +65,22 @@ const idsMatchTrimmed = (a: unknown, b: unknown): boolean => {
   try { return a === b || trimmedIdEquals(a, b); } catch { return a === b; }
 };
 
+/** Guarded live-selection snapshot (round-49): a throwing
+ *  getState/selection-field read yields null instead of escaping the
+ *  delete-success/settle close decisions below (where the throw read
+ *  as a failed delete / crashed the settle effect). Callers fall back
+ *  to their START-captured selection when this reads null. */
+const captureLiveSelection = (): { wallpaperId: unknown; playlistId: unknown; photo: unknown } | null => {
+  try {
+    const s = useAppStore.getState();
+    return {
+      wallpaperId: s.selectedWallpaperId,
+      playlistId: s.selectedPlaylistId,
+      photo: s.selectedPhotoSource,
+    };
+  } catch { return null; }
+};
+
 /** Shared apply-in-flight registry for THIS drawer, keyed by wallpaper
  *  id (the WallpaperCard favorite/removing registry pattern): a drawer
  *  apply started by an instance that has since unmounted (selection
@@ -319,6 +335,12 @@ export const DetailsDrawer: React.FC<{
       return photoPreviewSrc(drawnPhotoForMonitor(s, m?.monitorId) ?? queued);
     } catch { return undefined; }
   });
+  // Memoized filtered diagnostics (round-49): a mixed array's filtered
+  // copy must keep IDENTITY across selector calls — returning a fresh
+  // array per getSnapshot defeats useSyncExternalStore's cache and
+  // loops the render ("getSnapshot should be cached"). Keyed by the
+  // source array identity + wallpaper id + length.
+  const diagnosticsCacheRef = useRef<{ wid: string; source: unknown; length: number; result: string[] } | null>(null);
   const diagnostics = useAppStore((s) => {
     try {
       if (!selected) return undefined;
@@ -337,10 +359,14 @@ export const DetailsDrawer: React.FC<{
       // String-elements only: a foreign-seeded array carrying
       // objects/numbers/null must not reach SceneReport's render
       // (non-string children throw there). A clean all-string array
-      // keeps its identity (selector stability); a mixed one filters.
-      return value.every((el) => typeof el === 'string')
-        ? value as string[]
-        : value.filter((el): el is string => typeof el === 'string');
+      // keeps its identity (selector stability); a mixed one filters
+      // ONCE per source array and reuses that filtered array.
+      if (value.every((el) => typeof el === 'string')) return value as string[];
+      const cached = diagnosticsCacheRef.current;
+      if (cached && cached.wid === wid && cached.source === value && cached.length === value.length) return cached.result;
+      const filtered = value.filter((el): el is string => typeof el === 'string');
+      diagnosticsCacheRef.current = { wid, source: value, length: value.length, result: filtered };
+      return filtered;
     } catch { return undefined; }
   });
   const applyMonitorSource = useAppStore((s) => s.applyMonitorSource);
@@ -392,7 +418,10 @@ export const DetailsDrawer: React.FC<{
   const applyContextRef = useRef<{ key: string; monitorId: string | undefined } | null>(null);
   // Remove settle is likewise keyed (captured wallpaper) + away-aware.
   const removeAwayRef = useRef(false);
-  const removeContextRef = useRef<{ wallpaperId: string } | null>(null);
+  // Start-captured selection rides along (round-49) so the settle's
+  // success read can fall back to it when the live selection read is
+  // unreadable (throwing getter) instead of crashing the effect.
+  const removeContextRef = useRef<{ wallpaperId: string; startWallpaperId?: string | null; startPlaylistId?: string | null; startPhoto?: boolean } | null>(null);
   const modalOpenPresentApply = useAnyModalOpen();
   useEffect(() => {
     const wasApplying = prevApplyingRef.current;
@@ -723,10 +752,21 @@ export const DetailsDrawer: React.FC<{
       // Close/heading landing.
       const successCtx = removeContextRef.current;
       if (successCtx) {
-        const now = useAppStore.getState();
-        const stillCaptured = idsMatchTrimmed(now.selectedWallpaperId, successCtx.wallpaperId) && !now.selectedPlaylistId && !now.selectedPhotoSource;
-        const ownScrub = !now.selectedWallpaperId && !now.selectedPlaylistId && !now.selectedPhotoSource;
-        if (!stillCaptured && !ownScrub) return;
+        // Guarded settle read (round-49): a throwing live-selection
+        // read must not crash the settle effect — fall back to the
+        // START-captured selection carried in the remove context
+        // (delete started on the captured wallpaper, nothing else
+        // selected → our own scrub).
+        const live = captureLiveSelection();
+        if (!live) {
+          const startWasOwnScrub = idsMatchTrimmed(successCtx.startWallpaperId ?? null, successCtx.wallpaperId)
+            && !successCtx.startPlaylistId && !successCtx.startPhoto;
+          if (!startWasOwnScrub) return;
+        } else {
+          const stillCaptured = idsMatchTrimmed(live.wallpaperId, successCtx.wallpaperId) && !live.playlistId && !live.photo;
+          const ownScrub = !live.wallpaperId && !live.playlistId && !live.photo;
+          if (!stillCaptured && !ownScrub) return;
+        }
       }
       (closeRef.current ?? document.querySelector<HTMLElement>('.view-content h2[tabindex="-1"]'))?.focus();
       return;
@@ -906,13 +946,18 @@ export const DetailsDrawer: React.FC<{
     // otherwise onClose never fires, App's detailsOpen latch stays set,
     // and a later selection resurrects the drawer (focus to Close).
     const selectionAtStart = ((): { wallpaperId: string | null; playlistId: string | null; photo: boolean } => {
-      // Guarded capture (round-48): a throwing getState/selection read
-      // must not escape remove() before its registry arms — an
-      // unreadable start selection reads as null (no own-scrub).
-      try {
-        const s = useAppStore.getState();
-        return { wallpaperId: s.selectedWallpaperId, playlistId: s.selectedPlaylistId, photo: s.selectedPhotoSource };
-      } catch { return { wallpaperId: null, playlistId: null, photo: false }; }
+      // Guarded capture (round-48, per-field round-49): a throwing
+      // getState/selection read must not escape remove() before its
+      // registry arms — an unreadable field reads as null (no
+      // own-scrub for that field) instead of voiding the capture.
+      let s: ReturnType<typeof useAppStore.getState> | null = null;
+      try { s = useAppStore.getState(); } catch { s = null; }
+      const field = <T,>(read: () => T, fallback: T): T => { try { return read(); } catch { return fallback; } };
+      return {
+        wallpaperId: s ? field(() => s.selectedWallpaperId, null) : null,
+        playlistId: s ? field(() => s.selectedPlaylistId, null) : null,
+        photo: s ? field(() => s.selectedPhotoSource, false) : false,
+      };
     })();
     // Drawer-open gate for the success onClose: captured at remove
     // start and rechecked at settle (still open + never closed during
@@ -934,7 +979,12 @@ export const DetailsDrawer: React.FC<{
         ? activeAtStart as HTMLElement
         : null;
     }
-    removeContextRef.current = { wallpaperId: capturedWallpaperId };
+    removeContextRef.current = {
+      wallpaperId: capturedWallpaperId,
+      startWallpaperId: selectionAtStart.wallpaperId,
+      startPlaylistId: selectionAtStart.playlistId,
+      startPhoto: selectionAtStart.photo,
+    };
     removeAwayRef.current = false;
     removingRef.current = true;
     setRemoving(true);
@@ -959,12 +1009,23 @@ export const DetailsDrawer: React.FC<{
       // lands before this check, so ===captured alone never fires). A
       // mid-flight switch to a DIFFERENT selection (another wallpaper,
       // playlist, or the photo source) must not close its drawer.
-      const now = useAppStore.getState();
+      // Guarded settle read (round-49): a throwing live-selection
+      // read must not escape into the catch as a failed delete —
+      // fall back to the START-captured selection (delete started on
+      // the captured wallpaper, nothing else selected → own scrub).
       // Trim-key close comparisons: captured/start/live ids may carry
       // different padding for the same wallpaper.
-      const stillCaptured = trimmedIdEquals(now.selectedWallpaperId, capturedWallpaperId) && !now.selectedPhotoSource && !now.selectedPlaylistId;
-      const ownScrub = !now.selectedWallpaperId && !now.selectedPhotoSource && !now.selectedPlaylistId
-        && trimmedIdEquals(selectionAtStart.wallpaperId, capturedWallpaperId);
+      const liveSel = captureLiveSelection();
+      let stillCaptured = false;
+      let ownScrub = false;
+      if (!liveSel) {
+        ownScrub = trimmedIdEquals(selectionAtStart.wallpaperId, capturedWallpaperId)
+          && !selectionAtStart.playlistId && !selectionAtStart.photo;
+      } else {
+        stillCaptured = trimmedIdEquals(liveSel.wallpaperId, capturedWallpaperId) && !liveSel.photo && !liveSel.playlistId;
+        ownScrub = !liveSel.wallpaperId && !liveSel.photo && !liveSel.playlistId
+          && trimmedIdEquals(selectionAtStart.wallpaperId, capturedWallpaperId);
+      }
       if (shouldCloseAfterDelete(stillCaptured, ownScrub)) onClose();
     } catch (err) {
       // Post-row backend failure ("Removed from library but deleting
@@ -985,10 +1046,17 @@ export const DetailsDrawer: React.FC<{
       if (message.startsWith('Removed from library but') || rowGone) {
         removeOutcomeRef.current = 'success';
         toast.info(message);
-        const now = useAppStore.getState();
-        const stillCaptured = trimmedIdEquals(now.selectedWallpaperId, capturedWallpaperId) && !now.selectedPhotoSource && !now.selectedPlaylistId;
-        const ownScrub = !now.selectedWallpaperId && !now.selectedPhotoSource && !now.selectedPlaylistId
-          && trimmedIdEquals(selectionAtStart.wallpaperId, capturedWallpaperId);
+        const liveSelCatch = captureLiveSelection();
+        let stillCaptured = false;
+        let ownScrub = false;
+        if (!liveSelCatch) {
+          ownScrub = trimmedIdEquals(selectionAtStart.wallpaperId, capturedWallpaperId)
+            && !selectionAtStart.playlistId && !selectionAtStart.photo;
+        } else {
+          stillCaptured = trimmedIdEquals(liveSelCatch.wallpaperId, capturedWallpaperId) && !liveSelCatch.photo && !liveSelCatch.playlistId;
+          ownScrub = !liveSelCatch.wallpaperId && !liveSelCatch.photo && !liveSelCatch.playlistId
+            && trimmedIdEquals(selectionAtStart.wallpaperId, capturedWallpaperId);
+        }
         if (shouldCloseAfterDelete(stillCaptured, ownScrub)) onClose();
       } else {
         toast.error(err, 'Could not remove');

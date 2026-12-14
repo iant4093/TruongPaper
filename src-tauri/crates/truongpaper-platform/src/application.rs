@@ -1908,6 +1908,22 @@ mod imp {
                     // the placement this pass never verified.
                     s.reattach_pending.store(true, Ordering::Release);
                     s.apply_deferred_suspended_locked();
+                    // Mirror `consume_deferred_suspended_async` (round-49):
+                    // when the deferred apply just completed a resume,
+                    // discharge the pending reattach now by running the
+                    // attach it was waiting for (after releasing this
+                    // pass's lock, exactly as there) instead of leaving
+                    // `reattach_pending` set for a sync that may never
+                    // come. Still suspended/incomplete: keep the flag
+                    // for the later resume hook.
+                    let requested_now = s.requested_suspended.load(Ordering::Acquire);
+                    let should_attach = !requested_now
+                        && s.suspended_state_complete(false)
+                        && s.reattach_pending.load(Ordering::Acquire);
+                    if should_attach && !s.stopped.load(Ordering::Acquire) {
+                        drop(guard);
+                        s.attach();
+                    }
                     return;
                 }
                 let current_stored = *s.hwnd.lock();

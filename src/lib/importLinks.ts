@@ -117,6 +117,36 @@ function rustTrim(value: string): string {
     .replace(new RegExp(`${RUST_TRIM_CLASS}+$`), '');
 }
 
+/** URL-normalized form of a raw import-link path for the failed-workshop
+ *  terminal guard below: backslash separators become `/` (as the URL
+ *  parser does for special schemes), and dot segments (`.`/`..`, including
+ *  the `%2e` spellings the URL parser also treats as dots) are resolved
+ *  segment-wise — so `/sharedfiles/./filedetails`, `//sharedfiles//..`
+ *  collapses, `sharedfiles\filedetails` and `steam:\url\communityfilepage`
+ *  match the same workshop markers the workshop parser itself would see
+ *  after `new URL()` normalization, instead of slipping past the guard on
+ *  separator/dot spelling and falling through to the album parser. A
+ *  leading `/` (the empty first segment) is never popped by `..`. */
+const normalizeGuardPath = (pathOnly: string): string => {
+  const slashed = pathOnly.replace(/\\/g, '/');
+  const out: string[] = [];
+  for (const seg of slashed.split('/')) {
+    const lowered = seg.toLowerCase();
+    const isDot = lowered === '.' || lowered === '%2e';
+    const isDotDot = lowered === '..' || lowered === '.%2e' || lowered === '%2e.' || lowered === '%2e%2e';
+    if (isDotDot) {
+      const onlyLeadingSlash = out.length === 1 && out[0] === '';
+      if (out.length > 0 && !onlyLeadingSlash) out.pop();
+      continue;
+    }
+    if (isDot) continue;
+    out.push(seg);
+  }
+  // Trailing separators (including ones that arrived as backslashes, which
+  // the pre-normalization strip cannot see) never form the terminal segment.
+  return out.join('/').replace(/\/+$/, '');
+};
+
 export function parseImportLink(raw: string): ImportTarget | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
@@ -145,22 +175,28 @@ export function parseImportLink(raw: string): ImportTarget | null {
   // bogus album slug. A trailing extra segment after the id still falls
   // through (backend-accepted album form).
   const pathOnly = trimmed.split(/[?#]/)[0]?.replace(/\/+$/, '') ?? '';
-  const pathSegments = pathOnly.split('/');
+  // The guard runs on the URL-NORMALIZED path (backslash separators and
+  // dot segments resolved, see `normalizeGuardPath`): a failed-workshop
+  // URL spelled `/sharedfiles/./filedetails`, `sharedfiles\filedetails`
+  // or `steam:\url\communityfilepage` must not slip past the marker checks
+  // on spelling alone and have its terminal segment become a bogus album.
+  const guardPath = normalizeGuardPath(pathOnly);
+  const guardSegments = guardPath.split('/');
   // Guarded-segment read is Rust-trimmed first: a whitespace/NEL-padded
   // terminal segment (`filedetails\u0085?…`) still compares equal instead
   // of slipping past the guard on its padding.
-  const lastSeg = rustTrim(pathSegments[pathSegments.length - 1] ?? '').toLowerCase();
+  const lastSeg = rustTrim(guardSegments[guardSegments.length - 1] ?? '').toLowerCase();
   // The terminal guard applies ONLY when the path otherwise looks like a
   // workshop URL: it contains a `/sharedfiles/` path segment, or a
   // `CommunityFilePage` segment precedes the terminal segment. A bare
   // slug, or a host-root `/album/filedetails`, has no workshop marker and
   // still resolves as an album via `parseAlbumSlug` below.
-  const asciiLowerPath = pathOnly.replace(/[A-Z]/g, (c) => c.toLowerCase());
+  const asciiLowerPath = guardPath.replace(/[A-Z]/g, (c) => c.toLowerCase());
   const hasWorkshopPathMarker = asciiLowerPath.includes('/sharedfiles/')
     || asciiLowerPath.includes('/workshop/filedetails')
-    || pathSegments.slice(0, -1).some((seg) => rustTrim(seg).toLowerCase() === 'communityfilepage')
+    || guardSegments.slice(0, -1).some((seg) => rustTrim(seg).toLowerCase() === 'communityfilepage')
     || (asciiLowerPath.includes('steam:') && asciiLowerPath.includes('communityfilepage'))
-    || (lastSeg === 'communityfilepage' && pathOnly.includes('/') && !asciiLowerPath.includes('/album/'));
+    || (lastSeg === 'communityfilepage' && guardPath.includes('/') && !asciiLowerPath.includes('/album/'));
   if (hasWorkshopPathMarker && (lastSeg === 'filedetails' || lastSeg === 'communityfilepage')) return null;
 
   const albumSlug = parseAlbumSlug(raw);

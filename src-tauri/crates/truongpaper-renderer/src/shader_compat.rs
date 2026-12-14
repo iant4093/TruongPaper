@@ -761,6 +761,14 @@ struct ShadowBraceState {
     /// The previous delimiter closed a struct definition: the next
     /// segment is its declarator list.
     after_struct_close: bool,
+    /// A declaration type ended the previous line with no declarator
+    /// yet (`float` / `float *`): the next segment is its declarator
+    /// list (`float\n flag;` declares `flag`).
+    pending_decl_type: bool,
+    /// A grouped declaration ended the previous line at a top-level
+    /// comma: following segments are continuator declarators until
+    /// the terminating `;` (`float a,\n flag;` declares `flag`).
+    pending_decl_continuation: bool,
 }
 
 /// Segments of `masked` split at `;`/`{`/`}`, each with the delimiter
@@ -822,6 +830,25 @@ fn shadow_advance_segment(state: &mut ShadowBraceState, seg: &str, delim: Option
     after_struct_close
 }
 
+/// Whether `seg` ends at a comma at bracket depth 0 (a grouped
+/// declaration's continuator separator, not a comma inside an
+/// initializer's parens/brackets).
+fn seg_ends_top_level_comma(seg: &str) -> bool {
+    let t = seg.trim_end();
+    if !t.ends_with(',') {
+        return false;
+    }
+    let mut depth = 0i32;
+    for ch in t[..t.len() - 1].chars() {
+        match ch {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            _ => {}
+        }
+    }
+    depth <= 0
+}
+
 /// Names declared by `masked` (one finished output line, comments and
 /// strings masked) that are in `active`: statement-head declarations
 /// (grouped declarators included), function parameters and
@@ -879,6 +906,14 @@ fn shadow_decl_names(
     };
     for (seg, delim) in shadow_segment_spans(masked) {
         let after_struct_close = state.after_struct_close;
+        // Wrapped declaration carried from the previous line: a lone
+        // type (`float\n flag;`) or a comma-ended grouped list
+        // (`float a,\n flag;`) — see `pending_decl_type` /
+        // `pending_decl_continuation` on `ShadowBraceState`.
+        let apply_pending_type = state.pending_decl_type;
+        let apply_pending_continuation = state.pending_decl_continuation;
+        let mut seg_decl_head = false;
+        let mut seg_decl_type_only = false;
         // Statement head: `<type> <declarators>` up to any `(` (a
         // function name) — grouped lists split per declarator.
         // Brace-less prefixes (`else float k;`, `if (c) float k;`,
@@ -903,7 +938,21 @@ fn shadow_decl_names(
                 None
             };
             if let Some(decl_rest) = decl_rest {
-                let decl_text = decl_rest.split('(').next().unwrap_or("");
+                seg_decl_head = true;
+                // Type-only head (`float *`, `struct S` with the
+                // declarator wrapped to the next line): nothing to
+                // note yet, but the type carries across the line end.
+                if decl_rest.trim().trim_start_matches('*').trim().is_empty() {
+                    seg_decl_type_only = true;
+                }
+                // Do NOT truncate at the first `(`: a grouped
+                // continuator after a paren initializer
+                // (`float a = f(1), b;`, `vec2 v = vec2(1.0), w;`)
+                // would be lost — `split_top_level` already keeps
+                // each declarator (paren interiors intact) as one
+                // part, and a function declarator still yields its
+                // leading name.
+                let decl_text = decl_rest;
                 for part in split_top_level(decl_text) {
                     let part = part.trim().trim_start_matches('*').trim_start();
                     let name: String = part
@@ -913,6 +962,35 @@ fn shadow_decl_names(
                     if !name.is_empty() {
                         note(&name, &mut found);
                     }
+                }
+            } else if is_shadow_decl_type(ty, known_types) {
+                // Lone type token on the line (`float` alone, the
+                // declarator wrapped): `decl_rest` above requires a
+                // following token, so detect the bare type here.
+                let after_ty = rest[ty.len()..].trim();
+                if after_ty.is_empty() || after_ty.chars().all(|c| c == '*') {
+                    seg_decl_type_only = true;
+                }
+            }
+        }
+        // Wrapped declaration resumed: the carried type's declarator
+        // list, or a grouped continuator list, heads this segment
+        // with bare declarator names (no type token of their own).
+        if !seg.trim().is_empty() && apply_pending_type && !seg_decl_head {
+            for part in split_top_level(seg) {
+                let part = part.trim().trim_start_matches('*').trim_start();
+                let name: String = part
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                if !name.is_empty() {
+                    note(&name, &mut found);
+                }
+            }
+        } else if !seg.trim().is_empty() && apply_pending_continuation && !seg_decl_head {
+            for part in split_top_level(seg) {
+                if let Some(name) = bare_declarator_name(part) {
+                    note(&name, &mut found);
                 }
             }
         }
@@ -962,6 +1040,26 @@ fn shadow_decl_names(
                 }
             }
             open_at = open + 1;
+        }
+        // Carry a wrapped declaration to the next line only from an
+        // unterminated tail segment (`delim == None` runs to EOL): a
+        // lone type arms the declarator list, a top-level comma arms
+        // continuators; any terminated segment (`;`/`{`/`}`) ends the
+        // declaration and clears both.
+        if !seg.trim().is_empty() {
+            if delim.is_none() && seg_decl_type_only {
+                state.pending_decl_type = true;
+                state.pending_decl_continuation = false;
+            } else if delim.is_none()
+                && (apply_pending_type || apply_pending_continuation || seg_decl_head)
+                && seg_ends_top_level_comma(seg)
+            {
+                state.pending_decl_type = false;
+                state.pending_decl_continuation = true;
+            } else {
+                state.pending_decl_type = false;
+                state.pending_decl_continuation = false;
+            }
         }
         shadow_advance_segment(state, seg, delim);
     }
@@ -6137,7 +6235,8 @@ fn convert_bool_rvalue_typed(
     // Comparison/logical arguments of a known numeric constructor
     // (`vec3(a > b, …)`) convert through the constructor family;
     // bare bool arguments are handled by the call-frame logic below.
-    out = wrap_numeric_ctor_comparison_args(&out, 0);
+    out = wrap_numeric_ctor_comparison_args(&out, struct_fields, 0);
+    out = wrap_brace_init_comparison_elements(&out, conv, 0);
     out = wrap_bool_producing_bracket_indices(&out);
     wrap_bare_bool_operands_typed(&out, bools, conv, struct_fields, var_structs)
 }
@@ -6312,12 +6411,21 @@ fn numeric_ctor_conv(word: &str) -> Option<&'static str> {
 /// (`vec3(a > b, 0.0, 1.0)` -> `vec3(float(a > b), …)`, `ivec2(a && b, …)`
 /// through `int(…)`): constructor components are typed by the
 /// constructor family, so a bool-producing comparison argument needs
-/// the family cast. Bare bool operands are left to
-/// `wrap_bare_bool_operands_typed_depth`'s call-frame handling (which
-/// knows the direct-argument shape); an argument already wrapped in
-/// the family cast whole is left alone. Nested constructors process
-/// innermost-out through the recursion (depth-capped fail-soft).
-fn wrap_numeric_ctor_comparison_args(s: &str, depth: usize) -> String {
+/// the family cast. A KNOWN STRUCT constructor (`S(a > b, …)` for
+/// `struct S { int x; … }`) is typed the same way per argument
+/// POSITION: each argument converts through its field's family from
+/// `struct_fields` (bool fields keep the bool form) instead of
+/// staying a bare bool in a numeric field. Bare bool operands are
+/// left to `wrap_bare_bool_operands_typed_depth`'s call-frame
+/// handling (which knows the direct-argument shape); an argument
+/// already wrapped in the family cast whole is left alone. Nested
+/// constructors process innermost-out through the recursion
+/// (depth-capped fail-soft).
+fn wrap_numeric_ctor_comparison_args(
+    s: &str,
+    struct_fields: &StructFieldTypes,
+    depth: usize,
+) -> String {
     if depth >= 64 {
         return s.to_string();
     }
@@ -6338,9 +6446,15 @@ fn wrap_numeric_ctor_comparison_args(s: &str, depth: usize) -> String {
             if prev_sig == Some('.') {
                 continue;
             }
-            let Some(fam) = numeric_ctor_conv(word) else {
-                continue;
+            let numeric_fam = numeric_ctor_conv(word);
+            let struct_word_fields = if numeric_fam.is_none() {
+                struct_fields.get(word)
+            } else {
+                None
             };
+            if numeric_fam.is_none() && struct_word_fields.is_none() {
+                continue;
+            }
             let mut j = i;
             while j < bytes.len() && bytes[j].is_ascii_whitespace() {
                 j += 1;
@@ -6352,9 +6466,23 @@ fn wrap_numeric_ctor_comparison_args(s: &str, depth: usize) -> String {
                 continue;
             };
             let inner = &s[j + 1..close];
-            let processed = wrap_numeric_ctor_comparison_args(inner, depth + 1);
+            let processed = wrap_numeric_ctor_comparison_args(inner, struct_fields, depth + 1);
             let mut args: Vec<String> = Vec::new();
-            for arg in split_top_level(&processed) {
+            for (arg_idx, arg) in split_top_level(&processed).iter().enumerate() {
+                // Per-argument conversion family: the constructor
+                // family for numeric ctors, the field's family for a
+                // struct ctor at this position (`None` = struct-typed
+                // field or missing position: leave the argument).
+                let fam = match numeric_fam {
+                    Some(f) => Some(f),
+                    None => struct_word_fields
+                        .and_then(|fl| fl.get(arg_idx))
+                        .and_then(|(_, raw)| struct_field_conv(raw)),
+                };
+                let Some(fam) = fam.filter(|f| *f != "bool") else {
+                    args.push(arg.to_string());
+                    continue;
+                };
                 let trimmed = arg.trim();
                 // Strip whole parens / negation runs to expose a
                 // comparison core (`(a > b)`, `!(a < b)`).
@@ -6402,6 +6530,111 @@ fn wrap_numeric_ctor_comparison_args(s: &str, depth: usize) -> String {
             continue;
         }
         i += 1;
+    }
+    out.push_str(&s[last..]);
+    out
+}
+
+/// Wraps a comparison/logical ELEMENT of a brace initializer
+/// (`{a > b, 0.0}` -> `{float(a > b), 0.0}`) through the caller's
+/// conversion family `conv`: a brace-init element is typed by the
+/// assignment target like a constructor component, so a bool-producing
+/// element needs the family cast (numeric ctor arguments get this in
+/// [`wrap_numeric_ctor_comparison_args`]; bare bool elements are
+/// handled by the `BraceInit` frame in
+/// `wrap_bare_bool_operands_typed_depth`). A `bool` family keeps the
+/// bool form; an element already wrapped whole in the family cast, or
+/// carrying a top-level ternary (its condition must stay bool), is
+/// left alone. Nested braces process innermost-out (depth-capped).
+fn wrap_brace_init_comparison_elements(s: &str, conv: &str, depth: usize) -> String {
+    if depth >= 64 || conv.is_empty() || conv == "bool" {
+        return s.to_string();
+    }
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len() + 8);
+    let mut last = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'{' {
+            i += 1;
+            continue;
+        }
+        // Matching close (brace depth only; strings/comments were
+        // already blanked by the passes feeding this text).
+        let mut brace_depth = 0i32;
+        let mut close = None;
+        for (off, &ch) in bytes[i..].iter().enumerate() {
+            match ch {
+                b'{' => brace_depth += 1,
+                b'}' => {
+                    brace_depth -= 1;
+                    if brace_depth == 0 {
+                        close = Some(i + off);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(close) = close else {
+            break;
+        };
+        let inner = wrap_brace_init_comparison_elements(&s[i + 1..close], conv, depth + 1);
+        let mut elements: Vec<String> = Vec::new();
+        for elem in split_top_level(&inner) {
+            let trimmed = elem.trim();
+            let mut core = trimmed;
+            loop {
+                let before_len = core.len();
+                while core.starts_with('(')
+                    && matching_close_paren(core, 0).is_some_and(|c| c == core.len() - 1)
+                {
+                    core = core[1..core.len() - 1].trim();
+                }
+                while let Some(rest) = core.strip_prefix('!') {
+                    if rest.starts_with('=') {
+                        break;
+                    }
+                    core = rest.trim_start();
+                }
+                if core.len() == before_len {
+                    break;
+                }
+            }
+            let already =
+                trimmed.starts_with(&format!("{conv}(")) && call_spans_whole_expression(trimmed);
+            // A top-level ternary condition must stay bool: wrapping
+            // the whole element would convert the condition too.
+            let has_question = {
+                let mut d = 0i32;
+                let mut found = false;
+                for ch in core.chars() {
+                    match ch {
+                        '(' | '[' | '{' => d += 1,
+                        ')' | ']' | '}' => d -= 1,
+                        '?' if d <= 0 => found = true,
+                        _ => {}
+                    }
+                }
+                found
+            };
+            if !already && !has_question && has_top_level_comparison(core) {
+                let lead = elem.len() - elem.trim_start().len();
+                let trail = elem.len() - elem.trim_end().len();
+                elements.push(format!(
+                    "{}{conv}({trimmed}){}",
+                    &elem[..lead],
+                    &elem[elem.len() - trail.min(elem.len() - lead)..]
+                ));
+            } else {
+                elements.push(elem.to_string());
+            }
+        }
+        out.push_str(&s[last..=i]);
+        out.push_str(&elements.join(","));
+        out.push('}');
+        last = close + 1;
+        i = close + 1;
     }
     out.push_str(&s[last..]);
     out
@@ -6974,6 +7207,13 @@ fn wrap_bare_bool_operands_typed_depth(
                     ctor_info.map(|(c, _)| c).unwrap_or(conv)
                 } else if direct_brace_element {
                     conv
+                } else if let Some(fam) = struct_ctor_conv.filter(|f| *f != "bool") {
+                    // Arithmetic bool operand inside a struct-ctor
+                    // argument (`S(flag * 2.0)` for an `int` field):
+                    // the operand converts through the FIELD family,
+                    // not the outer assignment default (which would
+                    // type it `float(...)` into an int/uint field).
+                    fam
                 } else if integral && conv != "uint" {
                     "int"
                 } else {
@@ -11985,9 +12225,12 @@ pub fn localize_fragment_varyings(vert: &str, frag: &str) -> String {
             let Ok(call_re) = Regex::new(&format!(r"\b{}\s*\(", regex::escape(fname))) else {
                 continue;
             };
-            for m in call_re.find_iter(&frag_joined) {
+            // Masked text (byte-preserving): a call/name inside a
+            // comment must not count, and a comment between the name
+            // and its `(` must not hide the call.
+            for m in call_re.find_iter(&frag_masked) {
                 let open = m.end() - 1;
-                let Some(close) = matching_close_paren(&frag_joined, open) else {
+                let Some(close) = matching_close_paren(&frag_masked, open) else {
                     continue;
                 };
                 let args_text = &frag_joined[open + 1..close];
@@ -12023,10 +12266,16 @@ pub fn localize_fragment_varyings(vert: &str, frag: &str) -> String {
             // out — the regex crate has no recursion): a nested index
             // (`v_P[idx[0]] = …`) stopped the old `[^\]]*` at the inner
             // `]`, so the write never localized its varying.
+            // Detect the write on the masked twin: a comment between
+            // the name (or its index/swizzle) and the operator
+            // (`v_P /*c*/ = …`) is spaces there, so `\s*` spans it —
+            // on the raw text the comment broke the pattern and the
+            // write never localized. Commented-out assignments are
+            // blanked on the mask and no longer count as writes.
             let written = Regex::new(&format!(
             r"\b{name}\b(?:\s*\[(?:[^\[\]]|\[(?:[^\[\]]|\[(?:[^\[\]]|\[[^\[\]]*\])*\])*\])*\])*(?:\s*\.\s*\w+)?\s*(?:<<=|>>=|%=|&=|\|=|\^=|=[^=]|\+=|-=|\*=|/=|\+\+|--)|(?:\+\+|--)\s*{name}\b"
         ))
-        .map(|r| r.is_match(&frag_joined))
+        .map(|r| r.is_match(&frag_masked))
         .unwrap_or(false);
             // Passed to a writable (`out`/`inout`) parameter counts as
             // a write too (`tweak(v_TexCoord)`).
@@ -12145,6 +12394,11 @@ pub fn localize_fragment_varyings(vert: &str, frag: &str) -> String {
     let mut struct_pending = false;
     let mut struct_pending_name_seen = false;
     let mut scan_in_block_comment = false;
+    // Block-comment state for the rename loop's masked declaration
+    // detection, carried across lines AND chunks: a fresh mask per
+    // chunk read continuation lines of a multi-line `/* … */` as
+    // code, matching fake declarations inside the comment.
+    let mut rename_in_block_comment = false;
     for l in frag_joined.lines() {
         let struct_ranges_line: Vec<(usize, usize)> = {
             let bytes = l.as_bytes();
@@ -12255,6 +12509,9 @@ pub fn localize_fragment_varyings(vert: &str, frag: &str) -> String {
         };
         let t = l.trim_start();
         if t.starts_with('#') {
+            // Advance the rename mask's block state across the
+            // directive line (its comments still gate the next line).
+            let _ = mask_comments_line_stateful(l, &mut rename_in_block_comment);
             result_lines.push(l.to_string());
             continue;
         }
@@ -12273,11 +12530,14 @@ pub fn localize_fragment_varyings(vert: &str, frag: &str) -> String {
             // Masked twin of the remaining chunk (byte-preserving):
             // comment-tolerant declaration detection, with capture
             // offsets indexing the raw chunk for verbatim emission.
-            let masked_remaining = {
-                let mut in_block = false;
-                mask_comments_line_stateful(&remaining, &mut in_block)
-            };
+            // The mask starts from the carried block state (probe
+            // clone): masking the whole remainder must not advance
+            // the carried state past this chunk's match end, which
+            // the next chunk's mask starts from.
+            let mut chunk_end_in_block = rename_in_block_comment;
+            let masked_remaining = mask_comments_line_stateful(&remaining, &mut chunk_end_in_block);
             let Some(caps) = decl.captures(&masked_remaining) else {
+                rename_in_block_comment = chunk_end_in_block;
                 out_line.push_str(&rename_uses(&remaining, chunk_offset, &struct_ranges_line));
                 break;
             };
@@ -12380,6 +12640,11 @@ pub fn localize_fragment_varyings(vert: &str, frag: &str) -> String {
                     remaining[mend..].to_string(),
                 )
             };
+            // Advance the carried block state over exactly the
+            // consumed prefix: the next chunk (the `rest` after this
+            // declaration) masks from the state at `mend`, and a line
+            // ending here hands that state to the next line.
+            let _ = mask_comments_line_stateful(&remaining[..mend], &mut rename_in_block_comment);
             out_line.push_str(&before_text);
             out_line.push_str(&emitted_text);
             if rest.trim().is_empty() {

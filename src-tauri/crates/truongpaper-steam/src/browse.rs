@@ -1851,6 +1851,242 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
         let limit = targets.last().copied().unwrap_or(0);
         let mut results: Vec<Option<usize>> = Vec::with_capacity(targets.len());
         let mut next_target = 0usize;
+        // Document quirks mode (initial insertion mode): only a doctype
+        // seen before any other non-whitespace/comment token can set
+        // no-quirks/limited-quirks; anything else first (or no doctype
+        // at all) is quirks. Decided once from the document prefix —
+        // the table p-closer rule consults it at every `<table>` start.
+        fn doctype_quoted_id(rest: &[u8], i: &mut usize) -> (Option<String>, bool) {
+            let quote = rest[*i];
+            *i += 1;
+            let start = *i;
+            while *i < rest.len() {
+                if rest[*i] == quote {
+                    let id = String::from_utf8_lossy(&rest[start..*i]).into_owned();
+                    *i += 1;
+                    return (Some(id), false);
+                }
+                if rest[*i] == b'>' {
+                    // Abrupt emit from the identifier state: force-quirks.
+                    let id = String::from_utf8_lossy(&rest[start..*i]).into_owned();
+                    return (Some(id), true);
+                }
+                *i += 1;
+            }
+            (
+                Some(String::from_utf8_lossy(&rest[start..*i]).into_owned()),
+                true,
+            )
+        }
+        fn doctype_is_quirks(rest: &[u8]) -> bool {
+            fn is_ws(b: u8) -> bool {
+                matches!(b, b' ' | b'\t' | b'\n' | 0x0C | b'\r')
+            }
+            let mut i = 0usize;
+            while i < rest.len() && is_ws(rest[i]) {
+                i += 1;
+            }
+            let name_start = i;
+            while i < rest.len() && !is_ws(rest[i]) && rest[i] != b'>' {
+                i += 1;
+            }
+            let name = &rest[name_start..i];
+            let mut force_quirks = name.is_empty();
+            let mut public_id: Option<String> = None;
+            let mut system_id: Option<String> = None;
+            while i < rest.len() && is_ws(rest[i]) {
+                i += 1;
+            }
+            if i >= rest.len() {
+                force_quirks = true;
+            } else if rest[i] != b'>' {
+                if rest[i..].starts_with(b"public") {
+                    i += 6;
+                    while i < rest.len() && is_ws(rest[i]) {
+                        i += 1;
+                    }
+                    if i < rest.len() && matches!(rest[i], b'"' | b'\'') {
+                        let (id, forced) = doctype_quoted_id(rest, &mut i);
+                        public_id = id;
+                        force_quirks |= forced;
+                    } else {
+                        force_quirks = true; // missing public identifier
+                    }
+                    while i < rest.len() && is_ws(rest[i]) {
+                        i += 1;
+                    }
+                    if i < rest.len() && matches!(rest[i], b'"' | b'\'') {
+                        let (id, forced) = doctype_quoted_id(rest, &mut i);
+                        system_id = id;
+                        force_quirks |= forced;
+                    }
+                } else if rest[i..].starts_with(b"system") {
+                    i += 6;
+                    while i < rest.len() && is_ws(rest[i]) {
+                        i += 1;
+                    }
+                    if i < rest.len() && matches!(rest[i], b'"' | b'\'') {
+                        let (id, forced) = doctype_quoted_id(rest, &mut i);
+                        system_id = id;
+                        force_quirks |= forced;
+                    } else {
+                        force_quirks = true; // missing system identifier
+                    }
+                } else {
+                    force_quirks = true; // invalid sequence after the name
+                }
+            }
+            if force_quirks {
+                return true;
+            }
+            if name != b"html" {
+                return true;
+            }
+            let pub_lc = public_id.map(|s| s.to_ascii_lowercase());
+            let sys_lc = system_id.map(|s| s.to_ascii_lowercase());
+            if pub_lc.as_deref() == Some("-//w3o//dtd w3 html strict 3.0//en//")
+                || pub_lc.as_deref() == Some("-/w3c/dtd html 4.0 transitional/en")
+                || pub_lc.as_deref() == Some("html")
+            {
+                return true;
+            }
+            if sys_lc.as_deref()
+                == Some("http://www.ibm.com/data/dtd/v11/ibmxhtml1-transitional.dtd")
+            {
+                return true;
+            }
+            const QUIRKS_PUBLIC_PREFIXES: &[&str] = &[
+                "+//silmaril//dtd html pro v0r11 19970101//",
+                "-//as//dtd html 3.0 aswedit + extensions//",
+                "-//advasoft ltd//dtd html 3.0 aswedit + extensions//",
+                "-//ietf//dtd html 2.0 level 1//",
+                "-//ietf//dtd html 2.0 level 2//",
+                "-//ietf//dtd html 2.0 strict level 1//",
+                "-//ietf//dtd html 2.0 strict level 2//",
+                "-//ietf//dtd html 2.0 strict//",
+                "-//ietf//dtd html 2.0//",
+                "-//ietf//dtd html 2.1e//",
+                "-//ietf//dtd html 3.0//",
+                "-//ietf//dtd html 3.2 final//",
+                "-//ietf//dtd html 3.2//",
+                "-//ietf//dtd html 3.2s draft//",
+                "-//ietf//dtd html 4.0 frameset//",
+                "-//ietf//dtd html 4.0 transitional//",
+                "-//ietf//dtd html level 0//",
+                "-//ietf//dtd html level 1//",
+                "-//ietf//dtd html level 2//",
+                "-//ietf//dtd html level 3//",
+                "-//ietf//dtd html strict level 0//",
+                "-//ietf//dtd html strict level 1//",
+                "-//ietf//dtd html strict level 2//",
+                "-//ietf//dtd html strict level 3//",
+                "-//ietf//dtd html strict//",
+                "-//ietf//dtd html//",
+                "-//metrius//dtd metrius presentational//",
+                "-//microsoft//dtd internet explorer 2.0 html strict//",
+                "-//microsoft//dtd internet explorer 2.0 html//",
+                "-//microsoft//dtd internet explorer 2.0 tables//",
+                "-//microsoft//dtd internet explorer 3.0 html//",
+                "-//netscape comm. corp.//dtd html//",
+                "-//netscape comm. corp.//dtd strict html//",
+                "-//o'reilly and associates//dtd html 2.0//",
+                "-//o'reilly and associates//dtd html extended 1.0//",
+                "-//o'reilly and associates//dtd html extended relaxed 1.0//",
+                "-//sq//dtd html 2.0 hotmetal + extensions//",
+                "-//softquad software//dtd hotmetal pro 6.0::19971010::extensions to xhtml//",
+                "-//softquad//dtd hotmetal pro 4.0::19971010::extensions to xhtml//",
+                "-//spyglass//dtd html 2.0 extended//",
+                "-//sun microsystems corp.//dtd html 3.0//",
+                "-//w3c//dtd html 3 1995-03-24//",
+                "-//w3c//dtd html 3.2 draft//",
+                "-//w3c//dtd html 3.2 final//",
+                "-//w3c//dtd html 3.2//",
+                "-//w3c//dtd html 3.2s draft//",
+                "-//w3c//dtd html 4.0 frameset//",
+                "-//w3c//dtd html 4.0 transitional//",
+                "-//w3c//dtd html experimental 1995-03-24//",
+                "-//w3c//dtd html experimental 970421//",
+                "-//w3c//dtd w3 html//",
+                "-//w3o//dtd w3 html 3.0//",
+                "-//webtechs//dtd mozilla html 2.0//",
+                "-//webtechs//dtd mozilla html//",
+            ];
+            if let Some(pub_id) = pub_lc.as_deref() {
+                if QUIRKS_PUBLIC_PREFIXES
+                    .iter()
+                    .any(|prefix| pub_id.starts_with(prefix))
+                {
+                    return true;
+                }
+                // HTML 4.01 Frameset/Transitional WITHOUT a system id is
+                // quirks; with one it is limited-quirks (not quirks mode).
+                if sys_lc.is_none()
+                    && (pub_id.starts_with("-//w3c//dtd html 4.01 frameset//")
+                        || pub_id.starts_with("-//w3c//dtd html 4.01 transitional//"))
+                {
+                    return true;
+                }
+            }
+            false
+        }
+        fn document_quirks_mode(lower: &[u8]) -> bool {
+            fn find_subslice(hay: &[u8], needle: &[u8]) -> Option<usize> {
+                if needle.is_empty() || hay.len() < needle.len() {
+                    return None;
+                }
+                hay.windows(needle.len()).position(|w| w == needle)
+            }
+            let mut i = 0usize;
+            loop {
+                while i < lower.len() && matches!(lower[i], b' ' | b'\t' | b'\n' | 0x0C | b'\r') {
+                    i += 1;
+                }
+                if lower[i..].starts_with(b"<!-->") {
+                    i += 5;
+                    continue;
+                }
+                if lower[i..].starts_with(b"<!--->") {
+                    i += 6;
+                    continue;
+                }
+                if lower[i..].starts_with(b"<!--") {
+                    let rest = &lower[i + 4..];
+                    let plain = find_subslice(rest, b"-->");
+                    let bang = find_subslice(rest, b"--!>");
+                    let end = match (plain, bang) {
+                        (Some(a), Some(b)) if a <= b => Some((a, 3)),
+                        (Some(a), None) => Some((a, 3)),
+                        (Some(_a), Some(b)) => Some((b, 4)),
+                        (None, Some(b)) => Some((b, 4)),
+                        (None, None) => None,
+                    };
+                    match end {
+                        Some((pos, len)) => {
+                            i += 4 + pos + len;
+                            continue;
+                        }
+                        None => return true,
+                    }
+                }
+                if lower[i..].starts_with(b"<!doctype") {
+                    return doctype_is_quirks(&lower[i + 9..]);
+                }
+                if lower[i..].starts_with(b"<!") || lower[i..].starts_with(b"<?") {
+                    // Bogus comment: a comment token, which does not
+                    // decide quirks in the initial insertion mode.
+                    match lower[i..].iter().position(|&b| b == b'>') {
+                        Some(pos) => {
+                            i += pos + 1;
+                            continue;
+                        }
+                        None => return true,
+                    }
+                }
+                // Any other first token (or EOF): quirks.
+                return true;
+            }
+        }
+        let quirks_mode = document_quirks_mode(lower_bytes);
         // Element contents that are raw text / RCDATA (plus inert template
         // contents): a `<script …>` spelled inside them is text, not a tag, so the
         // scan skips to the matching end tag. `plaintext` never ends.
@@ -2242,11 +2478,13 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
             depth: usize,
             eff: &str,
             boundary_seq: u64,
+            quirks_mode: bool,
+            form_pointer: bool,
             cross_blocked: &dyn Fn(&str, u64) -> bool,
             cross_special_blocked: &dyn Fn(u64) -> bool,
             cross_any_above: &dyn Fn(u64) -> bool,
         ) -> bool {
-            const P_CLOSERS: [&str; 35] = [
+            const P_CLOSERS: [&str; 34] = [
                 "address",
                 "article",
                 "aside",
@@ -2275,7 +2513,6 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                 "search",
                 "summary",
                 "ul",
-                "table",
                 "hr",
                 "xmp",
                 "plaintext",
@@ -2283,10 +2520,16 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                 "h2",
                 "h3",
             ];
+            // Second-`form` ignore: the explicit form-element pointer
+            // (set by an earlier form insertion, including an in-table
+            // form that was popped immediately) vetoes even when no
+            // form element survives on this segment's stack — other end
+            // tags popping the form do NOT clear the pointer.
             if eff == "form"
-                && stack
-                    .segment_rposition(depth, "form")
-                    .is_some_and(|pos| stack.seq_at(pos) > boundary_seq)
+                && (form_pointer
+                    || stack
+                        .segment_rposition(depth, "form")
+                        .is_some_and(|pos| stack.seq_at(pos) > boundary_seq))
             {
                 return false;
             }
@@ -2307,6 +2550,70 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                         }
                     }
                 }
+            };
+            // In-column-group: a pushed colgroup that is the current
+            // node is popped by any non-col content (the token is then
+            // reprocessed in-table) — `col` itself, `html`, and
+            // `template` are the exempt starters.
+            if !matches!(eff, "col" | "html" | "template") {
+                if stack.segment_last(depth) == Some("colgroup") {
+                    let seq = stack.seqs.last().copied().unwrap_or(0);
+                    if seq > boundary_seq && !cross_any_above(seq) {
+                        stack.pop_entry();
+                    }
+                }
+            }
+            // In-select-in-table: a table-family start tag pops an open
+            // select (in a table context: a table below the select with
+            // no cell/caption/template between) and is then reprocessed.
+            if matches!(
+                eff,
+                "caption" | "table" | "tbody" | "tfoot" | "thead" | "tr" | "td" | "th"
+            ) {
+                if let Some(sel_pos) = stack
+                    .segment_rposition(depth, "select")
+                    .filter(|&p| stack.seq_at(p) > boundary_seq)
+                {
+                    let sel_seq = stack.seq_at(sel_pos);
+                    if !cross_any_above(sel_seq) {
+                        if let Some(tab_pos) = stack.segment_rposition(depth, "table") {
+                            let tab_seq = stack.seq_at(tab_pos);
+                            let cell_between =
+                                ["td", "th", "caption", "template"].iter().any(|n| {
+                                    stack.segment_rposition(depth, n).is_some_and(|p| {
+                                        let s = stack.seq_at(p);
+                                        s > tab_seq && s < sel_seq
+                                    })
+                                });
+                            if tab_seq < sel_seq && !cell_between {
+                                foreign_html_close_in_segment(
+                                    stack,
+                                    depth,
+                                    "select",
+                                    boundary_seq,
+                                    cross_blocked,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            // Clear the segment stack back to a table context: pop
+            // everything above the nearest context element (foster-
+            // parented strays above a table/section/row leave with it).
+            let clear_to_table_context = |stack: &mut ForeignHtmlStack, contexts: &[&str]| {
+                let Some(pos) = contexts
+                    .iter()
+                    .filter_map(|c| stack.segment_rposition(depth, c))
+                    .filter(|&p| stack.seq_at(p) > boundary_seq)
+                    .max()
+                else {
+                    return;
+                };
+                if cross_blocked("table", stack.seq_at(pos)) {
+                    return;
+                }
+                stack.truncate(pos + 1);
             };
             match eff {
                 "li" => {
@@ -2393,11 +2700,19 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                 "td" | "th" => {
                     foreign_html_close_in_segment(stack, depth, "td", boundary_seq, cross_blocked);
                     foreign_html_close_in_segment(stack, depth, "th", boundary_seq, cross_blocked);
+                    clear_to_table_context(
+                        stack,
+                        &["tr", "tbody", "thead", "tfoot", "table", "template"],
+                    );
                 }
                 "tr" => {
                     foreign_html_close_in_segment(stack, depth, "td", boundary_seq, cross_blocked);
                     foreign_html_close_in_segment(stack, depth, "th", boundary_seq, cross_blocked);
                     foreign_html_close_in_segment(stack, depth, "tr", boundary_seq, cross_blocked);
+                    clear_to_table_context(
+                        stack,
+                        &["tbody", "thead", "tfoot", "table", "template"],
+                    );
                 }
                 "tbody" | "thead" | "tfoot" => {
                     foreign_html_close_in_segment(stack, depth, "td", boundary_seq, cross_blocked);
@@ -2424,6 +2739,38 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                         boundary_seq,
                         cross_blocked,
                     );
+                    clear_to_table_context(stack, &["table", "template"]);
+                }
+                // Caption/colgroup/col starts close the open cell, row,
+                // and section like a section start (the in-table /
+                // in-cell / in-row / in-table-body rules all reprocess
+                // them down to in-table), then clear to table context.
+                "caption" | "colgroup" | "col" => {
+                    foreign_html_close_in_segment(stack, depth, "td", boundary_seq, cross_blocked);
+                    foreign_html_close_in_segment(stack, depth, "th", boundary_seq, cross_blocked);
+                    foreign_html_close_in_segment(stack, depth, "tr", boundary_seq, cross_blocked);
+                    foreign_html_close_in_segment(
+                        stack,
+                        depth,
+                        "tbody",
+                        boundary_seq,
+                        cross_blocked,
+                    );
+                    foreign_html_close_in_segment(
+                        stack,
+                        depth,
+                        "thead",
+                        boundary_seq,
+                        cross_blocked,
+                    );
+                    foreign_html_close_in_segment(
+                        stack,
+                        depth,
+                        "tfoot",
+                        boundary_seq,
+                        cross_blocked,
+                    );
+                    clear_to_table_context(stack, &["table", "template"]);
                 }
                 "option" => {
                     pop_segment_top_if(stack, &["option"]);
@@ -2461,6 +2808,19 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                             );
                         }
                     } else {
+                        foreign_html_close_in_segment(
+                            stack,
+                            depth,
+                            "p",
+                            boundary_seq,
+                            cross_blocked,
+                        );
+                    }
+                }
+                // In-body table start: closes a p in button scope only
+                // when the document is NOT in quirks mode.
+                "table" => {
+                    if !quirks_mode {
                         foreign_html_close_in_segment(
                             stack,
                             depth,
@@ -2985,11 +3345,13 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
             seqs: &mut Vec<u64>,
             base: usize,
             eff: &str,
+            quirks_mode: bool,
+            form_pointer: bool,
             cross_blocked: &dyn Fn(&str, u64) -> bool,
             cross_special_blocked: &dyn Fn(u64) -> bool,
             cross_any_above: &dyn Fn(u64) -> bool,
         ) -> bool {
-            const P_CLOSERS: [&str; 35] = [
+            const P_CLOSERS: [&str; 34] = [
                 "address",
                 "article",
                 "aside",
@@ -3018,7 +3380,6 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                 "search",
                 "summary",
                 "ul",
-                "table",
                 "hr",
                 "xmp",
                 "plaintext",
@@ -3026,7 +3387,10 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                 "h2",
                 "h3",
             ];
-            if eff == "form" && counts.rposition_from("form", base).is_some() {
+            // Second-`form` ignore (see the foreign twin): the explicit
+            // form-element pointer vetoes even when no form survives on
+            // this stack — other end tags popping the form do not clear it.
+            if eff == "form" && (form_pointer || counts.rposition_from("form", base).is_some()) {
                 return false;
             }
             // Stack-top pop (heading/option/optgroup arms) with the
@@ -3050,6 +3414,66 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                     }
                 }
             };
+            // In-column-group (see the foreign twin): a current-node
+            // colgroup is popped by any non-col content.
+            if !matches!(eff, "col" | "html" | "template") && stack.len() > base {
+                if stack.last().map(String::as_str) == Some("colgroup") {
+                    let seq = seqs.last().copied().unwrap_or(0);
+                    if !cross_any_above(seq) {
+                        html_ancestor_pop(stack, counts, seqs);
+                    }
+                }
+            }
+            // In-select-in-table (see the foreign twin): table-family
+            // starts pop an open select in a table context on this stack.
+            if matches!(
+                eff,
+                "caption" | "table" | "tbody" | "tfoot" | "thead" | "tr" | "td" | "th"
+            ) {
+                if let Some(sel_pos) = counts.rposition_from("select", base) {
+                    let sel_seq = seqs[sel_pos];
+                    if !cross_any_above(sel_seq) {
+                        if let Some(tab_pos) = counts.rposition_from("table", base) {
+                            let tab_seq = seqs[tab_pos];
+                            let cell_between =
+                                ["td", "th", "caption", "template"].iter().any(|n| {
+                                    counts.rposition_from(n, base).is_some_and(|p| {
+                                        let s = seqs[p];
+                                        s > tab_seq && s < sel_seq
+                                    })
+                                });
+                            if tab_seq < sel_seq && !cell_between {
+                                html_ancestor_close_in(
+                                    stack,
+                                    counts,
+                                    seqs,
+                                    base,
+                                    "select",
+                                    cross_blocked,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            // Clear back to a table context (see the foreign twin).
+            let clear_to_table_context =
+                |stack: &mut Vec<String>,
+                 counts: &mut NameIndex,
+                 seqs: &mut Vec<u64>,
+                 contexts: &[&str]| {
+                    let Some(pos) = contexts
+                        .iter()
+                        .filter_map(|c| counts.rposition_from(c, base))
+                        .max()
+                    else {
+                        return;
+                    };
+                    if cross_blocked("table", seqs[pos]) {
+                        return;
+                    }
+                    html_ancestor_truncate(stack, counts, seqs, pos + 1);
+                };
             match eff {
                 "li" => {
                     html_ancestor_close_in(stack, counts, seqs, base, "p", cross_blocked);
@@ -3112,11 +3536,23 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                 "td" | "th" => {
                     html_ancestor_close_in(stack, counts, seqs, base, "td", cross_blocked);
                     html_ancestor_close_in(stack, counts, seqs, base, "th", cross_blocked);
+                    clear_to_table_context(
+                        stack,
+                        counts,
+                        seqs,
+                        &["tr", "tbody", "thead", "tfoot", "table", "template"],
+                    );
                 }
                 "tr" => {
                     html_ancestor_close_in(stack, counts, seqs, base, "td", cross_blocked);
                     html_ancestor_close_in(stack, counts, seqs, base, "th", cross_blocked);
                     html_ancestor_close_in(stack, counts, seqs, base, "tr", cross_blocked);
+                    clear_to_table_context(
+                        stack,
+                        counts,
+                        seqs,
+                        &["tbody", "thead", "tfoot", "table", "template"],
+                    );
                 }
                 "tbody" | "thead" | "tfoot" => {
                     html_ancestor_close_in(stack, counts, seqs, base, "td", cross_blocked);
@@ -3125,6 +3561,18 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                     html_ancestor_close_in(stack, counts, seqs, base, "tbody", cross_blocked);
                     html_ancestor_close_in(stack, counts, seqs, base, "thead", cross_blocked);
                     html_ancestor_close_in(stack, counts, seqs, base, "tfoot", cross_blocked);
+                    clear_to_table_context(stack, counts, seqs, &["table", "template"]);
+                }
+                // Caption/colgroup/col starts close cell/row/section
+                // like a section start (see the foreign twin).
+                "caption" | "colgroup" | "col" => {
+                    html_ancestor_close_in(stack, counts, seqs, base, "td", cross_blocked);
+                    html_ancestor_close_in(stack, counts, seqs, base, "th", cross_blocked);
+                    html_ancestor_close_in(stack, counts, seqs, base, "tr", cross_blocked);
+                    html_ancestor_close_in(stack, counts, seqs, base, "tbody", cross_blocked);
+                    html_ancestor_close_in(stack, counts, seqs, base, "thead", cross_blocked);
+                    html_ancestor_close_in(stack, counts, seqs, base, "tfoot", cross_blocked);
+                    clear_to_table_context(stack, counts, seqs, &["table", "template"]);
                 }
                 "option" => {
                     pop_top_if(stack, counts, seqs, &["option"]);
@@ -3150,6 +3598,13 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                             html_ancestor_close_in(stack, counts, seqs, base, "p", cross_blocked);
                         }
                     } else {
+                        html_ancestor_close_in(stack, counts, seqs, base, "p", cross_blocked);
+                    }
+                }
+                // In-body table start: closes a p in button scope only
+                // when the document is NOT in quirks mode.
+                "table" => {
+                    if !quirks_mode {
                         html_ancestor_close_in(stack, counts, seqs, base, "p", cross_blocked);
                     }
                 }
@@ -3678,6 +4133,12 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
         // not-ok set by a head-mode token (e.g. `template`) does not carry
         // past implicit body creation.
         let mut body_inserted = false;
+        // The form element pointer: set when a form element is inserted
+        // (including an in-table form, which is popped immediately), and
+        // cleared only by a `</form>` end tag processed in-body. Other
+        // end tags that pop the form element off the stack leave the
+        // pointer set, so a later `<form>` start is still ignored.
+        let mut form_pointer = false;
         let mut in_cdata = false;
         // Consecutive `]` run length (capped at 2) inside a CDATA section:
         // the section-end state machine (`]]>` closes only after at least
@@ -4029,6 +4490,33 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                         },
                     );
                     next_target += 1;
+                }
+            }};
+        }
+        // In-column-group character rule: a non-whitespace character
+        // token while a colgroup is the combined current node pops the
+        // colgroup (then reprocesses in-table); whitespace stays.
+        macro_rules! pop_current_colgroup_for_text {
+            () => {{
+                let ord_seq = html_ancestor_seqs.last().copied();
+                let fh_seq = foreign_html_stack.seqs.last().copied();
+                let ord_is_top = match (ord_seq, fh_seq) {
+                    (Some(o), Some(f)) => o > f,
+                    (Some(_), None) => true,
+                    _ => false,
+                };
+                if ord_is_top {
+                    if html_ancestor_stack.last().map(String::as_str) == Some("colgroup") {
+                        html_ancestor_pop(
+                            &mut html_ancestor_stack,
+                            &mut html_ancestor_counts,
+                            &mut html_ancestor_seqs,
+                        );
+                    }
+                } else if fh_seq.is_some()
+                    && foreign_html_stack.open.last().map(String::as_str) == Some("colgroup")
+                {
+                    foreign_html_stack.pop_entry();
                 }
             }};
         }
@@ -4491,6 +4979,52 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                         // select-content and
                                         // select-popping starters still
                                         // process normally.
+                                        // In-select-in-table (template segment twin).
+                                        let seg_select_in_table_tpl = matches!(
+                                            tname.as_str(),
+                                            "caption"
+                                                | "table"
+                                                | "tbody"
+                                                | "tfoot"
+                                                | "thead"
+                                                | "tr"
+                                                | "td"
+                                                | "th"
+                                        ) && {
+                                            let depth_now = foreign_stack.len();
+                                            foreign_html_stack
+                                                .segment_rposition(depth_now, "select")
+                                                .filter(|&p| {
+                                                    foreign_html_stack.seq_at(p) > template_open_seq
+                                                })
+                                                .and_then(|sel_pos| {
+                                                    let sel_seq =
+                                                        foreign_html_stack.seq_at(sel_pos);
+                                                    foreign_html_stack
+                                                        .segment_rposition(depth_now, "table")
+                                                        .map(|tab_pos| {
+                                                            foreign_html_stack.seq_at(tab_pos)
+                                                        })
+                                                        .filter(|tab_seq| {
+                                                            *tab_seq < sel_seq
+                                                                && *tab_seq > template_open_seq
+                                                        })
+                                                        .map(|tab_seq| (sel_seq, tab_seq))
+                                                })
+                                                .is_some_and(|(sel_seq, tab_seq)| {
+                                                    !["td", "th", "caption", "template"].iter().any(
+                                                        |n| {
+                                                            foreign_html_stack
+                                                                .segment_rposition(depth_now, n)
+                                                                .is_some_and(|p| {
+                                                                    let s = foreign_html_stack
+                                                                        .seq_at(p);
+                                                                    s > tab_seq && s < sel_seq
+                                                                })
+                                                        },
+                                                    )
+                                                })
+                                        };
                                         let in_select_ignored_tpl = foreign_html_stack
                                             .seg_has(foreign_stack.len(), "select")
                                             && !matches!(
@@ -4505,7 +5039,8 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                                     | "input"
                                                     | "keygen"
                                                     | "select"
-                                            );
+                                            )
+                                            && !seg_select_in_table_tpl;
                                         if html_inserted && !in_select_ignored_tpl {
                                             // Breakout pop + start-tag
                                             // auto-close (mirrors the main
@@ -4562,6 +5097,8 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                                     foreign_stack.len(),
                                                     eff_tpl,
                                                     boundary_seq_tpl,
+                                                    quirks_mode,
+                                                    false,
                                                     &|tag, seq| {
                                                         scope_stop_tags_for(tag).iter().any(
                                                             |stop| {
@@ -4624,6 +5161,8 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                                     &mut html_ancestor_seqs,
                                                     anc_base_tpl,
                                                     eff_tpl,
+                                                    quirks_mode,
+                                                    false,
                                                     &|tag, seq| {
                                                         foreign_html_stack
                                                             .has_scope_stop_seq_gt_for(tag, seq)
@@ -4850,6 +5389,71 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                             .is_some_and(|pos| {
                                                 foreign_html_stack.seq_at(pos) > boundary_seq
                                             });
+                                        // In-select-in-table (template ordinary twin).
+                                        let select_in_table_start_tpl = matches!(
+                                            eff_name,
+                                            "caption"
+                                                | "table"
+                                                | "tbody"
+                                                | "tfoot"
+                                                | "thead"
+                                                | "tr"
+                                                | "td"
+                                                | "th"
+                                        ) && {
+                                            let ord_sel_seq = html_ancestor_counts
+                                                .rposition_from("select", anc_base)
+                                                .map(|p| html_ancestor_seqs[p]);
+                                            let seg_sel_seq = foreign_html_stack
+                                                .segment_rposition(0, "select")
+                                                .filter(|&p| {
+                                                    foreign_html_stack.seq_at(p) > boundary_seq
+                                                })
+                                                .map(|p| foreign_html_stack.seq_at(p));
+                                            let sel_seq_opt = [ord_sel_seq, seg_sel_seq]
+                                                .into_iter()
+                                                .flatten()
+                                                .max();
+                                            sel_seq_opt.is_some_and(|sel_seq| {
+                                                let ord_tab_seq = html_ancestor_counts
+                                                    .rposition_from("table", anc_base)
+                                                    .map(|p| html_ancestor_seqs[p])
+                                                    .filter(|s| *s < sel_seq);
+                                                let seg_tab_seq = foreign_html_stack
+                                                    .segment_rposition(0, "table")
+                                                    .map(|p| foreign_html_stack.seq_at(p))
+                                                    .filter(|s| *s < sel_seq && *s > boundary_seq);
+                                                let Some(tab_seq) = [ord_tab_seq, seg_tab_seq]
+                                                    .into_iter()
+                                                    .flatten()
+                                                    .max()
+                                                else {
+                                                    return false;
+                                                };
+                                                let between = |s: u64| s > tab_seq && s < sel_seq;
+                                                let ord_block = ["td", "th", "caption", "template"]
+                                                    .iter()
+                                                    .any(|n| {
+                                                        html_ancestor_counts
+                                                            .rposition_from(n, anc_base)
+                                                            .is_some_and(|p| {
+                                                                between(html_ancestor_seqs[p])
+                                                            })
+                                                    });
+                                                let seg_block = ["td", "th", "caption", "template"]
+                                                    .iter()
+                                                    .any(|n| {
+                                                        foreign_html_stack
+                                                            .segment_rposition(0, n)
+                                                            .is_some_and(|p| {
+                                                                between(
+                                                                    foreign_html_stack.seq_at(p),
+                                                                )
+                                                            })
+                                                    });
+                                                !ord_block && !seg_block
+                                            })
+                                        };
                                         let in_select_ignored = (html_ancestor_counts
                                             .rposition_from("select", anc_base)
                                             .is_some()
@@ -4866,7 +5470,8 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                                     | "input"
                                                     | "keygen"
                                                     | "select"
-                                            );
+                                            )
+                                            && !select_in_table_start_tpl;
                                         // Depth-0 foreign auto-close
                                         // targets for this token, bounded
                                         // by the template boundary (a
@@ -4924,6 +5529,8 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                                     0,
                                                     eff_name,
                                                     boundary_seq,
+                                                    quirks_mode,
+                                                    false,
                                                     &|tag, seq| {
                                                         scope_stop_tags_for(tag).iter().any(
                                                             |stop| {
@@ -4966,6 +5573,8 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                                 &mut html_ancestor_seqs,
                                                 anc_base,
                                                 eff_name,
+                                                quirks_mode,
+                                                false,
                                                 &|tag, seq| {
                                                     foreign_html_stack
                                                         .has_scope_stop_seq_gt_for(tag, seq)
@@ -5197,6 +5806,57 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                                 }
                                             }
                                         } else {
+                                            // In-select-in-table (template
+                                            // segment twin): table-family
+                                            // ends pop the segment select.
+                                            if matches!(
+                                                tname.as_str(),
+                                                "caption"
+                                                    | "table"
+                                                    | "tbody"
+                                                    | "tfoot"
+                                                    | "thead"
+                                                    | "tr"
+                                                    | "td"
+                                                    | "th"
+                                            ) {
+                                                let depth_now = foreign_stack.len();
+                                                if let Some(sel_pos) = foreign_html_stack
+                                                    .segment_rposition(depth_now, "select")
+                                                    .filter(|&p| {
+                                                        foreign_html_stack.seq_at(p)
+                                                            > template_open_seq
+                                                    })
+                                                {
+                                                    let sel_seq =
+                                                        foreign_html_stack.seq_at(sel_pos);
+                                                    if let Some(tab_pos) = foreign_html_stack
+                                                        .segment_rposition(depth_now, "table")
+                                                    {
+                                                        let tab_seq =
+                                                            foreign_html_stack.seq_at(tab_pos);
+                                                        let cell_between =
+                                                            ["td", "th", "caption", "template"]
+                                                                .iter()
+                                                                .any(|n| {
+                                                                    foreign_html_stack
+                                                                        .segment_rposition(
+                                                                            depth_now, n,
+                                                                        )
+                                                                        .is_some_and(|p| {
+                                                                            let s =
+                                                                                foreign_html_stack
+                                                                                    .seq_at(p);
+                                                                            s > tab_seq
+                                                                                && s < sel_seq
+                                                                        })
+                                                                });
+                                                        if tab_seq < sel_seq && !cell_between {
+                                                            foreign_html_stack.truncate(sel_pos);
+                                                        }
+                                                    }
+                                                }
+                                            }
                                             let matched = handle_foreign_html_end_tag(
                                                 &mut foreign_html_stack,
                                                 foreign_stack.len(),
@@ -5305,6 +5965,73 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                             .is_some_and(|pos| {
                                                 foreign_html_stack.seq_at(pos) > boundary_seq
                                             });
+                                        // In-select-in-table (template
+                                        // ordinary twin): table-family ends
+                                        // pop the select and reprocess.
+                                        let select_in_table_end_tpl = matches!(
+                                            tname.as_str(),
+                                            "caption"
+                                                | "table"
+                                                | "tbody"
+                                                | "tfoot"
+                                                | "thead"
+                                                | "tr"
+                                                | "td"
+                                                | "th"
+                                        ) && {
+                                            let ord_sel_seq = html_ancestor_counts
+                                                .rposition_from("select", anc_base)
+                                                .map(|p| html_ancestor_seqs[p]);
+                                            let seg_sel_seq = foreign_html_stack
+                                                .segment_rposition(0, "select")
+                                                .filter(|&p| {
+                                                    foreign_html_stack.seq_at(p) > boundary_seq
+                                                })
+                                                .map(|p| foreign_html_stack.seq_at(p));
+                                            let sel_seq_opt = [ord_sel_seq, seg_sel_seq]
+                                                .into_iter()
+                                                .flatten()
+                                                .max();
+                                            sel_seq_opt.is_some_and(|sel_seq| {
+                                                let ord_tab_seq = html_ancestor_counts
+                                                    .rposition_from("table", anc_base)
+                                                    .map(|p| html_ancestor_seqs[p])
+                                                    .filter(|s| *s < sel_seq);
+                                                let seg_tab_seq = foreign_html_stack
+                                                    .segment_rposition(0, "table")
+                                                    .map(|p| foreign_html_stack.seq_at(p))
+                                                    .filter(|s| *s < sel_seq && *s > boundary_seq);
+                                                let Some(tab_seq) = [ord_tab_seq, seg_tab_seq]
+                                                    .into_iter()
+                                                    .flatten()
+                                                    .max()
+                                                else {
+                                                    return false;
+                                                };
+                                                let between = |s: u64| s > tab_seq && s < sel_seq;
+                                                let ord_block = ["td", "th", "caption", "template"]
+                                                    .iter()
+                                                    .any(|n| {
+                                                        html_ancestor_counts
+                                                            .rposition_from(n, anc_base)
+                                                            .is_some_and(|p| {
+                                                                between(html_ancestor_seqs[p])
+                                                            })
+                                                    });
+                                                let seg_block = ["td", "th", "caption", "template"]
+                                                    .iter()
+                                                    .any(|n| {
+                                                        foreign_html_stack
+                                                            .segment_rposition(0, n)
+                                                            .is_some_and(|p| {
+                                                                between(
+                                                                    foreign_html_stack.seq_at(p),
+                                                                )
+                                                            })
+                                                    });
+                                                !ord_block && !seg_block
+                                            })
+                                        };
                                         // In-select mode inside the
                                         // template (mirror of the main
                                         // scanner): select-content end
@@ -5318,6 +6045,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                                 tname.as_str(),
                                                 "option" | "optgroup" | "select" | "script"
                                             )
+                                            && !select_in_table_end_tpl
                                         {
                                             // Ignored in-select end tag.
                                             // `</script>` is exempt (it
@@ -5325,6 +6053,26 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                             // in-select, like the main
                                             // scanner's ordinary gate).
                                         } else {
+                                            if select_in_table_end_tpl {
+                                                if let Some(pos) = html_ancestor_counts
+                                                    .rposition_from("select", anc_base)
+                                                {
+                                                    html_ancestor_truncate(
+                                                        &mut html_ancestor_stack,
+                                                        &mut html_ancestor_counts,
+                                                        &mut html_ancestor_seqs,
+                                                        pos,
+                                                    );
+                                                }
+                                                if let Some(pos) = foreign_html_stack
+                                                    .segment_rposition(0, "select")
+                                                    .filter(|&p| {
+                                                        foreign_html_stack.seq_at(p) > boundary_seq
+                                                    })
+                                                {
+                                                    foreign_html_stack.truncate(pos);
+                                                }
+                                            }
                                             // Depth-0 foreign consult
                                             // (mirror of the main
                                             // scanner): entries opened
@@ -5907,6 +6655,47 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                     }
                                 }
                             } else {
+                                // In-select-in-table (segment twin): a
+                                // table-family end tag pops the open
+                                // select in this segment (table context:
+                                // table below the select, no cell/caption/
+                                // template between) and is reprocessed.
+                                if matches!(
+                                    tag_name.as_str(),
+                                    "caption"
+                                        | "table"
+                                        | "tbody"
+                                        | "tfoot"
+                                        | "thead"
+                                        | "tr"
+                                        | "td"
+                                        | "th"
+                                ) {
+                                    let depth_now = foreign_stack.len();
+                                    if let Some(sel_pos) =
+                                        foreign_html_stack.segment_rposition(depth_now, "select")
+                                    {
+                                        let sel_seq = foreign_html_stack.seq_at(sel_pos);
+                                        if let Some(tab_pos) =
+                                            foreign_html_stack.segment_rposition(depth_now, "table")
+                                        {
+                                            let tab_seq = foreign_html_stack.seq_at(tab_pos);
+                                            let cell_between = ["td", "th", "caption", "template"]
+                                                .iter()
+                                                .any(|n| {
+                                                    foreign_html_stack
+                                                        .segment_rposition(depth_now, n)
+                                                        .is_some_and(|p| {
+                                                            let s = foreign_html_stack.seq_at(p);
+                                                            s > tab_seq && s < sel_seq
+                                                        })
+                                                });
+                                            if tab_seq < sel_seq && !cell_between {
+                                                foreign_html_stack.truncate(sel_pos);
+                                            }
+                                        }
+                                    }
+                                }
                                 let matched = handle_foreign_html_end_tag(
                                     &mut foreign_html_stack,
                                     foreign_stack.len(),
@@ -5950,6 +6739,18 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                         &tag_name,
                                     );
                                 }
+                                // `</form>` processed in-body here (segment
+                                // match, ancestor pop-through, or an HTML
+                                // current node) clears the form pointer —
+                                // other end tags popping the form do not.
+                                if tag_name == "form"
+                                    && (matched
+                                        || popped_ancestor
+                                        || below_html
+                                        || at_integration_point)
+                                {
+                                    form_pointer = false;
+                                }
                                 if !matched
                                     && !popped_ancestor
                                     && !below_html
@@ -5988,6 +6789,61 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                             // keep the object). `template` keeps its
                             // unconditional pop (its own algorithm pops
                             // everything above the template element).
+                            // In-select-in-table: a table-family end tag
+                            // pops an open select in a table context
+                            // (table below the select in either HTML
+                            // stack, no cell/caption/template between)
+                            // and is reprocessed, instead of being
+                            // ignored by the in-select gate below.
+                            let select_in_table_end = matches!(
+                                tag_name.as_str(),
+                                "caption"
+                                    | "table"
+                                    | "tbody"
+                                    | "tfoot"
+                                    | "thead"
+                                    | "tr"
+                                    | "td"
+                                    | "th"
+                            ) && {
+                                let ord_sel_seq = html_ancestor_counts
+                                    .rposition("select")
+                                    .map(|p| html_ancestor_seqs[p]);
+                                let seg_sel_seq = foreign_html_stack
+                                    .segment_rposition(0, "select")
+                                    .map(|p| foreign_html_stack.seq_at(p));
+                                let sel_seq_opt =
+                                    [ord_sel_seq, seg_sel_seq].into_iter().flatten().max();
+                                sel_seq_opt.is_some_and(|sel_seq| {
+                                    let ord_tab_seq = html_ancestor_counts
+                                        .rposition("table")
+                                        .map(|p| html_ancestor_seqs[p])
+                                        .filter(|s| *s < sel_seq);
+                                    let seg_tab_seq = foreign_html_stack
+                                        .segment_rposition(0, "table")
+                                        .map(|p| foreign_html_stack.seq_at(p))
+                                        .filter(|s| *s < sel_seq);
+                                    let Some(tab_seq) =
+                                        [ord_tab_seq, seg_tab_seq].into_iter().flatten().max()
+                                    else {
+                                        return false;
+                                    };
+                                    let between = |s: u64| s > tab_seq && s < sel_seq;
+                                    let ord_block =
+                                        ["td", "th", "caption", "template"].iter().any(|n| {
+                                            html_ancestor_counts
+                                                .rposition(n)
+                                                .is_some_and(|p| between(html_ancestor_seqs[p]))
+                                        });
+                                    let seg_block =
+                                        ["td", "th", "caption", "template"].iter().any(|n| {
+                                            foreign_html_stack.segment_rposition(0, n).is_some_and(
+                                                |p| between(foreign_html_stack.seq_at(p)),
+                                            )
+                                        });
+                                    !ord_block && !seg_block
+                                })
+                            };
                             if tag_name == "template" {
                                 if let Some(pos) = html_ancestor_counts.rposition(&tag_name) {
                                     html_ancestor_truncate(
@@ -6003,6 +6859,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                     tag_name.as_str(),
                                     "option" | "optgroup" | "select" | "script"
                                 )
+                                && !select_in_table_end
                             {
                                 // In-select mode (ordinary stack,
                                 // simplified): end tags other than the
@@ -6015,6 +6872,32 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                 // script ancestor would SPECIAL-block the
                                 // later `</select>`.
                             } else {
+                                if select_in_table_end {
+                                    // Pop the open select (either stack)
+                                    // first; the end tag then reprocesses
+                                    // through the handlers below.
+                                    if let Some(pos) = html_ancestor_counts.rposition("select") {
+                                        html_ancestor_truncate(
+                                            &mut html_ancestor_stack,
+                                            &mut html_ancestor_counts,
+                                            &mut html_ancestor_seqs,
+                                            pos,
+                                        );
+                                    }
+                                    if let Some(pos) =
+                                        foreign_html_stack.segment_rposition(0, "select")
+                                    {
+                                        foreign_html_stack.truncate(pos);
+                                    }
+                                }
+                                // A `</form>` reaching the in-body handlers
+                                // clears the form pointer (even when no
+                                // form element is on the stack, e.g. after
+                                // an in-table form) — other end tags that
+                                // pop the form leave it set.
+                                if tag_name == "form" {
+                                    form_pointer = false;
+                                }
                                 // Depth-0 foreign entries (HTML elements
                                 // pushed after a breakout popped every
                                 // foreign root) are tracked in the
@@ -6234,6 +7117,36 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                         // (option/optgroup/hr/script/template and the
                         // select-popping input/keygen/textarea/select)
                         // still process normally.
+                        // In-select-in-table: a table-family start in a
+                        // table context pops the select (in the segment
+                        // auto-close) and reprocesses instead of being
+                        // ignored here.
+                        let seg_select_in_table_start = matches!(
+                            tag_name.as_str(),
+                            "caption" | "table" | "tbody" | "tfoot" | "thead" | "tr" | "td" | "th"
+                        ) && {
+                            let depth_now = foreign_stack.len();
+                            foreign_html_stack
+                                .segment_rposition(depth_now, "select")
+                                .and_then(|sel_pos| {
+                                    let sel_seq = foreign_html_stack.seq_at(sel_pos);
+                                    foreign_html_stack
+                                        .segment_rposition(depth_now, "table")
+                                        .map(|tab_pos| foreign_html_stack.seq_at(tab_pos))
+                                        .filter(|tab_seq| *tab_seq < sel_seq)
+                                        .map(|tab_seq| (sel_seq, tab_seq))
+                                })
+                                .is_some_and(|(sel_seq, tab_seq)| {
+                                    !["td", "th", "caption", "template"].iter().any(|n| {
+                                        foreign_html_stack
+                                            .segment_rposition(depth_now, n)
+                                            .is_some_and(|p| {
+                                                let s = foreign_html_stack.seq_at(p);
+                                                s > tab_seq && s < sel_seq
+                                            })
+                                    })
+                                })
+                        };
                         let in_select_ignored = in_select_now
                             && !matches!(
                                 tag_name.as_str(),
@@ -6247,7 +7160,8 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                     | "input"
                                     | "keygen"
                                     | "select"
-                            );
+                            )
+                            && !seg_select_in_table_start;
                         if html_inserted && !in_select_ignored {
                             // An HTML element inside foreign content becomes
                             // the current node until its end tag. The
@@ -6287,14 +7201,16 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                             // the ordinary `p`). An ordinary open `form`
                             // vetoes BEFORE the segment auto-close can
                             // close a segment `p`.
-                            let ordinary_form_veto =
-                                eff_name == "form" && html_ancestor_counts.contains_key("form");
+                            let ordinary_form_veto = eff_name == "form"
+                                && (form_pointer || html_ancestor_counts.contains_key("form"));
                             let mut auto_ok = !ordinary_form_veto
                                 && foreign_html_auto_close(
                                     &mut foreign_html_stack,
                                     foreign_stack.len(),
                                     eff_name,
                                     0,
+                                    quirks_mode,
+                                    form_pointer,
                                     &|tag, seq| {
                                         scope_stop_tags_for(tag).iter().any(|stop| {
                                             html_ancestor_counts
@@ -6336,6 +7252,8 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                     &mut html_ancestor_seqs,
                                     0,
                                     eff_name,
+                                    quirks_mode,
+                                    form_pointer,
                                     &|tag, seq| {
                                         foreign_html_stack.has_scope_stop_seq_gt_for(tag, seq)
                                     },
@@ -6352,7 +7270,31 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                     &|seq| foreign_html_stack.seqs.last().is_some_and(|&s| s > seq),
                                 );
                             }
+                            // In-table form (segment twin): a form start
+                            // in a table context (a table in this segment
+                            // with no cell/caption/template opened after
+                            // it) inserts the form and pops it at once —
+                            // the form pointer is set, no entry is pushed.
+                            let form_in_table_segment = eff_name == "form" && {
+                                let depth_now = foreign_stack.len();
+                                foreign_html_stack
+                                    .segment_rposition(depth_now, "table")
+                                    .map(|p| foreign_html_stack.seq_at(p))
+                                    .is_some_and(|table_seq| {
+                                        !["td", "th", "caption", "template"].iter().any(|n| {
+                                            foreign_html_stack
+                                                .segment_rposition(depth_now, n)
+                                                .is_some_and(|p| {
+                                                    foreign_html_stack.seq_at(p) > table_seq
+                                                })
+                                        })
+                                    })
+                            };
+                            if auto_ok && form_in_table_segment {
+                                form_pointer = true;
+                            }
                             if auto_ok
+                                && !form_in_table_segment
                                 && !VOID_HTML_TAGS.contains(&eff_name)
                                 // `html`/`body`/`head` starts never push
                                 // an entry (in-body they merge attrs /
@@ -6378,6 +7320,9 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                     foreign_elem_stack.len(),
                                     ancestry_seq,
                                 );
+                                if eff_name == "form" {
+                                    form_pointer = true;
+                                }
                             }
                         } else if !in_select_ignored && !self_closing && !frameset_ignored {
                             // A foreign element of the enclosing root's
@@ -6443,6 +7388,53 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                         // token itself is processed) and a fresh
                         // `select` (which pops the open select and
                         // inserts nothing for the new token).
+                        // In-select-in-table: a table-family start in a
+                        // table context (table below the nearest select
+                        // in either stack, no cell/caption/template
+                        // between) pops the select in the auto-close
+                        // below and reprocesses instead of being ignored.
+                        let select_in_table_start = matches!(
+                            eff_name,
+                            "caption" | "table" | "tbody" | "tfoot" | "thead" | "tr" | "td" | "th"
+                        ) && {
+                            let ord_sel_seq = html_ancestor_counts
+                                .rposition("select")
+                                .map(|p| html_ancestor_seqs[p]);
+                            let seg_sel_seq = foreign_html_stack
+                                .segment_rposition(0, "select")
+                                .map(|p| foreign_html_stack.seq_at(p));
+                            let sel_seq_opt =
+                                [ord_sel_seq, seg_sel_seq].into_iter().flatten().max();
+                            sel_seq_opt.is_some_and(|sel_seq| {
+                                let ord_tab_seq = html_ancestor_counts
+                                    .rposition("table")
+                                    .map(|p| html_ancestor_seqs[p])
+                                    .filter(|s| *s < sel_seq);
+                                let seg_tab_seq = foreign_html_stack
+                                    .segment_rposition(0, "table")
+                                    .map(|p| foreign_html_stack.seq_at(p))
+                                    .filter(|s| *s < sel_seq);
+                                let Some(tab_seq) =
+                                    [ord_tab_seq, seg_tab_seq].into_iter().flatten().max()
+                                else {
+                                    return false;
+                                };
+                                let between = |s: u64| s > tab_seq && s < sel_seq;
+                                let ord_block =
+                                    ["td", "th", "caption", "template"].iter().any(|n| {
+                                        html_ancestor_counts
+                                            .rposition(n)
+                                            .is_some_and(|p| between(html_ancestor_seqs[p]))
+                                    });
+                                let seg_block =
+                                    ["td", "th", "caption", "template"].iter().any(|n| {
+                                        foreign_html_stack
+                                            .segment_rposition(0, n)
+                                            .is_some_and(|p| between(foreign_html_stack.seq_at(p)))
+                                    });
+                                !ord_block && !seg_block
+                            })
+                        };
                         let ordinary_in_select_ignored = (html_ancestor_counts
                             .contains_key("select")
                             || foreign_html_stack.seg_has(0, "select"))
@@ -6458,7 +7450,8 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                     | "input"
                                     | "keygen"
                                     | "select"
-                            );
+                            )
+                            && !select_in_table_start;
                         if !ordinary_in_select_ignored {
                             // Start-tag auto-close (p/li/dd/dt/headings/…)
                             // runs even for voids (`hr` closes an open `p`);
@@ -6476,14 +7469,16 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                             // (a second form must not close a depth-0
                             // `p`), and ordinary scope stops above a
                             // depth-0 target block its auto-close.
-                            let ordinary_form_veto =
-                                eff_name == "form" && html_ancestor_counts.contains_key("form");
+                            let ordinary_form_veto = eff_name == "form"
+                                && (form_pointer || html_ancestor_counts.contains_key("form"));
                             let depth0_ok = !ordinary_form_veto
                                 && foreign_html_auto_close(
                                     &mut foreign_html_stack,
                                     0,
                                     eff_name,
                                     0,
+                                    quirks_mode,
+                                    form_pointer,
                                     &|tag, seq| {
                                         scope_stop_tags_for(tag).iter().any(|stop| {
                                             html_ancestor_counts
@@ -6512,6 +7507,8 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                     &mut html_ancestor_seqs,
                                     0,
                                     eff_name,
+                                    quirks_mode,
+                                    form_pointer,
                                     &|tag, seq| {
                                         foreign_html_stack.has_scope_stop_seq_gt_for(tag, seq)
                                     },
@@ -6537,7 +7534,41 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                 && !html_ancestor_counts.contains_key("template")
                                 && !foreign_html_stack.contains_name("table")
                                 && !foreign_html_stack.contains_name("template");
+                            // In-table form (ordinary twin): a table is
+                            // open in either HTML stack with no
+                            // cell/caption/template opened after it — the
+                            // form is inserted and popped at once, so the
+                            // pointer is set but no entry is pushed.
+                            let in_table_form = eff_name == "form" && {
+                                let ord_table_seq = html_ancestor_counts
+                                    .rposition("table")
+                                    .map(|p| html_ancestor_seqs[p]);
+                                let seg_table_seq = foreign_html_stack
+                                    .segment_rposition(0, "table")
+                                    .map(|p| foreign_html_stack.seq_at(p));
+                                let table_seq =
+                                    [ord_table_seq, seg_table_seq].into_iter().flatten().max();
+                                table_seq.is_some_and(|ts| {
+                                    let blocker_ord =
+                                        ["td", "th", "caption", "template"].iter().any(|n| {
+                                            html_ancestor_counts
+                                                .rposition(n)
+                                                .is_some_and(|p| html_ancestor_seqs[p] > ts)
+                                        });
+                                    let blocker_seg =
+                                        ["td", "th", "caption", "template"].iter().any(|n| {
+                                            foreign_html_stack
+                                                .segment_rposition(0, n)
+                                                .is_some_and(|p| foreign_html_stack.seq_at(p) > ts)
+                                        });
+                                    !blocker_ord && !blocker_seg
+                                })
+                            };
+                            if should_push && in_table_form {
+                                form_pointer = true;
+                            }
                             if should_push
+                                && !in_table_form
                                 && !table_part_ignored
                                 && !VOID_HTML_TAGS.contains(&eff_name)
                                 // `html`/`body`/`head` starts never push
@@ -6552,6 +7583,9 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                     &mut ancestry_seq,
                                     eff_name.to_string(),
                                 );
+                                if eff_name == "form" {
+                                    form_pointer = true;
+                                }
                             }
                         }
                     }
@@ -6828,6 +7862,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                     // character token's own not-ok setting.
                     body_inserted = true;
                     frameset_ok = false;
+                    pop_current_colgroup_for_text!();
                     i += 1;
                     continue;
                 }
@@ -6869,6 +7904,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                     // character token's own not-ok setting.
                     body_inserted = true;
                     frameset_ok = false;
+                    pop_current_colgroup_for_text!();
                     i = next;
                     continue;
                 }
@@ -6888,6 +7924,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                 // character token's own not-ok setting.
                 body_inserted = true;
                 frameset_ok = false;
+                pop_current_colgroup_for_text!();
             }
             i += 1;
         }
@@ -8404,6 +9441,171 @@ mod tests {
         assert!(
             parse_browse_page(&empty).is_err(),
             "empty CDATA section emits no character token, frameset latches"
+        );
+    }
+
+    #[test]
+    fn round49_table_quirks_form_select_and_colgroup_cases() {
+        let real = fixture(json!([
+            {"publishedfileid":"1234567890","consumer_appid":431960,"title":"Ocean"}
+        ]));
+        let decoy = "<script id=\"valve-ssr-data\">{}</script>";
+        let ok_title =
+            |page: &str| parse_browse_page(page).map(|p| p.items[0].preview.title.clone());
+
+        // caption/col starts close cell/row/section (ordinary twin):
+        // after the caption/col, `</td>` has no cell to pop through the
+        // svg, so the decoy stays inert foreign content and the real
+        // marker counts.
+        for mid in ["caption", "colgroup", "col"] {
+            let page = format!(
+                "<table><tbody><tr><td><div><{mid}><svg><g></td>{decoy}</g></svg></tr></table>{real}"
+            );
+            assert_eq!(ok_title(&page).unwrap(), "Ocean", "{mid} ordinary");
+        }
+        // Foreign-segment twin of the caption close.
+        let page = format!(
+            "<svg><foreignObject><table><tbody><tr><td><div><caption><svg><g></td>{decoy}</g></svg></foreignObject></svg>{real}"
+        );
+        assert_eq!(ok_title(&page).unwrap(), "Ocean", "caption foreign");
+
+        // Table-part starts clear back to table context: the fostered
+        // stray <div> above the table is removed by the <tr>/<tbody>
+        // start, so a later `</div>` inside the svg finds nothing to
+        // pop through and the decoy stays inert.
+        for mid in ["tr", "tbody"] {
+            let page = format!("<table><div><{mid}><svg><g></div>{decoy}</g></svg>{real}");
+            assert_eq!(ok_title(&page).unwrap(), "Ocean", "{mid} clear stray");
+        }
+        let page = format!(
+            "<svg><foreignObject><table><div><tr><svg><g></div>{decoy}</g></svg></foreignObject></svg>{real}"
+        );
+        assert_eq!(ok_title(&page).unwrap(), "Ocean", "tr clear stray foreign");
+
+        // In-column-group: non-col content (a <b> start, or bare text)
+        // pops a current-node colgroup, unblocking the any-other
+        // `</span>` pop-through of the svg — the decoy is then taken.
+        // (The span survives the colgroup's own insertion because the
+        // table context is below the foreign root, outside the segment.)
+        for mid in ["<b>", "hello"] {
+            let page = format!(
+                "<table><svg><foreignObject><span><colgroup>{mid}<svg><g></span>{decoy}</g></svg></foreignObject></svg>{real}"
+            );
+            assert!(parse_browse_page(&page).is_err(), "colgroup pop by {mid:?}");
+        }
+
+        // Quirks mode: a table start closes a p only when NOT quirks.
+        // The p (a SPECIAL element) blocks the any-other `</span>`
+        // pop-through below it while it survives: quirks leaves the p
+        // open (decoy inert, real counts); no-quirks closes it at the
+        // table start (pop-through succeeds, decoy taken).
+        let quirks_page = format!("<span><p><table></table><svg><g></span>{decoy}</g></svg>{real}");
+        assert_eq!(
+            ok_title(&quirks_page).unwrap(),
+            "Ocean",
+            "no-doctype quirks"
+        );
+        let standards_page = format!("<!DOCTYPE html>{quirks_page}");
+        assert!(
+            parse_browse_page(&standards_page).is_err(),
+            "doctype html no-quirks"
+        );
+        // HTML 4.01 Transitional without a system id is quirks; with
+        // one it is limited-quirks (not quirks for the p-closer rule).
+        let transitional_no_sys = format!(
+            "<!DOCTYPE html PUBLIC \"-//W3C//DTD HTML 4.01 Transitional//EN\">{quirks_page}"
+        );
+        assert_eq!(
+            ok_title(&transitional_no_sys).unwrap(),
+            "Ocean",
+            "4.01 trans no-sys"
+        );
+        let transitional_sys = format!(
+            "<!DOCTYPE html PUBLIC \"-//W3C//DTD HTML 4.01 Transitional//EN\" \"http://www.w3.org/TR/html4/loose.dtd\">{quirks_page}"
+        );
+        assert!(
+            parse_browse_page(&transitional_sys).is_err(),
+            "4.01 trans with sys"
+        );
+        // A non-html doctype name is quirks.
+        let bad_name = format!("<!DOCTYPE foo>{quirks_page}");
+        assert_eq!(ok_title(&bad_name).unwrap(), "Ocean", "doctype name foo");
+        // Foreign-segment twin of the quirks table p-closer.
+        let foreign_quirks =
+            format!("<svg><foreignObject><span><p><table></table><svg><g></span>{decoy}</g></svg></foreignObject></svg>{real}");
+        assert_eq!(
+            ok_title(&foreign_quirks).unwrap(),
+            "Ocean",
+            "foreign quirks"
+        );
+        let foreign_standards = format!("<!DOCTYPE html>{foreign_quirks}");
+        assert!(
+            parse_browse_page(&foreign_standards).is_err(),
+            "foreign no-quirks"
+        );
+
+        // Form pointer: a form popped by another end tag (`</div>`
+        // truncating through it) still vetoes a second form, so the
+        // second form does not close the p — and the surviving p
+        // (SPECIAL) blocks the `</span>` pop-through, keeping the
+        // decoy inert inside the svg (real counts).
+        let page = format!(
+            "<div><form></div><span><p><form></form><svg><g></span>{decoy}</g></svg>{real}"
+        );
+        assert_eq!(ok_title(&page).unwrap(), "Ocean", "form pointer ordinary");
+        let page = format!(
+            "<svg><foreignObject><div><form></div><span><p><form></form><svg><g></span>{decoy}</g></svg></foreignObject></svg>{real}"
+        );
+        assert_eq!(ok_title(&page).unwrap(), "Ocean", "form pointer foreign");
+        // In-table form: inserted-and-popped at once, but the pointer
+        // is set, so the next form (after `</table>`) is still ignored
+        // and does not close the p.
+        let page = format!(
+            "<span><p><table><form></table><form></form><svg><g></span>{decoy}</g></svg>{real}"
+        );
+        assert_eq!(ok_title(&page).unwrap(), "Ocean", "in-table form pointer");
+        // `</form>` clears the pointer: the next form is allowed and
+        // closes the p (its own `</form>` then removes it), so nothing
+        // SPECIAL blocks the `</span>` pop-through and the decoy is taken.
+        let page =
+            format!("<form></form><span><p><form></form><svg><g></span>{decoy}</g></svg>{real}");
+        assert!(parse_browse_page(&page).is_err(), "form end clears pointer");
+
+        // In-select-in-table starts: <td> pops the select and inserts,
+        // so the svg root exists and the decoy inside it is inert.
+        let page = format!("<table><select><td><svg><g>{decoy}</td></table>{real}");
+        assert_eq!(
+            ok_title(&page).unwrap(),
+            "Ocean",
+            "select-in-table td start"
+        );
+        // In-select-in-table ends: `</table>` pops the select first.
+        let page = format!("<table><select></table><svg><g>{decoy}</g></svg>{real}");
+        assert_eq!(
+            ok_title(&page).unwrap(),
+            "Ocean",
+            "select-in-table table end"
+        );
+        // A select inside a cell is plain in-select: `</td>` is ignored
+        // there, the svg token is ignored, and the decoy is taken.
+        let page = format!(
+            "<table><tr><td><select></td><svg><g>{decoy}</g></svg></td></tr></table>{real}"
+        );
+        assert!(
+            parse_browse_page(&page).is_err(),
+            "cell select is in-select"
+        );
+        // Foreign-segment and template twins of the td-start pop.
+        let page = format!(
+            "<svg><foreignObject><table><select><td><svg><g>{decoy}</td></table></foreignObject></svg>{real}"
+        );
+        assert_eq!(ok_title(&page).unwrap(), "Ocean", "select-in-table foreign");
+        let page =
+            format!("<template><table><select><td><svg><g>{decoy}</td></table></template>{real}");
+        assert_eq!(
+            ok_title(&page).unwrap(),
+            "Ocean",
+            "select-in-table template"
         );
     }
 

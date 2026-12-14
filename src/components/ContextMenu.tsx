@@ -251,7 +251,7 @@ function insertText(field: Editable, text: string) {
   if (!fieldStillWritable()) return;
   let inserted = false;
   try { inserted = document.execCommand('insertText', false, execText); } catch { inserted = false; }
-  if (inserted) return;
+  if (inserted === true) return;
   if (!fieldStillEditable(field)) return;
   // Re-verify before the setRangeText / native-setter fallbacks: the
   // execCommand attempt above may have moved focus (or failed because
@@ -405,7 +405,7 @@ export function contextMenuItems(
       if (intentLost()) return;
       try { ok = typeof document.execCommand === 'function' && document.execCommand(command); }
       catch { ok = false; }
-      if (ok) return;
+      if (ok === true) return;
       try {
         if (typeof navigator.clipboard?.writeText !== 'function') throw new Error('Clipboard is unavailable');
         // Intent recheck before the fallback selection read (round-48):

@@ -5244,12 +5244,22 @@ pub(crate) async fn show_photo(
                         // the clobber = no previous runtime fields to
                         // restore; the caption restore below is guarded
                         // independently.)
-                        let still_installed = state
-                            .host
-                            .monitor(&state.host.route_apply(monitor_id, true))
-                            .is_some_and(|rt| {
+                        // Still-ours is generation + route identity, not
+                        // field equality alone: the route is re-derived
+                        // and must still resolve to the entry captured at
+                        // install time (`routed_now`, never re-routed
+                        // here), and that entry's `generation` (bumped on
+                        // every `active` install) must still be the
+                        // installed generation — a concurrent apply that
+                        // reinstalled even the same source/wallpaper
+                        // bumps it, and restoring over it would clobber
+                        // the newer runtime's fields.
+                        let still_installed = state.host.route_apply(monitor_id, true)
+                            == routed_now
+                            && state.host.monitor(&routed_now).is_some_and(|rt| {
                                 host_entry_installed.as_ref().is_some_and(|installed| {
-                                    rt.source == installed.source
+                                    rt.generation == installed.generation
+                                        && rt.source == installed.source
                                         && rt.wallpaper_id == installed.wallpaper_id
                                         // `uniforms` deliberately excluded:
                                         // `CompositorUniforms` has no
@@ -5630,7 +5640,8 @@ where
 {
     // Same creation-time seeding as `apply_source`'s PhotoApi arm.
     seed_persisted_pause_volume(state, monitor_id);
-    let prior_source = {
+    let (prior_source, prior_photo_id) = {
+        use rusqlite::OptionalExtension as _;
         let conn = state.db.lock();
         if !still_current(&conn)? {
             return Ok(false);
@@ -5639,51 +5650,137 @@ where
             .get(monitor_id)
             .cloned()
             .unwrap_or_default();
+        // Snapshot `current_photo_id` alongside the source, BEFORE the
+        // PhotoApi persist: the failed-show rollback below restores
+        // this snapshot (source + photo id together). The plain
+        // `set_monitor_source` rollback cleared the photo id for every
+        // non-PhotoApi prior source, stranding the assignment the
+        // fallback was protecting.
+        let prior_photo_id: Option<String> = conn
+            .query_row(
+                "SELECT current_photo_id FROM monitor_assignments WHERE monitor_id = ?1",
+                rusqlite::params![monitor_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+            .flatten();
         db::set_monitor_source(&conn, monitor_id, &WallpaperSource::PhotoApi)?;
-        prior_source
+        (prior_source, prior_photo_id)
     };
     if let Err(err) = show_photo(app, state, photo, monitor_id, false).await {
-        // Roll the persist back to the pre-fallback source, but only
-        // while the DB still holds OUR PhotoApi write: if a newer
-        // choice landed during the show, it stands (see above) and
-        // the error propagates for the caller to surface/retry.
-        let conn = state.db.lock();
-        let still_ours = db::monitor_sources(&conn)
-            .map(|sources| {
-                sources.get(monitor_id).cloned().unwrap_or_default() == WallpaperSource::PhotoApi
-            })
-            .unwrap_or(false);
-        if still_ours {
-            if let Err(rollback_err) = db::set_monitor_source(&conn, monitor_id, &prior_source) {
-                tracing::warn!(
-                    "could not roll back the photo fallback persist for {monitor_id} after a failed show ({rollback_err}); keeping PhotoApi"
-                );
+        // Roll the persist back to the pre-fallback source snapshot —
+        // source AND `current_photo_id` — but only while the DB still
+        // holds OUR PhotoApi write: if a newer choice landed during
+        // the show, it stands (see above) and the error propagates for
+        // the caller to surface/retry. The still-ours recheck, the
+        // backing-row check, the source write, and the photo-id
+        // restore all land in ONE lock hold / transaction (a plain
+        // `set_monitor_source` rollback cleared `current_photo_id`
+        // for a non-PhotoApi prior source; a separate restore could
+        // resurrect an assignment for a source already gone). A prior
+        // source whose backing row was deleted during the show falls
+        // back to PhotoApi (which needs no row), mirroring
+        // `persist_monitor_source_checked_with_photo`.
+        let rollback_result: Result<(), String> = (|| {
+            let mut conn = state.db.lock();
+            let tx = conn.transaction().map_err(|e| e.to_string())?;
+            let still_ours = db::monitor_sources(&tx)?
+                .get(monitor_id)
+                .cloned()
+                .unwrap_or_default()
+                == WallpaperSource::PhotoApi;
+            if !still_ours {
+                return Ok(());
             }
+            let preferred_exists = match &prior_source {
+                WallpaperSource::Playlist { playlist_id } => {
+                    db::get_playlist(&tx, playlist_id)?.is_some()
+                }
+                WallpaperSource::Workshop { wallpaper_id } => {
+                    db::get_wallpaper(&tx, wallpaper_id)?.is_some()
+                }
+                WallpaperSource::PhotoApi | WallpaperSource::None => true,
+            };
+            let chosen = if preferred_exists {
+                prior_source.clone()
+            } else {
+                WallpaperSource::PhotoApi
+            };
+            db::set_monitor_source(&tx, monitor_id, &chosen)?;
+            tx.execute(
+                "UPDATE monitor_assignments SET current_photo_id = ?1 WHERE monitor_id = ?2",
+                rusqlite::params![prior_photo_id, monitor_id],
+            )
+            .map_err(|e| e.to_string())?;
+            tx.commit().map_err(|e| e.to_string())
+        })();
+        if let Err(rollback_err) = rollback_result {
+            tracing::warn!(
+                "could not roll back the photo fallback persist for {monitor_id} after a failed show ({rollback_err}); keeping PhotoApi"
+            );
         }
         return Err(err);
     }
-    // Post-show recheck: a DB-only newer choice may have landed while
-    // `show_photo` awaited (decode/rotate). If the persisted source is
-    // no longer ours, the photo just shown must not stick over it —
-    // re-apply the newer persisted source to the display. The lock is
-    // dropped before applying (the apply path locks the DB itself).
-    let superseding_source = {
+    // Post-show recheck, looped until stable: a DB-only newer choice
+    // may have landed while `show_photo` awaited (decode/rotate). If
+    // the persisted source is no longer ours, the photo just shown
+    // must not stick over it — re-apply the newer persisted source to
+    // the display. Each iteration re-reads the persisted source
+    // under the DB lock immediately before calling `apply_source`
+    // (the lock is dropped for the apply itself, which locks the DB
+    // internally), and rechecks again after the apply: a choice that
+    // landed during the apply (after its persist) is picked up by
+    // the next iteration instead of being shown over, until one full
+    // apply completes with the persisted source unchanged — only
+    // then is the result stable. `Ok(true)` keeps the caller's
+    // semantics: the fallback (PhotoApi) is both persisted and shown
+    // at return (the initial recheck, or a re-show after the
+    // persisted source flipped back to PhotoApi); `Ok(false)` means
+    // a superseding source was applied and is still the persisted
+    // one. The iteration bound only guards a pathological flip-flop
+    // writer; on exhaustion the last applied/persisted pairing is
+    // reported as-is.
+    let read_persisted = |state: &AppState| -> Result<WallpaperSource, String> {
         let conn = state.db.lock();
-        let current = db::monitor_sources(&conn)?
+        Ok(db::monitor_sources(&conn)?
             .get(monitor_id)
             .cloned()
-            .unwrap_or_default();
-        (current != WallpaperSource::PhotoApi).then_some(current)
+            .unwrap_or_default())
     };
-    if let Some(newer) = superseding_source {
+    const MAX_SUPERSEDING_ROUNDS: usize = 16;
+    let mut applied_superseding = false;
+    for _round in 0..MAX_SUPERSEDING_ROUNDS {
+        // Recheck immediately before the apply persist: this read is
+        // the freshest persisted source at `apply_source` entry.
+        let candidate = read_persisted(state)?;
+        if candidate == WallpaperSource::PhotoApi {
+            if !applied_superseding {
+                return Ok(true);
+            }
+            // The persisted source flipped back to PhotoApi after we
+            // showed a superseding source: re-show the fallback so
+            // display and DB agree, then recheck for stability.
+            apply_source(app, state, photo, monitor_id, &candidate).await?;
+            applied_superseding = false;
+            continue;
+        }
         tracing::info!(
             "photo fallback for {monitor_id} was superseded during its show; \
              re-applying the newer persisted source"
         );
-        apply_source(app, state, photo, monitor_id, &newer).await?;
-        return Ok(false);
+        apply_source(app, state, photo, monitor_id, &candidate).await?;
+        applied_superseding = true;
+        // Stable only if the persisted source is still exactly the
+        // candidate just applied; otherwise loop and apply the
+        // newest persisted choice.
+        if read_persisted(state)? == candidate {
+            return Ok(false);
+        }
     }
-    Ok(true)
+    // Bound exhausted under a flip-flopping writer: report the
+    // current persisted pairing without applying again.
+    Ok(read_persisted(state)? == WallpaperSource::PhotoApi)
 }
 
 /// Snapshot-consistent drawn entry for `monitors_list`: `captured_routed` is

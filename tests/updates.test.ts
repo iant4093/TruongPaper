@@ -1209,4 +1209,96 @@ describe('services/updates', () => {
     await expect(listenerInner[0]).resolves.toMatchObject({ version: '1.1.0' });
     expect(checkMock).toHaveBeenCalledTimes(1);
   });
+
+  it('round-49 #95: appVersion NON-STRING resolution — number/null/object/boolean/undefined resolutions all reject "Invalid app version" (never render garbage as the version)', async () => {
+    for (const garbage of [42, null, {}, true, undefined] as const) {
+      getVersionMock.mockResolvedValue(garbage as never);
+      const m = await freshModule();
+      await expect(m.appVersion(), String(garbage)).rejects.toThrow('Invalid app version');
+    }
+    // Control: a string (even empty) is a resolution, not a rejection.
+    getVersionMock.mockResolvedValue('');
+    const m = await freshModule();
+    await expect(m.appVersion()).resolves.toBe('');
+  });
+
+  it('round-49 #95: install-time PRE-download gate — methods removed after check: install refuses BEFORE any download/shutdown, pending dropped + notified null, close exactly once (retry does not re-close)', async () => {
+    const m = await freshModule();
+    const update = fakeUpdate();
+    checkMock.mockResolvedValue(update);
+    const seen: Array<string | null> = [];
+    m.onUpdateChange((u) => seen.push(u?.version ?? null));
+    await expect(m.checkForUpdate()).resolves.toMatchObject({ version: '1.1.0' });
+    // The plugin methods vanish between check and install.
+    delete (update as unknown as Record<string, unknown>).install;
+    await expect(m.installUpdate(() => {})).rejects.toThrow('No update available');
+    expect(update.download).not.toHaveBeenCalled();
+    expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'runtime_shutdown_for_update')).toBe(false);
+    expect(m.availableUpdate()).toBeNull();
+    expect(seen).toEqual(['1.1.0', null]);
+    expect(update.close).toHaveBeenCalledTimes(1); // exactly once at the gate
+    // Retry: pending is gone, the gate does not re-close the same object.
+    await expect(m.installUpdate(() => {})).rejects.toThrow('No update available');
+    expect(update.close).toHaveBeenCalledTimes(1);
+    expect(update.download).not.toHaveBeenCalled();
+  });
+
+  it('round-49 #95: install-time POST-download gate — methods removed DURING download: install refuses BEFORE shutdown/install, pending dropped + notified null, close exactly once in total (install-finally deferred close must not double-close)', async () => {
+    const m = await freshModule();
+    const update = fakeUpdate();
+    checkMock.mockResolvedValue(update);
+    const seen: Array<string | null> = [];
+    m.onUpdateChange((u) => seen.push(u?.version ?? null));
+    await expect(m.checkForUpdate()).resolves.toMatchObject({ version: '1.1.0' });
+    // The method is stripped while the download runs (progress callback
+    // mutation): the post-download recheck must catch it.
+    const installSpy = update.install;
+    update.download.mockImplementation(async () => {
+      delete (update as unknown as Record<string, unknown>).install;
+    });
+    await expect(m.installUpdate(() => {})).rejects.toThrow('No update available');
+    expect(update.download).toHaveBeenCalledTimes(1);
+    expect(installSpy).not.toHaveBeenCalled();
+    expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'runtime_shutdown_for_update')).toBe(false);
+    expect(m.availableUpdate()).toBeNull();
+    expect(seen).toEqual(['1.1.0', null]);
+    // Post-download close exactly once overall: the install finally's
+    // deferred-close leg must not close it a second time.
+    expect(update.close).toHaveBeenCalledTimes(1);
+  });
+
+  it('round-49 #95: install-time gates with THROWING method getters (pre + post download) — guarded reads refuse the same way, close exactly once each leg', async () => {
+    // Pre-download: install getter turns hostile after check.
+    {
+      const m = await freshModule();
+      const update = fakeUpdate();
+      checkMock.mockResolvedValue(update);
+      await m.checkForUpdate();
+      Object.defineProperty(update, 'install', {
+        configurable: true,
+        get() { throw new Error('install getter exploded49'); },
+      });
+      await expect(m.installUpdate(() => {})).rejects.toThrow('No update available');
+      expect(update.download).not.toHaveBeenCalled();
+      expect(update.close).toHaveBeenCalledTimes(1);
+    }
+    // Post-download: download getter turns hostile during download
+    // (the download mock itself replaces the property mid-flight).
+    {
+      const m = await freshModule();
+      const update = fakeUpdate();
+      checkMock.mockResolvedValue(update);
+      await m.checkForUpdate();
+      update.download.mockImplementation(async () => {
+        Object.defineProperty(update, 'download', {
+          configurable: true,
+          get() { throw new Error('download getter exploded49'); },
+        });
+      });
+      await expect(m.installUpdate(() => {})).rejects.toThrow('No update available');
+      expect(update.install).not.toHaveBeenCalled();
+      expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'runtime_shutdown_for_update')).toBe(false);
+      expect(update.close).toHaveBeenCalledTimes(1);
+    }
+  });
 });

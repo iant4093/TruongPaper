@@ -321,7 +321,25 @@ impl ParticleSystemInstance {
         cursor: Vec3,
         transition_budget: &mut usize,
     ) -> ParticleSystemInstance {
+        self.make_child_with_parent(spec, file, anchor, burst, cursor, transition_budget, None)
+    }
+
+    /// [`Self::make_child`] with the parent particle recorded BEFORE
+    /// any prewarm spawns, so `inheritinitialvaluefromevent`
+    /// initializers copy from it from the first particle.
+    #[allow(clippy::too_many_arguments)]
+    fn make_child_with_parent(
+        &self,
+        spec: &ParticleChildSpec,
+        file: &Arc<ParticleFile>,
+        anchor: Vec3,
+        burst: bool,
+        cursor: Vec3,
+        transition_budget: &mut usize,
+        parent: Option<&SingleParticle>,
+    ) -> ParticleSystemInstance {
         let mut inst = ParticleSystemInstance::new_unwarmed(Arc::clone(file));
+        inst.event_parent = parent.map(|p| Box::new(p.clone()));
         // `new_unwarmed` already draws a distinct seed (shared with
         // root instances); refresh it here so the child's seed is
         // drawn at child-creation time, splitmix-seeded as before.
@@ -376,17 +394,23 @@ impl ParticleSystemInstance {
             // Nobody consumes the events; keep them from accumulating.
             self.spawn_events.clear();
             self.death_events.clear();
+            self.spawn_event_parents.clear();
+            self.death_event_parents.clear();
             return;
         }
         let spawns = std::mem::take(&mut self.spawn_events);
         let deaths = std::mem::take(&mut self.death_events);
+        let spawn_parents = std::mem::take(&mut self.spawn_event_parents);
+        let death_parents = std::mem::take(&mut self.death_event_parents);
         let mut groups = std::mem::take(&mut self.groups);
         // Scratch live-parent map shared across EventFollow groups
         // (cleared per group that needs it): building a fresh
         // `HashMap::with_capacity(particles.len())` per group per step
         // reallocated and rehashed the whole particle list for every
         // group, even groups with nothing to follow or spawn.
-        let mut live_parents_scratch: HashMap<u64, Vec3> = HashMap::new();
+        // Cloned parent particles (not just positions): follow
+        // anchors read `position`, inherit-from-event reads the rest.
+        let mut live_parents_scratch: HashMap<u64, SingleParticle> = HashMap::new();
         for g in &mut groups {
             let Some(file) = g.file.clone() else {
                 continue;
@@ -474,13 +498,20 @@ impl ParticleSystemInstance {
                             live_parents_scratch.reserve(missing);
                         }
                         for p in &self.particles {
-                            live_parents_scratch.entry(p.id).or_insert(p.position);
+                            live_parents_scratch
+                                .entry(p.id)
+                                .or_insert_with(|| p.clone());
                         }
                     }
                     let live_parents = &live_parents_scratch;
                     for ci in &mut g.instances {
                         match live_parents.get(&ci.parent_id) {
-                            Some(&parent_pos) => {
+                            Some(parent) => {
+                                // Refresh the event parent every step
+                                // (running-value inherit reads it, and
+                                // newborn particles inherit from it).
+                                ci.inst.event_parent = Some(Box::new(parent.clone()));
+                                let parent_pos = parent.position;
                                 let pos = if self.worldspace {
                                     parent_pos
                                 } else {
@@ -509,8 +540,15 @@ impl ParticleSystemInstance {
                             break;
                         };
                         let pos = sat_add(self.abs_position(p), spec.origin);
-                        let inst =
-                            self.make_child(&spec, &file, pos, false, cursor, transition_budget);
+                        let inst = self.make_child_with_parent(
+                            &spec,
+                            &file,
+                            pos,
+                            false,
+                            cursor,
+                            transition_budget,
+                            Some(p),
+                        );
                         g.instances.push(ChildInstance {
                             parent_id: p.id,
                             inst,
@@ -524,12 +562,12 @@ impl ParticleSystemInstance {
                     }
                 }
                 ParticleChildKind::EventSpawn | ParticleChildKind::EventDeath => {
-                    let events = if spec.kind == ParticleChildKind::EventSpawn {
-                        &spawns
+                    let (events, parents) = if spec.kind == ParticleChildKind::EventSpawn {
+                        (&spawns, &spawn_parents)
                     } else {
-                        &deaths
+                        (&deaths, &death_parents)
                     };
-                    for pos in events {
+                    for (pos, parent) in events.iter().zip(parents.iter()) {
                         if g.instances.len() >= cap {
                             break;
                         }
@@ -548,13 +586,14 @@ impl ParticleSystemInstance {
                         let Some(slot) = BudgetSlot::acquire(&self.budget) else {
                             break;
                         };
-                        let inst = self.make_child(
+                        let inst = self.make_child_with_parent(
                             &spec,
                             &file,
                             sat_add(*pos, spec.origin),
                             true,
                             cursor,
                             transition_budget,
+                            Some(parent),
                         );
                         g.instances.push(ChildInstance {
                             parent_id: 0,

@@ -630,6 +630,42 @@ describe('<WorkshopImport />', () => {
     expect(useAppStore.getState().inspectedWorkshop).toBeNull();
   });
 
+  it('round-49 #96: null-parse SUBMIT legs — garbage that parses to null ("hello world"): Discover treats it as a SEARCH (browse invoke, no inspect, no preview); Photography refuses inline (guidance shown, no photo_add_album, input retained)', async () => {
+    // Discover leg: parseImportLink('hello world') === null, so the
+    // submit must fall through to update({search}) — never preview().
+    invokeMock.mockImplementation(async (cmd: string) =>
+      cmd === 'steam_browse_workshop'
+        ? { items: [], page: 1, totalPages: 1, totalItems: 0, tagGroups: [] }
+        : null);
+    const discover = render(<WorkshopBrowser />);
+    const searchInput = await screen.findByRole('searchbox', { name: 'Search Steam Workshop' });
+    fireEvent.change(searchInput, { target: { value: 'hello world' } });
+    invokeMock.mockClear();
+    await act(async () => { fireEvent.submit(searchInput.closest('form')!); });
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'steam_inspect_url')).toHaveLength(0);
+    expect(invokeMock).toHaveBeenCalledWith('steam_browse_workshop', {
+      query: { search: 'hello world', sort: 'trending', page: 1, days: 7, tags: [] },
+    });
+    expect(useAppStore.getState().inspectedWorkshop).toBeNull();
+    discover.unmount();
+    // Photography leg: the same null parse refuses BEFORE addAlbum with
+    // the guidance message; the typed text stays for correction.
+    invokeMock.mockImplementation(async (cmd: string) =>
+      cmd === 'photo_list_albums' ? [] : cmd === 'photo_add_album'
+        ? { albumSlug: 'should-not-happen49', displayName: 'Nope', albumUrl: '', isEnabled: true, addedAt: 1 }
+        : null);
+    render(<PhotosApiView />);
+    const albumInput = screen.getByRole('textbox', { name: 'Ian Truong Photography album link or slug' });
+    fireEvent.change(albumInput, { target: { value: 'hello world' } });
+    invokeMock.mockClear();
+    await act(async () => { fireEvent.submit(albumInput.closest('form')!); });
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'photo_add_album')).toHaveLength(0);
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'steam_inspect_url')).toHaveLength(0);
+    expect(screen.getByText('Enter an iantruongphotography.com album URL or slug')).toBeTruthy();
+    expect((albumInput as HTMLInputElement).value).toBe('hello world');
+    expect(useAppStore.getState().savedAlbums).toEqual([]);
+  });
+
   it('round-42 #96: addAlbum REJECTION in Photography — backend error surfaces as the album message, savedAlbums unchanged, typed slug retained', async () => {
     invokeMock.mockImplementation(async (cmd: string) =>
       cmd === 'photo_list_albums' ? [] : cmd === 'photo_add_album'

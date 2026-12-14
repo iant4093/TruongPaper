@@ -592,8 +592,28 @@ const BackupSection: React.FC<{ disabled?: boolean }> = ({ disabled = false }) =
   // verbatim: a non-finite/non-number count (NaN/Infinity/string/object
   // from a malformed import result, or a registry entry seeded directly)
   // must read as 0, never "NaN playlists" (or a throwing toString).
-  const safeSummaryCount = (value: unknown): number =>
-    typeof value === 'number' && Number.isFinite(value) ? value : 0;
+  const safeSummaryCount = (value: unknown): number => {
+    try {
+      return typeof value === 'number' && Number.isFinite(value) ? Math.max(0, Math.floor(value)) : 0;
+    } catch { return 0; }
+  };
+  // Per-field string-list sanitizer: a throwing index/iterator read discards
+  // ONLY this list ([]), never the whole summary; null/non-string/empty
+  // (whitespace-only included) and duplicate entries are dropped.
+  const safeStringList = (value: unknown): string[] => {
+    try {
+      if (!Array.isArray(value)) return [];
+      const out: string[] = [];
+      const seen = new Set<string>();
+      for (const entry of value) {
+        if (typeof entry !== 'string' || rustTrim(entry) === '') continue;
+        if (seen.has(entry)) continue;
+        seen.add(entry);
+        out.push(entry);
+      }
+      return out;
+    } catch { return []; }
+  };
   // Validate before storing: a malformed import result (non-array
   // missingWorkshopIds/refreshFailures, hostile entries/getters) must
   // never enter the shared registry, where every later render would
@@ -610,14 +630,10 @@ const BackupSection: React.FC<{ disabled?: boolean }> = ({ disabled = false }) =
       const readField = (field: string): unknown => {
         try { return (next as unknown as Record<string, unknown>)[field]; } catch { return undefined; }
       };
-      const safeStringList = (value: unknown): string[] =>
-        Array.isArray(value)
-          ? value.flatMap((entry) => { try { return [typeof entry === 'string' ? entry : String(entry ?? '')]; } catch { return []; } })
-          : [];
       const sanitized = {
-        settings: snapshot ? snapshot.settings : readField('settings'),
-        hotkeysSkipped: snapshot ? snapshot.hotkeysSkipped : readField('hotkeysSkipped'),
-        autostartSkipped: snapshot ? snapshot.autostartSkipped : readField('autostartSkipped'),
+        settings: (snapshot ? snapshot.settings : readField('settings')) === true,
+        hotkeysSkipped: (snapshot ? snapshot.hotkeysSkipped : readField('hotkeysSkipped')) === true,
+        autostartSkipped: (snapshot ? snapshot.autostartSkipped : readField('autostartSkipped')) === true,
         // Count fields validated finite: a malformed count must never
         // enter the shared registry (every later render pluralizes it).
         playlists: safeSummaryCount(readField('playlists')),
@@ -707,35 +723,89 @@ const BackupSection: React.FC<{ disabled?: boolean }> = ({ disabled = false }) =
   // count as present — after a delete+restore the wallpaper is missing from
   // the library again even though its old completed download still sits in
   // downloadsById, and counting it would hide the Download-missing offer.
-  const presentWorkshopIds = new Set<string>();
-  // Guarded loop: a non-array list, null/foreign entries, or throwing
-  // getters degrade to "not present" per entry instead of throwing render.
-  for (const w of (Array.isArray(wallpapers) ? wallpapers : [])) {
+  // Canonical presence keys (db.rs `canonical_workshop_wallpaper_id`
+  // parity): Rust-trimmed spelling, the `workshop:`-prefixed/bare
+  // equivalents, and for numeric ids the leading-zero-stripped canonical
+  // form — so "123", "00123", "workshop:123" and " workshop:00123 " all
+  // name the same wallpaper.
+  const presenceKeysFor = (value: unknown): string[] => {
     try {
-      const workshopId: unknown = (w as { workshopId?: unknown } | null | undefined)?.workshopId;
-      if (typeof workshopId === 'string' && workshopId) presentWorkshopIds.add(workshopId);
-    } catch { /* skip this entry */ }
+      if (typeof value !== 'string') return [];
+      const trimmed = rustTrim(value);
+      if (!trimmed) return [];
+      const keys = new Set<string>([trimmed]);
+      const bare = trimmed.startsWith('workshop:') ? trimmed.slice('workshop:'.length) : trimmed;
+      if (bare) keys.add(bare);
+      if (!trimmed.startsWith('workshop:')) keys.add(`workshop:${trimmed}`);
+      if (bare && /^[0-9]+$/.test(bare)) keys.add(`workshop:${bare.replace(/^0+/, '') || '0'}`);
+      return [...keys];
+    } catch { return []; }
+  };
+  const canonicalPresenceKey = (value: unknown): string | null => {
     try {
-      const wallpaperId: unknown = (w as { wallpaperId?: unknown } | null | undefined)?.wallpaperId;
-      if (typeof wallpaperId === 'string' && wallpaperId) presentWorkshopIds.add(wallpaperId);
-    } catch { /* skip this entry */ }
-  }
-  const summaryMissingIds: unknown[] = (() => {
-    try { return Array.isArray(summary?.missingWorkshopIds) ? summary.missingWorkshopIds : []; }
-    catch { return []; }
+      if (typeof value !== 'string') return null;
+      const trimmed = rustTrim(value);
+      if (!trimmed) return null;
+      const bare = trimmed.startsWith('workshop:') ? trimmed.slice('workshop:'.length) : trimmed;
+      if (bare && /^[0-9]+$/.test(bare)) return `workshop:${bare.replace(/^0+/, '') || '0'}`;
+      return trimmed;
+    } catch { return null; }
+  };
+  // Guarded presence walk: a non-array list, null/foreign entries, or a
+  // throwing iterator/index degrades to "not present" (keeping any prefix
+  // already collected) instead of throwing render; each id field is read
+  // once per entry.
+  const presentIdsFromWallpapers = (list: unknown): Set<string> => {
+    const present = new Set<string>();
+    try {
+      if (!Array.isArray(list)) return present;
+      for (const w of list) {
+        try {
+          if (!w || typeof w !== 'object') continue;
+          const workshopId: unknown = (w as { workshopId?: unknown }).workshopId;
+          for (const k of presenceKeysFor(workshopId)) present.add(k);
+        } catch { /* skip this entry's workshopId */ }
+        try {
+          const wallpaperId: unknown = (w as { wallpaperId?: unknown } | null)?.wallpaperId;
+          for (const k of presenceKeysFor(wallpaperId)) present.add(k);
+        } catch { /* skip this entry's wallpaperId */ }
+      }
+    } catch { /* throwing iteration: keep the collected prefix */ }
+    return present;
+  };
+  const presentWorkshopIds = presentIdsFromWallpapers(wallpapers);
+  // Single-read snapshot: the summary's list field is read ONCE into a
+  // local, then snapshotted to a cleaned plain list — a second read (the
+  // Array.isArray probe + the return) could throw or change underfoot.
+  const summaryMissingIds: string[] = (() => {
+    try {
+      const raw: unknown = summary?.missingWorkshopIds;
+      return safeStringList(raw);
+    } catch { return []; }
   })();
-  const missingWorkshopIds = summaryMissingIds.filter((id) => {
-    try { return !presentWorkshopIds.has(id as string) && !presentWorkshopIds.has(`workshop:${id as string}`); }
-    catch { return false; }
-  }) as string[];
-  // Refresh-failure names for the summary render below: array-guarded
-  // (a non-array shape reads as none) with per-entry safe stringification.
+  const missingWorkshopIds: string[] = (() => {
+    const out: string[] = [];
+    const seenCanonical = new Set<string>();
+    for (const id of summaryMissingIds) {
+      try {
+        if (typeof id !== 'string' || !id) continue;
+        if (presenceKeysFor(id).some((k) => presentWorkshopIds.has(k))) continue;
+        const canon = canonicalPresenceKey(id);
+        if (canon) {
+          if (seenCanonical.has(canon)) continue;
+          seenCanonical.add(canon);
+        }
+        out.push(id);
+      } catch { /* skip this entry */ }
+    }
+    return out;
+  })();
+  // Refresh-failure names for the summary render below: single-read
+  // snapshot through the same per-field sanitizer as the stored summary.
   const summaryRefreshFailures: string[] = (() => {
     try {
       const raw: unknown = summary?.refreshFailures;
-      return Array.isArray(raw)
-        ? raw.flatMap((entry) => { try { return [typeof entry === 'string' ? entry : String(entry ?? '')]; } catch { return []; } })
-        : [];
+      return safeStringList(raw);
     } catch { return []; }
   })();
 
@@ -767,18 +837,25 @@ const BackupSection: React.FC<{ disabled?: boolean }> = ({ disabled = false }) =
     // activation in that window must not start a duplicate export.
     const liveBusyExport = getSettingsBusyState();
     if (downloadingMissing || disabled || playlistsBusyAny || isAnyPlaylistsBusy() || liveBusyExport.downloadingMissing || liveBusyExport.backupAction !== null || liveBusyExport.installing || liveBusyExport.savingCount > 0) return;
-    setBusyAction('export');
-    // Hold the shared playlists-busy registry for the whole export (dialog +
-    // write), like a restore: a playlist save/import/delete started mid-export
-    // would make the captured file inconsistent with the library it claims.
-    setPlaylistsBusy({ importingPlaylists: true });
     try {
-      const path = await saveDialog({ defaultPath: 'truongpaper-backup.json', filters: BACKUP_FILTER, title: 'Save backup' });
-      if (!path) return;
+      // Claims INSIDE the try, releases per-leg guarded in finally: a
+      // throwing claim leg must not strand the other leg (previously a
+      // throw from the playlists claim left backupAction stuck forever,
+      // and a throw from the first release leg skipped the second).
+      setBusyAction('export');
+      // Hold the shared playlists-busy registry for the whole export (dialog +
+      // write), like a restore: a playlist save/import/delete started mid-export
+      // would make the captured file inconsistent with the library it claims.
+      setPlaylistsBusy({ importingPlaylists: true });
+      const path: unknown = await saveDialog({ defaultPath: 'truongpaper-backup.json', filters: BACKUP_FILTER, title: 'Save backup' });
+      if (typeof path !== 'string' || rustTrim(path) === '') return;
       await exportBackup(path);
       toast.success('Backup saved');
     } catch (err) { toast.error(err, 'Could not save the backup'); }
-    finally { setPlaylistsBusy({ importingPlaylists: false }); setBusyAction(null); }
+    finally {
+      try { setPlaylistsBusy({ importingPlaylists: false }); } catch { /* guarded release leg */ }
+      try { setBusyAction(null); } catch { /* guarded release leg */ }
+    }
   };
   const doImport = async () => {
     // A backup restore replaces playlists wholesale: refuse while a
@@ -790,12 +867,14 @@ const BackupSection: React.FC<{ disabled?: boolean }> = ({ disabled = false }) =
     // still lag the first claim must not start a duplicate restore.
     const liveBusyImport = getSettingsBusyState();
     if (downloadingMissing || disabled || playlistsBusyAny || isAnyPlaylistsBusy() || liveBusyImport.downloadingMissing || liveBusyImport.backupAction !== null || liveBusyImport.installing || liveBusyImport.savingCount > 0) return;
-    setBusyAction('import');
-    setPlaylistsBusy({ importingPlaylists: true });
     try {
-      const picked = await openDialog({ multiple: false, directory: false, filters: BACKUP_FILTER, title: 'Restore from backup' });
-      const path = Array.isArray(picked) ? picked[0] : picked;
-      if (!path) return;
+      // Claims inside the try + per-leg guarded releases in finally (see
+      // doExport): a throwing claim/release leg never strands the other.
+      setBusyAction('import');
+      setPlaylistsBusy({ importingPlaylists: true });
+      const picked: unknown = await openDialog({ multiple: false, directory: false, filters: BACKUP_FILTER, title: 'Restore from backup' });
+      const path: unknown = (() => { try { return Array.isArray(picked) ? picked[0] : picked; } catch { return undefined; } })();
+      if (typeof path !== 'string' || rustTrim(path) === '') return;
       if (!await confirmAction('Restore from this backup?', 'Restore', 'Your current settings and playlists are replaced by the ones in the file.')) return;
       const restored = await importBackup(path);
       // Single guarded snapshot of the restored fields BEFORE setSummary
@@ -813,15 +892,13 @@ const BackupSection: React.FC<{ disabled?: boolean }> = ({ disabled = false }) =
       };
       setSummary(restored, restoredSnapshot);
       const skipped: string[] = [];
-      if (!restoredSnapshot.settings) skipped.push('settings were not restored');
-      if (restoredSnapshot.hotkeysSkipped) skipped.push('keyboard shortcuts were skipped');
-      if (restoredSnapshot.autostartSkipped) skipped.push('launch at login was skipped');
+      if (restoredSnapshot.settings !== true) skipped.push('settings were not restored');
+      if (restoredSnapshot.hotkeysSkipped === true) skipped.push('keyboard shortcuts were skipped');
+      if (restoredSnapshot.autostartSkipped === true) skipped.push('launch at login was skipped');
       const restoredRefreshFailures: string[] = (() => {
         try {
           const raw: unknown = restored?.refreshFailures;
-          return Array.isArray(raw)
-            ? raw.flatMap((entry) => { try { return [typeof entry === 'string' ? entry : String(entry ?? '')]; } catch { return []; } })
-            : [];
+          return safeStringList(raw);
         } catch { return []; }
       })();
       if (restoredRefreshFailures.length > 0) {
@@ -830,7 +907,10 @@ const BackupSection: React.FC<{ disabled?: boolean }> = ({ disabled = false }) =
       if (skipped.length > 0) toast.error(new Error(`Backup restored, but ${skipped.join(' and ')}.`), 'Partial restore');
       else toast.success('Backup restored');
     } catch (err) { toast.error(err, 'Could not restore the backup'); }
-    finally { setPlaylistsBusy({ importingPlaylists: false }); setBusyAction(null); }
+    finally {
+      try { setPlaylistsBusy({ importingPlaylists: false }); } catch { /* guarded release leg */ }
+      try { setBusyAction(null); } catch { /* guarded release leg */ }
+    }
   };
   const downloadMissing = async () => {
     // Synchronous re-entry recheck against the live registry (like
@@ -845,7 +925,21 @@ const BackupSection: React.FC<{ disabled?: boolean }> = ({ disabled = false }) =
     toast.info(`Downloading ${plural(ids.length, 'wallpaper')}. Progress shows in Library.`);
     let done = 0;
     let failure: unknown = null;
+    // Separate boolean sentinel: a falsy rejection (null/undefined/''/0)
+    // still counts as a batch failure for the error toast below.
+    let hasFailure = false;
     const downloaded = new Set<string>();
+    const alreadyPresent = new Set<string>();
+    // Fresh-library presence recheck, per id at worker pull time: an id
+    // that became present after the render snapshot (downloaded/restored
+    // elsewhere mid-batch) must not be pulled again.
+    const isPresentNow = (id: string): boolean => {
+      try {
+        const freshList: unknown = useAppStore.getState().wallpapers;
+        const present = presentIdsFromWallpapers(freshList);
+        return presenceKeysFor(id).some((k) => present.has(k));
+      } catch { return false; }
+    };
     try {
       // Concurrency cap: a restored backup can list up to ~10k missing
       // wallpapers, and starting them all at once (an unbounded
@@ -860,6 +954,7 @@ const BackupSection: React.FC<{ disabled?: boolean }> = ({ disabled = false }) =
         while (cursor < ids.length) {
           const id = ids[cursor];
           cursor += 1;
+          if (isPresentNow(id)) { alreadyPresent.add(id); continue; }
           try {
             // Clear any stale Cancelling mark on download start (a cancel
             // that settled while no Library/Workshop surface was mounted).
@@ -876,25 +971,26 @@ const BackupSection: React.FC<{ disabled?: boolean }> = ({ disabled = false }) =
             // failure), never escape the worker and strand the batch.
             let cancelled = false;
             try { cancelled = isCancelMessage(err); } catch { cancelled = false; }
-            if (!cancelled) failure = err;
+            if (!cancelled) { failure = err; hasFailure = true; }
           }
         }
       });
       await Promise.all(workers);
     } finally {
       setDownloadingMissing(false);
-      if (downloaded.size > 0) {
+      if (downloaded.size > 0 || alreadyPresent.size > 0) {
         updateBackupSummary((prev) => {
           if (!prev) return prev;
           try {
-            const prevIds = Array.isArray(prev.missingWorkshopIds) ? prev.missingWorkshopIds : [];
-            return { ...prev, missingWorkshopIds: prevIds.filter((id) => !downloaded.has(id)) };
+            const prevIds: unknown = prev.missingWorkshopIds;
+            const settledIds = safeStringList(prevIds);
+            return { ...prev, missingWorkshopIds: settledIds.filter((id) => !downloaded.has(id) && !alreadyPresent.has(id)) };
           } catch { return prev; }
         });
       }
     }
     if (done) toast.success(`Downloaded ${plural(done, 'wallpaper')}`);
-    if (failure) toast.error(failure, 'Some wallpapers could not be downloaded');
+    if (hasFailure) toast.error(failure, 'Some wallpapers could not be downloaded');
   };
 
   return (

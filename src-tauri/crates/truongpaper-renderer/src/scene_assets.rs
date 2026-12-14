@@ -240,6 +240,21 @@ fn get_number(v: &Value, key: &str) -> Option<f64> {
     }
 }
 
+/// One list entry unwrapped for its spec parser: sole-`value`
+/// wrappers via [`unwrap_value`], then a multi-key
+/// `{"value": {…spec…}, "extra": …}` entry through the failure-path
+/// unwrap (the entry position requires a spec object, and none of
+/// the FBO/bind/pass spec shapes carry a top-level `value` member,
+/// so the wrapper's `value` member is the authored spec).
+fn entry_unwrapped(v: &Value) -> &Value {
+    let u = unwrap_value(v);
+    if matches!(u, Value::Object(_)) {
+        failure_value_member_unwrap(u)
+    } else {
+        u
+    }
+}
+
 /// Sole-array flattening for list fields, at both levels (mirroring
 /// the schema parser's `tolerant_list`): a field-level sole nested
 /// array (`"passes": [[…]]`) flattens to its inner list repeatedly,
@@ -264,14 +279,24 @@ fn flatten_sole_array_items<'a>(mut items: Vec<&'a Value>) -> Vec<&'a Value> {
         }
     }
     // Entry level: a sole-element array entry unwraps (through any
-    // `{value}` layers) to the entry inside it, repeatedly.
+    // `{value}` layers) to the entry inside it, repeatedly; an entry
+    // held as a multi-key `{"value": {…spec…}, "extra": …}` wrapper
+    // failure-unwraps to the spec inside it (FBO/bind/pass entries).
     items
         .into_iter()
         .map(|entry| {
             let mut cur = entry;
             loop {
-                match unwrap_value(cur) {
+                let u = unwrap_value(cur);
+                match u {
                     Value::Array(inner) if inner.len() == 1 => cur = &inner[0],
+                    Value::Object(_) => {
+                        let failed = failure_value_member_unwrap(u);
+                        if std::ptr::eq(failed, u) {
+                            break cur;
+                        }
+                        cur = failed;
+                    }
                     _ => break cur,
                 }
             }
@@ -306,10 +331,11 @@ fn get_array<'a>(v: &'a Value, key: &str) -> Vec<&'a Value> {
 
 /// Asset-root unwrap for the `Model`/`Effect`/`Material` `from_json`
 /// entry points: a document held behind sole-`value` wrappers
-/// (`{"value": {…}}`) or a sole-element array (`[{…}]`, repeatedly)
-/// reads as the object inside it, like the field-level unwraps. A
-/// genuine multi-entry array (or any scalar) is left alone so the
-/// `expect_object` error below still reports it.
+/// (`{"value": {…}}`), a multi-key wrapper whose `value` member is
+/// the root object/array, or a sole-element array (`[{…}]`,
+/// repeatedly) reads as the object inside it, like the field-level
+/// unwraps. A genuine multi-entry array (or any scalar) is left
+/// alone so the `expect_object` error below still reports it.
 fn unwrap_asset_root<'a>(mut v: &'a Value) -> &'a Value {
     loop {
         v = unwrap_value(v);
@@ -320,6 +346,21 @@ fn unwrap_asset_root<'a>(mut v: &'a Value) -> &'a Value {
                     v = inner;
                     continue;
                 }
+            }
+            return v;
+        }
+        // Multi-key root wrapper (`{"value": {…root…}, "extra": …}`,
+        // possibly behind the sole-array-of-one above): the root
+        // position requires an object/array payload, so failure-unwrap
+        // when the `value` member actually is one. A scalar `value`
+        // member leaves the object itself for `expect_object` and the
+        // missing-field errors downstream, as before.
+        if matches!(v, Value::Object(_)) {
+            let failed = failure_value_member_unwrap(v);
+            if !std::ptr::eq(failed, v) && (failed.is_object() || matches!(failed, Value::Array(_)))
+            {
+                v = failed;
+                continue;
             }
         }
         return v;
@@ -664,7 +705,10 @@ impl EffectCondition {
 }
 
 fn condition_number(v: &Value) -> Option<f64> {
-    match unwrap_value(v) {
+    // Scalar-position failure-unwrap: a multi-key
+    // `{"value": 4, "extra": …}` condition value converts through its
+    // `value` member instead of dropping the condition to absent.
+    match scalar_unwrapped(v) {
         Value::Number(n) | Value::BigNumber(n, _) if n.is_finite() => Some(*n),
         Value::Bool(b) => Some(f64::from(*b)),
         Value::String(s) => s.trim().parse::<f64>().ok().filter(|n| n.is_finite()),
@@ -1091,11 +1135,11 @@ impl EffectFile {
         )?;
         let fbos = get_array(v, "fbos")
             .iter()
-            .map(|e| EffectFboSpec::from_json(unwrap_value(e)))
+            .map(|e| EffectFboSpec::from_json(entry_unwrapped(e)))
             .collect::<Result<_, _>>()?;
         let passes = get_array(v, "passes")
             .iter()
-            .map(|e| EffectPassSpec::from_json(unwrap_value(e)))
+            .map(|e| EffectPassSpec::from_json(entry_unwrapped(e)))
             .collect::<Result<_, _>>()?;
         Ok(Self {
             name: get_string_or(v, "name", ""),
@@ -1153,7 +1197,7 @@ impl EffectPassSpec {
         )?;
         let bind = get_array(v, "bind")
             .iter()
-            .map(|e| EffectBindSlot::from_json(unwrap_value(e)))
+            .map(|e| EffectBindSlot::from_json(entry_unwrapped(e)))
             .collect::<Result<_, _>>()?;
         Ok(Self {
             material: get_str(v, "material"),
@@ -1238,7 +1282,7 @@ impl MaterialFile {
         check_len("material passes", pass_values.len(), MAX_MATERIAL_PASSES)?;
         let passes = pass_values
             .iter()
-            .map(|e| MaterialPassSpec::from_json(unwrap_value(e)))
+            .map(|e| MaterialPassSpec::from_json(entry_unwrapped(e)))
             .collect::<Result<_, _>>()?;
         Ok(Self { passes })
     }

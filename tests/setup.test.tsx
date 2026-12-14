@@ -2,7 +2,7 @@
 // tests/setup.test.tsx — pins the actual vitest jsdom globals for storage
 // (see tests/setup.ts: the old re-exposure shim was dead code because
 // vitest already populates both from the jsdom window).
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { clearMocks } from '@tauri-apps/api/mocks';
 import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWindow } from '@tauri-apps/api/window';
@@ -795,6 +795,86 @@ describe('round-42 #98 browser-preview installer reset', () => {
     await installBrowserPreviewMocksIfNeeded();
     expect(deadCalls).toBe(deadCallsAfterProbe);
     expect((await invoke<{ fpsCap: unknown }>('settings_get')).fpsCap).toBe(60);
+  });
+
+  it('round-49 #98: RESOLVED-UNDEFINED invoke probe — a thenable resolving undefined/empty/non-string is a DEAD invoke exactly like a rejection (reinstall before the install promise resolves, dead fn never re-probed)', async () => {
+    const internalsOf = () => (window as unknown as {
+      __TAURI_INTERNALS__: Record<string, unknown>;
+    }).__TAURI_INTERNALS__;
+    for (const deadValue of [undefined, '', 42, null] as const) {
+      installBrowserPreviewMocksIfNeeded();
+      await invoke('settings_update', { settings: { fpsCap: 120 } });
+      expect((await invoke<{ fpsCap: unknown }>('settings_get')).fpsCap, String(deadValue)).toBe(120);
+      let deadCalls = 0;
+      const deadInvoke = async (): Promise<unknown> => {
+        deadCalls += 1;
+        return deadValue;
+      };
+      internalsOf().invoke = deadInvoke;
+      // The version command resolves a non-empty string on every
+      // live provider: undefined/empty/non-string resolutions can
+      // only come from a dead invoke, so the probe must fail and
+      // reinstall BEFORE the returned promise resolves.
+      await expect(installBrowserPreviewMocksIfNeeded(), String(deadValue)).resolves.toBeUndefined();
+      expect((await invoke<{ fpsCap: unknown }>('settings_get')).fpsCap, String(deadValue)).toBe(60);
+      const deadCallsAfterProbe = deadCalls;
+      expect(deadCallsAfterProbe, String(deadValue)).toBeGreaterThanOrEqual(1);
+      await installBrowserPreviewMocksIfNeeded();
+      expect(deadCalls, String(deadValue)).toBe(deadCallsAfterProbe);
+    }
+  });
+
+  it('round-49 #98: TIMEOUT invoke probe — a never-settling probe invoke is declared dead at the probe timeout and reinstalls (install promise resolves, dead fn never re-probed)', async () => {
+    const internalsOf = () => (window as unknown as {
+      __TAURI_INTERNALS__: Record<string, unknown>;
+    }).__TAURI_INTERNALS__;
+    installBrowserPreviewMocksIfNeeded();
+    await invoke('settings_update', { settings: { fpsCap: 120 } });
+    expect((await invoke<{ fpsCap: unknown }>('settings_get')).fpsCap).toBe(120);
+    let deadCalls = 0;
+    const neverSettlingInvoke = (): Promise<never> => {
+      deadCalls += 1;
+      return new Promise<never>(() => {});
+    };
+    internalsOf().invoke = neverSettlingInvoke;
+    vi.useFakeTimers();
+    try {
+      const installing = installBrowserPreviewMocksIfNeeded();
+      let settled = false;
+      void installing.then(() => { settled = true; });
+      // 1ms short of the 500ms probe timeout: still pending (the
+      // provisional keep-alive must not reinstall early).
+      await vi.advanceTimersByTimeAsync(499);
+      expect(settled).toBe(false);
+      // Past the timeout the probe fails: dead-marked + reinstall,
+      // and the install promise RESOLVES (never hangs on the dead fn).
+      await vi.advanceTimersByTimeAsync(1);
+      await expect(installing).resolves.toBeUndefined();
+      expect(settled).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+    expect((await invoke<{ fpsCap: unknown }>('settings_get')).fpsCap).toBe(60);
+    expect(deadCalls).toBe(1);
+    await installBrowserPreviewMocksIfNeeded();
+    expect(deadCalls).toBe(1); // never re-probed after the timeout death
+    expect((await invoke<{ fpsCap: unknown }>('settings_get')).fpsCap).toBe(60);
+  });
+
+  it('round-49 #98: resetBrowserPreviewMocks AWAITABLE — returns the installer promise (awaiting it lands the fresh singleton + probe verdict, seed restored)', async () => {
+    installBrowserPreviewMocksIfNeeded();
+    await invoke('settings_update', { settings: { fpsCap: 120 } });
+    expect((await invoke<{ fpsCap: unknown }>('settings_get')).fpsCap).toBe(120);
+    const resetting = resetBrowserPreviewMocks();
+    expect(resetting).toBeInstanceOf(Promise);
+    await expect(resetting).resolves.toBeUndefined();
+    // After the awaited reset the fresh singleton is fully live:
+    // seed state, main label, usable invoke + callback fields.
+    expect((await invoke<{ fpsCap: unknown }>('settings_get')).fpsCap).toBe(60);
+    expect(getCurrentWindow().label).toBe('main');
+    const internals = (window as unknown as { __TAURI_INTERNALS__: Record<string, unknown> }).__TAURI_INTERNALS__;
+    expect(typeof internals.invoke).toBe('function');
+    expect(typeof internals.runCallback).toBe('function');
   });
 
   it('round-48 #98 LAST LEG: NON-CONFIGURABLE window internals fields — wholesale replace refuses, per-field repair lands a usable install on the EXISTING holders (no throw escapes)', async () => {

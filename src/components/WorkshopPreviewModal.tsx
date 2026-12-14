@@ -39,6 +39,30 @@ const safeRecordOf = (value: unknown): Record<string, unknown> => {
   catch { return {}; }
 };
 
+/** Selector-safe guest-availability snapshot (mirrors the guestStatus
+ *  selector guard): a throwing getState, a null/non-object map, or a
+ *  throwing entry read reads as no status / empty record — never a throw
+ *  through an effect, cleanup, or setState updater (including the `in`
+ *  operator, which throws on a primitive map). */
+const guestAvailabilityOf = (state: unknown): Record<string, GuestAvailability> =>
+  safeRecordOf(safeReadField(() => (state as { guestAvailability?: unknown } | null | undefined)?.guestAvailability, undefined)) as Record<string, GuestAvailability>;
+const guestStatusFromState = (state: unknown, workshopId: string): GuestAvailability | undefined =>
+  safeReadField(() => guestAvailabilityOf(state)[workshopId] as GuestAvailability | undefined, undefined);
+const currentGuestStatus = (workshopId: string): GuestAvailability | undefined =>
+  safeReadField(() => guestStatusFromState(useAppStore.getState(), workshopId), undefined);
+/** Guarded live download-state read: a throwing getState, a null/non-object
+ *  downloadsById map, a non-object entry, or a throwing state getter reads
+ *  as undefined (not downloading) instead of throwing an effect/cleanup. */
+const currentDownloadState = (workshopId: string): string | undefined => {
+  try {
+    const map = safeRecordOf(safeReadField(() => useAppStore.getState().downloadsById, undefined));
+    const entry: unknown = safeReadField(() => map[workshopId], undefined);
+    if (!entry || typeof entry !== 'object') return undefined;
+    const stateRaw: unknown = safeReadField(() => (entry as { state?: unknown }).state, undefined);
+    return typeof stateRaw === 'string' ? stateRaw : undefined;
+  } catch { return undefined; }
+};
+
 /** Guarded error text: the store's errorMessage reads `.message` /
  *  String(err) unguarded, so a hostile error value (throwing getter or
  *  toString) must be contained here before it can escape a catch. */
@@ -560,7 +584,7 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
     if (prevPid && prevPid !== pid) {
       const prevInFlight = startingSnapshot.has(prevPid)
         || isDownloadRetrying(prevPid)
-        || useAppStore.getState().downloadsById[prevPid]?.state === 'downloading';
+        || currentDownloadState(prevPid) === 'downloading';
       if (!prevInFlight) {
         setDownloadErrorEntry(prevPid, null);
         setCancellingEntry(prevPid, false);
@@ -572,7 +596,7 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
     downloadFocusOriginRef.current = null;
     downloadFinishedAwaitingInstallRef.current = null;
     const pid = previewIdRef.current;
-    if (pid && !startingSnapshot.has(pid) && !isDownloadRetrying(pid) && useAppStore.getState().downloadsById[pid]?.state !== 'downloading') {
+    if (pid && !startingSnapshot.has(pid) && !isDownloadRetrying(pid) && currentDownloadState(pid) !== 'downloading') {
       setDownloadErrorEntry(pid, null);
       setCancellingEntry(pid, false);
     }
@@ -585,8 +609,8 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
     // recaptures it there; a store entry already holding the result wins.
     if (pid && !probeInFlightCounts.has(pid)) {
       const stale = staleGuestSnapshot.get(pid);
-      if (stale !== undefined && useAppStore.getState().guestAvailability[pid] === undefined) {
-        useAppStore.setState((state) => ({ guestAvailability: { ...state.guestAvailability, [pid]: stale } }));
+      if (stale !== undefined && currentGuestStatus(pid) === undefined) {
+        useAppStore.setState((state) => ({ guestAvailability: { ...guestAvailabilityOf(state), [pid]: stale } }));
       }
       setStaleGuestEntry(pid, null);
     }
@@ -608,7 +632,7 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
     const workshopId = preview.workshopId;
     const probeToken = nextAttemptToken(workshopId, 'probe');
     latestProbeByWorkshop.set(workshopId, { token: probeToken, settled: false });
-    const captured = useAppStore.getState().guestAvailability[workshopId];
+    const captured = currentGuestStatus(workshopId);
     // The stale status this probe retains on screen while it runs (also the
     // restore point if this probe fails after a superseded probe updated
     // the displayed stale in the meantime).
@@ -622,9 +646,15 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
     // A cached "unavailable" is never rechecked by the store loader, so drop the cached
     // entry first: reopening this preview rechecks GGNetwork availability fresh.
     useAppStore.setState((state) => {
-      if (!(workshopId in state.guestAvailability)) return state;
-      const { [workshopId]: _cached, ...rest } = state.guestAvailability;
-      return { guestAvailability: rest };
+      // Selector-safe snapshot + hasOwn (never `in` on a possibly
+      // null/primitive map, which throws): only an OWN cached entry is
+      // dropped for the re-probe.
+      const availability = guestAvailabilityOf(state);
+      let hasCached = false;
+      try { hasCached = Object.hasOwn(availability, workshopId); } catch { hasCached = false; }
+      if (!hasCached) return state;
+      const { [workshopId]: _cached, ...rest } = availability;
+      return { guestAvailability: rest as Record<string, GuestAvailability> };
     });
     // Probe through a token-guarded write instead of the store loader: the
     // store merges whatever its invoke resolves, whenever it resolves, so
@@ -638,7 +668,7 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
         const result = await invoke<Record<string, GuestAvailability>>('steam_guest_availability', { workshopIds: [workshopId] });
         if (isCurrentAttempt(workshopId, 'probe', probeToken)
           && useAppStore.getState().inspectedWorkshop?.workshopId === workshopId) {
-          useAppStore.setState((state) => { const status = result[workshopId]; return { guestAvailability: { ...state.guestAvailability, ...(status ? { [workshopId]: status } : {}) } }; });
+          useAppStore.setState((state) => { const status = result[workshopId]; return { guestAvailability: { ...guestAvailabilityOf(state), ...(status ? { [workshopId]: status } : {}) } }; });
           const latest = latestProbeByWorkshop.get(workshopId);
           if (latest?.token === probeToken) latest.settled = true;
         } else if (latestProbeByWorkshop.get(workshopId)?.token === probeToken) {
@@ -648,7 +678,7 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
           // to show it — otherwise the badge disappears on reopen. The
           // latest-token check is the guard against overwriting a newer
           // probe's answer.
-          useAppStore.setState((state) => { const status = result[workshopId]; return { guestAvailability: { ...state.guestAvailability, ...(status ? { [workshopId]: status } : {}) } }; });
+          useAppStore.setState((state) => { const status = result[workshopId]; return { guestAvailability: { ...guestAvailabilityOf(state), ...(status ? { [workshopId]: status } : {}) } }; });
           const latest = latestProbeByWorkshop.get(workshopId);
           if (latest?.token === probeToken) latest.settled = true;
         } else if (useAppStore.getState().inspectedWorkshop?.workshopId === workshopId) {
@@ -679,8 +709,8 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
           // a module-snapshot restore: closing right after this failure
           // clears the preview ref before the exit-complete unmount, and
           // the store-backed surfaces (Browser tiles) never saw the badge.
-          if (retainedStale && useAppStore.getState().guestAvailability[workshopId] === undefined) {
-            useAppStore.setState((state) => ({ guestAvailability: { ...state.guestAvailability, [workshopId]: retainedStale.status } }));
+          if (retainedStale && currentGuestStatus(workshopId) === undefined) {
+            useAppStore.setState((state) => ({ guestAvailability: { ...guestAvailabilityOf(state), [workshopId]: retainedStale.status } }));
           }
           const latest = latestProbeByWorkshop.get(workshopId);
           if (latest?.token === probeToken) latest.settled = true;
@@ -689,8 +719,8 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
           // retained stale status (and publish it where the store has no
           // entry) instead of dropping the badge until the next probe.
           setStaleGuestEntry(workshopId, retainedStale?.status ?? null);
-          if (retainedStale && useAppStore.getState().guestAvailability[workshopId] === undefined) {
-            useAppStore.setState((state) => ({ guestAvailability: { ...state.guestAvailability, [workshopId]: retainedStale.status } }));
+          if (retainedStale && currentGuestStatus(workshopId) === undefined) {
+            useAppStore.setState((state) => ({ guestAvailability: { ...guestAvailabilityOf(state), [workshopId]: retainedStale.status } }));
           }
           const latest = latestProbeByWorkshop.get(workshopId);
           if (latest?.token === probeToken) latest.settled = true;
@@ -861,22 +891,31 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
     // Also mark the shared retrying registry, so the Library/Workshop
     // download cards show this start in flight and cannot fire a duplicate.
     markDownloadRetrying(startedFor);
-    setDownloadErrorEntry(startedFor, null);
-    // Clear the stale store progress error too: a previous attempt's
-    // progress.error would otherwise outrank this attempt's fresh
-    // downloadError when the new attempt fails before any progress event.
-    useAppStore.setState((state) => {
-      const cur = state.downloadsById[startedFor];
-      if (!cur || cur.error === undefined) return state;
-      return { downloadsById: { ...state.downloadsById, [startedFor]: { ...cur, error: undefined } } };
-    });
-    setCancellingEntry(startedFor, false);
     let succeeded = false;
-    // Mark this call as modal-owned so the tracking wrapper does not
-    // record it as an EXTERNAL attempt source (see
-    // externalStartSourceByWorkshop above).
-    modalOwnedStartId = startedFor;
-    try { await download(preview.workshopId, source); succeeded = true; }
+    try {
+      setDownloadErrorEntry(startedFor, null);
+      // Clear the stale store progress error too: a previous attempt's
+      // progress.error would otherwise outrank this attempt's fresh
+      // downloadError when the new attempt fails before any progress event.
+      // INSIDE the try (with a guarded updater): a throwing clear (null/
+      // hostile downloadsById map) must land in catch/finally so the
+      // starting marks set above are ALWAYS cleared in finally instead
+      // of stranding "Starting download…" forever.
+      useAppStore.setState((state) => {
+        const map = safeRecordOf(safeReadField(() => state.downloadsById, undefined));
+        const cur: unknown = safeReadField(() => map[startedFor], undefined);
+        if (!cur || typeof cur !== 'object') return state;
+        const curError: unknown = safeReadField(() => (cur as { error?: unknown }).error, undefined);
+        if (curError === undefined) return state;
+        return { downloadsById: { ...map, [startedFor]: { ...cur, error: undefined } } as typeof state.downloadsById };
+      });
+      setCancellingEntry(startedFor, false);
+      // Mark this call as modal-owned so the tracking wrapper does not
+      // record it as an EXTERNAL attempt source (see
+      // externalStartSourceByWorkshop above).
+      modalOwnedStartId = startedFor;
+      await download(preview.workshopId, source); succeeded = true;
+    }
     catch (err) {
       if (safeIsCancelMessage(err)) return; // the user stopped it
       const message = safeErrorMessage(err);
@@ -1025,8 +1064,17 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
         // Download button, which the landing unmounts (focus → <body>).
         // Record that so the installed-landing effect can move focus on
         // to Apply Now when the actions swap.
+        // Guarded some: a non-array fresh list or null/throwing entries
+        // (throwing workshopId getters) read as not-installed per entry
+        // instead of throwing the transition effect.
         const installedNow = previewWorkshopId
-          ? useAppStore.getState().wallpapers.some((w) => w.workshopId === previewWorkshopId)
+          ? ((): boolean => {
+              try {
+                const freshList: unknown = safeReadField(() => useAppStore.getState().wallpapers, undefined);
+                if (!Array.isArray(freshList)) return false;
+                return freshList.some((w) => safeReadField(() => (w as { workshopId?: unknown } | null)?.workshopId, undefined) === previewWorkshopId);
+              } catch { return false; }
+            })()
           : false;
         if (!installedNow && previewWorkshopId) downloadFinishedAwaitingInstallRef.current = previewWorkshopId;
         // Origin fallback chain: the recorded modal origin, then the
@@ -1311,16 +1359,27 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
                           // such display" per entry instead of throwing the
                           // apply into its catch with the wrong toast.
                           const freshMonitors: unknown = safeReadField(() => fresh.monitors, undefined);
-                          const monitorList = Array.isArray(freshMonitors) ? freshMonitors : [];
-                          const hasLiveMonitor = (id: unknown): id is string =>
-                            typeof id === 'string' && !!id
-                            && monitorList.some((m) => safeReadField(() => (m as { monitorId?: unknown } | null)?.monitorId, undefined) === id);
-                          const firstMonitorId: unknown = monitorList.length > 0
-                            ? safeReadField(() => (monitorList[0] as { monitorId?: unknown } | null)?.monitorId, undefined)
-                            : undefined;
-                          const validMonitorId = hasLiveMonitor(monitorId) ? monitorId
-                            : hasLiveMonitor(fresh.selectedMonitorId) ? fresh.selectedMonitorId
-                              : (typeof firstMonitorId === 'string' && firstMonitorId ? firstMonitorId : undefined);
+                          // Live-id snapshot walk (prefix kept on a throwing
+                          // iterator): the fallback is the first LIVE monitor
+                          // (first entry with a usable string id), not raw
+                          // monitors[0] — a null/throwing first entry must not
+                          // sink the apply when a later display is live.
+                          const liveMonitorIds: string[] = [];
+                          try {
+                            if (Array.isArray(freshMonitors)) {
+                              for (const m of freshMonitors) {
+                                const mid: unknown = safeReadField(() => (m as { monitorId?: unknown } | null)?.monitorId, undefined);
+                                if (typeof mid === 'string' && mid && !liveMonitorIds.includes(mid)) liveMonitorIds.push(mid);
+                              }
+                            }
+                          } catch { /* keep the collected live prefix */ }
+                          const liveSet = new Set(liveMonitorIds);
+                          // Guarded selectedMonitorId read (its getter may
+                          // throw on a foreign state): snapshot once.
+                          const freshSelected: unknown = safeReadField(() => fresh.selectedMonitorId, undefined);
+                          const validMonitorId = typeof monitorId === 'string' && monitorId && liveSet.has(monitorId) ? monitorId
+                            : typeof freshSelected === 'string' && freshSelected && liveSet.has(freshSelected) ? freshSelected
+                              : liveMonitorIds[0];
                           if (!validMonitorId) { toast.error(new Error('No display is available.'), 'Could not set the wallpaper'); return; }
                           // Install guard: a sparse installed entry with no
                           // usable wallpaper id must not select/apply a

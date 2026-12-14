@@ -1089,6 +1089,131 @@ describe('context menu', () => {
     }
   });
 
+  it('round-49 #95: execCommand NON-FUNCTION + strict-selection legs — a non-function execCommand falls back (typeof guard / caught call), and the selection-copy site (===true) treats a truthy 1 return as failure and toasts', async () => {
+    const byLabel = (items: ReturnType<typeof contextMenuItems>, label: string) => items.find((i) => i.label === label)!;
+    const makeField = (value = 'hello') => {
+      const field = document.createElement('input');
+      field.value = value;
+      document.body.appendChild(field);
+      field.focus();
+      field.setSelectionRange(1, 3); // selects 'el'
+      return field;
+    };
+    const restoreClipboard = () => {
+      Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: vi.fn(async () => {}), readText: vi.fn(async () => '') } });
+    };
+    try {
+      // B — field Copy, execCommand is a non-function string: the typeof
+      // guard routes to the writeText fallback without throwing.
+      {
+        useFeedback.setState({ toasts: [] });
+        Object.defineProperty(document, 'execCommand', { configurable: true, value: 'not-a-function' });
+        const writeText = vi.fn(async () => {});
+        Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText, readText: vi.fn(async () => '') } });
+        const field = makeField();
+        try {
+          await byLabel(contextMenuItems(field, actions()), 'Copy').run();
+          expect(writeText).toHaveBeenCalledWith('el');
+          expect(useFeedback.getState().toasts).toEqual([]);
+        } finally { field.remove(); }
+      }
+      // D — Paste with a non-function execCommand: the call throws
+      // TypeError internally, caught, and the fallback lands the text.
+      {
+        Object.defineProperty(document, 'execCommand', { configurable: true, value: 42 });
+        Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: vi.fn(async () => {}), readText: vi.fn(async () => 'XYZ') } });
+        const field = makeField();
+        try {
+          await byLabel(contextMenuItems(field, actions()), 'Paste').run();
+          expect(field.value).toBe('hXYZlo');
+        } finally { field.remove(); }
+      }
+      // E — selection Copy (non-field): execCommand('copy') returning 1
+      // is NOT success at the already-strict ===true site: the denied
+      // writeText error toasts 'Could not copy'.
+      {
+        useFeedback.setState({ toasts: [] });
+        Object.defineProperty(document, 'execCommand', { configurable: true, value: vi.fn(() => 1 as never) });
+        Object.defineProperty(navigator, 'clipboard', {
+          configurable: true,
+          value: { writeText: vi.fn(async () => { throw new Error('write denied49'); }), readText: vi.fn(async () => '') },
+        });
+        const div = document.createElement('div');
+        div.textContent = 'drift-selection';
+        document.body.appendChild(div);
+        const sel = window.getSelection()!;
+        const range = document.createRange();
+        range.selectNodeContents(div);
+        sel.removeAllRanges();
+        sel.addRange(range);
+        try {
+          await byLabel(contextMenuItems(div, actions()), 'Copy').run();
+          expect(useFeedback.getState().toasts).toEqual([expect.objectContaining({ tone: 'error', message: expect.stringContaining('Could not copy') })]);
+        } finally {
+          sel.removeAllRanges();
+          div.remove();
+        }
+      }
+    } finally {
+      delete (document as unknown as Record<string, unknown>).execCommand;
+      restoreClipboard();
+      useFeedback.setState({ toasts: [] });
+    }
+  });
+
+  it('round-49 #95: execCommand RESULT-DRIFT legs — truthy non-true returns (1/"yes"/{}) WITHOUT acting are failures, not successes: field Copy falls back to writeText(exact selection) and Paste insertText falls back to setRangeText', async () => {
+    const byLabel = (items: ReturnType<typeof contextMenuItems>, label: string) => items.find((i) => i.label === label)!;
+    const makeField = (value = 'hello') => {
+      const field = document.createElement('input');
+      field.value = value;
+      document.body.appendChild(field);
+      field.focus();
+      field.setSelectionRange(1, 3); // selects 'el'
+      return field;
+    };
+    try {
+      // A — field Copy, execCommand returns truthy non-true and copies
+      // nothing: only a ===true result may skip the clipboard fallback.
+      for (const driftValue of [1, 'yes', {}] as const) {
+        useFeedback.setState({ toasts: [] });
+        const execDrift = vi.fn(() => driftValue as never);
+        Object.defineProperty(document, 'execCommand', { configurable: true, value: execDrift });
+        const writeText = vi.fn(async () => {});
+        Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText, readText: vi.fn(async () => '') } });
+        const field = makeField();
+        try {
+          await byLabel(contextMenuItems(field, actions()), 'Copy').run();
+          expect(execDrift, String(driftValue)).toHaveBeenCalledWith('copy');
+          expect(writeText, String(driftValue)).toHaveBeenCalledTimes(1);
+          expect(writeText, String(driftValue)).toHaveBeenCalledWith('el');
+          expect(field.value, String(driftValue)).toBe('hello');
+          expect(useFeedback.getState().toasts, String(driftValue)).toEqual([]);
+        } finally { field.remove(); }
+      }
+      // C — Paste insertText returns truthy non-true without inserting:
+      // the setRangeText fallback must land the text + one input event.
+      for (const driftValue of [1, 'yes'] as const) {
+        useFeedback.setState({ toasts: [] });
+        const execDriftPaste = vi.fn(() => driftValue as never);
+        Object.defineProperty(document, 'execCommand', { configurable: true, value: execDriftPaste });
+        Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: vi.fn(async () => {}), readText: vi.fn(async () => 'XYZ') } });
+        const field = makeField();
+        let inputEvents = 0;
+        field.addEventListener('input', () => { inputEvents += 1; });
+        try {
+          await byLabel(contextMenuItems(field, actions()), 'Paste').run();
+          expect(execDriftPaste, String(driftValue)).toHaveBeenCalledWith('insertText', false, 'XYZ');
+          expect(field.value, String(driftValue)).toBe('hXYZlo');
+          expect(inputEvents, String(driftValue)).toBe(1);
+        } finally { field.remove(); }
+      }
+    } finally {
+      delete (document as unknown as Record<string, unknown>).execCommand;
+      Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: vi.fn(async () => {}), readText: vi.fn(async () => '') } });
+      useFeedback.setState({ toasts: [] });
+    }
+  });
+
   it('paste RECHECKS intent after readText: detached-field and focus-moved legs insert nothing, toast nothing, never yank focus', async () => {
     // Paste run captures intent at start and rechecks after the await:
     // a field unmounted (detached) during readText, or focus moved to

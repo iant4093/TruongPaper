@@ -719,6 +719,16 @@ pub struct FontMetrics<'a> {
     /// (`None` until the first kern lookup): the per-pair kern charge
     /// scales with the subtable count actually scanned.
     kern_subtable_cache: std::cell::Cell<Option<u64>>,
+    /// Horizontal scale factor (`scale.x / height_unscaled`) computed
+    /// ONCE per instance from the unscaled glyph metrics: calling
+    /// `as_scaled` per advance/kern miss re-evaluated the height
+    /// (mvar deltas on variable fonts) on every miss. Charged through
+    /// the existing mvar machinery (`charge_mvar_tag`) on first use.
+    h_scale_factor_cache: std::cell::Cell<Option<f32>>,
+    /// Per-fallback-face horizontal scale factors, same computation
+    /// keyed by (buffer pointer, length) identity, charged once per
+    /// face on first use.
+    fallback_h_scale_cache: std::cell::RefCell<HashMap<(usize, usize), f32>>,
 }
 
 impl<'a> FontMetrics<'a> {
@@ -742,6 +752,8 @@ impl<'a> FontMetrics<'a> {
             delta_set_charged: std::cell::RefCell::new(std::collections::HashSet::new()),
             cff_memo: std::cell::RefCell::new(CffIndexMemo::default()),
             kern_subtable_cache: std::cell::Cell::new(None),
+            h_scale_factor_cache: std::cell::Cell::new(None),
+            fallback_h_scale_cache: std::cell::RefCell::new(HashMap::new()),
         };
         metrics.charge_height_mvar();
         metrics
@@ -777,6 +789,8 @@ impl<'a> FontMetrics<'a> {
             delta_set_charged: std::cell::RefCell::new(std::collections::HashSet::new()),
             cff_memo: std::cell::RefCell::new(CffIndexMemo::default()),
             kern_subtable_cache: std::cell::Cell::new(None),
+            h_scale_factor_cache: std::cell::Cell::new(None),
+            fallback_h_scale_cache: std::cell::RefCell::new(HashMap::new()),
         };
         metrics.charge_height_mvar();
         metrics
@@ -834,6 +848,62 @@ impl<'a> FontMetrics<'a> {
             self.charge_mvar_tag(0);
             self.charge_mvar_tag(1);
         }
+    }
+
+    /// Horizontal scale factor for this instance's primary face
+    /// (`scale.x / height_unscaled`), computed once and cached:
+    /// `ScaledFont::h_advance`/`kern` are then
+    /// `factor * font.h_advance_unscaled(gid)` /
+    /// `factor * font.kern_unscaled(a, b)` with no per-miss
+    /// `as_scaled` (which re-evaluated the mvar height deltas every
+    /// call). The height evaluation is gated and charged through the
+    /// mvar machinery exactly like `ascent` (raw `hhea` height when
+    /// over the mvar budget or past the scan-work cap).
+    fn h_scale_factor(&self) -> f32 {
+        if let Some(f) = self.h_scale_factor_cache.get() {
+            return f;
+        }
+        let work = self
+            .charge_mvar_tag(0)
+            .saturating_add(self.charge_mvar_tag(1));
+        let height = if work > MAX_MVAR_WORK || self.scan_exhausted() {
+            raw_hhea_height(self.font.font_data()).unwrap_or(0.0)
+        } else {
+            self.font.height_unscaled()
+        };
+        let factor = if height.is_finite() && height > 0.0 {
+            self.scale.x / height
+        } else {
+            0.0
+        };
+        self.h_scale_factor_cache.set(Some(factor));
+        factor
+    }
+
+    /// `h_scale_factor`-equivalent for a fallback face at pixel
+    /// scale `scale_x`, cached per face identity and charged once
+    /// per face (its own hasc+hdsc mvar work) on first use.
+    fn fallback_h_scale_factor(&self, fb: &FontRef<'static>, scale_x: f32) -> f32 {
+        let data = fb.font_data();
+        let key = (data.as_ptr() as usize, data.len());
+        if let Some(&f) = self.fallback_h_scale_cache.borrow().get(&key) {
+            return f;
+        }
+        let works = mvar_tag_works(data);
+        let work = works[0].saturating_add(works[1]);
+        self.charge_scan(work);
+        let height = if work > MAX_MVAR_WORK || self.scan_exhausted() {
+            raw_hhea_height(data).unwrap_or(0.0)
+        } else {
+            fb.height_unscaled()
+        };
+        let factor = if height.is_finite() && height > 0.0 {
+            scale_x / height
+        } else {
+            0.0
+        };
+        cache_insert_bounded(&mut self.fallback_h_scale_cache.borrow_mut(), key, factor);
+        factor
     }
 
     /// Scaled raw-`hhea` metric (no mvar delta) for `kind`
@@ -1918,7 +1988,6 @@ impl TextMetrics for FontMetrics<'_> {
             cache_insert_bounded(&mut self.advance_cache.borrow_mut(), c, adv);
             return adv;
         }
-        let f = self.font.as_scaled(self.scale);
         let (gid, fallback) = self.cached_glyph(c);
         let adv = if let Some((fb, fb_id)) = fallback {
             let fscale = PxScale::from(text_px_scale(fb, self.base_pointsize) * self.scale_factor);
@@ -1938,8 +2007,9 @@ impl TextMetrics for FontMetrics<'_> {
                 if self.scan_exhausted() {
                     fscale.x
                 } else {
-                    let fs = fb.as_scaled(fscale);
-                    fs.h_advance(fb_id)
+                    // Unscaled metric × the face's cached factor (no
+                    // per-miss `as_scaled` on the fallback face).
+                    self.fallback_h_scale_factor(fb, fscale.x) * fb.h_advance_unscaled(fb_id)
                 }
             }
         } else if self.gvar_over_budget_charged(self.font, u32::from(gid.0)) {
@@ -1949,7 +2019,8 @@ impl TextMetrics for FontMetrics<'_> {
             if self.scan_exhausted() {
                 self.scale.x
             } else {
-                f.h_advance(gid)
+                // Unscaled metric × this instance's cached factor.
+                self.h_scale_factor() * self.font.h_advance_unscaled(gid)
             }
         };
         let mut cache = self.advance_cache.borrow_mut();
@@ -2020,8 +2091,7 @@ impl TextMetrics for FontMetrics<'_> {
             // subtable scanned (the cmap walks above are charged per
             // glyph resolution).
             self.charge_scan(self.kern_scan_charge());
-            let f = self.font.as_scaled(self.scale);
-            f.kern(left_id, right_id)
+            self.h_scale_factor() * self.font.kern_unscaled(left_id, right_id)
         };
         let mut cache = self.kern_cache.borrow_mut();
         cache_insert_bounded(&mut cache, (left, right), k);
@@ -2364,6 +2434,11 @@ struct OutlineCache {
     /// Memoised CFF INDEX offset tables parsed by the expansion
     /// precheck (shared across glyph ids in this rasterize call).
     cff_index_memo: CffIndexMemo,
+    /// Per-(font, scale) glyph scale factors: `as_scaled` re-evaluated
+    /// the mvar height on every outline-cache miss; the factor is
+    /// computed once per (font, scale) in this cache (charged once to
+    /// the raster budget on first computation).
+    scale_factors: HashMap<(usize, u32, u32), ab_glyph::PxScaleFactor>,
 }
 
 /// A cached outline plus its curve-segment count: `OutlinedGlyph` does
@@ -5284,7 +5359,42 @@ fn cached_outline_glyph<F: Font>(
             .capacity()
             .saturating_mul(std::mem::size_of::<OutlineCurve>()),
     );
-    let scale_factor = font.as_scaled(glyph.scale).scale_factor();
+    // Scale factor cached per (font, scale) for this cache: computed
+    // from the unscaled height ONCE (no per-miss `as_scaled`), with
+    // the height's mvar work estimated from the raw tables and
+    // charged to the budget on that first computation only. Over the
+    // mvar budget the raw `hhea` height stands in (the same gate as
+    // `text_px_scale`), never an unbounded delta evaluation.
+    let scale_factor = {
+        let sf_key = (key.0, glyph.scale.x.to_bits(), glyph.scale.y.to_bits());
+        match cache.scale_factors.get(&sf_key) {
+            Some(&f) => f,
+            None => {
+                let data = font.font_data();
+                let works = mvar_tag_works(data);
+                let work = works[0].saturating_add(works[1]);
+                *budget = budget.saturating_sub(work);
+                let height = if work > MAX_MVAR_WORK {
+                    raw_hhea_height(data).unwrap_or(0.0)
+                } else {
+                    font.height_unscaled()
+                };
+                let factor = if height.is_finite() && height > 0.0 {
+                    ab_glyph::PxScaleFactor {
+                        horizontal: glyph.scale.x / height,
+                        vertical: glyph.scale.y / height,
+                    }
+                } else {
+                    ab_glyph::PxScaleFactor {
+                        horizontal: 0.0,
+                        vertical: 0.0,
+                    }
+                };
+                cache.scale_factors.entry(sf_key).or_insert(factor);
+                factor
+            }
+        }
+    };
     let outlined = CachedOutline {
         outlined: OutlinedGlyph::new(glyph, outline, scale_factor),
         curve_count,

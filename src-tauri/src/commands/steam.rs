@@ -2335,7 +2335,11 @@ fn install_staged(staged: &Path, target: &Path, backup: &Path) -> std::io::Resul
 /// rename would fail or, worse, the caller would believe the previous copy
 /// is back when only the new one is). The backup is left untouched for the
 /// caller's retry / `recover_install_leftovers`.
-fn rollback_installed_target(target: &Path, backup: &Path) -> Result<(), String> {
+fn rollback_installed_target(
+    target: &Path,
+    backup: &Path,
+    restore_blocked: &dyn Fn() -> bool,
+) -> Result<(), String> {
     let had_backup = std::fs::symlink_metadata(backup).is_ok();
     let mut last_err: Option<std::io::Error> = None;
     let mut removed = std::fs::symlink_metadata(target).is_err();
@@ -2376,6 +2380,36 @@ fn rollback_installed_target(target: &Path, backup: &Path) -> Result<(), String>
         ));
     }
     if had_backup {
+        // Recheck deletion ownership immediately before the rename-back:
+        // a delete that registered its deleting mark / tombstone (or
+        // completed) while this failed/cancelled install was being
+        // rolled back owns the folder outright, and renaming the kept
+        // backup back would resurrect exactly what the user deleted.
+        // Discard the backup instead (the delete's own removal owns the
+        // copies; the recovery sweep discards any survivor it finds
+        // under the same tombstone check) and report the rollback as
+        // refused, so callers never reapply onto a restored folder.
+        if restore_blocked() {
+            tracing::warn!(
+                "rollback of {} withheld: a delete owns the folder; discarding \
+                 the previous copy at {} instead of restoring it",
+                target.display(),
+                backup.display()
+            );
+            for attempt in 0..3 {
+                match std::fs::remove_dir_all(backup) {
+                    Ok(()) => break,
+                    Err(_) if std::fs::symlink_metadata(backup).is_err() => break,
+                    Err(_) if attempt < 2 => {
+                        std::thread::sleep(std::time::Duration::from_millis(50 * (attempt + 1)));
+                    }
+                    Err(_) => {}
+                }
+            }
+            return Err(
+                "This wallpaper is being deleted; the previous copy was not restored".to_string(),
+            );
+        }
         // Retried like the removal above: a momentarily locked destination
         // must not strand the previous copy aside while the caller believes
         // the rollback failed outright.
@@ -2401,20 +2435,54 @@ fn rollback_installed_target(target: &Path, backup: &Path) -> Result<(), String>
     Ok(())
 }
 
+/// Whether a restore-from-backup rename-back would resurrect a folder a
+/// delete now owns: the deleting-set mark, a completed delete since the
+/// import's generation snapshot, or a pending-delete tombstone covering
+/// the target. Mirrors the install closure's and the commit's deleting
+/// checks, re-run at the rename-back point inside
+/// [`rollback_installed_target`] (not merely at install/commit time).
+fn restore_blocked_by_delete(
+    db: &Arc<Mutex<rusqlite::Connection>>,
+    target_str: &str,
+    generation_snapshot: u64,
+) -> bool {
+    if crate::commands::library::wallpaper_deleting_contains(target_str)
+        || crate::commands::library::wallpaper_completed_delete_changed_since(
+            target_str,
+            generation_snapshot,
+        )
+    {
+        return true;
+    }
+    let conn = db.lock();
+    db::pending_delete_dirs(&conn)
+        .map(|pending| crate::commands::library::tombstone_covers(&pending, target_str))
+        .unwrap_or(false)
+}
+
 /// Whether a previous copy is verifiably in place at `target` after a failed
 /// or cancelled install: present already, or restorable from the kept
-/// `backup` (the restore is attempted here). Used before putting released
+/// `backup` (the restore is attempted here, subject to the deletion
+/// recheck in [`restore_blocked_by_delete`]). Used before putting released
 /// monitors back on the wallpaper, so they are never reapplied onto a
 /// missing folder. `false` also covers "nothing existed and nothing was
 /// restored" — callers decide via their own `existed` flag.
-async fn verify_or_restore_previous_copy(target: &Path, backup: &Path) -> bool {
+async fn verify_or_restore_previous_copy(
+    state: &AppState,
+    target: &Path,
+    backup: &Path,
+    generation_snapshot: u64,
+) -> bool {
     let (verify_dir, verify_backup) = (target.to_path_buf(), backup.to_path_buf());
+    let db = Arc::clone(&state.db);
     tokio::task::spawn_blocking(move || {
         if std::fs::symlink_metadata(&verify_dir).is_ok() {
             return true;
         }
         if std::fs::symlink_metadata(&verify_backup).is_ok() {
-            let _ = rollback_installed_target(&verify_dir, &verify_backup);
+            let target_str = verify_dir.to_string_lossy().into_owned();
+            let blocked = move || restore_blocked_by_delete(&db, &target_str, generation_snapshot);
+            let _ = rollback_installed_target(&verify_dir, &verify_backup, &blocked);
             return std::fs::symlink_metadata(&verify_dir).is_ok();
         }
         false
@@ -2432,20 +2500,28 @@ async fn verify_or_restore_previous_copy(target: &Path, backup: &Path) -> bool {
 /// backup was consumed by the rename back (`target` present, `backup`
 /// gone), or the rollback completed with nothing to restore (first install:
 /// both gone, handled by the `Ok` arm).
-async fn rollback_and_verify(target: &Path, backup: &Path) -> bool {
+async fn rollback_and_verify(
+    state: &AppState,
+    target: &Path,
+    backup: &Path,
+    generation_snapshot: u64,
+) -> bool {
     let (rollback_dir, rollback_backup) = (target.to_path_buf(), backup.to_path_buf());
+    let db = Arc::clone(&state.db);
     tokio::task::spawn_blocking(move || {
+        let target_str = rollback_dir.to_string_lossy().into_owned();
+        let blocked = move || restore_blocked_by_delete(&db, &target_str, generation_snapshot);
         // Track whether a backup ever existed *explicitly*, before any
         // rollback attempt: inferring it afterwards from absence would
         // call a first install whose target removal failed "verified"
         // (backup absent because it never existed, refused copy present),
         // which is exactly the wrong-folder state this check must refuse.
         let had_backup = std::fs::symlink_metadata(&rollback_backup).is_ok();
-        match rollback_installed_target(&rollback_dir, &rollback_backup) {
+        match rollback_installed_target(&rollback_dir, &rollback_backup, &blocked) {
             Ok(()) => true,
             Err(err) => {
                 tracing::warn!("download rollback failed: {err}; retrying once before verifying");
-                let _ = rollback_installed_target(&rollback_dir, &rollback_backup);
+                let _ = rollback_installed_target(&rollback_dir, &rollback_backup, &blocked);
                 if had_backup {
                     // Previous copy restored iff the backup was consumed by
                     // the rename back and something is at the target.
@@ -3095,7 +3171,7 @@ pub async fn steam_download_workshop_item(
                 // before putting the released monitors back, and leave them
                 // on photos when nothing could be restored.
                 let present =
-                    verify_or_restore_previous_copy(&out_dir, &backup_dir).await;
+                    verify_or_restore_previous_copy(&state, &out_dir, &backup_dir, import_generation).await;
                 if present || !existed {
                     crate::commands::library::reapply_wallpaper(
                         &app,
@@ -3132,7 +3208,7 @@ pub async fn steam_download_workshop_item(
                 // a failed rollback leaves the new (cancelled) folder at the
                 // target — monitors go back only once the previous copy is
                 // verified restored there.
-                should_reapply = rollback_and_verify(&out_dir, &backup_dir).await;
+                should_reapply = rollback_and_verify(&state, &out_dir, &backup_dir, import_generation).await;
                 if !should_reapply {
                     tracing::warn!(
                         "download for {workshop_id} was cancelled and rolling back its \
@@ -3152,7 +3228,7 @@ pub async fn steam_download_workshop_item(
                 // from the kept backup when the target is gone, and reapply
                 // the released monitors only if a copy is back.
                 let restored =
-                    verify_or_restore_previous_copy(&out_dir, &backup_dir).await;
+                    verify_or_restore_previous_copy(&state, &out_dir, &backup_dir, import_generation).await;
                 should_reapply = restored;
                 if !restored {
                     tracing::warn!(
@@ -3328,7 +3404,7 @@ pub async fn steam_download_workshop_item(
                 // checkpoint above: a single-shot rollback attempt left
                 // a momentarily locked folder in place while the
                 // monitors were reapplied onto the cancelled copy.
-                rollback_verified = rollback_and_verify(&out_dir, &backup_dir).await;
+                rollback_verified = rollback_and_verify(&state, &out_dir, &backup_dir, import_generation).await;
                 // The commit already upserted this item's row and cleared
                 // its pending-delete tombstone; if the rollback removed
                 // a first-installed folder entirely (both gone), undo
@@ -3364,7 +3440,7 @@ pub async fn steam_download_workshop_item(
                 // a partial copy — verify/restore it before any reapply
                 // instead of defaulting to "verified".
                 rollback_verified =
-                    verify_or_restore_previous_copy(&out_dir, &backup_dir).await;
+                    verify_or_restore_previous_copy(&state, &out_dir, &backup_dir, import_generation).await;
                 if rollback_verified {
                     resync_restored_previous_copy(&state, &out_dir, _import_guard.as_ref()).await;
                 }
@@ -3410,7 +3486,7 @@ pub async fn steam_download_workshop_item(
             // restored and a copy existed before, leave the monitors on
             // photos rather than reapplying onto a missing folder.
             let present =
-                verify_or_restore_previous_copy(&out_dir, &backup_dir).await;
+                verify_or_restore_previous_copy(&state, &out_dir, &backup_dir, import_generation).await;
             if present {
                 resync_restored_previous_copy(&state, &out_dir, _import_guard.as_ref()).await;
             }
@@ -3439,7 +3515,7 @@ pub async fn steam_download_workshop_item(
                 let mut rollback_verified = true;
                 if was_swapped {
                     rollback_verified =
-                        rollback_and_verify(&out_dir, &backup_dir).await;
+                        rollback_and_verify(&state, &out_dir, &backup_dir, import_generation).await;
                     if rollback_verified {
                         // The commit upserted this item's row and cleared its
                         // pending-delete tombstone before the listing failed;
@@ -3482,7 +3558,7 @@ pub async fn steam_download_workshop_item(
             // then put the released monitors back on the restored copy.
             // Reapply only once the rollback is verified (see above): a
             // failed rollback leaves the uncommitted new folder at the target.
-            let rollback_verified = rollback_and_verify(&out_dir, &backup_dir).await;
+            let rollback_verified = rollback_and_verify(&state, &out_dir, &backup_dir, import_generation).await;
             if rollback_verified {
                 // The commit cleared this item's pending-delete tombstone
                 // (and may have upserted its row) before the listing came
@@ -4189,6 +4265,14 @@ mod tests {
         session.spawn_bootstrap_task(async {
             tokio::time::sleep(std::time::Duration::from_secs(60)).await;
         });
+        // Precondition: the task actually registered (a refused
+        // registration would make the drain assertions below pass
+        // vacuously without exercising the drain at all).
+        assert_eq!(
+            session.bootstrap_tasks.lock().len(),
+            1,
+            "bootstrap task must be registered before quiesce drains it"
+        );
         let started = std::time::Instant::now();
         let guard = session.quiesce_downloads().await.unwrap();
         assert!(
@@ -4482,7 +4566,7 @@ mod tests {
             "old"
         );
         // Rollback restores the previous copy and drops the new one.
-        rollback_installed_target(&target, &backup).unwrap();
+        rollback_installed_target(&target, &backup, &|| false).unwrap();
         assert_eq!(
             std::fs::read_to_string(target.join("project.json")).unwrap(),
             "old"

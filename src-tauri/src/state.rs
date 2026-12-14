@@ -124,7 +124,12 @@ impl AppState {
     /// waiting can leave a DepotDownloader child alive (its `kill_on_drop` runs at task
     /// teardown) holding the binary being replaced.
     pub async fn shutdown_all_wallpaper_hosts(&self) {
-        self.stop_workshop_watcher();
+        // Async drain: `stop_workshop_watcher`'s sync poll would block
+        // the runtime thread for up to the drain bound; the async path
+        // awaits between polls instead (sync poll is only for
+        // `shutdown_now`).
+        self.begin_stop_workshop_watcher();
+        self.drain_workshop_watcher_async().await;
         self.steam.abort_all_and_wait().await;
         crate::wallpaper_webview::close_all();
         self.host.shutdown();
@@ -149,6 +154,13 @@ impl AppState {
     /// shutdown paths. Dropping immediately (not at scope end) is what
     /// makes the join happen *before* that checkpoint.
     fn stop_workshop_watcher(&self) {
+        self.begin_stop_workshop_watcher();
+        self.drain_workshop_watcher_sync();
+    }
+
+    /// Cancels the consumer and drops the watcher token (bounded join
+    /// of the watcher thread) before either drain variant runs.
+    fn begin_stop_workshop_watcher(&self) {
         // Cancel the consumer first: a notification already in its
         // coalesce window must not start a `sync_library` after this
         // point (the checkpoint below follows immediately). The
@@ -159,13 +171,31 @@ impl AppState {
             .store(true, Ordering::SeqCst);
         let token = self.workshop_watcher_token.lock().take();
         drop(token);
-        // Drain, bounded: a consumer sync already in flight when the
-        // flag was set keeps writing rows across the shutdown
-        // checkpoint below unless waited out. Poll the in-flight
-        // counter to zero (the consumer decrements its guard when the
-        // sync returns); past the bound, proceed with a warning rather
-        // than hanging shutdown on a wedged sync — the checkpoint is
-        // best-effort belt-and-braces (see `checkpoint_db`).
+    }
+
+    /// Bounded drain wait shared (in poll shape) by both shutdown
+    /// paths: a consumer sync already in flight when the flag was set
+    /// keeps writing rows across the shutdown checkpoint unless waited
+    /// out. Past the bound, warn rather than hang shutdown on a wedged
+    /// sync — the checkpoint is best-effort (see `checkpoint_db`).
+    fn workshop_watcher_drain_timed_out(&self, timeout: std::time::Duration) -> bool {
+        if self
+            .workshop_watcher_consumer_in_flight
+            .load(Ordering::SeqCst)
+            > 0
+        {
+            tracing::warn!(
+                "workshop watcher consumer sync still in flight after {timeout:?}; \
+                 proceeding with shutdown anyway"
+            );
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Sync drain poll — only for the synchronous `shutdown_now` path.
+    fn drain_workshop_watcher_sync(&self) {
         const DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
         let deadline = std::time::Instant::now() + DRAIN_TIMEOUT;
         while self
@@ -176,16 +206,23 @@ impl AppState {
         {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        if self
+        let _ = self.workshop_watcher_drain_timed_out(DRAIN_TIMEOUT);
+    }
+
+    /// Async drain poll for `shutdown_all_wallpaper_hosts`: awaits
+    /// between polls so the runtime thread is never blocked sleeping.
+    async fn drain_workshop_watcher_async(&self) {
+        const DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+        let deadline = tokio::time::Instant::now() + DRAIN_TIMEOUT;
+        while self
             .workshop_watcher_consumer_in_flight
             .load(Ordering::SeqCst)
             > 0
+            && tokio::time::Instant::now() < deadline
         {
-            tracing::warn!(
-                "workshop watcher consumer sync still in flight after {DRAIN_TIMEOUT:?}; \
-                 proceeding with shutdown anyway"
-            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
+        let _ = self.workshop_watcher_drain_timed_out(DRAIN_TIMEOUT);
     }
 
     /// Registers one watcher-consumer sync as in flight, or returns
@@ -226,8 +263,23 @@ impl AppState {
     /// never leaves committed frames only in `-wal`. SQLite would fold them on last-close
     /// anyway; this is belt-and-braces and logs instead of failing shutdown.
     fn checkpoint_db(&self) {
-        if let Err(err) = crate::data_dir::wal_checkpoint(&self.db.lock()) {
-            tracing::warn!("shutdown WAL checkpoint failed: {err}");
+        // Bounded lock: a wedged DB holder must not hang shutdown
+        // forever on `lock()`. If the lock is unavailable within the
+        // bound, skip the (best-effort) checkpoint with a warning —
+        // SQLite folds the WAL on last close anyway.
+        const CHECKPOINT_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+        match self.db.try_lock_for(CHECKPOINT_LOCK_TIMEOUT) {
+            Some(conn) => {
+                if let Err(err) = crate::data_dir::wal_checkpoint(&conn) {
+                    tracing::warn!("shutdown WAL checkpoint failed: {err}");
+                }
+            }
+            None => {
+                tracing::warn!(
+                    "shutdown WAL checkpoint skipped: database lock unavailable \
+                     after {CHECKPOINT_LOCK_TIMEOUT:?}"
+                );
+            }
         }
     }
 }
@@ -309,9 +361,15 @@ pub fn sanitize_settings(mut s: AppSettings) -> AppSettings {
     }
     s.transition_duration_seconds =
         truongpaper_renderer::clamp_transition_duration(s.transition_duration_seconds);
+    // Enum strings are trimmed before matching and the trimmed
+    // (canonical) spelling is what persists: a stored `" fill "` must
+    // validate as `fill` and persist as `fill`, not fall back to the
+    // default or round-trip its padding forever.
+    s.default_fit_mode = s.default_fit_mode.trim().to_string();
     if truongpaper_renderer::FitMode::from_setting_str(&s.default_fit_mode).is_none() {
         s.default_fit_mode = "fill".into();
     }
+    s.transition_type = s.transition_type.trim().to_string();
     match s.transition_type.as_str() {
         // Legacy spellings the renderer still parses: canonicalize instead of
         // keeping them (mirrors the battery-policy legacy handling below).
@@ -342,8 +400,13 @@ pub fn sanitize_settings(mut s: AppSettings) -> AppSettings {
                 }
             })
         });
-    if s.fps_cap.as_str() == Some("display_native") {
-        // Native-rate sentinel stands.
+    if s.fps_cap
+        .as_str()
+        .is_some_and(|v| v.trim() == "display_native")
+    {
+        // Native-rate sentinel stands, persisted in canonical
+        // (trimmed) form.
+        s.fps_cap = serde_json::json!("display_native");
     } else if let Some(fps) = fps_int {
         s.fps_cap = serde_json::json!(fps);
     } else {
@@ -363,12 +426,14 @@ pub fn sanitize_settings(mut s: AppSettings) -> AppSettings {
     };
     s.next_hotkey = sanitize_hotkey(&s.next_hotkey);
     s.pause_hotkey = sanitize_hotkey(&s.pause_hotkey);
+    s.quality_preset = s.quality_preset.trim().to_string();
     if !matches!(
         s.quality_preset.as_str(),
         "low" | "medium" | "high" | "ultra"
     ) {
         s.quality_preset = "high".into();
     }
+    s.battery_policy = s.battery_policy.trim().to_string();
     match s.battery_policy.as_str() {
         // Legacy name for "continue_playing" (core's sanitize does not map it, and
         // the platform parser merely accepts it): canonicalize instead of
@@ -377,6 +442,7 @@ pub fn sanitize_settings(mut s: AppSettings) -> AppSettings {
         "continue_playing" | "pause_animations" | "switch_to_photo" => {}
         _ => s.battery_policy = "pause_animations".into(),
     }
+    s.multi_monitor_mode = s.multi_monitor_mode.trim().to_string();
     if !matches!(
         s.multi_monitor_mode.as_str(),
         "independent" | "span" | "clone"
@@ -389,6 +455,7 @@ pub fn sanitize_settings(mut s: AppSettings) -> AppSettings {
             .photo_downloads_per_day
             .min(truongpaper_core::MAX_PHOTO_DOWNLOADS_PER_DAY);
     }
+    s.render_gpu = s.render_gpu.trim().to_string();
     if !crate::gpu_select::GpuPreference::is_valid_setting(&s.render_gpu) {
         s.render_gpu = truongpaper_core::DEFAULT_RENDER_GPU.into();
     }
@@ -663,6 +730,9 @@ pub fn overlay_photo_keys(conn: &Connection, s: &mut AppSettings) {
     if let Ok(Some(v)) = get_setting::<String>(conn, SETTING_MULTI_MONITOR_MODE) {
         // `settings_get` overlays onto the live settings without a full sanitize, so
         // apply the same enum fallback as `sanitize_settings` here.
+        // Trim before matching and persist the canonical (trimmed)
+        // spelling, mirroring `sanitize_settings`.
+        let v = v.trim().to_string();
         s.multi_monitor_mode = if matches!(v.as_str(), "independent" | "span" | "clone") {
             v
         } else {

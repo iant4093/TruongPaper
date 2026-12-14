@@ -23,7 +23,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use glam::{Mat4, Vec2, Vec3, Vec4};
+use glam::{DMat4, Mat4, Vec2, Vec3, Vec4};
 use truongpaper_we_formats::{
     parse_scene_json, parse_tex, parse_user_properties, parse_vec2_or, parse_vec3_or,
     resolve_bound_bool, resolve_bound_value, resolve_json_binding, FlexibleVecString,
@@ -1594,7 +1594,12 @@ fn view_matrix_sane(m: &Mat4) -> bool {
     if !m.is_finite() {
         return false;
     }
-    let det = m.determinant();
+    // Determinant in f64: a finite matrix whose f32 determinant
+    // overflows to infinity (or underflows to zero) is still
+    // non-singular — the f64 determinant of an f32-entry matrix
+    // (entries bounded by f32::MAX, products bounded by ~1e154)
+    // stays finite, so finiteness/nonzero there is the real test.
+    let det = DMat4::from_cols_array(&m.to_cols_array().map(|v| v as f64)).determinant();
     det.is_finite() && det != 0.0
 }
 
@@ -1701,70 +1706,65 @@ where
                 // `condition_name_string`): bare-string-only here
                 // dropped wrapped (`{"value": "x"}`) and numeric
                 // names to `user = None`, losing the whole binding.
-                obj.get("name").and_then(condition_name_string).map(|name| {
-                    UserConditionSpec::Conditional {
-                        name,
+                obj.get("name")
+                    .and_then(condition_name_string)
+                    .and_then(|name| {
                         // Mirror `de_condition`: string conditions count
-                        // verbatim and number/bool conditions are
-                        // normalized to their string form (`2`, `2.5`,
-                        // `true`); explicit `null`, arrays and objects
-                        // are no condition at all (previously
-                        // `Some("null")`/a JSON rendering, which
-                        // evaluated as a bogus condition string, and
-                        // numeric/bool conditions were dropped).
-                        condition: obj.get("condition").and_then(|mut v| {
-                            // Mirror `de_condition` fully, its
-                            // single-key `{"value": …}` wrapper unwrap
-                            // included (repeatedly): a wrapped scalar
-                            // (`{"value": 2}`, `{"value": {"value":
-                            // true}}`) normalizes like the bare scalar.
-                            loop {
-                                match v {
-                                    // Duplicate `value` keys (the Vec-backed
-                                    // object preserves them; serde's map
-                                    // would dedupe last-wins to one entry):
-                                    // unwrap by the last-wins `value` when
-                                    // EVERY key is `value`, regardless of
-                                    // entry count — the len==1 requirement
-                                    // dropped `{"value":1,"value":2}`.
-                                    Value::Object(entries)
-                                        if !entries.is_empty()
-                                            && entries.iter().all(|(k, _)| k == "value") =>
-                                    {
-                                        match entries.last() {
-                                            Some((_, inner)) => {
-                                                v = inner;
-                                                continue;
+                        // verbatim and number/bool conditions normalize
+                        // to their string form (`2`, `2.5`, `true`);
+                        // absent/`null` conditions are no condition at
+                        // all, but a non-scalar condition that survives
+                        // the wrapper unwraps FAILS the whole spec (the
+                        // user spec drops, exactly like the schema's
+                        // untagged fallback to the authored default).
+                        let condition: Option<Option<String>> = match obj.get("condition") {
+                            None => Some(None),
+                            Some(mut v) => {
+                                // Single-key `{"value": …}` wrapper unwrap
+                                // (repeatedly, last-wins on duplicate
+                                // `value` keys like serde's dedupe).
+                                loop {
+                                    match v {
+                                        Value::Object(entries)
+                                            if !entries.is_empty()
+                                                && entries.iter().all(|(k, _)| k == "value") =>
+                                        {
+                                            match entries.last() {
+                                                Some((_, inner)) => {
+                                                    v = inner;
+                                                    continue;
+                                                }
+                                                _ => break,
                                             }
-                                            _ => break,
                                         }
+                                        _ => break,
                                     }
-                                    _ => break,
+                                }
+                                // Failure-unwrap: a still-object condition
+                                // can only be a multi-key wrapper — its
+                                // `value` member is the authored condition.
+                                let v = if matches!(v, Value::Object(_)) {
+                                    crate::scene_assets::failure_value_member_unwrap(v)
+                                } else {
+                                    v
+                                };
+                                match v {
+                                    Value::Null => Some(None),
+                                    Value::String(s) => Some(Some(s.clone())),
+                                    Value::Bool(b) => Some(Some(b.to_string())),
+                                    Value::Number(n) => Some(Some(n.to_string())),
+                                    // Big integers keep their verbatim
+                                    // lexeme, like serde's `Number::to_string`.
+                                    Value::BigNumber(_, lexeme) => Some(Some(lexeme.clone())),
+                                    // Non-scalar (array/object): the spec
+                                    // fails whole — no spec at all.
+                                    _ => None,
                                 }
                             }
-                            // Failure-unwrap (mirrors `de_condition`):
-                            // a still-object condition can only be a
-                            // multi-key wrapper — its `value` member
-                            // is the authored condition.
-                            let v = if matches!(v, Value::Object(_)) {
-                                crate::scene_assets::failure_value_member_unwrap(v)
-                            } else {
-                                v
-                            };
-                            match v {
-                                Value::String(s) => Some(s.clone()),
-                                Value::Bool(b) => Some(b.to_string()),
-                                Value::Number(n) => Some(n.to_string()),
-                                // Big integers keep their verbatim lexeme,
-                                // like serde's `Number::to_string`.
-                                Value::BigNumber(_, lexeme) => Some(lexeme.clone()),
-                                // Only null/array/object conditions are
-                                // no condition at all.
-                                _ => None,
-                            }
-                        }),
-                    }
-                })
+                        };
+                        condition
+                            .map(|condition| UserConditionSpec::Conditional { name, condition })
+                    })
             }
             // Bare scalar user spec (string/bool/number name): the same
             // `condition_name_string` normalisation the conditional name
@@ -5115,35 +5115,42 @@ mod round2_tests {
     #[test]
     fn round30_raw_bound_condition_normalization_and_float_string_i32() {
         // (15) Numeric/bool conditions normalize to strings (mirroring
-        // `de_condition`); null/array/object conditions are none.
+        // `de_condition`); absent/`null` conditions stay a conditional
+        // spec with no condition, but a non-scalar array/object
+        // condition FAILS the whole spec (user dropped, authored
+        // default kept) — outer `None` below marks that case.
         for (cond_json, expected) in [
-            ("2", Some("2")),
-            ("2.5", Some("2.5")),
-            ("true", Some("true")),
-            ("false", Some("false")),
-            ("\"on\"", Some("on")),
-            ("null", None),
+            ("2", Some(Some("2"))),
+            ("2.5", Some(Some("2.5"))),
+            ("true", Some(Some("true"))),
+            ("false", Some(Some("false"))),
+            ("\"on\"", Some(Some("on"))),
+            ("null", Some(None)),
             ("[1]", None),
             ("{\"a\":1}", None),
             // `de_condition` unwraps single-key `{"value": …}` layers.
-            ("{\"value\":2}", Some("2")),
-            ("{\"value\":{\"value\":true}}", Some("true")),
-            ("{\"value\":null}", None),
+            ("{\"value\":2}", Some(Some("2"))),
+            ("{\"value\":{\"value\":true}}", Some(Some("true"))),
+            ("{\"value\":null}", Some(None)),
             // Multi-key wrapper: failure-unwrap (mirrors
             // `de_condition`'s conversion-failure branch) — the
             // round32 parity test compares against the schema parse.
-            ("{\"value\":2,\"x\":1}", Some("2")),
+            ("{\"value\":2,\"x\":1}", Some(Some("2"))),
         ] {
             let src =
                 format!(r#"{{"user":{{"name":"mode","condition":{cond_json}}},"value":"x"}}"#);
             let v = Value::parse(&src).unwrap();
             let props = UserPropertyMap::new();
             let bound = raw_bound(Some(&v), value_to_string, &props, String::new()).unwrap();
-            match bound {
-                UserBoundValue::Bound {
-                    user: Some(UserConditionSpec::Conditional { condition, .. }),
-                    ..
-                } => assert_eq!(condition.as_deref(), expected, "{cond_json}"),
+            match (bound, expected) {
+                (
+                    UserBoundValue::Bound {
+                        user: Some(UserConditionSpec::Conditional { condition, .. }),
+                        ..
+                    },
+                    Some(expected),
+                ) => assert_eq!(condition.as_deref(), expected, "{cond_json}"),
+                (UserBoundValue::Bound { user: None, .. } | UserBoundValue::Plain(_), None) => {}
                 other => panic!("unexpected bound for {cond_json}: {other:?}"),
             }
         }
@@ -5194,11 +5201,16 @@ mod round2_tests {
         // same evaluation: numeric cond 2 with mode 1/3 does NOT
         // enable; mode 2 does. Compared against the schema-deserialized
         // bound for the same JSON text.
+        // `Some(condition)` for a conditional spec, `None` for the
+        // spec-failure fallback (non-scalar conditions fail the whole
+        // spec in `de_condition`, dropping the user spec like the
+        // schema's untagged fallback to the authored default).
         let condition_of = |b: &UserBoundValue<bool>| match b {
             UserBoundValue::Bound {
                 user: Some(UserConditionSpec::Conditional { condition, .. }),
                 ..
-            } => condition.clone(),
+            } => Some(condition.clone()),
+            UserBoundValue::Bound { user: None, .. } | UserBoundValue::Plain(_) => None,
             other => panic!("unexpected bound: {other:?}"),
         };
         for cond_json in [

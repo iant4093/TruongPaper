@@ -78,7 +78,11 @@ pub fn stable_id_from_device_path(path: &str) -> Option<String> {
         }
         return None;
     }
-    Some(path.to_string())
+    // Non-`DISPLAY#` paths get the same ASCII-uppercase normalization as
+    // the `DISPLAY#<PnP>` branch above (round-49): driver casing of the
+    // remaining segments is not guaranteed, and a casing flip must not
+    // rename the monitor.
+    Some(path.to_ascii_uppercase())
 }
 
 /// The instance tail of a device path (everything after
@@ -464,7 +468,12 @@ pub fn display_identities() -> Vec<DisplayIdentity> {
 /// gating a topology payload on completeness (the Windows poll refresh)
 /// need the distinction the plain list conflates. Off Windows there is
 /// no query to fail, so the status is always `true`.
-pub(crate) fn display_identities_with_status() -> (Vec<DisplayIdentity>, bool) {
+///
+/// Public since round-49 so host callers outside this crate can gate a
+/// topology payload on the same completeness flag (wrapped unchanged
+/// from the internal query; [`display_identities`] keeps its plain-list
+/// shape for existing callers).
+pub fn display_identities_with_status() -> (Vec<DisplayIdentity>, bool) {
     #[cfg(target_os = "windows")]
     {
         windows_impl::cached_with_status()
@@ -920,6 +929,17 @@ mod tests {
             )
             .as_deref(),
             Some("DISPLAY#DEL41B8")
+        );
+        // Non-`DISPLAY#` paths are ASCII-uppercase normalized too
+        // (round-49), like the PnP branch above.
+        assert_eq!(
+            stable_id_from_device_path(r"\\?\foo#bar123#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}")
+                .as_deref(),
+            Some("FOO#BAR123")
+        );
+        assert_eq!(
+            stable_id_from_device_path("someDisplayPath").as_deref(),
+            Some("SOMEDISPLAYPATH")
         );
         // Tail hashing folds case (UID segment casing varies).
         assert_eq!(tail_hash("uid4352"), tail_hash("UID4352"));

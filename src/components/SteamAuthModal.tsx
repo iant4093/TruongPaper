@@ -414,6 +414,16 @@ export const SteamAuthModal: React.FC = () => {
 
   if (!authModalOpen) return null;
 
+  // QR render priority: a draw failure or a corrupt/unusable matrix
+  // outranks the signing-in "Generating…" state — while either stands the
+  // user gets the retry button, never a stuck generating message over a
+  // code that can never draw. (No matrix at all while signing in is the
+  // legit generating window and keeps it.)
+  const qrUsable = qrSnapshot ? usableQrMatrix(qrSnapshot) : false;
+  const qrCorrupt = !qrUsable && !!qrMatrix;
+  const showQrCanvas = !!qrSnapshot && qrUsable && !qrDrawFailed;
+  const showQrGenerating = !showQrCanvas && steamSigningIn && !qrDrawFailed && !qrCorrupt;
+
   return (
     <div className="modal-backdrop" style={{ zIndex: 100 }}
       onMouseDown={(event) => { if (event.button === 0 && event.target === event.currentTarget) close(); }}>
@@ -465,7 +475,7 @@ export const SteamAuthModal: React.FC = () => {
             <p style={{ fontSize: 13, color: 'var(--text-secondary)', marginBottom: 14 }}>
               Sign in with the Steam mobile app. Steam remembers you on this computer, so you only need to sign in once.
             </p>
-            {qrSnapshot && usableQrMatrix(qrSnapshot) && !qrDrawFailed ? (
+            {showQrCanvas ? (
               <>
                 <div role="status" aria-live="polite" style={{ position: 'absolute', width: 1, height: 1, overflow: 'hidden', clip: 'rect(0 0 0 0)', clipPath: 'inset(50%)', whiteSpace: 'nowrap' }}>
                   QR code ready
@@ -484,7 +494,7 @@ export const SteamAuthModal: React.FC = () => {
                   Scan it with the QR scanner in the Steam app, not the camera. The code refreshes about every 20 seconds.
                 </p>
               </>
-            ) : steamSigningIn ? (
+            ) : showQrGenerating ? (
               <div role="status" aria-live="polite" style={{ padding: '48px 0', color: 'var(--text-muted)', fontSize: 13 }}>
                 Generating Steam QR session...
               </div>

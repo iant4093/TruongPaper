@@ -1663,10 +1663,25 @@ export const useFeedback = create<FeedbackState>((set, get) => {
       for (let attempt = 0; attempt < 10; attempt += 1) {
         const versionAtCompute = confirmStateVersion;
         const state = safeGetState();
-        if (!state) return;
+        if (!state) {
+          // Version moved during the read: the null state is stale —
+          // recompute from the then-current state instead of dropping
+          // the answer on a snapshot that never proved itself stable.
+          if (confirmStateVersion !== versionAtCompute) continue;
+          return;
+        }
         // Single-read snapshot of the visible entry + its id (never re-read).
         const currentSnap = (() => { try { return safeEntryWithId<ConfirmRequest>(state.confirm); } catch { return null; } })();
-        if (!currentSnap || id !== currentSnap.id) return;
+        if (!currentSnap || id !== currentSnap.id) {
+          // Same version-stability recheck on the early return: an entry
+          // getter that reentrantly seeded/replaced the visible prompt
+          // during the snapshot bumps the version, and answering (or
+          // dropping) against that stale null/mismatch snapshot would
+          // lose this answer — retry from the then-current state. Only a
+          // version-stable null/mismatch is a genuine "not this prompt".
+          if (confirmStateVersion !== versionAtCompute) continue;
+          return;
+        }
         lastTarget = {
           entry: currentSnap.entry,
           targetId: currentSnap.id,
@@ -1896,7 +1911,15 @@ useFeedback.subscribe((state, prev) => {
         const versionAtCompute = confirmStateVersion;
         const freshState = safeGetState() ?? state;
         const freshVisibleOccupied = confirmSlotOccupiedIn(freshState);
-        const freshQueue = safeArraySnapshotDetailed(safeQueueOf(freshState)).items;
+        const freshQueueDetailed = safeArraySnapshotDetailed(safeQueueOf(freshState));
+        // Incomplete queue read: the snapshot is only a prefix of the
+        // queue (its iterator threw/capped), so promoting from it (or
+        // publishing `liveQueue.slice(1)`) would strand/drop the unseen
+        // suffix. Break out fail-closed — mark settled so the
+        // retry-exhaustion fallback below does not publish from the same
+        // partial read either; a later complete notification re-promotes.
+        if (freshQueueDetailed.incomplete) { promotionSettled = true; break; }
+        const freshQueue = freshQueueDetailed.items;
         const liveQueue = liveQueueOf(freshQueue);
         if (confirmStateVersion !== versionAtCompute) {
           if (currentConfirmSlotOccupied()) promotionSettled = true;
@@ -1961,17 +1984,31 @@ useFeedback.subscribe((state, prev) => {
         // promote from the latest state when the slot is free, so the queue
         // cannot strand behind the cleared head forever.
         try {
+          // Post-snapshot recheck: capture the version BEFORE the snapshot
+          // reads, then re-verify it (and that the slot is still free)
+          // after building `finalLive` and BEFORE publishing — entry
+          // getters read during the snapshot can reentrantly seed a live
+          // prompt into the free slot, and publishing the stale queue
+          // would overwrite it.
+          const versionAtSnapshot = confirmStateVersion;
           const finalState = safeGetState() ?? state;
           if (!confirmSlotOccupiedIn(finalState)) {
-            const finalQueue = safeArraySnapshot(safeQueueOf(finalState));
-            const finalLive = liveQueueOf(finalQueue);
-            if (finalLive.length > 0) {
-              safeSet(() => useFeedback.setState({ confirm: finalLive[0], confirmQueue: finalLive.slice(1) }));
-            } else if (finalLive.length !== finalQueue.length) {
-              safeSet(() => useFeedback.setState({ confirmQueue: finalLive }));
+            const finalQueueDetailed = safeArraySnapshotDetailed(safeQueueOf(finalState));
+            if (!finalQueueDetailed.incomplete) {
+              const finalQueue = finalQueueDetailed.items;
+              const finalLive = liveQueueOf(finalQueue);
+              const versionStable = confirmStateVersion === versionAtSnapshot;
+              const slotStillFree = !confirmSlotOccupiedIn(safeGetState() ?? state);
+              if (versionStable && slotStillFree) {
+                if (finalLive.length > 0) {
+                  safeSet(() => useFeedback.setState({ confirm: finalLive[0], confirmQueue: finalLive.slice(1) }));
+                } else if (finalLive.length !== finalQueue.length) {
+                  safeSet(() => useFeedback.setState({ confirmQueue: finalLive }));
+                }
+                // Merge-overwrite mop-up (see the verified promotion above).
+                settleKnownConfirmTokensAbsentFromCurrentState();
+              }
             }
-            // Merge-overwrite mop-up (see the verified promotion above).
-            settleKnownConfirmTokensAbsentFromCurrentState();
           }
         } catch { /* the promotion fallback is best-effort */ }
       }
@@ -2054,38 +2091,53 @@ useFeedback.subscribe((state, prev) => {
         // Retry exhaustion: flush the latest queue when the slot is still free,
         // so its asks resolve `false` instead of hanging invisible forever.
         try {
+          // Post-snapshot recheck (like the promotion fallback above):
+          // capture the version BEFORE the snapshot reads, then re-verify
+          // it (and that the slot is still free) after building the
+          // settling snapshot and BEFORE settling/publishing — entry
+          // getters read during the snapshot can reentrantly seed a live
+          // prompt, and settling the stale queue `false` would resolve
+          // asks behind that live prompt unseen.
+          const versionAtSnapshot = confirmStateVersion;
           const finalState = safeGetState() ?? state;
           if (!confirmSlotOccupiedIn(finalState)) {
-            const finalQueue = safeArraySnapshot(safeQueueOf(finalState));
-            // One snapshot for settling AND the remaining queue (target per
-            // snap captured once, strict token ?? id-registered): a second
-            // read (`liveQueueOf`) re-reads per-read-varying getters, which
-            // can disagree with the settling snapshot and retain a
-            // just-settled foreign entry as a phantom.
-            const finalSnaps = queueSnapshotsOf(finalQueue, true);
-            const finalTargets = finalSnaps.map((snap) => snap.token ?? tokenByConfirmId.get(snap.id));
-            const finalWillSettle = new Set<object>();
-            for (const target of finalTargets) {
-              if (target && rawResolversByToken.has(target)) finalWillSettle.add(target);
+            const finalQueueDetailed = safeArraySnapshotDetailed(safeQueueOf(finalState));
+            if (!finalQueueDetailed.incomplete) {
+              const finalQueue = finalQueueDetailed.items;
+              // One snapshot for settling AND the remaining queue (target per
+              // snap captured once, strict token ?? id-registered): a second
+              // read (`liveQueueOf`) re-reads per-read-varying getters, which
+              // can disagree with the settling snapshot and retain a
+              // just-settled foreign entry as a phantom.
+              const finalSnaps = queueSnapshotsOf(finalQueue, true);
+              const finalTargets = finalSnaps.map((snap) => snap.token ?? tokenByConfirmId.get(snap.id));
+              const finalWillSettle = new Set<object>();
+              for (const target of finalTargets) {
+                if (target && rawResolversByToken.has(target)) finalWillSettle.add(target);
+              }
+              const versionStable = confirmStateVersion === versionAtSnapshot;
+              const slotStillFree = !confirmSlotOccupiedIn(safeGetState() ?? state);
+              if (versionStable && slotStillFree) {
+                for (const snap of finalSnaps) {
+                  try {
+                    if (snap.token) settleConfirmByToken(snap.token, false);
+                    else settleConfirmById(snap.id, false);
+                  } catch { /* per-entry isolation */ }
+                }
+                const finalRemaining = finalSnaps
+                  .filter((snap, snapIndex) => {
+                    const target = finalTargets[snapIndex];
+                    return snap.shapeValid && !isConfirmTokenSettled(target)
+                      && !(target && finalWillSettle.has(target));
+                  })
+                  .map((snap) => snap.entry);
+                if (finalRemaining.length !== finalQueue.length) {
+                  safeSet(() => useFeedback.setState({ confirmQueue: finalRemaining }));
+                }
+                // Merge-overwrite mop-up (see the verified flush prune above).
+                settleKnownConfirmTokensAbsentFromCurrentState();
+              }
             }
-            for (const snap of finalSnaps) {
-              try {
-                if (snap.token) settleConfirmByToken(snap.token, false);
-                else settleConfirmById(snap.id, false);
-              } catch { /* per-entry isolation */ }
-            }
-            const finalRemaining = finalSnaps
-              .filter((snap, snapIndex) => {
-                const target = finalTargets[snapIndex];
-                return snap.shapeValid && !isConfirmTokenSettled(target)
-                  && !(target && finalWillSettle.has(target));
-              })
-              .map((snap) => snap.entry);
-            if (finalRemaining.length !== finalQueue.length) {
-              safeSet(() => useFeedback.setState({ confirmQueue: finalRemaining }));
-            }
-            // Merge-overwrite mop-up (see the verified flush prune above).
-            settleKnownConfirmTokensAbsentFromCurrentState();
           }
         } catch { /* the flush fallback is best-effort */ }
       }

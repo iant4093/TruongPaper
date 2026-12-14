@@ -868,6 +868,17 @@ describe('round-48 #94 round12 legs (light-load malformed + empty-string id vali
       if (expectWallpapersKept) {
         expect(s.wallpapers, label).toEqual(priorWallpapers);
       }
+      // Round-49 #94: the GOOD slice must actually LAND (not merely
+      // "not kept") — malformed monitors => the good wallpapers land;
+      // malformed wallpapers => the good monitors land and the
+      // selection repairs to the first landed monitor.
+      if (!expectMonitorsKept) {
+        expect(s.monitors.map((m) => m.monitorId), label).toEqual(['M-new48']);
+        expect(s.selectedMonitorId, label).toBe('M-new48');
+      }
+      if (!expectWallpapersKept) {
+        expect(s.wallpapers.map((w) => [w.wallpaperId, w.title]), label).toEqual([['w-new48', 'New48']]);
+      }
     };
     const goodMonitors = [{ monitorId: 'M-new48', userPaused: false }];
     const goodWallpapers = [{ wallpaperId: 'w-new48', title: 'New48', userProperties: {}, adjustments: {} }];

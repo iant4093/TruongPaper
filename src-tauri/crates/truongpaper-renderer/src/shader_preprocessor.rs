@@ -324,13 +324,11 @@ fn prepare_shader_stage(
                                 None
                             } else {
                                 let expr = split_real_line_comment(rest, false).0.trim();
-                                let as_usize: HashMap<String, usize> = seq_int_defines
-                                    .iter()
-                                    .filter_map(|(k, &v)| {
-                                        usize::try_from(v).ok().map(|u| (k.clone(), u))
-                                    })
-                                    .collect();
-                                eval_int_expr(expr, &as_usize)
+                                // Signed map directly: a chained define
+                                // through a negative (`#define A -2`,
+                                // `#define B -A`) keeps its sign instead
+                                // of dropping negative entries.
+                                eval_int_expr(expr, &seq_int_defines)
                             };
                             match value {
                                 Some(v) => {
@@ -536,12 +534,69 @@ fn hoist_sampler_declarations(source: &str) -> String {
                 rendered.push((hoist, *chunk));
             }
             if any_sampler {
-                for (hoist, chunk) in rendered {
-                    let target = if hoist { &mut hoisted } else { &mut rest };
+                // A wrapped same-line sampler (`float g; uniform
+                // sampler2D g_A,\n g_B;`) hoists with its continuation
+                // lines: the hoisted chunk has no terminating `;` on
+                // this line, so join following lines (directive lines
+                // carried in order, termination at conditional depth
+                // 0, like the wrapped-declaration branch above) into
+                // the hoisted block instead of severing the declarator
+                // list at the `#include`.
+                let hoisted_unterminated = rendered
+                    .iter()
+                    .filter(|(hoist, _)| *hoist)
+                    .all(|(_, chunk)| !strip_comments(chunk).contains(';'));
+                let mut joined_code: String = rendered
+                    .iter()
+                    .filter(|(hoist, _)| *hoist)
+                    .map(|(_, chunk)| strip_comments(chunk))
+                    .collect();
+                for (hoist, chunk) in &rendered {
+                    let target = if *hoist { &mut hoisted } else { &mut rest };
                     target.push_str(chunk.trim_start());
                     target.push('\n');
                 }
-                idx += 1;
+                if hoisted_unterminated {
+                    let mut cond_depth = 0i32;
+                    let mut j = idx + 1;
+                    while j < lines.len() {
+                        let cont = lines[j];
+                        let cont_masked = masked_lines.get(j).copied().unwrap_or(cont);
+                        if cont_masked.trim().starts_with('#') {
+                            let kw = directive_keyword(cont_masked.trim());
+                            if matches!(kw, Some("include" | "version")) {
+                                break;
+                            }
+                            match kw {
+                                Some("if" | "ifdef" | "ifndef") => cond_depth += 1,
+                                Some("endif") => {
+                                    if cond_depth > 0 {
+                                        cond_depth -= 1;
+                                    }
+                                }
+                                _ => {}
+                            }
+                            hoisted.push_str(cont);
+                            hoisted.push('\n');
+                            j += 1;
+                            if cond_depth == 0 && joined_code.contains(';') {
+                                break;
+                            }
+                            continue;
+                        }
+                        joined_code.push(' ');
+                        joined_code.push_str(cont_masked.trim());
+                        hoisted.push_str(cont);
+                        hoisted.push('\n');
+                        j += 1;
+                        if cond_depth == 0 && joined_code.contains(';') {
+                            break;
+                        }
+                    }
+                    idx = j;
+                } else {
+                    idx += 1;
+                }
                 continue;
             }
         }
@@ -3699,21 +3754,27 @@ fn rewrite_linked_assignments(
         return line.to_string();
     }
     let (mut code, comment) = strip_chunk_comments(line, false);
+    // Masked twin for the name search (`strip_comments` is
+    // byte-preserving): a varying name inside a block comment
+    // (`/* v_X = … */`) must not match as a statement start — searching
+    // the raw code rewrote commented assignments. Recomputed after
+    // every splice below (offsets into `code` stay valid).
+    let mut masked_code = strip_comments(&code);
     let mut changed = false;
     for var_name in names {
         let mut search_from = 0usize;
-        while let Some(rel) = code[search_from..].find(var_name.as_str()) {
+        while let Some(rel) = masked_code[search_from..].find(var_name.as_str()) {
             let idx = search_from + rel;
             search_from = idx + var_name.len();
-            let before_ok = code[..idx]
+            let before_ok = masked_code[..idx]
                 .chars()
                 .next_back()
                 .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_' || c == '.'));
             if !before_ok {
                 continue;
             }
-            let after_name = &code[idx + var_name.len()..];
-            if after_name
+            let after_name_masked = &masked_code[idx + var_name.len()..];
+            if after_name_masked
                 .chars()
                 .next()
                 .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
@@ -3723,13 +3784,13 @@ fn rewrite_linked_assignments(
             // An indexed target of an upgraded varying array (`v_X[0] = rhs`): the whole
             // `v_X[<index>]` is the LHS (a swizzle after the index stays excluded above
             // only when it directly follows the name; `v_X[0].xy =` is not widened).
-            let target_len = if after_name.starts_with('[') {
+            let target_len = if after_name_masked.starts_with('[') {
                 // The LHS ends at the `]` *matching* the `[`: a nested index
                 // (`v_X[a[0]] = rhs`) made the first `]` truncate the target
                 // mid-expression, so the assignment was never recognised.
                 let mut depth = 0i32;
                 let mut matching = None;
-                for (i, c) in after_name.char_indices() {
+                for (i, c) in after_name_masked.char_indices() {
                     match c {
                         '[' => depth += 1,
                         ']' => {
@@ -3743,7 +3804,9 @@ fn rewrite_linked_assignments(
                     }
                 }
                 match matching {
-                    Some(close) if !after_name[close + 1..].trim_start().starts_with('.') => {
+                    Some(close)
+                        if !after_name_masked[close + 1..].trim_start().starts_with('.') =>
+                    {
                         var_name.len() + close + 1
                     }
                     _ => continue,
@@ -3751,7 +3814,7 @@ fn rewrite_linked_assignments(
             } else {
                 var_name.len()
             };
-            let after_name = &code[idx + target_len..];
+            let after_name_masked = &masked_code[idx + target_len..];
             // Statement-start detection on the comment-MASKED prefix
             // (`strip_comments` preserves byte length): a terminator or
             // bare-less keyword inside a block comment before the name
@@ -3759,7 +3822,7 @@ fn rewrite_linked_assignments(
             // statement start; `x /* else */ v_X = …` is not), and a
             // block comment ending right before the name must not hide
             // the real preceding boundary.
-            let masked_before = strip_comments(&code[..idx]);
+            let masked_before = &masked_code[..idx];
             let before_trim = masked_before.trim_end();
             // Brace-less substatement keywords (`else`, `do`) also start
             // a statement: `do v_X = uv; while (…)` widens like any
@@ -3777,7 +3840,10 @@ fn rewrite_linked_assignments(
             if !stmt_start {
                 continue;
             }
-            let rest = after_name.trim_start();
+            // Operator detection on the masked tail: a comment between
+            // the name/index and the operator (comments are spaces on
+            // the mask, byte-aligned with `code`) must not hide it.
+            let rest = after_name_masked.trim_start();
             let op = if rest.starts_with("+=") {
                 "+="
             } else if rest.starts_with("-=") {
@@ -3794,7 +3860,7 @@ fn rewrite_linked_assignments(
             } else {
                 continue;
             };
-            let rhs_start = idx + target_len + (after_name.len() - rest.len()) + op.len();
+            let rhs_start = idx + target_len + (after_name_masked.len() - rest.len()) + op.len();
             // The statement ends at the first top-level `;`, skipping
             // `/* */` comment contents: a `;` (or bracket) inside a
             // block comment in the RHS (`v_X = f(/* ; */ uv)`) is
@@ -3854,6 +3920,7 @@ fn rewrite_linked_assignments(
                     let lhs = &code[idx..idx + target_len];
                     let replacement = format!("{lhs} {op} {widened}");
                     code = format!("{}{}{}", &code[..idx], replacement, &code[semi..]);
+                    masked_code = strip_comments(&code);
                     search_from = idx + replacement.len();
                     changed = true;
                 }
@@ -3883,6 +3950,7 @@ fn rewrite_linked_assignments(
             };
             let replacement = format!("{lhs} {op} vec4({rhs_repaired}{suffix})");
             code = format!("{}{}{}", &code[..idx], replacement, &code[semi..]);
+            masked_code = strip_comments(&code);
             search_from = idx + replacement.len();
             changed = true;
         }
@@ -4027,6 +4095,8 @@ fn is_sampling_call_name(word: &str) -> bool {
             | "textureLodProj"
             | "textureProjGrad"
             | "textureProjLod"
+            | "textureBias"
+            | "textureProjBias"
             | "texture2D"
             | "tex2D"
             | "tex2DLod"
@@ -4043,6 +4113,9 @@ fn is_sampling_call_name(word: &str) -> bool {
             | "textureGatherOffset"
             | "textureGatherOffsets"
     ) || (word.starts_with("texture") && word.ends_with("Offset"))
+        // Every `*Proj*` spelling (`textureProjBias`, `textureProjLodBias`,
+        // …) takes a vec4 projected coordinate like `textureProj`.
+        || (word.starts_with("texture") && word.contains("Proj"))
         || word.starts_with("texelFetch")
         || word.starts_with("textureGather")
 }
@@ -10335,7 +10408,7 @@ fn collect_int_defines(sources: &[&str]) -> HashMap<String, usize> {
             let mut values: Vec<i64> = Vec::new();
             let mut all_resolved = true;
             for expr in exprs {
-                match eval_int_expr(expr, &out).filter(|v| *v >= 0) {
+                match eval_int_expr_usize_map(expr, &out).filter(|v| *v >= 0) {
                     Some(v) => {
                         if !values.contains(&v) {
                             values.push(v);
@@ -10364,14 +10437,24 @@ fn collect_int_defines(sources: &[&str]) -> HashMap<String, usize> {
     out
 }
 
+/// [`eval_int_expr`] over a non-negative `usize` define map (the
+/// collected-int-defines environment): converts once per call.
+fn eval_int_expr_usize_map(expr: &str, defines: &HashMap<String, usize>) -> Option<i64> {
+    let converted: HashMap<String, i64> = defines
+        .iter()
+        .map(|(k, &v)| (k.clone(), v as i64))
+        .collect();
+    eval_int_expr(expr, &converted)
+}
+
 /// Evaluates a simple integer constant expression (`16 * 2 + 1`, `(N)`, `-3`) over
 /// literals and already-resolved defines. `None` for anything else (calls, floats,
 /// unknown identifiers, division by zero).
-fn eval_int_expr(expr: &str, defines: &HashMap<String, usize>) -> Option<i64> {
+fn eval_int_expr(expr: &str, defines: &HashMap<String, i64>) -> Option<i64> {
     struct P<'a> {
         bytes: &'a [u8],
         pos: usize,
-        defines: &'a HashMap<String, usize>,
+        defines: &'a HashMap<String, i64>,
         depth: usize,
     }
     impl<'a> P<'a> {
@@ -10710,6 +10793,25 @@ fn eval_int_expr(expr: &str, defines: &HashMap<String, usize>) -> Option<i64> {
                 }
                 b'0'..=b'9' => {
                     let start = self.pos;
+                    // Binary literals (`0b101`) are integer constants too.
+                    if self.bytes[self.pos..].starts_with(b"0b")
+                        || self.bytes[self.pos..].starts_with(b"0B")
+                    {
+                        self.pos += 2;
+                        while self.pos < self.bytes.len()
+                            && matches!(self.bytes[self.pos], b'0' | b'1')
+                        {
+                            self.pos += 1;
+                        }
+                        let digits_end = self.pos;
+                        while self.pos < self.bytes.len()
+                            && matches!(self.bytes[self.pos], b'u' | b'U' | b'l' | b'L')
+                        {
+                            self.pos += 1;
+                        }
+                        let s = std::str::from_utf8(&self.bytes[start + 2..digits_end]).ok()?;
+                        return i64::from_str_radix(s, 2).ok();
+                    }
                     // Hex literals (`0x10`) are integer constants too.
                     if self.bytes[self.pos..].starts_with(b"0x")
                         || self.bytes[self.pos..].starts_with(b"0X")
@@ -10818,7 +10920,7 @@ fn eval_int_expr(expr: &str, defines: &HashMap<String, usize>) -> Option<i64> {
                     if self.peek() == Some(b'(') {
                         return None;
                     }
-                    self.defines.get(name).map(|v| *v as i64)
+                    self.defines.get(name).copied()
                 }
                 _ => None,
             }
@@ -11499,7 +11601,10 @@ fn collect_global_const_ints(
     // (to one distinct non-negative value); differing folded values
     // mark it branch-varying and it never enters the environment, so
     // other consts cannot silently fold through a branch-chosen value.
-    let mut env: HashMap<String, usize> = int_defines.clone();
+    let mut env: HashMap<String, i64> = int_defines
+        .iter()
+        .map(|(k, &v)| (k.clone(), v as i64))
+        .collect();
     let mut out: HashMap<String, i64> = HashMap::new();
     let mut varying: std::collections::HashSet<String> = std::collections::HashSet::new();
     for _ in 0..raw.len() {
@@ -11530,7 +11635,7 @@ fn collect_global_const_ints(
             if values.len() == 1 {
                 let v = values[0];
                 out.insert(name.clone(), v);
-                env.insert(name.clone(), v as usize);
+                env.insert(name.clone(), v);
             } else {
                 varying.insert(name.clone());
             }
@@ -11821,6 +11926,10 @@ impl<'a> PreprocCondParser<'a> {
                     i64::from_str_radix(hex, 16).ok()
                 } else if cleaned.starts_with("0b") || cleaned.starts_with("0B") {
                     i64::from_str_radix(&cleaned[2..], 2).ok()
+                } else if cleaned.len() > 1 && cleaned.starts_with('0') {
+                    // Leading-zero literals are octal (`010` is 8): a
+                    // stray 8/9 digit fails closed as invalid octal.
+                    i64::from_str_radix(cleaned, 8).ok()
                 } else {
                     cleaned.parse::<i64>().ok()
                 }
@@ -12089,7 +12198,7 @@ fn upgrade_to_naga_glsl450(
                     // through the collected defines, and re-emit every define it names so
                     // the folded length (and the original expression text) resolves in the
                     // block emitted ahead of the defining `#define` in the body.
-                    if eval_int_expr(len, int_defines_stage)
+                    if eval_int_expr_usize_map(len, int_defines_stage)
                         .and_then(|v| usize::try_from(v).ok())
                         .is_some()
                     {
@@ -13021,13 +13130,10 @@ fn upgrade_to_naga_glsl450(
                                     None
                                 } else {
                                     let expr = rest.split("//").next().unwrap_or(rest).trim();
-                                    let as_usize: HashMap<String, usize> = seq_int_defines
-                                        .iter()
-                                        .filter_map(|(k, &v)| {
-                                            usize::try_from(v).ok().map(|u| (k.clone(), u))
-                                        })
-                                        .collect();
-                                    eval_int_expr(expr, &as_usize)
+                                    // Signed map directly (see the
+                                    // LightingV1 scan twin): chained
+                                    // negatives keep their sign.
+                                    eval_int_expr(expr, &seq_int_defines)
                                 };
                                 match value {
                                     Some(v) => {
@@ -13918,7 +14024,9 @@ fn bracket_dim_count(inner: &str, int_defines: &HashMap<String, usize>) -> usize
         .flatten();
     octal
         .or_else(|| inner.parse::<usize>().ok())
-        .or_else(|| eval_int_expr(inner, int_defines).and_then(|v| usize::try_from(v).ok()))
+        .or_else(|| {
+            eval_int_expr_usize_map(inner, int_defines).and_then(|v| usize::try_from(v).ok())
+        })
         .unwrap_or(1)
 }
 
@@ -14827,7 +14935,7 @@ mod compat_tests {
 
     #[test]
     fn int_expr_consumes_literal_suffixes() {
-        let none: HashMap<String, usize> = HashMap::new();
+        let none: HashMap<String, i64> = HashMap::new();
         assert_eq!(eval_int_expr("16u", &none), Some(16));
         assert_eq!(eval_int_expr("0x10u", &none), Some(16));
         assert_eq!(eval_int_expr("0x10ul + 16L", &none), Some(32));
@@ -14846,6 +14954,13 @@ mod compat_tests {
         assert_eq!(eval_int_expr("(1 << 2) + 1 << 3", &none), Some(40));
         assert_eq!(eval_int_expr("1 << 64", &none), None);
         assert_eq!(eval_int_expr("1 << -1", &none), None);
+        // Binary literals fold like hex (suffixes included).
+        assert_eq!(eval_int_expr("0b1010", &none), Some(10));
+        assert_eq!(eval_int_expr("0b101u + 0B11", &none), Some(8));
+        // Signed define maps chain negatives (`-A` over a negative A).
+        let signed: HashMap<String, i64> = [("A".to_string(), -2i64)].into_iter().collect();
+        assert_eq!(eval_int_expr("-A", &signed), Some(2));
+        assert_eq!(eval_int_expr("A + 5", &signed), Some(3));
     }
 
     #[test]
@@ -15987,7 +16102,7 @@ mod compat_tests {
             assert!(declared_integer_names(&isrc).contains("g_I"), "{q}");
         }
         // (25) Div/rem by zero plus negating MIN fail closed.
-        let empty: HashMap<String, usize> = HashMap::new();
+        let empty: HashMap<String, i64> = HashMap::new();
         assert_eq!(eval_int_expr("1 << 4", &empty), Some(16));
         assert_eq!(eval_int_expr("5 / 0", &empty), None);
         assert_eq!(eval_int_expr("5 % 0", &empty), None);

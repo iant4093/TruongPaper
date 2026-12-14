@@ -157,6 +157,32 @@ if (typeof (g as { window?: unknown }).window === 'undefined' && !('sessionStora
     'length', 'getItem', 'setItem', 'removeItem', 'clear', 'key',
     ...Object.getOwnPropertyNames(Object.prototype),
   ]);
+  // Round-49 #98: reserved reads are gated on the ACTUAL prototype
+  // chain of the target, not the static RESERVED_NAMES set: the
+  // native legacy platform object resolves named reads through
+  // whatever prototype the object currently has, so
+  // `Object.setPrototypeOf(s, null)` un-reserves every name (a
+  // 'length' ITEM then reads back as a normal named property), and
+  // a replacement prototype's own members win instead. Walking the
+  // chain above the target (never the target's own shadow props)
+  // reproduces both shapes; the static set remains the fast path
+  // for the unmodified chain.
+  const interfaceMemberOnChain = (target: object, prop: string): { found: boolean; value: unknown } => {
+    let proto: object | null = Object.getPrototypeOf(target);
+    while (proto) {
+      const desc = Object.getOwnPropertyDescriptor(proto, prop);
+      if (desc) {
+        if ('value' in desc) return { found: true, value: desc.value };
+        // Accessor: the brand-checked length getter must run with
+        // the proxy (receiver) as `this`, like the call-site read.
+        return { found: true, value: desc.get ? desc.get.call(sessionStorageStub) : undefined };
+      }
+      proto = Object.getPrototypeOf(proto);
+    }
+    return { found: false, value: undefined };
+  };
+  const isReservedOnChain = (target: object, prop: string): boolean =>
+    RESERVED_NAMES.has(prop) && interfaceMemberOnChain(target, prop).found;
   // Round-47 #98: symbol-named props live on a SIDE MAP, like the native
   // Storage's ordinary symbol backings: `s[sym] = v` reads back raw
   // (uncoerced — a number/object value round-trips as itself, NOT
@@ -195,13 +221,19 @@ if (typeof (g as { window?: unknown }).window === 'undefined' && !('sessionStora
       // through the prototype with the proxy as receiver keeps the
       // brand-checked length getter/methods working.
       if (typeof prop === 'string' && RESERVED_NAMES.has(prop)) {
-        return Reflect.get(sessionStorageProto, prop, receiver);
+        // Round-49 #98: gated on the ACTUAL chain — an unmodified
+        // chain resolves the interface member; after
+        // `setPrototypeOf(s, null)` (or a replacement prototype)
+        // the name is un-reserved and falls through to the item /
+        // chain read below, exactly like the native object.
+        const member = interfaceMemberOnChain(target, prop);
+        if (member.found) return member.value;
       }
       // nc-shadow backing values are suppressed once the item itself is
       // gone (removeItem/clear): the stale target value must not resurface
       // as a named read after the item left the Map.
       if (typeof prop === 'string' && shadowProps.has(prop) && !data.has(prop)) return undefined;
-      if (typeof prop === 'string' && !RESERVED_NAMES.has(prop) && data.has(prop)) return data.get(prop);
+      if (typeof prop === 'string' && !isReservedOnChain(target, prop) && data.has(prop)) return data.get(prop);
       return Reflect.get(target, prop, receiver);
     },
     has(target, prop) {
@@ -211,7 +243,7 @@ if (typeof (g as { window?: unknown }).window === 'undefined' && !('sessionStora
       // (only observable after the item was removed — see the round-47
       // leg's documented divergence).
       if (typeof prop === 'string' && shadowProps.has(prop)) return true;
-      if (typeof prop === 'string' && !RESERVED_NAMES.has(prop) && data.has(prop)) return true;
+      if (typeof prop === 'string' && !isReservedOnChain(target, prop) && data.has(prop)) return true;
       return Reflect.has(target, prop);
     },
     set(_target, prop, value) {
@@ -246,7 +278,7 @@ if (typeof (g as { window?: unknown }).window === 'undefined' && !('sessionStora
       }
       // Deleting an itemless reserved name is a no-op success natively:
       // the interface member itself is not deletable through the proxy.
-      if (typeof prop === 'string' && RESERVED_NAMES.has(prop)) return true;
+      if (typeof prop === 'string' && isReservedOnChain(target, prop)) return true;
       return Reflect.deleteProperty(target, prop);
     },
     defineProperty(_target, prop, descriptor) {
@@ -291,13 +323,15 @@ if (typeof (g as { window?: unknown }).window === 'undefined' && !('sessionStora
       }
       return true;
     },
-    ownKeys() {
+    ownKeys(target) {
       // Native Storage own keys are exactly the NON-reserved item keys
       // (methods and `length` live on the prototype/interface, and a
       // reserved-named item is not an own named property either).
       // nc-shadow keys are always included (the ownKeys invariant requires
       // every non-configurable target key in the result).
-      const keys = [...data.keys()].filter((k) => !RESERVED_NAMES.has(k));
+      // Round-49 #98: reservation keys off the ACTUAL chain — after
+      // `setPrototypeOf(s, null)` a 'length' item IS an own key natively.
+      const keys = [...data.keys()].filter((k) => !isReservedOnChain(target, k));
       for (const k of shadowProps.keys()) if (!keys.includes(k)) keys.push(k);
       return keys;
     },
@@ -311,26 +345,35 @@ if (typeof (g as { window?: unknown }).window === 'undefined' && !('sessionStora
       if (typeof prop === 'string' && shadowProps.has(prop)) {
         return { value: data.get(prop) ?? shadowProps.get(prop), writable: true, enumerable: true, configurable: false };
       }
-      if (typeof prop === 'string' && RESERVED_NAMES.has(prop)) return undefined;
+      if (typeof prop === 'string' && isReservedOnChain(target, prop)) return undefined;
       if (typeof prop === 'string' && data.has(prop)) {
         return { value: data.get(prop), writable: true, enumerable: true, configurable: true };
       }
       return Reflect.getOwnPropertyDescriptor(target, prop);
     },
   });
+  // Round-49 #98: the global descriptors match the providers — both
+  // Node's native webstorage and vitest's jsdom populate expose
+  // `sessionStorage` as an ACCESSOR ({get, set, enumerable: true,
+  // configurable: true}), not a writable data property, and
+  // `Storage` as a non-enumerable data property. A data-descriptor
+  // stub diverged on assignment/deletion shape (and on
+  // `Object.keys(globalThis)` visibility for Storage).
+  let sessionStorageValue: unknown = sessionStorageStub;
   Object.defineProperty(g, 'sessionStorage', {
     configurable: true,
     enumerable: true,
-    writable: true,
-    value: sessionStorageStub,
+    get: () => sessionStorageValue,
+    set: (v: unknown) => { sessionStorageValue = v; },
   });
   // Round-45 #98: expose the Storage-shaped constructor alongside the
   // stub (absent on Node 22 without --experimental-webstorage; present
   // natively on Node 25+/browsers, where this branch never runs).
+  // Round-49 #98: enumerable:false to match every provider.
   if (!('Storage' in g)) {
     Object.defineProperty(g, 'Storage', {
       configurable: true,
-      enumerable: true,
+      enumerable: false,
       writable: true,
       value: StorageStub,
     });

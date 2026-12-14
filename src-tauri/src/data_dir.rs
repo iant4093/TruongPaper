@@ -1572,14 +1572,17 @@ fn marker_matches(marker_old: &Path, expected_old: &Path) -> bool {
     };
     let marker_variants = expanded_dir_variants(&[marker_old.to_string_lossy().into_owned()]);
     let expected_variants = expanded_dir_variants(&[expected_old.to_string_lossy().into_owned()]);
+    // Physical compare only: a lexical-normalized-only match is NOT
+    // enough — `<root>\link\..\old` lexically collapses to `<root>\old`
+    // even when `link` is a junction to elsewhere (so the two spellings
+    // name different physical folders). The expanded variants already
+    // carry physical spellings (canonicalized longest-existing-ancestor
+    // forms and `read_link`-resolved targets), so a genuine alias match
+    // still intersects here directly.
     if marker_variants.iter().any(|marker_variant| {
-        expected_variants.iter().any(|expected_variant| {
-            variant_eq(marker_variant, expected_variant)
-                || variant_eq(
-                    &lexical_normalize_dir(marker_variant),
-                    &lexical_normalize_dir(expected_variant),
-                )
-        })
+        expected_variants
+            .iter()
+            .any(|expected_variant| variant_eq(marker_variant, expected_variant))
     }) {
         return true;
     }
@@ -1716,19 +1719,31 @@ pub fn checkpoint_db_file(path: &Path) -> rusqlite::Result<()> {
 enum DbPresence {
     Present,
     Absent,
+    /// The DB path exists (per `symlink_metadata`) but is blocked by a
+    /// non-regular entry: a directory, or a symlink whose target is
+    /// missing (dangling) or not a regular file. A dangling symlink is
+    /// NOT absence: following it yields `NotFound`, which previously
+    /// read as `Absent` and silently routed startup to the new folder
+    /// with a fresh DB, stranding the library behind the link.
+    Blocked,
     Unknown(std::io::Error),
 }
 
 fn db_presence(path: &Path) -> DbPresence {
-    match std::fs::metadata(path) {
+    // `symlink_metadata` first: it does not follow the final component,
+    // so a dangling symlink reports `Ok` (an entry is there) instead of
+    // the `NotFound` a following `metadata` would produce.
+    match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.is_file() => DbPresence::Present,
-        Ok(_) => DbPresence::Unknown(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!(
-                "database path {} exists but is not a regular file",
-                path.display()
-            ),
-        )),
+        Ok(meta) if meta.file_type().is_symlink() => {
+            // A symlink to a regular file is a present database; a
+            // dangling symlink (or one to a non-file) blocks the path.
+            match std::fs::metadata(path) {
+                Ok(target) if target.is_file() => DbPresence::Present,
+                _ => DbPresence::Blocked,
+            }
+        }
+        Ok(_) => DbPresence::Blocked,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => DbPresence::Absent,
         Err(err) => DbPresence::Unknown(err),
     }
@@ -1737,8 +1752,19 @@ fn db_presence(path: &Path) -> DbPresence {
 /// The first present-unknown DB-presence error among `paths`, if any.
 fn db_presence_unknown_error(paths: &[PathBuf]) -> Option<std::io::Error> {
     for path in paths {
-        if let DbPresence::Unknown(err) = db_presence(path) {
-            return Some(err);
+        match db_presence(path) {
+            DbPresence::Unknown(err) => return Some(err),
+            DbPresence::Blocked => {
+                return Some(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "database path {} exists but is blocked by a non-regular \
+                         or dangling-symlink entry",
+                        path.display()
+                    ),
+                ));
+            }
+            DbPresence::Present | DbPresence::Absent => {}
         }
     }
     None
@@ -1834,6 +1860,20 @@ pub fn choose_and_migrate(
                     "could not determine whether the app data database exists while resuming \
                      the move from {} to {} ({err}); keeping the old folder for this launch \
                      and preserving the migration marker for the next launch",
+                    marker_old.display(),
+                    new_dir.display()
+                );
+                return (old_dir.to_path_buf(), None);
+            }
+            // Blocked (dangling symlink / non-file at a DB path) is not
+            // absence: fail loudly to the old folder with the marker
+            // preserved, never silently route past the blocked library.
+            (DbPresence::Blocked, _) | (_, DbPresence::Blocked) => {
+                tracing::error!(
+                    "the app data database path is blocked by a non-regular or \
+                     dangling-symlink entry while resuming the move from {} to {}; \
+                     keeping the old folder for this launch and preserving the \
+                     migration marker for the next launch",
                     marker_old.display(),
                     new_dir.display()
                 );
@@ -1969,6 +2009,20 @@ pub fn choose_and_migrate(
                 "could not determine whether the app data database exists in {} or {} \
                  ({err}); keeping the old folder for this launch so the check is retried \
                  on the next launch",
+                old_dir.display(),
+                new_dir.display()
+            );
+            return (old_dir.to_path_buf(), None);
+        }
+        // Blocked is not Absent: a dangling symlink at the old DB path
+        // must not fall into the `(_, Absent) => new folder` arm below
+        // and silently strand the library behind the link. Fail loudly
+        // to the old folder (no marker write, no move, no fresh DB).
+        (DbPresence::Blocked, _) | (_, DbPresence::Blocked) => {
+            tracing::error!(
+                "the app data database path in {} or {} is blocked by a non-regular \
+                 or dangling-symlink entry; keeping the old folder for this launch \
+                 so the check is retried on the next launch",
                 old_dir.display(),
                 new_dir.display()
             );
@@ -3731,15 +3785,19 @@ pub fn rewrite_moved_paths(
     )?;
     if has_wallpaper_table {
         let rows: Vec<(i64, Option<String>, Option<String>)> = {
-            // Non-TEXT `install_dir`/`preview_path` values (blob/int/
-            // real) are skipped (`typeof` in SQL; NULLs stay decodable
-            // as `None`): decoding one as `String` previously aborted
-            // the whole rewrite transaction over a row no prefix
-            // rewrite could ever apply to.
+            // Per-column TEXT gating: a non-TEXT value (blob/int/real)
+            // in one column reads as NULL for that column only (the
+            // `CASE` yields NULL), while a TEXT value in the *other*
+            // column is still rewritten — gating the row on both
+            // columns previously skipped a rewritable TEXT
+            // `install_dir` merely because `preview_path` was a BLOB.
+            // NULLs stay decodable as `None`.
             let mut stmt = tx.prepare(
-                "SELECT rowid, install_dir, preview_path FROM wallpaper_configs \
-                 WHERE (install_dir IS NULL OR typeof(install_dir) = 'text') \
-                   AND (preview_path IS NULL OR typeof(preview_path) = 'text')",
+                "SELECT rowid, \
+                        CASE WHEN typeof(install_dir) = 'text' THEN install_dir END, \
+                        CASE WHEN typeof(preview_path) = 'text' THEN preview_path END \
+                 FROM wallpaper_configs \
+                 WHERE typeof(install_dir) = 'text' OR typeof(preview_path) = 'text'",
             )?;
             let mapped = stmt.query_map([], |r| {
                 Ok((
@@ -3764,13 +3822,22 @@ pub fn rewrite_moved_paths(
             let new_preview = preview_path
                 .as_deref()
                 .map(|v| rewrite_dir_prefix_expanded(v, &old_variants, &new, &link_rels));
-            if new_install != install_dir || new_preview != preview_path {
+            // Per-column updates only: writing both columns would
+            // overwrite a non-TEXT value in the untouched column
+            // (read here as NULL) with NULL.
+            if new_install != install_dir {
                 tx.execute(
-                    "UPDATE wallpaper_configs SET install_dir = ?1, preview_path = ?2 WHERE rowid = ?3",
-                    params![new_install, new_preview, rowid],
+                    "UPDATE wallpaper_configs SET install_dir = ?1 WHERE rowid = ?2",
+                    params![new_install, rowid],
                 )?;
-                changed += usize::from(new_install != install_dir)
-                    + usize::from(new_preview != preview_path);
+                changed += 1;
+            }
+            if new_preview != preview_path {
+                tx.execute(
+                    "UPDATE wallpaper_configs SET preview_path = ?1 WHERE rowid = ?2",
+                    params![new_preview, rowid],
+                )?;
+                changed += 1;
             }
         }
     }
@@ -3803,13 +3870,15 @@ pub fn rewrite_moved_paths(
     // the marker instead of being invisible to both).
     let mut remaining = 0usize;
     if has_wallpaper_table {
-        // Same non-TEXT skip as the rewrite scan above: a row the
-        // rewrite skipped must not abort the coverage check (and
-        // strand the marker forever) either.
+        // Same per-column non-TEXT skip as the rewrite scan above: a
+        // non-TEXT column reads as NULL and is not counted, but a TEXT
+        // column in the same row still counts per-column — gating the
+        // row on both columns hid a still-old TEXT `install_dir`
+        // behind a BLOB `preview_path` and cleared the marker early.
         let mut stmt = conn.prepare(
-            "SELECT install_dir, preview_path FROM wallpaper_configs \
-             WHERE (install_dir IS NULL OR typeof(install_dir) = 'text') \
-               AND (preview_path IS NULL OR typeof(preview_path) = 'text')",
+            "SELECT CASE WHEN typeof(install_dir) = 'text' THEN install_dir END, \
+                    CASE WHEN typeof(preview_path) = 'text' THEN preview_path END \
+             FROM wallpaper_configs",
         )?;
         let mapped = stmt.query_map([], |r| {
             Ok((

@@ -3126,3 +3126,297 @@ describe('round-48 #94 round11 legs', () => {
     }
   });
 });
+
+describe('round-49 #94 round11 legs', () => {
+  it('malformed savePreset RESULT legs (foreign store double): null/42/string/array/{}/non-string or blank id or name/throwing getters all keep the typed name + show the invalid-preset alert + leave selection untouched; per-read-varying id is single-read; good retry then lands', async () => {
+    const night = { presetId: 'p1', wallpaperId: 'workshop:1', name: 'Night', properties: {}, adjustments: {} };
+    useAppStore.setState({ presetsByWallpaper: { 'workshop:1': [night as never] } });
+    const goodPreset = { presetId: 'p-new49', wallpaperId: 'workshop:1', name: 'Malformed49', properties: {}, adjustments: {} };
+    let nextResult: unknown = null;
+    const saveStub = vi.fn(async () => nextResult);
+    useAppStore.setState({ savePreset: saveStub as never });
+    render(<PresetBar wallpaperId="workshop:1" />);
+    const nameInput = () => screen.getByLabelText('Preset name') as HTMLInputElement;
+    const combo = () => screen.getByRole('combobox', { name: 'Preset' });
+    // Apply Night first so the rollback/selection baseline is non-trivial.
+    fireEvent.click(combo());
+    await act(async () => { fireEvent.click(await screen.findByRole('option', { name: /Night/ })); });
+    await waitFor(() => expect(combo().textContent).toContain('Preset: Night'));
+    const throwingField = (field: string) => {
+      const rec: Record<string, unknown> = { presetId: 'p-throw49', wallpaperId: 'workshop:1', name: 'Throw49' };
+      Object.defineProperty(rec, field, {
+        configurable: true, enumerable: true,
+        get() { throw new Error(`${field} getter exploded49`); },
+      });
+      return rec;
+    };
+    let varyReads = 0;
+    const varyingId: Record<string, unknown> = { wallpaperId: 'workshop:1', name: 'Vary49' };
+    Object.defineProperty(varyingId, 'presetId', {
+      configurable: true, enumerable: true,
+      get() {
+        varyReads += 1;
+        return varyReads === 1 ? 'p-new49' : 'p-evil49';
+      },
+    });
+    const malformedResults: Array<{ label: string; result: unknown }> = [
+      { label: 'null', result: null },
+      { label: 'undefined', result: undefined },
+      { label: 'number', result: 42 },
+      { label: 'string', result: 'a-preset' },
+      { label: 'array', result: ['p-x', 'X49'] },
+      { label: 'empty object', result: {} },
+      { label: 'numeric presetId', result: { presetId: 123, wallpaperId: 'workshop:1', name: 'X49' } },
+      { label: 'blank presetId', result: { presetId: '   ', wallpaperId: 'workshop:1', name: 'X49' } },
+      { label: 'numeric name', result: { presetId: 'p-x', wallpaperId: 'workshop:1', name: 42 } },
+      { label: 'missing name', result: { presetId: 'p-x', wallpaperId: 'workshop:1' } },
+      { label: 'throwing presetId getter', result: throwingField('presetId') },
+      { label: 'throwing name getter', result: throwingField('name') },
+    ];
+    for (const { label, result } of malformedResults) {
+      nextResult = result;
+      saveStub.mockClear();
+      fireEvent.change(nameInput(), { target: { value: 'Malformed49' } });
+      await act(async () => { fireEvent.submit(nameInput().closest('form')!); });
+      await waitFor(() => expect(screen.getByRole('alert').textContent, label)
+        .toBe('The returned preset was invalid, so the save was not trusted. Your preset name was kept — try again.'));
+      expect(saveStub, label).toHaveBeenCalledTimes(1);
+      expect(saveStub, label).toHaveBeenCalledWith('workshop:1', 'Malformed49');
+      expect(nameInput().value, label).toBe('Malformed49'); // typed name KEPT for retry
+      expect(combo().textContent, label).toContain('Preset: Night'); // selection untouched
+      expect(screen.queryByRole('status'), label).toBeNull();
+      // Save released: button live again for the next attempt.
+      expect((screen.getByRole('button', { name: 'Save preset' }) as HTMLButtonElement).disabled, label).toBe(false);
+    }
+    // Per-read-varying presetId: read ONCE at the guard (first value
+    // wins) — a second read would smuggle 'p-evil49' into the applied
+    // target/selection. Both ids are LIVE (distinct names), so the
+    // combo label discriminates which captured id was used.
+    useAppStore.setState({
+      presetsByWallpaper: { 'workshop:1': [
+        night,
+        { presetId: 'p-new49', wallpaperId: 'workshop:1', name: 'Captured49', properties: {}, adjustments: {} },
+        { presetId: 'p-evil49', wallpaperId: 'workshop:1', name: 'Evil49', properties: {}, adjustments: {} },
+      ] as never },
+    });
+    nextResult = varyingId;
+    varyReads = 0;
+    saveStub.mockClear();
+    await act(async () => { fireEvent.submit(nameInput().closest('form')!); });
+    await waitFor(() => expect(screen.getByRole('status').textContent).toBe('Saved "Vary49"'));
+    expect(varyReads).toBe(1);
+    expect(combo().textContent).toContain('Preset: Captured49');
+    expect(combo().textContent).not.toContain('Evil49');
+    expect(nameInput().value).toBe('');
+    // Good retry control: a well-formed result lands normally.
+    useAppStore.setState({
+      presetsByWallpaper: { 'workshop:1': [night, goodPreset] as never },
+    });
+    nextResult = goodPreset;
+    saveStub.mockClear();
+    fireEvent.change(nameInput(), { target: { value: 'Malformed49' } });
+    await act(async () => { fireEvent.submit(nameInput().closest('form')!); });
+    await waitFor(() => expect(screen.getByRole('status').textContent).toBe('Saved "Malformed49"'));
+    expect(saveStub).toHaveBeenCalledTimes(1);
+    expect(combo().textContent).toContain('Preset: Malformed49');
+    expect(nameInput().value).toBe('');
+  });
+
+  it('seq-form export leg: a seq-form playlist entry (seq items included) exports as canonical MAP form with its referenced preset included (never dropped, never refused)', async () => {
+    const referenced = { presetId: 'keep-seq49', wallpaperId: 'workshop:1', name: 'SeqNight49', properties: { rain: 1 }, adjustments: {} };
+    const unreferenced = { presetId: 'drop-seq49', wallpaperId: 'workshop:2', name: 'Other49', properties: {}, adjustments: {} };
+    useAppStore.setState({
+      playlistsLoaded: true, loaded: true, savedAlbumsLoaded: true, presetsLoaded: true,
+      // Serde seq form as a foreign store entry might carry it:
+      // [id, name, mode, interval, items(seq), transition(seq)].
+      playlists: [[
+        'pl-seq49', ' Seq49 ', 'mixed', 120,
+        [['workshop', ' workshop:1 '], ['photo_api_draw']],
+        ['crossfade', 1.5],
+      ] as never],
+      presetsByWallpaper: { 'workshop:1': [referenced as never], 'workshop:2': [unreferenced as never] },
+      savedAlbums: [
+        { albumSlug: 'cape-horn-11-7', displayName: 'Cape Horn', albumUrl: '', isEnabled: true, addedAt: 0 } as never,
+      ],
+    });
+    render(<PlaylistsView />);
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Save playlists to a file/ })); });
+    expect(saveMock).toHaveBeenCalledTimes(1);
+    const call = invokeMock.mock.calls.find(([cmd]) => cmd === 'playlist_export');
+    expect(call).toBeTruthy();
+    const exported = JSON.parse((call![1] as { contents: string }).contents);
+    // Canonical map-form file: trimmed id/name, map items, map transition.
+    expect(exported.playlists).toEqual([{
+      playlistId: 'pl-seq49', name: 'Seq49', mode: 'mixed', intervalSeconds: 120,
+      items: [{ kind: 'workshop', wallpaperId: 'workshop:1' }, { kind: 'photo_api_draw' }],
+      transition: { type: 'crossfade', durationSeconds: 1.5 },
+    }]);
+    // The seq item's workshop id references workshop:1's preset (a raw
+    // `.kind` read would miss it and silently drop the preset).
+    expect(exported.presets).toEqual([referenced]);
+    expect(exported.albumSlugs).toEqual(['cape-horn-11-7']);
+    await waitFor(() => expect(useFeedback.getState().toasts).toEqual(
+      expect.arrayContaining([expect.objectContaining({ tone: 'success', message: 'Playlists saved to a file' })]),
+    ));
+  });
+
+  it('PresetBar busy-bail LIST-REPLACEMENT twin: queued Day pick behind gated Night; the list is wholesale-replaced deleting Day AND busy seeded — bail does not resurrect the deleted selection (stays placeholder, no Day invoke, no toast), then a fresh Night pick applies', async () => {
+    useAppStore.setState({
+      presetsByWallpaper: { 'workshop:1': [
+        { presetId: 'p1', wallpaperId: 'workshop:1', name: 'Night', properties: {}, adjustments: {} } as never,
+        { presetId: 'p2', wallpaperId: 'workshop:1', name: 'Day', properties: {}, adjustments: {} } as never,
+      ] },
+    });
+    const appliedIds: string[] = [];
+    let releaseA!: () => void;
+    const gateA = new Promise<void>((resolve) => { releaseA = resolve; });
+    invokeMock.mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === 'wallpaper_apply_preset') {
+        const presetId = (args as { presetId: string }).presetId;
+        appliedIds.push(presetId);
+        if (presetId === 'p1') await gateA;
+      }
+      return null;
+    });
+    render(<PresetBar wallpaperId="workshop:1" />);
+    const combo = () => screen.getByRole('combobox', { name: 'Preset' });
+    try {
+      fireEvent.click(combo());
+      await act(async () => { fireEvent.click(await screen.findByRole('option', { name: /Night/ })); });
+      await waitFor(() => expect(appliedIds).toEqual(['p1']));
+      fireEvent.click(combo());
+      await act(async () => { fireEvent.click(await screen.findByRole('option', { name: /Day/ })); });
+      expect(combo().textContent).toContain('Preset: Day'); // queued selection
+      // Wholesale replacement deletes Day (reconcile clears the
+      // selection) while Day sits in the chain, THEN busy is seeded.
+      await act(async () => {
+        useAppStore.setState({
+          presetsByWallpaper: { 'workshop:1': [
+            { presetId: 'p1', wallpaperId: 'workshop:1', name: 'Night', properties: {}, adjustments: {} } as never,
+          ] },
+        });
+      });
+      expect(combo().textContent).toContain('Choose a preset'); // reconciled clear
+      await act(async () => { setPlaylistsBusy({ importingPlaylists: true }); });
+      await act(async () => { releaseA(); });
+      await act(async () => {});
+      await act(async () => {});
+      // Day's post-chain turn: busy bail, but selectedRef no longer
+      // equals Day (reconcile cleared it) so NO rollbackSelection —
+      // the selection stays at the placeholder (NOT rolled back to
+      // Night as in the non-replacement twin), no Day invoke, no toast.
+      expect(appliedIds).toEqual(['p1']);
+      expect(combo().textContent).toContain('Choose a preset');
+      expect(combo().textContent).not.toContain('Day');
+      expect(useFeedback.getState().toasts).toEqual([]);
+    } finally {
+      await act(async () => { setPlaylistsBusy({ savingDraft: false, importingPlaylists: false, deletingPlaylist: false }); });
+    }
+    // Released: a fresh Night pick applies clean.
+    fireEvent.click(combo());
+    await act(async () => { fireEvent.click(await screen.findByRole('option', { name: /Night/ })); });
+    await waitFor(() => expect(combo().textContent).toContain('Preset: Night'));
+    expect(appliedIds).toEqual(['p1', 'p1']);
+  });
+
+  it('onSave double-submit (flushed): a second form submit while the first save is gated is refused by the saving guard — exactly one save invoke; after settle a fresh submit saves again', async () => {
+    useAppStore.setState({ presetsByWallpaper: { 'workshop:1': [] } });
+    let releaseSave!: (preset: unknown) => void;
+    const saveGate = new Promise<unknown>((resolve) => { releaseSave = resolve; });
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'wallpaper_save_preset') return saveGate;
+      return null;
+    });
+    render(<PresetBar wallpaperId="workshop:1" />);
+    const nameInput = () => screen.getByLabelText('Preset name') as HTMLInputElement;
+    fireEvent.change(nameInput(), { target: { value: 'Double49' } });
+    await act(async () => { fireEvent.submit(nameInput().closest('form')!); });
+    await waitFor(() => expect((screen.getByRole('button', { name: 'Save preset' }) as HTMLButtonElement).disabled).toBe(true));
+    await act(async () => { fireEvent.submit(nameInput().closest('form')!); });
+    await act(async () => { fireEvent.submit(nameInput().closest('form')!); });
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'wallpaper_save_preset')).toHaveLength(1);
+    await act(async () => {
+      releaseSave({ presetId: 'p-double49', wallpaperId: 'workshop:1', name: 'Double49', properties: {}, adjustments: {} });
+    });
+    await waitFor(() => expect(screen.getByRole('status').textContent).toBe('Saved "Double49"'));
+    expect(nameInput().value).toBe('');
+    // Fresh submit after settle saves again (no wedged saving flag).
+    fireEvent.change(nameInput(), { target: { value: 'Double49' } });
+    await act(async () => { fireEvent.submit(nameInput().closest('form')!); });
+    await waitFor(() => expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'wallpaper_save_preset')).toHaveLength(2));
+  });
+
+  it('onSave double-submit SAME-TICK: two submits dispatched in one task (before any re-render) still produce exactly one save invoke (the claim is registered synchronously at the first submit)', async () => {
+    useAppStore.setState({ presetsByWallpaper: { 'workshop:1': [] } });
+    let releaseSave!: (preset: unknown) => void;
+    const saveGate = new Promise<unknown>((resolve) => { releaseSave = resolve; });
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'wallpaper_save_preset') return saveGate;
+      return null;
+    });
+    render(<PresetBar wallpaperId="workshop:1" />);
+    const nameInput = () => screen.getByLabelText('Preset name') as HTMLInputElement;
+    fireEvent.change(nameInput(), { target: { value: 'SameTick49' } });
+    const form = nameInput().closest('form')!;
+    // Both submits in ONE act/task: the second handler runs before the
+    // first submit's `saving` state re-render — only a synchronous
+    // guard (the busy claim registered at submit entry) can refuse it.
+    await act(async () => {
+      fireEvent.submit(form);
+      fireEvent.submit(form);
+    });
+    await act(async () => {});
+    try {
+      expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'wallpaper_save_preset')).toHaveLength(1);
+    } finally {
+      // Always release the gate (even when the count assert fails) so
+      // this bar's busy claim cannot strand into later tests.
+      await act(async () => {
+        releaseSave({ presetId: 'p-sametick49', wallpaperId: 'workshop:1', name: 'SameTick49', properties: {}, adjustments: {} });
+      });
+      await act(async () => {});
+    }
+    await waitFor(() => expect(screen.getByRole('status').textContent).toBe('Saved "SameTick49"'));
+  });
+
+  it('settle save-PRIMARY refocus: focus held by the SAVE button through a gated save (name touched mid-flight so Save stays enabled at settle) — settle hands focus back to the SAVE button itself, not the name fallback', async () => {
+    useAppStore.setState({ presetsByWallpaper: { 'workshop:1': [] } });
+    let releaseSave!: (preset: unknown) => void;
+    const saveGate = new Promise<unknown>((resolve) => { releaseSave = resolve; });
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'wallpaper_save_preset') return saveGate;
+      return null;
+    });
+    render(<PresetBar wallpaperId="workshop:1" />);
+    const nameInput = () => screen.getByLabelText('Preset name') as HTMLInputElement;
+    const saveBtn = () => screen.getByRole('button', { name: 'Save preset' }) as HTMLButtonElement;
+    const strandFocusToBodyInsideBar = () => {
+      const bar = document.querySelector('.preset-bar')!;
+      const temp = document.createElement('button');
+      temp.type = 'button';
+      temp.textContent = 'tmp49';
+      bar.appendChild(temp);
+      temp.focus();
+      temp.blur();
+      temp.remove();
+    };
+    fireEvent.change(nameInput(), { target: { value: 'Primary49' } });
+    await act(async () => { saveBtn().focus(); });
+    expect(document.activeElement).toBe(saveBtn());
+    await act(async () => { fireEvent.submit(nameInput().closest('form')!); });
+    expect(saveBtn().disabled).toBe(true); // disabled mid-save (focus would drop in a real browser)
+    // Touch the name mid-flight (the input is disabled, but a queued
+    // edit landing here means the name is NOT cleared at settle, so
+    // the Save button is ENABLED again when the settle refocus runs).
+    await act(async () => { fireEvent.change(nameInput(), { target: { value: 'Primary49 touched' } }); });
+    await act(async () => { strandFocusToBodyInsideBar(); });
+    expect(document.activeElement).toBe(document.body);
+    await act(async () => {
+      releaseSave({ presetId: 'p-primary49', wallpaperId: 'workshop:1', name: 'Primary49', properties: {}, adjustments: {} });
+    });
+    await waitFor(() => expect(screen.getByRole('status').textContent).toBe('Saved "Primary49"'));
+    expect(saveBtn().disabled).toBe(false); // touched name kept => Save enabled at settle
+    await waitFor(() => expect(document.activeElement).toBe(saveBtn()));
+    expect(document.activeElement).not.toBe(nameInput());
+  });
+});

@@ -2212,4 +2212,98 @@ describe('GpuPicker', () => {
     expect(screen.queryByRole('listbox')).toBeNull();
     expect(onChange).not.toHaveBeenCalled();
   });
+
+  it('round-49 #96: NON-STRING value legs — 42/null/true/object/undefined saved values never throw (loading or landed), land on auto (recommended GPU), never pose as a "(not found)" option, and picking a GPU still emits its adapter key', async () => {
+    for (const badValue of [42, null, true, { gpu: 'x' }, undefined] as const) {
+      invokeMock.mockResolvedValue(twoGpus);
+      const onChange = vi.fn();
+      const view = render(<GpuPicker value={badValue as never} onChange={onChange} />);
+      const combo = screen.getByRole('combobox', { name: 'Graphics card' });
+      // Lands on auto => the RECOMMENDED adapter (NVIDIA in this fixture).
+      await waitFor(() => expect(combo.textContent, String(badValue)).toContain('NVIDIA GeForce RTX 4080 (dedicated, recommended)'));
+      expect(combo.textContent, String(badValue)).not.toContain('(not found)');
+      expect(combo.textContent, String(badValue)).not.toContain('(loading');
+      // Picking AMD still emits its adapter key from the auto landing.
+      await act(async () => { fireEvent.click(combo); });
+      await act(async () => { fireEvent.click(screen.getByRole('option', { name: 'AMD Radeon(TM) Graphics (integrated)' })); });
+      expect(onChange, String(badValue)).toHaveBeenCalledWith('adapter:AMD Radeon(TM) Graphics');
+      view.unmount();
+    }
+  });
+
+  it('round-49 #96: options EMPTY list — an empty adapter list offers only Automatic (no in-use line, no one-GPU subtitle), and a later non-empty reload for the same value replaces the options', async () => {
+    vi.useFakeTimers();
+    try {
+      let list: unknown = [];
+      invokeMock.mockImplementation(async () => list);
+      const view = render(<GpuPicker value="auto" onChange={vi.fn()} />);
+      await act(async () => {});
+      const combo = screen.getByRole('combobox', { name: 'Graphics card' });
+      expect(combo.textContent).toContain('Automatic (recommended)');
+      expect(screen.queryByRole('status')).toBeNull(); // no in-use adapter in an empty list
+      expect(document.body.textContent).not.toContain('This computer has one GPU.');
+      await act(async () => { fireEvent.click(combo); });
+      expect(screen.getAllByRole('option').map((o) => o.textContent)).toEqual(['Automatic (recommended)']);
+      await act(async () => { fireEvent.keyDown(combo, { key: 'Escape' }); });
+      // The empty list keeps retrying (bounded backoff): when a GPU
+      // finally enumerates, the options gain it without a remount.
+      list = twoGpus;
+      await vi.advanceTimersByTimeAsync(600); // first retry (500ms backoff)
+      await act(async () => {});
+      await vi.waitFor(() => expect(combo.textContent).toContain('NVIDIA GeForce RTX 4080 (dedicated, recommended)'));
+      view.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('round-49 #96: options SHRINK-to-empty on the same-value reload — a landed 2-GPU list whose 2500ms reload returns [] RETAINS the landed options while retrying (never blanks to auto-only); a VALUE change to an empty list shrinks to auto + the loading placeholder', async () => {
+    vi.useFakeTimers();
+    try {
+      let calls = 0;
+      invokeMock.mockImplementation(async () => {
+        calls += 1;
+        return calls === 1 ? twoGpus : [];
+      });
+      const view = render(<GpuPicker value="auto" onChange={vi.fn()} />);
+      await act(async () => {});
+      const combo = screen.getByRole('combobox', { name: 'Graphics card' });
+      await vi.waitFor(() => expect(combo.textContent).toContain('NVIDIA GeForce RTX 4080 (dedicated, recommended)'));
+      // The 2500ms post-change reload now returns [] (enumeration
+      // hiccup): the landed list is RETAINED (options stay both GPUs),
+      // only the retry chain continues in the background.
+      await vi.advanceTimersByTimeAsync(2500);
+      await act(async () => {});
+      expect(calls).toBeGreaterThanOrEqual(2);
+      expect(combo.textContent).toContain('NVIDIA GeForce RTX 4080 (dedicated, recommended)');
+      await act(async () => { fireEvent.click(combo); });
+      expect(screen.getAllByRole('option').map((o) => o.textContent)).toEqual([
+        'AMD Radeon(TM) Graphics (integrated)',
+        'NVIDIA GeForce RTX 4080 (dedicated, recommended)',
+      ]);
+      await act(async () => { fireEvent.keyDown(combo, { key: 'Escape' }); });
+      view.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+    // Value-change shrink: rerendering with a saved adapter value
+    // restarts the load from the loading placeholder, so an empty
+    // list there shows auto + "(loading…)" only (the previous value's
+    // GPUs are gone) — never the stale two-GPU options.
+    invokeMock.mockResolvedValue(twoGpus);
+    const view = render(<GpuPicker value="auto" onChange={vi.fn()} />);
+    const combo = screen.getByRole('combobox', { name: 'Graphics card' });
+    await waitFor(() => expect(combo.textContent).toContain('NVIDIA GeForce RTX 4080 (dedicated, recommended)'));
+    invokeMock.mockResolvedValue([]);
+    view.rerender(<GpuPicker value="adapter:AMD Radeon(TM) Graphics" onChange={vi.fn()} />);
+    await act(async () => {});
+    expect(combo.textContent).toContain('AMD Radeon(TM) Graphics (loading…)');
+    expect(combo.textContent).not.toContain('NVIDIA');
+    await act(async () => { fireEvent.click(combo); });
+    expect(screen.getAllByRole('option').map((o) => o.textContent)).toEqual([
+      'Automatic (recommended)',
+      'AMD Radeon(TM) Graphics (loading…)',
+    ]);
+    view.unmount();
+  });
 });

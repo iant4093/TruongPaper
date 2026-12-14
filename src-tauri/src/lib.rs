@@ -732,7 +732,7 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             .flatten()
             .unwrap_or(false);
         if !done {
-            let renames = controls::legacy_monitor_id_renames();
+            let (renames, enumeration_complete) = controls::legacy_monitor_id_renames();
             // Guard for the retry-after-flag-failure case: if a previous launch moved
             // everything but could not save the flag, no legacy rows are left to move
             // and `migrate_monitor_ids` must not run again (it could otherwise move a
@@ -743,11 +743,16 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             // so the migrated flag below is persisted only on definitive
             // reads: a definitive nothing-pending, or a successful move. An
             // unreadable store reaches the `Err` arm and retries next launch.
-            let migrated = if controls::monitor_id_migration_pending(&conn, &renames) {
-                controls::migrate_monitor_ids(&conn, &renames)
-            } else {
-                Ok(0)
-            };
+            // An incomplete identity enumeration is fail-closed the same
+            // way: pending reports true, the move errors without touching
+            // any row, and the flag stays unset for a retry next launch
+            // instead of being persisted over a partial rename list.
+            let migrated =
+                if controls::monitor_id_migration_pending(&conn, &renames, enumeration_complete) {
+                    controls::migrate_monitor_ids(&conn, &renames, enumeration_complete)
+                } else {
+                    Ok(0)
+                };
             match migrated {
                 Ok(n) => {
                     if n > 0 {
@@ -1525,9 +1530,28 @@ mod tests {
             let caps: serde_json::Value = serde_json::from_str(&text)
                 .unwrap_or_else(|e| panic!("{} is not JSON: {e}", path.display()));
             files += 1;
+            // Both keys are optional in Tauri's capability schema, so an
+            // absent key is not by itself a failure — but a present key
+            // must be an array of strings, and at least one entry per
+            // file must actually be checked. Previously a missing or
+            // non-array key and a non-string entry (via
+            // `unwrap_or_default`) silently checked nothing and passed.
+            let mut checked = 0;
             for key in ["windows", "webviews"] {
-                for w in caps[key].as_array().into_iter().flatten() {
-                    let w = w.as_str().unwrap_or_default();
+                let Some(value) = caps.get(key) else {
+                    continue;
+                };
+                let targets = value.as_array().unwrap_or_else(|| {
+                    panic!("{}: {key} must be an array, got {value}", path.display())
+                });
+                for target in targets {
+                    let w = target.as_str().unwrap_or_else(|| {
+                        panic!(
+                            "{}: {key} entries must be strings, got {target}",
+                            path.display()
+                        )
+                    });
+                    checked += 1;
                     assert!(
                         !w.contains(['*', '?', '[']) && !w.starts_with("wallpaper"),
                         "{} grants {key} '{w}'",
@@ -1535,6 +1559,11 @@ mod tests {
                     );
                 }
             }
+            assert!(
+                checked > 0,
+                "{}: no windows/webviews entries checked (missing or empty arrays)",
+                path.display()
+            );
             assert!(caps.get("remote").is_none(), "no remote capabilities");
         }
         assert!(files >= 1);

@@ -1238,6 +1238,41 @@ describe('Library downloads', () => {
     await vi.waitFor(() => expect(document.activeElement).toBe(screen.getByRole('textbox', { name: 'Search library' })));
   });
 
+  it('round-49 #96: guards a double-clicked CANCEL on a downloading Library card — second click while Cancelling… does not re-invoke the cancel (exactly one call, one not-running toast, mark clears on settle)', async () => {
+    await openApp();
+    let releaseCancel!: () => void;
+    const cancelGate = new Promise<void>((resolve) => { releaseCancel = resolve; });
+    const cancelStub = vi.fn(async () => { await cancelGate; return false; });
+    useAppStore.setState({
+      cancelWorkshopDownload: cancelStub as never,
+      downloadsById: { '123': { workshopId: '123', title: 'Aurora Peaks', progressPercent: 5, state: 'downloading' } },
+    });
+    useFeedback.setState({ toasts: [] });
+    const card = (await screen.findByText('Aurora Peaks')).closest('article')!;
+    const cancelBtn = within(card).getByRole('button', { name: 'Cancel download: Aurora Peaks' }) as HTMLButtonElement;
+    cancelBtn.focus();
+    expect(document.activeElement).toBe(cancelBtn);
+    await act(async () => { fireEvent.click(cancelBtn); });
+    expect(cancelStub).toHaveBeenCalledTimes(1);
+    // While Cancelling…: further clicks (including a raw double-click
+    // dispatch on the now-disabled button) must not re-invoke.
+    await vi.waitFor(() => expect(within(card).getByRole('button', { name: 'Cancel download: Aurora Peaks' }).textContent).toBe('Cancelling…'));
+    await act(async () => { fireEvent.click(within(card).getByRole('button', { name: 'Cancel download: Aurora Peaks' })); });
+    await act(async () => { fireEvent.click(within(card).getByRole('button', { name: 'Cancel download: Aurora Peaks' })); });
+    expect(cancelStub).toHaveBeenCalledTimes(1);
+    await act(async () => { releaseCancel(); });
+    await vi.waitFor(() => {
+      const btn = within(card).getByRole('button', { name: 'Cancel download: Aurora Peaks' }) as HTMLButtonElement;
+      expect(btn.textContent).toBe('Cancel download');
+      expect(btn.disabled).toBe(false);
+    });
+    expect(cancelStub).toHaveBeenCalledTimes(1);
+    expect(cancelStub).toHaveBeenCalledWith('123');
+    // Exactly ONE not-running toast from the single settle.
+    const notRunning = useFeedback.getState().toasts.filter((t) => t.message.includes('not running yet'));
+    expect(notRunning).toHaveLength(1);
+  });
+
 describe('DownloadCard', () => {
   it('cancels once and shows Cancelling…', () => {
     const onCancel = vi.fn();

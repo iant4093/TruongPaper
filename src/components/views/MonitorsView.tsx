@@ -51,7 +51,7 @@ export const monitorLabel = (m: MonitorInfo) => {
 export const wallpaperTitleOf = (w: unknown): string => {
   try {
     const title: unknown = (w as { title?: unknown } | null | undefined)?.title;
-    return typeof title === 'string' && title ? title : 'Wallpaper';
+    return typeof title === 'string' && rustTrim(title) ? title : 'Wallpaper';
   } catch { return 'Wallpaper'; }
 };
 
@@ -70,8 +70,39 @@ export const monitorDimsLabel = (m: MonitorInfo, separator = ' × '): string => 
  *  The payload cannot distinguish a measured rate from a 60 Hz fallback, so the label
  *  makes no “measured” claim. The backend sends the primary's rate on every monitor,
  *  so only the primary row may show it. */
-export const refreshRateLabel = (m: MonitorInfo) =>
-  m.isPrimary && Number.isFinite(m.refreshRateHz) && m.refreshRateHz > 0 ? `${Math.round(m.refreshRateHz)} Hz` : null;
+export const refreshRateLabel = (m: MonitorInfo): string | null => {
+  // Single guarded snapshot reads: each field is read ONCE (a
+  // per-read-varying getter must not pair one read's verdict with
+  // another's), and a null/foreign/throwing entry reads as no rate.
+  try {
+    const isPrimary: unknown = (m as { isPrimary?: unknown } | null | undefined)?.isPrimary;
+    const hz: unknown = (m as { refreshRateHz?: unknown } | null | undefined)?.refreshRateHz;
+    return isPrimary && typeof hz === 'number' && Number.isFinite(hz) && hz > 0 ? `${Math.round(hz)} Hz` : null;
+  } catch { return null; }
+};
+
+/** Guarded wallpapers walk snapshot: each entry's `wallpaperId` and `type`
+ *  are read ONCE into a plain snapshot (the original entry kept for callers
+ *  that need it). Null/foreign entries and throwing getters are skipped
+ *  per entry; a throwing iterator keeps the collected prefix; a non-array
+ *  list snapshots as empty. Every later derivation reads the snapshot, so
+ *  a changing getter can neither throw a later read nor pair one read's
+ *  id with another's type. */
+const snapshotWallpapers = (list: unknown): Array<{ wallpaperId: unknown; type: unknown; item: unknown }> => {
+  const out: Array<{ wallpaperId: unknown; type: unknown; item: unknown }> = [];
+  try {
+    if (!Array.isArray(list)) return out;
+    for (const w of list) {
+      try {
+        if (!w || typeof w !== 'object') continue;
+        const wallpaperId: unknown = (w as { wallpaperId?: unknown }).wallpaperId;
+        const type: unknown = (w as { type?: unknown }).type;
+        out.push({ wallpaperId, type, item: w });
+      } catch { /* skip this entry */ }
+    }
+  } catch { /* throwing iteration: keep the collected prefix */ }
+  return out;
+};
 
 /** Guarded active-source snapshot for a monitor entry: reads `activeSource`
  *  and its `kind` (plus the workshop/playlist identity) ONCE, whole-body
@@ -106,16 +137,35 @@ export function describeSource(
   source: WallpaperSource,
   lookup: { wallpaperTitle: (id: string) => string | undefined; playlistName: (id: string) => string | undefined }
 ): string {
-  switch (source.kind) {
-    case 'photo_api':
-      return 'Photos';
-    case 'workshop':
-      return lookup.wallpaperTitle(source.wallpaperId) ?? source.wallpaperId;
-    case 'playlist':
-      return `Playlist: ${lookup.playlistName(source.playlistId) ?? source.playlistId}`;
-    case 'none':
-      return 'No wallpaper';
-  }
+  // Guarded single-read snapshot: a null/foreign source, a throwing
+  // kind/id getter, a missing/throwing lookup, or a non-string/blank
+  // lookup result all degrade to the id/label fallback instead of
+  // throwing through the success toast (or rendering "[object Object]").
+  try {
+    const kind: unknown = (source as { kind?: unknown } | null | undefined)?.kind;
+    switch (kind) {
+      case 'photo_api':
+        return 'Photos';
+      case 'workshop': {
+        const id: unknown = (source as { wallpaperId?: unknown }).wallpaperId;
+        const idText = typeof id === 'string' && id ? id : 'Wallpaper';
+        let title: unknown;
+        try { title = typeof id === 'string' ? lookup?.wallpaperTitle?.(id) : undefined; } catch { title = undefined; }
+        return typeof title === 'string' && rustTrim(title) ? title : idText;
+      }
+      case 'playlist': {
+        const id: unknown = (source as { playlistId?: unknown }).playlistId;
+        const idText = typeof id === 'string' && id ? id : 'Playlist';
+        let name: unknown;
+        try { name = typeof id === 'string' ? lookup?.playlistName?.(id) : undefined; } catch { name = undefined; }
+        return `Playlist: ${typeof name === 'string' && rustTrim(name) ? name : idText}`;
+      }
+      case 'none':
+        return 'No wallpaper';
+      default:
+        return 'No wallpaper';
+    }
+  } catch { return 'No wallpaper'; }
 }
 
 /**
@@ -146,12 +196,23 @@ export function routedSpanPhoto(
   // hasOwn-guarded own entry: a monitor id colliding with an
   // Object.prototype member must not resolve to an inherited photo.
   const ownPhotoFor = (m: MonitorInfo): PhotoItem | null => {
-    const byMonitor = photoStatus?.currentPhotoByMonitor;
-    return byMonitor && Object.hasOwn(byMonitor, m.monitorId) ? byMonitor[m.monitorId] ?? null : null;
+    // Guarded map + reads: a throwing photoStatus/map/monitorId getter, a
+    // non-object map, or a non-string id reads as no direct entry.
+    try {
+      const byMonitor: unknown = photoStatus?.currentPhotoByMonitor;
+      if (!byMonitor || typeof byMonitor !== 'object') return null;
+      const mid: unknown = (m as { monitorId?: unknown } | null | undefined)?.monitorId;
+      if (typeof mid !== 'string' || !mid) return null;
+      if (!Object.hasOwn(byMonitor as Record<string, unknown>, mid)) return null;
+      const entry: unknown = (byMonitor as Record<string, unknown>)[mid];
+      return (entry ?? null) as PhotoItem | null;
+    } catch { return null; }
   };
   const resolvedPhoto = (m: MonitorInfo): PhotoItem | null => {
-    const resolved = currentWallpaperForMonitor(m, wallpapers, photoStatus).photo ?? null;
-    return resolved && ownPhotoFor(m) ? resolved : null;
+    try {
+      const resolved = currentWallpaperForMonitor(m, wallpapers, photoStatus).photo ?? null;
+      return resolved && ownPhotoFor(m) ? resolved : null;
+    } catch { return null; }
   };
   // Check EVERY exact-source candidate: the first match's resolved/direct
   // photo being null (suppressed resolved photo, no direct entry keyed by
@@ -168,9 +229,16 @@ export function routedSpanPhoto(
   const latestPhoto = (photos: Array<PhotoItem | null>): PhotoItem | null => {
     let best: PhotoItem | null = null;
     let bestTime = -Infinity;
+    // Per-photo guarded single read: a throwing/non-finite lastShownAt
+    // reads as -Infinity for THAT photo (still a candidate at the floor,
+    // never a throw aborting the whole latest-wins scan).
     for (const photo of photos) {
       if (!photo) continue;
-      const time = photo.lastShownAt ?? -Infinity;
+      let time = -Infinity;
+      try {
+        const raw: unknown = (photo as { lastShownAt?: unknown }).lastShownAt;
+        time = typeof raw === 'number' && Number.isFinite(raw) ? raw : -Infinity;
+      } catch { time = -Infinity; }
       if (time >= bestTime) { best = photo; bestTime = time; }
     }
     return best;
@@ -343,17 +411,11 @@ export function spanSourceMonitor(
     }
     return true;
   });
-  // Last resort while spanning: the backend origin is geometry-min, which
-  // MonitorInfo does not carry; when no evidence has landed yet (stale
-  // pre-toggle monitors), the primary is the only available candidate.
-  // Residual: a non-primary geometry origin that is ineligible while the
-  // primary independently shows an eligible source is indistinguishable
-  // frontend-side until monitors reload with backend spanSourceId evidence.
-  if (spanMode && primary) {
-    if (!wallpapers) return primary;
-    const item = currentWallpaperForMonitor(primary, wallpapers, photoStatus ?? null).wallpaper;
-    if (!(item && isPinnedNativeWallpaperType(item.type))) return primary;
-  }
+  // Routed-group candidates BEFORE the span-mode primary fallback: a
+  // group sharing a non-default source is real routed evidence, so its
+  // first eligible member is the span source even when the primary is
+  // elsewhere (the primary counts only when it is IN that group — the
+  // pool check below). Backend spanSourceId/geometry above still win.
   if (candidates.length > 0) {
     const eligible = wallpapers
       ? candidates.filter((m) => isSpanEligibleMonitor(m, monitors, wallpapers, photoStatus ?? null))
@@ -361,6 +423,18 @@ export function spanSourceMonitor(
     const pool = eligible.length > 0 ? eligible : candidates;
     if (primary && pool.includes(primary)) return primary;
     return pool[0];
+  }
+  // Last resort while spanning, only with NO group evidence: the backend
+  // origin is geometry-min, which MonitorInfo does not carry; when no
+  // evidence has landed yet (stale pre-toggle monitors), the primary is
+  // the only available candidate.
+  // Residual: a non-primary geometry origin that is ineligible while the
+  // primary independently shows an eligible source is indistinguishable
+  // frontend-side until monitors reload with backend spanSourceId evidence.
+  if (spanMode && primary) {
+    if (!wallpapers) return primary;
+    const item = currentWallpaperForMonitor(primary, wallpapers, photoStatus ?? null).wallpaper;
+    if (!(item && isPinnedNativeWallpaperType(item.type))) return primary;
   }
   return null;
 }
@@ -655,7 +729,13 @@ export const MonitorsView: React.FC = () => {
     // covers a clear observed across a remount).
     if (clearedPendingId) openSlotClearConfirmFlight(clearedPendingId);
     if (pendingAtStart) { sharedObservedPending = pendingAtStart; sharedObservedPendingSeq = seq; }
-    const apps = wallpapers.filter((w) => isApplicationWallpaperType(w.type));
+    // Guarded walk with id/type snapshot (see snapshotWallpapers): a
+    // non-array list, null/throwing entries, or changing getters can
+    // neither throw this effect nor pair a later re-read id with the
+    // type that classified it.
+    const apps = snapshotWallpapers(wallpapers)
+      .filter((w) => typeof w.wallpaperId === 'string' && !!w.wallpaperId && isApplicationWallpaperType(w.type))
+      .map((w) => ({ wallpaperId: w.wallpaperId as string }));
     if (apps.length === 0) {
       sharedPrevPending = pendingAtStart;
       sharedObservedPending = pendingAtStart;
@@ -665,7 +745,10 @@ export const MonitorsView: React.FC = () => {
       setUntrustedApps(new Set());
       return;
     }
-    void Promise.allSettled(apps.map((w) => isApplicationTrusted(w.wallpaperId))).then((results) => {
+    void Promise.allSettled(apps.map((w) => {
+      try { return Promise.resolve(isApplicationTrusted(w.wallpaperId)); }
+      catch (err) { return Promise.reject(err); }
+    })).then((results) => {
       if (!alive || seq !== sharedTrustCheckSeq) return;
       sharedPrevPending = pendingAtStart;
       sharedObservedPending = pendingAtStart;
@@ -780,9 +863,17 @@ export const MonitorsView: React.FC = () => {
     const watchedIds = new Set(sharedTrustRecheckIds);
     if (parkId) watchedIds.add(parkId);
     if (watchedIds.size === 0) return;
-    const wallpapersNow = useAppStore.getState().wallpapers;
+    // Guarded snapshot walk: a non-array/throwing wallpapers list or
+    // null/throwing entries read as "not present" per entry instead of
+    // throwing the effect (see snapshotWallpapers).
+    const presentNow = ((): Set<string> => {
+      try {
+        const list: unknown = useAppStore.getState().wallpapers;
+        return new Set(snapshotWallpapers(list).flatMap((w) => typeof w.wallpaperId === 'string' && w.wallpaperId ? [w.wallpaperId] : []));
+      } catch { return new Set<string>(); }
+    })();
     const ids = [...watchedIds].filter((id) => {
-      if (wallpapersNow.some((w) => w.wallpaperId === id)) return true;
+      if (presentNow.has(id)) return true;
       sharedTrustRecheckIds.delete(id);
       return false;
     });
@@ -800,7 +891,13 @@ export const MonitorsView: React.FC = () => {
       void isApplicationTrusted(id).then((ok) => {
         if (!alive) return;
         if (token !== sharedTrustRecheckSeq || mainSeq !== sharedTrustCheckSeq) return;
-        if (!useAppStore.getState().wallpapers.some((w) => w.wallpaperId === id)) return;
+        const stillPresent = ((): boolean => {
+          try {
+            const listNow: unknown = useAppStore.getState().wallpapers;
+            return snapshotWallpapers(listNow).some((w) => w.wallpaperId === id);
+          } catch { return false; }
+        })();
+        if (!stillPresent) return;
         if (ok === true) {
           sharedTrustRecheckIds.delete(id);
           forgetUntrusted(id);
@@ -855,7 +952,7 @@ export const MonitorsView: React.FC = () => {
       let pid: unknown; let pname: unknown;
       try { pid = (p as { playlistId?: unknown } | null)?.playlistId; } catch { pid = undefined; }
       try { pname = (p as { name?: unknown } | null)?.name; } catch { pname = undefined; }
-      return [`p:${typeof pid === 'string' ? pid : ''}`, `Playlist: ${typeof pname === 'string' && pname ? pname : 'Playlist'}`] as const;
+      return [`p:${typeof pid === 'string' ? pid : ''}`, `Playlist: ${typeof pname === 'string' && rustTrim(pname) ? pname : 'Playlist'}`] as const;
     }),
     ['none', 'No wallpaper (system wallpaper)'] as const,
   ], [wallpapers, playlists, untrustedApps]);
@@ -873,8 +970,17 @@ export const MonitorsView: React.FC = () => {
   // them out: a single latest flight is not enough, since an earlier flight
   // overwritten by a later picker change can still land after the clone.
   const setShows = (monitor: MonitorInfo, key: string): Promise<void> => {
+    // Captured once, guarded: the seq/flight maps, the apply and the
+    // picker registry all key off THIS read — re-reading `monitor.monitorId`
+    // at each site could pair one read's id with another's (or throw).
+    const capturedMonitorId = ((): string => {
+      try {
+        const v: unknown = (monitor as { monitorId?: unknown } | null | undefined)?.monitorId;
+        return v as string;
+      } catch { return undefined as unknown as string; }
+    })();
     const run = (async (): Promise<void> => {
-    const monitorId = monitor.monitorId;
+    const monitorId = capturedMonitorId;
     const seq = (sharedShowsSeqByMonitor.get(monitorId) ?? 0) + 1;
     sharedShowsSeqByMonitor.set(monitorId, seq);
     // Bump (never merely capture) the shared epoch at start: a clone still
@@ -891,22 +997,36 @@ export const MonitorsView: React.FC = () => {
     let label = typeof optionLabel === 'string' && optionLabel ? optionLabel : 'Photos';
     const name = monitorLabel(monitor);
     if (source.kind === 'workshop') {
-      const wallpaper = wallpapers.find((w) => w.wallpaperId === source.wallpaperId);
-      if (wallpaper && isApplicationWallpaperType(wallpaper.type)) {
-        beginTrustConfirmFlight(wallpaper.wallpaperId);
+      // Guarded find/type from the id+type snapshot (see
+      // snapshotWallpapers): a non-array list, null/throwing entries, or a
+      // changing getter read as "no application wallpaper" instead of
+      // throwing the pick (skipping the trust gate by throw). The first
+      // id-matching snapshot decides, exactly as the old find did.
+      const appWallpaper = ((): { item: unknown; wallpaperId: string } | null => {
         try {
-          if (!await ensureApplicationTrusted(wallpaper)) {
-            if (isCurrent()) toast.info(`“${wallpaperTitleOf(wallpaper)}” was not run — it needs your trust first.`);
+          for (const snap of snapshotWallpapers(wallpapers)) {
+            if (snap.wallpaperId !== source.wallpaperId) continue;
+            if (!isApplicationWallpaperType(snap.type)) return null;
+            return { item: snap.item, wallpaperId: typeof snap.wallpaperId === 'string' ? snap.wallpaperId : source.wallpaperId };
+          }
+          return null;
+        } catch { return null; }
+      })();
+      if (appWallpaper) {
+        beginTrustConfirmFlight(appWallpaper.wallpaperId);
+        try {
+          if (!await ensureApplicationTrusted(appWallpaper.item as WallpaperItem)) {
+            if (isCurrent()) toast.info(`“${wallpaperTitleOf(appWallpaper.item)}” was not run — it needs your trust first.`);
             return;
           }
-          forgetUntrusted(wallpaper.wallpaperId);
+          forgetUntrusted(appWallpaper.wallpaperId);
           // Recompute the label after the grant: the pre-trust label says "not trusted".
           label = label.replace(/\s*\(Application — not trusted\)$/, '');
         } catch (err) {
-          if (isCurrent()) toast.error(err, `Could not check trust for ${wallpaperTitleOf(wallpaper)}`);
+          if (isCurrent()) toast.error(err, `Could not check trust for ${wallpaperTitleOf(appWallpaper.item)}`);
           return;
         } finally {
-          endTrustConfirmFlight(wallpaper.wallpaperId);
+          endTrustConfirmFlight(appWallpaper.wallpaperId);
         }
       }
     }
@@ -915,14 +1035,14 @@ export const MonitorsView: React.FC = () => {
     // a clone's epoch bump) and must not be overwritten.
     if (!isCurrent()) return;
     try {
-      await applyMonitorSource(monitor.monitorId, source);
+      await applyMonitorSource(monitorId, source);
       if (isCurrent()) toast.success(`${name} now shows ${label}`);
     } catch (err) {
       if (isCurrent()) toast.error(err, `Could not change ${name}`);
     }
     })();
     sharedPickerInFlight = run;
-    const pickerMonitorId = monitor.monitorId;
+    const pickerMonitorId = capturedMonitorId;
     let flightsForMonitor = sharedPickerFlightsByMonitor.get(pickerMonitorId);
     if (!flightsForMonitor) {
       flightsForMonitor = new Set();
@@ -996,8 +1116,36 @@ export const MonitorsView: React.FC = () => {
   const mac = /Mac/.test(platform);
   const windows = /Win/.test(platform);
   const lookup = {
-    wallpaperTitle: (id: string) => wallpapers.find((w) => w.wallpaperId === id)?.title,
-    playlistName: (id: string) => playlists.find((p) => p.playlistId === id)?.name,
+    // Guarded finds: a non-array list, null/foreign entries, or throwing
+    // id/title/name getters read as no match (undefined) per entry — and
+    // only a string title/name is returned, never a foreign value.
+    wallpaperTitle: (id: string): string | undefined => {
+      try {
+        for (const w of snapshotWallpapers(wallpapers)) {
+          if (w.wallpaperId !== id) continue;
+          try {
+            const title: unknown = (w.item as { title?: unknown } | null)?.title;
+            return typeof title === 'string' ? title : undefined;
+          } catch { return undefined; }
+        }
+        return undefined;
+      } catch { return undefined; }
+    },
+    playlistName: (id: string): string | undefined => {
+      try {
+        if (!Array.isArray(playlists)) return undefined;
+        for (const p of playlists) {
+          try {
+            if (!p || typeof p !== 'object') continue;
+            const pid: unknown = (p as { playlistId?: unknown }).playlistId;
+            if (pid !== id) continue;
+            const name: unknown = (p as { name?: unknown }).name;
+            return typeof name === 'string' ? name : undefined;
+          } catch { continue; }
+        }
+        return undefined;
+      } catch { return undefined; }
+    },
   };
 
   // Scale every display by its logical (DPI-independent) size so the diagram is proportional.
@@ -1076,18 +1224,22 @@ export const MonitorsView: React.FC = () => {
           const wallpaper = useAppStore.getState().wallpapers.find((w) => w.wallpaperId === sourceNow.wallpaperId);
           if (wallpaper && isApplicationWallpaperType(wallpaper.type)) {
             let trusted = false;
+            // Title snapshot via wallpaperTitleOf BEFORE the trust await:
+            // a throwing/non-string/whitespace title reads as 'Wallpaper'
+            // in both toasts, never a late throwing read after the await.
+            const wallpaperTitle = wallpaperTitleOf(wallpaper);
             beginTrustConfirmFlight(wallpaper.wallpaperId);
             try { trusted = await ensureApplicationTrusted(wallpaper); }
             catch (err) {
               // Epoch-guard: a clone superseded while the trust check was in
               // flight (a newer clone, or a picker pick) must not toast.
-              if (seq === sharedCloneEpoch) toast.error(err, `Could not check trust for ${wallpaper.title}`);
+              if (seq === sharedCloneEpoch) toast.error(err, `Could not check trust for ${wallpaperTitle}`);
               return;
             } finally {
               endTrustConfirmFlight(wallpaper.wallpaperId);
             }
             if (!trusted) {
-              if (seq === sharedCloneEpoch) toast.info(`“${wallpaper.title}” was not run — it needs your trust first.`);
+              if (seq === sharedCloneEpoch) toast.info(`“${wallpaperTitle}” was not run — it needs your trust first.`);
               return;
             }
             forgetUntrusted(wallpaper.wallpaperId);

@@ -45,6 +45,24 @@ function scrollParent(node: HTMLElement | null): HTMLElement | null {
   return null;
 }
 
+/** Whether `el` is the ROOT scroller (html/body/document scrolling
+ *  element): its rect shifts WITH the scroll (top ≈ -scrollTop), unlike
+ *  an inner scroller whose border box stays fixed in the viewport. */
+function isRootScroller(el: HTMLElement): boolean {
+  try {
+    return el === document.documentElement || el === document.body || el === document.scrollingElement;
+  } catch { return false; }
+}
+
+/** The node's offset within the scroller's CONTENT. For an inner scroller
+ *  that's rect-delta + scrollTop; for the root scroller the rect delta
+ *  already IS the document offset (both rects shifted by the same
+ *  scroll), so adding scrollTop would double-count it. */
+function scrollerContentOffsetTop(node: HTMLElement, scroller: HTMLElement): number {
+  const delta = node.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
+  return isRootScroller(scroller) ? delta : delta + scroller.scrollTop;
+}
+
 export interface GridCell { index: number; tabIndex: 0 | -1 }
 
 export function VirtualGrid<T>({ items, getKey, renderItem, label, minColumn = 220, className = '' }: {
@@ -137,7 +155,7 @@ export function VirtualGrid<T>({ items, getKey, renderItem, label, minColumn = 2
       setViewport((v) => (v.top === top && v.height === height ? v : { top, height }));
       return;
     }
-    const offset = node.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop;
+    const offset = scrollerContentOffsetTop(node, scroller);
     const top = Math.floor(Math.max(0, scroller.scrollTop - offset) / SCROLL_STEP) * SCROLL_STEP;
     const next = { top, height: scroller.clientHeight };
     setViewport((v) => (v.top === next.top && v.height === next.height ? v : next));
@@ -270,6 +288,10 @@ export function VirtualGrid<T>({ items, getKey, renderItem, label, minColumn = 2
       // jump and steal focus back to it.
       setFocusKey(null);
       hadFocusInGridRef.current = false;
+      // Recompute viewport.top from the ACTUAL scroll: the jump target in
+      // jumpTopRef is gone, but viewport.top still holds the jumped-to
+      // row until the next measure pass re-derives it.
+      measure();
     };
     document.addEventListener('wheel', onAwayInput, true);
     document.addEventListener('touchmove', onAwayInput, true);
@@ -303,11 +325,11 @@ export function VirtualGrid<T>({ items, getKey, renderItem, label, minColumn = 2
       // Expiry abandons the jump entirely (the away-input path above does
       // the same): also drop the roving focus key, or it stays parked at
       // the never-focused target and a later rewindow can resurrect it.
-      if (active !== document.body && !focusIsSelectTile()) { clearPendingFocus(); setFocusKey(null); return; }
+      if (active !== document.body && !focusIsSelectTile()) { clearPendingFocus(); setFocusKey(null); measure(); return; }
       // Focus lost to <body> is reclaimable only if it was lost FROM this
       // grid: a pending jump whose focus was already abandoned (blur to
       // <body> cleared hadFocus) must expire, not steal focus back.
-      if (active === document.body && !hadFocusInGridRef.current) { clearPendingFocus(); setFocusKey(null); return; }
+      if (active === document.body && !hadFocusInGridRef.current) { clearPendingFocus(); setFocusKey(null); measure(); return; }
       clearPendingFocus(); target.focus(); return;
     }
     // The wanted tile was filtered out of the list: forget it instead of pending forever.
@@ -376,7 +398,7 @@ export function VirtualGrid<T>({ items, getKey, renderItem, label, minColumn = 2
         const node = ref.current;
         const scroller = scrollParent(node);
         if (node && scroller) {
-          const offset = node.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop;
+          const offset = scrollerContentOffsetTop(node, scroller);
           scroller.scrollTop = offset + Math.floor(index / cols) * rowHeight - 24;
         } else {
           jumpTopRef.current = Math.floor(index / cols) * rowHeight;
@@ -400,7 +422,7 @@ export function VirtualGrid<T>({ items, getKey, renderItem, label, minColumn = 2
     const node = ref.current;
     const scroller = scrollParent(node);
     if (node && scroller && windowed) {
-      const offset = node.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop;
+      const offset = scrollerContentOffsetTop(node, scroller);
       scroller.scrollTop = offset + Math.floor(index / cols) * rowHeight - 24;
     } else if (windowed) {
       // No scroller to scroll: move the window itself so the target row renders. The
@@ -465,6 +487,9 @@ export function VirtualGrid<T>({ items, getKey, renderItem, label, minColumn = 2
         } else if (document.activeElement === document.body) {
           hadFocusInGridRef.current = false;
           clearPendingFocus();
+          // Same jump-expiry recompute: viewport.top must fall back to
+          // the actual scroll now that the jump target is dropped.
+          measure();
         }
       }}>
       {visible.map((item, i) => (

@@ -697,6 +697,14 @@ fn parse_tex_with_budget(bytes: &[u8], total_budget: usize) -> IoResult<ParsedTe
         } else {
             (0, 0)
         };
+        // Range-validate the declared gif dims (0 = derive from the first
+        // frame below): a negative or absurd dimension must fail here
+        // instead of flowing into texture sizing downstream.
+        if !(0..=MAX_TEX_DIMENSION).contains(&gif_w) || !(0..=MAX_TEX_DIMENSION).contains(&gif_h) {
+            return Err(invalid(format!(
+                "TEXS gif dimensions {gif_w}x{gif_h} outside 0..={MAX_TEX_DIMENSION}"
+            )));
+        }
 
         let mut frames = Vec::with_capacity(frame_count.min(65_536));
         for _ in 0..frame_count {
@@ -728,6 +736,13 @@ fn parse_tex_with_budget(bytes: &[u8], total_budget: usize) -> IoResult<ParsedTe
         if (gif_w == 0 || gif_h == 0) && !frames.is_empty() {
             gif_w = frames[0].width as i32;
             gif_h = frames[0].height as i32;
+        }
+        // The derived dims are range-validated too (a negative/absurd
+        // first-frame size must not become the gif canvas size).
+        if !(0..=MAX_TEX_DIMENSION).contains(&gif_w) || !(0..=MAX_TEX_DIMENSION).contains(&gif_h) {
+            return Err(invalid(format!(
+                "TEXS gif dimensions {gif_w}x{gif_h} outside 0..={MAX_TEX_DIMENSION}"
+            )));
         }
         Some((gif_w, gif_h, frames))
     } else {
@@ -1135,7 +1150,11 @@ pub fn vp8_partition_claimed_bytes(bytes: &[u8], payload: usize, size: usize) ->
 /// the decoder before any temp buffer exists, counted as raw here).
 /// Non-WebP input yields defaults. Chunk payloads are skipped by
 /// declared size (bounds-checked, saturating).
-fn sniff_webp_retained(bytes: &[u8]) -> WebpRetained {
+/// WebP retained-feature sniff with the caller's byte cap threaded into
+/// the VP8L meta/entropy early rejects: a probe running under a tighter
+/// caller budget refuses hopeless streams from their headers instead of
+/// counting entropy pixels the caller's cap would reject anyway.
+fn sniff_webp_retained_capped(bytes: &[u8], cap: u64) -> WebpRetained {
     let mut out = WebpRetained::default();
     if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
         return out;
@@ -1337,7 +1356,9 @@ fn sniff_webp_retained(bytes: &[u8]) -> WebpRetained {
             }
             Some((fc, _, payload, size)) if fc == b"VP8L" => {
                 out.vp8l = true;
-                match payload_slice(*payload, *size).and_then(|data| vp8l_meta_info(data, None)) {
+                match payload_slice(*payload, *size)
+                    .and_then(|data| vp8l_meta_info_capped(data, None, cap))
+                {
                     Some((groups, entropy_px)) => {
                         out.meta_groups = groups;
                         out.entropy_px = entropy_px;
@@ -1383,7 +1404,7 @@ fn sniff_webp_retained(bytes: &[u8]) -> WebpRetained {
                     out.vp8l = true;
                     match anmf_frame_dims.and_then(|dims| {
                         payload_slice(payload.saturating_add(1), size.saturating_sub(1))
-                            .and_then(|data| vp8l_meta_info(data, Some(dims)))
+                            .and_then(|data| vp8l_meta_info_capped(data, Some(dims), cap))
                     }) {
                         Some((groups, entropy_px)) => {
                             out.meta_groups = groups;
@@ -1409,7 +1430,7 @@ fn sniff_webp_retained(bytes: &[u8]) -> WebpRetained {
         out.vp8l = true;
         match top_vp8l_payload
             .and_then(|(payload, size)| payload_slice(payload, size))
-            .and_then(|data| vp8l_meta_info(data, None))
+            .and_then(|data| vp8l_meta_info_capped(data, None, cap))
         {
             Some((groups, entropy_px)) => {
                 out.meta_groups = groups;
@@ -1442,7 +1463,7 @@ fn sniff_webp_retained(bytes: &[u8]) -> WebpRetained {
             out.vp8l = true;
             match eff_vp8l_payload
                 .and_then(|(payload, size)| payload_slice(payload, size))
-                .and_then(|data| vp8l_meta_info(data, None))
+                .and_then(|data| vp8l_meta_info_capped(data, None, cap))
             {
                 Some((groups, entropy_px)) => {
                     out.meta_groups = groups;
@@ -1469,7 +1490,7 @@ fn sniff_webp_retained(bytes: &[u8]) -> WebpRetained {
                         out.vp8l = true;
                         match vp8x_canvas.and_then(|dims| {
                             payload_slice(payload.saturating_add(1), size.saturating_sub(1))
-                                .and_then(|data| vp8l_meta_info(data, Some(dims)))
+                                .and_then(|data| vp8l_meta_info_capped(data, Some(dims), cap))
                         }) {
                             Some((groups, entropy_px)) => {
                                 out.meta_groups = groups;
@@ -1491,6 +1512,14 @@ fn sniff_webp_retained(bytes: &[u8]) -> WebpRetained {
 /// Shared with the renderer's container decoder so both probes charge by
 /// exactly the same formula (round-9 integration).
 pub fn webp_retained_peak(bytes: &[u8], w: u32, h: u32) -> Option<u64> {
+    webp_retained_peak_capped(bytes, w, h, MAX_TEX_TOTAL_BYTES as u64)
+}
+
+/// [`webp_retained_peak`] with the caller's byte cap threaded into the
+/// VP8L meta/entropy early rejects (see [`sniff_webp_retained_capped`]):
+/// under a tighter caller budget a stream whose header dims alone bust
+/// that cap is refused (`None`) without counting its entropy image.
+pub fn webp_retained_peak_capped(bytes: &[u8], w: u32, h: u32, cap: u64) -> Option<u64> {
     // Per-group charge derivation (vendored image-webp `HuffmanInfo`): a
     // meta group is five `HuffmanTree`s held simultaneously in the
     // retained `Vec<HuffmanCodeGroup>`. Each non-single tree allocates a
@@ -1507,7 +1536,7 @@ pub fn webp_retained_peak(bytes: &[u8], w: u32, h: u32) -> Option<u64> {
     // 118 KiB ≈ 236 MiB of group allowance at the cap.
     const MAX_VP8L_META_GROUPS: u32 = 2_048;
     const VP8L_META_GROUP_BYTES: u64 = 118 * 1024;
-    let retained = sniff_webp_retained(bytes);
+    let retained = sniff_webp_retained_capped(bytes, cap);
     if retained.meta_groups > MAX_VP8L_META_GROUPS || retained.vp8_dims_mismatch {
         return None;
     }
@@ -1971,7 +2000,16 @@ fn vp8l_plane_distance(xsize: usize, plane_code: usize) -> usize {
 /// counted — so neither affects the maximum, and bit consumption (the
 /// length/distance symbols) is identical without materializing pixels.
 /// Bails (`None`) only on off-script structure.
+#[allow(dead_code)] // exercised directly by the entropy-bound test below
 fn vp8l_entropy_groups(br: &mut Vp8lBits, ew: u32, eh: u32) -> Option<u32> {
+    vp8l_entropy_groups_capped(br, ew, eh, MAX_TEX_TOTAL_BYTES as u64)
+}
+
+/// [`vp8l_entropy_groups`] with the caller's byte cap for the early
+/// reject below (the retained-peak charge is 6 B/entropy pixel, so a
+/// pixel count whose charge alone busts `cap` can only ever be
+/// rejected downstream under that cap).
+fn vp8l_entropy_groups_capped(br: &mut Vp8lBits, ew: u32, eh: u32, cap: u64) -> Option<u32> {
     // Refuse (never loop over) entropy dims past the decoder's own caps:
     // VP8L header dims are 14-bit (≤16384) and `read_frame` rejects ANMF
     // frame dims over 16384, but an implicit-dims (ALPH) stream takes its
@@ -1987,11 +2025,11 @@ fn vp8l_entropy_groups(br: &mut Vp8lBits, ew: u32, eh: u32) -> Option<u32> {
     // Early size reject from the header dims alone, BEFORE any entropy
     // counting: the retained-peak charge for this image is 6 B per
     // entropy pixel (see `webp_retained_peak`), so a pixel count whose
-    // charge alone busts the 512 MiB cap can only ever be rejected
+    // charge alone busts the caller's cap can only ever be rejected
     // downstream — counting up to ~2.7e8 pixels (and a HashMap-free
     // table decode per bit) just to reach that verdict is the DoS this
     // bound removes. `None` propagates as the fail-closed unknown.
-    if (count as u64).saturating_mul(6) > MAX_TEX_TOTAL_BYTES as u64 {
+    if (count as u64).saturating_mul(6) > cap {
         return None;
     }
     let cache_bits = vp8l_read_color_cache(br)?;
@@ -2087,6 +2125,17 @@ fn vp8l_meta_groups(data: &[u8], implicit: Option<(u32, u32)>) -> Option<u32> {
 /// Implicit dims over 16384 on either axis are refused outright (mirrors
 /// `read_frame`'s frame-dim cap; the entropy loop refuses them too).
 fn vp8l_meta_info(data: &[u8], implicit: Option<(u32, u32)>) -> Option<(u32, u64)> {
+    vp8l_meta_info_capped(data, implicit, MAX_TEX_TOTAL_BYTES as u64)
+}
+
+/// [`vp8l_meta_info`] with the caller's byte cap threaded into both
+/// early rejects (header dims here, entropy dims in
+/// [`vp8l_entropy_groups_capped`]).
+fn vp8l_meta_info_capped(
+    data: &[u8],
+    implicit: Option<(u32, u32)>,
+    cap: u64,
+) -> Option<(u32, u64)> {
     if let Some((w, h)) = implicit {
         if w == 0 || h == 0 || w > 16384 || h > 16384 {
             return None;
@@ -2110,12 +2159,13 @@ fn vp8l_meta_info(data: &[u8], implicit: Option<(u32, u32)>) -> Option<(u32, u64
     };
     // Early size reject from the header pixel count, BEFORE the
     // transform substreams and the entropy-image counting loop: the
-    // RGBA output alone at these dims (4 B/px) busting the 512 MiB cap
-    // means every downstream probe rejects this stream — counting up
-    // to ~1.7e7 entropy pixels (each a multi-bit table walk) just to
-    // reach that verdict is precisely the wasted-work shape to refuse
-    // up front. `None` propagates as the fail-closed unknown.
-    if u64::from(w).saturating_mul(u64::from(h)).saturating_mul(4) > MAX_TEX_TOTAL_BYTES as u64 {
+    // RGBA output alone at these dims (4 B/px) busting the caller's
+    // cap means every downstream probe under that cap rejects this
+    // stream — counting up to ~1.7e7 entropy pixels (each a multi-bit
+    // table walk) just to reach that verdict is precisely the
+    // wasted-work shape to refuse up front. `None` propagates as the
+    // fail-closed unknown.
+    if u64::from(w).saturating_mul(u64::from(h)).saturating_mul(4) > cap {
         return None;
     }
     // Transform loop (mirrors image-webp `read_transforms`): each transform
@@ -2139,13 +2189,17 @@ fn vp8l_meta_info(data: &[u8], implicit: Option<(u32, u32)>) -> Option<(u32, u64
         match transform_type {
             0 | 1 => {
                 let size_bits = br.read(3)? + 2;
-                let _ =
-                    vp8l_entropy_groups(&mut br, subsample(w, size_bits), subsample(h, size_bits))?;
+                let _ = vp8l_entropy_groups_capped(
+                    &mut br,
+                    subsample(w, size_bits),
+                    subsample(h, size_bits),
+                    cap,
+                )?;
             }
             2 => {}
             3 => {
                 let table_size = br.read(8)? + 1;
-                let _ = vp8l_entropy_groups(&mut br, table_size, 1)?;
+                let _ = vp8l_entropy_groups_capped(&mut br, table_size, 1, cap)?;
                 let bits = if table_size <= 2 {
                     3
                 } else if table_size <= 4 {
@@ -2167,7 +2221,7 @@ fn vp8l_meta_info(data: &[u8], implicit: Option<(u32, u32)>) -> Option<(u32, u64
     let huffman_bits = br.read(3)? + 2;
     let ew = (w + ((1u32 << huffman_bits) - 1)) >> huffman_bits;
     let eh = (h + ((1u32 << huffman_bits) - 1)) >> huffman_bits;
-    let groups = vp8l_entropy_groups(&mut br, ew, eh)?;
+    let groups = vp8l_entropy_groups_capped(&mut br, ew, eh, cap)?;
     Some((groups, u64::from(ew).saturating_mul(u64::from(eh))))
 }
 
@@ -2178,6 +2232,17 @@ fn vp8l_meta_info(data: &[u8], implicit: Option<(u32, u32)>) -> Option<(u32, u64
 /// stream does not parse boundedly (including implicit dims over 16384).
 pub fn vp8l_meta_group_info(data: &[u8], implicit: Option<(u32, u32)>) -> Option<(u32, u64)> {
     vp8l_meta_info(data, implicit)
+}
+
+/// [`vp8l_meta_group_info`] with the caller's byte cap for the header /
+/// entropy early rejects: under a tighter caller budget an oversized
+/// stream resolves to `None` from its header dims alone.
+pub fn vp8l_meta_group_info_capped(
+    data: &[u8],
+    implicit: Option<(u32, u32)>,
+    cap: u64,
+) -> Option<(u32, u64)> {
+    vp8l_meta_info_capped(data, implicit, cap)
 }
 
 /// Decompressed-profile size of one `iCCP` chunk payload (profile name +
@@ -3455,7 +3520,7 @@ pub fn decode_container_image_bounded(bytes: &[u8], cap: u64) -> IoResult<image:
         } else {
             px.saturating_mul(native_bpp).saturating_add(rgba_bytes)
         };
-        let retained_extra = webp_retained_peak(bytes, w, h)
+        let retained_extra = webp_retained_peak_capped(bytes, w, h, cap)
             .ok_or_else(|| invalid("WebP VP8L meta-Huffman group count exceeds the limit"))?;
         peak_bytes = peak_bytes
             .saturating_add(retained_extra)
@@ -3636,7 +3701,7 @@ pub fn decode_tex_mipmap_to_rgba8_with_dims(
             //          stream fills the output buffer counted above).
             // Retained charges via the shared probe (meta-group cap refusal
             // included); see `webp_retained_peak`.
-            let retained_extra = webp_retained_peak(&mipmap.raw_bytes, w, h)
+            let retained_extra = webp_retained_peak_capped(&mipmap.raw_bytes, w, h, MAX_RGBA_BYTES)
                 .ok_or_else(|| invalid("WebP VP8L meta-Huffman group count exceeds the limit"))?;
             peak_bytes = peak_bytes
                 .saturating_add(retained_extra)
@@ -3677,8 +3742,14 @@ pub fn decode_tex_mipmap_to_rgba8_with_dims(
     if mipmap.width < 0 || mipmap.height < 0 {
         return Err(invalid("Negative mipmap dimensions"));
     }
-    let w = (mipmap.width as usize).max(1);
-    let h = (mipmap.height as usize).max(1);
+    // A zero dimension is malformed for a native mipmap, not a 1xN
+    // texture: reject it outright instead of clamping it up to 1 and
+    // decoding a phantom row/column out of the payload bounds below.
+    if mipmap.width == 0 || mipmap.height == 0 {
+        return Err(invalid("Mipmap dimensions must be nonzero"));
+    }
+    let w = mipmap.width as usize;
+    let h = mipmap.height as usize;
     let pixels = w
         .checked_mul(h)
         .filter(|p| p.saturating_mul(4) <= MAX_MIPMAP_BYTES)
@@ -4321,6 +4392,106 @@ mod tests {
         let (w, h, frames) = parse_tex(&b).unwrap().sprite_frames.unwrap();
         assert_eq!((w, h), (16, 8));
         assert_eq!(frames[0].frametime, 0.5);
+    }
+
+    #[test]
+    fn tex_texs_gif_dimensions_range_validated() {
+        // TEXS0003 declared gif dims outside 0..=MAX_TEX_DIMENSION reject.
+        for bad in [-1, MAX_TEX_DIMENSION + 1, i32::MAX] {
+            let mut b = tex_header(0, tex_flags::IS_GIF);
+            b.extend(nstr("TEXB0001"));
+            b.extend(i32le(0));
+            b.extend(nstr("TEXS0003"));
+            b.extend(i32le(1));
+            b.extend(i32le(bad));
+            b.extend(i32le(32));
+            b.extend(i32le(0));
+            b.extend(f32le(0.1));
+            for v in [1.0f32, 2.0, 64.0, 0.0, 0.0, 32.0] {
+                b.extend(f32le(v));
+            }
+            let err = parse_tex(&b).unwrap_err();
+            assert!(
+                err.to_string().contains("gif dimensions"),
+                "bad dim {bad}: {err}"
+            );
+        }
+        // TEXS0001 dims derived from frame 0 are validated the same way.
+        let mut b = tex_header(0, tex_flags::IS_GIF);
+        b.extend(nstr("TEXB0001"));
+        b.extend(i32le(0));
+        b.extend(nstr("TEXS0001"));
+        b.extend(i32le(1));
+        b.extend(i32le(0));
+        b.extend(f32le(0.5));
+        for v in [0, 0, -4, 0, 0, 8] {
+            b.extend(i32le(v));
+        }
+        let err = parse_tex(&b).unwrap_err();
+        assert!(
+            err.to_string().contains("gif dimensions"),
+            "negative derived dim: {err}"
+        );
+    }
+
+    #[test]
+    fn native_decode_zero_mipmap_dimension_is_error() {
+        // Zero dims are malformed for native formats (no `.max(1)` clamp
+        // inventing a 1xN texture out of the payload).
+        for (w, h) in [(0, 4), (4, 0), (0, 0)] {
+            let err = decode_tex_mipmap_to_rgba8(
+                TexFormat::RGBA8888,
+                FIF_UNKNOWN,
+                &mip(w, h, vec![0u8; 64]),
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("nonzero"), "{w}x{h}: {err}");
+        }
+    }
+
+    #[test]
+    fn vp8l_capped_probes_thread_caller_cap() {
+        struct BW(Vec<u8>, usize);
+        impl BW {
+            fn put(&mut self, val: u32, n: u32) {
+                for i in 0..n {
+                    let idx = self.1 / 8;
+                    if idx == self.0.len() {
+                        self.0.push(0);
+                    }
+                    if (val >> i) & 1 == 1 {
+                        self.0[idx] |= 1 << (self.1 % 8);
+                    }
+                    self.1 += 1;
+                }
+            }
+        }
+        // Minimal VP8L stream: 4x4 header, no transforms, no color
+        // cache, no meta-Huffman image (groups = 1, entropy_px = 0).
+        let mut bw = BW(Vec::new(), 0);
+        bw.put(0x2f, 8);
+        bw.put(3, 14);
+        bw.put(3, 14);
+        bw.put(0, 1);
+        bw.put(0, 3);
+        bw.put(0, 1); // no transforms
+        bw.put(0, 1); // no color cache
+        bw.put(0, 1); // no meta-Huffman image
+                      // Default cap (512 MiB) counts it; a caller cap below the bare
+                      // RGBA charge (4*4*4 = 64) refuses it from the header alone.
+        assert_eq!(vp8l_meta_group_info(&bw.0, None), Some((1, 0)));
+        assert_eq!(vp8l_meta_group_info_capped(&bw.0, None, 63), None);
+        assert_eq!(vp8l_meta_group_info_capped(&bw.0, None, 64), Some((1, 0)));
+        // The retained-peak probe threads the same cap through the sniff.
+        let mut webp = Vec::new();
+        webp.extend_from_slice(b"RIFF");
+        webp.extend_from_slice(&(12 + bw.0.len() as u32).to_le_bytes());
+        webp.extend_from_slice(b"WEBPVP8L");
+        webp.extend_from_slice(&(bw.0.len() as u32).to_le_bytes());
+        webp.extend_from_slice(&bw.0);
+        assert!(webp_retained_peak(&webp, 4, 4).is_some());
+        assert_eq!(webp_retained_peak_capped(&webp, 4, 4, 63), None);
+        assert!(webp_retained_peak_capped(&webp, 4, 4, u64::MAX).is_some());
     }
 
     // ---- NPOT uv scale ---------------------------------------------------------------------

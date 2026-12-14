@@ -1311,6 +1311,15 @@ thread_local! {
     static FACE_GVAR_TABLES_CACHE: std::cell::RefCell<
         HashMap<(usize, usize, u64), Rc<Vec<(usize, usize)>>>,
     > = std::cell::RefCell::new(HashMap::new());
+    /// Pool for `gvar` ranges entries too large for the aggregate
+    /// range-cache budget (a crafted multi-face directory makes one
+    /// ranges vec tens of MiB): keyed by the same
+    /// (pointer, length, directory hash), so a large entry is retained
+    /// and reused per glyph instead of rescanning the whole directory
+    /// on every glyph's tuple gate.
+    static FACE_GVAR_LARGE_TABLES_CACHE: std::cell::RefCell<
+        HashMap<(usize, usize, u64), Rc<Vec<(usize, usize)>>>,
+    > = std::cell::RefCell::new(HashMap::new());
     /// Whole-font contents hash memoised per buffer identity
     /// (pointer + length + directory hash + `gvar` table-bytes hash):
     /// the hash itself is computed ONCE per face buffer instead of
@@ -1346,6 +1355,12 @@ thread_local! {
 
 /// Aggregate byte budget for the thread-local range caches.
 const MAX_RANGE_CACHE_AGGREGATE_BYTES: usize = 16 << 20;
+
+/// Byte budget for the large-`gvar`-ranges pool: entries past the
+/// aggregate range budget pool here instead of dropping, sized to
+/// retain a crafted maximum directory's ranges (64 faces × 65535
+/// records × 16 bytes ≈ 64 MiB) with headroom for a second entry.
+const MAX_LARGE_GVAR_RANGES_BYTES: usize = 128 << 20;
 
 /// Inserts a ranges vec into a thread-local range cache under the
 /// aggregate byte budget: when the estimated retained bytes would
@@ -1392,6 +1407,33 @@ fn insert_range_cache<K, T>(
                 .fold(0usize, usize::saturating_add)
         }));
     RANGE_CACHE_AGGREGATE_BYTES.with(|c| c.set(total));
+}
+
+/// Retains a large `gvar` ranges entry in the pool cache (see
+/// `FACE_GVAR_LARGE_TABLES_CACHE`): past the pool budget the pool is
+/// cleared first (fail-soft, mirroring the aggregate range caches);
+/// a single entry larger than the whole pool budget is dropped.
+fn insert_large_gvar_ranges(key: (usize, usize, u64), value: Rc<Vec<(usize, usize)>>) {
+    let bytes = std::mem::size_of_val(value.as_slice()).saturating_add(128);
+    if bytes > MAX_LARGE_GVAR_RANGES_BYTES {
+        return;
+    }
+    FACE_GVAR_LARGE_TABLES_CACHE.with(|c| {
+        let mut map = c.borrow_mut();
+        map.remove(&key);
+        let total: usize = map
+            .values()
+            .map(|v| std::mem::size_of_val(v.as_slice()).saturating_add(128))
+            .fold(0usize, usize::saturating_add);
+        if total.saturating_add(bytes) > MAX_LARGE_GVAR_RANGES_BYTES {
+            map.clear();
+        }
+        map.insert(key, value);
+    });
+}
+
+fn large_gvar_ranges(key: &(usize, usize, u64)) -> Option<Rc<Vec<(usize, usize)>>> {
+    FACE_GVAR_LARGE_TABLES_CACHE.with(|c| c.borrow().get(key).cloned())
 }
 
 /// FNV-1a update over 8-byte chunks (the whole-face contents hash is
@@ -2002,6 +2044,9 @@ fn gvar_table_ranges_with_dir_hash(data: &[u8], dir_hash: u64) -> Rc<Vec<(usize,
     if let Some(hit) = FACE_GVAR_TABLES_CACHE.with(|c| c.borrow().get(&key).cloned()) {
         return hit;
     }
+    if let Some(hit) = large_gvar_ranges(&key) {
+        return hit;
+    }
     let bases = font_face_bases(data);
     let mut ranges = Vec::new();
     for base in bases {
@@ -2023,7 +2068,15 @@ fn gvar_table_ranges_with_dir_hash(data: &[u8], dir_hash: u64) -> Rc<Vec<(usize,
         }
     }
     let ranges = Rc::new(ranges);
-    insert_range_cache(&FACE_GVAR_TABLES_CACHE, key, ranges.clone());
+    // Oversized entries pool separately instead of dropping (the
+    // aggregate-budget insert would refuse them forever, rescanning
+    // the directory on every glyph).
+    let bytes = std::mem::size_of_val(ranges.as_slice()).saturating_add(128);
+    if bytes > MAX_RANGE_CACHE_AGGREGATE_BYTES {
+        insert_large_gvar_ranges(key, ranges.clone());
+    } else {
+        insert_range_cache(&FACE_GVAR_TABLES_CACHE, key, ranges.clone());
+    }
     ranges
 }
 
@@ -2697,7 +2750,11 @@ fn sfnt_parse_directory(
         let Some(rec_tag) = data.get(rec..rec + 4) else {
             break;
         };
-        scanned = scanned.saturating_add(1);
+        // Charge 16 per record (the 16-byte directory record read),
+        // matching the ranges scan's per-record unit — a 1-per-record
+        // charge let a 65535-record directory scan register as 1/65536
+        // of the work it actually performed.
+        scanned = scanned.saturating_add(16);
         let tag: [u8; 4] = [rec_tag[0], rec_tag[1], rec_tag[2], rec_tag[3]];
         let range = match (sfnt_be_u32(data, rec + 8), sfnt_be_u32(data, rec + 12)) {
             (Some(off), Some(len)) => {

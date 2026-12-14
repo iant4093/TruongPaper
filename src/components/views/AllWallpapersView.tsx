@@ -125,6 +125,19 @@ const safeIsConnectedEnabled = (el: unknown): boolean => {
     return !!el && !!(el as { isConnected?: unknown }).isConnected && !(el as { disabled?: unknown }).disabled;
   } catch { return false; }
 };
+/** Guarded capture-tracker reads: a throwing `document.activeElement` /
+ *  `document.body` read inside a document capture handler (away/reveal/
+ *  scroll-key trackers) reads as no active element / not-body instead of
+ *  escaping the handler into the event dispatch. */
+const safeActiveElement = (): Element | null => {
+  try {
+    const el: unknown = document.activeElement;
+    return el instanceof Element ? el : null;
+  } catch { return null; }
+};
+const safeIsDocumentBody = (el: unknown): boolean => {
+  try { return el === document.body; } catch { return false; }
+};
 
 /** Sanitized downloads-by-id snapshot: each map key → a plain `{ state }`
  *  read ONCE (guarded per entry), or `null` for a null/foreign/array
@@ -262,7 +275,14 @@ const DOWNLOAD_PREFIX = 'download:';
  *  spuriously and clear the shared marks a newer flight owns. The
  *  component refs below alias these registries. */
 
-type Entry = { id: string; kind: 'photos' } | { id: string; kind: 'wallpaper'; item: WallpaperItem } | { id: string; kind: 'playlist'; playlist: Playlist }
+// Wallpaper/playlist entries carry ENTRY-CREATION snapshots of every field
+// the tile renders (title/preview/type label/flags; playlist name/id/item
+// count): renderEntry reads ONLY these plain snapshots, never the live
+// store objects whose getters could throw or change between creation and
+// render. The live `item`/`playlist` refs stay for identity/back-compat.
+type Entry = { id: string; kind: 'photos' }
+  | { id: string; kind: 'wallpaper'; item: WallpaperItem; title: string; preview: string | undefined; typeLabel: string; windowsOnly: boolean; audioReactive: boolean; favorite: boolean }
+  | { id: string; kind: 'playlist'; playlist: Playlist; playlistId: string; name: string; itemCount: number }
   | { id: string; kind: 'download'; download: SteamDownloadProgress };
 
 export const AllWallpapersView: React.FC<{
@@ -323,9 +343,43 @@ export const AllWallpapersView: React.FC<{
       }) ?? list[0];
     } catch { return undefined; }
   })();
-  const activeMonitorId = activeMonitor?.monitorId;
+  // Guarded monID snapshot INSIDE its own IIFE: the found monitor's id is
+  // read once here (a throwing/non-string read reads as no monitor)
+  // instead of a bare `activeMonitor?.monitorId` dereference in render.
+  const activeMonitorId: string | undefined = ((): string | undefined => {
+    try {
+      const raw: unknown = (activeMonitor as { monitorId?: unknown } | undefined)?.monitorId;
+      return typeof raw === 'string' && raw ? raw : undefined;
+    } catch { return undefined; }
+  })();
+  // Guarded source snapshot (kind + identity read once into a plain copy):
+  // render reads only this snapshot, never the live source object whose
+  // getters could throw/change between tiles.
   const activeSource = ((): WallpaperSource | undefined => {
-    try { return activeMonitor?.activeSource; } catch { return undefined; }
+    try {
+      const src: unknown = activeMonitor?.activeSource;
+      if (!src || typeof src !== 'object' || Array.isArray(src)) return undefined;
+      const kind: unknown = (src as { kind?: unknown }).kind;
+      if (kind === 'photo_api' || kind === 'none') return { kind };
+      if (kind === 'workshop') {
+        const id: unknown = (src as { wallpaperId?: unknown }).wallpaperId;
+        return typeof id === 'string' && id ? { kind, wallpaperId: id } : undefined;
+      }
+      if (kind === 'playlist') {
+        const id: unknown = (src as { playlistId?: unknown }).playlistId;
+        return typeof id === 'string' && id ? { kind, playlistId: id } : undefined;
+      }
+      return undefined;
+    } catch { return undefined; }
+  })();
+  // Guarded snapshot booleans for the offline notice below: a throwing
+  // photoStatus/offline/isRefilling read reads as false (no notice, retry
+  // enabled) instead of throwing the render.
+  const photoOffline = ((): boolean => {
+    try { return photoStatus?.offline === true; } catch { return false; }
+  })();
+  const photoRefilling = ((): boolean => {
+    try { return photoStatus?.isRefilling === true; } catch { return false; }
   })();
   const currentPhoto = (() => {
     try {
@@ -366,13 +420,18 @@ export const AllWallpapersView: React.FC<{
     // entry's wallpaperId is read once per entry — a null/throwing entry
     // is skipped instead of throwing the memo.
     const byId = new Map<string, WallpaperItem>();
-    for (const w of safeWallpapersList) {
-      try {
-        if (!w || typeof w !== 'object') continue;
-        const wid: unknown = (w as { wallpaperId?: unknown }).wallpaperId;
-        if (typeof wid === 'string') byId.set(wid, w);
-      } catch { /* skip this entry */ }
-    }
+    // Outer iterator guard: a hostile list iterator (throwing after some
+    // entries) keeps the collected prefix instead of throwing the memo.
+    try {
+      for (const w of safeWallpapersList) {
+        try {
+          if (!w || typeof w !== 'object') continue;
+          const wid: unknown = (w as { wallpaperId?: unknown }).wallpaperId;
+          if (typeof wid === 'string') byId.set(wid, w);
+        } catch { /* skip this entry */ }
+      }
+    } catch { /* keep the collected prefix */ }
+    try {
     for (const playlist of safePlaylistsList) {
       // Snapshot guard: items/mode/id/name/item ids read once; a hostile
       // playlist (any throwing read) is skipped wholesale.
@@ -391,16 +450,20 @@ export const AllWallpapersView: React.FC<{
       // mixed playlist whose items are missing shows the placeholder.
       map.set(snap.playlistId, preview ?? (snap.mode === 'photos_only' ? photoPreview : undefined));
     }
+    } catch { /* hostile iterator: keep the collected prefix */ }
     return map;
   }, [playlists, wallpapers, photoPreview]);
   const installedTypes = useMemo(() => {
     const out = new Set<string>();
-    for (const w of safeWallpapersList) {
-      try {
-        const type: unknown = (w as { type?: unknown } | null | undefined)?.type;
-        out.add(canonicalWallpaperType(type));
-      } catch { /* skip this entry */ }
-    }
+    // Outer iterator guard: a throwing list iterator keeps the prefix.
+    try {
+      for (const w of safeWallpapersList) {
+        try {
+          const type: unknown = (w as { type?: unknown } | null | undefined)?.type;
+          out.add(canonicalWallpaperType(type));
+        } catch { /* skip this entry */ }
+      }
+    } catch { /* keep the collected prefix */ }
     return out;
   }, [wallpapers]);
   // Segmented options include the STORED filter value even when no entry
@@ -494,7 +557,7 @@ export const AllWallpapersView: React.FC<{
       if (landingAt === undefined || landingSeq === undefined) return false;
       if (Date.now() - landingAt > 1000) return false;
       if ((favoriteUserScrollSeqByIdRef.current.get(id) ?? 0) > landingSeq) return false;
-      const activeEl = document.activeElement;
+      const activeEl = safeActiveElement();
       const activeCard = activeEl instanceof Element ? activeEl.closest?.('.wallpaper-card') : null;
       const activeCardId = activeCard?.getAttribute('data-wallpaper-id') ?? activeCard?.getAttribute('data-workshop-id') ?? null;
       if (activeCard && (activeCardId === id || activeCardId === null)) return true;
@@ -531,8 +594,8 @@ export const AllWallpapersView: React.FC<{
       // Keyboard scroll is user scroll input, like wheel/touch above:
       // bump the per-flight user-scroll seq so the scroll it produces
       // next cannot pass the reveal test (download-tracker parity).
-      const activeEl = document.activeElement;
-      const bodyAway = activeEl === document.body && event.target === document.body;
+      const activeEl = safeActiveElement();
+      const bodyAway = safeIsDocumentBody(activeEl) && safeIsDocumentBody(event.target);
       if (!bodyAway) {
         for (const id of favoriteInFlightRef.current) {
           const activeCard = activeEl instanceof Element ? activeEl.closest?.('.wallpaper-card') : null;
@@ -548,7 +611,7 @@ export const AllWallpapersView: React.FC<{
               if (cardEl) favoriteCardElRef.current.set(id, cardEl);
             }
             const hasCard = (el: EventTarget | null): boolean =>
-              !!cardEl && el instanceof Node && el !== document.body && el.contains(cardEl);
+              !!cardEl && el instanceof Node && !safeIsDocumentBody(el) && el.contains(cardEl);
             scrollerHasCard = hasCard(event.target) || hasCard(activeEl);
           }
           if (!thisCardFocused && !targetInThisCard && !scrollerHasCard) continue;
@@ -591,11 +654,14 @@ export const AllWallpapersView: React.FC<{
   const search = deferredQuery.trim().toLowerCase();
   const favoriteCount = useMemo(() => {
     let count = 0;
-    for (const w of safeWallpapersList) {
-      try {
-        if ((w as { isFavorite?: unknown } | null | undefined)?.isFavorite) count += 1;
-      } catch { /* skip this entry */ }
-    }
+    // Outer iterator guard: a throwing list iterator keeps the prefix.
+    try {
+      for (const w of safeWallpapersList) {
+        try {
+          if ((w as { isFavorite?: unknown } | null | undefined)?.isFavorite) count += 1;
+        } catch { /* skip this entry */ }
+      }
+    } catch { /* keep the collected prefix */ }
     return count;
   }, [wallpapers]);
 
@@ -605,38 +671,88 @@ export const AllWallpapersView: React.FC<{
     // Per-entry guarded predicate on the guarded collection: a
     // null/foreign entry or a throwing field getter in the filter/search
     // reads skips that entry instead of throwing the whole derivation.
-    const matching = filter === 'playlists' ? [] : safeWallpapersList.filter((w) => {
-      try {
-        if (!w || typeof w !== 'object' || Array.isArray(w)) return false;
-        const isFav: unknown = (w as { isFavorite?: unknown }).isFavorite;
-        const wtype: unknown = (w as { type?: unknown }).type;
-        return (filter === 'all' || (filter === 'favorites' ? !!isFav : canonicalWallpaperType(wtype) === filter)) && matchesLibrarySearch(w, search);
-      } catch { return false; }
-    });
+    // Outer iterator guard: a hostile list iterator throwing mid-filter
+    // degrades to no matches instead of throwing the memo.
+    let matching: WallpaperItem[];
+    try {
+      matching = filter === 'playlists' ? [] : safeWallpapersList.filter((w) => {
+        try {
+          if (!w || typeof w !== 'object' || Array.isArray(w)) return false;
+          const isFav: unknown = (w as { isFavorite?: unknown }).isFavorite;
+          const wtype: unknown = (w as { type?: unknown }).type;
+          return (filter === 'all' || (filter === 'favorites' ? !!isFav : canonicalWallpaperType(wtype) === filter)) && matchesLibrarySearch(w, search);
+        } catch { return false; }
+      });
+    } catch { matching = []; }
     let sorted: WallpaperItem[];
     try { sorted = sortLibrary(matching, sort); } catch { sorted = matching; }
-    const list: Entry[] = sorted.flatMap((item) => {
+    // Entry-creation snapshot: entries WITHOUT a usable id (non-string/
+    // empty wallpaperId) are SKIPPED (never a bogus undefined tile key), and
+    // every rendered field is read ONCE here into the plain snapshot
+    // renderEntry consumes — title/type label/flags string/boolean-guarded,
+    // preview via a guarded wallpaperPreviewSrc (a throwing preview read
+    // degrades that field, not the entry). Outer try also guards a hostile
+    // iterator over `sorted`.
+    const list: Entry[] = ((): Entry[] => {
+      const out: Entry[] = [];
       try {
-        const wid: unknown = (item as { wallpaperId?: unknown }).wallpaperId;
-        return [{ id: wid as string, kind: 'wallpaper' as const, item }];
-      } catch { return []; }
-    });
+        for (const item of sorted) {
+          try {
+            if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+            const record = item as unknown as Record<string, unknown>;
+            const readField = (field: string): unknown => {
+              try { return record[field]; } catch { return undefined; }
+            };
+            const wid: unknown = readField('wallpaperId');
+            if (typeof wid !== 'string' || !wid) continue;
+            const titleRaw: unknown = readField('title');
+            const typeRaw: unknown = readField('type');
+            let preview: string | undefined;
+            try { preview = wallpaperPreviewSrc(item); } catch { preview = undefined; }
+            out.push({
+              id: wid,
+              kind: 'wallpaper' as const,
+              item,
+              title: typeof titleRaw === 'string' ? titleRaw : '',
+              preview,
+              typeLabel: wallpaperTypeLabel(typeRaw),
+              windowsOnly: readField('windowsOnly') === true,
+              audioReactive: readField('audioReactive') === true,
+              favorite: readField('isFavorite') === true,
+            });
+          } catch { /* skip this entry */ }
+        }
+      } catch { /* hostile iterator: keep the collected prefix */ }
+      return out;
+    })();
     // Playlists sit right after Photography, so they are easy to set like any wallpaper.
     if (filter === 'all' || filter === 'playlists') {
       // Shape-guard malformed rows: a null/non-object playlist, a
       // non-string `name`, or any throwing read is skipped (never
       // `.toLowerCase()`d blindly); name/id are snapshotted once each.
       const lists: Entry[] = [];
-      for (const playlist of safePlaylistsList) {
-        try {
-          if (!playlist || typeof playlist !== 'object' || Array.isArray(playlist)) continue;
-          const pname: unknown = (playlist as { name?: unknown }).name;
-          if (typeof pname !== 'string') continue;
-          if (search && !(pname.toLowerCase().includes(search) || 'playlist'.includes(search) || 'playlists'.includes(search))) continue;
-          const pid: unknown = (playlist as { playlistId?: unknown }).playlistId;
-          lists.push({ id: PLAYLIST_PREFIX + String(pid ?? ''), kind: 'playlist', playlist });
-        } catch { /* skip this playlist */ }
-      }
+      // Outer iterator guard: a throwing list iterator keeps the prefix.
+      try {
+        for (const playlist of safePlaylistsList) {
+          try {
+            if (!playlist || typeof playlist !== 'object' || Array.isArray(playlist)) continue;
+            const pname: unknown = (playlist as { name?: unknown }).name;
+            if (typeof pname !== 'string') continue;
+            if (search && !(pname.toLowerCase().includes(search) || 'playlist'.includes(search) || 'playlists'.includes(search))) continue;
+            // Skip entries without a usable string id (never a bogus
+            // 'playlist:' tile key), and snapshot name/id/item-count once
+            // for renderEntry.
+            const pid: unknown = (playlist as { playlistId?: unknown }).playlistId;
+            if (typeof pid !== 'string' || !pid) continue;
+            let itemCount = 0;
+            try {
+              const itemsRaw: unknown = (playlist as { items?: unknown }).items;
+              itemCount = Array.isArray(itemsRaw) ? itemsRaw.length : 0;
+            } catch { itemCount = 0; }
+            lists.push({ id: PLAYLIST_PREFIX + pid, kind: 'playlist', playlist, playlistId: pid, name: pname, itemCount });
+          } catch { /* skip this playlist */ }
+        }
+      } catch { /* hostile iterator: keep the collected prefix */ }
       list.unshift(...lists);
     }
     if (filter === 'all' && 'ian truong photography photos'.includes(search)) list.unshift({ id: PHOTOS_ID, kind: 'photos' });
@@ -797,7 +913,7 @@ export const AllWallpapersView: React.FC<{
       // when the active element is in a download card, or when the scroll
       // target is the scroller ancestor of the last-focused card.
       if (event.type === 'scroll') {
-        const activeEl = document.activeElement;
+        const activeEl = safeActiveElement();
         const activeCard = activeEl instanceof Element ? activeEl.closest('.wallpaper-card.is-downloading') : null;
         if (activeCard) return;
         const focusedId = focusedDownloadIdRef.current;
@@ -902,7 +1018,7 @@ export const AllWallpapersView: React.FC<{
       if (landingAt === undefined || landingSeq === undefined) return false;
       if (Date.now() - landingAt > 1000) return false;
       if ((downloadUserScrollSeqByIdRef.current.get(id) ?? 0) > landingSeq) return false;
-      const activeEl = document.activeElement;
+      const activeEl = safeActiveElement();
       const activeCard = activeEl instanceof Element ? activeEl.closest('.wallpaper-card.is-downloading') : null;
       if (activeCard && (activeCard.getAttribute('data-workshop-id') === id || activeCard.getAttribute('data-workshop-id') === null)) return true;
       if (!(target instanceof Node)) return false;
@@ -950,8 +1066,8 @@ export const AllWallpapersView: React.FC<{
       // receiving the key), and for the body-away path below (which sets
       // away here but never bumped the seq, so the following scroll within
       // 1s of a focus landing deleted it again).
-      const activeEl = document.activeElement;
-      const bodyAway = activeEl === document.body && event.target === document.body;
+      const activeEl = safeActiveElement();
+      const bodyAway = safeIsDocumentBody(activeEl) && safeIsDocumentBody(event.target);
       for (const id of downloadInFlightRef.current) {
         if (!bodyAway) {
           const activeCard = activeEl instanceof Element ? activeEl.closest?.('.wallpaper-card.is-downloading') : null;
@@ -967,14 +1083,14 @@ export const AllWallpapersView: React.FC<{
               if (cardEl) downloadCardElRef.current.set(id, cardEl);
             }
             const hasCard = (el: EventTarget | null): boolean =>
-              !!cardEl && el instanceof Node && el !== document.body && el.contains(cardEl);
+              !!cardEl && el instanceof Node && !safeIsDocumentBody(el) && el.contains(cardEl);
             scrollerHasCard = hasCard(event.target) || hasCard(activeEl);
           }
           if (!thisCardFocused && !targetInThisCard && !scrollerHasCard) continue;
         }
         downloadUserScrollSeqByIdRef.current.set(id, ++downloadRevealSeqRef.current);
       }
-      if (document.activeElement !== document.body && event.target !== document.body) return;
+      if (!safeFocusIsBody() && !safeIsDocumentBody(event.target)) return;
       clearIfOutside(event);
       awayIfOutside(event);
     };
@@ -1256,7 +1372,7 @@ export const AllWallpapersView: React.FC<{
     // Whole-body guard: a hostile DOM / throwing closest/getAttribute reads
     // as "no focus proof" instead of escaping before the flight registers.
     try {
-    const activeEl = document.activeElement;
+    const activeEl = safeActiveElement();
     const activeCard = activeEl instanceof Element ? activeEl.closest('.wallpaper-card.is-downloading') : null;
     const activeCardId = activeCard?.getAttribute('data-workshop-id') ?? null;
     const insideThisCard = !!activeCard && (activeCardId === workshopId || activeCardId === null);
@@ -1735,6 +1851,32 @@ export const AllWallpapersView: React.FC<{
     if (favoriteCardElRef.current.has(id)) favoriteCardElRef.current.set(id, card);
     if (downloadCardElRef.current.has(id)) downloadCardElRef.current.set(id, card);
   }, []);
+  // Document-level stale-proof clear: refreshLiveCardEls above only sees
+  // presses/focus inside this view's ROOT, so a pointerdown/focusin landing
+  // OUTSIDE the root (sidebar, another surface) never cleared the recorded
+  // favorite pointer proof — a later dispatched favorite initiation could
+  // then mint its WKWebView recovery from that stale press. Capture-phase
+  // document listeners clear the record whenever the target is outside
+  // every wallpaper card; in-card presses still mint via the root handler
+  // (document capture runs first, the root capture then records).
+  useEffect(() => {
+    const clearStaleProof = (event: Event) => {
+      if (event.type !== 'pointerdown' && event.type !== 'focusin') return;
+      try {
+        const target: unknown = event.target;
+        const card = target instanceof Element ? target.closest?.('.wallpaper-card') : null;
+        if (!card) favoritePointerCardRef.current.clear();
+      } catch {
+        try { favoritePointerCardRef.current.clear(); } catch { /* guarded */ }
+      }
+    };
+    document.addEventListener('pointerdown', clearStaleProof, true);
+    document.addEventListener('focusin', clearStaleProof, true);
+    return () => {
+      document.removeEventListener('pointerdown', clearStaleProof, true);
+      document.removeEventListener('focusin', clearStaleProof, true);
+    };
+  }, []);
   const handleRootFocusCapture = useCallback((event: React.FocusEvent) => {
     const card = (event.target as HTMLElement).closest?.('.wallpaper-card.is-downloading');
     downloadCardHadFocusRef.current = !!card;
@@ -1783,7 +1925,7 @@ export const AllWallpapersView: React.FC<{
       const key = (event as KeyboardEvent).key;
       if (key !== 'ArrowLeft' && key !== 'ArrowRight' && key !== 'ArrowUp' && key !== 'ArrowDown'
         && key !== 'PageDown' && key !== 'PageUp' && key !== 'Home' && key !== 'End' && key !== ' ' && key !== 'Spacebar') return;
-      if (document.activeElement !== document.body && event.target !== document.body) return;
+      if (!safeFocusIsBody() && !safeIsDocumentBody(event.target)) return;
       offlineRetryHadFocusRef.current = false;
       onAway(event);
     };
@@ -1968,7 +2110,7 @@ export const AllWallpapersView: React.FC<{
       // Enter could read them. Only a scroll while focus is outside
       // every focus block clears.
       if (event.type === 'scroll') {
-        const activeEl = document.activeElement;
+        const activeEl = safeActiveElement();
         if (activeEl instanceof Element && activeEl.closest?.('[data-focus-block]')) return;
       }
       const block = blockOf(event.target);
@@ -1998,7 +2140,7 @@ export const AllWallpapersView: React.FC<{
       const key = (event as KeyboardEvent).key;
       if (key !== 'ArrowLeft' && key !== 'ArrowRight' && key !== 'ArrowUp' && key !== 'ArrowDown'
         && key !== 'PageDown' && key !== 'PageUp' && key !== 'Home' && key !== 'End' && key !== ' ' && key !== 'Spacebar') return;
-      if (document.activeElement !== document.body && event.target !== document.body) return;
+      if (!safeFocusIsBody() && !safeIsDocumentBody(event.target)) return;
       emptyHadFocusRef.current = false;
       loadFailedHadFocusRef.current = false;
       softFailedHadFocusRef.current = false;
@@ -2099,9 +2241,11 @@ export const AllWallpapersView: React.FC<{
       cancelling={cancelling.has(entry.download.workshopId)} retrying={retryingDownloads.has(entry.download.workshopId)} tabIndex={cell.tabIndex}
       onCancel={cancelDownload} onRetry={retryDownload} onDismiss={dismissDownloadCard} onCardUnmount={handleDownloadCardUnmount} />
   ) : entry.kind === 'playlist' ? (
-    <WallpaperCard id={entry.id} title={entry.playlist.name} preview={playlistPreviews.get(entry.playlist.playlistId)}
-      kind={`Playlist · ${plural(Array.isArray(entry.playlist.items) ? entry.playlist.items.length : 0, 'item')}`}
-      active={activeSource?.kind === 'playlist' && activeSource.playlistId === entry.playlist.playlistId}
+    // Entry-creation snapshots only (name/id/itemCount captured in
+    // baseEntries): no live playlist re-reads at render time.
+    <WallpaperCard id={entry.id} title={entry.name} preview={playlistPreviews.get(entry.playlistId)}
+      kind={`Playlist · ${plural(entry.itemCount, 'item')}`}
+      active={activeSource?.kind === 'playlist' && activeSource.playlistId === entry.playlistId}
       canApply={canApply} applying={applying === entry.id} tabIndex={cell.tabIndex} onApply={apply} onDetails={details} />
   ) : entry.kind === 'photos' ? (
     <WallpaperCard id={PHOTOS_ID} title="Ian Truong Photography" preview={photoPreview}
@@ -2109,9 +2253,11 @@ export const AllWallpapersView: React.FC<{
       active={activeSource?.kind === 'photo_api'} canApply={canApply} applying={applying === PHOTOS_ID}
       tabIndex={cell.tabIndex} onApply={apply} onDetails={details} />
   ) : (
-    <WallpaperCard id={entry.id} title={entry.item.title} preview={wallpaperPreviewSrc(entry.item)}
-      kind={wallpaperTypeLabel(entry.item.type)} badge={entry.item.windowsOnly ? 'Windows only' : undefined}
-      audioReactive={entry.item.audioReactive} favorite={!!entry.item.isFavorite}
+    // Entry-creation snapshots only (title/guarded preview/type label/flags
+    // captured in baseEntries): no live item re-reads at render time.
+    <WallpaperCard id={entry.id} title={entry.title} preview={entry.preview}
+      kind={entry.typeLabel} badge={entry.windowsOnly ? 'Windows only' : undefined}
+      audioReactive={entry.audioReactive} favorite={entry.favorite}
       active={activeSource?.kind === 'workshop' && activeSource.wallpaperId === entry.id}
       canApply={canApply} applying={applying === entry.id} tabIndex={cell.tabIndex}
       onApply={apply} onDetails={details} onFavorite={favorite} />
@@ -2121,10 +2267,10 @@ export const AllWallpapersView: React.FC<{
     <div onFocusCapture={handleRootFocusCapture} onPointerDownCapture={refreshLiveCardEls}>
       <ViewHeader title="Library" subtitle="Your wallpapers, all in one place."
         actions={<LocalImport onStatus={(m) => { if (m && !/^Copying/.test(m)) toast.info(m); }} onError={(m) => toast.error(m)} onImported={() => { setQuery(''); setFilter('all'); }} />} />
-      {photoStatus?.offline && (
+      {photoOffline && (
         <div role="status" className="offline-notice">
           <span>{OFFLINE_NOTICE}</span>
-          <button type="button" className="button" disabled={offlineRetrying || photoStatus?.isRefilling} onClick={(event) => {
+          <button type="button" className="button" disabled={offlineRetrying || photoRefilling} onClick={(event) => {
               // Busy guard: one retry flight at a time (disabled + in-flight
               // ref), and only the flight that owns the guard clears it — a
               // superseded flight's finally must not clear a newer flight's.
@@ -2198,7 +2344,7 @@ export const AllWallpapersView: React.FC<{
       <div className="library-filters">
         <SegmentedControl<LibraryFilter> label="Library filter" value={selectedFilter}
           options={[['all', 'All'], ['favorites', favoriteCount ? `Favorites (${favoriteCount})` : 'Favorites'],
-            ...(playlists.length || selectedFilter === 'playlists' ? [['playlists', playlists.length ? `Playlists (${playlists.length})` : 'Playlists'] as const] : []), ...filters]} onChange={setFilter} />
+            ...(safePlaylistsList.length || selectedFilter === 'playlists' ? [['playlists', safePlaylistsList.length ? `Playlists (${safePlaylistsList.length})` : 'Playlists'] as const] : []), ...filters]} onChange={setFilter} />
       </div>
       {emptyLibrary && (
         <div className="empty-state" role="status" data-focus-block="empty" onFocusCapture={() => { emptyHadFocusRef.current = true; }}>

@@ -1156,9 +1156,15 @@ fn undef_shadowed_macros(
                 has_define = true;
                 continue;
             }
-            for (seg, delim) in shadow_segment_spans(&masked) {
-                shadow_advance_segment(&mut probe_braces, seg, delim);
-            }
+            // Full segment scan, not just the brace advance: the scan
+            // also commits pending-declaration carry
+            // (`pending_decl_type`/`pending_decl_continuation` for a
+            // wrapped `float\n flag;` / comma-ended grouped head) into
+            // `probe_braces`. Advancing braces alone dropped that
+            // carry on every no-macro line, so a later `#define flag`
+            // line never saw the wrapped declaration shadowing it.
+            // `active` is empty on this path, so no names are noted.
+            let _ = shadow_decl_names(&masked, active, known_types, &mut probe_braces);
         }
         *in_block = probe_in_block;
         *braces = probe_braces;
@@ -2111,6 +2117,35 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                             }
                         }
                     }
+                } else {
+                    // Typedef at the definition (`typedef struct { … }
+                    // Alias;`, `typedef struct S { … } Alias;`): the
+                    // declarators are type aliases, not instances.
+                    // Register each alias with a clone of this struct's
+                    // fields so `Alias a;` / `Alias f() {…}` resolve
+                    // through the tables like the canonical name.
+                    if let Some(semi_rel) = struct_joined[close + 1..].find(';') {
+                        let post = struct_joined[close + 1..close + 1 + semi_rel].trim();
+                        if !post.is_empty() {
+                            let canonical_fields = struct_fields.get(&name_key).cloned();
+                            let canonical_dims = struct_field_dims.get(&name_key).cloned();
+                            if let Some(canonical_fields) = canonical_fields {
+                                for declarator in split_top_level(post) {
+                                    let name = clean_sv_name(declarator);
+                                    if is_sv_ident(name) && name != name_key {
+                                        struct_fields
+                                            .entry(name.to_string())
+                                            .or_insert_with(|| canonical_fields.clone());
+                                        if let Some(dims) = &canonical_dims {
+                                            struct_field_dims
+                                                .entry(name.to_string())
+                                                .or_insert_with(|| dims.clone());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -2132,6 +2167,41 @@ pub fn fixup_hlsl_source(body: &str) -> String {
             let Some((first, after_first)) = rest.split_once(char::is_whitespace) else {
                 continue;
             };
+            // Typedef alias of a struct (`typedef struct S Alias;`,
+            // `typedef S Alias;`, chained `typedef Alias Other;`):
+            // register the alias name with the canonical struct's
+            // fields (cloned) so later `Alias a;` segments record the
+            // struct var type below like `S a;` does.
+            if first == "typedef" {
+                let rest2 = after_first.trim_start();
+                let alias_decl = if let Some(after_struct) = rest2
+                    .strip_prefix("struct")
+                    .filter(|a| a.is_empty() || a.starts_with(|c: char| c.is_whitespace()))
+                {
+                    after_struct.trim_start().split_once(char::is_whitespace)
+                } else {
+                    rest2.split_once(char::is_whitespace)
+                };
+                if let Some((canonical, decls)) = alias_decl {
+                    if let Some(canonical_fields) = struct_fields.get(canonical).cloned() {
+                        let canonical_dims = struct_field_dims.get(canonical).cloned();
+                        for declarator in split_top_level(decls.trim()) {
+                            let name = clean_sv_name(declarator);
+                            if is_sv_ident(name) && name != canonical {
+                                struct_fields
+                                    .entry(name.to_string())
+                                    .or_insert_with(|| canonical_fields.clone());
+                                if let Some(dims) = &canonical_dims {
+                                    struct_field_dims
+                                        .entry(name.to_string())
+                                        .or_insert_with(|| dims.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
             let (ty, declarators) = if first == "struct" {
                 let after_first = after_first.trim_start();
                 match after_first.split_once(char::is_whitespace) {
@@ -3179,7 +3249,14 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                             | "mat3"
                             | "mat4"
                             | "void"
+                    // Typedef aliases count too (`typedef struct S MyS;`
+                    // / `typedef bool myb;`): the split-header path below
+                    // admits them via `shadow_known_types`, and a same-line
+                    // `MyS f() { … }` header must push its return type the
+                    // same way instead of typing returns by the float
+                    // default.
                     ) || struct_fields.contains_key(ty)
+                        || shadow_known_types.contains(ty)
                 })
                 .collect::<Vec<_>>();
             // Every header match on the line is processed in order, not
@@ -6482,15 +6559,18 @@ fn bool_rvalue_conversion_typed(
                     // like the verbatim arm below: branch unification
                     // must not leave bare bool arithmetic inside a
                     // branch call (`isEnabled(flag * 2.0)`) unconverted.
-                    Some(fixed) => {
-                        wrap_bool_producing_bracket_indices(&wrap_bare_bool_operands_typed(
+                    Some(fixed) => wrap_bool_producing_bracket_indices_typed(
+                        &wrap_bare_bool_operands_typed(
                             &fixed,
                             bools,
                             "float",
                             struct_fields,
                             var_structs,
-                        ))
-                    }
+                        ),
+                        bools,
+                        struct_fields,
+                        var_structs,
+                    ),
                     None => {
                         // Verbatim except for rescanning call/bracket
                         // interiors: `isEnabled(flag * 2.0) && ok` keeps
@@ -6505,14 +6585,18 @@ fn bool_rvalue_conversion_typed(
                         // (`arr[a < b] && ok`) wrap through `int(…)` in
                         // this rescan too — a bare-operand rescan alone
                         // leaves the comparison index bare.
-                        let rescanned =
-                            wrap_bool_producing_bracket_indices(&wrap_bare_bool_operands_typed(
+                        let rescanned = wrap_bool_producing_bracket_indices_typed(
+                            &wrap_bare_bool_operands_typed(
                                 trimmed,
                                 bools,
                                 "float",
                                 struct_fields,
                                 var_structs,
-                            ));
+                            ),
+                            bools,
+                            struct_fields,
+                            var_structs,
+                        );
                         if rescanned.trim() == trimmed {
                             continue;
                         }
@@ -6523,14 +6607,18 @@ fn bool_rvalue_conversion_typed(
                 if !(trimmed.contains('(') || trimmed.contains('[')) {
                     continue;
                 }
-                let rescanned =
-                    wrap_bool_producing_bracket_indices(&wrap_bare_bool_operands_typed(
+                let rescanned = wrap_bool_producing_bracket_indices_typed(
+                    &wrap_bare_bool_operands_typed(
                         trimmed,
                         bools,
                         "float",
                         struct_fields,
                         var_structs,
-                    ));
+                    ),
+                    bools,
+                    struct_fields,
+                    var_structs,
+                );
                 if rescanned.trim() == trimmed {
                     continue;
                 }
@@ -6581,7 +6669,8 @@ fn bool_rvalue_conversion_typed(
     // RHS ranges are already wrapped and the pass is idempotent
     // there (`int(…)` contents are left alone).
     out.push_str(&code[last..]);
-    let wrapped = wrap_bool_producing_bracket_indices(&out);
+    let wrapped =
+        wrap_bool_producing_bracket_indices_typed(&out, bools, struct_fields, var_structs);
     if !changed && wrapped == out {
         return line.to_string();
     }
@@ -6595,11 +6684,31 @@ fn bool_rvalue_conversion_typed(
 /// innermost-first; a content that is already a whole `int(...)` call
 /// (or a plain numeric/identifier index) is left alone.
 fn wrap_bool_producing_bracket_indices(s: &str) -> String {
+    wrap_bool_producing_bracket_indices_typed(s, &HashSet::new(), &HashMap::new(), &HashMap::new())
+}
+
+/// [`wrap_bool_producing_bracket_indices`] with the caller's bool/struct
+/// tables: a bare known-bool index (`arr[flag]`, `arr[s.ok]` for a
+/// bool struct field) produces no operator for the scan below to find,
+/// but is still an invalid GLSL index — the tables let the pass wrap
+/// it in `int(…)` like the operator forms.
+fn wrap_bool_producing_bracket_indices_typed(
+    s: &str,
+    bools: &HashSet<String>,
+    struct_fields: &StructFieldTypes,
+    var_structs: &StructVarTypes,
+) -> String {
     // Depth-capped recursion (like the negate passes): one level per
     // nested `[`, so a crafted `a[[[[…` thousands deep overflowed
     // the stack via `convert_bool_rvalue_typed` before any nesting
     // guard ran. Past the cap the text is left unwrapped (fail-soft).
-    fn process(s: &str, depth: usize) -> String {
+    fn process(
+        s: &str,
+        depth: usize,
+        bools: &HashSet<String>,
+        struct_fields: &StructFieldTypes,
+        var_structs: &StructVarTypes,
+    ) -> String {
         if depth >= 64 {
             return s.to_string();
         }
@@ -6630,7 +6739,13 @@ fn wrap_bool_producing_bracket_indices(s: &str) -> String {
                 }
             }
             let Some(close) = close else { break };
-            let inner = process(&s[i + 1..close], depth + 1);
+            let inner = process(
+                &s[i + 1..close],
+                depth + 1,
+                bools,
+                struct_fields,
+                var_structs,
+            );
             // Detection strips grouping parens around the whole content.
             let mut probe = inner.trim();
             while probe.starts_with('(')
@@ -6668,7 +6783,9 @@ fn wrap_bool_producing_bracket_indices(s: &str) -> String {
                 j += 1;
             }
             out.push_str(&s[last..=i]);
-            if found && !already_int {
+            let bare_bool =
+                !already_int && is_bare_bool_index(probe, bools, struct_fields, var_structs);
+            if (found || bare_bool) && !already_int {
                 out.push_str("int(");
                 out.push_str(&inner);
                 out.push(')');
@@ -6682,7 +6799,43 @@ fn wrap_bool_producing_bracket_indices(s: &str) -> String {
         out.push_str(&s[last..]);
         out
     }
-    process(s, 0)
+    process(s, 0, bools, struct_fields, var_structs)
+}
+
+/// Whether a paren-stripped bracket content is a bare bool: a
+/// `true`/`false` literal, a known-bool identifier, or a dotted struct
+/// chain (`s.ok`, `a.b.ok`) whose final field is scalar-`bool` typed
+/// in the struct tables.
+fn is_bare_bool_index(
+    probe: &str,
+    bools: &HashSet<String>,
+    struct_fields: &StructFieldTypes,
+    var_structs: &StructVarTypes,
+) -> bool {
+    if matches!(probe, "true" | "false") {
+        return true;
+    }
+    let ident = |p: &str| !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if ident(probe) {
+        return bools.contains(probe);
+    }
+    let parts: Vec<&str> = probe.split('.').collect();
+    if parts.len() < 2 || parts.iter().any(|p| !ident(p)) {
+        return false;
+    }
+    let Some(mut ty) = var_structs.get(parts[0]).cloned() else {
+        return false;
+    };
+    for (idx, field) in parts[1..].iter().enumerate() {
+        let Some(raw) = struct_field_raw_type(struct_fields, &ty, field).map(str::to_string) else {
+            return false;
+        };
+        if idx == parts.len() - 2 {
+            return raw == "bool";
+        }
+        ty = raw;
+    }
+    false
 }
 
 /// Converts one rvalue: comparison/logical groups via [`wrap_compound_rhs`],
@@ -6716,7 +6869,7 @@ fn convert_bool_rvalue_typed(
     // bare bool arguments are handled by the call-frame logic below.
     out = wrap_numeric_ctor_comparison_args(&out, struct_fields, 0);
     out = wrap_brace_init_comparison_elements(&out, conv, struct_fields, target_ty, 0);
-    out = wrap_bool_producing_bracket_indices(&out);
+    out = wrap_bool_producing_bracket_indices_typed(&out, bools, struct_fields, var_structs);
     wrap_bare_bool_operands_typed_depth(&out, bools, conv, struct_fields, var_structs, target_ty, 0)
 }
 
@@ -6802,7 +6955,12 @@ fn wrap_bool_chain_indices_conv_depth(
                     // arguments (`f(arr[a < b])`) wrap through `int(…)`:
                     // the bare-operand rescan leaves comparison indices
                     // bare (their operands are comparison-guarded).
-                    let inner = wrap_bool_producing_bracket_indices(inner);
+                    let inner = wrap_bool_producing_bracket_indices_typed(
+                        inner,
+                        bools,
+                        struct_fields,
+                        var_structs,
+                    );
                     out.push_str(&inner);
                 } else {
                     out.push_str(&wrap_bool_chain_indices_conv_depth(
@@ -6852,7 +7010,12 @@ fn wrap_bool_chain_indices_conv_depth(
                 // leaves comparison operands bare by design). Run the
                 // bracket pass over the rescanned segment and strip the
                 // brackets back off.
-                let seg = wrap_bool_producing_bracket_indices(&format!("[{rescanned}]"));
+                let seg = wrap_bool_producing_bracket_indices_typed(
+                    &format!("[{rescanned}]"),
+                    bools,
+                    struct_fields,
+                    var_structs,
+                );
                 let interior = seg
                     .strip_prefix('[')
                     .and_then(|w| w.strip_suffix(']'))
@@ -9932,8 +10095,10 @@ fn negate_non_bool_inner(
         // double-convert (`arr[int(int(!bool(i)))]`).
         let in_int_conversion = {
             let mut head = before.trim_end();
+            let mut stripped_parens = 0usize;
             while head.ends_with('(') {
                 head = head[..head.len() - 1].trim_end();
+                stripped_parens += 1;
             }
             let word: String = head
                 .chars()
@@ -9943,7 +10108,22 @@ fn negate_non_bool_inner(
                 .chars()
                 .rev()
                 .collect();
-            word == "int"
+            // Only when the negation is the WHOLE cast argument: the
+            // text after the operand must close every stripped paren
+            // (the cast's own plus any grouping opens) immediately —
+            // `int(!h + 1)` / `int(!h * 2)` negate only part of the
+            // argument, so the bool form alone inside the cast would
+            // leave a bool arithmetic operand (`int(!bool(h) * 2)`).
+            let whole_cast_arg = {
+                let mut rest = line[operand_end..].trim_start();
+                let mut closes = 0usize;
+                while let Some(stripped) = rest.strip_prefix(')') {
+                    closes += 1;
+                    rest = stripped.trim_start();
+                }
+                stripped_parens > 0 && closes >= stripped_parens
+            };
+            word == "int" && whole_cast_arg
         };
         if index_context && !ternary_condition && in_int_conversion {
             match (odd, known_bool) {
@@ -13735,7 +13915,62 @@ pub fn localize_fragment_varyings(vert: &str, frag: &str) -> String {
     // is one logical line, so a continuation must never be judged (or stop the
     // scan) as a fresh directive/declaration.
     let mut continued = false;
-    for line in result.split_inclusive('\n') {
+    // Struct definitions stay above the inserted globals (a localized
+    // global may be typed by the struct): the scan skips a whole
+    // `struct [Name] { … }` definition (same-line or multi-line, `{`
+    // possibly wrapped to the next line) instead of stopping at its
+    // opening line and landing the globals before the type.
+    let struct_def_brace = |code: &str| -> bool {
+        let mut rest = code.trim_start();
+        if let Some(after) = rest.strip_prefix("typedef") {
+            if after.is_empty() || after.starts_with(|c: char| c.is_whitespace()) {
+                rest = after.trim_start();
+            }
+        }
+        let Some(after_struct) = rest.strip_prefix("struct") else {
+            return false;
+        };
+        if !(after_struct.is_empty()
+            || after_struct.starts_with(|c: char| c.is_whitespace() || c == '{'))
+        {
+            return false;
+        }
+        let rest = after_struct.trim_start();
+        if rest.starts_with('{') {
+            return true;
+        }
+        let name_end = rest
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(rest.len());
+        name_end > 0 && rest[name_end..].trim_start().starts_with('{')
+    };
+    let struct_bare_start = |code: &str| -> bool {
+        if code.contains('{') || code.contains(';') {
+            return false;
+        }
+        let mut rest = code.trim_start();
+        if let Some(after) = rest.strip_prefix("typedef") {
+            if after.is_empty() || after.starts_with(|c: char| c.is_whitespace()) {
+                rest = after.trim_start();
+            }
+        }
+        let Some(after_struct) = rest.strip_prefix("struct") else {
+            return false;
+        };
+        if !(after_struct.is_empty() || after_struct.starts_with(|c: char| c.is_whitespace())) {
+            return false;
+        }
+        let rest = after_struct.trim();
+        rest.is_empty() || rest.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    };
+    let scan_lines: Vec<&str> = result.split_inclusive('\n').collect();
+    let mut in_struct_def = false;
+    let mut struct_opened = false;
+    let mut struct_depth: i32 = 0;
+    let mut line_idx = 0usize;
+    while line_idx < scan_lines.len() {
+        let line = scan_lines[line_idx];
+        line_idx += 1;
         let joins_next = line.trim_end_matches(['\n', '\r']).ends_with('\\');
         if continued {
             globals_at += line.len();
@@ -13766,6 +14001,54 @@ pub fn localize_fragment_varyings(vert: &str, frag: &str) -> String {
         // Stopping at `out vec4 out_FragColor;` (the first non-directive) would
         // put the globals before body `#define`s they may depend on.
         let code = t.split("//").next().unwrap_or(t).trim();
+        if in_struct_def {
+            globals_at += line.len();
+            struct_depth += code.matches('{').count() as i32 - code.matches('}').count() as i32;
+            if code.contains('{') {
+                struct_opened = true;
+            }
+            if struct_opened && struct_depth <= 0 {
+                in_struct_def = false;
+                struct_opened = false;
+                struct_depth = 0;
+            }
+            continue;
+        }
+        if struct_def_brace(code) {
+            globals_at += line.len();
+            struct_depth = code.matches('{').count() as i32 - code.matches('}').count() as i32;
+            if struct_depth > 0 {
+                in_struct_def = true;
+                struct_opened = true;
+            }
+            continue;
+        }
+        if struct_bare_start(code) {
+            // Peek the next non-empty lines: only a following `{`
+            // (after the optional struct name) makes this a definition
+            // to skip — a wrapped struct-returning header stays a stop.
+            let mut probe = code.to_string();
+            let mut peeked = 0usize;
+            for ahead in scan_lines[line_idx..].iter() {
+                let ahead_code = ahead.trim().split("//").next().unwrap_or("").trim();
+                if ahead_code.is_empty() {
+                    continue;
+                }
+                probe.push(' ');
+                probe.push_str(ahead_code);
+                peeked += 1;
+                if peeked >= 2 {
+                    break;
+                }
+            }
+            if struct_def_brace(&probe) {
+                globals_at += line.len();
+                in_struct_def = true;
+                struct_opened = false;
+                struct_depth = 0;
+                continue;
+            }
+        }
         let is_leading_decl =
             code.ends_with(';') && !code.contains('{') && !code.starts_with("return ");
         if t.is_empty()

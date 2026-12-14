@@ -45,6 +45,22 @@ export const safeQuerySelector = <T extends Element = Element>(selector: string)
   try { return document.querySelector<T>(selector); } catch { return null; }
 };
 
+/** Guarded focus helpers (AllWallpapersView parity): a throwing
+ *  `document.activeElement`/`body` read or a throwing `focus()` reads as
+ *  "not provably stranded on <body>" / a failed focus instead of escaping
+ *  the settle/reclaim effects and rAF frames that consult them. Recovery
+ *  only fires on a POSITIVE body verdict. */
+const safeFocusIsBody = (): boolean => {
+  try { return document.activeElement === document.body; } catch { return false; }
+};
+const safeFocusElement = (el: unknown): boolean => {
+  try {
+    if (!el || typeof (el as { focus?: unknown }).focus !== 'function') return false;
+    (el as HTMLElement).focus();
+    return true;
+  } catch { return false; }
+};
+
 export type WorkshopFilter =
   | 'all'
   | 'scene'
@@ -242,6 +258,18 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
   // Recovery callback via ref so download-state effects don't churn on identity.
   const recoverRef = useRef(onRecoverFocus);
   recoverRef.current = onRecoverFocus;
+  // Guarded recovery-callback invoke: a throwing/non-function recover
+  // callback reads as "no recovery landed" (false) instead of escaping the
+  // settle effect / deferred frame — the call sites then fall back to
+  // focusing the search box directly.
+  const safeRecoverFocus = (): boolean => {
+    try {
+      const cb: unknown = recoverRef.current;
+      if (typeof cb !== 'function') return false;
+      cb();
+      return true;
+    } catch { return false; }
+  };
   // Dismiss/Cancel/Retry unmount or disable their focused button: when focus is
   // lost to <body> on settle, mirror the Library and land on the search box —
   // but only when focus was actually inside a download card at initiation
@@ -618,9 +646,8 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
           if (other !== workshopId && !downloadAwayByIdRef.current.get(other)) { clearMinted(); return; }
         }
       }
-      if (document.activeElement === document.body) {
-        if (recoverRef.current) recoverRef.current();
-        else safeQuerySelector<HTMLInputElement>('[aria-label="Search Workshop library"]')?.focus();
+      if (safeFocusIsBody()) {
+        if (!safeRecoverFocus()) safeFocusElement(safeQuerySelector<HTMLInputElement>('[aria-label="Search Workshop library"]'));
       }
       } finally {
         clearMinted();
@@ -679,7 +706,7 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
   }, [downloadsById]);
   // A download state flip swaps Cancel for Retry/Dismiss (or removes the card):
   // recover focus lost to <body> the same way the Library does.
-  const prevDownloadsRef = useRef<Record<string, (typeof downloadsById)[string]>>({});
+  const prevDownloadsRef = useRef<Record<string, { state: unknown }>>({});
   useEffect(() => {
     const prev = prevDownloadsRef.current;
     // Null-entry/missing-map guards: a corrupt downloadsById (null/non-object
@@ -700,7 +727,29 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
       } catch { return []; }
     })();
     const settlingIds = prevKeys.filter((id) => stateOfDownload(downloadsById, id) !== stateOfDownload(prev, id));
-    prevDownloadsRef.current = downloadsById;
+    // Retain a SANITIZED snapshot, never the live map: each entry's state is
+    // read ONCE into a plain `{ state }` copy (per-entry guarded; a
+    // non-object/array map snapshots as empty). A live-map reference would
+    // read MUTATED values next commit (in-place download updates), pairing
+    // the settle scan against itself.
+    prevDownloadsRef.current = ((): Record<string, { state: unknown }> => {
+      const out: Record<string, { state: unknown }> = {};
+      try {
+        const map: unknown = downloadsById;
+        if (!map || typeof map !== 'object' || Array.isArray(map)) return out;
+        let keys: string[] = [];
+        try { keys = Object.keys(map as Record<string, unknown>); } catch { return out; }
+        for (const id of keys) {
+          let st: unknown;
+          try {
+            const entry: unknown = (map as Record<string, unknown>)[id];
+            st = entry && typeof entry === 'object' ? (entry as { state?: unknown }).state : undefined;
+          } catch { st = undefined; }
+          out[id] = { state: st };
+        }
+      } catch { /* keep the collected prefix */ }
+      return out;
+    })();
     // Only reclaim focus lost FROM a download card (had-focus record above,
     // cleared on any move away): a background settle while the user keyboard-
     // scrolls (focus on <body>) must not yank focus to search. And only for
@@ -740,11 +789,10 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
       }
       return true;
     });
-    if (eligible && downloadHadFocusRef.current && document.activeElement === document.body) {
+    if (eligible && downloadHadFocusRef.current && safeFocusIsBody()) {
       downloadHadFocusRef.current = false;
       focusedDownloadIdRef.current = null;
-      if (recoverRef.current) recoverRef.current();
-      else safeQuerySelector<HTMLInputElement>('[aria-label="Search Workshop library"]')?.focus();
+      if (!safeRecoverFocus()) safeFocusElement(safeQuerySelector<HTMLInputElement>('[aria-label="Search Workshop library"]'));
     }
   }, [downloadsById]);
   // Live download cards: ONLY downloading/error are live — a cancelled (or
@@ -760,13 +808,13 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
     let values: unknown[] = [];
     try {
       const map: unknown = downloadsById;
-      if (map && typeof map === 'object') {
+      if (map && typeof map === 'object' && !Array.isArray(map)) {
         try { values = Object.values(map as Record<string, unknown>); } catch { values = []; }
       }
     } catch { values = []; }
     for (const raw of values) {
       try {
-        if (!raw || typeof raw !== 'object') continue;
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
         const entry = raw as Record<string, unknown>;
         const readField = (field: string): unknown => {
           try { return entry[field]; } catch { return undefined; }
@@ -1321,12 +1369,12 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
           loadRetryInitiationHadFocusRef.current = false;
           loadRetryHadFocusRef.current = false;
           if (!stillOwed) return;
-          if (document.activeElement !== document.body) return;
+          if (!safeFocusIsBody()) return;
           const retryAlive = (() => {
             try { return !!retryButton?.isConnected && !retryButton.disabled; } catch { return false; }
           })();
-          if (retryAlive) retryButton?.focus();
-          else (searchRef.current ?? safeQuerySelector<HTMLInputElement>('[aria-label="Search Workshop library"]'))?.focus();
+          if (retryAlive && safeFocusElement(retryButton)) { /* handed back to Retry */ }
+          else if (!safeFocusElement(searchRef.current)) safeFocusElement(safeQuerySelector<HTMLInputElement>('[aria-label="Search Workshop library"]'));
         });
       });
   };
@@ -1516,7 +1564,7 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
       // Judge by the initiation snapshot OR the live record: the live record
       // is cleared by a focusin-outside (the disable/unmount drop itself),
       // which must not self-cancel a Retry-initiated recovery.
-      if ((loadRetryInitiationHadFocusRef.current || loadRetryHadFocusRef.current) && active && document.activeElement === document.body) searchRef.current?.focus();
+      if ((loadRetryInitiationHadFocusRef.current || loadRetryHadFocusRef.current) && active && safeFocusIsBody()) safeFocusElement(searchRef.current);
       if (!focusStillInBlock) { loadRetryHadFocusRef.current = false; loadRetryInitiationHadFocusRef.current = false; }
     }
     wasLoadFailed.current = loadFailed;
@@ -1563,7 +1611,7 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
     if (activeEl instanceof Element && activeEl.closest?.('[data-focus-block="load-retry"]')) return;
     loadRetryHadFocusRef.current = false;
     loadRetryInitiationHadFocusRef.current = false;
-    if (active && document.activeElement === document.body) searchRef.current?.focus();
+    if (active && safeFocusIsBody()) safeFocusElement(searchRef.current);
   }, [loadFailed, workshopCount, renderItems.length, loaded, active]);
   // Refresh library is disabled while syncing, which drops its focus to
   // <body>: on settle, mirror the Retry recovery above and land on search —
@@ -1575,7 +1623,7 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
   const wasSyncing = useRef(false);
   useEffect(() => {
     if (wasSyncing.current && !syncing) {
-      if (syncHadFocusRef.current && !syncAwayRef.current && active && document.activeElement === document.body) searchRef.current?.focus();
+      if (syncHadFocusRef.current && !syncAwayRef.current && active && safeFocusIsBody()) safeFocusElement(searchRef.current);
       syncHadFocusRef.current = false;
     }
     wasSyncing.current = syncing;
@@ -1584,7 +1632,7 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
   return (
     <div>
       <div className="workshop-installed-summary">{workshopCount} {workshopCount === 1 ? 'wallpaper' : 'wallpapers'}</div>
-      <DownloadsList onRecoverFocus={() => { if (active) searchRef.current?.focus(); }} />
+      <DownloadsList onRecoverFocus={() => { if (active) safeFocusElement(searchRef.current); }} />
       <div className="library-filters">
         <SegmentedControl label="Workshop filter" value={filter} options={FILTERS} onChange={setFilter} />
       </div>

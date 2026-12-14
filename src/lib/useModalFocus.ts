@@ -2704,7 +2704,7 @@ function gatheredPortaledPopoverRoots(root: HTMLElement): Element[] {
   return includedPopovers;
 }
 
-function tabbableIn(root: HTMLElement, includeForOrder?: HTMLElement | null): HTMLElement[] {
+function tabbableIn(root: HTMLElement, includeForOrder?: HTMLElement | null, insideCache?: InsideCheckCache): HTMLElement[] {
   // Per-element guarded isTabbable: one element whose tabbability
   // reads throw (foreign stub/mocked getter) is SKIPPED instead of
   // aborting the whole filter (and the tab order with it).
@@ -2722,14 +2722,27 @@ function tabbableIn(root: HTMLElement, includeForOrder?: HTMLElement | null): HT
     // Gathered roots via the shared extraction (round-52); the
     // re-entrancy guard inside it keeps nested tabbableIn calls
     // (scroll-container descendant tests) from re-gathering.
-    for (const popoverEl of gatheredPortaledPopoverRoots(root)) {
-      if (popoverEl === (root as Element)) continue;
-      try {
-        for (const extra of collectFocusable(popoverEl as HTMLElement).filter(guardedIsTabbable)) {
-          if (!items.includes(extra)) items.push(extra);
-        }
-      } catch { /* one popover's collection is best-effort */ }
-    }
+    // Per-event dedupe (round-53): when an InsideCheckCache is in
+    // play (tabbableInCached), the internal gather goes through
+    // gatheredRootsCached so it shares the SAME cache key/entry as
+    // the gathered leg instead of re-gathering the popovers here.
+    const gatheredRoots = insideCache ? gatheredRootsCached(root, insideCache) : gatheredPortaledPopoverRoots(root);
+    // Hold the guard during ITEM collection too (round-53): the
+    // extraction clears it on return, but collectFocusable/
+    // isTabbable below can re-enter tabbableIn (scroll-container
+    // descendant tests) — nested calls must not re-gather while
+    // this popover's items are being collected.
+    gatheringPortaledPopovers = true;
+    try {
+      for (const popoverEl of gatheredRoots) {
+        if (popoverEl === (root as Element)) continue;
+        try {
+          for (const extra of collectFocusable(popoverEl as HTMLElement).filter(guardedIsTabbable)) {
+            if (!items.includes(extra)) items.push(extra);
+          }
+        } catch { /* one popover's collection is best-effort */ }
+      }
+    } finally { gatheringPortaledPopovers = false; }
   }
   // Radio groups (same tree root + same name + same form owner): only the checked
   // radio — or, when none is checked, the first enabled one — is a tab stop; every
@@ -3202,7 +3215,10 @@ function tabbableInCached(root: Element, cache?: InsideCheckCache): HTMLElement[
     if (hit) return hit;
   } catch { /* cache unreadable: recompute below */ }
   let items: HTMLElement[] = [];
-  try { items = tabbableIn(root as HTMLElement); } catch { items = []; }
+  // Pass the per-event cache through (round-53): tabbableIn's
+  // internal popover gather then dedupes against the gathered-roots
+  // leg under the same cache instead of gathering twice per event.
+  try { items = tabbableIn(root as HTMLElement, undefined, cache); } catch { items = []; }
   try { cache?.tabbableByRoot.set(root, items); } catch { /* cache write best-effort */ }
   return items;
 }

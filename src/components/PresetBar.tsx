@@ -483,6 +483,10 @@ export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) =>
   // as unselectable options with a bogus value.
   const presetOptions: Array<readonly [string, string]> = useMemo(() => {
     const options: Array<readonly [string, string]> = [['', 'Choose a preset']];
+    // Exact-presetId dedupe (round-53): duplicate rows for one preset
+    // rendered two options with the SAME dropdown value — the later
+    // one unreachable. First exact spelling wins.
+    const seenPresetIds = new Set<string>();
     try {
       if (Array.isArray(presets)) {
         for (const preset of presets) {
@@ -492,6 +496,8 @@ export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) =>
             // Rust-trim-empty id/name skip (round-49): a whitespace-only
             // id/name poses as an unselectable/blank option today.
             if (typeof pid === 'string' && rustTrim(pid) !== '' && typeof pname === 'string' && rustTrim(pname) !== '') {
+              if (seenPresetIds.has(pid)) continue;
+              seenPresetIds.add(pid);
               options.push([pid, `Preset: ${pname}`] as const);
             }
           } catch { /* skip the malformed entry */ }

@@ -1641,9 +1641,21 @@ impl WeVirtualFileSystem {
             // serves the builtin) instead of being rejected here —
             // the dot-collapse spellings (`__video_host__..html`)
             // already resolve that way, trailing spellings must too.
+            // The dot-leader variant mirrors `open_asset`'s reserved-
+            // compare normalization (all multi-dot leaders → one dot)
+            // BEFORE the fold: FE30 folds to ':' in `fold_str` (its UTS
+            // #39 colon skeleton), so the plain folded segment reads
+            // `__video_host__:html` and the colon reject below fired
+            // before the reserved guard ever saw the spelling the
+            // reserved-compare in `open_asset` judges as the host page.
+            // Normalizing the leaders to '.' first reaches that guard.
             let reserved_spelling = segments.is_empty()
                 && seg_idx + 1 == seg_total
-                && reserved_video_host_spelling(&seg_folded);
+                && (reserved_video_host_spelling(&seg_folded)
+                    || reserved_video_host_spelling(&fold_str(&seg_decomp.replace(
+                        ['\u{2025}', '\u{FE30}', '\u{2026}', '\u{FE19}', '\u{22EF}'],
+                        ".",
+                    ))));
             // The traversal/ADS/trailing checks run on the FOLDED segment,
             // not the raw one: fullwidth forms (`..` in `．．`, a fullwidth
             // colon, a fullwidth trailing space/dot) are the same segment
@@ -2044,6 +2056,11 @@ mod tests {
             "__video_host__\u{2026}html",
             "__video_host__\u{FE19}html",
             "__video_host__\u{22EF}html",
+            // FE30: folds to ':' in `fold_str` but to '.' in the
+            // reserved-compare normalization — sanitize must normalize
+            // the leader before its colon reject so this spelling
+            // reaches `open_asset`'s reserved guard as the host page.
+            "__video_host__\u{FE30}html",
             "__video_host__..html",
             "__video_host__...html",
         ] {
@@ -2058,6 +2075,7 @@ mod tests {
             "__video_host__.html..",
             "__video_host__.html,",
             "__video_host__.html\u{3002}",
+            "__video_host__\u{FE30}html",
             "__video_host__.html:hidden",
             "__video_host__.html:",
             "__VIDE~1.HTM.",

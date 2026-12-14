@@ -9564,4 +9564,185 @@ describe('round-52 #91 store legs', () => {
       rejectGuest = false;
     }
   });
+
+  it('round-53 #91 downloadWorkshopItem SOURCE-MEMORY-ON-REJECT: an explicit source whose invoke REJECTS is still remembered (the retry source-less call replays it); explicit override then replaces the memory for bare and URL forms', async () => {
+    const sentinel = new Error('download exploded53');
+    let failNext = true;
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'steam_download_workshop_item' && failNext) { failNext = false; throw sentinel; }
+      return responses[cmd] ?? null;
+    });
+    try {
+      await expect(useAppStore.getState().downloadWorkshopItem('7770003001', 'ggnetwork')).rejects.toBe(sentinel);
+    } finally {
+      failNext = false;
+    }
+    expect(dlCalls()).toEqual([['steam_download_workshop_item', { urlOrId: '7770003001', source: 'ggnetwork' }]]);
+    // Retry without a source: the rejected attempt's choice replays.
+    resetInvokeCapture();
+    await useAppStore.getState().downloadWorkshopItem('7770003001');
+    expect(dlCalls()).toEqual([['steam_download_workshop_item', { urlOrId: '7770003001', source: 'ggnetwork' }]]);
+    // Explicit override replaces the memory.
+    resetInvokeCapture();
+    await useAppStore.getState().downloadWorkshopItem('7770003001', 'steam');
+    expect(dlCalls()).toEqual([['steam_download_workshop_item', { urlOrId: '7770003001', source: 'steam' }]]);
+    resetInvokeCapture();
+    await useAppStore.getState().downloadWorkshopItem('7770003001');
+    expect(dlCalls()).toEqual([['steam_download_workshop_item', { urlOrId: '7770003001', source: 'steam' }]]);
+    // Override via the ?id= URL form mirrors onto the bare id too.
+    resetInvokeCapture();
+    await useAppStore.getState().downloadWorkshopItem('https://steamcommunity.com/sharedfiles/filedetails/?id=7770003001', 'ggnetwork');
+    resetInvokeCapture();
+    await useAppStore.getState().downloadWorkshopItem('7770003001');
+    expect(dlCalls()).toEqual([['steam_download_workshop_item', { urlOrId: '7770003001', source: 'ggnetwork' }]]);
+  });
+
+  it('round-53 #91 downloadWorkshopItem INSPECTED-GATED preview seeding via progress events: only an EXACT inspected match (bare id or exact ?id= URL) seeds the preview a preview-less progress event lands with; a prefix ?id= lookalike and a different bare id seed nothing (previewUrl null)', async () => {
+    const cleanup = await useAppStore.getState().initAppListeners();
+    const progress = listeners.get('steam-download://progress')!;
+    const fireProgress = (workshopId: string, progressPercent = 10) => {
+      progress({ payload: { workshopId, title: 'Seeded53', progressPercent, state: 'downloading' } });
+    };
+    try {
+      // Exact bare-id inspected match seeds downloadPreviews under the bare id.
+      useAppStore.setState({ inspectedWorkshop: { workshopId: '7770002001', title: 'Seed53', previewUrl: 'seeded53.png' } as never });
+      await useAppStore.getState().downloadWorkshopItem('7770002001');
+      fireProgress('7770002001');
+      expect(useAppStore.getState().downloadsById['7770002001']?.previewUrl).toBe('seeded53.png');
+      // The seeded preview survives a later preview-less progress step too.
+      fireProgress('7770002001', 33);
+      expect(useAppStore.getState().downloadsById['7770002001']?.previewUrl).toBe('seeded53.png');
+      // Exact ?id= URL match seeds under the INSPECTED bare id (progress events carry the bare id).
+      useAppStore.setState({ inspectedWorkshop: { workshopId: '7770002021', title: 'Seed53b', previewUrl: 'exact53.png' } as never });
+      await useAppStore.getState().downloadWorkshopItem('https://steamcommunity.com/sharedfiles/filedetails/?id=7770002021');
+      fireProgress('7770002021');
+      expect(useAppStore.getState().downloadsById['7770002021']?.previewUrl).toBe('exact53.png');
+      // Prefix lookalike (?id=…20211 vs inspected …2021): NO seeding.
+      useAppStore.setState({ inspectedWorkshop: { workshopId: '7770002041', title: 'Seed53c', previewUrl: 'prefix53.png' } as never });
+      await useAppStore.getState().downloadWorkshopItem('https://steamcommunity.com/sharedfiles/filedetails/?id=77700020411');
+      fireProgress('77700020411');
+      expect(useAppStore.getState().downloadsById['77700020411']?.previewUrl).toBeNull();
+      // A different bare id while another item is inspected: NO seeding.
+      useAppStore.setState({ inspectedWorkshop: { workshopId: '7770002051', title: 'Seed53d', previewUrl: 'other53.png' } as never });
+      await useAppStore.getState().downloadWorkshopItem('7770002099');
+      fireProgress('7770002099');
+      expect(useAppStore.getState().downloadsById['7770002099']?.previewUrl).toBeNull();
+    } finally {
+      useAppStore.setState({ inspectedWorkshop: null });
+      try { cleanup(); } catch { /* harness cleanup */ }
+    }
+  });
+
+  it('round-53 #91 loadGuestAvailability SLICE COMPOSITION: known verdicts are filtered BEFORE the 30-slice (a known id inside the first 30 does not consume a probe slot; the 31st unknown is the one sliced out)', async () => {
+    const guestCalls: string[][] = [];
+    invokeMock.mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === 'steam_guest_availability') {
+        const wanted = (args as { workshopIds: string[] }).workshopIds;
+        guestCalls.push([...wanted]);
+        return Object.fromEntries(wanted.map((id) => [id, 'available']));
+      }
+      return responses[cmd] ?? null;
+    });
+    // Known id FIRST, then 31 fresh: the probe is exactly the first 30 FRESH ids.
+    const freshA = Array.from({ length: 31 }, (_, i) => String(9100000 + i));
+    useAppStore.setState({ guestAvailability: { '9000011': 'available' } });
+    await useAppStore.getState().loadGuestAvailability(['9000011', ...freshA]);
+    expect(guestCalls).toEqual([freshA.slice(0, 30)]);
+    expect(useAppStore.getState().guestAvailability[freshA[29]]).toBe('available');
+    expect(useAppStore.getState().guestAvailability[freshA[30]]).toBeUndefined();
+    // Known id at position 30 (after 30 fresh): still filtered pre-slice, so a
+    // trailing 31st fresh id is sliced out and the known id is never probed.
+    const freshB = Array.from({ length: 31 }, (_, i) => String(9200000 + i));
+    useAppStore.setState({ guestAvailability: { '9000012': 'unavailable' } });
+    guestCalls.length = 0;
+    await useAppStore.getState().loadGuestAvailability([...freshB.slice(0, 30), '9000012', freshB[30]]);
+    expect(guestCalls).toEqual([freshB.slice(0, 30)]);
+    expect(useAppStore.getState().guestAvailability[freshB[30]]).toBeUndefined();
+  });
+
+  it('round-53 #91 initAppListeners THROWING-UNLISTEN cleanup (listen-reject path): one fulfilled unlisten THROWS — every other fulfilled listener is still unlistened exactly once and the ORIGINAL listen rejection propagates by identity', async () => {
+    const listenMock = listenMockImport as unknown as ReturnType<typeof vi.fn>;
+    const listenSentinel = new Error('listen exploded53');
+    const unlistenSentinel = new Error('unlisten exploded53');
+    const baseImpl = async (event: string, cb: (e: { payload: unknown }) => void) => {
+      listeners.set(event, cb);
+      const un = vi.fn();
+      unlistenSpies.push(un);
+      return un;
+    };
+    let registered = 0;
+    listenMock.mockImplementation(async (event: string, cb: (e: { payload: unknown }) => void) => {
+      if (event === 'wallpaper://error') throw listenSentinel;
+      listeners.set(event, cb);
+      registered += 1;
+      const un = registered === 2 ? vi.fn(() => { throw unlistenSentinel; }) : vi.fn();
+      unlistenSpies.push(un);
+      return un;
+    });
+    try {
+      await expect(useAppStore.getState().initAppListeners()).rejects.toBe(listenSentinel);
+    } finally {
+      listenMock.mockImplementation(baseImpl);
+    }
+    expect(unlistenSpies.length).toBeGreaterThan(3);
+    for (const un of unlistenSpies) expect(un).toHaveBeenCalledTimes(1);
+  });
+
+  it('round-53 #91 initAppListeners THROWING-UNLISTEN cleanup (refreshAll-reject path): one unlisten THROWS during the failure cleanup — all others still run exactly once and the ORIGINAL refreshAll rejection propagates by identity', async () => {
+    const listenMock = listenMockImport as unknown as ReturnType<typeof vi.fn>;
+    const refreshSentinel = { boom: 'refresh53' };
+    const unlistenSentinel = new Error('unlisten exploded53b');
+    const baseImpl = async (event: string, cb: (e: { payload: unknown }) => void) => {
+      listeners.set(event, cb);
+      const un = vi.fn();
+      unlistenSpies.push(un);
+      return un;
+    };
+    let registered = 0;
+    listenMock.mockImplementation(async (event: string, cb: (e: { payload: unknown }) => void) => {
+      listeners.set(event, cb);
+      registered += 1;
+      const un = registered === 2 ? vi.fn(() => { throw unlistenSentinel; }) : vi.fn();
+      unlistenSpies.push(un);
+      return un;
+    });
+    const realRefreshAll = useAppStore.getState().refreshAll;
+    useAppStore.setState({ refreshAll: (async () => { throw refreshSentinel; }) as never });
+    try {
+      await expect(useAppStore.getState().initAppListeners()).rejects.toBe(refreshSentinel);
+    } finally {
+      listenMock.mockImplementation(baseImpl);
+      useAppStore.setState({ refreshAll: realRefreshAll });
+    }
+    expect(unlistenSpies.length).toBeGreaterThan(3);
+    for (const un of unlistenSpies) expect(un).toHaveBeenCalledTimes(1);
+  });
+
+  it('round-53 #91 initAppListeners THROWING-UNLISTEN cleanup (success-path returned cleanup): the cleanup invokes EVERY unlisten exactly once even when one throws, and does not itself throw', async () => {
+    const listenMock = listenMockImport as unknown as ReturnType<typeof vi.fn>;
+    const unlistenSentinel = new Error('unlisten exploded53c');
+    const baseImpl = async (event: string, cb: (e: { payload: unknown }) => void) => {
+      listeners.set(event, cb);
+      const un = vi.fn();
+      unlistenSpies.push(un);
+      return un;
+    };
+    let registered = 0;
+    listenMock.mockImplementation(async (event: string, cb: (e: { payload: unknown }) => void) => {
+      listeners.set(event, cb);
+      registered += 1;
+      const un = registered === 2 ? vi.fn(() => { throw unlistenSentinel; }) : vi.fn();
+      unlistenSpies.push(un);
+      return un;
+    });
+    let cleanup: (() => void) | undefined;
+    try {
+      cleanup = await useAppStore.getState().initAppListeners();
+    } finally {
+      listenMock.mockImplementation(baseImpl);
+    }
+    expect(unlistenSpies.length).toBeGreaterThan(3);
+    expect(() => cleanup!()).not.toThrow();
+    for (const un of unlistenSpies) expect(un).toHaveBeenCalledTimes(1);
+  });
 });

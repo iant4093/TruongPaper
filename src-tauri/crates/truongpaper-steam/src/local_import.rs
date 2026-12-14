@@ -31,9 +31,32 @@ fn fnv1a(text: &str) -> u32 {
 /// path, hex-encoded. (Two FNV-1a-64 hashes are not a 128-bit hash: their combined
 /// collision resistance is far below the nominal width. SHA-256 truncated to 128 bits
 /// keeps the previous folder-name length while being collision-resistant.)
-fn import_hash128(canonical_source: &str) -> String {
+///
+/// Hashed from the path's BYTES, not a lossy string: two distinct paths
+/// whose names differ only in invalid-UTF-8 bytes lossy-collapse to the
+/// same `to_string_lossy()` text (replacement characters) and would
+/// collide onto one local folder/id. Unix uses the raw `OsStr` bytes;
+/// Windows uses the UTF-16 code units (`encode_wide`), which preserve
+/// even unpaired surrogates losslessly; other platforms fall back to
+/// the lossy UTF-8 bytes (their only spelling available in std).
+fn import_hash128(canonical_source: &Path) -> String {
     use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(canonical_source.as_bytes());
+    #[cfg(unix)]
+    let bytes = {
+        use std::os::unix::ffi::OsStrExt;
+        canonical_source.as_os_str().as_bytes().to_vec()
+    };
+    #[cfg(windows)]
+    let bytes = {
+        let mut v = Vec::with_capacity(canonical_source.as_os_str().len() * 2);
+        for unit in canonical_source.as_os_str().encode_wide() {
+            v.extend_from_slice(&unit.to_le_bytes());
+        }
+        v
+    };
+    #[cfg(not(any(unix, windows)))]
+    let bytes = canonical_source.to_string_lossy().as_bytes().to_vec();
+    let digest = Sha256::digest(&bytes);
     digest[..16].iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -59,11 +82,7 @@ fn slugify(name: &str) -> String {
 
 /// `<slug>-<hash of the canonical source path>`: the same source always maps to the same item.
 fn folder_name_for(name: &str, canonical_source: &Path) -> String {
-    format!(
-        "{}-{}",
-        slugify(name),
-        import_hash128(&canonical_source.to_string_lossy())
-    )
+    format!("{}-{}", slugify(name), import_hash128(canonical_source))
 }
 
 fn folder_for_source(canonical: &Path) -> String {
@@ -141,6 +160,23 @@ pub fn planned_local_import_id_in(source: &Path, local_root: Option<&Path>) -> O
     ))
 }
 
+/// `DirEntry` kind with a `DT_UNKNOWN` metadata fallback: on
+/// filesystems that report no directory-entry type (some network/
+/// FUSE/exotic mounts), `entry.file_type()` yields a type that is
+/// neither dir, file nor symlink, and treating that as "some other
+/// file type" rejected every import from such a volume. When the
+/// entry carries no kind at all, resolve it from `symlink_metadata`
+/// (stat mode bits, never following the final link — a symlink still
+/// resolves AS a symlink and is rejected by the callers' own checks).
+fn entry_kind(entry: &fs::DirEntry) -> std::io::Result<fs::FileType> {
+    let kind = entry.file_type()?;
+    if kind.is_dir() || kind.is_file() || kind.is_symlink() {
+        Ok(kind)
+    } else {
+        Ok(fs::symlink_metadata(entry.path())?.file_type())
+    }
+}
+
 fn is_video(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
@@ -166,7 +202,7 @@ fn measure(dir: &Path, depth: usize, entries: &mut usize) -> Result<u64> {
         let entry = entry?;
         *entries += 1;
         ensure!(*entries <= MAX_ENTRIES, "That folder has too many files.");
-        let kind = entry.file_type()?;
+        let kind = entry_kind(&entry)?;
         if kind.is_symlink() {
             bail!("The folder contains a symbolic link, which cannot be imported.");
         }
@@ -286,8 +322,9 @@ fn copy_tree(
         // DirEntry::file_type is the type at walk time; each branch below
         // re-validates via the path/handle before following anything, so a
         // mid-copy swap (entry replaced by a symlink, dir or file) fails
-        // closed instead of copying outside contents.
-        let kind = entry.file_type()?;
+        // closed instead of copying outside contents. `entry_kind` adds
+        // the DT_UNKNOWN metadata fallback (see its doc).
+        let kind = entry_kind(&entry)?;
         let target = to.join(entry.file_name());
         if kind.is_symlink() {
             bail!("The folder contains a symbolic link, which cannot be imported.");
@@ -477,26 +514,20 @@ fn remove_dangling_link(path: &Path) -> bool {
 /// device name: `CON`/`PRN`/`AUX`/`NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`,
 /// or the NT aliases `CONIN$`/`CONOUT$`/`CLOCK$`/`CONFIG$`.
 fn is_windows_reserved_device_stem(stem_upper: &str) -> bool {
-    // Unicode superscript/subscript digit stems (`COM²`, `COM₁`,
-    // `LPT⁴`) fold to their ASCII digits before the COMn/LPTn check:
-    // other layers fold them, so an unfolded check let `COM²` through
-    // as a folder name here while resolving as the COM2 device there.
+    // Reuse the VFS DOS fold (`fold_dos_char`) instead of a hand-rolled
+    // digit map: superscript/subscript digits (`COM²`, `COM₁`, `LPT⁴`),
+    // fullwidth forms (`ＣＯＭ１`), and compatibility letters/digits
+    // (mathematical, circled, roman — first char of the expansion) all
+    // fold to ASCII before the COMn/LPTn check. Other layers fold them,
+    // so an unfolded check let `COM²`/`ＣＯＭ１` through as folder names
+    // here while resolving as COM devices there. The caller folds the
+    // whole component first (so dot/space separators fold too); this
+    // in-stem fold keeps the predicate correct on any stem spelling.
     let normalized: String = stem_upper
         .chars()
-        .map(|c| match c {
-            '\u{2070}' | '\u{2080}' => '0',
-            '\u{00B9}' | '\u{2081}' => '1',
-            '\u{00B2}' | '\u{2082}' => '2',
-            '\u{00B3}' | '\u{2083}' => '3',
-            '\u{2074}' | '\u{2084}' => '4',
-            '\u{2075}' | '\u{2085}' => '5',
-            '\u{2076}' | '\u{2086}' => '6',
-            '\u{2077}' | '\u{2087}' => '7',
-            '\u{2078}' | '\u{2088}' => '8',
-            '\u{2079}' | '\u{2089}' => '9',
-            other => other,
-        })
-        .collect();
+        .map(truongpaper_we_formats::fold_dos_char)
+        .collect::<String>()
+        .to_uppercase();
     let stem_upper = normalized.as_str();
     matches!(
         stem_upper,
@@ -519,17 +550,32 @@ fn validated_import_dest(local_root: &Path, folder: &str) -> Option<PathBuf> {
     // ending in `.`/` ` (or reducing to empty/`.`/`..` once the trailing
     // dots/spaces are stripped) before the host-component check below.
     for component in folder.split(['/', '\\']) {
+        // Fold FIRST with the shared VFS DOS fold (`fold_dos_char`), then
+        // split/trim/check: fullwidth and compatibility spellings fold to
+        // their ASCII separators/junk before any check below sees them —
+        // `ＣＯＭ１` (fullwidth letters/digit), `CON` + ideographic space
+        // (U+3000 → ' ', trimmed as trailing junk), `COM1。` (U+3002 →
+        // '.', the stem separator), `COM1．txt` (fullwidth dot), and
+        // unicode tilde digits (`foo~１`, `foo~₁`, `foo~①` → `foo~1`)
+        // must be judged exactly like their ASCII forms, mirroring the
+        // VFS sanitize fold-first order.
+        let folded: String = component
+            .chars()
+            .map(truongpaper_we_formats::fold_dos_char)
+            .collect();
         // Any colon in a component aliases a Windows drive/device/ADS
         // stream (`CON:`, `COM1:foo`, `foo:bar` all resolve to the
         // device or a named stream instead of a folder): reject the
-        // whole component, mirroring the VFS segment colon reject.
-        if component.contains(':') {
+        // whole component, mirroring the VFS segment colon reject —
+        // on the FOLDED component, so a fullwidth/skeleton colon
+        // (`COM1：foo`) rejects too.
+        if folded.contains(':') {
             return None;
         }
-        if component.ends_with(['.', ' ']) {
+        if folded.ends_with(['.', ' ']) {
             return None;
         }
-        let stripped = component.trim_end_matches(['.', ' ']);
+        let stripped = folded.trim_end_matches(['.', ' ']);
         if stripped.is_empty() || stripped == "." || stripped == ".." {
             return None;
         }
@@ -1314,8 +1360,10 @@ fn sweep_stale_import_staging(local_root: &Path) {
             continue;
         }
         // A symlinked staging root is never swept (the walk/delete must stay
-        // inside the local root).
-        if entry.file_type().is_ok_and(|t| t.is_symlink()) {
+        // inside the local root). DT_UNKNOWN entries resolve via metadata
+        // (`entry_kind`) so a link the directory entry does not type is
+        // still recognised as a link here.
+        if entry_kind(&entry).is_ok_and(|t| t.is_symlink()) {
             continue;
         }
         let now = std::time::SystemTime::now();
@@ -1671,7 +1719,9 @@ pub fn scan_local_root(local_root: &Path) -> Vec<DiscoveredWorkshopWallpaper> {
     };
     entries
         .flatten()
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        // DT_UNKNOWN fallback (`entry_kind`): an item folder on a
+        // volume whose directory entries carry no type must still list.
+        .filter(|e| entry_kind(e).is_ok_and(|t| t.is_dir()))
         .filter_map(|e| {
             let folder = e.file_name().to_string_lossy().into_owned();
             if folder.starts_with('.') {
@@ -2725,6 +2775,21 @@ mod tests {
             "LPT\u{2079}",
             "COM\u{2081}",
             "com\u{2082}.txt",
+            // Fullwidth/compat DOS folds (shared `fold_dos_char`): fullwidth
+            // `ＣＯＭ１`, ideographic-space trailing junk, ideographic/
+            // fullwidth dot separators, compatibility digits/letters,
+            // folded colon, and unicode tilde digits (`~１`/`~₁`/`~①`).
+            "\u{FF23}\u{FF2F}\u{FF2D}\u{FF11}",
+            "\u{FF23}\u{FF2F}\u{FF2D}\u{FF11}.txt",
+            "CON\u{3000}",
+            "COM1\u{3002}",
+            "COM1\u{FF0E}txt",
+            "COM\u{1D7CF}",
+            "COM1\u{FF1A}foo",
+            "foo~\u{FF11}",
+            "foo~\u{2081}",
+            "foo~\u{2460}",
+            "foo\u{FF5E}12",
         ] {
             assert_eq!(
                 validated_import_dest(root, folder),
@@ -2743,6 +2808,11 @@ mod tests {
             "console",
             "a~b1",
             "~x",
+            // Folded non-devices stay valid: fullwidth COM0 folds to LPT0's
+            // sibling COM0 (digit zero is not a device), and a folded
+            // tilde whose tail is not all digits is no 8.3 alias.
+            "\u{FF23}\u{FF2F}\u{FF2D}\u{FF10}",
+            "foo~\u{FF11}a",
         ] {
             assert_eq!(
                 validated_import_dest(root, folder),

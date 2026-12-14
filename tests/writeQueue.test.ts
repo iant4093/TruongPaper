@@ -666,4 +666,75 @@ describe('round-52 #96 writeQueue legs', () => {
     // Post-settle drain: no NEW failures since its start → resolves.
     await expect(q.drain('prop:')).resolves.toBeUndefined();
   });
+
+  it('round-53 #96 same-key PENDING overwrite: the earliest schedule\'s waiters carry to the overwriting write — success resolves BOTH with only the latest fn run; failure rejects BOTH with the LATEST error (not a quiet early resolve)', async () => {
+    // Success twin.
+    {
+      const q = new WriteQueue(60_000);
+      const v1 = vi.fn(async () => 'v1');
+      const v2 = vi.fn(async () => 'v2');
+      const p1 = q.schedule('prop:w:over', v1);
+      const p2 = q.schedule('prop:w:over', v2); // overwrites the PENDING entry (never flushed)
+      q.flush('prop:w:over');
+      await expect(p1).resolves.toBeUndefined(); // earliest waiter carried to v2
+      await expect(p2).resolves.toBeUndefined();
+      expect(v1).not.toHaveBeenCalled();
+      expect(v2).toHaveBeenCalledTimes(1);
+      await expect(q.drain('prop:')).resolves.toBeUndefined();
+    }
+    // Failure twin: both waiters reject with the LATEST write's error.
+    {
+      const q = new WriteQueue(60_000);
+      const boom = new Error('latest write exploded53');
+      const v1 = vi.fn(async () => 'v1');
+      const v2 = vi.fn(async () => { throw boom; });
+      const p1 = q.schedule('prop:w:over', v1);
+      const p1Outcome = p1.then(() => 'resolved', (e: unknown) => e);
+      const p2 = q.schedule('prop:w:over', v2);
+      const p2Outcome = p2.then(() => 'resolved', (e: unknown) => e);
+      const draining = q.drain('prop:'); // started BEFORE the failure settles: collects it
+      q.flush('prop:w:over');
+      expect(await p1Outcome).toBe(boom); // earliest waiter rejects with v2's error
+      expect(await p2Outcome).toBe(boom);
+      expect(v1).not.toHaveBeenCalled();
+      expect(v2).toHaveBeenCalledTimes(1);
+      await expect(draining).rejects.toBe(boom);
+    }
+  });
+
+  it('round-53 #96 reschedule-while-running TIMER leg: a same-key reschedule during a gated run debounces on its own timer (restarted by a further overwrite), fires into the QUEUE behind the runner (never concurrent), coalesces over the queued entry, and starts synchronously when the runner settles', async () => {
+    vi.useFakeTimers();
+    try {
+      const q = new WriteQueue(100);
+      const events: string[] = [];
+      let releaseFirst!: () => void;
+      const gateFirst = new Promise<void>((resolve) => { releaseFirst = resolve; });
+      const firstWrite = vi.fn(async () => { events.push('first:start'); await gateFirst; events.push('first:end'); });
+      const pFirst = q.schedule('prop:w:run', firstWrite);
+      q.flush('prop:w:run'); // first now RUNNING (gated)
+      expect(firstWrite).toHaveBeenCalledTimes(1);
+      const v2 = vi.fn(async () => { events.push('v2:start'); });
+      const v3 = vi.fn(async () => { events.push('v3:start'); });
+      const p2 = q.schedule('prop:w:run', v2); // pending behind the runner, timer 100ms
+      await vi.advanceTimersByTimeAsync(60);
+      const p3 = q.schedule('prop:w:run', v3); // overwrite: v2's timer cleared, fresh 100ms timer
+      await vi.advanceTimersByTimeAsync(60); // past v2's ORIGINAL due time, before v3's
+      expect(v2).not.toHaveBeenCalled();
+      expect(v3).not.toHaveBeenCalled(); // restarted debounce has not fired yet
+      expect(q.pendingKeys('prop:')).toEqual(['prop:w:run']);
+      await vi.advanceTimersByTimeAsync(40); // v3's timer fires -> queued behind the runner
+      expect(v3).not.toHaveBeenCalled(); // still not concurrent with the gated first write
+      expect(q.pendingKeys('prop:')).toEqual(['prop:w:run']);
+      releaseFirst();
+      await pFirst;
+      await p2; // carried waiter resolves with v3
+      await p3;
+      expect(v2).not.toHaveBeenCalled(); // coalesced away, never ran
+      expect(v3).toHaveBeenCalledTimes(1);
+      expect(events).toEqual(['first:start', 'first:end', 'v3:start']); // serialized, in order
+      await expect(q.drain('prop:')).resolves.toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

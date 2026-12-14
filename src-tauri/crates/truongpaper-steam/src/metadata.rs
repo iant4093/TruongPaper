@@ -570,6 +570,125 @@ mod tests {
     }
 
     #[test]
+    fn exact_decimal_scientific_and_near_integer_spellings() {
+        // Slice-97.5: STRING spellings are judged by exact decimal
+        // arithmetic, never by f64 rounding — scientific spellings of
+        // exact integers convert, near-integers that f64 would round
+        // to an integer do not.
+        for (spelling, expected) in [
+            ("431960", Some(431960)),
+            ("431960.0", Some(431960)),
+            ("431960.000", Some(431960)),
+            ("4.3196e5", Some(431960)),
+            ("4.3196E5", Some(431960)),
+            ("  +004.3196e+5  ", Some(431960)),
+            ("2841928371.0", Some(2841928371)),
+            ("2.841928371e9", Some(2841928371)),
+            ("1.7e9", Some(1_700_000_000)),
+            ("1048576.00", Some(1_048_576)),
+            ("0", Some(0)),
+            ("-0", Some(0)),
+            ("-0.0e5", Some(0)),
+            ("0e999", Some(0)),
+            ("18446744073709551615", Some(u64::MAX)),
+            ("18446744073709551615.0", Some(u64::MAX)),
+            ("1.8446744073709551615e19", Some(u64::MAX)),
+            (".5e1", Some(5)),
+            ("50e-1", Some(5)),
+            // Near-integers: mathematically not integers, however
+            // close (several round to the integer under f64).
+            ("431960.0000000001", None),
+            ("431959.9999999999", None),
+            ("0.9999999999999999", None),
+            ("2841928371.0000001", None),
+            ("1.5", None),
+            ("5.0e-1", None),
+            ("1e-999", None),
+            ("-1", None),
+            ("-431960.0", None),
+            // Overflow / malformed spellings.
+            ("1e20", None),
+            ("18446744073709551616", None),
+            ("1.8446744073709552e19", None),
+            ("", None),
+            ("e5", None),
+            ("4.3.2", None),
+            ("431960e", None),
+            ("0x431960", None),
+        ] {
+            assert_eq!(
+                exact_u64_spelling(spelling),
+                expected,
+                "exact_u64_spelling({spelling:?})"
+            );
+        }
+        // Exact nonzero: underflow-to-zero spellings are still nonzero.
+        for (spelling, expected) in [
+            ("1e-999", true),
+            ("0.0000001", true),
+            ("-1", true),
+            ("0", false),
+            ("0.0", false),
+            ("-0e5", false),
+            ("0.000", false),
+        ] {
+            assert_eq!(
+                parse_exact_decimal(spelling).map(|d| d.nonzero),
+                Some(expected),
+                "nonzero({spelling:?})"
+            );
+        }
+
+        // Through the published-details gates: scientific STRING
+        // spellings of the exact ids/result/size are accepted…
+        let mut body = sample(431960);
+        let d = &mut body["response"]["publishedfiledetails"][0];
+        d["publishedfileid"] = json!("2.841928371e9");
+        d["result"] = json!("1e0");
+        d["consumer_app_id"] = json!("4.3196e5");
+        d["creator_app_id"] = json!("431960.0");
+        d["file_size"] = json!("1.048576e6");
+        d["time_updated"] = json!("1.7e9");
+        let p = parse_published_file_details("2841928371", &body).unwrap();
+        assert_eq!(p.workshop_id, "2841928371");
+        assert_eq!(p.file_size_bytes, 1_048_576);
+        assert_eq!(p.time_updated, 1_700_000_000);
+
+        // …while near-integer STRING spellings are rejected/dropped at
+        // every gate instead of aliasing the exact integer.
+        for field in ["consumer_app_id", "creator_app_id"] {
+            let mut body = sample(431960);
+            body["response"]["publishedfiledetails"][0][field] = json!("431960.0000000001");
+            assert!(
+                parse_published_file_details("2841928371", &body).is_err(),
+                "{field} near-integer string must be rejected"
+            );
+        }
+        let mut body = sample(431960);
+        body["response"]["publishedfiledetails"][0]["publishedfileid"] =
+            json!("2841928371.0000001");
+        assert!(parse_published_file_details("2841928371", &body).is_err());
+        let mut body = sample(431960);
+        body["response"]["publishedfiledetails"][0]["result"] = json!("1.0000000001");
+        assert!(parse_published_file_details("2841928371", &body).is_err());
+        let mut body = sample(431960);
+        body["response"]["publishedfiledetails"][0]["file_size"] = json!("1048575.9999999999");
+        let p = parse_published_file_details("2841928371", &body).unwrap();
+        assert_eq!(
+            p.file_size_bytes, 0,
+            "near-integer size drops to the 0 default"
+        );
+        // Banned by exact spelling: "1e-999" is nonzero (banned) even
+        // though f64 reads it as 0.0; "-0e5" is exactly zero (passes).
+        let mut body = sample(431960);
+        body["response"]["publishedfiledetails"][0]["banned"] = json!("1e-999");
+        assert!(parse_published_file_details("2841928371", &body).is_err());
+        let mut body = sample(431960);
+        body["response"]["publishedfiledetails"][0]["banned"] = json!("-0e5");
+        assert!(parse_published_file_details("2841928371", &body).is_ok());
+    }
+
+    #[test]
     fn numeric_file_size_and_defaults() {
         let body = json!({"response": {"publishedfiledetails": [
             {"publishedfileid": 1234567u64, "result": 1, "consumer_app_id": 431960, "creator_app_id": 431960, "banned": 0, "file_size": 42}

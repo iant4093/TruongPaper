@@ -19,7 +19,9 @@ vec2 rotateAround(vec2 uv, vec2 center, float angle, float aspect) {
 
 void main() {
 	float aspect = g_Texture0Resolution.z / max(g_Texture0Resolution.w, 1.0);
-	vec2 uv = rotateAround(v_TexCoord, g_Center, -g_Time * g_Speed, aspect);
+	// Wrap the angle to one turn: sin/cos of an unbounded time product
+	// lose all precision in float after long sessions.
+	vec2 uv = rotateAround(v_TexCoord, g_Center, mod(-g_Time * g_Speed, 6.28318530718), aspect);
 	uv = mix(v_TexCoord, uv, texSample2D(g_Texture1, v_TexCoord).r);
 	gl_FragColor = texSample2D(g_Texture0, uv);
 }

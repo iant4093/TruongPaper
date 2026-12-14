@@ -128,7 +128,21 @@ impl AppState {
         // the runtime thread for up to the drain bound; the async path
         // awaits between polls instead (sync poll is only for
         // `shutdown_now`).
-        self.begin_stop_workshop_watcher();
+        //
+        // The watcher token's drop signals the watcher thread and JOINS
+        // it (bounded sleep-poll, up to its join bound): dropping it on
+        // this executor thread would block the runtime thread for that
+        // span, so the take + drop runs on `spawn_blocking` and is
+        // awaited — the join still lands before the drain and the WAL
+        // checkpoint below, exactly like the sync path.
+        self.workshop_watcher_cancelled
+            .store(true, Ordering::SeqCst);
+        let token = self.workshop_watcher_token.lock().take();
+        if token.is_some() {
+            if let Err(err) = tokio::task::spawn_blocking(move || drop(token)).await {
+                tracing::warn!("workshop watcher token drop task failed during shutdown: {err}");
+            }
+        }
         self.drain_workshop_watcher_async().await;
         self.steam.abort_all_and_wait().await;
         crate::wallpaper_webview::close_all();
@@ -463,6 +477,15 @@ pub fn sanitize_settings(mut s: AppSettings) -> AppSettings {
             .min(truongpaper_core::MAX_PHOTO_DOWNLOADS_PER_DAY);
     }
     s.render_gpu = s.render_gpu.trim().to_string();
+    // A named adapter persists with its name TRIMMED, and the 200-char
+    // cap counts that trimmed name (padding inside the setting must
+    // neither count against the cap nor round-trip into the DB).
+    if let Some(name) = s.render_gpu.strip_prefix("adapter:") {
+        let name = name.trim();
+        if !name.is_empty() && name.chars().count() <= crate::gpu_select::MAX_ADAPTER_NAME {
+            s.render_gpu = format!("adapter:{name}");
+        }
+    }
     if !crate::gpu_select::GpuPreference::is_valid_setting(&s.render_gpu) {
         s.render_gpu = truongpaper_core::DEFAULT_RENDER_GPU.into();
     }

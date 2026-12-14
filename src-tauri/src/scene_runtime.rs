@@ -210,15 +210,11 @@ fn initial_value_expr(prop: Option<ScriptProperty>, raw: &str) -> String {
             .filter(|n| n.is_finite())
             .map_or_else(|| "0".to_string(), |n| format!("{n}")),
         Some(ScriptProperty::Text) => js_string(),
-        Some(ScriptProperty::Visible) => {
-            let visible = match trimmed.trim_matches('"') {
-                "false" => false,
-                "true" => true,
-                // Unparsable values default to visible; any non-zero number is visible.
-                other => other.parse::<f32>() != Ok(0.0),
-            };
-            visible.to_string()
-        }
+        // Delegate to `slot_bool_value` (the same reading script
+        // returns get): `NaN` parses as an f32 but is not a truthy
+        // number, so it must read false here too — the previous local
+        // `parse != Ok(0.0)` check called NaN visible.
+        Some(ScriptProperty::Visible) => slot_bool_value(trimmed.trim_matches('"')).to_string(),
         // Effect constants: `0.3` is a number, `"1 0 0"` a `Vec2`/`Vec3`/`Vec4`
         // (comma separators are equivalent: `"1,0,0"` is the same vector).
         None => {
@@ -1651,7 +1647,15 @@ impl SceneRuntime {
                 if hops > 256 || !seen_in_chain.insert(p) {
                     break;
                 }
-                group_ancestors.insert(p);
+                // Layered parents (objects that are themselves script
+                // layers, already keyed in `keys`) are excluded from
+                // the group-key precompute: their bare name / `#p`
+                // fallback must not consume a group key a real
+                // transform-only group needs. The walk still continues
+                // THROUGH a layered parent to its own ancestors.
+                if !keys.contains_key(&p) {
+                    group_ancestors.insert(p);
+                }
                 parent = self.graph.object_parent(p);
             }
         }
@@ -2756,6 +2760,8 @@ mod tests {
         assert_eq!(initial_value_expr(Some(Alpha), "0.5"), "0.5");
         assert_eq!(initial_value_expr(Some(Alpha), "nope"), "0");
         assert_eq!(initial_value_expr(Some(Visible), "false"), "false");
+        // NaN delegates to `slot_bool_value`: not a truthy number.
+        assert_eq!(initial_value_expr(Some(Visible), "NaN"), "false");
         assert_eq!(initial_value_expr(Some(Visible), "0"), "false");
         assert_eq!(initial_value_expr(Some(Visible), "true"), "true");
         assert_eq!(initial_value_expr(None, "x"), r#""x""#);
@@ -3022,6 +3028,77 @@ mod tests {
         let st = rt.engine.layer_state("Group").unwrap().unwrap();
         assert!(st.visible, "shown group pushed visible: {st:?}");
         assert!(rt.group_synced["Group"].visible);
+    }
+
+    #[test]
+    fn same_named_groups_get_bare_name_in_scene_order() {
+        // Two transform-only groups share the name "G". The later
+        // group's child layer comes FIRST in layer order, so a
+        // discovery-order key assignment would hand the bare name to
+        // the later group; the scene-order (object-index) precompute
+        // must give "G" to object 0 and "#1" to object 1.
+        let t = TempDir::new("grouporder");
+        t.write(
+            "models/solid.json",
+            br#"{ "solidlayer": true, "width": 100, "height": 50 }"#,
+        );
+        t.write(
+            "scene.json",
+            br#"{ "general": { "orthogonalprojection": { "width": 1920, "height": 1080 } },
+            "objects": [
+                { "id": 1, "name": "G", "origin": "10 20 0" },
+                { "id": 2, "name": "G", "origin": "30 40 0" },
+                { "id": 3, "name": "LaterChild", "image": "models/solid.json", "parent": 2, "origin": "0 0 0" },
+                { "id": 4, "name": "EarlierChild", "image": "models/solid.json", "parent": 1, "origin": "0 0 0" }
+            ] }"#,
+        );
+        let rt = SceneRuntime::load(&t.vfs(), "scene.json", None, MONITOR).unwrap();
+        let mut by_object: std::collections::HashMap<usize, String> =
+            rt.group_objects.iter().cloned().collect();
+        assert_eq!(by_object.remove(&0).as_deref(), Some("G"));
+        assert_eq!(by_object.remove(&1).as_deref(), Some("#1"));
+        // The bare name resolves to the scene-order-first group.
+        let st = rt.engine.layer_state("G").unwrap().unwrap();
+        assert_eq!(st.origin, [10.0, 20.0, 0.0]);
+        let st = rt.engine.layer_state("#1").unwrap().unwrap();
+        assert_eq!(st.origin, [30.0, 40.0, 0.0]);
+    }
+
+    #[test]
+    fn layered_parent_does_not_consume_a_group_key() {
+        // Object 0 is itself a layer (unnamed, id-keyed "5") acting as
+        // a parent; object 1 is a real group literally named "#0".
+        // If the layered parent took part in the group-key precompute
+        // its empty-name fallback "#0" would consume the real group's
+        // bare name and push it to "#1".
+        let t = TempDir::new("grouplayered");
+        t.write(
+            "models/solid.json",
+            br#"{ "solidlayer": true, "width": 100, "height": 50 }"#,
+        );
+        t.write(
+            "scene.json",
+            br##"{ "general": { "orthogonalprojection": { "width": 1920, "height": 1080 } },
+            "objects": [
+                { "id": 5, "image": "models/solid.json", "origin": "1 2 0" },
+                { "id": 6, "name": "#0", "origin": "7 8 0" },
+                { "id": 7, "name": "LayeredChild", "image": "models/solid.json", "parent": 5, "origin": "0 0 0" },
+                { "id": 8, "name": "GroupChild", "image": "models/solid.json", "parent": 6, "origin": "0 0 0" }
+            ] }"##,
+        );
+        let rt = SceneRuntime::load(&t.vfs(), "scene.json", None, MONITOR).unwrap();
+        assert!(
+            rt.group_objects.contains(&(1usize, "#0".to_string())),
+            "real group keeps its bare name: {:?}",
+            rt.group_objects
+        );
+        assert!(
+            !rt.group_objects.iter().any(|(object, _)| *object == 0),
+            "layered parent is a layer, not a pseudo-group: {:?}",
+            rt.group_objects
+        );
+        let st = rt.engine.layer_state("#0").unwrap().unwrap();
+        assert_eq!(st.origin, [7.0, 8.0, 0.0]);
     }
 
     #[test]

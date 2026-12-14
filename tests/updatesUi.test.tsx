@@ -752,4 +752,50 @@ describe('round-52 #95 updatesUi legs', () => {
       document.body.removeAttribute('tabindex');
     }
   });
+
+  it('round-53 #96: downloadingMissing HOLD — both Check and Install are disabled and their clicks refused (no check/install calls) while a download-missing batch holds; clearing the hold re-enables both and they run', async () => {
+    availableMock.mockReturnValue(FAKE_UPDATE);
+    checkMock.mockResolvedValue(null);
+    await renderSettings();
+    const installBtn = () => screen.getByRole('button', { name: /Install 9\.9\.9/ }) as HTMLButtonElement;
+    expect((checkBtn() as HTMLButtonElement).disabled).toBe(false);
+    expect(installBtn().disabled).toBe(false);
+    await act(async () => { setSettingsBusy({ downloadingMissing: true }); });
+    expect((checkBtn() as HTMLButtonElement).disabled).toBe(true);
+    expect(installBtn().disabled).toBe(true);
+    await act(async () => { fireEvent.click(checkBtn()); });
+    await act(async () => { fireEvent.click(installBtn()); });
+    await act(async () => {});
+    expect(checkMock).not.toHaveBeenCalled();
+    expect(installMock).not.toHaveBeenCalled();
+    await act(async () => { setSettingsBusy({ downloadingMissing: false }); });
+    expect((checkBtn() as HTMLButtonElement).disabled).toBe(false);
+    expect(installBtn().disabled).toBe(false);
+    await act(async () => { fireEvent.click(checkBtn()); });
+    expect(checkMock).toHaveBeenCalledTimes(1);
+    await act(async () => { fireEvent.click(installBtn()); });
+    expect(installMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('round-53 #96: savingCount HOLD — an ordinary settings save in flight disables INSTALL only (Check stays live and runs); clearing the count re-enables Install and it runs', async () => {
+    availableMock.mockReturnValue(FAKE_UPDATE);
+    checkMock.mockResolvedValue(null);
+    await renderSettings();
+    const installBtn = () => screen.getByRole('button', { name: /Install 9\.9\.9/ }) as HTMLButtonElement;
+    await act(async () => { setSettingsBusy({ savingCount: 1 }); });
+    // Asymmetry pinned: savingCount gates Install (rendered + handler)
+    // but does NOT gate Check (neither rendered nor runCheck's live gate).
+    expect(installBtn().disabled).toBe(true);
+    expect((checkBtn() as HTMLButtonElement).disabled).toBe(false);
+    await act(async () => { fireEvent.click(installBtn()); });
+    await act(async () => {});
+    expect(installMock).not.toHaveBeenCalled();
+    await act(async () => { fireEvent.click(checkBtn()); });
+    expect(checkMock).toHaveBeenCalledTimes(1); // Check runs during the save hold
+    await vi.waitFor(() => expect(statusText()).toBe('You are on the latest version'));
+    await act(async () => { setSettingsBusy({ savingCount: 0 }); });
+    expect(installBtn().disabled).toBe(false);
+    await act(async () => { fireEvent.click(installBtn()); });
+    expect(installMock).toHaveBeenCalledTimes(1);
+  });
 });

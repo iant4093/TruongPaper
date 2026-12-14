@@ -63,28 +63,9 @@ const snapshotToast = (entry: unknown): Toast | null => {
   } catch { return null; }
 };
 const isValidToast = (entry: unknown): entry is Toast => snapshotToast(entry) !== null;
-// Deduped by finite id within the batch (first wins): duplicate-id entries
-// never both enter the host queue / banner (seen-sets stay aligned).
-const safeToasts = (list: unknown): Toast[] => {
-  // `out` lives OUTSIDE the try: a mid-array iterator throw must preserve
-  // the valid prefix already yielded, not discard it to [] (losing every
-  // toast before the throwing entry).
-  const seen = new Set<number>();
-  const out: Toast[] = [];
-  try {
-    if (!Array.isArray(list)) return [];
-    let examined = 0;
-    for (const entry of list) {
-      examined += 1;
-      if (examined > MAX_FOREIGN_LIST_ITEMS) break;
-      const snap = snapshotToast(entry);
-      if (!snap || seen.has(snap.id)) continue;
-      seen.add(snap.id);
-      out.push(snap);
-    }
-  } catch { /* preserve the yielded prefix below */ }
-  return out;
-};
+// (The banner's deduped display list is derived from
+// safeToastSnapshotsWithBirth below — the SAME single walk that
+// carries each snapshot's birth — so there is no second walk.)
 // Birth identity for seen/shown sets (round-51): bare numeric ids collide
 // when a foreign store REUSES an id for a new toast (a fresh object with a
 // previously-seen id read as already-seen and was silently dropped). The
@@ -1057,6 +1038,11 @@ const UntrustedApplicationPromptContent: React.FC<{
   const wallpapersRaw = useAppStore(selectApp((s) => s.wallpapers, undefined));
   const title = safeWallpaperTitle(wallpapersRaw, pending.wallpaperId);
   const [confirming, setConfirming] = useState(false);
+  // Synchronous busy ref (round-53): the state-derived `busy` lags a
+  // same-tick second activation (the first run's setConfirming has
+  // not rendered yet) — this ref is set synchronously at run entry
+  // and cleared only when the attempt settles in the finally below.
+  const runBusyRef = useRef(false);
   // A failed attempt keeps this prompt (wrapper-held) with its inline error so it can be
   // retried; that retained state is not "busy" — the error text is how a remount after a
   // generic-confirm interruption knows the attempt already settled as failed.
@@ -1099,7 +1085,7 @@ const UntrustedApplicationPromptContent: React.FC<{
   // Dismiss only this prompt: clear the wrapper-held copy, and clear the store slot only
   // when it still holds this item (a newer park must not be dropped by an old cancel).
   const handleDismiss = (detail = 0) => {
-    if (busy) return;
+    if (busy || runBusyRef.current) return;
     if (trustActionGuarded(detail)) return;
     onHeldClear();
     const slot = safePendingSlot();
@@ -1164,7 +1150,7 @@ const UntrustedApplicationPromptContent: React.FC<{
   useModalFocus(true, dialogRef, handleDismiss, initialFocusProxy);
   const name = title ?? 'Application wallpaper';
   const run = (detail = 0) => {
-    if (busy) return;
+    if (busy || runBusyRef.current) return;
     if (trustActionGuarded(detail)) return;
     // Don't direct-replay over a waiting park for a different item: that park is
     // queued behind this held prompt, and a direct apply could re-park (fingerprint
@@ -1176,6 +1162,7 @@ const UntrustedApplicationPromptContent: React.FC<{
       onError(trustIdentity(pending), 'Another wallpaper is waiting to be trusted first. Cancel this prompt to deal with it, then try this one again.');
       return;
     }
+    runBusyRef.current = true;
     setConfirming(true);
     setFailed(false);
     // The whole attempt runs inside try/catch/finally: a non-function or
@@ -1264,6 +1251,7 @@ const UntrustedApplicationPromptContent: React.FC<{
         onError(trustIdentity(pending), safeErrorText(err));
         safeToastError(err, `Could not run ${name}`);
       } finally {
+        runBusyRef.current = false;
         setConfirming(false);
         // Re-enabling the buttons drops focus to <body> if the pressed button held it:
         // land on the first enabled button in the dialog instead.
@@ -1535,10 +1523,18 @@ export const StatusBanner: React.FC = () => {
     return byId;
   }, [toastEntriesWithBirth]);
   const birthKeyOfToast = (t: { id: number }): string => birthByToastId.get(t.id) ?? `${t.id}`;
+  // SAME single walk (round-53): the display list derives from the
+  // very snapshot+birth pairs above — a second safeToasts() walk
+  // re-read the raw entries, so a per-read-varying getter could pair
+  // a birth from one read with a different display snapshot from
+  // the next. One walk drives births, filtering and display alike.
+  const visibleToastEntries = useMemo(
+    () => toastEntriesWithBirth.filter((e) => !locallyDismissedBirths.has(e.birth)),
+    [toastEntriesWithBirth, locallyDismissedBirths],
+  );
   const toasts = useMemo(
-    () => safeToasts(toastsRaw).filter((t) => !locallyDismissedBirths.has(birthKeyOfToast(t))),
-    // birthByToastId identity tracks toastsRaw (derived above).
-    [toastsRaw, locallyDismissedBirths, birthByToastId],
+    () => visibleToastEntries.map((e) => e.snap),
+    [visibleToastEntries],
   );
   // Prune locally-dismissed births once their toast leaves the store list:
   // the set is only the local fallback for a store that refused to drop
@@ -1656,14 +1652,18 @@ export const StatusBanner: React.FC = () => {
           // Single snapshot: id AND validity come from the SAME read, so a
           // per-read-varying entry cannot falsely read as gone (skipping
           // the local dismissal while its timer/undo latch already ran).
+          // Scan ALL entries (round-53): an invalid entry (or the match
+          // itself) must not break the walk before the matching entry's
+          // birth is captured — a later entry may carry it, and the
+          // bare `${id}` fallback would never match the derived list's
+          // id#birth filter, resurrecting the banner. Invalid + match
+          // both prove only "not gone"; the walk continues for the birth.
           const snap = snapshotToast(entry);
-          if (!snap || snap.id === id) {
+          if (!snap) { gone = false; continue; }
+          if (snap.id === id) {
             gone = false;
-            if (snap && snap.id === id) {
-              const birth = toastBirthKeyForEntry(entry, snap.id);
-              if (birth !== null) dismissBirth = birth;
-            }
-            break;
+            const birth = toastBirthKeyForEntry(entry, snap.id);
+            if (birth !== null) dismissBirth = birth;
           }
         }
       }
@@ -1694,6 +1694,13 @@ export const StatusBanner: React.FC = () => {
   // (ToastItem parity — its away listeners install only under `undoing`).
   const undoingIdRef = useRef<number | null>(null);
   useEffect(() => { undoingIdRef.current = undoingId; }, [undoingId]);
+  // Synchronous action-busy ref (round-53, ToastItem undoingRef
+  // parity): keyed by the shown banner's BIRTH. Set synchronously by
+  // the first Undo/Close activation, so a same-tick second landing
+  // (before the undoing/disabled state renders) is refused instead
+  // of double-running Undo or dismissing twice. A successor banner
+  // (new birth) is never blocked by its predecessor's latch.
+  const bannerActionBusyRef = useRef<string | null>(null);
   // Hover and focus pause independently: one shared flag let a mouse-leave
   // unpause dismissal while keyboard focus was still inside (and vice versa).
   const hoverPausedRef = useRef(false);
@@ -1770,6 +1777,11 @@ export const StatusBanner: React.FC = () => {
   // still sits above it in the store list.
   const shownIdsRef = useRef<Set<string>>(new Set(toasts.filter((t) => !t.undo).map((t) => birthKeyOfToast(t))));
   const [shownId, setShownId] = useState<number | null>(latest?.id ?? null);
+  // Shown banner keyed by BIRTH (round-53): a successor reusing the
+  // numeric id gets a new birth, so the shown derivation, the DOM
+  // key and the dismiss-timer effect (below) all turn over with it
+  // instead of reusing the predecessor's id-keyed timer/node.
+  const [shownBirth, setShownBirth] = useState<string | null>(() => (latest ? birthKeyOfToast(latest) : null));
   // Set while renders are unreadable (throwing getter → EMPTY fallback):
   // the selection effect below keeps `shownId` through those renders
   // instead of clearing it, and the first readable render after them is a
@@ -1787,7 +1799,7 @@ export const StatusBanner: React.FC = () => {
     }
     const recovering = bannerUnreadableRef.current;
     bannerUnreadableRef.current = false;
-    if (!latest) { setShownId(null); return; }
+    if (!latest) { setShownId(null); setShownBirth(null); return; }
     // Was this latest already shown BEFORE this list arrived? Captured
     // BEFORE the batch marking below: a batch (or a pre-present list) of
     // plain toasts must ALL be marked shown when first rendered — not
@@ -1813,6 +1825,7 @@ export const StatusBanner: React.FC = () => {
     }
     if (!wasShown) {
       setShownId(latest.id);
+      setShownBirth(birthKeyOfToast(latest));
     } else if (shownId === null || !toasts.some((t) => t.id === shownId)) {
       const undo = [...toasts].reverse().find((t) => t.undo);
       // On RECOVERY from an unreadable stretch the latest plain toast is
@@ -1821,10 +1834,13 @@ export const StatusBanner: React.FC = () => {
       // the undo-only fallback left shownId null and no timer re-armed.
       // Outside recovery the undo-only fallback stands (a dismissed
       // successor's plain predecessor must not resurrect).
-      setShownId(undo ? undo.id : recovering ? latest.id : null);
+      const nextShown = undo ?? (recovering ? latest : null);
+      setShownId(nextShown ? nextShown.id : null);
+      setShownBirth(nextShown ? birthKeyOfToast(nextShown) : null);
     }
   }, [toasts, latest, shownId]);
-  const shown = shownId !== null ? (toasts.find((t) => t.id === shownId) ?? null) : null;
+  const shownEntry = shownBirth !== null ? (visibleToastEntries.find((e) => e.birth === shownBirth) ?? null) : null;
+  const shown = shownEntry?.snap ?? null;
   shownIdRef.current = shownId;
   // Successor-mount stamp for the Close/Undo double-click guard below:
   // when the shown banner REPLACES a previous one, a detail>=2 click
@@ -1834,16 +1850,16 @@ export const StatusBanner: React.FC = () => {
   // (e.g. the predecessor left by timer). The initial mount is not a
   // successor; a transient null (successor selection in flight) does
   // not clear the last-present id, so the replacement still stamps.
-  const bannerPrevShownIdRef = useRef<number | null>(null);
+  const bannerPrevShownIdRef = useRef<string | null>(null);
   const bannerSuccessorMountedAtRef = useRef(0);
   useEffect(() => {
-    const curId = shown?.id ?? null;
-    if (curId === null) return;
-    if (bannerPrevShownIdRef.current !== null && bannerPrevShownIdRef.current !== curId) {
+    const curBirth = shown ? (shownBirth ?? `${shown.id}`) : null;
+    if (curBirth === null) return;
+    if (bannerPrevShownIdRef.current !== null && bannerPrevShownIdRef.current !== curBirth) {
       bannerSuccessorMountedAtRef.current = Date.now();
     }
-    bannerPrevShownIdRef.current = curId;
-  }, [shown?.id]);
+    bannerPrevShownIdRef.current = curBirth;
+  }, [shownBirth, shown?.id]);
   const bannerActionBlocked = (detail = 0): boolean => {
     if (statusBannerActionGuarded(detail)) return true;
     return detail >= 2 && Date.now() - bannerSuccessorMountedAtRef.current < 600;
@@ -1936,13 +1952,14 @@ export const StatusBanner: React.FC = () => {
       // the slot empties entirely (effect below).
     }
     return () => window.clearTimeout(settleTimer);
-  }, [shown?.id, resampleBannerHover]);
+  }, [shownBirth, shown?.id, resampleBannerHover]);
   // Primitive deps (ToastItem parity): depending on the whole `shown`
   // object re-armed the FULL dismiss duration on every store churn that
   // recreated the object, so a busy store could keep a banner alive (or
   // postpone it) indefinitely. id/tone/undo primitives re-arm only for a
   // genuinely new banner (or a real tone/undo change).
   const shownBannerId = shown?.id;
+  const shownBannerBirth = shown ? shownBirth : null;
   const shownBannerTone = shown?.tone;
   const shownBannerUndo = shown?.undo;
   useEffect(() => {
@@ -1962,11 +1979,14 @@ export const StatusBanner: React.FC = () => {
     };
     arm();
     return () => window.clearTimeout(timer);
-  }, [shownBannerId, shownBannerTone, shownBannerUndo, dismiss, undoing]);
+    // Birth in the deps (round-53): a successor reusing the numeric
+    // id/tone/undo shape re-arms a FULL fresh timer instead of
+    // inheriting the predecessor's already-burning one.
+  }, [shownBannerBirth, shownBannerId, shownBannerTone, shownBannerUndo, dismiss, undoing]);
   return (
     <div className="status-banner-slot" aria-live="polite">
       {shown && (
-        <div key={shown.id} ref={bannerElRef} className={`status-banner status-${shown.tone}`} role={shown.tone === 'error' ? 'alert' : 'status'}
+        <div key={shownBirth ?? shown.id} ref={bannerElRef} className={`status-banner status-${shown.tone}`} role={shown.tone === 'error' ? 'alert' : 'status'}
           title={shown.message}
           onMouseMove={(event) => { lastPointerRef.current = { x: event.clientX, y: event.clientY }; resampleBannerHover(); }}
           onAnimationEnd={(event) => {
@@ -1991,7 +2011,13 @@ export const StatusBanner: React.FC = () => {
                 // Await first; dismiss only on success so a failed undo stays retryable.
                 // Keyed by this toast's id: a stale catch (shown changed meanwhile)
                 // must not clear the new toast's undoing state.
-                if (typeof shown.undo !== 'function' || undoing) return;
+                const myBirthKey = shownBirth ?? `${shown.id}`;
+                // Synchronous busy refs (round-53): undoingIdRef is set
+                // synchronously below (the `undoing` state closure lags
+                // a same-tick second click), and bannerActionBusyRef
+                // (birth-keyed) blocks a Close→Undo same-tick landing.
+                if (typeof shown.undo !== 'function' || undoing || undoingIdRef.current !== null
+                  || bannerActionBusyRef.current === myBirthKey) return;
                 // Successor double-click guard (see bannerActionBlocked):
                 // a detail>=2 second landing on this Undo within the
                 // window would run THIS banner's undo unseen.
@@ -1999,6 +2025,7 @@ export const StatusBanner: React.FC = () => {
                 const myId = shown.id;
                 const hadFocus = document.activeElement === bannerUndoRef.current;
                 undoingIdRef.current = myId;
+                bannerActionBusyRef.current = myBirthKey;
                 setUndoingId(myId);
                 try {
                   await shown.undo();
@@ -2006,10 +2033,11 @@ export const StatusBanner: React.FC = () => {
                   // dismissed: clearing it while the (still failing to
                   // dismiss) banner remains would re-enable Undo for a
                   // double-run of an already-applied undo.
-                  if (dismiss(myId)) { if (undoingIdRef.current === myId) undoingIdRef.current = null; setUndoingId((cur) => (cur === myId ? null : cur)); }
+                  if (dismiss(myId)) { if (undoingIdRef.current === myId) undoingIdRef.current = null; if (bannerActionBusyRef.current === myBirthKey) bannerActionBusyRef.current = null; setUndoingId((cur) => (cur === myId ? null : cur)); }
                 }
                 catch (err) {
                   if (undoingIdRef.current === myId) undoingIdRef.current = null;
+                  if (bannerActionBusyRef.current === myBirthKey) bannerActionBusyRef.current = null;
                   setUndoingId((cur) => (cur === myId ? null : cur));
                   safeToastError(err, 'Undo failed');
                   // Re-enabling Undo must hand its dropped focus back, so the
@@ -2035,7 +2063,17 @@ export const StatusBanner: React.FC = () => {
               {undoing ? 'Undoing…' : 'Undo'}
             </button>
           )}
-          <button type="button" className="status-banner-close" aria-label="Dismiss message" disabled={undoing} onClick={(e) => { if (!bannerActionBlocked(e.detail)) dismiss(shown.id); }}><X size={12} /></button>
+          <button type="button" className="status-banner-close" aria-label="Dismiss message" disabled={undoing} onClick={(e) => {
+            const myBirthKey = shownBirth ?? `${shown.id}`;
+            // Synchronous busy refs (round-53): an Undo flight in
+            // progress (undoingIdRef set synchronously at its entry,
+            // before state renders) or a first Close landing this
+            // tick blocks a second dismissal of this same banner.
+            if (undoingIdRef.current !== null || bannerActionBusyRef.current === myBirthKey) return;
+            if (bannerActionBlocked(e.detail)) return;
+            bannerActionBusyRef.current = myBirthKey;
+            if (!dismiss(shown.id) && bannerActionBusyRef.current === myBirthKey) bannerActionBusyRef.current = null;
+          }}><X size={12} /></button>
         </div>
       )}
     </div>

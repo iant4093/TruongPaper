@@ -468,6 +468,101 @@ describe('wallpaper load errors', () => {
     expect(screen.queryByText(/couldn.t be set as wallpaper/)).toBeNull();
   });
 
+  it('round-53 #96: PlaybackBar retry SYNC-THROW — a synchronously throwing applyMonitorSource routes into the retry catch (toast with the sync error after the 3x conclusive re-read), clears the retrying mark, keeps the card; healing the stub lets the retry dismiss', async () => {
+    await act(async () => { render(<App />); });
+    await screen.findByRole('button', { name: 'Details for Neon Rain City' });
+    await act(async () => { useFeedback.setState({ toasts: [] }); });
+    const syncApply = vi.fn((() => { throw new Error('sync apply exploded96'); }) as never);
+    const noopRefreshLive = vi.fn(async () => {});
+    await act(async () => { useAppStore.setState({ applyMonitorSource: syncApply as never, refreshLive: noopRefreshLive }); });
+    await fail('GPU lost sync96');
+    expect(screen.getByText(/Neon Rain City couldn.t be set as wallpaper/)).toBeTruthy();
+    noopRefreshLive.mockClear();
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /^Try again:/ })); });
+    await vi.waitFor(() => expect(useFeedback.getState().toasts.map((t) => t.message))
+      .toContain('Could not set wallpaper: sync apply exploded96'));
+    expect(noopRefreshLive).toHaveBeenCalledTimes(3); // conclusive loop exhausted, same as async rejection
+    expect(syncApply).toHaveBeenCalledWith('DISPLAY-2', { kind: 'workshop', wallpaperId: NEON });
+    expect(screen.getByText(/Neon Rain City couldn.t be set as wallpaper/)).toBeTruthy(); // card survives
+    expect((screen.getByRole('button', { name: /^Try again:/ }) as HTMLButtonElement).disabled).toBe(false); // mark cleared in finally
+    // Heal: the real apply retries clean and dismisses the captured error.
+    await act(async () => { useAppStore.setState({ applyMonitorSource: initial.applyMonitorSource, refreshLive: initial.refreshLive }); });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /^Try again:/ })); });
+    await vi.waitFor(() => expect(screen.queryByText(/couldn.t be set as wallpaper/)).toBeNull());
+  });
+
+  it('round-53 #96: Tray retry SYNC-THROW — a synchronously throwing applyMonitorSource lands in the tray action error (not an escape), clears the retrying mark, keeps the card; healing retries clean', async () => {
+    await act(async () => { render(<TrayApp />); });
+    await screen.findByRole('button', { name: 'Next photo' });
+    await act(async () => { useAppStore.getState().selectMonitor('DISPLAY-2'); });
+    const syncApply = vi.fn((() => { throw new Error('sync tray apply exploded96'); }) as never);
+    await act(async () => { useAppStore.setState({ applyMonitorSource: syncApply as never }); });
+    try {
+      await emit('wallpaper://error', { monitorId: 'DISPLAY-2', wallpaperId: NEON, message: 'GPU lost tray sync96' });
+      expect(screen.getByText(/Neon Rain City couldn.t be set as wallpaper/)).toBeTruthy();
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: /^Try again:/ })); });
+      await vi.waitFor(() => expect(document.querySelector('.tray-wallpaper-error')?.textContent).toContain('sync tray apply exploded96'));
+      expect(syncApply).toHaveBeenCalledWith('DISPLAY-2', { kind: 'workshop', wallpaperId: NEON });
+      expect(screen.getByText(/Neon Rain City couldn.t be set as wallpaper/)).toBeTruthy(); // card survives
+      expect((screen.getByRole('button', { name: /^Try again:/ }) as HTMLButtonElement).disabled).toBe(false); // retrying mark cleared
+    } finally {
+      await act(async () => { useAppStore.setState({ applyMonitorSource: initial.applyMonitorSource }); });
+    }
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /^Try again:/ })); });
+    await vi.waitFor(() => expect(screen.queryByText(/couldn.t be set as wallpaper/)).toBeNull());
+  });
+
+  it('round-53 #96: PlaybackBar runOnce PAUSE sync-throw — a synchronously throwing setPlaybackPaused surfaces via runOnce\'s rejected chain as the Could-not-change-playback toast, pending clears (button live); healing pauses for real', async () => {
+    await act(async () => { render(<App />); });
+    await screen.findByRole('button', { name: 'Details for Neon Rain City' });
+    await act(async () => { useFeedback.setState({ toasts: [] }); });
+    const syncPause = vi.fn((() => { throw new Error('sync pause exploded96'); }) as never);
+    await act(async () => { useAppStore.setState({ setPlaybackPaused: syncPause as never }); });
+    const pauseBtn = () => document.querySelector('[data-playback-action="pause"]') as HTMLButtonElement;
+    expect(pauseBtn().textContent).toContain('Pause');
+    expect(pauseBtn().disabled).toBe(false);
+    try {
+      await act(async () => { fireEvent.click(pauseBtn()); });
+      await vi.waitFor(() => expect(useFeedback.getState().toasts.map((t) => t.message))
+        .toContain('Could not change playback: sync pause exploded96'));
+      expect(syncPause).toHaveBeenCalledWith(true, 'DISPLAY-1');
+      expect(pauseBtn().disabled).toBe(false); // runOnce finally cleared pending (not wedged)
+      expect(pauseBtn().textContent).toContain('Pause'); // state unchanged
+    } finally {
+      await act(async () => { useAppStore.setState({ setPlaybackPaused: initial.setPlaybackPaused }); });
+    }
+    await act(async () => { fireEvent.click(pauseBtn()); });
+    await vi.waitFor(() => expect(pauseBtn().textContent).toContain('Resume'));
+  });
+
+  it('round-53 #96: Tray UNCHANGED-error identity-dismiss — a successful tray retry with NO mid-flight error replacement dismisses the captured error instance at settle (card gone, no action error)', async () => {
+    await act(async () => { render(<TrayApp />); });
+    await screen.findByRole('button', { name: 'Next photo' });
+    await act(async () => { useAppStore.getState().selectMonitor('DISPLAY-2'); });
+    const realApply = useAppStore.getState().applyMonitorSource;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const gatedApply = vi.fn(async () => { await gate; });
+    await act(async () => { useAppStore.setState({ applyMonitorSource: gatedApply }); });
+    try {
+      await emit('wallpaper://error', { monitorId: 'DISPLAY-2', wallpaperId: NEON, message: 'Tray GPU lost unchanged96' });
+      expect(await screen.findByText(/couldn.t be set as wallpaper/)).toBeTruthy();
+      const failureAtStart = useAppStore.getState().wallpaperErrors['DISPLAY-2'];
+      expect(failureAtStart).toBeTruthy();
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: /^Try again:/ })); });
+      await vi.waitFor(() => expect(gatedApply).toHaveBeenCalledTimes(1));
+      // No replacement: the live entry is still the captured instance.
+      expect(useAppStore.getState().wallpaperErrors['DISPLAY-2']).toBe(failureAtStart);
+      await act(async () => { release(); });
+      await vi.waitFor(() => expect(useAppStore.getState().wallpaperErrors['DISPLAY-2']).toBeUndefined());
+      expect(screen.queryByText(/couldn.t be set as wallpaper/)).toBeNull();
+      expect(document.querySelector('.tray-wallpaper-error')?.textContent ?? '').toBe('');
+    } finally {
+      release();
+      await act(async () => { useAppStore.setState({ applyMonitorSource: realApply }); });
+    }
+  });
+
   it('round-43 #96: PlaybackBar fresh-error-mid-retry IDENTITY dismissal — a fresh error landing during the retry survives the settle; an unchanged error is dismissed', async () => {
     await act(async () => { render(<App />); });
     await screen.findByRole('button', { name: 'Details for Neon Rain City' });
@@ -918,6 +1013,73 @@ describe('settings and displays additions', () => {
     }
     // Hold cleared: the form re-enables (the hold was the only block).
     await vi.waitFor(() => expect((screen.getByPlaceholderText('CmdOrCtrl+Alt+Right') as HTMLInputElement).disabled).toBe(false));
+  });
+
+  it('round-53 #96: backup-restore gate via form SUBMIT — submitting the shortcuts form while a backup import holds is refused by the live recheck (zero settings_update, typed draft retained, no saved status); clearing the hold lets the same submit save', async () => {
+    await open('Settings');
+    const before = useAppStore.getState().settings!;
+    const internals = (window as unknown as { __TAURI_INTERNALS__: { invoke: (cmd: string, args?: unknown) => Promise<unknown> } }).__TAURI_INTERNALS__;
+    const invokeSpy = vi.spyOn(internals, 'invoke');
+    const updates = () => invokeSpy.mock.calls.filter(([c]) => c === 'settings_update').length;
+    const updatesBefore = updates();
+    try {
+      const next = await screen.findByPlaceholderText('CmdOrCtrl+Alt+Right') as HTMLInputElement;
+      // Hold FIRST, then type into the (disabled) field: the draft lands
+      // after the last busy-registry change, so no reconciliation sweep
+      // can clear it before the submit below.
+      await act(async () => { setSettingsBusy({ backupAction: 'import' }); });
+      fireEvent.change(next, { target: { value: 'CmdOrCtrl+Alt+Q' } });
+      // Bypass the disabled button: submit the FORM — the handler's live
+      // recheck (backupAction !== null) is the only thing refusing it.
+      await act(async () => { fireEvent.submit(next.closest('form')!); });
+      await act(async () => {});
+      expect(updates()).toBe(updatesBefore);
+      expect(useAppStore.getState().settings!.nextHotkey).toBe(before.nextHotkey);
+      expect(next.value).toBe('CmdOrCtrl+Alt+Q'); // typed draft retained behind the refusal
+      expect(screen.queryByText('Shortcuts saved')).toBeNull();
+      await act(async () => { setSettingsBusy({ backupAction: null }); });
+      await act(async () => { fireEvent.submit(next.closest('form')!); });
+      await vi.waitFor(() => expect(useAppStore.getState().settings!.nextHotkey).toBe('CmdOrCtrl+Alt+Q'));
+      expect(screen.getAllByText('Shortcuts saved').length).toBeGreaterThan(0);
+    } finally {
+      invokeSpy.mockRestore();
+      await act(async () => { setSettingsBusy({ backupAction: null }); });
+    }
+  });
+
+  it('round-53 #96: typed-DURING-FLIGHT retention — typing a newer hotkey while the save is gated in flight survives the settle (input shows the newer typing + draft retained), while the backend saved the attempted value', async () => {
+    await open('Settings');
+    const internals = (window as unknown as { __TAURI_INTERNALS__: { invoke: (cmd: string, args?: unknown) => Promise<unknown> } }).__TAURI_INTERNALS__;
+    const realInvoke = internals.invoke;
+    let releaseSave!: () => void;
+    const saveGate = new Promise<void>((resolve) => { releaseSave = resolve; });
+    const invokeSpy = vi.spyOn(internals, 'invoke').mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === 'settings_update') await saveGate;
+      return realInvoke(cmd, args);
+    });
+    try {
+      const next = await screen.findByPlaceholderText('CmdOrCtrl+Alt+Right') as HTMLInputElement;
+      fireEvent.change(next, { target: { value: 'CmdOrCtrl+Alt+A' } });
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Save shortcuts' })); });
+      // Save is in flight (gated at the backend write): type the NEXT edit.
+      fireEvent.change(next, { target: { value: 'CmdOrCtrl+Alt+B' } });
+      expect(next.value).toBe('CmdOrCtrl+Alt+B');
+      await act(async () => { releaseSave(); });
+      await vi.waitFor(() => expect(useAppStore.getState().settings!.nextHotkey).toBe('CmdOrCtrl+Alt+A'));
+      await vi.waitFor(() => expect(document.body.textContent).toContain('Shortcuts saved'));
+      // The attempted T1 is what landed backend-side…
+      expect(useAppStore.getState().settings!.nextHotkey).toBe('CmdOrCtrl+Alt+A');
+      const { invoke } = await import('@tauri-apps/api/core');
+      const saved = await invoke<{ nextHotkey: string }>('settings_get');
+      expect(saved.nextHotkey).toBe('CmdOrCtrl+Alt+A');
+      // …but the newer typing was NOT clobbered by the settle: the input
+      // still shows T2 and the retained draft says T2.
+      expect((screen.getByPlaceholderText('CmdOrCtrl+Alt+Right') as HTMLInputElement).value).toBe('CmdOrCtrl+Alt+B');
+      expect(getSettingsBusyState().hotkeyDraft?.next).toBe('CmdOrCtrl+Alt+B');
+    } finally {
+      invokeSpy.mockRestore();
+      try { releaseSave(); } catch { /* already released */ }
+    }
   });
 
   it('round-37 #13: savingCount MID-SAVE disables the other controls (hotkey form + backup buttons) until the in-flight save settles', async () => {

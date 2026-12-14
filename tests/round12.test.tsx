@@ -177,7 +177,8 @@ describe('load', () => {
     expect(useAppStore.getState().monitors).toEqual(monitors);
     expect(useAppStore.getState().selectedMonitorId).toBe('M-light');
     expect(useAppStore.getState().wallpapers).toEqual(wallpapers);
-    expect(useAppStore.getState().settings).toBe(settings);
+    expect(useAppStore.getState().settings).toEqual(settings); // round-53: landings publish a guarded snapshot copy
+    expect(useAppStore.getState().settings).not.toBe(settings);
     // Negative: no playlists, albums, presets — and no legacy migration writes.
     expect(cmds).not.toContain('playlist_list');
     expect(cmds).not.toContain('photo_list_albums');

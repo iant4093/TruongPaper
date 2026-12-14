@@ -1167,7 +1167,18 @@ pub async fn list_items(
         // pending favorites on photo arrival) instead of being lost.
         // Best effort: a failure keeps the pending record for the next
         // listing and must not fail the listing itself.
-        match crate::commands::backup::apply_pending_wallpaper_customizations_with_sources(&conn) {
+        // Covered-only: the union-lock loop above re-peeked until the
+        // ready set and its write-targets were stable under the held
+        // guards, and only that covered set (`locked_ready_ids`) is
+        // applied here. A wallpaper that became ready between the
+        // final peek and this snapshot block is NOT in the covered
+        // set — applying it here would write it without holding its
+        // monitors' apply locks; it retries on the next listing,
+        // where the loop locks it in.
+        match crate::commands::backup::apply_pending_wallpaper_customizations_covered(
+            &conn,
+            &locked_ready_ids,
+        ) {
             Ok((_, sources)) => materialized_sources = sources,
             Err(err) => {
                 tracing::warn!("could not reapply pending backup customizations: {err}")
@@ -4497,6 +4508,14 @@ pub async fn wallpaper_apply_preset(
         // Scoped snapshots: the DB guard drops at block end, before
         // any await (a guard held across the forwards would make
         // this future non-Send).
+        // The last-forwarded snapshot: the initial forward above sent
+        // `before -> row`, so the live wallpaper shows `row`'s
+        // properties. Each corrective pass diffs against what was
+        // LAST forwarded (updated after every corrective forward),
+        // not against the preset row again — a second pass re-diffing
+        // `row -> current` would re-send the previous pass's delta
+        // over whatever landed since.
+        let mut last_forwarded_props = row.user_properties();
         for _corrective_pass in 0..3 {
             if preset_snapshot_still_current(&state)? {
                 break;
@@ -4530,8 +4549,9 @@ pub async fn wallpaper_apply_preset(
                 continue;
             }
             let changed_now =
-                preset_property_changes(&project, &row.user_properties(), &current_props);
+                preset_property_changes(&project, &last_forwarded_props, &current_props);
             crate::commands::monitor::forward_properties(&state, &wallpaper_id, &changed_now).await;
+            last_forwarded_props = current_props.clone();
             // After-forwards recheck: settled only if the DB still
             // holds the corrective snapshot the live wallpaper now
             // shows; otherwise take another bounded pass.

@@ -176,6 +176,32 @@ fn property_pairs(json: &str) -> HashSet<(String, String)> {
         .unwrap_or_default()
 }
 
+/// Collapse one scene's drained property-delta batch last-wins per key
+/// into a single delta: intermediate values for a key within the same
+/// batch never apply (or record a `(key, value)` pair) — only the final
+/// value per key reaches the pair filter, so a stale intermediate value
+/// cannot flap the scene backwards and the recorded pair set holds only
+/// the final applied pairs. An unparseable delta anywhere in the batch
+/// leaves the batch uncollapsed (the legacy per-delta path:
+/// `apply_properties` no-ops on it). Pure; unit tested.
+fn collapse_property_deltas(deltas: &[String]) -> Vec<String> {
+    let mut merged: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
+    for delta in deltas {
+        let Ok(map) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(delta)
+        else {
+            return deltas.to_vec();
+        };
+        for (key, value) in map {
+            merged.insert(key, value);
+        }
+    }
+    if merged.is_empty() {
+        Vec::new()
+    } else {
+        vec![serde_json::Value::Object(merged).to_string()]
+    }
+}
+
 /// A property-delta JSON with the `(key, value)` pairs already applied
 /// this pass removed: `None` when nothing remains (every pair was already
 /// applied, so applying again would double-apply it). A pair whose value
@@ -7514,47 +7540,59 @@ fn run_renderer(
                     scene.set_paused(!playing(&m.monitor_id));
                     scene.set_sound_owner(owners[index]);
                 }
-                for RenderEvent::SceneProperties {
-                    wallpaper_id,
-                    changed_json,
-                } in &events
-                {
-                    if scene.wallpaper_id.as_deref() == Some(wallpaper_id.as_str()) {
-                        // Skip delta (key, value) pairs this pass's full
-                        // apply already delivered (the keep-path apply in
-                        // `sync_content` or the replay in `finish_scene`):
-                        // re-applying them here would double-apply the same
-                        // change. A pair with a newer value is kept.
-                        let Some(changed_json) =
-                            delta_properties_excluding(changed_json, &m.pass_applied_properties)
-                        else {
-                            continue;
-                        };
-                        let applied_pairs = property_pairs(&changed_json);
-                        scene.apply_properties(&gpu.device, &gpu.queue, &changed_json);
-                        // Record the pairs just applied so a later delta in
-                        // this same batch repeating one is not re-applied.
-                        m.pass_applied_properties.extend(applied_pairs);
-                        // Keep the descriptor in sync with the live-applied
-                        // delta (merged, like `merge_scene_properties` on
-                        // the host): the next generation-bump reapply in
-                        // `sync_content` compares `desc.user_properties_json`
-                        // against the host's merged descriptor, and a stale
-                        // copy would re-apply the full merged properties
-                        // (duplicate application + GPU reload).
-                        if let Ok(changed) = serde_json::from_str::<
-                            serde_json::Map<String, serde_json::Value>,
-                        >(&changed_json)
-                        {
-                            let mut props: serde_json::Map<String, serde_json::Value> =
-                                serde_json::from_str(&scene.desc.user_properties_json)
-                                    .unwrap_or_default();
-                            for (k, v) in changed {
-                                props.insert(k, v);
-                            }
-                            scene.desc.user_properties_json =
-                                serde_json::Value::Object(props).to_string();
+                // This scene's drained deltas, collapsed last-wins per
+                // key before any pair filtering: an intermediate batch
+                // value must neither apply nor record its pair (it would
+                // flap the scene backwards and leave a stale pair in the
+                // recorded set for a later delta in this batch to match).
+                let batch: Vec<String> = events
+                    .iter()
+                    .filter_map(|event| match event {
+                        RenderEvent::SceneProperties {
+                            wallpaper_id,
+                            changed_json,
+                        } if scene.wallpaper_id.as_deref() == Some(wallpaper_id.as_str()) => {
+                            Some(changed_json.clone())
                         }
+                        _ => None,
+                    })
+                    .collect();
+                for changed_json in collapse_property_deltas(&batch) {
+                    // Skip delta (key, value) pairs this pass's full
+                    // apply already delivered (the keep-path apply in
+                    // `sync_content` or the replay in `finish_scene`):
+                    // re-applying them here would double-apply the same
+                    // change. A pair with a newer value is kept.
+                    let Some(changed_json) =
+                        delta_properties_excluding(&changed_json, &m.pass_applied_properties)
+                    else {
+                        continue;
+                    };
+                    let applied_pairs = property_pairs(&changed_json);
+                    scene.apply_properties(&gpu.device, &gpu.queue, &changed_json);
+                    // Record only the final applied pairs: the batch
+                    // was collapsed above, so these are the last value
+                    // per key this pass actually delivered.
+                    m.pass_applied_properties.extend(applied_pairs);
+                    // Keep the descriptor in sync with the live-applied
+                    // delta (merged, like `merge_scene_properties` on
+                    // the host): the next generation-bump reapply in
+                    // `sync_content` compares `desc.user_properties_json`
+                    // against the host's merged descriptor, and a stale
+                    // copy would re-apply the full merged properties
+                    // (duplicate application + GPU reload).
+                    if let Ok(changed) = serde_json::from_str::<
+                        serde_json::Map<String, serde_json::Value>,
+                    >(&changed_json)
+                    {
+                        let mut props: serde_json::Map<String, serde_json::Value> =
+                            serde_json::from_str(&scene.desc.user_properties_json)
+                                .unwrap_or_default();
+                        for (k, v) in changed {
+                            props.insert(k, v);
+                        }
+                        scene.desc.user_properties_json =
+                            serde_json::Value::Object(props).to_string();
                     }
                 }
                 if !shows_system_wallpaper(rt) {
@@ -8429,6 +8467,45 @@ mod tests {
         );
         assert!(property_keys("{corrupt").is_empty());
         assert!(property_keys("123").is_empty());
+    }
+
+    #[test]
+    fn collapse_property_deltas_keeps_only_the_last_value_per_key() {
+        let parse = |delta: &str| -> serde_json::Value { serde_json::from_str(delta).unwrap() };
+        // A repeated key across the batch flaps back to its first value
+        // without the collapse; only the last value per key survives, and
+        // disjoint keys merge.
+        let collapsed = collapse_property_deltas(&[
+            r#"{"a":1,"b":1}"#.to_string(),
+            r#"{"a":2}"#.to_string(),
+            r#"{"b":3,"c":4}"#.to_string(),
+        ]);
+        assert_eq!(collapsed.len(), 1, "the whole batch is one delta");
+        assert_eq!(
+            parse(&collapsed[0]),
+            serde_json::json!({"a": 2, "b": 3, "c": 4}),
+            "last value per key wins"
+        );
+        // Pair filtering sees only the final pairs: a full apply that
+        // already delivered the final `a` filters it out of the collapsed
+        // batch (the intermediate `a:1` pair is never recorded/applied).
+        let applied = property_pairs(r#"{"a":2}"#);
+        let filtered = delta_properties_excluding(&collapsed[0], &applied).expect("b/c remain");
+        assert_eq!(parse(&filtered), serde_json::json!({"b": 3, "c": 4}));
+        // The full-apply record sites (`property_pairs` on a merged
+        // descriptor) likewise hold only the final pair per key even if
+        // the JSON text repeated a key.
+        assert_eq!(
+            property_pairs(r#"{"a":1,"a":2}"#),
+            HashSet::from([("a".to_string(), "2".to_string())])
+        );
+        // Empty batch (and all-empty deltas) collapse to nothing.
+        assert!(collapse_property_deltas(&[]).is_empty());
+        assert!(collapse_property_deltas(&["{}".to_string()]).is_empty());
+        // An unparseable delta leaves the batch on the legacy per-delta
+        // path, order intact.
+        let legacy = vec![r#"{"a":1}"#.to_string(), "{corrupt".to_string()];
+        assert_eq!(collapse_property_deltas(&legacy), legacy);
     }
 
     #[test]

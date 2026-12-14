@@ -1034,7 +1034,15 @@ pub fn workshop_event_paths(event: &Event) -> Vec<PathBuf> {
     }
     let mut out = Vec::new();
     for p in &event.paths {
-        if p.file_name().and_then(|n| n.to_str()) == Some("project.json") {
+        // Case-insensitive: on case-insensitive filesystems (Windows,
+        // default macOS) a `PROJECT.JSON`/`Project.Json` event is the
+        // same file, and the exact-case check missed the resync (the
+        // fall-through below then classified it as a plain file).
+        // Lossy compare so a non-UTF-8 name spelling it in ASCII bytes
+        // still matches.
+        if p.file_name()
+            .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("project.json"))
+        {
             out.push(p.clone());
         } else {
             // Classify by what the path IS, not by its name: an item
@@ -1653,6 +1661,18 @@ mod tests {
         let modify = Event::new(EventKind::Modify(ModifyKind::Any))
             .add_path(PathBuf::from("/w/1/project.json"));
         assert_eq!(workshop_event_paths(&modify).len(), 1);
+
+        // Case-insensitive filesystems spell the same file
+        // `PROJECT.JSON`/`Project.Json`: those events keep too.
+        for name in ["PROJECT.JSON", "Project.Json", "project.JSON"] {
+            let ev = Event::new(EventKind::Modify(ModifyKind::Any))
+                .add_path(PathBuf::from(format!("/w/1/{name}")));
+            assert_eq!(
+                workshop_event_paths(&ev),
+                vec![PathBuf::from(format!("/w/1/{name}"))],
+                "{name} must be kept"
+            );
+        }
 
         let access = Event::new(EventKind::Access(AccessKind::Any))
             .add_path(PathBuf::from("/w/1/project.json"));

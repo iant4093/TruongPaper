@@ -66,8 +66,22 @@ static BRIDGE: Mutex<Option<AudioBridge>> = parking_lot::const_mutex(None);
 static SPAWN_RETRY_AT: Mutex<Option<Instant>> = parking_lot::const_mutex(None);
 const SPAWN_RETRY_DELAY: Duration = Duration::from_secs(1);
 
+fn spawn_retry_deadline(now: Instant) -> Instant {
+    now + SPAWN_RETRY_DELAY
+}
+
 fn schedule_spawn_retry() {
-    *SPAWN_RETRY_AT.lock() = Some(Instant::now() + SPAWN_RETRY_DELAY);
+    *SPAWN_RETRY_AT.lock() = Some(spawn_retry_deadline(Instant::now()));
+}
+
+/// Pure core of [`take_spawn_retry_due`] over an explicit slot/clock.
+fn take_spawn_retry_due_from(slot: &mut Option<Instant>, now: Instant) -> bool {
+    if slot.is_some_and(|at| at <= now) {
+        *slot = None;
+        true
+    } else {
+        false
+    }
 }
 
 /// Seq-gated clear: only the demand claim that is still the latest (and
@@ -75,34 +89,40 @@ fn schedule_spawn_retry() {
 /// superseded starter wiped a *newer* claim's scheduled retry (scheduled
 /// after this starter captured its seq but before it cleared), stranding
 /// that demand workerless until the next host change.
+/// Pure core of [`clear_spawn_retry_if_current`] over an explicit
+/// slot/demand snapshot.
+fn clear_spawn_retry_if_current_from(slot: &mut Option<Instant>, demand: &DemandState, seq: u64) {
+    if demand.seq == seq && demand.wanted {
+        *slot = None;
+    }
+}
+
 fn clear_spawn_retry_if_current(seq: u64) {
     let mut retry = SPAWN_RETRY_AT.lock();
     let demand = DEMAND.lock();
-    if demand.seq == seq && demand.wanted {
-        *retry = None;
-    }
+    clear_spawn_retry_if_current_from(&mut retry, &demand, seq);
 }
 
 /// Clears the spawn retry only if it is still the timestamp the caller
 /// captured: a withdrawal (`set_demand(None)`) must not wipe a *newer*
 /// claim's retry that a concurrent failed spawn scheduled after the
 /// withdrawal captured its timestamp (that demand would then never retry).
+/// Pure core of [`clear_spawn_retry_if`] over an explicit slot.
+fn clear_spawn_retry_if_from(slot: &mut Option<Instant>, captured: Option<Instant>) {
+    if *slot == captured {
+        *slot = None;
+    }
+}
+
 fn clear_spawn_retry_if(captured: Option<Instant>) {
     let mut retry = SPAWN_RETRY_AT.lock();
-    if *retry == captured {
-        *retry = None;
-    }
+    clear_spawn_retry_if_from(&mut retry, captured);
 }
 
 /// `true` once when a scheduled spawn retry has come due (consuming it).
 fn take_spawn_retry_due() -> bool {
     let mut retry = SPAWN_RETRY_AT.lock();
-    if retry.is_some_and(|at| at <= Instant::now()) {
-        *retry = None;
-        true
-    } else {
-        false
-    }
+    take_spawn_retry_due_from(&mut retry, Instant::now())
 }
 
 /// Latest demand claim: sequence plus whether any demand is wanted at all. Bumped on every
@@ -444,6 +464,72 @@ mod tests {
         assert_eq!(f32::from_bits(TICK_HZ.load(Ordering::Relaxed)), 30.0);
         set_tick_hz(60.0);
         assert_eq!(f32::from_bits(TICK_HZ.load(Ordering::Relaxed)), 60.0);
+    }
+
+    #[test]
+    fn spawn_retry_helpers_respect_deadline_and_seq_gates() {
+        // Deadline is paced by SPAWN_RETRY_DELAY from `now`.
+        let now = Instant::now();
+        assert_eq!(spawn_retry_deadline(now), now + SPAWN_RETRY_DELAY);
+        assert_eq!(SPAWN_RETRY_DELAY, Duration::from_secs(1));
+
+        // Due only at/after the deadline, and consuming: a second take
+        // at the same instant is not due again.
+        let mut slot = Some(now + Duration::from_millis(50));
+        assert!(!take_spawn_retry_due_from(&mut slot, now));
+        assert!(slot.is_some(), "not-yet-due retry stays scheduled");
+        assert!(!take_spawn_retry_due_from(
+            &mut slot,
+            now + Duration::from_millis(49)
+        ));
+        assert!(take_spawn_retry_due_from(
+            &mut slot,
+            now + Duration::from_millis(50)
+        ));
+        assert!(slot.is_none(), "due take consumes the retry");
+        assert!(!take_spawn_retry_due_from(
+            &mut slot,
+            now + Duration::from_secs(60)
+        ));
+        // An empty slot is never due.
+        assert!(!take_spawn_retry_due_from(&mut None, now));
+
+        // `clear_if`: only the exact captured timestamp clears — a
+        // newer claim's retry scheduled after the capture survives.
+        let captured = Some(now);
+        let newer = Some(now + Duration::from_secs(5));
+        let mut slot = newer;
+        clear_spawn_retry_if_from(&mut slot, captured);
+        assert_eq!(slot, newer);
+        clear_spawn_retry_if_from(&mut slot, newer);
+        assert_eq!(slot, None);
+        // Capturing an empty slot clears an empty slot (no-op) and
+        // never a scheduled one.
+        let mut slot = newer;
+        clear_spawn_retry_if_from(&mut slot, None);
+        assert_eq!(slot, newer);
+
+        // `clear_if_current`: only the latest, still-wanted claim
+        // clears; a superseded seq or withdrawn demand preserves the
+        // retry its successor scheduled.
+        let demand = DemandState {
+            seq: 7,
+            wanted: true,
+            gain: 0,
+        };
+        let mut slot = newer;
+        clear_spawn_retry_if_current_from(&mut slot, &demand, 6);
+        assert_eq!(slot, newer, "superseded starter must not clear");
+        clear_spawn_retry_if_current_from(&mut slot, &demand, 7);
+        assert_eq!(slot, None);
+        let withdrawn = DemandState {
+            seq: 8,
+            wanted: false,
+            gain: 0,
+        };
+        let mut slot = newer;
+        clear_spawn_retry_if_current_from(&mut slot, &withdrawn, 8);
+        assert_eq!(slot, newer, "withdrawn demand must not clear");
     }
 
     #[test]

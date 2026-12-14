@@ -2209,13 +2209,30 @@ impl ParticleSystemInstance {
                 clamp_f64_to_f32(origin64[1] + ry as f64 * dirs.y as f64),
                 clamp_f64_to_f32(origin64[2] + rz as f64 * dirs.z as f64),
             )
-        } else {
-            let r_min = crate::scene_assets::scalar_unwrapped(&emitter.distancemin)
+        } else if emitter.name.trim().eq_ignore_ascii_case("sphererandom") {
+            // Distance bounds may be scalars, single-token strings, or
+            // vec3 spellings (string `"10 20 30"` / array `[10, 20, 30]`):
+            // scalars read through `as_f64` (full f64 precision), the
+            // string/array forms through the memoised vec3 parsers —
+            // single-component forms splat to the scalar bound, genuine
+            // vec3 bounds apply per axis below. `as_f64` alone dropped
+            // every string/array spelling to the 0/100 defaults.
+            let min_val = crate::scene_assets::scalar_unwrapped(&emitter.distancemin);
+            let max_val = crate::scene_assets::scalar_unwrapped(&emitter.distancemax);
+            let vec3_shaped = |v: &Value| -> bool {
+                match v {
+                    Value::String(s) => s.split_whitespace().count() > 1,
+                    Value::Array(items) => items.len() > 1,
+                    _ => false,
+                }
+            };
+            let use_vec3 = vec3_shaped(min_val) || vec3_shaped(max_val);
+            let r_min = min_val
                 .as_f64()
-                .unwrap_or(0.0);
-            let r_max = crate::scene_assets::scalar_unwrapped(&emitter.distancemax)
+                .unwrap_or_else(|| emitter.distancemin_vec3().x as f64);
+            let r_max = max_val
                 .as_f64()
-                .unwrap_or(100.0);
+                .unwrap_or_else(|| emitter.distancemax_vec3().x as f64);
             // Distribution dimension from the particle-file flags:
             // bit 2 is `perspective` — set = 3D volume distribution
             // (radius^(1/3), whole sphere), clear (ortho) = planar
@@ -2225,18 +2242,45 @@ impl ParticleSystemInstance {
             // (a plain uniform radius over-densifies the centre).
             let dim: f64 = if self.spec.flags & 4 != 0 { 3.0 } else { 2.0 };
             let planar = dim == 2.0;
-            let radius = if r_min >= 0.0 && r_max >= r_min && r_min.is_finite() && r_max.is_finite()
-            {
+            let radius3: [f64; 3] = if use_vec3 {
+                // Per-axis bounds from the memoised vec3 parsers, drawn
+                // with the same volume-uniform `u` per component.
+                let mn = emitter.distancemin_vec3();
+                let mx = emitter.distancemax_vec3();
+                let mins = [mn.x as f64, mn.y as f64, mn.z as f64];
+                let maxs = [mx.x as f64, mx.y as f64, mx.z as f64];
                 let u = self.rand01() as f64;
-                let lo_pow = r_min.powf(dim);
-                let hi_pow = r_max.powf(dim);
-                if hi_pow.is_finite() && lo_pow.is_finite() {
-                    clamp_f64_to_f32((lo_pow + (hi_pow - lo_pow) * u).max(0.0).powf(1.0 / dim))
-                } else {
-                    self.rand_range_f64(r_min, r_max)
-                }
+                std::array::from_fn(|axis| {
+                    let (lo, hi) = (mins[axis], maxs[axis]);
+                    if lo >= 0.0 && hi >= lo && lo.is_finite() && hi.is_finite() {
+                        let lo_pow = lo.powf(dim);
+                        let hi_pow = hi.powf(dim);
+                        if hi_pow.is_finite() && lo_pow.is_finite() {
+                            (lo_pow + (hi_pow - lo_pow) * u).max(0.0).powf(1.0 / dim)
+                        } else {
+                            self.rand_range_f64(lo, hi) as f64
+                        }
+                    } else {
+                        self.rand_range_f64(lo, hi) as f64
+                    }
+                })
             } else {
-                self.rand_range_f64(r_min, r_max)
+                let radius =
+                    if r_min >= 0.0 && r_max >= r_min && r_min.is_finite() && r_max.is_finite() {
+                        let u = self.rand01() as f64;
+                        let lo_pow = r_min.powf(dim);
+                        let hi_pow = r_max.powf(dim);
+                        if hi_pow.is_finite() && lo_pow.is_finite() {
+                            clamp_f64_to_f32(
+                                (lo_pow + (hi_pow - lo_pow) * u).max(0.0).powf(1.0 / dim),
+                            )
+                        } else {
+                            self.rand_range_f64(r_min, r_max)
+                        }
+                    } else {
+                        self.rand_range_f64(r_min, r_max)
+                    };
+                [radius as f64; 3]
             };
             let theta = self.rand_range(0.0, std::f32::consts::TAU);
             // WE sphere `cone` (0..1, applied to spawn positions, not
@@ -2250,10 +2294,19 @@ impl ParticleSystemInstance {
                 0.0
             };
             let unit = if planar {
-                // Ortho/planar distribution: direction in the XY
-                // plane only (the cone cap below is a 3D shape; the
-                // `sign` forcing after still applies per axis).
-                [theta.cos() as f64, theta.sin() as f64, 0.0]
+                // Ortho/planar distribution: direction in the XY plane
+                // only. The sphere `cone` applies here too, as a planar
+                // wedge around +X with half-angle `(1 - cone) * π`
+                // (`cone = 1` is the +X point): remap the uniform theta
+                // draw into the wedge instead of drawing again. The
+                // `sign` forcing after still applies per axis.
+                let ang = if cone <= 0.0 {
+                    theta as f64
+                } else {
+                    let half = (1.0 - cone) * std::f64::consts::PI;
+                    (theta as f64 / std::f64::consts::TAU) * (2.0 * half) - half
+                };
+                [ang.cos(), ang.sin(), 0.0]
             } else if cone <= 0.0 {
                 let phi = self.rand_range(-1.0, 1.0).acos();
                 [
@@ -2272,9 +2325,9 @@ impl ParticleSystemInstance {
                 ]
             };
             let mut off64 = [
-                unit[0] * dirs.x as f64 * radius as f64,
-                unit[1] * dirs.y as f64 * radius as f64,
-                unit[2] * dirs.z as f64 * radius as f64,
+                unit[0] * dirs.x as f64 * radius3[0],
+                unit[1] * dirs.y as f64 * radius3[1],
+                unit[2] * dirs.z as f64 * radius3[2],
             ];
             // WE sphere `sign` (ivec3): force each spawn-offset axis to
             // its signed side (component > 0 positive, < 0 negative,
@@ -2291,6 +2344,16 @@ impl ParticleSystemInstance {
                 clamp_f64_to_f32(origin64[0] + off64[0]),
                 clamp_f64_to_f32(origin64[1] + off64[1]),
                 clamp_f64_to_f32(origin64[2] + off64[2]),
+            )
+        } else {
+            // Unknown emitter name: no distribution — spawn at the
+            // emitter origin instead of falling through to the sphere
+            // draw above (every unrecognized spelling used to scatter
+            // particles through the sphere volume).
+            Vec3::new(
+                clamp_f64_to_f32(origin64[0]),
+                clamp_f64_to_f32(origin64[1]),
+                clamp_f64_to_f32(origin64[2]),
             )
         };
 
@@ -2744,7 +2807,10 @@ impl ParticleSystemInstance {
                             .min(hue_steps.saturating_sub(1));
                         hue_min + step * idx.max(0) as f64
                     } else {
-                        self.rand_range_f64(*hue_min, *hue_max) as f64
+                        // `huesteps <= 1` is still discrete: the single
+                        // step lands on `huemin` (a continuous draw over
+                        // the range invented hues the step count forbids).
+                        *hue_min
                     };
                     let sat = self.rand_range_f64(*saturation_min, *saturation_max) as f64;
                     let val = self.rand_range_f64(*value_min, *value_max) as f64;
@@ -4238,11 +4304,35 @@ impl CompiledInitializer {
                 let (min, max) = range("min", "max", 0.05, 1.0);
                 Self::Alpha { min, max, exponent }
             }
-            "colorrandom" => Self::Color {
-                min: parse_vec3_json(init.get("min"), Vec3::ZERO) / 255.0,
-                max: parse_vec3_json(init.get("max"), Vec3::splat(255.0)) / 255.0,
-                exponent,
-            },
+            "colorrandom" => {
+                // 0-255 spellings divide by 255; dotted-float spellings
+                // (`"1.0 0.5 0.0"`, `[1.0, 0.5, 0]`) are already
+                // normalized 0-1 and must not be scaled down to black.
+                // Detection is per-initializer: a dotted component in
+                // either bound marks both bounds normalized.
+                let dotted = |v: Option<&Value>| -> bool {
+                    fn value_dotted(v: &Value) -> bool {
+                        match crate::scene_assets::scalar_unwrapped(v) {
+                            Value::String(s) => s.split_whitespace().any(|t| t.contains('.')),
+                            Value::Number(n) => n.fract() != 0.0,
+                            Value::BigNumber(_, lexeme) => lexeme.contains('.'),
+                            Value::Array(items) => items.iter().any(value_dotted),
+                            _ => false,
+                        }
+                    }
+                    v.is_some_and(value_dotted)
+                };
+                let normalized = dotted(init.get("min")) || dotted(init.get("max"));
+                let scale = if normalized { 1.0 } else { 255.0 };
+                Self::Color {
+                    min: parse_vec3_json(init.get("min"), Vec3::ZERO) / scale,
+                    max: parse_vec3_json(
+                        init.get("max"),
+                        Vec3::splat(if normalized { 1.0 } else { 255.0 }),
+                    ) / scale,
+                    exponent,
+                }
+            }
             "velocityrandom" => Self::Velocity {
                 min: parse_vec3_json(init.get("min"), Vec3::splat(-32.0)),
                 max: parse_vec3_json(init.get("max"), Vec3::splat(32.0)),

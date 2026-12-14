@@ -1398,4 +1398,106 @@ describe('round-52 #95/#96 updates legs', () => {
     expect(invokeMock.mock.calls.filter(([c]) => c === 'restart_app_after_update')).toHaveLength(1);
     expect(invokeMock.mock.calls.filter(([c]) => c === 'runtime_shutdown_for_update')).toHaveLength(1);
   });
+
+  it('round-53 #95: methods REMOVED during download AND during shutdown — post-download removal aborts PRE-shutdown (pending dropped + notified null, closed exactly once, no restart); shutdown-window removal does NOT abort because the gate checks only the captured installFn (captured install still runs + restart follows)', async () => {
+    // Phase A — install method deleted DURING the download (progress callback).
+    {
+      const m = await freshModule();
+      const update = fakeUpdate();
+      checkMock.mockResolvedValueOnce(update);
+      await m.checkForUpdate();
+      const heard: unknown[] = [];
+      m.onUpdateChange((u) => heard.push(u?.version ?? null));
+      update.download.mockImplementationOnce(async (cb: (e: unknown) => void) => {
+        delete (update as unknown as Record<string, unknown>).install;
+        cb({ event: 'Started', data: { contentLength: 10 } });
+      });
+      await expect(m.installUpdate(() => {})).rejects.toThrow('No update available');
+      expect(update.install).toBeUndefined();
+      expect(invokeMock.mock.calls.some(([c]) => c === 'runtime_shutdown_for_update')).toBe(false); // aborted PRE-shutdown
+      expect(invokeMock.mock.calls.some(([c]) => c === 'restart_app_after_update')).toBe(false);
+      expect(update.close).toHaveBeenCalledTimes(1);
+      expect(m.availableUpdate()).toBeNull();
+      expect(heard.at(-1)).toBeNull();
+    }
+    // Phase B — install method deleted while runtime_shutdown_for_update is in flight.
+    // Round-53 capture-once semantics (prod): the post-shutdown gate checks
+    // ONLY the captured installFn reference (typeof on the local, no fresh
+    // getter reads), so a property deleted/replaced during the shutdown
+    // await does NOT abort — the captured install still runs (with the
+    // update as receiver) and the restart follows. A fresh both-method
+    // re-read would spuriously fail on this install's already-used download.
+    {
+      const m = await freshModule();
+      const update = fakeUpdate();
+      checkMock.mockResolvedValueOnce(update);
+      await m.checkForUpdate();
+      let releaseShutdown!: () => void;
+      const shutdownGate = new Promise<void>((resolve) => { releaseShutdown = resolve; });
+      invokeMock.mockImplementation(async (cmd: string) => {
+        if (cmd === 'runtime_shutdown_for_update') await shutdownGate;
+      });
+      const attempt = m.installUpdate(() => {});
+      await vi.waitFor(() => expect(invokeMock.mock.calls.some(([c]) => c === 'runtime_shutdown_for_update')).toBe(true));
+      const capturedInstall = update.install;
+      delete (update as unknown as Record<string, unknown>).install; // removed DURING shutdown
+      expect(update.install).toBeUndefined();
+      releaseShutdown();
+      await expect(attempt).resolves.toBeUndefined();
+      expect(capturedInstall).toHaveBeenCalledTimes(1); // the CAPTURED reference ran despite the deletion
+      expect(invokeMock.mock.calls.some(([c]) => c === 'restart_app_after_update')).toBe(true);
+    }
+  });
+
+  it('round-53 #95: capture-once varying-getter/receiver legs — the download/install references captured at each gate are the ones invoked (later getter spellings never consulted), each with the UPDATE as receiver', async () => {
+    const m = await freshModule();
+    let installStarted = false;
+    let downloadPhaseDone = false;
+    let downloadReceiver: unknown;
+    let installReceiver: unknown;
+    const downloadA = vi.fn(function (this: unknown) { downloadReceiver = this; downloadPhaseDone = true; return Promise.resolve(); });
+    const downloadB = vi.fn(async () => {});
+    const installA = vi.fn(function (this: unknown) { installReceiver = this; return Promise.resolve(); });
+    const installB = vi.fn(async () => {});
+    let downloadReads = 0;
+    let installReads = 0;
+    const update: Record<string, unknown> = {
+      version: '1.1.0',
+      currentVersion: '1.0.0',
+      date: '2025-01-02T00:00:00Z',
+      body: 'Capture once95',
+      close: vi.fn(async () => {}),
+    };
+    Object.defineProperty(update, 'download', {
+      configurable: true,
+      get() {
+        if (!installStarted) return downloadA;
+        downloadReads += 1;
+        return downloadReads === 1 ? downloadA : downloadB;
+      },
+    });
+    Object.defineProperty(update, 'install', {
+      configurable: true,
+      get() {
+        if (!downloadPhaseDone) return installA;
+        installReads += 1;
+        return installReads === 1 ? installA : installB;
+      },
+    });
+    checkMock.mockResolvedValueOnce(update);
+    await m.checkForUpdate();
+    installStarted = true;
+    await m.installUpdate(() => {});
+    // Gate read captured downloadA; every later read (post-download capture,
+    // post-shutdown gate) saw downloadB — but B was never invoked.
+    expect(downloadA).toHaveBeenCalledTimes(1);
+    expect(downloadB).not.toHaveBeenCalled();
+    expect(downloadReceiver).toBe(update);
+    // Post-download capture read installA (first read after the download);
+    // the post-shutdown gate then read installB — A is the one invoked.
+    expect(installA).toHaveBeenCalledTimes(1);
+    expect(installB).not.toHaveBeenCalled();
+    expect(installReceiver).toBe(update);
+    expect(invokeMock.mock.calls.some(([c]) => c === 'restart_app_after_update')).toBe(true);
+  });
 });

@@ -1892,20 +1892,75 @@ fn recover_install_leftovers<F: Fn(&str) -> bool>(
                 // and this restore must not be undone by it — discard the
                 // backup instead of resurrecting the deleted folder.
                 let _ = remove_occupant(path);
-            } else if std::fs::symlink_metadata(path)
-                .is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink())
-            {
-                let _ = std::fs::create_dir_all(workshop_root);
-                // Replace a dangling link that landed at the target
-                // after the presence check, so the rename installs
-                // the folder itself.
-                remove_dangling_link(&target);
-                let _ = std::fs::rename(path, &target);
             } else {
-                // A non-directory backup occupant (regular file, link)
-                // can never be a restorable item folder: clear it
-                // instead of renaming it onto the workshop target.
-                let _ = remove_occupant(path);
+                // Absent target, not user-deleted. A VALID backup
+                // restores as before. An INVALID backup-slot occupant
+                // (non-directory, or a directory that is not a readable
+                // item) must not be discarded — nor renamed onto the
+                // target — before consulting the preserved-stale
+                // siblings: one of them may be the sole valid copy
+                // left, and the caller's post-recovery sibling cleanup
+                // would delete it unread once the backup path is gone.
+                let backup_is_dir = std::fs::symlink_metadata(path)
+                    .is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink());
+                let backup_valid = backup_is_dir
+                    && truongpaper_steam::local_sync::read_item_dir(path, &name).is_some();
+                if backup_valid {
+                    let _ = std::fs::create_dir_all(workshop_root);
+                    // Replace a dangling link that landed at the target
+                    // after the presence check, so the rename installs
+                    // the folder itself.
+                    remove_dangling_link(&target);
+                    let _ = std::fs::rename(path, &target);
+                } else if let Some(sibling) = valid_stale_sibling(path, &name) {
+                    if user_deleted(&target, &sibling) {
+                        // The sibling is the deleted item too: discarding
+                        // the invalid occupant (and letting the caller's
+                        // cleanup take the sibling) is correct here.
+                        let _ = remove_occupant(path);
+                    } else {
+                        // Validated sibling in hand FIRST; only now is
+                        // the invalid backup occupant discarded, so no
+                        // ordering can strand the target with neither
+                        // copy. (A sibling rename failure below keeps
+                        // the sibling for the next pass, whose pre-scan
+                        // restores it to the now-free backup slot.)
+                        let _ = remove_occupant(path);
+                        if user_deleted(&target, &sibling) {
+                            tracing::warn!(
+                                "user deleted {} while its invalid backup {} was being \
+                                 discarded; keeping stale sibling {} instead of restoring it",
+                                target.display(),
+                                path.display(),
+                                sibling.display()
+                            );
+                            return;
+                        }
+                        let _ = std::fs::create_dir_all(workshop_root);
+                        remove_dangling_link(&target);
+                        if let Err(err) = std::fs::rename(&sibling, &target) {
+                            tracing::warn!(
+                                "could not restore stale backup sibling {} to {} ({err}); \
+                                 keeping the sibling for the next pass",
+                                sibling.display(),
+                                target.display()
+                            );
+                        }
+                    }
+                } else if backup_is_dir {
+                    // No valid sibling: preserve the previous behavior
+                    // for an unreadable-but-real backup directory —
+                    // rename it onto the target rather than deleting
+                    // the only remaining copy unread.
+                    let _ = std::fs::create_dir_all(workshop_root);
+                    remove_dangling_link(&target);
+                    let _ = std::fs::rename(path, &target);
+                } else {
+                    // A non-directory backup occupant (regular file, link)
+                    // can never be a restorable item folder: clear it
+                    // instead of renaming it onto the workshop target.
+                    let _ = remove_occupant(path);
+                }
             }
         };
         // A backup of a download still running is mid-swap, not a leftover: never touch it.
@@ -2178,6 +2233,18 @@ fn stale_backup_siblings(backup: &Path) -> Vec<PathBuf> {
         .collect();
     siblings.sort();
     siblings
+}
+
+/// The first preserved-stale sibling of `backup` that is a READABLE
+/// item folder for `name` (sorted order, matching
+/// [`stale_backup_siblings`]), or `None`. Recovery's absent-target
+/// path consults this BEFORE discarding an invalid backup-slot
+/// occupant: the sibling may be the sole valid copy left, and the
+/// post-recovery sibling cleanup would otherwise delete it unread.
+fn valid_stale_sibling(backup: &Path, name: &str) -> Option<PathBuf> {
+    stale_backup_siblings(backup)
+        .into_iter()
+        .find(|sibling| truongpaper_steam::local_sync::read_item_dir(sibling, name).is_some())
 }
 
 fn cleanup_stale_backup_siblings(backup: &Path) {

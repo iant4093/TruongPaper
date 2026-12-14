@@ -2136,6 +2136,50 @@ pub fn evict_old_cached_files_preserving_history_unlocked(
     max_cache_bytes: u64,
     currently_displayed_ids: &[String],
 ) -> CoreResult<Vec<String>> {
+    evict_old_cached_files_preserving_history_unlocked_inner(
+        db,
+        app_data_dir,
+        incoming_bytes,
+        max_cache_bytes,
+        currently_displayed_ids,
+        None,
+    )
+}
+
+/// [`evict_old_cached_files_preserving_history_unlocked`] variant that
+/// also reports every id this pass CLAIMED (`file_present` flipped to
+/// 0 under the lock), appended to `claimed` as each claim lands — so
+/// the claimed set survives even when the pass then fails part-way
+/// (`Err` loses the evicted list). Callers restoring survivors after
+/// a failed pass must scope their candidates to this claimed-only
+/// set, never to a pre-pass present-row snapshot (a concurrent pass's
+/// claims in the window would otherwise be restored by this one).
+pub fn evict_old_cached_files_preserving_history_unlocked_with_claimed(
+    db: &Arc<Mutex<Connection>>,
+    app_data_dir: &Path,
+    incoming_bytes: u64,
+    max_cache_bytes: u64,
+    currently_displayed_ids: &[String],
+    claimed: &Arc<Mutex<Vec<String>>>,
+) -> CoreResult<Vec<String>> {
+    evict_old_cached_files_preserving_history_unlocked_inner(
+        db,
+        app_data_dir,
+        incoming_bytes,
+        max_cache_bytes,
+        currently_displayed_ids,
+        Some(claimed),
+    )
+}
+
+fn evict_old_cached_files_preserving_history_unlocked_inner(
+    db: &Arc<Mutex<Connection>>,
+    app_data_dir: &Path,
+    incoming_bytes: u64,
+    max_cache_bytes: u64,
+    currently_displayed_ids: &[String],
+    claimed_sink: Option<&Arc<Mutex<Vec<String>>>>,
+) -> CoreResult<Vec<String>> {
     // Re-plan past failures within this same call: ids whose removal
     // failed (or that turned out unclaimable) are excluded from the next
     // plan, so selection continues to later candidates until the budget
@@ -2184,6 +2228,12 @@ pub fn evict_old_cached_files_preserving_history_unlocked(
                 }
             };
             if claimed {
+                // Report the claim the moment it lands (see
+                // `..._with_claimed`): a later part-failed pass must
+                // still know exactly which rows THIS pass claimed.
+                if let Some(sink) = claimed_sink {
+                    sink.lock().push(id.clone());
+                }
                 // Re-check the favorite flag AND the displayed set before
                 // deleting: the claim flipped `file_present` under the lock
                 // and checked displayed at claim time, but the removal runs

@@ -5095,6 +5095,10 @@ pub(crate) fn forward_adjustments(
         source: WallpaperSource,
         wallpaper_id: Option<String>,
         uniforms: truongpaper_renderer::CompositorUniforms,
+        // Pre-bulk generation of the secondary entry, rechecked at
+        // execution time (routing can move between the eligibility
+        // scan and the writes below).
+        generation: u64,
         // The secondary's own install-time transition length (its source's
         // playlist duration, or the global `None`): the routed `set_source`
         // stash snapshot would otherwise carry the *span source's*
@@ -5116,6 +5120,7 @@ pub(crate) fn forward_adjustments(
         shadow_writes.push(ShadowWrite {
             monitor_id: monitor_id.clone(),
             routed,
+            generation: before.generation,
             source: now.source.clone(),
             wallpaper_id: now.wallpaper_id.clone(),
             uniforms: adjustments.compositor_uniforms(*entry_transition),
@@ -5141,6 +5146,25 @@ pub(crate) fn forward_adjustments(
                     group.iter().any(|write| &write.monitor_id == monitor_id)
                 });
         if !complete {
+            continue;
+        }
+        // Execution-time routing recheck: the eligibility scan above
+        // (and the completeness check, which re-reads `route_apply`
+        // per shadowed entry) is not atomic with these writes — a
+        // secondary whose routing moved (span source changed, or it
+        // gained a pinned runtime) since its write was queued must
+        // abort the WHOLE group before any write lands, so the
+        // all-or-nothing restore below never materializes a stale
+        // stash onto a rerouted entry. Generation/wallpaper are
+        // rechecked against the pre-bulk snapshot for the same reason.
+        let still_routed = group.iter().all(|write| {
+            state.host.route_apply(&write.monitor_id, true) == snap.id
+                && state.host.monitor(&write.monitor_id).is_some_and(|now| {
+                    now.generation == write.generation
+                        && now.wallpaper_id.as_deref() == Some(wallpaper_id)
+                })
+        });
+        if !still_routed {
             continue;
         }
         // Two passes: every routed `set_source` first, then every
@@ -5202,6 +5226,16 @@ pub(crate) fn forward_adjustments(
         if now.generation != rt.generation || now.wallpaper_id != rt.wallpaper_id {
             continue;
         }
+        // Routing recheck: the direct restore below is only a
+        // direct write while `snap.id` still routes to itself. If the
+        // span source moved (or this entry gained a pinned runtime)
+        // since the snapshot, `set_source(&snap.id, …)` would route
+        // onto a DIFFERENT drawn entry and overwrite it with this
+        // snapshot — skip the restore instead (the bulk update's
+        // transition on the secondaries is the lesser evil).
+        if state.host.route_apply(&snap.id, true) != snap.id {
+            continue;
+        }
         let uniforms = if snap.in_showing {
             adjustments.compositor_uniforms(transition_for(state, &rt.source).0)
         } else {
@@ -5229,6 +5263,13 @@ pub(crate) fn forward_adjustments(
         };
         if now.wallpaper_id.as_deref() != Some(wallpaper_id) || now.generation != before.generation
         {
+            continue;
+        }
+        // Routing recheck: this entry was classified drawn at scan
+        // time, but a span publish since then can make it shadowed —
+        // a plain `set_source` would then route onto the span source
+        // and overwrite the drawn entry with this secondary's fields.
+        if state.host.route_apply(monitor_id, true) != *monitor_id {
             continue;
         }
         state.host.set_source(
@@ -5386,25 +5427,85 @@ pub(crate) async fn show_photo(
             };
             let (source, transition) = set_photo_host_source(state, monitor_id)?;
             crate::commands::photo::set_host_caption(app, state, &item);
-            let routed_now = state.host.route_apply(monitor_id, true);
-            let on_screen_now = state.host.monitor(&routed_now).is_some_and(|rt| {
-                rt.active
-                    == ActiveRuntime::Photo {
-                        path: Some(path.clone()),
+            // Routed install under the span source's apply lock: in
+            // span mode `set_photo` lands on the routed entry, but the
+            // caller only holds THIS monitor's lock — a concurrent
+            // apply to the span source could land between the
+            // on-screen recheck and the install and be clobbered by
+            // (or clobber) this resume. Take the routed entry's lock
+            // (bounded wait, mirroring `rotate_photo_for_locked_monitor`:
+            // an unbounded wait could deadlock against sorted-order
+            // multi-monitor acquisition), recheck routing and the
+            // on-screen state under it, and retry on the new routed
+            // entry if routing moved while waiting.
+            let mut routed_attempts = 0usize;
+            loop {
+                let routed_now = state.host.route_apply(monitor_id, true);
+                let on_screen_now = state.host.monitor(&routed_now).is_some_and(|rt| {
+                    rt.active
+                        == ActiveRuntime::Photo {
+                            path: Some(path.clone()),
+                        }
+                });
+                if on_screen_now {
+                    break;
+                }
+                let _routed_guard = if routed_now != monitor_id {
+                    routed_attempts += 1;
+                    if routed_attempts > 4 {
+                        return Err(format!(
+                            "photo routing for {monitor_id} kept changing; show skipped"
+                        ));
                     }
-            });
-            if !on_screen_now {
+                    match tokio::time::timeout(
+                        std::time::Duration::from_secs(30),
+                        lock_monitor_apply(&routed_now),
+                    )
+                    .await
+                    {
+                        Ok(guard) => {
+                            if state.host.route_apply(monitor_id, true) != routed_now {
+                                // Routing moved while waiting: drop this
+                                // guard and lock the new routed entry.
+                                continue;
+                            }
+                            Some(guard)
+                        }
+                        Err(_) => {
+                            return Err(format!(
+                                "display {routed_now} stayed busy; photo show for {monitor_id} skipped"
+                            ));
+                        }
+                    }
+                } else {
+                    None
+                };
+                // Under the routed lock (or the caller's own lock when
+                // routing lands here): recheck the drawn entry before
+                // installing.
+                let on_screen_locked = state.host.monitor(&routed_now).is_some_and(|rt| {
+                    rt.active
+                        == ActiveRuntime::Photo {
+                            path: Some(path.clone()),
+                        }
+                });
+                if on_screen_locked {
+                    break;
+                }
                 crate::commands::updater::ensure_not_updater_shutdown()?;
                 crate::accent::photo_shown(app, monitor_id, &path, decoded.as_deref());
                 let decoded_keep = decoded.clone();
                 let path_keep = path.clone();
-                state.host.set_photo(monitor_id, path, decoded);
+                state
+                    .host
+                    .set_photo(monitor_id, path.clone(), decoded.clone());
                 crate::accent::photo_installed(
                     app,
                     monitor_id,
                     &path_keep,
                     decoded_keep.as_deref(),
                 );
+                break;
             }
             let _ = app.emit(
                 EVENT_WALLPAPER_CHANGED,

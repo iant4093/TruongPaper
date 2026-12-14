@@ -227,10 +227,45 @@ fn stable_tail_segments(path: &str) -> Option<String> {
 /// a deterministic discriminator instead — a hash of the raw instance
 /// tail segment string — so any raw-tail distinction the parser dropped
 /// (segments after the `UID`, unusual orderings) still separates panels,
-/// and the suffix is never the bare per-adapter `UID` alone.
+/// and the suffix is never the bare per-adapter `UID` alone. The
+/// production query uses [`uid_with_adapter_suffix_seeded`] instead,
+/// whose no-adapter branch additionally seeds the adapter LUID and the
+/// per-adapter target id (the same degraded fallback
+/// [`luid_seeded_primary`] applies to no-`UID` panels): with no stable
+/// adapter segment in the path, identical `UID`-first tails are
+/// byte-identical across adapters, so the raw-tail hash alone cannot
+/// tell two such panels apart — and seeding only while both are
+/// connected would rename the survivor on unplug. This path-only form
+/// remains for path-only callers/tests.
 /// `None` when the path carries no `UID` segment.
-#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[allow(dead_code)]
 fn uid_with_adapter_suffix(path: &str) -> Option<String> {
+    uid_adapter_suffix_inner(path, None)
+}
+
+/// [`uid_with_adapter_suffix`] with the QueryDisplayConfig adapter LUID
+/// and target id available: when a stable adapter segment parses, the
+/// suffix is exactly the unseeded path-only form (the session-scoped
+/// LUID must not rename the panel across reboots/driver restarts, and
+/// the stable adapter segment already separates adapters). When no
+/// adapter segment parses, the suffix is seeded with the LUID plus the
+/// per-adapter target id — via [`conn_fallback_hash_seed`], exactly as
+/// [`luid_seeded_primary`] seeds a no-`UID` primary that lacks a stable
+/// adapter segment — so identical `UID`-first panels on different
+/// adapters (or under different per-adapter target ids on one adapter)
+/// differ in their primary id even when only one is connected.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn uid_with_adapter_suffix_seeded(
+    path: &str,
+    target_id: u32,
+    adapter_low: u32,
+    adapter_high: i32,
+) -> Option<String> {
+    uid_adapter_suffix_inner(path, Some((target_id, adapter_low, adapter_high)))
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn uid_adapter_suffix_inner(path: &str, seed: Option<(u32, u32, i32)>) -> Option<String> {
     let uid = stable_device_path_suffix(path)?;
     // Raw instance tail for the target-ish discriminator below (shared by
     // both branches): hashing it covers every segment the adapter/`UID`
@@ -243,7 +278,17 @@ fn uid_with_adapter_suffix(path: &str) -> Option<String> {
         Some(adapter) if !adapter.is_empty() => {
             Some(format!("{adapter}:{uid}:{}", tail_hash(&raw_tail)))
         }
-        _ => Some(format!("{uid}:{}", tail_hash(&raw_tail))),
+        _ => Some(match seed {
+            // No stable adapter segment: per-adapter `UID`/target ids
+            // collide across adapters and the raw tail is identical, so
+            // seed the LUID + target id (see the seeded wrapper above).
+            Some((target_id, adapter_low, adapter_high)) => conn_fallback_hash_seed(
+                adapter_low,
+                adapter_high,
+                &format!("{target_id}:{uid}:{}", tail_hash(&raw_tail)),
+            ),
+            None => format!("{uid}:{}", tail_hash(&raw_tail)),
+        }),
     }
 }
 
@@ -766,7 +811,21 @@ mod windows_impl {
             // across adapters and rename the survivor on unplug. Any
             // remaining collision is suffixed for *all* of them below (with
             // the full connector discriminator), not just later ones.
-            let tail = super::uid_with_adapter_suffix(&device_path);
+            // Seeded `UID` suffix: when no stable adapter segment parses
+            // (`UID`-first tail), the path alone is identical across
+            // adapters, so the branch seeds the target adapter's LUID
+            // plus the per-adapter target id — mirroring the
+            // `luid_seeded_primary` seeding of the no-`UID` primaries
+            // below (round-53). Panels whose adapter segment did parse
+            // keep the unseeded path-only suffix, so the session-scoped
+            // LUID never renames them across reboots.
+            let target_adapter = path.targetInfo.adapterId;
+            let tail = super::uid_with_adapter_suffix_seeded(
+                &device_path,
+                path.targetInfo.id,
+                target_adapter.LowPart,
+                target_adapter.HighPart,
+            );
             let stable_id = match (parsed_base.as_deref(), tail.as_deref()) {
                 (Some(base), Some(t)) => super::panel_stable_id(base, Some(t)),
                 // No-`UID` and unparsable-path primaries include the adapter
@@ -1168,6 +1227,67 @@ mod tests {
         assert_ne!(
             tail_hash(&conn_fallback_hash_seed(0x1111, 0, "7:")),
             tail_hash(&conn_fallback_hash_seed(0x2222, 0, "7:"))
+        );
+    }
+
+    #[test]
+    fn uid_no_adapter_suffix_seeds_luid_and_target() {
+        // `UID`-first tails carry no adapter segment: two identical
+        // panels on different adapters have byte-identical device paths,
+        // so the path-only suffix collides (round-53). The seeded form
+        // used by the query must separate them by LUID and by target id,
+        // deterministically for the same adapter/target.
+        let bare = r"\\?\DISPLAY#DEL41B8#UID4352&AAAA#{}";
+        assert_eq!(
+            adapter_device_path_segment(bare),
+            None,
+            "precondition: no parsed adapter segment"
+        );
+        let seeded_a = uid_with_adapter_suffix_seeded(bare, 7, 0x1111, 0).unwrap();
+        let seeded_b = uid_with_adapter_suffix_seeded(bare, 7, 0x2222, 0).unwrap();
+        assert_ne!(seeded_a, seeded_b);
+        assert_ne!(
+            seeded_a,
+            uid_with_adapter_suffix_seeded(bare, 8, 0x1111, 0).unwrap()
+        );
+        assert_ne!(
+            uid_with_adapter_suffix_seeded(bare, 7, 0x1111, 0).unwrap(),
+            uid_with_adapter_suffix_seeded(bare, 7, 0x1111, 1).unwrap()
+        );
+        assert_eq!(
+            seeded_a,
+            uid_with_adapter_suffix_seeded(bare, 7, 0x1111, 0).unwrap()
+        );
+        // The LUID/target seed rides the same conn-fallback seed shape
+        // `luid_seeded_primary` uses for no-`UID` panels.
+        assert_eq!(
+            seeded_a,
+            conn_fallback_hash_seed(
+                0x1111,
+                0,
+                &format!("7:UID4352:{}", tail_hash("UID4352&AAAA")),
+            )
+        );
+        // And the resulting panel ids differ (no collision fallback needed).
+        let id_of_seeded = |low: u32| {
+            panel_stable_id(
+                &stable_id_from_device_path(bare).unwrap(),
+                uid_with_adapter_suffix_seeded(bare, 7, low, 0).as_deref(),
+            )
+        };
+        assert_ne!(id_of_seeded(0x1111), id_of_seeded(0x2222));
+        // With a stable adapter segment, the seed is NOT applied: the
+        // suffix is the path-only form regardless of LUID/target, so a
+        // reboot-scoped LUID change cannot rename the panel.
+        let with_adapter =
+            r"\\?\DISPLAY#DEL41B8#5&1d5ab3f3&0&UID4352#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
+        assert_eq!(
+            uid_with_adapter_suffix_seeded(with_adapter, 7, 0x1111, 0),
+            uid_with_adapter_suffix(with_adapter)
+        );
+        assert_eq!(
+            uid_with_adapter_suffix_seeded(with_adapter, 9, 0x2222, 3),
+            uid_with_adapter_suffix(with_adapter)
         );
     }
 

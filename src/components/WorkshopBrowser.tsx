@@ -6,7 +6,7 @@ import type { WorkshopBrowsePage, WorkshopBrowseQuery, WorkshopSort } from '../t
 import { useAppStore } from '../store/useAppStore';
 import { parseImportLink } from '../lib/importLinks';
 import { Thumb } from './ui';
-import { plural, workshopTypeFromTags } from '../lib/format';
+import { plural, rustTrim, workshopTypeFromTags } from '../lib/format';
 import { safeWorkshopPreviewUrl } from './WorkshopPreviewModal';
 
 const DEFAULT_QUERY: WorkshopBrowseQuery = { search: '', sort: 'trending', page: 1, days: 7, tags: [] };
@@ -277,7 +277,12 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
       // Dedupe by workshopId: a page carrying the same id twice must probe
       // it once, not send duplicate ids to the availability loader.
       const uniqueIds = [...new Set(ids)];
-      if (uniqueIds.length > 0) void loadGuestAvailability(uniqueIds);
+      if (uniqueIds.length > 0) {
+        // Promise-normalized + catch-contained: a rejecting (or sync-
+        // throwing) availability probe must never surface as an unhandled
+        // rejection — tiles simply stay unbadged.
+        void Promise.resolve().then(() => loadGuestAvailability(uniqueIds)).catch(() => { /* guarded probe */ });
+      }
     } catch { /* guarded: a failed probe trigger leaves tiles unbadged */ }
   }, [data, loadGuestAvailability]);
 
@@ -417,19 +422,30 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
     Array.isArray(groups)
       ? groups.flatMap((g) => {
           try {
-            if (!g || typeof g !== 'object' || typeof (g as { name?: unknown }).name !== 'string') return [];
+            // Single-read group-name snapshot: the name is read ONCE and the
+            // snapshot below reuses it (a throwing/changing getter on a
+            // second read can neither drop the group nor pair a new name
+            // with the tags validated under the old one).
+            const groupName: unknown = g && typeof g === 'object' ? (g as { name?: unknown }).name : undefined;
+            if (typeof groupName !== 'string') return [];
             const rawTags: unknown = (g as { tags?: unknown }).tags;
+            // Tags sanitized: string, non-blank (Rust-trim), deduped within
+            // the group (first wins) — a blank/duplicate tag can never mint
+            // an empty or duplicate-key filter row.
+            const seenTags = new Set<string>();
             const tags = Array.isArray(rawTags)
               ? rawTags.flatMap((t) => {
                   try {
                     if (!t || typeof t !== 'object') return [];
                     const tag: unknown = (t as { tag?: unknown }).tag;
+                    if (typeof tag !== 'string' || !rustTrim(tag) || seenTags.has(tag)) return [];
+                    seenTags.add(tag);
                     const label: unknown = (t as { label?: unknown }).label;
-                    return typeof tag === 'string' ? [{ tag, label: typeof label === 'string' ? label : tag }] : [];
+                    return [{ tag, label: typeof label === 'string' ? label : tag }];
                   } catch { return []; }
                 })
               : [];
-            return [{ name: (g as { name: string }).name, tags }];
+            return [{ name: groupName, tags }];
           } catch { return []; }
         })
       : [];

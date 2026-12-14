@@ -3469,40 +3469,51 @@ fn manual_generation_current_routed_group(
     {
         return false;
     }
-    if !plan.manual_routed_generations.is_empty() {
-        if let Some(routed) = current_routed {
-            if !plan
-                .manual_routed_generations
+    // An empty stamp is a singleton at emission (production stamps
+    // singleton groups empty): its implicit stamped entry is the plan
+    // monitor itself, so the routed-entry check applies unchanged, and
+    // the current-group recheck below must run anyway — the monitor may
+    // have joined a routed group since emission, with a sibling bumped
+    // meanwhile. Skipping both on the empty stamp let such a plan
+    // execute over the sibling's manual action.
+    if let Some(routed) = current_routed {
+        let entry_current = if plan.manual_routed_generations.is_empty() {
+            routed == plan.monitor_id
+        } else {
+            plan.manual_routed_generations
                 .iter()
                 .any(|(id, _)| id == routed)
-            {
-                return false;
-            }
+        };
+        if !entry_current {
+            return false;
         }
-        for (id, generation) in &plan.manual_routed_generations {
-            if generations.per_monitor.get(id).copied().unwrap_or(0) != *generation {
-                return false;
-            }
+    }
+    for (id, generation) in &plan.manual_routed_generations {
+        if generations.per_monitor.get(id).copied().unwrap_or(0) != *generation {
+            return false;
         }
-        // Current-group recheck (see the doc comment): a member that
-        // joined after the snapshot is absent from the stamped set, so
-        // compare its live generation against the `0` a never-bumped
-        // member would have — any manual bump on it (nonzero now)
-        // supersedes this plan through the shared routed entry.
-        for id in current_group {
-            let stamped_generation = plan
-                .manual_routed_generations
-                .iter()
-                .find(|(stamped_id, _)| stamped_id == id)
-                .map(|(_, generation)| *generation)
-                .unwrap_or(if id == &plan.monitor_id {
-                    plan.manual_generation
-                } else {
-                    0
-                });
-            if generations.per_monitor.get(id).copied().unwrap_or(0) != stamped_generation {
-                return false;
-            }
+    }
+    // Current-group recheck (see the doc comment): a member that
+    // joined after the snapshot is absent from the stamped set, so
+    // compare its live generation against the `0` a never-bumped
+    // member would have — any manual bump on it (nonzero now)
+    // supersedes this plan through the shared routed entry. Runs for
+    // empty stamps too (see above): every current member absent from
+    // the (empty) stamp compares against `0` / the plan monitor's own
+    // stamp.
+    for id in current_group {
+        let stamped_generation = plan
+            .manual_routed_generations
+            .iter()
+            .find(|(stamped_id, _)| stamped_id == id)
+            .map(|(_, generation)| *generation)
+            .unwrap_or(if id == &plan.monitor_id {
+                plan.manual_generation
+            } else {
+                0
+            });
+        if generations.per_monitor.get(id).copied().unwrap_or(0) != stamped_generation {
+            return false;
         }
     }
     true
@@ -6480,6 +6491,77 @@ mod tests {
     }
 
     #[test]
+    fn untagged_entry_origin_seq_orders_its_backoff_against_a_newer_persist() {
+        // End to end through the queue/drain paths (no synthetic seqs):
+        // an untagged free entry receives a fresh origin seq at enqueue;
+        // its failed persist re-queues it in backoff with the origin
+        // preserved; a newer untagged entry then persists and raises the
+        // high-water mark; when the older entry's backoff comes due the
+        // persistable drain drops it as stale instead of overwriting the
+        // newer displayed position.
+        let mut sch = RotationScheduler::new(0);
+        let older = ("A".to_string(), "p1".to_string(), 2);
+        let newer = ("A".to_string(), "p1".to_string(), 3);
+        let t0 = Instant::now();
+        sch.queue_position_change_tagged(older.clone(), None);
+        let older_seq = sch
+            .position_entry_seqs
+            .get(&older)
+            .copied()
+            .expect("untagged enqueue allocates an origin seq");
+        assert_ne!(older_seq, 0);
+        // Drained for persistence untagged, write fails, backoff re-queue:
+        // the origin seq survives the retry.
+        assert_eq!(
+            sch.take_persistable_position_changes_with_origins(&[]),
+            vec![(older.clone(), None)]
+        );
+        assert!(sch.queue_position_persist_retry(older.clone(), None, t0));
+        assert_eq!(
+            sch.position_entry_seqs.get(&older).copied(),
+            Some(older_seq),
+            "the retry preserves the untagged entry's origin seq"
+        );
+        // A newer untagged entry queues (fresh origin, necessarily
+        // greater) and persists while the older sits in backoff.
+        sch.queue_position_change_tagged(newer.clone(), None);
+        let newer_seq = sch
+            .position_entry_seqs
+            .get(&newer)
+            .copied()
+            .expect("untagged enqueue allocates an origin seq");
+        assert!(newer_seq > older_seq);
+        assert_eq!(
+            sch.take_persistable_position_changes_with_origins(&[]),
+            vec![(newer.clone(), None)],
+            "the backed-off older entry is held, the newer drains"
+        );
+        sch.note_position_persisted(&newer, None);
+        sch.clear_position_persist_state(&newer);
+        assert_eq!(
+            sch.last_persisted_position_seq
+                .get(&("A".to_string(), "p1".to_string())),
+            Some(&newer_seq)
+        );
+        // Backoff due: the older entry is stale against the high-water
+        // mark and the drain drops it without returning it for writing.
+        sch.position_persist_retry_at
+            .insert(older.clone(), Instant::now());
+        assert!(sch.position_persist_is_stale(&older, None));
+        assert!(sch
+            .take_persistable_position_changes_with_origins(&[])
+            .is_empty());
+        assert!(sch.position_changes.is_empty());
+        assert!(!sch.position_entry_seqs.contains_key(&older));
+        assert_eq!(
+            sch.last_persisted_position_seq
+                .get(&("A".to_string(), "p1".to_string())),
+            Some(&newer_seq),
+            "the stale drop never regresses the high-water mark"
+        );
+    }
+
+    #[test]
     fn queue_position_change_tagged_dedupe_moves_the_entry_to_the_back() {
         let mut sch = RotationScheduler::new(0);
         let first = ("A".to_string(), "p1".to_string(), 0);
@@ -8563,6 +8645,64 @@ mod tests {
             &plan,
             Some("LATE6-PLAN"),
             &never_bumped,
+        ));
+        let _ = take_manual_notes();
+    }
+
+    #[test]
+    fn empty_stamp_plan_rechecks_the_live_routed_group() {
+        let _guard = MANUAL_NOTES_TEST_LOCK.lock();
+        let _ = take_manual_notes();
+        // A singleton-at-emission plan carries an empty routed stamp. The
+        // recheck must still derive the routed group live: a sibling that
+        // joins the group afterwards and bumps its manual generation
+        // supersedes through the shared entry, instead of the empty stamp
+        // skipping the routed checks entirely.
+        let mut plan = photo_plan("GL39-PLAN");
+        let (gen, global) = manual_generations_for("GL39-PLAN");
+        plan.manual_generation = gen;
+        plan.manual_global_generation = global;
+        assert!(plan.manual_routed_generations.is_empty());
+        let host = crate::host::WallpaperHost::new();
+        host.set_span_source(Some("GL39-SRC".into()));
+        assert!(
+            manual_generation_current_for_host(&plan, &host),
+            "empty stamp, nobody bumped: current"
+        );
+        // The sibling joins the routed group after the stamp, then a
+        // manual action bumps its generation.
+        host.set_runtime(
+            "GL39-SIB",
+            crate::host::ActiveRuntime::Webview {
+                kind: crate::host::WebviewKind::Web,
+                label: "GL39-SIB".into(),
+                preview_path: None,
+            },
+            crate::models::UniversalAdjustments::default(),
+            false,
+        );
+        assert!(
+            manual_generation_current_for_host(&plan, &host),
+            "late joiner joins unbumped (generation 0): still current"
+        );
+        note_manual_rotation(Some("GL39-SIB"), false);
+        assert!(
+            !manual_generation_current_for_host(&plan, &host),
+            "a late joiner's bump supersedes an empty-stamp plan via the \
+             live routed group"
+        );
+        // The routed-entry check also applies to the implicit singleton
+        // stamp: an entry outside it supersedes, the plan monitor's own
+        // entry does not (group members unbumped here).
+        assert!(manual_generation_current_routed_group(
+            &plan,
+            Some("GL39-PLAN"),
+            &["GL39-PLAN".to_string(), "GL39-SRC".to_string()],
+        ));
+        assert!(!manual_generation_current_routed_group(
+            &plan,
+            Some("GL39-SRC"),
+            &["GL39-PLAN".to_string(), "GL39-SRC".to_string()],
         ));
         let _ = take_manual_notes();
     }

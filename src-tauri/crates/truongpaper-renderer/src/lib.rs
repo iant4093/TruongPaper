@@ -39,6 +39,7 @@ pub use effect_chain::{
     EffectPassPlan, EffectStep, FboDesc, RenderTargetId, TextureBinding, RT_4_FRAME_BUFFER,
     RT_8_FRAME_BUFFER, RT_BLOOM, RT_FULL_FRAME_BUFFER, RT_SCENE,
 };
+pub use glam::{Mat4, Vec2, Vec3, Vec4};
 pub use particles::{
     parse_vec3_str, ParticleControlPointSpec, ParticleEmitterSpec, ParticleFile, ParticleOverrides,
     ParticleRendererSpec, ParticleSpecError, ParticleSystemInstance, RopeParticleVertex,

@@ -278,6 +278,15 @@ if (typeof (g as { window?: unknown }).window === 'undefined' && !('sessionStora
       // gone (removeItem/clear): the stale target value must not resurface
       // as a named read after the item left the Map.
       if (typeof prop === 'string' && shadowProps.has(prop) && !data.has(prop)) return undefined;
+      // Round-53 #98: a writable:false shadow's named READ is frozen at the
+      // target shadow's value (the Proxy [[Get]] invariant forbids reporting
+      // the fresher Map value: setItem/assignment land in the Map — getItem
+      // reads them — but the target prop is non-writable, so only its actual
+      // value may be reported, exactly the round-47 shadow trade).
+      if (typeof prop === 'string' && shadowProps.has(prop) && shadowMeta.get(prop)?.writable === false) {
+        const targetDesc = Object.getOwnPropertyDescriptor(target, prop);
+        return targetDesc && 'value' in targetDesc ? targetDesc.value : shadowProps.get(prop);
+      }
       // Round-52 #98: invariant-only shadows (cf:false generic/accessor
       // defines) hold no item — reads stay undefined like the native
       // no-op define, never the backing's placeholder value.
@@ -316,6 +325,15 @@ if (typeof (g as { window?: unknown }).window === 'undefined' && !('sessionStora
         // prop, reserved names included; the interface member (length,
         // a method, an Object.prototype member) keeps winning reads.
         data.set(prop, toDomString(value));
+        // Round-53 #98: a writable:false shadow's target prop is
+        // non-writable — returning true here makes the Proxy [[Set]]
+        // invariant throw (assignment appears to fail with a proxy
+        // TypeError even though the item landed for getItem). Report
+        // failure honestly instead: strict-mode assignment raises the
+        // ordinary read-only TypeError AFTER the item landed in the Map
+        // (getItem reads it; the named read stays frozen at the shadow
+        // value per the get trap above — the round-53 forced divergence).
+        if (shadowProps.has(prop) && shadowMeta.get(prop)?.writable === false) return false;
         return true;
       }
       // Round-47 #98: symbol-named writes store the RAW value on the side
@@ -330,6 +348,15 @@ if (typeof (g as { window?: unknown }).window === 'undefined' && !('sessionStora
       // report failure honestly, like the string shadow below.
       if (typeof prop === 'symbol' && symbolShadows.has(prop)) {
         symbolData.delete(prop);
+        return false;
+      }
+      // Round-53 #98: a cf:false symbol-ACCESSOR shadow likewise cannot be
+      // deleted through the proxy (returning true trips the deleteProperty
+      // invariant and THROWS). Native delete of the accessor-defined symbol
+      // returns true yet leaves the data-shaped descriptor standing (a
+      // legacy-object no-op) — so keep the side entry (read stays
+      // undefined, descriptor persists) and report failure honestly.
+      if (typeof prop === 'symbol' && symbolAccessorShadows.has(prop)) {
         return false;
       }
       if (typeof prop === 'symbol' && symbolData.has(prop)) {
@@ -382,10 +409,15 @@ if (typeof (g as { window?: unknown }).window === 'undefined' && !('sessionStora
             if (!('value' in descriptor) && ('get' in descriptor || 'set' in descriptor)
               && !symbolShadows.has(prop) && !symbolAccessorShadows.has(prop)) {
               const enumerable = descriptor.enumerable ?? true;
+              // Round-53 #98: the backing accessor carries a SETTER (the
+              // caller's, or one storing to the side map): without it the
+              // Proxy [[Set]] invariant throws on assignment to the
+              // setter-less target accessor instead of landing the value.
+              const accessorSet = descriptor.set ?? ((v: unknown) => { symbolData.set(prop, v); });
               Object.defineProperty(_target, prop, {
-                get: descriptor.get, set: descriptor.set, enumerable, configurable: false,
+                get: descriptor.get, set: accessorSet, enumerable, configurable: false,
               });
-              symbolAccessorShadows.set(prop, { get: descriptor.get, set: descriptor.set, enumerable });
+              symbolAccessorShadows.set(prop, { get: descriptor.get, set: accessorSet, enumerable });
             } else if (symbolAccessorShadows.has(prop)) {
               // Accessor-shadowed already: the backing stands (a data
               // re-define cannot convert it — documented divergence).
@@ -412,10 +444,14 @@ if (typeof (g as { window?: unknown }).window === 'undefined' && !('sessionStora
           try {
             const enumerable = descriptor.enumerable ?? true;
             if ('get' in descriptor || 'set' in descriptor) {
+              // Round-53 #98: setter-backed accessor shadow (see the symbol
+              // twin above) so assignments land instead of tripping the
+              // setter-less [[Set]] invariant.
+              const accessorSet = descriptor.set ?? ((v: unknown) => { try { data.set(prop, toDomString(v)); } catch { /* coercion refused */ } });
               Object.defineProperty(_target, prop, {
-                get: descriptor.get, set: descriptor.set, enumerable, configurable: false,
+                get: descriptor.get, set: accessorSet, enumerable, configurable: false,
               });
-              accessorShadows.set(prop, { get: descriptor.get, set: descriptor.set, enumerable });
+              accessorShadows.set(prop, { get: descriptor.get, set: accessorSet, enumerable });
             } else {
               const writable = descriptor.writable ?? true;
               Object.defineProperty(_target, prop, {
@@ -430,6 +466,21 @@ if (typeof (g as { window?: unknown }).window === 'undefined' && !('sessionStora
       }
       const coerced = toDomString(descriptor.value);
       data.set(prop, coerced);
+      // Round-53 #98: generic-shadow PROMOTION bookkeeping — a data define
+      // over a cf:false GENERIC (data-backed, writable) invariant shadow
+      // promotes it to an item shadow (the cf:false branch below then syncs
+      // the target value; reads/descriptors report the landed item).
+      // Accessor-backed shadows stay accessor-shaped (a data report would
+      // trip the descriptor invariant); writable:false generic shadows
+      // stay frozen placeholders (their target value may not change).
+      if (invariantShadows.has(prop) && !accessorShadows.has(prop) && !shadowProps.has(prop)) {
+        const meta = shadowMeta.get(prop);
+        if (!meta || meta.writable !== false) {
+          invariantShadows.delete(prop);
+          shadowProps.set(prop, coerced);
+          if (!meta) shadowMeta.set(prop, { writable: descriptor.writable ?? true, enumerable: descriptor.enumerable ?? true });
+        }
+      }
       // Round-47 #98: an EXPLICIT configurable:false descriptor needs the
       // shadow backing on the target or the Proxy invariant throws after
       // this trap returns true (the native define succeeds as an item
@@ -451,18 +502,27 @@ if (typeof (g as { window?: unknown }).window === 'undefined' && !('sessionStora
         try {
           if (shadowProps.has(prop)) {
             Reflect.defineProperty(_target, prop, { value: coerced });
-          } else if (invariantShadows.has(prop)) {
-            // Promote an invariant-only shadow (a cf:false generic/
-            // accessor define landed first) to an item shadow.
+            shadowProps.set(prop, coerced);
+          } else if (invariantShadows.has(prop) && !accessorShadows.has(prop)) {
+            // Promote an invariant-only GENERIC shadow (a cf:false generic
+            // define landed first) to an item shadow. Round-53 #98:
+            // accessor-backed shadows are EXCLUDED — Reflect.defineProperty
+            // on their accessor target merely returns false (no throw), and
+            // moving the metadata to shadowProps anyway made the descriptor
+            // trap report a data descriptor over an accessor backing, which
+            // the descriptor invariant then threw on for every later
+            // enumeration. Accessor promotions keep the accessor backing
+            // (the data already landed in the Map above).
             Reflect.defineProperty(_target, prop, { value: coerced });
             invariantShadows.delete(prop);
-          } else {
+            shadowProps.set(prop, coerced);
+          } else if (!accessorShadows.has(prop)) {
             const writable = descriptor.writable ?? true;
             const enumerable = descriptor.enumerable ?? true;
             Object.defineProperty(_target, prop, { value: coerced, writable, enumerable, configurable: false });
             shadowMeta.set(prop, { writable, enumerable });
+            shadowProps.set(prop, coerced);
           }
-          shadowProps.set(prop, coerced);
         } catch { /* shadow best-effort: the item itself is already stored */ }
       } else if (shadowProps.has(prop)) {
         try {
@@ -480,11 +540,20 @@ if (typeof (g as { window?: unknown }).window === 'undefined' && !('sessionStora
       // every non-configurable target key in the result).
       // Round-49 #98: reservation keys off the ACTUAL chain — after
       // `setPrototypeOf(s, null)` a 'length' item IS an own key natively.
-      const keys = [...data.keys()].filter((k) => !isReservedOnChain(target, k));
+      const keys: Array<string | symbol> = [...data.keys()].filter((k) => !isReservedOnChain(target, k));
       for (const k of shadowProps.keys()) if (!keys.includes(k)) keys.push(k);
       // Round-52 #98: invariant-only shadow keys are non-configurable
       // target keys — the ownKeys invariant requires them too.
       for (const k of invariantShadows) if (!keys.includes(k)) keys.push(k);
+      // Round-53 #98: SYMBOL shadow keys are non-configurable target keys
+      // too — omitting them made EVERY enumeration (Object.keys,
+      // getOwnPropertySymbols, Reflect.ownKeys) throw the ownKeys
+      // invariant after any cf:false symbol define. Including them keeps
+      // enumeration working; Object.keys still excludes symbols by type
+      // (getOwnPropertySymbols listing them is the forced divergence —
+      // native Storage never enumerates symbols at all).
+      for (const k of symbolShadows.keys()) if (!keys.includes(k)) keys.push(k);
+      for (const k of symbolAccessorShadows.keys()) if (!keys.includes(k)) keys.push(k);
       return keys;
     },
     getOwnPropertyDescriptor(target, prop) {
@@ -514,14 +583,23 @@ if (typeof (g as { window?: unknown }).window === 'undefined' && !('sessionStora
       // the defining descriptor shaped.
       if (typeof prop === 'string' && shadowProps.has(prop)) {
         const meta = shadowMeta.get(prop);
-        return { value: data.get(prop) ?? shadowProps.get(prop), writable: meta?.writable ?? true, enumerable: meta?.enumerable ?? true, configurable: false };
+        // Round-53 #98: a writable:false shadow's descriptor value is frozen
+        // at the target shadow's value (reporting the fresher Map value
+        // trips the descriptor invariant — see the get trap twin).
+        const frozenValue = meta?.writable === false ? shadowProps.get(prop) : undefined;
+        return { value: frozenValue ?? data.get(prop) ?? shadowProps.get(prop), writable: meta?.writable ?? true, enumerable: meta?.enumerable ?? true, configurable: false };
       }
       // Round-52 #98: invariant-only shadows report their placeholder
       // backing (target-consistent; the native reports no property —
       // documented divergence, reads/getItem stay native-shaped).
+      // Round-53 #98: an item LANDED over a writable generic shadow (via
+      // assignment/setItem, which create items natively) reports that
+      // item's value here — the target backing is writable data, so a
+      // differing reported value is invariant-safe.
       if (typeof prop === 'string' && invariantShadows.has(prop)) {
         const meta = shadowMeta.get(prop);
-        return { value: undefined, writable: meta?.writable ?? true, enumerable: meta?.enumerable ?? true, configurable: false };
+        const landedValue = meta?.writable !== false && data.has(prop) ? data.get(prop) : undefined;
+        return { value: landedValue, writable: meta?.writable ?? true, enumerable: meta?.enumerable ?? true, configurable: false };
       }
       if (typeof prop === 'string' && isReservedOnChain(target, prop)) return undefined;
       if (typeof prop === 'string' && data.has(prop)) {

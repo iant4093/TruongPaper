@@ -117,6 +117,17 @@ function rustTrim(value: string): string {
     .replace(new RegExp(`${RUST_TRIM_CLASS}+$`), '');
 }
 
+/** Union trim for guard comparison: the Rust trim set PLUS U+FEFF (which
+ *  JS `trim()` removes but Rust keeps). A FEFF-padded marker segment
+ *  (`\uFEFFfiledetails\uFEFF`, or its `%EF%BB%BF` spelling once decoded)
+ *  must still compare equal to its marker instead of slipping past the
+ *  guard on spelling alone. One regex pass over the union class also
+ *  trims alternating FEFF/Rust-whitespace edges. */
+const unionTrimGuardPart = (part: string): string =>
+  part
+    .replace(/^[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]+/, '')
+    .replace(/[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]+$/, '');
+
 /** One guard segment normalized for marker comparison: percent-decode it
  *  FIRST (so `%73haredfiles`, `file%64etails` and `%20`-padded spellings
  *  compare equal to their plain markers), THEN strip tab/LF/CR and split
@@ -125,7 +136,7 @@ function rustTrim(value: string): string {
  *  separator (`sharedfiles%2ffiledetails`, `sharedfiles%5cfiledetails`)
  *  must become a segment boundary (the caller flat-maps the `/`-joined
  *  result back into segments) instead of hiding inside one segment.
- *  Each resulting piece is Rust-trimmed and lowercased. A malformed
+ *  Each resulting piece is union-trimmed (Rust set + FEFF) and lowercased. A malformed
  *  percent sequence degrades to a byte-wise `%XX` decode (ASCII markers
  *  still match) instead of throwing out of the guard. */
 const normalizeGuardSegment = (seg: string): string => {
@@ -140,7 +151,7 @@ const normalizeGuardSegment = (seg: string): string => {
     .replace(/[\t\n\r]/g, '')
     .replace(/\\/g, '/')
     .split('/')
-    .map((part) => rustTrim(part).toLowerCase())
+    .map((part) => unionTrimGuardPart(part).toLowerCase())
     .join('/');
 };
 
@@ -239,8 +250,13 @@ export function parseImportLink(raw: string): ImportTarget | null {
   // workshop marker and still resolves as an album via `parseAlbumSlug`
   // below.
   const asciiLowerPath = guardPath.replace(/[A-Z]/g, (c) => c.toLowerCase());
+  // Adjacency is judged on NON-EMPTY segments only: an empty segment
+  // (`workshop//filedetails`, a whitespace-only piece that normalized to
+  // '') between `workshop` and `filedetails` must not break the pair and
+  // let the failed-workshop URL slip past the guard into the album parser.
+  const nonEmptyGuardSegments = normalizedGuardSegments.filter((seg) => seg !== '');
   const hasWorkshopPathMarker = normalizedGuardSegments.includes('sharedfiles')
-    || normalizedGuardSegments.some((seg, i) => seg === 'workshop' && normalizedGuardSegments[i + 1] === 'filedetails')
+    || nonEmptyGuardSegments.some((seg, i) => seg === 'workshop' && nonEmptyGuardSegments[i + 1] === 'filedetails')
     || normalizedGuardSegments.slice(0, -1).includes('communityfilepage')
     || (asciiLowerPath.includes('steam:') && normalizedGuardSegments.includes('communityfilepage'))
     || (lastSeg === 'communityfilepage' && guardPath.includes('/') && !asciiLowerPath.includes('/album/'));

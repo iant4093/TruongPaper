@@ -2250,4 +2250,117 @@ describe('round-52 #94/#95 SteamAuthModal legs', () => {
     expect(screen.getByText('QR code ready')).toBeTruthy();
     expect(ctx.rects.length).toBeGreaterThan(rectsBeforeCorrupt);
   });
+
+  it('round-53 #94: QR RAGGED-ROW matrices (all-array rows, unequal lengths) are CORRUPT — shorter row, longer row, and empty-row variants each swap to the retry state with NO canvas and NO draw; a rectangular heal repaints', async () => {
+    await act(async () => {
+      useAppStore.setState({ authModalOpen: true, steamSigningIn: false, qrMatrix: [[true, false], [false, true]] as never });
+      render(<SteamAuthModal />);
+    });
+    expect(document.querySelector('canvas')).toBeTruthy();
+    expect(screen.getByText('QR code ready')).toBeTruthy();
+    const rectsBaseline = ctx.rects.length;
+    expect(rectsBaseline).toBeGreaterThan(0);
+    const raggedCases: Array<[string, unknown]> = [
+      ['shorter second row', [[true, false, true], [true], [true, false, true]]],
+      ['longer second row', [[true], [true, false, true]]],
+      ['empty row', [[true, false], []]],
+      ['ragged last row only', [[true, false], [false, true], [true]]],
+    ];
+    for (const [label, matrix] of raggedCases) {
+      await act(async () => { useAppStore.setState({ qrMatrix: matrix as never }); });
+      expect(document.querySelector('canvas'), label).toBeNull();
+      expect(screen.queryByText('QR code ready'), label).toBeNull();
+      expect(screen.getByRole('button', { name: /Show QR code|New QR code/ }), label).toBeTruthy();
+      expect(ctx.rects.length, label).toBe(rectsBaseline); // distorted draw never attempted
+    }
+    // Heal: a rectangular matrix repaints.
+    await act(async () => {
+      useAppStore.setState({ qrMatrix: [[true, false], [false, true]] as never });
+    });
+    expect(document.querySelector('canvas')).toBeTruthy();
+    expect(screen.getByText('QR code ready')).toBeTruthy();
+    expect(ctx.rects.length).toBeGreaterThan(rectsBaseline);
+  });
+
+  it('round-53 #95: SteamAuth MOUSE-submit (no Verify focus) park — a WKWebView mouse submit that never focuses the Verify button (focus drops to <body> at click) still parks on the heading for the whole verifying flight, and the ack settle re-parks there', async () => {
+    const unlisten = await initStoreListeners();
+    try {
+      await act(async () => {
+        useAppStore.setState({ authModalOpen: true });
+        render(<SteamAuthModal />);
+      });
+      fireEvent.click(screen.getByText('Username and code'));
+      fireEvent.change(screen.getByPlaceholderText('Steam Username'), { target: { value: 'ian' } });
+      fireEvent.change(screen.getByPlaceholderText('Steam Password'), { target: { value: 'pw' } });
+      await act(async () => { fireEvent.click(screen.getByText('Sign In')); });
+      await act(async () => {
+        listeners.get('steam-auth://need-2fa')!({ payload: { kind: 'totp', prompt: 'Enter the code' } } as never);
+      });
+      fireEvent.change(screen.getByPlaceholderText('Authenticator 2FA Code'), { target: { value: 'AB12C' } });
+      const heading = screen.getByRole('heading', { name: 'Sign in to Steam' });
+      const verifyBtn = screen.getByRole('button', { name: 'Verify code' }) as HTMLButtonElement;
+      const codeInput = screen.getByPlaceholderText('Authenticator 2FA Code') as HTMLElement;
+      // Mouse flow: focus is on the CODE INPUT; the Verify button is NEVER
+      // focused (no .focus() call, no onFocus record). The mousedown drops
+      // the input's focus to <body> without focusing the button (WKWebView
+      // mouse behavior) — replayed here in the click capture phase.
+      await act(async () => { codeInput.focus(); });
+      expect(document.activeElement).toBe(codeInput);
+      expect(document.activeElement).not.toBe(verifyBtn);
+      let releaseSubmit!: (v: unknown) => void;
+      const submitGate = new Promise<unknown>((resolve) => { releaseSubmit = resolve; });
+      invokeMock.mockImplementationOnce(() => submitGate);
+      const dropFocusOnClick = (e: Event) => { if (e.target === verifyBtn) (document.activeElement as HTMLElement | null)?.blur(); };
+      window.addEventListener('click', dropFocusOnClick, true);
+      try {
+        await act(async () => { fireEvent.click(verifyBtn); });
+      } finally {
+        window.removeEventListener('click', dropFocusOnClick, true);
+      }
+      expect(document.activeElement).not.toBe(verifyBtn);
+      expect(screen.getByRole('button', { name: 'Verifying…' })).toBeTruthy();
+      // Unconditional verifying-start park (subject to stranded <body>):
+      // heading for the WHOLE flight even though Verify never held focus.
+      expect(document.activeElement).toBe(heading);
+      expect(document.activeElement).not.toBe(document.body);
+      expect(document.activeElement).not.toBe(codeInput);
+      await act(async () => { releaseSubmit(null); });
+      await vi.waitFor(() => expect(useAppStore.getState().need2Fa).toBeNull());
+      await vi.waitFor(() => expect(document.activeElement).toBe(heading));
+      expect(screen.queryByRole('button', { name: 'Verify code' })).toBeNull();
+    } finally {
+      unlisten();
+    }
+  });
+
+  it('round-53 #95: QR RAGGED matrix via EVENT while signing in — a rigged qr-matrix event with ragged rows lands in the store but renders the retry state (no canvas, no draw, no Generating text); a rectangular event then paints', async () => {
+    const unlisten = await initStoreListeners();
+    try {
+      await act(async () => {
+        useAppStore.setState({ authModalOpen: true });
+        render(<SteamAuthModal />);
+      });
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Show QR code' })); });
+      expect(invokeMock).toHaveBeenCalledWith('steam_login_qr', undefined);
+      expect(screen.getByText('Generating Steam QR session...')).toBeTruthy();
+      const rectsBefore = ctx.rects.length;
+      await act(async () => {
+        listeners.get('steam-auth://qr-matrix')!({ payload: { matrix: [[true, false, true], [true]] } } as never);
+      });
+      expect(useAppStore.getState().qrMatrix).toEqual([[true, false, true], [true]]);
+      expect(document.querySelector('canvas')).toBeNull();
+      expect(screen.queryByText('QR code ready')).toBeNull();
+      expect(screen.queryByText('Generating Steam QR session...')).toBeNull();
+      expect(screen.getByRole('button', { name: /New QR code|Show QR code/ })).toBeTruthy();
+      expect(ctx.rects.length).toBe(rectsBefore);
+      await act(async () => {
+        listeners.get('steam-auth://qr-matrix')!({ payload: { matrix: [[true, false], [false, true]] } } as never);
+      });
+      expect(document.querySelector('canvas')).toBeTruthy();
+      expect(screen.getByText('QR code ready')).toBeTruthy();
+      expect(ctx.rects.length).toBeGreaterThan(rectsBefore);
+    } finally {
+      unlisten();
+    }
+  });
 });

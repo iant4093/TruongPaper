@@ -36,6 +36,25 @@ fn unwrap_value_wrapper(mut v: serde_json::Value) -> serde_json::Value {
     v
 }
 
+/// Sole-array / sole-`value` layers unwrapped repeatedly in EITHER
+/// order (`[["2"]]`, `[{"value": "2"}]`, `{"value": ["2"]}` all reach
+/// the scalar): the composition every scalar authored-value path
+/// accepts, applied before the multi-key failure unwrap and again on
+/// its result (sole-array-after-failure) by the callers below.
+fn unwrap_sole_layers(mut v: serde_json::Value) -> serde_json::Value {
+    loop {
+        let inner = match &v {
+            serde_json::Value::Array(arr) if arr.len() == 1 => Some(arr[0].clone()),
+            serde_json::Value::Object(obj) if obj.len() == 1 => obj.get("value").cloned(),
+            _ => None,
+        };
+        match inner {
+            Some(inner) => v = inner,
+            None => return v,
+        }
+    }
+}
+
 /// Parses a `user` spec with the authored wrapper compositions the
 /// other binding paths accept: sole-`value` unwrapping, sole-element
 /// array unwrapping, and their composition in either order
@@ -52,10 +71,22 @@ fn parse_user_condition_spec(value: serde_json::Value) -> Option<UserConditionSp
     if let Ok(spec) = serde_json::from_value(unwrap_value_wrapper(sole.clone())) {
         return Some(spec);
     }
-    if let Ok(spec) = serde_json::from_value(failure_value_member_unwrap(sole)) {
+    if let Ok(spec) = serde_json::from_value(failure_value_member_unwrap(sole.clone())) {
         return Some(spec);
     }
-    serde_json::from_value(failure_value_member_unwrap(primary)).ok()
+    // Cross composition (sole-array-after-failure): a multi-key wrapper
+    // whose `value` member is a sole-element array
+    // (`{"value": ["opacity"], "extra": …}`) — the failure unwrap above
+    // yields the array, which no spec parses; unwrapping the sole
+    // element (and sole-`value` layers) after it reaches the spec.
+    if let Ok(spec) = serde_json::from_value(unwrap_sole_layers(failure_value_member_unwrap(sole)))
+    {
+        return Some(spec);
+    }
+    if let Ok(spec) = serde_json::from_value(failure_value_member_unwrap(primary.clone())) {
+        return Some(spec);
+    }
+    serde_json::from_value(unwrap_sole_layers(failure_value_member_unwrap(primary))).ok()
 }
 
 /// `condition` accepts scalar forms, not only strings: `"2"`, `2`, `2.0`, `true`.
@@ -64,7 +95,10 @@ fn de_condition<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
 where
     D: Deserializer<'de>,
 {
-    let v = unwrap_value_wrapper(serde_json::Value::deserialize(deserializer)?);
+    // Sole-array layers unwrap like every other authored scalar path
+    // (`["2"]`, `[{"value": "2"}]`, `{"value": ["2"]}`), on the primary
+    // form and again after the failure unwrap below.
+    let v = unwrap_sole_layers(serde_json::Value::deserialize(deserializer)?);
     // Failure-unwrap: a non-scalar here can only be a (multi-key)
     // wrapper object — its `value` member is the authored condition
     // (mirrors `authored_convertible`'s conversion-failure branch).
@@ -73,7 +107,7 @@ where
         | serde_json::Value::String(_)
         | serde_json::Value::Number(_)
         | serde_json::Value::Bool(_) => v,
-        other => failure_value_member_unwrap(other),
+        other => unwrap_sole_layers(failure_value_member_unwrap(other)),
     };
     // Only a scalar (or explicit null, handled above as absent) may stand
     // as the condition. A non-scalar that survives the failure-unwrap —
@@ -103,7 +137,9 @@ where
     D: Deserializer<'de>,
 {
     use serde::de::Error as _;
-    let v = unwrap_value_wrapper(serde_json::Value::deserialize(deserializer)?);
+    // Sole-array layers unwrap like `de_condition` (`["weather_mode"]`,
+    // `[{"value": "weather_mode"}]`), primary and after failure-unwrap.
+    let v = unwrap_sole_layers(serde_json::Value::deserialize(deserializer)?);
     // Failure-unwrap (mirrors `de_condition`): a non-scalar here can
     // only be a (multi-key) wrapper object — retry with its `value`
     // member before failing the conditional.
@@ -111,7 +147,7 @@ where
         serde_json::Value::String(_)
         | serde_json::Value::Number(_)
         | serde_json::Value::Bool(_) => v,
-        other => failure_value_member_unwrap(other),
+        other => unwrap_sole_layers(failure_value_member_unwrap(other)),
     };
     match v {
         serde_json::Value::String(s) => Ok(s),
@@ -406,12 +442,29 @@ where
                                         .map(|src| src.to_string())
                                 })
                                 .or_else(|| {
-                                    failure_value_member_unwrap(sole)
+                                    failure_value_member_unwrap(sole.clone())
+                                        .as_str()
+                                        .map(|src| src.to_string())
+                                })
+                                // Cross composition (sole-array-after-
+                                // failure, mirroring the user leg in
+                                // `parse_user_condition_spec`): a multi-key
+                                // wrapper whose `value` member is a
+                                // sole-element array (`{"value": ["…()"],
+                                // "extra": …}`) — the failure unwrap yields
+                                // the array, so sole layers unwrap after it.
+                                .or_else(|| {
+                                    unwrap_sole_layers(failure_value_member_unwrap(sole))
                                         .as_str()
                                         .map(|src| src.to_string())
                                 })
                                 .or_else(|| {
-                                    failure_value_member_unwrap(unwrapped)
+                                    failure_value_member_unwrap(unwrapped.clone())
+                                        .as_str()
+                                        .map(|src| src.to_string())
+                                })
+                                .or_else(|| {
+                                    unwrap_sole_layers(failure_value_member_unwrap(unwrapped))
                                         .as_str()
                                         .map(|src| src.to_string())
                                 })
@@ -1757,12 +1810,29 @@ fn failure_value_member_unwrap(mut v: serde_json::Value) -> serde_json::Value {
 /// `value`/binding layers); only when that does NOT yield an array
 /// (the raw parse would be empty/non-array) does the multi-key
 /// failure unwrap above get its turn at the authored list.
+///
+/// Bare-object single-entry lists: a non-empty object that survives
+/// both unwraps is a ONE-entry list authored without the array
+/// brackets (`"objects": {"name": …}`, `"effects": {"file": …}`) —
+/// wrap it as `[entry]` so every list deserializer built on this
+/// helper (`tolerant_list`, `effects_or_empty`, `bind_slots`, the
+/// string-slot lists) sees the entry exactly as the array-authored
+/// form `[{…}]` would present it, instead of yielding empty and
+/// losing the entry (and, for index-addressed lists, shifting every
+/// following index). An empty object carries no entry and stays
+/// wrong-typed/empty, as do null and other scalars.
 fn unwrap_list_field(v: serde_json::Value) -> serde_json::Value {
     let v = unwrap_authored_value(v);
-    if v.is_array() {
+    let v = if v.is_array() {
         v
     } else {
         failure_value_member_unwrap(v)
+    };
+    match v {
+        serde_json::Value::Object(obj) if !obj.is_empty() => {
+            serde_json::Value::Array(vec![serde_json::Value::Object(obj)])
+        }
+        other => other,
     }
 }
 
@@ -2290,11 +2360,20 @@ where
     // instead of failing conversion to the field default. This
     // covers every tolerant-int caller (macro fields, scale, combos,
     // bind indices), including ones that already unwrapped.
+    // Sole-element arrays unwrap in the same loop (`[12]`, `[[12]]`,
+    // `[{"value": 12}]`, `{"value": [12]}` in either composition
+    // order): an array never converts to an integer target, so the
+    // sole element is the authored scalar every other path accepts;
+    // a multi-element array still fails closed to the default.
     let mut v = v;
     loop {
-        match v.as_object().and_then(|o| o.get("value")) {
-            Some(inner) => v = inner,
-            None => break,
+        if let Some(inner) = v.as_object().and_then(|o| o.get("value")) {
+            v = inner;
+            continue;
+        }
+        match v.as_array() {
+            Some(arr) if arr.len() == 1 => v = &arr[0],
+            _ => break,
         }
     }
     serde_json::from_value::<T>(v.clone())
@@ -3610,6 +3689,78 @@ mod tests {
     }
 
     #[test]
+    fn round53_sole_array_scalars_cross_wrappers_and_bare_object_lists() {
+        // tolerant_int_value: sole-element arrays unwrap composed with
+        // `value` objects in either order; multi-element arrays fail.
+        assert_eq!(tolerant_int_value::<i32>(&json!([12])), Some(12));
+        assert_eq!(tolerant_int_value::<i32>(&json!([[12]])), Some(12));
+        assert_eq!(tolerant_int_value::<i32>(&json!([{"value": 12}])), Some(12));
+        assert_eq!(tolerant_int_value::<i32>(&json!({"value": [12]})), Some(12));
+        assert_eq!(tolerant_int_value::<i32>(&json!([1, 2])), None);
+        // …and through a tolerant-int caller (bind index guard).
+        let effect = parse_effect_json(
+            r#"{"passes":[{"material":"m","bind":[{"name":"g_Texture2","index":[2]}]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(effect.passes[0].bind.len(), 1);
+        assert_eq!(effect.passes[0].bind[0].index, 2);
+
+        // de_condition_name sole-array forms (conditional name).
+        let spec: UserConditionSpec =
+            serde_json::from_value(json!({ "name": ["mode"], "condition": "2" })).unwrap();
+        assert!(matches!(
+            spec,
+            UserConditionSpec::Conditional { ref name, .. } if name == "mode"
+        ));
+        let spec: UserConditionSpec = serde_json::from_value(
+            json!({ "name": {"value": ["mode"], "extra": 1}, "condition": [2] }),
+        )
+        .unwrap();
+        assert!(matches!(
+            spec,
+            UserConditionSpec::Conditional { ref name, condition: Some(ref c) }
+                if name == "mode" && c == "2"
+        ));
+
+        // parse_bound cross sole-array-after-failure (user + script legs):
+        // a multi-key wrapper whose `value` member is a sole-element array.
+        let props = parse_user_properties(r#"{ "k": 0.25 }"#).unwrap();
+        let bound: UserBoundValue<f32> =
+            serde_json::from_value(json!({ "user": {"value": ["k"], "extra": 1}, "value": 0.5 }))
+                .unwrap();
+        assert_eq!(resolve_bound_value(&bound, &props), 0.25);
+        let bound: UserBoundValue<f32> = serde_json::from_value(
+            json!({ "script": {"value": ["opacity()"], "extra": 1}, "value": 0.5 }),
+        )
+        .unwrap();
+        let UserBoundValue::Bound { script, .. } = &bound else {
+            panic!("cross-wrapped script spec must parse as Bound, got {bound:?}");
+        };
+        assert_eq!(script.as_deref(), Some("opacity()"));
+
+        // Bare-object single-entry lists (tolerant_list / effects / binds):
+        // one authored object without array brackets is a one-entry list;
+        // an empty object stays empty (no entry carried).
+        let scene = parse_scene_json(r#"{"objects":{"name":"solo"}}"#).unwrap();
+        assert_eq!(scene.objects.len(), 1);
+        assert_eq!(scene.objects[0].name, "solo");
+        let scene = parse_scene_json(r#"{"objects":{}}"#).unwrap();
+        assert!(scene.objects.is_empty());
+        let scene =
+            parse_scene_json(r#"{"objects":[{"name":"x","effects":{"file":"e1.json"}}]}"#).unwrap();
+        assert_eq!(scene.objects[0].effects.len(), 1);
+        assert_eq!(scene.objects[0].effects[0].file, "e1.json");
+        let effect = parse_effect_json(
+            r#"{"passes":{"material":"m.json","bind":{"name":"g_Texture1","index":1}}}"#,
+        )
+        .unwrap();
+        assert_eq!(effect.passes.len(), 1);
+        assert_eq!(effect.passes[0].material.as_deref(), Some("m.json"));
+        assert_eq!(effect.passes[0].bind.len(), 1);
+        assert_eq!(effect.passes[0].bind[0].index, 1);
+    }
+
+    #[test]
     fn unknown_fields_are_tolerated() {
         let scene = parse_scene_json(
             r#"{ "general": { "futureflag": [1, 2], "zoom": 2 }, "extra": { "a": 1 },
@@ -3867,13 +4018,15 @@ mod tests {
     #[test]
     fn round49_condition_entry_and_root_multi_key_failure_unwraps() {
         // de_condition: a non-scalar condition without a usable `value`
-        // member (array / empty object / object without `value`) fails
-        // the conditional spec instead of degrading to unconditional.
+        // member (multi-element array / empty object / object without
+        // `value`) fails the conditional spec instead of degrading to
+        // unconditional. (Round-53: SOLE-element arrays now unwrap like
+        // every other authored scalar — `[2]`, `{"value":[2],…}` below
+        // are good conditions, no longer bad ones.)
         for bad in [
             serde_json::json!([1, 2]),
             serde_json::json!({}),
             serde_json::json!({"mode": "2"}),
-            serde_json::json!({"value": [2], "extra": 1}),
             serde_json::json!({"value": {"nested": 1}, "extra": 1}),
         ] {
             let spec = serde_json::from_value::<UserConditionSpec>(serde_json::json!({
@@ -3888,6 +4041,13 @@ mod tests {
             (serde_json::Value::Null, None),
             (serde_json::json!("2"), Some("2")),
             (serde_json::json!({"value": "2", "extra": 1}), Some("2")),
+            // Round-53 sole-array conditions (primary and after the
+            // multi-key failure unwrap, composed in either order).
+            (serde_json::json!([2]), Some("2")),
+            (serde_json::json!([[2]]), Some("2")),
+            (serde_json::json!([{"value": "2"}]), Some("2")),
+            (serde_json::json!({"value": [2], "extra": 1}), Some("2")),
+            (serde_json::json!({"value": ["2"]}), Some("2")),
         ] {
             let spec: UserConditionSpec = serde_json::from_value(serde_json::json!({
                 "name": "mode",
@@ -3901,8 +4061,8 @@ mod tests {
                 other => panic!("expected Conditional, got {other:?}"),
             }
         }
-        // At the binding level the failed conditional spec falls back to
-        // the binding default (user spec dropped, authored value kept).
+        // At the binding level a sole-array condition now APPLIES
+        // (mode 3 != "2" → the authored default is not taken)…
         let bound: UserBoundValue<bool> = serde_json::from_value(serde_json::json!({
             "user": {"name": "mode", "condition": [2]},
             "value": true,
@@ -3910,6 +4070,14 @@ mod tests {
         .unwrap();
         let mut props = UserPropertyMap::new();
         props.insert("mode".to_string(), serde_json::json!(3));
+        assert!(!resolve_bound_bool(&bound, &props));
+        // …while a still-failing condition (multi-element array) drops
+        // the user spec and falls back to the binding default.
+        let bound: UserBoundValue<bool> = serde_json::from_value(serde_json::json!({
+            "user": {"name": "mode", "condition": [2, 3]},
+            "value": true,
+        }))
+        .unwrap();
         assert!(resolve_bound_bool(&bound, &props));
 
         // bind_slots entries: a multi-key wrapper entry failure-unwraps

@@ -35,7 +35,10 @@ float tpFoliageValueNoise(vec2 p) {
 void main() {
 	float mask = texSample2D(g_Texture1, v_TexCoord).r;
 	float phase = tpFoliageValueNoise(v_TexCoord * g_Scale) * M_PI_2;
-	float t = g_Time * g_Speed;
+	// Wrap `t` at 20π: the joint period of sin(t) and sin(2.3t)
+	// (10 turns of the first, 23 of the second), so both terms are
+	// unchanged while long sessions keep float precision.
+	float t = mod(g_Time * g_Speed, 62.8318530718);
 	float sway = sin(t + phase) * 0.7 + sin(t * 2.3 + phase * 1.7) * 0.3;
 	vec2 dir = rotateVec2(vec2(0.0, 1.0), g_Direction);
 	gl_FragColor = texSample2D(g_Texture0, v_TexCoord + dir * (sway * g_Strength * mask));

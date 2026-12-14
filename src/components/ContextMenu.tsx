@@ -19,10 +19,14 @@ type Editable = HTMLInputElement | HTMLTextAreaElement;
 
 const TEXT_INPUT_TYPES = new Set(['text', 'search', 'url', 'email', 'tel', 'password', 'number', '']);
 
-/** The text field the click landed in, if any. */
+/** The text field the click landed in, if any. The `type` read is
+ *  guarded (round-53): a foreign input whose type getter throws (or
+ *  varies) reads as not-a-text-field instead of escaping the caller. */
 export function editableTarget(target: EventTarget | null): Editable | null {
-  if (target instanceof HTMLTextAreaElement) return target;
-  if (target instanceof HTMLInputElement && TEXT_INPUT_TYPES.has(target.type)) return target;
+  try {
+    if (target instanceof HTMLTextAreaElement) return target;
+    if (target instanceof HTMLInputElement && TEXT_INPUT_TYPES.has(target.type)) return target;
+  } catch { return null; }
   return null;
 }
 
@@ -49,6 +53,21 @@ function elementIsContentEditable(el: Element): boolean {
   } catch { /* unreadable */ }
   return false;
 }
+/** Explicit `contenteditable=false` on one element (attribute or the
+ *  IDL property): an editable-island boundary — walks STOP here and
+ *  read as not-editable instead of continuing to an editable ancestor
+ *  beyond it (round-53). Guarded: unreadable reads are not explicit. */
+function elementExplicitlyNonEditable(el: Element): boolean {
+  try {
+    const attr = (el as HTMLElement).getAttribute?.('contenteditable');
+    if (typeof attr === 'string' && attr.trim().toLowerCase() === 'false') return true;
+  } catch { /* fall through to the property read */ }
+  try {
+    const prop: unknown = (el as HTMLElement).contentEditable;
+    if (prop === 'false') return true;
+  } catch { /* unreadable */ }
+  return false;
+}
 function contentEditableHostOf(target: EventTarget | null): HTMLElement | null {
   try {
     let el: Element | null = target instanceof Element
@@ -57,6 +76,10 @@ function contentEditableHostOf(target: EventTarget | null): HTMLElement | null {
     const seen = new Set<Element>();
     while (el && !seen.has(el) && seen.size < 100) {
       seen.add(el);
+      // Stop at an explicit non-editable island (round-53): content
+      // inside a `contenteditable=false` subtree is NOT editable
+      // even when an editable ancestor exists beyond it.
+      if (elementExplicitlyNonEditable(el)) return null;
       const editable = elementIsContentEditable(el);
       if (editable) {
         let host: Element | null = el;
@@ -65,6 +88,10 @@ function contentEditableHostOf(target: EventTarget | null): HTMLElement | null {
           hostSeen.add(host);
           let attr: string | null = null;
           try { attr = (host as HTMLElement).getAttribute?.('contenteditable') ?? null; } catch { attr = null; }
+          // Stop at an explicit island boundary on the way to the
+          // claiming host too (round-53): a false ancestor between
+          // the editable element and the host voids the claim.
+          if (elementExplicitlyNonEditable(host)) return null;
           if (attr !== null && attr.toLowerCase() !== 'false') return host as HTMLElement;
           try { host = host.parentElement; } catch { break; }
         }
@@ -413,7 +440,15 @@ export function contextMenuItems(
 ): ContextMenuItem[] {
   const items: ContextMenuItem[] = [];
   const field = editableTarget(target);
-  const selected = field ? '' : window.getSelection()?.toString() ?? '';
+  // Guarded selection read (round-53): a throwing getSelection()/
+  // toString() (or a non-string result) reads as no selection instead
+  // of escaping contextMenuItems before the menu can open.
+  const selected = field ? '' : ((): string => {
+    try {
+      const text: unknown = window.getSelection()?.toString();
+      return typeof text === 'string' ? text : '';
+    } catch { return ''; }
+  })();
   // contentEditable host (round-52): a right-click inside an editable
   // subtree gets the full Cut/Copy/Paste/Select-all set via the WINDOW
   // selection APIs below (there is no field.value/selectionStart).
@@ -622,6 +657,15 @@ export function contextMenuItems(
         let inside = false;
         try { inside = host.contains(range.startContainer) && host.contains(range.endContainer); } catch { inside = false; }
         if (!inside) return null;
+        // Editable-host containment (round-53): DOM containment in the
+        // host is not enough — a range inside a `contenteditable=false`
+        // island within the host (or under a host that flipped) is not
+        // an editable selection. Both endpoints' editable host must
+        // BE this host.
+        try {
+          if (contentEditableHostOf(range.startContainer) !== host) return null;
+          if (contentEditableHostOf(range.endContainer) !== host) return null;
+        } catch { return null; }
         let text = '';
         try { text = range.toString(); } catch { text = ''; }
         return { sel, range, text };
@@ -639,6 +683,20 @@ export function contextMenuItems(
       }
       const atStart = ceSelection();
       if (!atStart || atStart.text === '') return;
+      // Range-identity snapshot captured NOW (round-53): primitive
+      // container/offset values, so a live Range mutated during the
+      // clipboard await below cannot move the goalposts.
+      const atStartRangeSnap = ((): { startContainer: Node; startOffset: number; endContainer: Node; endOffset: number } | null => {
+        try {
+          return {
+            startContainer: atStart.range.startContainer,
+            startOffset: atStart.range.startOffset,
+            endContainer: atStart.range.endContainer,
+            endOffset: atStart.range.endOffset,
+          };
+        } catch { return null; }
+      })();
+      if (!atStartRangeSnap) return;
       try {
         if (typeof navigator.clipboard?.writeText !== 'function') throw new Error('Clipboard is unavailable');
         await navigator.clipboard.writeText(atStart.text);
@@ -658,6 +716,17 @@ export function contextMenuItems(
       if (!hostStillEditable()) return;
       const nowSel = ceSelection();
       if (!nowSel || nowSel.text !== atStart.text) return;
+      // Range-IDENTITY recheck (round-53): the post-clipboard range
+      // must be the very range captured at start (same containers +
+      // offsets), not merely a different range that happens to hold
+      // the same text — deleteContents on the wrong range would cut
+      // the wrong content.
+      try {
+        if (nowSel.range.startContainer !== atStartRangeSnap.startContainer
+          || nowSel.range.startOffset !== atStartRangeSnap.startOffset
+          || nowSel.range.endContainer !== atStartRangeSnap.endContainer
+          || nowSel.range.endOffset !== atStartRangeSnap.endOffset) return;
+      } catch { return; }
       try {
         nowSel.range.deleteContents();
         try { nowSel.sel.removeAllRanges(); nowSel.sel.addRange(nowSel.range); } catch { /* caret collapse best-effort */ }
@@ -820,6 +889,10 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
   // (Ctrl+A behind the menu) refreshes the Copy item from this, instead of
   // bailing just because there is no field snapshot.
   const buildSelectionSnapshotRef = useRef<SelectionSnapshot | null>(null);
+  // ContentEditable host at menu-build time (round-53): activateMenuItem
+  // verifies THIS host is still the editable host (connected, editable,
+  // non-inert) before closing/running any CE command.
+  const buildCeHostRef = useRef<HTMLElement | null>(null);
   const close = useCallback(() => { menuClosingRef.current = true; setMenu(null); }, []);
   /** Close and give keyboard focus back to whatever opened the menu. */
   const closeAndRestore = useCallback(() => {
@@ -1022,10 +1095,29 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
       const drifted = !windowSelectionMatches(selSnap);
       const currentSel = menuRef.current;
       if (currentSel) {
+        // CE menus (a Cut item rides alongside Copy — round-53): Cut
+        // disables on drift exactly like Copy, and both keep their
+        // inert/no-live-selection disabled reasons instead of the
+        // bare drifted flag re-enabling them. Plain-selection menus
+        // (Copy only) keep the drift-only rule.
+        const hasCutItem = currentSel.items.some((it) => it.label === 'Cut');
+        let ceSelectionEmpty = false;
+        let ceInertNow = false;
+        if (hasCutItem) {
+          try {
+            const liveSel = window.getSelection();
+            const liveText: unknown = liveSel?.toString();
+            ceSelectionEmpty = typeof liveText !== 'string' || liveText === '';
+            if (liveSel && liveSel.rangeCount > 0) {
+              const liveHost = contentEditableHostOf(liveSel.getRangeAt(0).startContainer);
+              if (liveHost) ceInertNow = fieldIsInert(liveHost as unknown as Editable);
+            }
+          } catch { ceSelectionEmpty = true; }
+        }
         let changed = false;
         const nextItems = currentSel.items.map((it) => {
-          if (it.label !== 'Copy') return it;
-          const disabled = drifted;
+          if (it.label !== 'Copy' && it.label !== 'Cut') return it;
+          const disabled = hasCutItem ? (drifted || ceSelectionEmpty || ceInertNow) : drifted;
           if (it.disabled === disabled) return it;
           changed = true;
           return { ...it, disabled };
@@ -1328,6 +1420,29 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
       } catch { stateBlocked = true; }
       if (stateBlocked) return;
       if ((item.label === 'Cut' || item.label === 'Copy') && drifted) return;
+    } else if (!fieldSnap && buildCeHostRef.current
+      && (item.label === 'Cut' || item.label === 'Copy' || item.label === 'Paste' || item.label === 'Select all')) {
+      // CE verify-first (round-53): the captured host must STILL be
+      // the editable host (connected, contenteditable, non-inert, and
+      // contentEditableHostOf(host) is still host itself) before the
+      // menu closes — a host flip behind the menu keeps the menu
+      // open instead of closing into a silent run() return. Cut/
+      // Copy additionally abort on selection drift (their content is
+      // build-time); Paste/Select-all act on current state, so only
+      // the host-state leg blocks them.
+      const ceHost = buildCeHostRef.current;
+      const drifted = refreshMenuForFieldDrift();
+      let ceBlocked = false;
+      try {
+        ceBlocked = !ceHost.isConnected || !elementIsContentEditable(ceHost) || elementExplicitlyNonEditable(ceHost)
+          || contentEditableHostOf(ceHost) !== ceHost
+          || fieldIsInert(ceHost as unknown as Editable);
+      } catch { ceBlocked = true; }
+      if (ceBlocked) return;
+      // Cut/Copy content is build-time (drift blocks); Paste/Select-all
+      // act on current state (field parity above), so drift alone
+      // does not block them — only the host-state leg does.
+      if ((item.label === 'Cut' || item.label === 'Copy') && drifted) return;
     } else if (item.label === 'Cut' || item.label === 'Copy') {
       if (refreshMenuForFieldDrift()) return;
     }
@@ -1516,10 +1631,17 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
         } catch { snapStart = null; snapEnd = null; }
         buildFieldSnapshotRef.current = { field: buildField, value: snapValue, start: snapStart, end: snapEnd };
         buildSelectionSnapshotRef.current = null;
+        buildCeHostRef.current = null;
       } else {
         buildFieldSnapshotRef.current = null;
         const selSnap = snapshotWindowSelection();
-        buildSelectionSnapshotRef.current = selSnap && selSnap.text ? selSnap : null;
+        // CE build (round-53): snapshot the host (and the selection
+        // even when empty) so activateMenuItem can verify-first —
+        // a caret/selection drift or a host flip behind the menu
+        // aborts BEFORE close, not silently inside run() after it.
+        const ceHostAtBuild = contentEditableHostOf(event.target);
+        buildCeHostRef.current = ceHostAtBuild;
+        buildSelectionSnapshotRef.current = selSnap && (selSnap.text || ceHostAtBuild) ? selSnap : null;
       }
       setHighlight(-1);
       setKeyboardActive(false);
@@ -1658,6 +1780,7 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
     };
     const capturedSnap = buildFieldSnapshotRef.current;
     const capturedSelSnap = buildSelectionSnapshotRef.current;
+    const capturedCeHost = buildCeHostRef.current;
     const onFieldDriftEvent = () => { refreshMenuForFieldDrift(); };
     document.addEventListener('input', onFieldDriftEvent, true);
     document.addEventListener('selectionchange', onFieldDriftEvent);
@@ -1710,6 +1833,7 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
       document.removeEventListener('selectionchange', onFieldDriftEvent);
       if (buildFieldSnapshotRef.current === capturedSnap) buildFieldSnapshotRef.current = null;
       if (buildSelectionSnapshotRef.current === capturedSelSnap) buildSelectionSnapshotRef.current = null;
+      if (buildCeHostRef.current === capturedCeHost) buildCeHostRef.current = null;
       window.removeEventListener('pointerdown', onPointer, true);
       window.removeEventListener('keydown', onKey, true);
       document.removeEventListener('keydown', onNavKey, true);

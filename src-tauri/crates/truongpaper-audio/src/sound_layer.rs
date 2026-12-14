@@ -493,14 +493,30 @@ fn wav_any_fmt_zero_rate(bytes: &[u8]) -> bool {
                         // ones, i.e. the mask's top bit is set. Every
                         // other mismatch is shift-safe: `popcount >=
                         // n_channels` only clears top bits one by one
-                        // (shifts <= 31), mask 0 with a small channel
-                        // count shifts by 0, and a too-few mask without
-                        // the top bit shifts by (highest set bit + 1).
+                        // (shifts <= 31) — except the all-ones mask,
+                        // whose complement has 32 leading ones and
+                        // underflows that branch's `31 - leading_ones`
+                        // (see the guard below) — mask 0 with a small
+                        // channel count shifts by 0, and a too-few mask
+                        // without the top bit shifts by (highest set
+                        // bit + 1).
                         let channels = bytes.get(pos + 8 + 2..pos + 8 + 4).map(le16);
                         let mask = bytes.get(pos + 8 + 20..pos + 8 + 24).map(le32);
                         if let (Some(ch), Some(mask)) = (channels, mask) {
                             let channel_diff = i32::from(ch) - mask.count_ones() as i32;
                             if channel_diff > 0 && (channel_diff >= 32 || mask & 0x8000_0000 != 0) {
+                                return true;
+                            }
+                            // All-ones mask with fewer channels: the
+                            // too-many branch computes
+                            // `31 - (!mask).leading_ones()` = 31 - 32,
+                            // which underflows (panic in debug builds,
+                            // wraps to a nonsense shift in release) on
+                            // its first stripping iteration. Refuse it
+                            // pre-probe too. (channel_diff == 0 — 32
+                            // channels, all ones — never enters the loop:
+                            // shift-safe, kept.)
+                            if mask == 0xFFFF_FFFF && channel_diff != 0 {
                                 return true;
                             }
                         }
@@ -7780,6 +7796,22 @@ mod tests {
         assert!(
             declared_zero_sample_rate(&wav_extensible(40, 0)),
             "mask 0 with channel_diff 40 >= 32 (fix_channel_mask shift-overflow shape)"
+        );
+        // All-ones mask with popcount > channels: the too-many branch's
+        // `31 - (!mask).leading_ones()` underflows (32 leading ones in
+        // the complement) — refused pre-probe at any channel count
+        // below 32, while exactly 32 channels never enters the loop.
+        assert!(
+            declared_zero_sample_rate(&wav_extensible(8, 0xFFFF_FFFF)),
+            "all-ones mask, popcount 32 > 8 (fix_channel_mask underflow shape)"
+        );
+        assert!(
+            declared_zero_sample_rate(&wav_extensible(0, 0xFFFF_FFFF)),
+            "all-ones mask, popcount 32 > 0 (fix_channel_mask underflow shape)"
+        );
+        assert!(
+            !declared_zero_sample_rate(&wav_extensible(32, 0xFFFF_FFFF)),
+            "all-ones mask with 32 channels: diff 0, loop never runs"
         );
     }
 

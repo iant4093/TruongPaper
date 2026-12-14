@@ -499,21 +499,28 @@ async function installSnapshot(onProgress: (downloaded: number, total: number | 
   const installFn = postDownloadMethods.install;
   // Detach the desktop wallpaper hosts before the installer replaces the executable.
   await safeInvoke('runtime_shutdown_for_update');
-  // Re-gate install usability AFTER the shutdown invoke and BEFORE the
-  // install call: the shutdown await is a window in which the methods
-  // could have been removed/replaced (or their getters turned hostile).
-  // Refuse cleanly pre-install, exactly like the gates above — drop the
-  // pending update (listeners told `null`), release it exactly once,
-  // and error without invoking install.
-  if (!hasUsableUpdateMethods(update)) {
-    if (pending === update) {
-      pending = null;
-      notify(null);
-    }
-    closeUpdate(update);
-    throw new Error('No update available');
-  }
   try {
+    // Re-gate install usability AFTER the shutdown invoke and BEFORE the
+    // install call, using ONLY the CAPTURED `installFn` from the
+    // post-download gate above: the shutdown await is a window in which
+    // fresh `update.download`/`update.install` reads could have been
+    // removed/replaced (or their getters turned hostile), and a fresh
+    // BOTH-method re-read would spuriously fail on a `download` getter
+    // this install never calls again while the captured install
+    // reference is still perfectly usable. `typeof` on the captured
+    // local involves no getter read at all.
+    // A failure HERE is inside this try (not a bare throw): the hosts
+    // are already torn down by the shutdown invoke, so it routes
+    // through the install-failure recovery below (dialog + restart)
+    // instead of stranding the desktop without wallpapers.
+    if (typeof installFn !== 'function') {
+      if (pending === update) {
+        pending = null;
+        notify(null);
+      }
+      closeUpdate(update);
+      throw new Error('No update available');
+    }
     // Invoke the reference captured at the post-download gate (never a
     // re-read of `update.install`), with `update` as the receiver.
     await installFn.call(update);

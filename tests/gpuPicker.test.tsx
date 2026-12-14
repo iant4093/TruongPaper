@@ -2355,4 +2355,108 @@ describe('GpuPicker', () => {
     expect(screen.getByText(/This computer has one GPU\./)).toBeTruthy();
     single.unmount();
   });
+
+  it('round-53 #96: value-change RESET during BACKOFF — a pending retry timer from the OLD value never fires a load after the value changes, and the new value starts from (loading…), not the old value\'s (couldn\'t load list) branding', async () => {
+    vi.useFakeTimers();
+    try {
+      const gpuCalls = () => invokeMock.mock.calls.filter(([cmd]) => cmd === 'gpu_list_adapters').length;
+      let releaseNewLoad!: (list: unknown) => void;
+      const newLoadGate = new Promise<unknown>((resolve) => { releaseNewLoad = resolve; });
+      invokeMock
+        .mockRejectedValueOnce(new Error('enumeration down53'))
+        .mockImplementationOnce(() => newLoadGate)
+        .mockResolvedValue(twoGpus);
+      const onChange = vi.fn();
+      const { rerender } = render(<GpuPicker value="adapter:Old Gone GPU" onChange={onChange} />);
+      await act(async () => {});
+      await act(async () => {});
+      const combo = screen.getByRole('combobox', { name: 'Graphics card' });
+      expect(combo.textContent).toContain("Old Gone GPU (couldn't load list)");
+      expect(gpuCalls()).toBe(1); // retry scheduled at +500ms for the OLD value
+      // Value changes BEFORE the retry fires: branding resets to loading
+      // (the new value's load is gated, so the placeholder is observable).
+      await act(async () => { rerender(<GpuPicker value="adapter:New Gone GPU" onChange={onChange} />); });
+      expect(combo.textContent).toContain('New Gone GPU (loading…)');
+      expect(combo.textContent).not.toContain("couldn't load list");
+      await act(async () => { releaseNewLoad(twoGpus); });
+      await act(async () => {});
+      // The new value's own load landed (missing name judged against it).
+      expect(combo.textContent).toContain('New Gone GPU (not found)');
+      expect(gpuCalls()).toBe(2);
+      // Past the OLD value's retry due time: its timer was cleared by the
+      // effect cleanup — no extra load may fire for the superseded value.
+      await act(async () => { await vi.advanceTimersByTimeAsync(600); });
+      await act(async () => {});
+      expect(gpuCalls()).toBe(2);
+      // The NEW value's own 2500ms post-change reload still fires on time.
+      await act(async () => { await vi.advanceTimersByTimeAsync(1900); });
+      await act(async () => {});
+      expect(gpuCalls()).toBe(3);
+      expect(combo.textContent).toContain('New Gone GPU (not found)');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('round-53 #96: value-change RESET while a load is IN FLIGHT — the stale load settling after the change (success AND failure twins) never publishes over the new value\'s list/branding', async () => {
+    // Success twin: stale success with a different list.
+    {
+      vi.useFakeTimers();
+      try {
+        const freshList = [{ name: 'Fresh53 GPU', kind: 'dedicated', inUse: true, recommended: true }];
+        const staleList = [{ name: 'Stale53 GPU', kind: 'integrated', inUse: true, recommended: true }];
+        let releaseStale!: (list: unknown) => void;
+        const staleGate = new Promise<unknown>((resolve) => { releaseStale = resolve; });
+        invokeMock.mockImplementationOnce(() => staleGate).mockResolvedValue(freshList);
+        const onChange = vi.fn();
+        const view = render(<GpuPicker value="adapter:Old53 GPU" onChange={onChange} />);
+        await act(async () => {});
+        const combo = screen.getByRole('combobox', { name: 'Graphics card' });
+        expect(combo.textContent).toContain('Old53 GPU (loading…)');
+        // Value changes while the first load is still gated: the new
+        // value's load lands first and publishes.
+        await act(async () => { view.rerender(<GpuPicker value="adapter:Fresh53 GPU" onChange={onChange} />); });
+        await act(async () => {});
+        await act(async () => {});
+        expect(combo.textContent).toContain('Fresh53 GPU (dedicated)');
+        expect(screen.getByRole('status').textContent).toBe('In use: Fresh53 GPU');
+        // The stale load now settles with a DIFFERENT list: the value-change
+        // cleanup bumped its token, so it must never publish.
+        await act(async () => { releaseStale(staleList); });
+        await act(async () => {});
+        expect(combo.textContent).toContain('Fresh53 GPU (dedicated)');
+        expect(combo.textContent).not.toContain('Stale53 GPU');
+        expect(screen.getByRole('status').textContent).toBe('In use: Fresh53 GPU');
+      } finally {
+        vi.useRealTimers();
+        cleanup();
+        invokeMock.mockReset();
+      }
+    }
+    // Failure twin: stale rejection after the change brands nothing.
+    {
+      vi.useFakeTimers();
+      try {
+        const freshList = [{ name: 'Fresh53 GPU', kind: 'dedicated', inUse: true, recommended: true }];
+        let rejectStale!: (err: Error) => void;
+        const staleGate = new Promise<unknown>((_resolve, reject) => { rejectStale = reject; });
+        invokeMock.mockImplementationOnce(() => staleGate).mockResolvedValue(freshList);
+        const onChange = vi.fn();
+        const view = render(<GpuPicker value="adapter:Old53 GPU" onChange={onChange} />);
+        await act(async () => {});
+        const combo = screen.getByRole('combobox', { name: 'Graphics card' });
+        await act(async () => { view.rerender(<GpuPicker value="adapter:Fresh53 GPU" onChange={onChange} />); });
+        await act(async () => {});
+        await act(async () => {});
+        expect(combo.textContent).toContain('Fresh53 GPU (dedicated)');
+        await act(async () => { rejectStale(new Error('stale enumeration down53')); });
+        await act(async () => {});
+        expect(combo.textContent).toContain('Fresh53 GPU (dedicated)');
+        expect(combo.textContent).not.toContain("couldn't load list");
+        expect(combo.textContent).not.toContain('(loading…)');
+      } finally {
+        vi.useRealTimers();
+      }
+    }
+  });
 });

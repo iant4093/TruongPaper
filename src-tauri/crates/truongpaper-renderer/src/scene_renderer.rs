@@ -946,6 +946,7 @@ pub const SCENE_COMPOSITE_WGSL: &str = r#"
 struct SimpleUniforms {
     mvp: mat4x4<f32>,
     color: vec4<f32>,
+    tint: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> u: SimpleUniforms;
 @group(0) @binding(1) var src_tex: texture_2d<f32>;
@@ -991,7 +992,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
 @fragment
 fn fs_layer_color(in: VsOut) -> @location(0) vec4<f32> {
-    let src = textureSample(src_tex, src_sampler, in.uv);
+    // `u.color` carries only the blend mode here (x component), so the
+    // layer tint rides the dedicated `tint` uniform and multiplies the
+    // source before the blend maths (identity for untinted layers).
+    let src = textureSample(src_tex, src_sampler, in.uv) * u.tint;
     let dst = textureLoad(scene_backdrop, vec2<i32>(in.position.xy), 0);
     // NaN alpha is fully transparent (clamp alone propagates NaN).
     let alpha = select(clamp(src.a, 0.0, 1.0), 0.0, src.a != src.a);
@@ -1218,6 +1222,11 @@ pub fn blend_bounded_wgsl(base: &str, blend: BlendMode) -> String {
 struct SimpleUniforms {
     mvp: [f32; 16],
     color: [f32; 4],
+    /// Source multiplier for the composite module's `fs_layer_color`
+    /// (identity except where a tint must ride alongside the blend-mode
+    /// `color`); the other simple WGSL modules ignore the trailing
+    /// field, and their bindings simply carry the extra bytes.
+    tint: [f32; 4],
 }
 
 impl SimpleUniforms {
@@ -1225,6 +1234,15 @@ impl SimpleUniforms {
         Self {
             mvp: mvp.to_cols_array(),
             color: color.to_array(),
+            tint: Vec4::ONE.to_array(),
+        }
+    }
+
+    fn new_with_tint(mvp: Mat4, color: Vec4, tint: Vec4) -> Self {
+        Self {
+            mvp: mvp.to_cols_array(),
+            color: color.to_array(),
+            tint: tint.to_array(),
         }
     }
 }
@@ -5475,10 +5493,14 @@ impl SceneRenderer {
                 refunded: false,
                 retry: false,
             });
-        } else if fx.direct.is_none() && fx.output_desired && layer.id.is_some() {
+        } else if fx.output_desired && layer.id.is_some() {
             // Load-time budget failure left no output entry: retry
             // the desired allocation now that shrinking jobs refund
-            // first (pass 1) — it may fit this time.
+            // first (pass 1) — it may fit this time. Populated even
+            // when `fx.direct` is set: a direct layer is only direct
+            // because `direct_draw_blend` saw no output entry at load
+            // (its budget failure), so gating the retry on
+            // `direct.is_none()` starved it forever.
             jobs.push(RebuildJob {
                 kind: RebuildKind::Output,
                 old_w: 0,
@@ -9809,29 +9831,45 @@ impl SceneRenderer {
                     if !graph.effective_visible(li) {
                         continue;
                     }
+                    let (uniform_color, uniform_tint) = if color_blend {
+                        // `fs_layer_color` reads the mode from `color.x`
+                        // only; the tint rides the `tint` uniform so a
+                        // non-group composition's tint applies under
+                        // color blending too (it was dropped entirely
+                        // when the mode splat replaced the whole color).
+                        // Group compositions already tinted at the
+                        // group base above keep the identity tint.
+                        let tint = if fx.is_composition && fx.group.is_none() {
+                            direct_tint(layer.color, layer.brightness, layer.alpha)
+                        } else {
+                            Vec4::ONE
+                        };
+                        (Vec4::splat(layer.color_blend_mode as f32), tint)
+                    } else if fx.is_composition && fx.group.is_none() {
+                        // Non-group composition (samples-scene copy at
+                        // DrawBase): that copy stays untinted (it is the
+                        // scene snapshot the effects sample), so the
+                        // layer tint multiplies once HERE at the final
+                        // composite. Group compositions already tinted
+                        // at the group base above.
+                        (
+                            direct_tint(layer.color, layer.brightness, layer.alpha),
+                            Vec4::ONE,
+                        )
+                    } else {
+                        (Vec4::ONE, Vec4::ONE)
+                    };
                     queue.write_buffer(
                         &draw.uniform,
                         0,
-                        bytemuck::bytes_of(&SimpleUniforms::new(
+                        bytemuck::bytes_of(&SimpleUniforms::new_with_tint(
                             if fx.fullscreen {
                                 Mat4::IDENTITY
                             } else {
                                 matrices.model_view_projection
                             },
-                            if color_blend {
-                                Vec4::splat(layer.color_blend_mode as f32)
-                            } else if fx.is_composition && fx.group.is_none() {
-                                // Non-group composition (samples-scene
-                                // copy at DrawBase): that copy stays
-                                // untinted (it is the scene snapshot the
-                                // effects sample), so the layer tint
-                                // multiplies once HERE at the final
-                                // composite. Group compositions already
-                                // tinted at the group base above.
-                                direct_tint(layer.color, layer.brightness, layer.alpha)
-                            } else {
-                                Vec4::ONE
-                            },
+                            uniform_color,
+                            uniform_tint,
                         )),
                     );
                     // A passthrough composition's output is the scene behind it plus its effects;

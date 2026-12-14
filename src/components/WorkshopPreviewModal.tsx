@@ -1058,7 +1058,10 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
     }
   };
 
-  const open = !!preview && !authModalOpen;
+  // Open gated on a USABLE guarded preview id (non-empty string snapshot):
+  // a preview row whose workshopId is missing/non-string/throwing must not
+  // open a dialog keyed to no item.
+  const open = !!preview && !!guardedPreviewId && !authModalOpen;
   const dialogRef = useRef<HTMLDivElement | null>(null);
   // Backdrop press origin (Feedback parity): a press that started IN the
   // panel and straddles onto the backdrop must not close — only a press

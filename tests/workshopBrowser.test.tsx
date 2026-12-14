@@ -7,7 +7,7 @@ vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn(async () => () => {}) })
 import { WorkshopBrowser } from '../src/components/WorkshopBrowser';
 import { WorkshopPreviewModal } from '../src/components/WorkshopPreviewModal';
 import { ResourceUsage } from '../src/components/ResourceUsage';
-import { DownloadCard, clearDownloadCancelling, markDownloadCancelling, useCancellingDownloads } from '../src/components/WallpaperCard';
+import { DownloadCard, clearDownloadCancelling, isDownloadCancelling, markDownloadCancelling, useCancellingDownloads } from '../src/components/WallpaperCard';
 import { useAppStore } from '../src/store/useAppStore';
 import { useFeedback } from '../src/store/feedback';
 import type { WorkshopBrowsePage } from '../src/types/ipc';
@@ -2197,4 +2197,99 @@ it('round-50 #95: guest/downloads HOSTILE maps — a guestAvailability entry who
   await vi.waitFor(() => expect(guestBtn.textContent).toBe('Download via GGNetwork'));
   expect(guestBtn.disabled).toBe(false);
   expect(screen.queryByText('Starting download…')).toBeNull();
+});
+
+it('round-53 #95: preview-modal cancel ACKED-FOUND during STARTING — the Cancelling mark stands while the start is in flight (no downloadsById entry/transition exists), then the start settle clears the local + shared marks via the acked-during-starting record; no not-running toast', async () => {
+  useFeedback.setState({ toasts: [] });
+  let releaseDownload!: () => void;
+  const downloadGate = new Promise<void>((resolve) => { releaseDownload = resolve; });
+  const downloadStub = vi.fn(async () => { await downloadGate; });
+  const cancelStub = vi.fn(async () => true);
+  const realDownload = useAppStore.getState().downloadWorkshopItem;
+  const realCancel = useAppStore.getState().cancelWorkshopDownload;
+  await act(async () => {
+    useAppStore.setState({
+      inspectedWorkshop: item,
+      guestAvailability: { '1234567890': 'available' },
+      downloadsById: {},
+      downloadWorkshopItem: downloadStub as never,
+      cancelWorkshopDownload: cancelStub as never,
+    });
+  });
+  invokeMock.mockImplementation(async (cmd: string) => cmd === 'steam_guest_availability' ? { '1234567890': 'available' } : {});
+  render(<WorkshopPreviewModal />);
+  try {
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Download with Steam' })); });
+    expect(downloadStub).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole('button', { name: 'Starting download…' })).toBeTruthy();
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Cancel' })); });
+    await act(async () => {});
+    expect(cancelStub).toHaveBeenCalledWith('1234567890');
+    // Acked-found while STILL starting: the mark stands (local + shared),
+    // and no downloadsById entry ever landed — there is no
+    // downloading→finished transition to clear it later.
+    expect(screen.getByRole('button', { name: 'Cancelling…' })).toBeTruthy();
+    expect(isDownloadCancelling('1234567890')).toBe(true);
+    expect(useAppStore.getState().downloadsById['1234567890']).toBeUndefined();
+    // The start settles: the acked-during-starting record lets the start
+    // finally clear the marks itself instead of stranding Cancelling… .
+    await act(async () => { releaseDownload(); });
+    await act(async () => {});
+    await vi.waitFor(() => expect(screen.queryByRole('button', { name: 'Cancelling…' })).toBeNull());
+    expect(isDownloadCancelling('1234567890')).toBe(false);
+    expect(screen.queryByRole('button', { name: 'Starting download…' })).toBeNull();
+    expect((screen.getByRole('button', { name: 'Download with Steam' }) as HTMLButtonElement).disabled).toBe(false);
+    expect(useFeedback.getState().toasts.some((t) => t.message.includes('not running yet'))).toBe(false);
+  } finally {
+    try { releaseDownload(); } catch { /* already released */ }
+    await act(async () => { useAppStore.setState({ downloadWorkshopItem: realDownload, cancelWorkshopDownload: realCancel }); });
+    clearDownloadCancelling('1234567890');
+  }
+});
+
+it('round-53 #95: deduped TILE-ID leg — a browse page carrying the same workshopId twice renders exactly ONE tile (first occurrence wins; unique description id; aria-describedby resolves to it); a varying id getter keeps data-attr/description-id/click-id in agreement after a flip + rerender', async () => {
+  // Phase A — duplicate id on one page.
+  const dupSecond = { ...item, title: 'Second95 Mountain' };
+  invokeMock.mockImplementation(async (cmd: string, args?: { urlOrId?: string }) => (
+    cmd === 'steam_browse_workshop' ? { ...page, items: [item, dupSecond], totalItems: 2 }
+    : cmd === 'steam_inspect_url' ? { ...item, workshopId: args?.urlOrId ?? item.workshopId }
+    : { residentBytes: 32 * 1024 * 1024 }
+  ));
+  const first = render(<WorkshopBrowser />);
+  const tile = await screen.findByRole('button', { name: 'Preview Test mountain' });
+  expect(document.querySelectorAll('[data-workshop-tile="1234567890"]')).toHaveLength(1);
+  expect(document.querySelectorAll('[id="workshop-tile-desc-1234567890"]')).toHaveLength(1);
+  expect(tile.getAttribute('aria-describedby')).toBe('workshop-tile-desc-1234567890');
+  expect(screen.queryByText('Second95 Mountain')).toBeNull();
+  first.unmount();
+  // Phase B — varying workshopId getter (flips after the first tiles land).
+  invokeMock.mockClear();
+  let flipped = false;
+  const varying: Record<string, unknown> = { ...item, title: 'Varying95 Mountain' };
+  Object.defineProperty(varying, 'workshopId', {
+    configurable: true, enumerable: true,
+    get() { return flipped ? '2222222222' : '1111111111'; },
+  });
+  const plain222 = { ...item, workshopId: '2222222222', title: 'Plain95 Mountain' };
+  invokeMock.mockImplementation(async (cmd: string, args?: { urlOrId?: string }) => (
+    cmd === 'steam_browse_workshop' ? { ...page, items: [varying, plain222], totalItems: 2 }
+    : cmd === 'steam_inspect_url' ? { ...item, workshopId: args?.urlOrId ?? item.workshopId }
+    : { residentBytes: 32 * 1024 * 1024 }
+  ));
+  render(<WorkshopBrowser />);
+  const varyingTile = await screen.findByRole('button', { name: 'Preview Varying95 Mountain' });
+  expect(varyingTile.getAttribute('data-workshop-tile')).toBe('1111111111');
+  flipped = true; // getter now disagrees with the first snapshot
+  await act(async () => { fireEvent.change(screen.getByLabelText('Search Steam Workshop'), { target: { value: 'x' } }); });
+  const tileAfter = screen.getByRole('button', { name: 'Preview Varying95 Mountain' });
+  const dataId = tileAfter.getAttribute('data-workshop-tile');
+  expect(dataId).toBeTruthy();
+  // data attr, aria-describedby target and the description element all
+  // agree on ONE id, and no two tiles share a data id after the flip.
+  expect(tileAfter.getAttribute('aria-describedby')).toBe(`workshop-tile-desc-${dataId}`);
+  expect(document.querySelector(`[id="workshop-tile-desc-${dataId}"]`)).toBeTruthy();
+  const allDataIds = [...document.querySelectorAll('[data-workshop-tile]')].map((el) => el.getAttribute('data-workshop-tile'));
+  expect(new Set(allDataIds).size).toBe(allDataIds.length);
+  await act(async () => { fireEvent.click(tileAfter); });
+  await vi.waitFor(() => expect(invokeMock.mock.calls.some(([cmd, args]) => cmd === 'steam_inspect_url' && (args as { urlOrId?: string })?.urlOrId === dataId)).toBe(true));
 });

@@ -1230,6 +1230,24 @@ export const SettingsView: React.FC = () => {
   const updateMsg = busyState.updateMsg;
   const checking = busyState.checking;
   const progress = busyState.progress;
+  // Download percent clamped 0..100 on finite-guarded scalars: a hostile
+  // progress value (downloaded > total, negative, NaN/Infinity, non-number)
+  // must never render a percent outside 0..100 (or NaN%).
+  const progressDownloaded = ((): number => {
+    try {
+      const raw: unknown = progress?.downloaded;
+      return typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? raw : 0;
+    } catch { return 0; }
+  })();
+  const progressTotal = ((): number | null => {
+    try {
+      const raw: unknown = progress?.total;
+      return typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? raw : null;
+    } catch { return null; }
+  })();
+  const progressPercent = progressTotal !== null
+    ? Math.min(100, Math.max(0, Math.round((progressDownloaded / progressTotal) * 100)))
+    : 0;
   // Settle focus recovery for Check/Install: activating either disables it
   // (checking/installing/progress), dropping focus to <body>. Record which
   // held focus and hand it back on settle (the other update button, then
@@ -1535,11 +1553,17 @@ export const SettingsView: React.FC = () => {
               // consume it, and the stale record would pair with a later
               // unrelated sign-out. When the account did clear, leave the
               // record for that effect's transition refocus to consume.
+              // Success toast ONLY when the fresh account read proves the
+              // account actually cleared: a resolved-but-no-op logout (still
+              // signed in) or an unreadable account must not claim a
+              // sign-out that never happened.
+              let accountCleared = false;
               try {
                 const liveAccount: unknown = useAppStore.getState().steamAccount;
+                accountCleared = !liveAccount;
                 if (liveAccount) signOutHadFocusRef.current = false;
               } catch { signOutHadFocusRef.current = false; }
-              toast.success('Signed out of Steam');
+              if (accountCleared) toast.success('Signed out of Steam');
             }
             catch (err) {
               // Failed logout settle: the account (and button) never left,
@@ -1577,9 +1601,9 @@ export const SettingsView: React.FC = () => {
         )}
         {progress && (
           <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 10 }}>
-            {progress.total
-              ? `${Math.round((progress.downloaded / progress.total) * 100)}% downloaded`
-              : `${Math.round(progress.downloaded / 1024)} KB downloaded`}
+            {progressTotal !== null
+              ? `${progressPercent}% downloaded`
+              : `${Math.round(progressDownloaded / 1024)} KB downloaded`}
           </div>
         )}
       </div>

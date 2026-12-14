@@ -2060,12 +2060,6 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
             false
         }
         fn document_quirks_mode(lower: &[u8], original: &[u8]) -> bool {
-            fn find_subslice(hay: &[u8], needle: &[u8]) -> Option<usize> {
-                if needle.is_empty() || hay.len() < needle.len() {
-                    return None;
-                }
-                hay.windows(needle.len()).position(|w| w == needle)
-            }
             let mut i = 0usize;
             loop {
                 while i < lower.len() && matches!(lower[i], b' ' | b'\t' | b'\n' | 0x0C | b'\r') {
@@ -2097,15 +2091,33 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                 }
                 if lower[i..].starts_with(b"<!--") {
                     let rest = &lower[i + 4..];
-                    let plain = find_subslice(rest, b"-->");
-                    let bang = find_subslice(rest, b"--!>");
-                    let end = match (plain, bang) {
-                        (Some(a), Some(b)) if a <= b => Some((a, 3)),
-                        (Some(a), None) => Some((a, 3)),
-                        (Some(_a), Some(b)) => Some((b, 4)),
-                        (None, Some(b)) => Some((b, 4)),
-                        (None, None) => None,
-                    };
+                    // Single-pass cursor to the EARLIEST comment terminator
+                    // (`-->` plain or `--!>` bang): one forward scan instead
+                    // of two whole-comment searches (a leading comment can
+                    // be megabytes of attacker text before a doctype, and
+                    // re-scanning it twice for the two spellings doubles
+                    // that pre-doctype cost). Overlapping runs (`--->`,
+                    // `--!>`) resolve at the first `--` whose following
+                    // bytes complete a terminator, exactly like the two
+                    // competing searches' earliest match.
+                    let mut scan = 0usize;
+                    let mut end = None;
+                    while scan + 1 < rest.len() {
+                        if rest[scan] == b'-' && rest[scan + 1] == b'-' {
+                            match rest.get(scan + 2) {
+                                Some(b'>') => {
+                                    end = Some((scan, 3));
+                                    break;
+                                }
+                                Some(b'!') if rest.get(scan + 3) == Some(&b'>') => {
+                                    end = Some((scan, 4));
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
+                        scan += 1;
+                    }
                     match end {
                         Some((pos, len)) => {
                             i += 4 + pos + len;
@@ -4991,8 +5003,21 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                         // template): the svg/math token is
                                         // ignored outright — no foreign root
                                         // pushed (mirror of the main scanner).
+                                        // Bounded within this template
+                                        // (seq > template_open_seq): a
+                                        // select opened BEFORE the template
+                                        // in this same foreign segment is
+                                        // outside the template contents and
+                                        // does not put them in-select
+                                        // (mirrors the in-select-in-table
+                                        // twin below and the ordinary leg,
+                                        // which is already bounded by
+                                        // `template_html_base`).
                                         let tpl_svg_in_select = foreign_html_stack
-                                            .seg_has(foreign_stack.len(), "select")
+                                            .segment_rposition(foreign_stack.len(), "select")
+                                            .is_some_and(|pos| {
+                                                foreign_html_stack.seq_at(pos) > template_open_seq
+                                            })
                                             || html_ancestor_counts
                                                 .rposition_from(
                                                     "select",
@@ -5146,8 +5171,19 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                                     })
                                                 })
                                         };
+                                        // Bounded within this template
+                                        // (seq > template_open_seq, like
+                                        // `seg_select_in_table_tpl` above):
+                                        // an unbounded `seg_has` also saw a
+                                        // select opened BEFORE the template
+                                        // in this foreign segment/depth and
+                                        // wrongly ignored every start tag
+                                        // in the template contents.
                                         let in_select_ignored_tpl = foreign_html_stack
-                                            .seg_has(foreign_stack.len(), "select")
+                                            .segment_rposition(foreign_stack.len(), "select")
+                                            .is_some_and(|pos| {
+                                                foreign_html_stack.seq_at(pos) > template_open_seq
+                                            })
                                             && !matches!(
                                                 tname.as_str(),
                                                 "html"
@@ -9096,6 +9132,39 @@ mod tests {
     }
 
     #[test]
+    fn round53_template_foreign_in_select_is_bounded_within_template() {
+        let real = fixture(json!([
+            {"publishedfileid":"1234567890","consumer_appid":431960,"title":"Ocean"}
+        ]));
+        // A `select` opened BEFORE the template in the same foreign
+        // segment (inside the svg `foreignObject`, at the same foreign
+        // depth the template contents still sit at) must not put the
+        // template contents in-select: the `<style>` at the integration
+        // point inside the template is processed and enters raw text,
+        // so the `</template>` spelled in its text (and the real marker
+        // after it, still style text) never closes/counts — no marker
+        // remains. (The unbounded `seg_has` saw the pre-template select,
+        // ignored the style in-select, and the in-style `</template>`
+        // closed the template early, letting the real marker count.)
+        let page = format!(
+            "<svg><foreignObject><select><template><style></template>{real}</style></template></select></foreignObject></svg>"
+        );
+        assert!(
+            parse_browse_page(&page).is_err(),
+            "pre-template select must not in-select-ignore the template's style"
+        );
+        // Control: a `select` opened INSIDE the template (same foreign
+        // segment, seq after the template opened) still in-select-ignores
+        // the style — it never enters raw text, the `</template>` closes
+        // the template, and the real marker counts.
+        let page = parse_browse_page(&format!(
+            "<svg><foreignObject><template><select><style></template>{real}</style></select></template></foreignObject></svg>"
+        ))
+        .unwrap();
+        assert_eq!(page.items[0].preview.title, "Ocean");
+    }
+
+    #[test]
     fn decoy_markers_outside_a_real_script_tag_are_ignored() {
         let real = fixture(json!([
             {"publishedfileid":"1234567890","consumer_appid":431960,"title":"Ocean"}
@@ -10009,6 +10078,16 @@ mod tests {
             "&#10;",
             "&Tab;",
             "&NewLine;",
+            // Leading comments (plain and bang terminators, overlapping
+            // dash runs) are skipped by the single-pass terminator scan
+            // and do not decide quirks either.
+            "<!--x-->",
+            "<!--x--!>",
+            "<!--x--->",
+            "<!--x----!>",
+            "<!-->",
+            "<!--->",
+            "<!--x--><!--y--!>",
         ] {
             let page = format!("{prefix}<!DOCTYPE html>{quirks_page}");
             assert!(

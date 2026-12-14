@@ -421,9 +421,10 @@ pub fn caption_for_in(
     // instead of carrying the caller's raw spelling into the caption.
     let slug_owned = canonical_album_slug(album_slug);
     let slug = slug_owned.as_str();
-    let known = known_title
-        .map(|t| t.trim().to_string())
-        .filter(|t| !t.is_empty());
+    // `clean_title` (not a bare trim): control characters are stripped
+    // first, so a control-only or control-padded known title is treated
+    // as absent instead of reaching the overlay renderer verbatim.
+    let known = known_title.and_then(clean_title);
     let album = (!slug.is_empty())
         .then(|| known.unwrap_or_else(|| title_from_slug(slug)))
         .filter(|t| !t.trim().is_empty());
@@ -544,6 +545,55 @@ impl CameraSettings {
             || self.iso.is_some_and(|iso| iso > 0)
             || self.f_number_rational.is_some_and(|(n, d)| n > 0 && d > 0)
             || self.exposure_rational.is_some_and(|(n, d)| n > 0 && d > 0)
+    }
+
+    /// Whether EVERY caption field carries a usable reading. The JPEG
+    /// walks keep scanning later APP1 segments (merging into the
+    /// accumulator) until this holds or the walk ends — a first APP1
+    /// with only Make/Model must not shadow the exposure a second
+    /// APP1 carries.
+    fn is_complete(&self) -> bool {
+        self.make.is_some()
+            && self.model.is_some()
+            && self.focal_length_mm.is_some_and(|f| f > 0.0)
+            && (self.f_number.is_some_and(|f| f > 0.0)
+                || self.f_number_rational.is_some_and(|(n, d)| n > 0 && d > 0))
+            && (self.exposure_s.is_some_and(|t| t > 0.0)
+                || self.exposure_rational.is_some_and(|(n, d)| n > 0 && d > 0))
+            && self.iso.is_some_and(|iso| iso > 0)
+    }
+
+    /// Fills only fields this block leaves unset (or zero) from
+    /// `other`: first valid reading wins per field, mirroring the
+    /// duplicate-tag rule in [`parse_tiff`]. Rational/f64 pairs move
+    /// together.
+    fn merge_missing(&mut self, other: CameraSettings) {
+        if self.make.is_none() {
+            self.make = other.make;
+        }
+        if self.model.is_none() {
+            self.model = other.model;
+        }
+        if self.focal_length_mm.is_none_or(|f| f == 0.0) {
+            self.focal_length_mm = other.focal_length_mm;
+        }
+        if self.f_number.is_none_or(|f| f == 0.0) {
+            self.f_number = other.f_number;
+            self.f_number_rational = other.f_number_rational;
+        }
+        if self.exposure_s.is_none_or(|t| t == 0.0) {
+            self.exposure_s = other.exposure_s;
+            self.exposure_rational = other.exposure_rational;
+        }
+        if self.iso.is_none_or(|iso| iso == 0) {
+            self.iso = other.iso;
+        }
+    }
+
+    /// The accumulated block for a walk that is ending (SOS/EOF):
+    /// `Some` only when at least one field is usable.
+    fn take_if_usable(self) -> Option<CameraSettings> {
+        self.has_usable_setting().then_some(self)
     }
 
     /// `Canon EOS R7 · 12mm · f/6.3 · 1/125s · ISO 100`; `None` when nothing is known.
@@ -873,6 +923,11 @@ fn exif_settings_from_jpeg<R: Read + Seek>(reader: &mut R) -> Option<CameraSetti
         return None;
     }
     let mut scanned: u64 = 2;
+    // Accumulates fields across APP1 segments: the walk continues
+    // until every field is found (or SOS/EOF), merging each APP1's
+    // missing fields into `acc` — a partial first APP1 must not
+    // shadow fields only a later APP1 carries.
+    let mut acc = CameraSettings::default();
     for _ in 0..MAX_JPEG_HEADER_SEGMENTS {
         // Segment prefix: 0xFF, then any run of 0xFF fill bytes, then the
         // marker code. The fill run must be skipped as bytes (the first
@@ -936,7 +991,9 @@ fn exif_settings_from_jpeg<R: Read + Seek>(reader: &mut R) -> Option<CameraSetti
             continue; // Standalone markers carry no length field.
         }
         if marker == 0xDA || marker == 0xD9 {
-            return None; // Image data starts (or the file ends): no EXIF before it.
+            // Image data starts (or the file ends): whatever the
+            // APP1s walked so far found is the answer.
+            return acc.take_if_usable();
         }
         let mut len_bytes = [0u8; 2];
         reader.read_exact(&mut len_bytes).ok()?;
@@ -956,13 +1013,15 @@ fn exif_settings_from_jpeg<R: Read + Seek>(reader: &mut R) -> Option<CameraSetti
             let mut body = vec![0u8; body_len as usize];
             reader.read_exact(&mut body).ok()?;
             if body.starts_with(b"Exif\0\0") {
-                // A first APP1 whose TIFF payload does not parse — or
-                // parses to an all-defaults block with no usable
-                // setting — must not end the walk: a later APP1 may
-                // carry the real EXIF.
+                // Merge this APP1's missing fields and keep walking
+                // until every field is found: an APP1 whose TIFF does
+                // not parse, parses to all-defaults, or is merely
+                // partial must not end the walk — a later APP1 may
+                // carry the rest of the real EXIF.
                 if let Some(settings) = parse_tiff(&body[6..]) {
-                    if settings.has_usable_setting() {
-                        return Some(settings);
+                    acc.merge_missing(settings);
+                    if acc.is_complete() {
+                        return Some(acc);
                     }
                 }
             }
@@ -970,7 +1029,7 @@ fn exif_settings_from_jpeg<R: Read + Seek>(reader: &mut R) -> Option<CameraSetti
             reader.seek(SeekFrom::Current(body_len as i64)).ok()?;
         }
     }
-    None
+    acc.take_if_usable()
 }
 
 /// Finds the EXIF APP1 segment of a JPEG and reads the camera settings.
@@ -979,6 +1038,9 @@ pub fn parse_jpeg_exif(jpeg: &[u8]) -> Option<CameraSettings> {
         return None;
     }
     let mut pos = 2;
+    // Accumulates fields across APP1 segments (mirrors the streaming
+    // walk in `exif_settings_from_jpeg`).
+    let mut acc = CameraSettings::default();
     while pos + 1 < jpeg.len() {
         if jpeg[pos] != 0xFF {
             return None;
@@ -998,7 +1060,9 @@ pub fn parse_jpeg_exif(jpeg: &[u8]) -> Option<CameraSettings> {
             continue;
         }
         if marker == 0xDA || marker == 0xD9 {
-            return None; // Image data starts: no EXIF before it.
+            // Image data starts: whatever the APP1s walked so far
+            // found is the answer.
+            return acc.take_if_usable();
         }
         let (Some(&lo), Some(&hi)) = (jpeg.get(marker_at + 1), jpeg.get(marker_at + 2)) else {
             return None;
@@ -1015,18 +1079,20 @@ pub fn parse_jpeg_exif(jpeg: &[u8]) -> Option<CameraSettings> {
         let body_end = marker_at.checked_add(1)?.checked_add(len)?;
         let body = jpeg.get(body_start..body_end)?;
         if marker == 0xE1 && body.starts_with(b"Exif\0\0") {
-            // Continue to a later APP1 when this one's TIFF payload does
-            // not parse (or yields no usable setting — see the
-            // streaming reader above).
+            // Merge this APP1's missing fields and keep walking until
+            // every field is found: an APP1 that does not parse, is
+            // all-defaults, or is merely partial must not end the
+            // walk (see the streaming reader above).
             if let Some(settings) = parse_tiff(&body[6..]) {
-                if settings.has_usable_setting() {
-                    return Some(settings);
+                acc.merge_missing(settings);
+                if acc.is_complete() {
+                    return Some(acc);
                 }
             }
         }
         pos = marker_at + 1 + len;
     }
-    None
+    acc.take_if_usable()
 }
 
 struct Tiff<'a> {
@@ -1215,13 +1281,21 @@ fn parse_tiff(data: &[u8]) -> Option<CameraSettings> {
             }
             0x8769 => {
                 // An out-of-bounds (or zero) pointer does not lock:
-                // only a pointer with at least one READABLE entry
-                // claims the slot (a readable count of zero, or a
-                // count whose first entry is truncated, does not),
-                // so a later valid duplicate wins.
+                // only a pointer whose IFD carries at least one KNOWN
+                // EXIF tag claims the slot (a readable count of zero,
+                // a truncated first entry, or entries for tags this
+                // parser never reads does not), so a later valid
+                // duplicate pointer still wins.
                 if exif_ifd.is_none() {
                     if let Some(ifd) = tiff.integer(typ, count, entry) {
-                        if ifd != 0 && !tiff.entries(ifd as usize).is_empty() {
+                        let known_exif =
+                            |tag: u16| matches!(tag, 0x829A | 0x829D | 0x8827 | 0x920A);
+                        if ifd != 0
+                            && tiff
+                                .entries(ifd as usize)
+                                .iter()
+                                .any(|(tag, _, _, _)| known_exif(*tag))
+                        {
                             exif_ifd = Some(ifd);
                         }
                     }

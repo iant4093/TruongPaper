@@ -290,6 +290,59 @@ pub async fn playlist_delete(
                                 });
                             match still_deleted {
                                 Ok((true, true)) => true,
+                                Ok(_) if drawn_deleted => {
+                                    // Span-shadowed successor: the drawn
+                                    // entry still shows the deleted
+                                    // playlist, but the persisted source
+                                    // is a successor choice X (persisted
+                                    // DB-only, e.g. by a backup import,
+                                    // so it was never drawn). The strict
+                                    // still-deleted recheck above reads a
+                                    // persisted mismatch as "not the
+                                    // fallback" and the delete skipped
+                                    // this display entirely, leaving the
+                                    // deleted playlist drawn forever.
+                                    // Queue a re-apply of X on the drawn
+                                    // (span-source) entry instead: the
+                                    // refresh drain rechecks under that
+                                    // entry's apply lock that X is still
+                                    // persisted there before drawing it.
+                                    let successor = {
+                                        let conn = state.db.lock();
+                                        let playlist_gone = db::get_playlist(&conn, &playlist_id)
+                                            .map(|p| p.is_none())
+                                            .unwrap_or(false);
+                                        playlist_gone
+                                            .then(|| match db::monitor_sources(&conn) {
+                                                Ok(sources) => sources.get(monitor_id).cloned(),
+                                                Err(err) => {
+                                                    tracing::warn!(
+                                                        "playlist_delete: could not read the \
+                                                         persisted successor source for \
+                                                         {monitor_id}: {err}"
+                                                    );
+                                                    None
+                                                }
+                                            })
+                                            .flatten()
+                                            .filter(|successor| {
+                                                !source_is_deleted_playlist(
+                                                    successor,
+                                                    &deleted_source,
+                                                ) && !crate::scheduler::planned_source_is_current(
+                                                    Some(successor),
+                                                    &WallpaperSource::PhotoApi,
+                                                )
+                                            })
+                                    };
+                                    if let Some(successor) = successor {
+                                        let drawn = state.host.routed_entry_id(monitor_id);
+                                        crate::commands::backup::queue_pending_monitor_refresh(
+                                            vec![(drawn, successor)],
+                                        );
+                                    }
+                                    false
+                                }
                                 Ok(_) => false,
                                 Err(err) => {
                                     let msg = format!(

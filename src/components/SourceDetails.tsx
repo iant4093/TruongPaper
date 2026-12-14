@@ -1354,8 +1354,10 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
       let pid: unknown;
       try {
         const src = m?.activeSource;
+        // Single-read kind (round-53): branch on the captured `kind`
+        // instead of re-reading `src.kind` for the playlistId leg.
         kind = src?.kind;
-        pid = src && src.kind === 'playlist' ? src.playlistId : undefined;
+        pid = src && kind === 'playlist' ? (src as { playlistId?: unknown }).playlistId : undefined;
       } catch { return false; }
       let wantId: unknown;
       try { wantId = playlistIdSnapshot; } catch { return false; }
@@ -1751,6 +1753,13 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
     const json = playlistJson(playlist);
     if (json === lastPlaylistJsonRef.current) return;
     const prevPlaylist = lastPlaylistRef.current;
+    // Prev-playlist id snapshot (round-53): read ONCE, guarded — the
+    // same-playlist checks below compare against this snapshot
+    // instead of re-reading a possibly throwing/per-read-varying
+    // `playlistId` getter on the previous object per check.
+    const prevPlaylistId: unknown = ((): unknown => {
+      try { return prevPlaylist?.playlistId; } catch { return undefined; }
+    })();
     const prevJson = lastPlaylistJsonRef.current;
     lastPlaylistJsonRef.current = json;
     lastPlaylistRef.current = playlist;
@@ -1779,7 +1788,7 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
     // repaired park written at save landing already carries the incoming
     // copy as its base. Adopt the incoming base (keeping any edits made
     // after the remount) instead of the false changed-elsewhere warning.
-    if (trimmedPlaylistIdsEqual(prevPlaylist.playlistId, playlistIdSnapshot) && trimmedPlaylistIdsEqual(currentDraft.playlistId, playlistIdSnapshot)) {
+    if (trimmedPlaylistIdsEqual(prevPlaylistId, playlistIdSnapshot) && trimmedPlaylistIdsEqual(currentDraft.playlistId, playlistIdSnapshot)) {
       // Guarded trimmed-draft JSON: a non-string/throwing name (foreign
       // draft) reads as '' instead of throwing out of the effect.
       let trimmedDraftJson = '';
@@ -1816,13 +1825,13 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
     const dirtyVsPrev = parkIsDirty({ draft: currentDraft, baseJson: prevJson, stash: editorStashRef.current });
     const dirtyVsIncoming = draftJson !== json
       || stashDiffersFromDerivedJson(editorStashRef.current, json);
-    const samePlaylist = trimmedPlaylistIdsEqual(prevPlaylist.playlistId, playlistIdSnapshot) && trimmedPlaylistIdsEqual(currentDraft.playlistId, playlistIdSnapshot);
+    const samePlaylist = trimmedPlaylistIdsEqual(prevPlaylistId, playlistIdSnapshot) && trimmedPlaylistIdsEqual(currentDraft.playlistId, playlistIdSnapshot);
     // Different-playlist switch on a REUSED instance (no key/remount —
     // the drawer now keys by id, but a direct prop switch reuses):
     // reseed from the INCOMING playlist's parked dirty draft+stash
     // instead of resetting to its stored copy and ignoring the park
     // (which the old draft's unmount park would then overwrite).
-    if (!samePlaylist && !trimmedPlaylistIdsEqual(prevPlaylist.playlistId, playlistIdSnapshot)) {
+    if (!samePlaylist && !trimmedPlaylistIdsEqual(prevPlaylistId, playlistIdSnapshot)) {
       const incomingParkRaw = parkedDraftFor(playlistIdSnapshot);
       // Stale-incarnation parks (deleted+recreated while away) are
       // discarded, never reseeded onto the new incarnation.
@@ -1901,7 +1910,18 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
     // Guarded find + stringify: this whole reconciliation runs BEFORE
     // the try below, so an unguarded `.find`/raw stringify threw a
     // silent unhandled rejection (no toast, no save) on a hostile list.
-    const storeCopy = findStoredPlaylistById(draft.playlistId);
+    // Snapshot id (round-53): ONE guarded read of the draft id at
+    // save entry drives the store lookup, the base-advance/park-expiry
+    // keys below and `savingFor` — no `storeCopy.playlistId` (or
+    // second `draft.playlistId`) re-reads, which a throwing/
+    // per-read-varying getter could turn into a mismatched identity.
+    const savePlaylistIdSnapshot: string = ((): string => {
+      try {
+        const v: unknown = draft?.playlistId;
+        return typeof v === 'string' ? v : playlistIdSnapshot;
+      } catch { return playlistIdSnapshot; }
+    })();
+    const storeCopy = findStoredPlaylistById(savePlaylistIdSnapshot);
     const storeCopyJson = storeCopy ? safeJsonStringify(storeCopy) : undefined;
     const draftNowJson = safeJsonStringify(draftRef.current);
     // Edit-base resync (revert/exact-publish paths): if the draft has become
@@ -1910,7 +1930,7 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
     // current copy instead of warning "changed elsewhere" over a draft that
     // no longer diverges from anything.
     if (storeCopy && storeCopyJson !== undefined && draftNowJson !== undefined && draftNowJson === storeCopyJson) {
-      advanceBaseJson(storeCopyJson, storeCopy.playlistId);
+      advanceBaseJson(storeCopyJson, savePlaylistIdSnapshot);
     }
     // Repaired-park adoption (mid-save instance replacement): a save that
     // landed while this instance was reseeding from a consumed park wrote a
@@ -1922,8 +1942,8 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
       // (park baseTick still the latest base tick): a stale/lingering save
       // park matching a store copy the store legitimately returned to must
       // NOT adopt its base past the changed-elsewhere guard below.
-      if (storeCopyJson !== undefined && expireSaveParkOnRecognition(storeCopy.playlistId, storeCopyJson)) {
-        advanceBaseJson(storeCopyJson, storeCopy.playlistId);
+      if (storeCopyJson !== undefined && expireSaveParkOnRecognition(savePlaylistIdSnapshot, storeCopyJson)) {
+        advanceBaseJson(storeCopyJson, savePlaylistIdSnapshot);
       }
     }
     if (!storeCopy || storeCopyJson === undefined || storeCopyJson !== baseJsonRef.current) {
@@ -1935,7 +1955,7 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
     savingRef.current = true;
     setSaving(true);
     setPlaylistsBusy({ savingDraft: true });
-    const savingFor = draft.playlistId;
+    const savingFor = savePlaylistIdSnapshot;
     const submittedDraft = draft;
     // Name snapshot at save start (round-48): the finally block's
     // discarded-edits toast names THIS submitted draft — a live
@@ -2257,7 +2277,7 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
     // erroring on a missing id. playlistStillExistsInStore fails
     // closed (an unreadable list reads as exists), so this only
     // aborts on a provable absence.
-    if (!playlistStillExistsInStore(playlist)) {
+    if (!playlistStillExistsInStore(deletingFor)) {
       toast.error(new Error('This playlist was already deleted elsewhere, so it was not deleted again.'), 'Playlist deleted elsewhere');
       return;
     }
@@ -2276,7 +2296,7 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
         // throwing entry or an unreadable list reads as EXISTS, so undo
         // refuses to overwrite a possibly-recreated playlist instead of
         // throwing a TypeError out of rustTrim and losing the Undo.
-        if (playlistStillExistsInStore(playlist)) {
+        if (playlistStillExistsInStore(deletingFor)) {
           throw new Error(`“${deletingName}” already exists again, so undo did not overwrite it.`);
         }
         // Live load gate before the write (PlaylistsView parity): a
@@ -2314,7 +2334,7 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
         const rawMessage: unknown = err instanceof Error ? err.message : String(err);
         message = typeof rawMessage === 'string' ? rawMessage : '';
       } catch { message = ''; }
-      const rowGone = !playlistStillExistsInStore(playlist);
+      const rowGone = !playlistStillExistsInStore(deletingFor);
       if (message.startsWith('Playlist deleted, but') && rowGone) {
         deletedOk = true;
         deleteParkedPlaylistDraftFor(deletingFor);
@@ -2495,7 +2515,7 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
         stash={editorStash && trimmedPlaylistIdsEqual(editorStash.playlistId, draft.playlistId) ? editorStash : null}
         onStashChange={handleEditorStashChange} />
       <div className="inspector-buttons">
-        <button type="button" ref={saveBtnRef} className="button button-primary" disabled={!dirty || saving || deleting || sharedBusy || !playlistIsValid(draft) || !playlistsReadyGate}
+        <button type="button" data-action="save" ref={saveBtnRef} className="button button-primary" disabled={!dirty || saving || deleting || sharedBusy || !playlistIsValid(draft) || !playlistsReadyGate}
           onFocus={() => { saveHadFocusRef.current = true; }}
           onBlur={(event) => {
             if (panelDisabledRef.current) return;
@@ -2504,7 +2524,7 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
           onClick={() => void save()}>
           {saving ? 'Saving…' : 'Save changes'}
         </button>
-        {dirty && <button type="button" className="button" disabled={saving || deleting || sharedBusy}
+        {dirty && <button type="button" data-action="undo" className="button" disabled={saving || deleting || sharedBusy}
           onFocus={() => { undoHadFocusRef.current = true; }}
           onBlur={(event) => {
             if (panelDisabledRef.current) return;

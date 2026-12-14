@@ -1516,12 +1516,19 @@ export const useAppStore = create<AppState>((set, get) => {
     // BEFORE the assignment, so a throwing getter also leaves confirmed
     // state untouched.
     let cacheLimitBytes: unknown;
+    // Snapshot copy FIRST (guarded spread): the confirmed rollback target
+    // is this plain copy, never the caller's raw object — a per-read-varying
+    // or throwing getter on the source can neither pair this note's
+    // cache-limit read with a different object at assignment nor throw
+    // on a later rollback read of the confirmed value.
+    let snapshot: AppSettings;
     try {
       if (!isValidSettingsValue(settings)) return;
-      cacheLimitBytes = settings.maxPhotoCacheBytes;
+      snapshot = guardedSettingsSpread(settings);
+      cacheLimitBytes = snapshot.maxPhotoCacheBytes;
     } catch { return; }
     if (seq >= confirmedSettingsSeq) {
-      confirmedSettings = settings;
+      confirmedSettings = snapshot;
       confirmedSettingsSeq = seq;
       if (typeof cacheLimitBytes === 'number') {
         latestConfirmedCacheLimitBytes = cacheLimitBytes;
@@ -1745,8 +1752,9 @@ export const useAppStore = create<AppState>((set, get) => {
       }
       settingsCacheLandedSeq += 1;
       settingsLandedSeq += 1;
-      noteConfirmedSettings(writeSeqAtReadStart, settings);
-      set({ settings });
+      const settingsSnapshot = guardedSettingsSpread(settings);
+      noteConfirmedSettings(writeSeqAtReadStart, settingsSnapshot);
+      set({ settings: settingsSnapshot });
     } catch {
       // Transient read failure: the backend-committed limit is still
       // unconverged locally, so requeue through the retry chain (which
@@ -2081,14 +2089,27 @@ export const useAppStore = create<AppState>((set, get) => {
     // settles before the snapshot lands) is not in the snapshot's backend read, so its
     // optimistic local value must win — the pending-at-landing union alone misses it.
     const scheduledSinceSeq = wallpaperWrites.scheduleGeneration();
-    for (const w of wallpapers) {
-      const propPrefix = `prop:${w.wallpaperId}:`;
-      snapshot.set(w.wallpaperId, {
-        propKeys: wallpaperWrites.pendingKeys(propPrefix).map((key) => key.slice(propPrefix.length)),
-        adjustments: wallpaperWrites.hasPending(adjustmentWriteKey(w.wallpaperId)),
-        scheduledSinceSeq,
-      });
-    }
+    // Guarded per-entry reads: `wallpaperId` is read ONCE into a captured
+    // local under its own guard — a hostile entry (throwing getter,
+    // null/non-object entry, non-string id) is SKIPPED instead of escaping
+    // the capture and aborting the landing that asked for it, and a
+    // per-read-varying getter can never pair one read's id with another
+    // read's write keys.
+    try {
+      for (const w of wallpapers) {
+        let wallpaperId: unknown;
+        try { wallpaperId = (w as { wallpaperId?: unknown } | null | undefined)?.wallpaperId; } catch { continue; }
+        if (typeof wallpaperId !== 'string') continue;
+        try {
+          const propPrefix = `prop:${wallpaperId}:`;
+          snapshot.set(wallpaperId, {
+            propKeys: wallpaperWrites.pendingKeys(propPrefix).map((key) => key.slice(propPrefix.length)),
+            adjustments: wallpaperWrites.hasPending(adjustmentWriteKey(wallpaperId)),
+            scheduledSinceSeq,
+          });
+        } catch { /* hostile pending-key read: skip this entry */ }
+      }
+    } catch { /* hostile iteration: keep the entries captured so far */ }
     return snapshot;
   };
 
@@ -2241,9 +2262,27 @@ export const useAppStore = create<AppState>((set, get) => {
         return nextItems.some((i) => modeAllows(p, i.kind)) ? [{ ...p, items: nextItems }] : [];
       } catch { return [p]; }
     });
-    const dropped = new Set(
-      state.playlists.map((p) => p.playlistId).filter((id) => !playlists.some((p) => p.playlistId === id)),
-    );
+    // Guarded dropped-compute: every `playlistId` read (original AND
+    // surviving lists) is captured once under its own guard — a throwing
+    // getter skips that entry instead of escaping the scrub and aborting
+    // the whole deletion landing (tombstones, presets, monitor fallback).
+    const survivingPlaylistIds = new Set<string>();
+    try {
+      for (const p of playlists) {
+        try {
+          const id: unknown = (p as { playlistId?: unknown } | null | undefined)?.playlistId;
+          if (typeof id === 'string') survivingPlaylistIds.add(id);
+        } catch { /* hostile surviving entry: not a known survivor */ }
+      }
+    } catch { /* hostile iteration: keep ids captured so far */ }
+    const dropped = new Set<string>();
+    try {
+      for (const p of state.playlists) {
+        let id: unknown;
+        try { id = (p as { playlistId?: unknown } | null | undefined)?.playlistId; } catch { continue; }
+        if (typeof id === 'string' && !survivingPlaylistIds.has(id)) dropped.add(id);
+      }
+    } catch { /* hostile iteration: keep drops captured so far */ }
     // Tombstone + seq-bump every playlist this deletion empties: an in-flight
     // `savePlaylist` for a dropped id must not resurrect it when its ack lands
     // (a fresh explicit save after the scrub clears the tombstone, as usual).
@@ -3019,6 +3058,11 @@ export const useAppStore = create<AppState>((set, get) => {
         // whole load at the confirmed-settings note.
         const photoStatusValid = isValidPhotoStatusValue(photoStatus);
         const settingsValid = isValidSettingsValue(settings);
+        // Snapshot copy (guarded spread) captured ONCE here: this exact
+        // plain object is both published below and noted confirmed, so a
+        // hostile/per-read-varying getter on the raw resolution can never
+        // pair the publish with a different object than the note.
+        const settingsSnapshot = settingsValid ? guardedSettingsSpread(settings) : settings;
         // Wallpaper-list guard (same rule): a malformed
         // `library_list_wallpapers` resolution (non-array, null/primitive
         // entry, missing/non-string id, non-string present title,
@@ -3096,7 +3140,7 @@ export const useAppStore = create<AppState>((set, get) => {
                   || (diagnosticsArrivalSeqById.get(id) ?? 0) > startDiagnosticsSeq
                   || !diagnosticsAtLoadStart.has(id)),
             ),
-            settings: settingsStale || !settingsValid ? state.settings : settings,
+            settings: settingsStale || !settingsValid ? state.settings : settingsSnapshot,
             selectedMonitorId: keepLiveMonitors ? state.selectedMonitorId
               : state.selectedMonitorId !== null && snapshotMonitorIds.has(state.selectedMonitorId)
                 ? state.selectedMonitorId
@@ -3111,7 +3155,7 @@ export const useAppStore = create<AppState>((set, get) => {
         // Landed epoch: this publish is fresher than any settings consumption
         // re-read that started before it, so bump `settingsLandedSeq` (the
         // consumption `stillCurrent` guard reads it) alongside confirming.
-        if (!settingsStale && settingsValid) { settingsLandedSeq += 1; noteConfirmedSettings(startSettingsSeq, settings); }
+        if (!settingsStale && settingsValid) { settingsLandedSeq += 1; noteConfirmedSettings(startSettingsSeq, settingsSnapshot); }
         // This authoritative snapshot actually landed for wallpapers: ids it carries
         // spend any earlier delete tombstone (a discarded/stale snapshot spends none,
         // and neither does a malformed wallpaper list).
@@ -3191,6 +3235,10 @@ export const useAppStore = create<AppState>((set, get) => {
       // soft-fail in place — prior value kept, no seq bump, no note.
       const photoStatusValid = isValidPhotoStatusValue(photoStatus);
       const settingsValid = isValidSettingsValue(settings);
+      // Snapshot copy (guarded spread) captured ONCE here, like the light
+      // path: this exact plain object is both published below and noted
+      // confirmed, never the raw resolution re-read at either site.
+      const settingsSnapshot = settingsValid ? guardedSettingsSpread(settings) : settings;
       // Wallpaper-list guard (same rule as the light path): a malformed
       // `library_list_wallpapers` resolution soft-fails ONLY the wallpaper
       // slice — prior list kept in the publish below, no landed-seq bump,
@@ -3315,7 +3363,7 @@ export const useAppStore = create<AppState>((set, get) => {
                 || !diagnosticsAtLoadStart.has(id)),
           ),
           selectedWallpaperId: effectiveWallpapers.some((w) => w.wallpaperId === state.selectedWallpaperId) ? state.selectedWallpaperId : null,
-          settings: settingsStale || !settingsValid ? state.settings : settings,
+          settings: settingsStale || !settingsValid ? state.settings : settingsSnapshot,
           playlists: effectivePlaylists,
           // Exact gate for views normalizing a stored playlist filter: true only
           // when this load's `playlist_list` actually succeeded (null = soft
@@ -3347,7 +3395,7 @@ export const useAppStore = create<AppState>((set, get) => {
       relaunchInvalidatedRefreshLive();
       // Landed epoch, like the light path: bump so a consumption re-read
       // started before this publish cannot overwrite it after the fact.
-      if (!settingsStale && settingsValid) { settingsLandedSeq += 1; noteConfirmedSettings(startSettingsSeq, settings); }
+      if (!settingsStale && settingsValid) { settingsLandedSeq += 1; noteConfirmedSettings(startSettingsSeq, settingsSnapshot); }
       if (!wallpapersStale && wallpapersValid) spendDeletedWallpaperTombstones(capturedWallpaperIds, deleteInFlightAtLoadStart);
       emitSelectedMonitorRepairIfChanged(selectedBeforeLanding, selectedWasKnownBeforeLanding);
       // Monitor-removal / supersede landing (same rule as the light path):
@@ -4266,7 +4314,12 @@ export const useAppStore = create<AppState>((set, get) => {
           try {
             const rawPayload: unknown = (event as { payload?: unknown } | null | undefined)?.payload;
             if (!isValidSettingsValue(rawPayload)) return;
-            payload = rawPayload;
+            // Snapshot copy (guarded spread) captured ONCE at arrival:
+            // queued, deferred and direct landings all consume this plain
+            // copy, never the raw event payload re-read (a deferred flush
+            // previously had to re-validate because the raw reference
+            // could have mutated while deferred).
+            payload = guardedSettingsSpread(rawPayload);
           } catch { return; }
           const arrivalSeq = ++settingsChangedSeq;
           // Seq-ordered confirmed settings: attribute this payload to the
@@ -4369,8 +4422,8 @@ export const useAppStore = create<AppState>((set, get) => {
             // the confirmed rollback target. A mirror that had already
             // landed by arrival is included in the captured seq, so no
             // merge runs and the payload's own limit stands.
-            const landedPayload = settingsCacheLandedSeq !== cacheLandedSeqAtArrival
-              ? withLatestCacheLimit(payload) : payload;
+            const landedPayload = guardedSettingsSpread(settingsCacheLandedSeq !== cacheLandedSeqAtArrival
+              ? withLatestCacheLimit(payload) : payload);
             noteConfirmedSettings(seqAtArrival, landedPayload);
             set({ settings: landedPayload });
           });
@@ -4516,7 +4569,7 @@ export const useAppStore = create<AppState>((set, get) => {
       const unlisteners = settled.flatMap((r) => (r.status === 'fulfilled' ? [r.value] : []));
       const rejected = settled.find((r): r is PromiseRejectedResult => r.status === 'rejected');
       if (rejected) {
-        unlisteners.forEach((unlisten) => unlisten());
+        unlisteners.forEach((unlisten) => { try { unlisten(); } catch { /* keep cleaning up the rest */ } });
         throw rejected.reason;
       }
       try {
@@ -4547,13 +4600,13 @@ export const useAppStore = create<AppState>((set, get) => {
           emitSelectedMonitorSelection(restoredMonitorId);
         }
       } catch (error) {
-        unlisteners.forEach((unlisten) => unlisten());
+        unlisteners.forEach((unlisten) => { try { unlisten(); } catch { /* keep cleaning up the rest */ } });
         throw error;
       }
 
       return () => {
         for (const unlisten of unlisteners) {
-          unlisten();
+          try { unlisten(); } catch { /* keep cleaning up the rest */ }
         }
       };
     },
@@ -5224,7 +5277,22 @@ export const useAppStore = create<AppState>((set, get) => {
         // playlist/monitor scrub locally so no stale references survive either.
         const pendingWrites = capturePendingWrites(get().wallpapers);
         const startWallpapersLandedSeq = liveWallpapersLandedSeq;
-        const presentAtStart = new Set(get().wallpapers.map((w) => w.wallpaperId));
+        // Guarded present-at-start capture: each `wallpaperId` is read once
+        // under its own guard and hostile entries (throwing getter,
+        // null/non-object, non-string id) are skipped instead of escaping
+        // the delete recovery as a `.map` TypeError over the original error.
+        const presentAtStart = new Set<string>();
+        try {
+          const atStart: unknown = get().wallpapers;
+          if (Array.isArray(atStart)) {
+            for (const w of atStart) {
+              try {
+                const id: unknown = (w as { wallpaperId?: unknown } | null | undefined)?.wallpaperId;
+                if (typeof id === 'string') presentAtStart.add(id);
+              } catch { /* skip hostile entry */ }
+            }
+          }
+        } catch { /* hostile list read: present set stays partial */ }
         const deleteGenerationsAtCapture = deleteGenerationsAtStart();
         const deleteInFlightAtStart = deleteInFlightIdsAtStart();
         const listedResolved = await invoke<WallpaperItem[]>('library_list_wallpapers').catch(() => null);
@@ -5563,7 +5631,28 @@ export const useAppStore = create<AppState>((set, get) => {
       const summary = await invoke<BackupImportSummary>('backup_import', { path });
       // The restore itself succeeded; a failed refresh must not reject as a failed
       // restore and discard the summary (refreshAll already flags loadFailed).
-      await get().refreshAll().catch(() => {});
+      // Superseded-flight guard: `loadAll` drops a snapshot whose flight was
+      // superseded by a newer load (resolving its `refreshAll` promise
+      // WITHOUT landing), so resolving on that first settle could return
+      // the summary over a library that never refreshed. Re-run the
+      // refresh until one of THIS import's flights actually lands
+      // (its captured `loadAllSeq` still current at settle), bounded to
+      // 3 flights so a continuous stream of newer loads cannot strand
+      // the import result forever — after the bound, resolve anyway and
+      // let the newest in-flight load own the landing.
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        let refreshPromise: Promise<unknown>;
+        let flightSeq: number;
+        try {
+          refreshPromise = Promise.resolve(get().refreshAll());
+          flightSeq = loadAllSeq;
+        } catch (error) {
+          flightSeq = loadAllSeq;
+          refreshPromise = Promise.reject(error);
+        }
+        await refreshPromise.catch(() => {});
+        if (flightSeq === loadAllSeq) break;
+      }
       return summary;
     },
 
@@ -6387,10 +6476,10 @@ export const useAppStore = create<AppState>((set, get) => {
         // latest confirmed limit before noting/publishing, or this read would
         // poison the confirmed rollback target and republish the old limit
         // over the mirror.
-        const guardedSettings = (settingsCacheLandedSeq !== cacheLandedAtWriteStart
+        const guardedSettings = guardedSettingsSpread((settingsCacheLandedSeq !== cacheLandedAtWriteStart
           || settingsCacheLandedSeq !== cacheLandedBeforeSuccessRead
           || settingsLandedSeq !== landedBeforeSuccessRead)
-          ? withLatestCacheLimit(settings) : settings;
+          ? withLatestCacheLimit(settings) : settings);
         // This read is backend-confirmed whichever write is latest (like favorites):
         // a superseded success still advances the rollback target to what the
         // backend actually holds, even though only the latest write may publish —
@@ -6450,8 +6539,8 @@ export const useAppStore = create<AppState>((set, get) => {
             const cacheLandedDuringRollbackRead = settingsCacheLandedSeq !== cacheLandedAtWriteStart
               || settingsCacheLandedSeq !== cacheLandedSeqBeforeRollbackRead
               || settingsLandedSeq !== landedSeqBeforeRollbackRead;
-            const guardedSettings = cacheLandedDuringRollbackRead
-              ? withLatestCacheLimit(settings) : settings;
+            const guardedSettings = guardedSettingsSpread(cacheLandedDuringRollbackRead
+              ? withLatestCacheLimit(settings) : settings);
             // Seq-ordered like the success read: this rollback read may complete
             // after a newer write's confirmed read and must not overwrite it.
             noteConfirmedSettings(seq, guardedSettings);
@@ -6588,9 +6677,9 @@ export const useAppStore = create<AppState>((set, get) => {
                 // A cache-limit landing during this write predates the base
                 // snapshot: merge the latest confirmed limit when this
                 // write did not itself patch that field.
-                const guardedIntended = (partialSnapshot as Record<string, unknown>).maxPhotoCacheBytes === undefined
+                const guardedIntended = guardedSettingsSpread((partialSnapshot as Record<string, unknown>).maxPhotoCacheBytes === undefined
                   && settingsCacheLandedSeq !== cacheLandedAtWriteStart
-                  ? withLatestCacheLimit(intendedSettings) : intendedSettings;
+                  ? withLatestCacheLimit(intendedSettings) : intendedSettings);
                 noteConfirmedSettings(seq, guardedIntended);
                 // Synthesis-only knowledge must NOT advance
                 // `settingsWriteConfirmedSeq`: no backend re-read succeeded.
@@ -6618,7 +6707,7 @@ export const useAppStore = create<AppState>((set, get) => {
               // failed too) belong in that rollback value even when their
               // synthesis has not noted them into `confirmedSettings` yet.
               const rollbackBase = confirmedSettings ?? before;
-              const rollbackSettings = rollbackBase ? withEarlierLandedSettingsPatches(rollbackBase, seq) : rollbackBase;
+              const rollbackSettings = rollbackBase ? guardedSettingsSpread(withEarlierLandedSettingsPatches(rollbackBase, seq)) : rollbackBase;
               if (seq === settingsSeq && rollbackSettings) { settingsLandedSeq += 1; set({ settings: rollbackSettings }); }
             }
           }
@@ -6696,8 +6785,8 @@ export const useAppStore = create<AppState>((set, get) => {
               // guard above, but the read may predate its backend commit:
               // merge the latest confirmed cache limit instead of publishing
               // the stale one over the mirror.
-              const guardedSettings = settingsCacheLandedSeq !== settingsCacheLandedSeqAtConsume
-                ? withLatestCacheLimit(settings) : settings;
+              const guardedSettings = guardedSettingsSpread(settingsCacheLandedSeq !== settingsCacheLandedSeqAtConsume
+                ? withLatestCacheLimit(settings) : settings);
               noteConfirmedSettings(settingsSeqAtConsume, guardedSettings);
               set({ settings: guardedSettings });
             } else if (publishedSettingsSeq >= consumedSeq) {
@@ -6744,8 +6833,8 @@ export const useAppStore = create<AppState>((set, get) => {
               // A cache mirror landed after this payload arrived: its cache
               // field predates that commit, so merge the latest confirmed
               // limit instead of republishing the old one over the mirror.
-              const payloadToPublish = settingsCacheLandedSeq !== consumedCacheSeq
-                ? withLatestCacheLimit(consumedPayload) : consumedPayload;
+              const payloadToPublish = guardedSettingsSpread(settingsCacheLandedSeq !== consumedCacheSeq
+                ? withLatestCacheLimit(consumedPayload) : consumedPayload);
               noteConfirmedSettings(settingsSeqAtConsume, payloadToPublish);
               set({ settings: payloadToPublish });
             } else if (stillCurrent() && consumedPayload) {

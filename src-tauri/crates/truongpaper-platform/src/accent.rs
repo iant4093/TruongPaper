@@ -156,6 +156,139 @@ mod tests {
     }
 
     #[test]
+    fn palette_covers_every_hue_branch() {
+        // Slice-97.7: exact pure-hue palettes, one per `rgb_to_hsl` hue
+        // branch × `hsl_to_rgb` sector. Pure hues are HSL (h, s=1,
+        // l=0.5), so every shade is a lightness offset of the same hue:
+        // l .8/.7/.6/.5/.4/.3/.2/.1 give channel pairs (255,153),
+        // (255,102), (255,51), accent, (204,0), (153,0), (102,0), (51,0)
+        // arranged by sector.
+        // Red: hue 0 (`max == r`, rem-euclid of 0), sector 0.
+        assert_eq!(
+            accent_palette([255, 0, 0]),
+            [
+                [255, 153, 153],
+                [255, 102, 102],
+                [255, 51, 51],
+                [255, 0, 0],
+                [204, 0, 0],
+                [153, 0, 0],
+                [102, 0, 0],
+                [51, 0, 0],
+            ]
+        );
+        // Yellow: hue 60 (`max == r` wins the r=g tie), sector 1.
+        assert_eq!(
+            accent_palette([255, 255, 0]),
+            [
+                [255, 255, 153],
+                [255, 255, 102],
+                [255, 255, 51],
+                [255, 255, 0],
+                [204, 204, 0],
+                [153, 153, 0],
+                [102, 102, 0],
+                [51, 51, 0],
+            ]
+        );
+        // Green: hue 120 (`max == g`), sector 2.
+        assert_eq!(
+            accent_palette([0, 255, 0]),
+            [
+                [153, 255, 153],
+                [102, 255, 102],
+                [51, 255, 51],
+                [0, 255, 0],
+                [0, 204, 0],
+                [0, 153, 0],
+                [0, 102, 0],
+                [0, 51, 0],
+            ]
+        );
+        // Cyan: hue 180 (`max == g` wins the g=b tie), sector 3.
+        assert_eq!(
+            accent_palette([0, 255, 255]),
+            [
+                [153, 255, 255],
+                [102, 255, 255],
+                [51, 255, 255],
+                [0, 255, 255],
+                [0, 204, 204],
+                [0, 153, 153],
+                [0, 102, 102],
+                [0, 51, 51],
+            ]
+        );
+        // Blue: hue 240 (`max == b`), sector 4.
+        assert_eq!(
+            accent_palette([0, 0, 255]),
+            [
+                [153, 153, 255],
+                [102, 102, 255],
+                [51, 51, 255],
+                [0, 0, 255],
+                [0, 0, 204],
+                [0, 0, 153],
+                [0, 0, 102],
+                [0, 0, 51],
+            ]
+        );
+        // Magenta: hue 300 (`max == r` with a negative (g-b)/d wrapped
+        // by rem-euclid to 5), sector 5 (the fallback arm).
+        assert_eq!(
+            accent_palette([255, 0, 255]),
+            [
+                [255, 153, 255],
+                [255, 102, 255],
+                [255, 51, 255],
+                [255, 0, 255],
+                [204, 0, 204],
+                [153, 0, 153],
+                [102, 0, 102],
+                [51, 0, 51],
+            ]
+        );
+    }
+
+    #[test]
+    fn hue_branches_and_sectors_round_trip() {
+        // `rgb_to_hsl` branch values (slice-97.7 overlap with the palette
+        // test above, at the conversion level): each max-channel branch
+        // and the gray (d == 0) branch.
+        let hue_of = |rgb: [u8; 3]| rgb_to_hsl(rgb).0;
+        assert_eq!(hue_of([255, 0, 0]), 0.0);
+        assert_eq!(hue_of([255, 255, 0]), 60.0);
+        assert_eq!(hue_of([0, 255, 0]), 120.0);
+        assert_eq!(hue_of([0, 255, 255]), 180.0);
+        assert_eq!(hue_of([0, 0, 255]), 240.0);
+        assert_eq!(hue_of([255, 0, 255]), 300.0);
+        // Non-tie fractional hues in the `max == r` (positive and
+        // wrapped-negative) and `max == g` branches.
+        let orange_hue = hue_of([255, 128, 0]);
+        assert!((orange_hue - 30.117_647).abs() < 0.001, "{orange_hue}");
+        let rose_hue = hue_of([255, 0, 128]);
+        assert!((rose_hue - 329.882_35).abs() < 0.001, "{rose_hue}");
+        let spring_hue = hue_of([0, 255, 128]);
+        assert!((spring_hue - 150.117_65).abs() < 0.001, "{spring_hue}");
+        // Gray: d == 0 branch returns hue/saturation 0 with l = value.
+        let (h, s, l) = rgb_to_hsl([128, 128, 128]);
+        assert_eq!((h, s), (0.0, 0.0));
+        assert!((l - 128.0 / 255.0).abs() < 1e-6, "{l}");
+        // `hsl_to_rgb` sectors 0-5 plus the 360 fallback arm (wraps to
+        // red via the `_` arm) and a fractional sector-0 hue (x = c/2).
+        assert_eq!(hsl_to_rgb(0.0, 1.0, 0.5), [255, 0, 0]);
+        assert_eq!(hsl_to_rgb(60.0, 1.0, 0.5), [255, 255, 0]);
+        assert_eq!(hsl_to_rgb(120.0, 1.0, 0.5), [0, 255, 0]);
+        assert_eq!(hsl_to_rgb(180.0, 1.0, 0.5), [0, 255, 255]);
+        assert_eq!(hsl_to_rgb(240.0, 1.0, 0.5), [0, 0, 255]);
+        assert_eq!(hsl_to_rgb(300.0, 1.0, 0.5), [255, 0, 255]);
+        assert_eq!(hsl_to_rgb(360.0, 1.0, 0.5), [255, 0, 0]);
+        assert_eq!(hsl_to_rgb(30.0, 1.0, 0.5), [255, 128, 0]);
+        // Zero saturation collapses every sector to the same gray.
+        assert_eq!(hsl_to_rgb(200.0, 0.0, 0.5), [128, 128, 128]);
+    }
+
+    #[test]
     fn registry_byte_orders() {
         assert_eq!(abgr([0x11, 0x22, 0x33]), 0xFF33_2211);
         assert_eq!(argb([0x11, 0x22, 0x33], 0xC4), 0xC411_2233);

@@ -19,5 +19,7 @@ void main() {
 	float depth = abs(dot(v_TexCoord - 0.5, along));
 	float phase = g_Time * g_Speed + dot(v_TexCoord, along) * (g_Scale + g_Perspective * depth);
 	float amplitude = (g_Strength * g_Strength + g_Perspective * depth) * texSample2D(g_Texture1, v_TexCoord).r;
-	gl_FragColor = texSample2D(g_Texture0, v_TexCoord + side * sin(phase) * amplitude);
+	// Wrap the phase to one turn before sin(): the unbounded time term
+	// loses float precision over long sessions.
+	gl_FragColor = texSample2D(g_Texture0, v_TexCoord + side * sin(mod(phase, 6.28318530718)) * amplitude);
 }

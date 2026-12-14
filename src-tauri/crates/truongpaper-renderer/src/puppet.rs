@@ -1961,6 +1961,12 @@ fn find_next_header_inner_skip_memo(
     let mut early_best_exit = false;
     let mut last_name_start: usize = 0;
     'anchors: while i <= anchor_end {
+        // Charge every scan iteration (anchor hits and plain byte
+        // advances alike) to the resync work budget: the byte-by-byte
+        // walk over an anchor-free window was previously free, so a
+        // crafted multi-MiB no-anchor span rescanned per trailer
+        // without ever tripping `MAX_RESCAN_SCORE_WORK`.
+        memo.charge_generated_candidate();
         let anchor_len = match bytes[i].to_ascii_lowercase() {
             b'l' if i + 5 <= bytes.len() && bytes[i..i + 5].eq_ignore_ascii_case(b"loop\0") => 5,
             b's' if i + 7 <= bytes.len() && bytes[i..i + 7].eq_ignore_ascii_case(b"single\0") => 7,

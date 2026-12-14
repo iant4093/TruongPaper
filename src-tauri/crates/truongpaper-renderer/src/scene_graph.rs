@@ -1553,6 +1553,14 @@ fn sole_entry_unwrapped<'a>(mut v: &'a Value) -> &'a Value {
                 "orthogonalprojection",
                 "clearcolor",
                 "clearenabled",
+                "clearEnabled",
+                "fov",
+                "nearz",
+                "farz",
+                "camerashake",
+                "camerashakeamplitude",
+                "camerashakeroughness",
+                "camerashakespeed",
                 "cameraparallax",
                 "cameraparallaxamount",
                 "cameraparallaxdelay",
@@ -1738,6 +1746,20 @@ where
         if depth > 32 {
             return None;
         }
+        // Sole-element array unwrap for the whole value (and, through
+        // the recursion below, the inner `value`): `[{"value": 3}]` /
+        // `{"value": [3]}` read as the bare forms — an array here never
+        // converts through `conv`, so without this the binding dropped
+        // to the caller's hard-coded default.
+        let mut v = v;
+        loop {
+            match v {
+                Value::Array(items) if items.len() == 1 => {
+                    v = &items[0];
+                }
+                _ => break,
+            }
+        }
         if let Some(plain) = conv(v) {
             return Some(UserBoundValue::Plain(plain));
         }
@@ -1823,6 +1845,14 @@ where
                                 // `value` keys like serde's dedupe).
                                 loop {
                                     match v {
+                                        // Sole-element array condition
+                                        // (`[1]`, `[[1]]`): the sole element
+                                        // is the condition (mirrors the
+                                        // schema's `de_condition`).
+                                        Value::Array(items) if items.len() == 1 => {
+                                            v = &items[0];
+                                            continue;
+                                        }
                                         Value::Object(entries)
                                             if !entries.is_empty()
                                                 && entries.iter().all(|(k, _)| k == "value") =>
@@ -2509,23 +2539,23 @@ impl SceneGraph {
                 .general_raw
                 .get("orthogonalprojection")
                 .is_none_or(|v| {
-                    let u = crate::scene_assets::unwrap_value(v);
-                    // Multi-key null unwrap: a wrapper object whose
-                    // `value` member (last-wins) unwraps to null is
-                    // still an absent projection — `unwrap_value`
-                    // leaves multi-key objects whole, and the raw
-                    // non-null object read as an explicit ortho spec.
-                    // A multi-key object whose value is NOT null is a
-                    // real spec and stays ortho.
+                    // Loop `scalar_unwrapped` to a fixed point: sole-value
+                    // wrappers strip through `unwrap_value`, multi-key
+                    // wrappers through the failure-path `value` member —
+                    // nested mixes (`{"value": {"value": null, "x": 1},
+                    // "x": 2}`) only reach the null after repeated
+                    // unwraps, and a single pass read them as an explicit
+                    // ortho spec. A wrapper whose innermost value is NOT
+                    // null is a real spec and stays ortho.
+                    let mut u = v;
+                    loop {
+                        let next = crate::scene_assets::scalar_unwrapped(u);
+                        if std::ptr::eq(next, u) {
+                            break;
+                        }
+                        u = next;
+                    }
                     u.is_null()
-                        || matches!(u, Value::Object(entries)
-                        if entries
-                            .iter()
-                            .rev()
-                            .find(|(k, _)| k == "value")
-                            .is_some_and(|(_, inner)| {
-                                crate::scene_assets::unwrap_value(inner).is_null()
-                            }))
                 });
         graph.resolve_general(perspective);
         graph.build_nodes(vfs);
@@ -3079,7 +3109,21 @@ impl SceneGraph {
             // "extra": …}`), since a name leaf cannot be an object.
             let Some(name) = obj
                 .get("attachment")
-                .map(crate::scene_assets::scalar_unwrapped)
+                .map(|v| {
+                    // Sole-element array unwrap too (`["head"]`,
+                    // `[{"value": "head"}]`): scalar unwrapping alone
+                    // leaves the array and the name read fails.
+                    let mut v = crate::scene_assets::scalar_unwrapped(v);
+                    loop {
+                        match v {
+                            Value::Array(items) if items.len() == 1 => {
+                                v = crate::scene_assets::scalar_unwrapped(&items[0]);
+                            }
+                            _ => break,
+                        }
+                    }
+                    v
+                })
                 .and_then(Value::as_str)
             else {
                 continue;
@@ -4027,7 +4071,15 @@ impl SceneGraph {
                     .iter()
                     .position(|l| matches!(l.kind, SceneLayerKind::Text { .. }) && l.name == key)
             })
-            .or_else(|| self.find_layer(key))
+            // Id match, text layers only: the old `find_layer` fallback
+            // handed the clock string to a non-text layer sharing the
+            // key/id with the text one, defeating the kind filter above.
+            .or_else(|| {
+                self.layers.iter().position(|l| {
+                    matches!(l.kind, SceneLayerKind::Text { .. })
+                        && l.id.is_some_and(|i| decimal_eq(key, i as i128))
+                })
+            })
     }
 
     /// View-projection for an eye offset in scene units.
@@ -5296,7 +5348,10 @@ mod round2_tests {
             ("false", Some(Some("false"))),
             ("\"on\"", Some(Some("on"))),
             ("null", Some(None)),
-            ("[1]", None),
+            // Sole-array layers unwrap like the schema's `de_condition`
+            // (`[1]` -> `"1"`; see the round32 parity test) — only a
+            // non-scalar that survives unwrapping fails the spec.
+            ("[1]", Some(Some("1"))),
             ("{\"a\":1}", None),
             // `de_condition` unwraps single-key `{"value": …}` layers.
             ("{\"value\":2}", Some(Some("2"))),

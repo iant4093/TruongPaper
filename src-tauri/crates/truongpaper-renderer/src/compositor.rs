@@ -813,9 +813,15 @@ pub fn load_rgba_image(
     // input and inflates PNG profiles, so a post-hoc charge arrives too
     // late (mirrors the scene container path's pre-charge).
     let retained_bound = truongpaper_we_formats::binary::embedded_retained_bound(&bytes);
-    if retained_bound >= MAX_PHOTO_DECODE_ALLOC {
+    // Sum the carrier with the bound: the probe decoder below copies
+    // its input while `bytes` stays alive, so a just-under-cap bound
+    // beside a large carrier peaks past the cap during the probe
+    // itself — before the post-probe peak check could ever run.
+    let retained_precheck = (bytes.len() as u64).saturating_add(retained_bound);
+    if retained_precheck > MAX_PHOTO_DECODE_ALLOC {
         anyhow::bail!(
-            "photo retained-input bound {retained_bound} exceeds the {MAX_PHOTO_DECODE_ALLOC} byte cap"
+            "photo carrier {} + retained-input bound {retained_bound} exceeds the {MAX_PHOTO_DECODE_ALLOC} byte cap",
+            bytes.len()
         );
     }
     // Probe in a scope: the probe decoder's retained buffers drop at

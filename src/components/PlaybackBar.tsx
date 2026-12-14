@@ -551,7 +551,7 @@ const LoadErrors: React.FC<{
   // wallpapers list (or a null failure entry) must degrade to "no cards
   // for that slice", never throw the render.
   const monitorList = safeIsArray(monitors) ? (monitors as PlaybackState['monitors']) : [];
-  const liveIds = new Set(safeRead(() => monitorList.map((m) => monitorIdOf(m)), []).filter((id): id is string => typeof id === 'string'));
+  const liveIds = new Set(safeRead(() => monitorList.map((m) => monitorIdOf(m)), []).filter((id): id is string => typeof id === 'string' && !!id));
   const errorEntries = safeWallpaperErrorEntries(wallpaperErrors);
   const wallpaperList = safeIsArray(wallpapers) ? (wallpapers as PlaybackState['wallpapers']) : [];
   const monitorCount = safeRead(() => monitorList.length, 0);
@@ -813,7 +813,11 @@ export const PlaybackBar: React.FC = () => {
       // throwing the claim into the catch with a wrong toast).
       const drawnMonitorAtClaim = safeRead(() => drawnAtClaim.monitor, undefined);
       const drawnMonitorIdRaw: unknown = safeRead(() => drawnMonitorAtClaim?.monitorId, undefined);
-      const drawnMonitorIdAtClaim = typeof drawnMonitorIdRaw === 'string' && drawnMonitorIdRaw ? drawnMonitorIdRaw : undefined;
+      // Snapshot drawn id falls back to the CLAIM monitor id (the clicked
+      // monitor, when the drawn read failed/reads unusable): the claim below
+      // keys off that same fallback, so the snapshot's drawn entry must too —
+      // an undefined snapshot id would never resolve at clearance time.
+      const drawnMonitorIdAtClaim = typeof drawnMonitorIdRaw === 'string' && drawnMonitorIdRaw ? drawnMonitorIdRaw : clickedMonitorId;
       const drawnActiveSourceAtClaim: unknown = safeRead(() => drawnMonitorAtClaim?.activeSource, null);
       const drawnActiveWallpaperIdRaw: unknown = safeRead(() => drawnMonitorAtClaim?.activeWallpaperId, undefined);
       const drawnPhotoIdRaw: unknown = safeRead(() => safeRead(() => drawnAtClaim.photo, null)?.id, undefined);

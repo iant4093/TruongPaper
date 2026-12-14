@@ -817,6 +817,15 @@
       if (derefMasterContext(ref) === context) pageSuspendedContexts.delete(ref);
     }
   }
+  // Drop a context's host-suspended record (the thaw's per-context
+  // success leg, round-53): refs are WeakRefs (or the context itself
+  // without WeakRef), so removal is by dereferenced identity, like
+  // `removePageSuspendedContext` above.
+  function removeSuspendedContext(context) {
+    for (const ref of [...suspendedContexts]) {
+      if (derefMasterContext(ref) === context) suspendedContexts.delete(ref);
+    }
+  }
   function isPageSuspendedContext(context) {
     for (const ref of pageSuspendedContexts) {
       if (derefMasterContext(ref) === context) return true;
@@ -1871,6 +1880,15 @@
       activeMedia.delete(this);
       throw err;
     }
+    // Rate sync for this element (round-53): the `play` event's
+    // `onPlay` leg syncs the rate too, but a `play()` on an
+    // already-playing element fires no event (and a held-out/private
+    // dispatch may never reach the document listener), leaving this
+    // element at a stale/page-assigned rate until the next sweep.
+    // Sync directly here, mirroring the reattach leg; `syncRate` is
+    // internally guarded, and the extra guard keeps a throwing
+    // element from escaping the page's `play()` after it succeeded.
+    try { syncRate(this); } catch {}
     // Guarded `paused` read in the rejection leg (round-49, mirroring
     // the internal replay sites): a throwing getter must not escape
     // the rejection handler as an unhandled rejection; on throw the
@@ -2730,11 +2748,18 @@
     wrappedAnimations.clear();
   }
   function hostPauseAnimation(animation) {
+    // Record BEFORE the native pause (round-53): a native `pause()`
+    // that throws (or a wrap that throws on an exotic animation) must
+    // not lose the resume intent — the animation may be partly paused
+    // or still running, and the thaw's replay is what settles it (a
+    // replay `play()` on an already-paused animation is harmless,
+    // while an unrecorded running one sounds through the pause
+    // forever). Mirrors the SMIL record-before-pause below.
+    runningAnimations.add(animation);
     wrapAnimationPause(animation);
     const record = wrappedAnimations.get(animation);
     const nativePause = record ? record.nativePause : animation.pause;
     nativePause.call(animation);
-    runningAnimations.add(animation);
   }
 
   // Inline-SVG SMIL (`<animate>`, `<animateTransform>`, `<animateMotion>`,
@@ -2847,8 +2872,15 @@
         // throwing/missing `getCurrentTime` — so the resume still
         // records, seeks, and unpauses instead of sticking paused.
         if (typeof svgTime !== 'number' || !Number.isFinite(svgTime)) svgTime = 0;
-        callHostPauseAnimations(svg);
+        // Record BEFORE the native pause (round-53, as in
+        // `hostPauseAnimation`): a throwing `pauseAnimations()` must
+        // not lose the resume record — the timeline may be partly
+        // paused, and the thaw's seek + unpause is what settles it (the
+        // host-pause token keeps this call from clearing the record
+        // through the prototype wrap). Mirrors the already-recorded
+        // branch above, which already records first.
         hostPausedSmil.set(svg, svgTime);
+        callHostPauseAnimations(svg);
       } catch {}
     }
   }
@@ -2978,7 +3010,17 @@
           for (const svg of svgs) {
             try {
               if (typeof svg.getCurrentTime === 'function' && typeof svg.setCurrentTime === 'function') {
-                svg.setCurrentTime(svg.getCurrentTime() + dt * (rate - 1));
+                // Finite time check (round-53): a NaN/Infinity/
+                // non-number `getCurrentTime()` (exotic engine/test
+                // double) must not be stepped into `setCurrentTime`,
+                // which would seek the timeline to a bogus time.
+                // Skip only this svg this frame; the next frame
+                // retries the read.
+                const currentTime = svg.getCurrentTime();
+                if (typeof currentTime !== 'number' || !Number.isFinite(currentTime)) continue;
+                const targetTime = currentTime + dt * (rate - 1);
+                if (!Number.isFinite(targetTime)) continue;
+                svg.setCurrentTime(targetTime);
               }
             } catch {}
           }
@@ -3230,7 +3272,21 @@
   }
   document.addEventListener('play', onPlay, true);
   document.addEventListener('animationstart', () => { if (paused) pauseAnimations(); }, true);
-  document.addEventListener('transitionrun', () => { if (paused) pauseAnimations(); }, true);
+  // Transition runs start no `animationstart`: mirror the shadow-root
+  // handler's rate leg here too (round-53) so a transition started at a
+  // host rate != 1 (while unpaused) is rate-synced immediately instead
+  // of running at the page rate until the next sweep — the
+  // `animationstart` rate leg below covers CSS animations the same way.
+  document.addEventListener('transitionrun', () => {
+    if (paused) pauseAnimations();
+    try {
+      if (rate !== 1) {
+        for (const a of collectAnimations()) {
+          if (!isRevealAnimation(a)) syncAnimationRate(a);
+        }
+      }
+    } catch {}
+  }, true);
 
   // Playback speed and picture controls (Details panel), the same math as the video host.
   let rate = 1;
@@ -4236,12 +4292,38 @@
       for (const context of liveSuspendedContexts()) {
         // Page-suspended during the pause: the page's own suspend intent
         // wins over the thaw — leave it suspended until the page itself
-        // resumes (the wrap clears the record then). Dead/closed
-        // page-suspended refs are pruned below along with the host set.
-        if (isPageSuspendedContext(context)) continue;
-        try { context.resume().catch(() => {}); } catch {}
+        // resumes (the wrap clears the page record then). Its host
+        // record is dropped here (as the old unconditional clear did):
+        // the page record alone now owns the deferred intent. Dead/
+        // closed page-suspended refs are pruned below.
+        if (isPageSuspendedContext(context)) {
+          try { removeSuspendedContext(context); } catch {}
+          continue;
+        }
+        // Retain contexts whose resume FAILED (round-53): the old
+        // unconditional `suspendedContexts.clear()` dropped a context
+        // whose `resume()` threw synchronously or returned a rejected
+        // promise, leaving it suspended forever — the next pause sweep
+        // only re-adds RUNNING contexts, so nothing ever retried it.
+        // A record is now dropped only on a successful resume: a sync
+        // throw (or a throwing `.then`) keeps it, a promise keeps it
+        // until it resolves (a rejection keeps it for the next thaw),
+        // and a non-promise return is an immediate success. The
+        // rejection is consumed by the two-argument `then`, so a
+        // failed resume never surfaces as an unhandled rejection.
+        let resumeResult;
+        try { resumeResult = context.resume(); } catch { continue; }
+        try {
+          if (resumeResult && typeof resumeResult.then === 'function') {
+            resumeResult.then(
+              () => { try { removeSuspendedContext(context); } catch {} },
+              () => { /* failed resume: retained for the next thaw */ },
+            );
+          } else {
+            removeSuspendedContext(context);
+          }
+        } catch { /* hostile thenable: retained */ }
       }
-      suspendedContexts.clear();
       for (const ref of [...pageSuspendedContexts]) {
         const live = derefMasterContext(ref);
         if (!live) {
@@ -4308,9 +4390,15 @@
           try { ended = element.ended; } catch { ended = false; }
           if (restartEnded && ended) {
             try { element.currentTime = 0; } catch {}
-            element.play()?.catch(() => {});
+            // Rejection cleanup (round-53): a rejected thaw replay
+            // (autoplay policy, an own-property `play` double bypassing
+            // the prototype wrap's rejection leg) must drop the element
+            // from `activeMedia` with its spent intent, instead of
+            // leaving it tracked for every later volume/rate sweep —
+            // mirroring the wrapped play()'s rejection leg above.
+            element.play()?.catch(() => { try { activeMedia.delete(element); } catch {} });
           } else if (!ended) {
-            element.play()?.catch(() => {});
+            element.play()?.catch(() => { try { activeMedia.delete(element); } catch {} });
           } else {
             // Ended without a deferred-restart intent: the replay is
             // skipped and the intent is spent (round-49), but no

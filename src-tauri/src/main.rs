@@ -179,6 +179,12 @@ fn split_directives(raw: &str) -> Vec<&str> {
                 prev_significant = Some(ch);
             }
             '{' if !in_class => {
+                // The fields brace ends span-name level (mirror
+                // `find_span_close`): reset the ordinary-`[` count so
+                // it cannot leak into the fields body.
+                if brace_depth == 0 {
+                    span_name_brackets = 0;
+                }
                 stack.push(ch);
                 class_stage.push(2);
                 brace_depth += 1;
@@ -494,8 +500,12 @@ fn trim_punctuation_padding(directive: &str) -> String {
                 let in_span_name = stack.len() == 1
                     && matches!(stack.first(), Some(Frame::Bracket))
                     && brace_depth == 0;
-                let structural_hug = (!prev_escaped && prev == Some('['))
-                    || next.is_some_and(|n| matches!(n, ']' | '{'));
+                // Only a STRUCTURAL delimiter hugs: an ordinary `[`/`]`
+                // inside the span name (`span_name_brackets > 0`) is name
+                // content, so padding next to it is preserved verbatim.
+                let structural_hug = span_name_brackets == 0
+                    && ((!prev_escaped && prev == Some('['))
+                        || next.is_some_and(|n| matches!(n, ']' | '{')));
                 let adjacent = (!in_span_name || structural_hug)
                     && ((!prev_escaped && prev.is_some_and(punctuation))
                         || next.is_some_and(punctuation))
@@ -764,6 +774,11 @@ fn level_separator_index(directive: &str) -> Option<usize> {
                 prev_significant = Some(ch);
             }
             '{' if !in_class => {
+                // The fields brace ends span-name level (mirror
+                // `find_span_close`): reset the ordinary-`[` count.
+                if brace_depth == 0 {
+                    span_name_brackets = 0;
+                }
                 stack.push(ch);
                 class_stage.push(2);
                 brace_depth += 1;
@@ -947,6 +962,11 @@ fn directive_has_unbalanced(segment: &str) -> bool {
                 prev_significant = Some(ch);
             }
             '{' if !in_class => {
+                // The fields brace ends span-name level (mirror
+                // `find_span_close`): reset the ordinary-`[` count.
+                if brace_depth == 0 {
+                    span_name_brackets = 0;
+                }
                 stack.push(ch);
                 class_stage.push(2);
                 brace_depth += 1;
@@ -1102,6 +1122,11 @@ fn split_salvage_pieces(segment: &str) -> Vec<&str> {
                 prev_significant = Some(ch);
             }
             '{' if !in_class => {
+                // The fields brace ends span-name level (mirror
+                // `find_span_close`): reset the ordinary-`[` count.
+                if brace_depth == 0 {
+                    span_name_brackets = 0;
+                }
                 stack.push(ch);
                 class_stage.push(2);
                 brace_depth += 1;
@@ -1781,13 +1806,17 @@ fn skip_escape_pad(chars: &[char], i: &mut usize, verbose: bool) {
     }
 }
 
-/// The brace-free general-category abbreviation for a braced
-/// `\p{…}`/`\P{…}` interior (`Letter`/`gc=Letter`/`L` -> `L`,
-/// `Decimal_Number`/`Nd` -> `Nd`, …), or `None` when the interior is
-/// not a mappable general category (a script name, a binary property,
-/// a non-`gc` key=value form), keeping it verbatim. Long names and
-/// abbreviations both map, case-insensitively, ignoring `_`/space
-/// separators and an optional `gc=`/`generalcategory=` prefix.
+/// The single-letter brace-free general-category abbreviation for a
+/// braced `\p{…}`/`\P{…}` interior (`Letter`/`gc=Letter`/`gc:Letter`/
+/// `General_Category:Letter`/`L` -> `L`), or `None` when the interior
+/// does not map to a SINGLE-letter abbreviation — a script name, a
+/// binary property, a non-`gc` key=value form, or a category whose
+/// abbreviation is two letters (`Nd`/`Ll`/…): only single-letter
+/// results have a brace-free spelling (`\pNd` would read as `\pN`
+/// followed by a literal `d`), so two-letter results stay verbatim
+/// (`\p{Nd}`). Long names and abbreviations both map,
+/// case-insensitively, ignoring `_`/space separators and an optional
+/// `gc=`/`gc:`/`generalcategory=`/`generalcategory:` prefix.
 fn general_category_abbrev(interior: &str) -> Option<&'static str> {
     let normalized: String = interior
         .chars()
@@ -1796,9 +1825,11 @@ fn general_category_abbrev(interior: &str) -> Option<&'static str> {
         .collect();
     let name = normalized
         .strip_prefix("generalcategory=")
+        .or_else(|| normalized.strip_prefix("generalcategory:"))
         .or_else(|| normalized.strip_prefix("gc="))
+        .or_else(|| normalized.strip_prefix("gc:"))
         .unwrap_or(&normalized);
-    Some(match name {
+    let abbr = match name {
         "l" | "letter" => "L",
         "ll" | "lowercaseletter" => "Ll",
         "lu" | "uppercaseletter" => "Lu",
@@ -1837,7 +1868,11 @@ fn general_category_abbrev(interior: &str) -> Option<&'static str> {
         "co" | "privateuse" => "Co",
         "cn" | "unassigned" | "notassigned" => "Cn",
         _ => return None,
-    })
+    };
+    // Only single-letter abbreviations have a brace-free spelling:
+    // `\pNd` would parse as `\pN` + literal `d`, so two-letter results
+    // stay verbatim (`\p{Nd}`) via the caller's unmappable path.
+    (abbr.len() == 1).then_some(abbr)
 }
 
 /// Consumes one escape body in [`rewrite_field_value`]: `chars[*i]` is
@@ -1848,9 +1883,10 @@ fn general_category_abbrev(interior: &str) -> Option<&'static str> {
 /// `{`/`}` pair would end the field at the upstream tokenizer), and
 /// unbraced `\uXXXX`/`\UXXXXXXXX` consumed at full width (a following
 /// quantifier must expand over the whole escape, not its last digit).
-/// Braced `\p{..}`/`\P{..}` likewise consume whole-atom: mappable
-/// general categories (`\p{Letter}`, `\p{Nd}`) become the brace-free
-/// `\pL`/`\pNd` forms (see [`general_category_abbrev`]); unmappable
+/// Braced `\p{..}`/`\P{..}` likewise consume whole-atom: general
+/// categories mapping to a single-letter abbreviation (`\p{Letter}`)
+/// become the brace-free `\pL` form (see [`general_category_abbrev`]);
+/// two-letter results (`\p{Nd}`) and unmappable
 /// interiors keep their braces (and interior) LITERAL in the rebuilt
 /// pattern: hex-escaping them (`\p\x7bL\x7d`) is not a
 /// Unicode-property escape at all — the regex parser reads `\p`
@@ -1931,12 +1967,13 @@ fn consume_escape_body(
                 if j >= chars.len() {
                     return None;
                 }
-                // Mappable general categories become the brace-free
-                // `\pL`/`\p{Nd}`->`\pNd`… equivalents, so no literal
+                // General categories with a single-letter abbreviation
+                // become the brace-free `\pL` equivalent, so no literal
                 // `{`/`}` reaches the upstream field tokenizer (which
-                // would end the field at the inner `}`). Unmappable
-                // interiors (scripts, binary properties, `sc=…` forms)
-                // keep their braces verbatim — hex-escaping after
+                // would end the field at the inner `}`). Two-letter
+                // results (`\p{Nd}` — `\pNd` would misparse) and
+                // unmappable interiors (scripts, binary properties,
+                // `sc=…` forms) keep their braces verbatim — hex-escaping after
                 // `\p`/`\P` destroys the Unicode-property syntax, and
                 // no brace-free spelling exists for them.
                 let interior: String = chars[*i + 1..j].iter().collect();
@@ -3943,11 +3980,16 @@ mod tests {
         // `{`/`}` would end the field at the upstream tokenizer).
         assert_eq!(rw(r"\p{Letter}"), r"\pL");
         assert_eq!(rw(r"\p{L}"), r"\pL");
-        assert_eq!(rw(r"\p{Nd}"), r"\pNd");
-        assert_eq!(rw(r"\p{Decimal_Number}"), r"\pNd");
+        // Two-letter abbreviations have no brace-free spelling
+        // (`\pNd` would read as `\pN` + literal `d`): stay verbatim.
+        assert_eq!(rw(r"\p{Nd}"), r"\p{Nd}");
+        assert_eq!(rw(r"\p{Decimal_Number}"), r"\p{Decimal_Number}");
         assert_eq!(rw(r"\p{gc=Letter}"), r"\pL");
+        assert_eq!(rw(r"\p{gc:Letter}"), r"\pL");
+        assert_eq!(rw(r"\p{General_Category:Letter}"), r"\pL");
+        assert_eq!(rw(r"\p{gc:Nd}"), r"\p{gc:Nd}");
         assert_eq!(rw(r"\P{Number}"), r"\PN");
-        assert_eq!(rw(r"\p{Lowercase_Letter}"), r"\pLl");
+        assert_eq!(rw(r"\p{Lowercase_Letter}"), r"\p{Lowercase_Letter}");
         // Unmappable interiors (scripts, non-gc forms) stay verbatim.
         assert_eq!(rw(r"\p{Greek}"), r"\p{Greek}");
         assert_eq!(rw(r"\p{sc=Cyrillic}"), r"\p{sc=Cyrillic}");

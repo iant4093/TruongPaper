@@ -2347,7 +2347,7 @@ fn embedded_progressive_coeff_bytes(w: u32, h: u32, sampling: &[(u32, u32)], cap
 /// arm (RST markers carry a length there — they are not standalone). Only
 /// SOF0/SOF1/SOF2 record a frame (zune rejects other SOF markers), so a
 /// fake SOF3.. segment cannot shadow the real SOF2 dims/coeffs. The
-/// segment walk is bounded (256 segments per scan run, junk/fill scan
+/// segment walk is bounded (per-run BYTE budget, junk/fill scan
 /// budget 1 MiB, entropy budget the cap) and continues between scans
 /// (inter-scan APP copies are retained like header ones); not reaching
 /// EOI fails closed at the cap (uncounted APP segments might still be
@@ -2555,22 +2555,27 @@ fn embedded_jpeg_retained_bound(raw: &[u8], cap: u64) -> u64 {
     // Inter-scan walk (mirrors photo-api): zune keeps parsing markers
     // between scans and push-accumulates APP copies into never-cleared
     // info Vecs, so APP segments after the first SOS count too. The
-    // 256-segment budget applies per scan run and resets after each
-    // SOS payload; entropy data is skipped under its own byte budget.
+    // per-run budget is measured in BYTES (each segment's marker +
+    // length + payload), mirroring zune's header loop, which is
+    // unlimited in segment COUNT within the input bytes: an ICC
+    // profile split into more than 256 APP2 segments is retained by
+    // zune exactly like a shorter one, so the old 256-segment count
+    // cap here failed the bound closed far below zune's own retention.
+    // The byte budget resets after each SOS payload; entropy data is
+    // skipped under its own byte budget.
     let mut entropy_budget: u64 = cap;
     let mut pending_marker: Option<u8> = None;
     let mut saw_sos = false;
-    let mut segments_in_run = 0usize;
+    let mut run_bytes: u64 = 0;
     // TOTAL segment cap across all inter-scan cycles (the per-run
-    // budget above resets at every SOS): zune push-accumulates APP
+    // byte budget above resets at every SOS): zune push-accumulates APP
     // copies into never-cleared Vecs across unlimited cycles, so past
     // this many total segments the charge fails closed at the cap
     // instead of walking (and retaining) unbounded cycles.
     let mut total_segments = 0usize;
-    while segments_in_run < 256 {
-        segments_in_run += 1;
+    while run_bytes <= cap {
         total_segments += 1;
-        if total_segments > (1 << 18) {
+        if total_segments > (1 << 20) {
             return cap;
         }
         let marker = match pending_marker.take() {
@@ -2623,6 +2628,9 @@ fn embedded_jpeg_retained_bound(raw: &[u8], cap: u64) -> u64 {
             return cap;
         }
         pos += 2;
+        // Per-run byte budget: this segment's marker (2 B) + its
+        // length+payload (`seg_len` bytes) from the input.
+        run_bytes = run_bytes.saturating_add(seg_len + 2);
         let payload_len = (seg_len - 2) as usize;
         let payload_start = pos;
         let payload_end = payload_start.saturating_add(payload_len);
@@ -2779,7 +2787,7 @@ fn embedded_jpeg_retained_bound(raw: &[u8], cap: u64) -> u64 {
             match embedded_jpeg_entropy_next_marker(raw, &mut pos, &mut entropy_budget) {
                 Some(next) => {
                     pending_marker = Some(next);
-                    segments_in_run = 0;
+                    run_bytes = 0;
                     continue;
                 }
                 None => return cap,
@@ -2842,13 +2850,24 @@ fn embedded_gif_retained_bound(raw: &[u8], cap: u64) -> u64 {
     let mut xmp_peak = 0u64;
     let mut icc_peak = 0u64;
     let extension_total = |xmp_peak: u64, icc_peak: u64| -> u64 {
-        // Charge the doubling GROWTH PEAK (old + new buffers coexist at
-        // the final growth), not just the final capacity: the gif crate
-        // grows these Vecs by doubling `extend_from_slice`, so a
-        // 33.5 MB-length Vec peaks at old 32 MiB + new 64 MiB buffers.
-        // `png_growth_peak` is exactly capacity + capacity/2.
-        png_growth_peak(xmp_peak.min(GIF_VEC_CAP))
-            .saturating_add(png_growth_peak(icc_peak.min(GIF_VEC_CAP)))
+        // Charge Vec CAPACITY at the amortized-doubling worst case
+        // (~2×len), mirroring photo-api's GIF prescan: the gif crate
+        // grows these Vecs with `try_reserve` per sub-block — the first
+        // allocation is exactly the first chunk, later growth doubles —
+        // so a final length `len` from a non-power-of-two first chunk
+        // can hold a ~2·len buffer (a 6.5 MiB-length Vec can hold a
+        // ~13 MiB buffer), which the next-pow2-based growth peak
+        // (capacity + capacity/2 = 12 MiB there) undercharges. Small
+        // Vecs floor at the 8-byte minimum allocation.
+        let capacity_bound = |len: u64| -> u64 {
+            let len = len.min(GIF_VEC_CAP);
+            if len == 0 {
+                0
+            } else {
+                len.saturating_mul(2).max(8)
+            }
+        };
+        capacity_bound(xmp_peak).saturating_add(capacity_bound(icc_peak))
     };
     let mut budget = 1usize << 20;
     loop {
@@ -2887,6 +2906,16 @@ fn embedded_gif_retained_bound(raw: &[u8], cap: u64) -> u64 {
                     };
                     rel += 1;
                     if sz == 0 {
+                        // Terminator sub-block: the gif crate still
+                        // processes it through the XMP arm
+                        // (`try_reserve(1)` + a 0 length-byte push), so
+                        // it counts toward the retained XMP length (and
+                        // can trigger the final doubling the capacity
+                        // charge above bounds). ICC reserves 0 here.
+                        if app_kind == Some(AppKind::Xmp) {
+                            xmp_cur = xmp_cur.saturating_add(1).min(GIF_VEC_CAP);
+                            xmp_peak = xmp_peak.max(xmp_cur);
+                        }
                         break;
                     }
                     if is_app && first_sub_block {
@@ -3165,8 +3194,9 @@ fn embedded_png_keyword_growth(data: &[u8]) -> u64 {
 /// exact length plus the keyword String's actual expansion growth
 /// (high-byte count before the keyword NUL; no phantom whole-chunk
 /// capacity charge), `tEXt` at raw growth delta + retained-text growth
-/// peak (up to 2 B/byte expanded), `eXIf` at raw growth delta + cloned
-/// retained copy — every counted entry also charged
+/// peak (up to 2 B/byte expanded), `eXIf` at raw growth delta + TWO
+/// copies (retained buffer + `orientation()` clone), the fixed-size
+/// Process chunks at raw growth delta alone — every counted entry also charged
 /// [`PNG_ENTRY_OVERHEAD_BYTES`] (flat for `iCCP`/`eXIf`; for the text
 /// kinds per-kind Vec: iTXt at its push-growth peak slots, `zTXt`/`tEXt`
 /// capacity-bound — each times `PNG_ENTRY_OVERHEAD_BYTES`), and
@@ -3421,9 +3451,12 @@ pub fn embedded_retained_bound_capped(raw: &[u8], cap: u64) -> u64 {
                     raw_delta
                 }
             }
-            // First eXIf only: raw chunk buffer growth peak + cloned
-            // retained buffer + entry overhead. Duplicates are
-            // benignly rejected pre-clone: compressed growth peak only.
+            // First eXIf only: raw chunk buffer growth peak + TWO copies
+            // of the chunk (the buffer retained in `Info` for the decode
+            // and the clone the default `orientation()` makes via
+            // `exif_metadata()` — mirroring photo-api's 2× charge) +
+            // entry overhead. Duplicates are benignly rejected
+            // pre-clone: compressed growth peak only.
             b"eXIf" => {
                 let raw_delta = raw_growth_delta(&mut max_raw_chunk_len, u64::from(chunk_len));
                 if seen_exif || !embedded_png_chunk_crc_valid(raw, rel, chunk_len as usize) {
@@ -3434,11 +3467,42 @@ pub fn embedded_retained_bound_capped(raw: &[u8], cap: u64) -> u64 {
                 } else {
                     seen_exif = true;
                     raw_delta
-                        .saturating_add(u64::from(chunk_len))
+                        .saturating_add(u64::from(chunk_len).saturating_mul(2))
                         .saturating_add(PNG_ENTRY_OVERHEAD_BYTES)
                 }
             }
-            _ => 0,
+            // Fixed-size Process chunks (mirroring photo-api): vendored
+            // png buffers only the kinds it processes through the ONE
+            // reused raw chunk buffer, in their in-range lengths — the
+            // known fixed-size kinds below. Their growth delta charges
+            // like every other raw-buffer growth (a PLTE-only PNG's peak
+            // transient is this buffer, not zero); everything else here
+            // is slice-skipped with no raw-buffer growth and must not
+            // update the running raw maximum.
+            _ => {
+                let buffered = match ty {
+                    b"IHDR" => chunk_len == 13,
+                    b"PLTE" => (3..=768).contains(&chunk_len),
+                    b"sBIT" => (1..=4).contains(&chunk_len),
+                    b"tRNS" => (1..=256).contains(&chunk_len),
+                    b"pHYs" => chunk_len == 9,
+                    b"gAMA" => chunk_len == 4,
+                    b"acTL" => chunk_len == 8,
+                    b"fcTL" => chunk_len == 26,
+                    b"cHRM" => chunk_len == 32,
+                    b"sRGB" => chunk_len == 1,
+                    b"cICP" => chunk_len == 4,
+                    b"mDCV" => chunk_len == 24,
+                    b"cLLI" => chunk_len == 8,
+                    b"bKGD" => (1..=6).contains(&chunk_len),
+                    _ => false,
+                };
+                if buffered {
+                    raw_growth_delta(&mut max_raw_chunk_len, u64::from(chunk_len))
+                } else {
+                    0
+                }
+            }
         };
         bound = bound.saturating_add(extra);
         if bound >= cap {
@@ -5099,8 +5163,11 @@ mod tests {
         gif.extend_from_slice(&100u16.to_le_bytes());
         gif.extend_from_slice(&100u16.to_le_bytes());
         gif.push(0);
-        // XMP/ICC charged at growth peak (capacity + old buffer): 32 -> 48, 30 -> 48.
-        assert_eq!(embedded_retained_bound(&gif), 100 * 100 + 48 + 48);
+        // XMP/ICC charged at 2x-length capacity (photo-api mirror): XMP
+        // length is 33 (11 + 21 data/length bytes + 1 terminator byte,
+        // which the gif crate still pushes through its XMP arm) -> 66;
+        // ICC length 30 (no terminator byte) -> 60.
+        assert_eq!(embedded_retained_bound(&gif), 100 * 100 + 66 + 60);
         // PNG: iCCP at compressed + decompressed, zTXt at 2x, pre-IDAT only.
         fn chunk(out: &mut Vec<u8>, ty: &[u8; 4], data: &[u8]) {
             out.extend_from_slice(&(data.len() as u32).to_be_bytes());
@@ -5166,12 +5233,13 @@ mod tests {
             }
             chunk(&mut badpng, b"IDAT", &[]);
             // Telescoped raw-buffer growth: successive maxima only
-            // (9 -> delta peak(9); 8 -> 0; 12 -> peak(12)-peak(9)),
-            // summing to the largest chunk's peak — never each
-            // chunk's full peak.
+            // (IHDR 13 -> delta peak(13); the smaller bad-CRC text
+            // chunks 9/8/12 -> 0), summing to the largest chunk's peak
+            // — never each chunk's full peak. (Round-53: the fixed-size
+            // IHDR Process chunk now charges its growth delta too.)
             assert_eq!(
                 embedded_retained_bound(&badpng),
-                png_growth_peak(itxt_bad.len() as u64),
+                png_growth_peak(13),
                 "bad-CRC text chunks charge telescoped raw growth only"
             );
         }
@@ -5335,5 +5403,72 @@ mod tests {
         // A different post-final chunk size charges identically:
         // header-only peek, no data retention.
         assert_eq!(embedded_retained_bound(&make(5)), expected);
+    }
+
+    #[test]
+    fn round53_exif_double_charge_fixed_chunks_and_jpeg_byte_budget() {
+        fn chunk(out: &mut Vec<u8>, ty: &[u8; 4], data: &[u8]) {
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            out.extend_from_slice(ty);
+            out.extend_from_slice(data);
+            let mut crc: u32 = 0xFFFF_FFFF;
+            for &b in ty.iter().chain(data.iter()) {
+                let idx = ((crc ^ u32::from(b)) & 0xFF) as usize;
+                crc = PNG_CRC_TABLE[idx] ^ (crc >> 8);
+            }
+            out.extend_from_slice(&(crc ^ 0xFFFF_FFFF).to_be_bytes());
+        }
+        // PNG: IHDR (13) and gAMA (4) are fixed-size Process chunks whose
+        // raw-buffer growth telescopes into the largest chunk's peak;
+        // the first good-CRC eXIf charges TWO copies (retained +
+        // orientation clone) + entry overhead.
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        chunk(&mut png, b"IHDR", &[0u8; 13]);
+        chunk(&mut png, b"gAMA", &[0u8; 4]);
+        chunk(&mut png, b"eXIf", &vec![b'e'; 500]);
+        chunk(&mut png, b"IDAT", &[]);
+        chunk(&mut png, b"IEND", &[]);
+        assert_eq!(
+            embedded_retained_bound(&png),
+            png_growth_peak(500) + 2 * 500 + PNG_ENTRY_OVERHEAD_BYTES
+        );
+
+        // JPEG: >256 APP2 ICC segments in one scan run are retained by
+        // zune (byte-budgeted walk), not failed closed at a segment
+        // count cap.
+        fn seg(out: &mut Vec<u8>, marker: u8, payload: &[u8]) {
+            out.extend_from_slice(&[0xFF, marker]);
+            out.extend_from_slice(&((payload.len() + 2) as u16).to_be_bytes());
+            out.extend_from_slice(payload);
+        }
+        let scratch_800 =
+            embedded_jpeg_scratch_bytes(800, &[(2, 2), (1, 1), (1, 1)], 512 * 1024 * 1024);
+        let mut jpg = vec![0xFF, 0xD8];
+        seg(
+            &mut jpg,
+            0xC2,
+            &[
+                8u8, 0x03, 0x20, 0x03, 0x20, 3, 1, 0x22, 0, 2, 0x11, 0, 3, 0x11, 0,
+            ],
+        );
+        let mut icc = b"ICC_PROFILE\0".to_vec();
+        icc.extend_from_slice(&[1, 1]);
+        icc.extend_from_slice(&vec![b'y'; 10]);
+        for _ in 0..300 {
+            seg(&mut jpg, 0xE2, &icc);
+        }
+        seg(&mut jpg, 0xDA, &[1u8, 0, 0, 0, 0, 0]);
+        jpg.extend_from_slice(&[0x11, 0xFF, 0xD9]);
+        // Each ICC segment charges its post-prefix data (payload 24 B -
+        // 14 B header = 10 B) at capacity, plus the entry Vec's
+        // growth-peak slots at finalize — computed with the same
+        // helpers the bound uses.
+        let data_len = (icc.len() - 14) as u64;
+        let expected = jpeg_read_to_end_peak(jpg.len() as u64)
+            + 300 * png_capacity_bound(data_len)
+            + png_vec_growth_peak_elems(300) * 32
+            + 15_000 * 128
+            + scratch_800;
+        assert_eq!(embedded_retained_bound(&jpg), expected);
     }
 }

@@ -629,6 +629,40 @@ mod tests {
     }
 
     #[test]
+    fn head_reserved_video_host_path_is_bodyless_with_builtin_length() {
+        // HEAD on the reserved path answers from the built-in page
+        // (before any VFS lookup — no host mounted here): 200,
+        // text/html, an empty body, and Content-Length equal to the
+        // built-in page's length (not a wallpaper file's).
+        let head_request = Request::builder()
+            .method(Method::HEAD)
+            .uri("wpe://localhost/__video_host__.html")
+            .body(Vec::new())
+            .unwrap();
+        let res = serve(None, "main", head_request);
+        assert_eq!(res.status(), StatusCode::OK);
+        assert!(res.body().is_empty(), "HEAD carries no body");
+        assert_eq!(
+            res.headers()[header::CONTENT_LENGTH],
+            truongpaper_platform::VIDEO_WALLPAPER_HOST_HTML
+                .len()
+                .to_string()
+        );
+        assert_eq!(
+            res.headers()[header::CONTENT_TYPE],
+            "text/html; charset=utf-8"
+        );
+        // The GET shape of the same path carries the page body whose
+        // length the HEAD advertised.
+        let get = serve(None, "main", req("__video_host__.html", None));
+        assert_eq!(get.status(), StatusCode::OK);
+        assert_eq!(
+            get.body().as_ref(),
+            truongpaper_platform::VIDEO_WALLPAPER_HOST_HTML.as_bytes()
+        );
+    }
+
+    #[test]
     fn slow_shrink_deep_nesting_is_rejected_by_the_work_budget() {
         // One encoded char nested 100 deep behind long padding:
         // every decode level shrinks the string by only 2 bytes

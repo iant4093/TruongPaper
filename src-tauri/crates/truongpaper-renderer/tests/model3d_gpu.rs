@@ -101,6 +101,7 @@ fn material(depth_test: bool) -> ModelMaterial {
 /// pixel covered only by the far cube.
 fn render(depth_test: bool) -> Option<([u8; 4], [u8; 4])> {
     let (device, queue) = device()?;
+    device.push_error_scope(wgpu::ErrorFilter::Validation);
     let white = pixel_texture(&device, &queue, [255; 4]);
     let black = pixel_texture(&device, &queue, [0; 4]);
     let mut res = ModelResources::new(&device, FORMAT, SIZE, SIZE);
@@ -219,7 +220,11 @@ fn render(depth_test: bool) -> Option<([u8; 4], [u8; 4])> {
     };
     // Far cube (half-size 2 at distance 9) spans roughly +-0.38 of the view; pick a pixel near
     // its edge but outside the near cube.
-    Some((px(SIZE / 2, SIZE / 2), px(SIZE / 2 + 12, SIZE / 2)))
+    let pixels = (px(SIZE / 2, SIZE / 2), px(SIZE / 2 + 12, SIZE / 2));
+    if let Some(err) = pollster::block_on(device.pop_error_scope()) {
+        panic!("wgpu validation errors during model3d_gpu render: {err:?}");
+    }
+    Some(pixels)
 }
 
 #[test]

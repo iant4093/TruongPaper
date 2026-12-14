@@ -612,15 +612,34 @@ type ConditionToken =
 
 /** Tokenization is memoized per condition string: the same conditions are
  *  re-evaluated for every property on every render, and re-tokenizing (plus the
- *  parser's paren backtracking) was the exponential path. Bounded: cleared when
- *  the cache grows past a few hundred distinct conditions. */
+ *  parser's paren backtracking) was the exponential path. Bounded (round-53):
+ *  by ENTRY count AND by TOTAL cached tokens — a few hundred huge token
+ *  lists must not be retained just because the entry count is small.
+ *  A condition past the length cap fails OPEN (null → the evaluator
+ *  shows the control) without tokenizing at all: the tokenizer slices
+ *  the remainder per token, so a megabyte condition is quadratic work
+ *  for a result the parser's step caps would discard anyway. Over-long
+ *  conditions are not cached either (the huge key itself is the cost). */
+const MAX_CONDITION_LENGTH = 10000;
+const MAX_CACHED_CONDITION_ENTRIES = 512;
+const MAX_CACHED_CONDITION_TOKENS = 10000;
 const conditionTokenCache = new Map<string, ConditionToken[] | null>();
+let conditionTokenCacheTotalTokens = 0;
 function tokenizeConditionCached(condition: string): ConditionToken[] | null {
+  if (typeof condition !== 'string' || condition.length > MAX_CONDITION_LENGTH) return null;
   const hit = conditionTokenCache.get(condition);
   if (hit !== undefined) return hit;
   const tokens = tokenizeCondition(condition);
-  if (conditionTokenCache.size > 512) conditionTokenCache.clear();
+  const tokenCount = tokens ? tokens.length : 0;
+  // A single list past the total budget is returned but never cached.
+  if (tokenCount > MAX_CACHED_CONDITION_TOKENS) return tokens;
+  if (conditionTokenCache.size > MAX_CACHED_CONDITION_ENTRIES
+    || conditionTokenCacheTotalTokens + tokenCount > MAX_CACHED_CONDITION_TOKENS) {
+    conditionTokenCache.clear();
+    conditionTokenCacheTotalTokens = 0;
+  }
   conditionTokenCache.set(condition, tokens);
+  conditionTokenCacheTotalTokens += tokenCount;
   return tokens;
 }
 
@@ -2923,8 +2942,17 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
             const comboSnapshot: unknown[] = ((): unknown[] => {
               try { return Array.isArray(rawComboOptions) ? rawComboOptions : []; } catch { return []; }
             })();
+            // Clamped finite cap (round-53): a hostile length getter
+            // (huge / non-finite / negative / fractional) must not spin
+            // the index loop unbounded — at most the first 10000
+            // options are read; a non-number/NaN length reads as none.
             let comboLength = 0;
-            try { comboLength = comboSnapshot.length; } catch { comboLength = 0; }
+            try {
+              const rawComboLength: unknown = comboSnapshot.length;
+              comboLength = typeof rawComboLength === 'number' && !Number.isNaN(rawComboLength)
+                ? Math.min(10000, Math.max(0, Math.floor(rawComboLength)))
+                : 0;
+            } catch { comboLength = 0; }
             for (let comboIndex = 0; comboIndex < comboLength; comboIndex += 1) {
               try {
                 const option: unknown = comboSnapshot[comboIndex];

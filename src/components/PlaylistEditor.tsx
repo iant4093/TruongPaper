@@ -49,10 +49,19 @@ const canonicalWallpaperTypeLabel = (type: unknown): string => {
  *  every later derivation. Seq-form entries (`['workshop', id]` /
  *  `['photo_api_draw']`) snapshot to their map-form plain copy. */
 const sanitizePlaylistItemsList = (raw: unknown): PlaylistItem[] => {
+  const out: PlaylistItem[] = [];
   try {
     if (!Array.isArray(raw)) return [];
-    const out: PlaylistItem[] = [];
-    for (const item of raw) {
+    // Per-index loop (round-53): an entry read that throws (a throwing
+    // index getter — for-of would escape the per-entry try and discard
+    // every accumulated pick to []) drops only that index, keeping
+    // the accumulated prefix (and the remaining entries).
+    let rawLength = 0;
+    try { rawLength = raw.length; } catch { return out; }
+    if (typeof rawLength !== 'number' || !Number.isFinite(rawLength) || rawLength <= 0) return out;
+    for (let rawIndex = 0; rawIndex < Math.floor(rawLength); rawIndex += 1) {
+      let item: unknown;
+      try { item = raw[rawIndex]; } catch { continue; }
       try {
         if (!item || typeof item !== 'object') continue;
         if (Array.isArray(item)) {
@@ -94,7 +103,7 @@ const sanitizePlaylistItemsList = (raw: unknown): PlaylistItem[] => {
       } catch { /* drop the unreadable entry */ }
     }
     return out;
-  } catch { return []; }
+  } catch { return out; }
 };
 
 /** Normalizes a (possibly foreign) mode stash for render/use: non-array
@@ -186,15 +195,23 @@ export const PlaylistEditor: React.FC<{
   // entries are skipped, and a throwing `type` read skips only that
   // entry's workshop classification.
   const safeWallpapers = useMemo<WallpaperItem[]>(() => {
+    const out: WallpaperItem[] = [];
     try {
       const raw: unknown = wallpapers;
       if (!Array.isArray(raw)) return [];
-      const out: WallpaperItem[] = [];
-      for (const entry of raw) {
+      // Per-index loop (round-53): a throwing index read (for-of would
+      // escape the per-entry try) drops only that index and keeps the
+      // accumulated prefix — never discards to [].
+      let rawLength = 0;
+      try { rawLength = raw.length; } catch { return out; }
+      if (typeof rawLength !== 'number' || !Number.isFinite(rawLength) || rawLength <= 0) return out;
+      for (let rawIndex = 0; rawIndex < Math.floor(rawLength); rawIndex += 1) {
+        let entry: unknown;
+        try { entry = raw[rawIndex]; } catch { continue; }
         try { if (!!entry && typeof entry === 'object') out.push(entry as WallpaperItem); } catch { /* skip the unreadable entry */ }
       }
       return out;
-    } catch { return []; }
+    } catch { return out; }
   }, [wallpapers]);
   const isWorkshopWallpaper = (w: WallpaperItem): boolean => {
     try { return canonicalWallpaperType(w.type) !== 'photo'; } catch { return false; }
@@ -270,7 +287,12 @@ export const PlaylistEditor: React.FC<{
       let durationRaw: unknown;
       try { typeRaw = (rawTransition as { type?: unknown }).type; } catch { typeRaw = undefined; }
       try { durationRaw = (rawTransition as { durationSeconds?: unknown }).durationSeconds; } catch { durationRaw = undefined; }
-      if (typeof typeRaw === 'string' && typeRaw !== '') {
+      // A 'photos' type is the absent-transition sentinel on open
+      // (round-53): normalize it to NO transition — the dropdown reads
+      // it as 'Same as Photography' (the `?? 'photos'` choice below)
+      // and no Effect-length field or invalid `{type:'photos'}` payload
+      // (not a backend TransitionType) ever surfaces.
+      if (typeof typeRaw === 'string' && typeRaw !== '' && typeRaw !== 'photos') {
         transition = {
           type: typeRaw as TransitionType,
           durationSeconds: typeof durationRaw === 'number' && Number.isFinite(durationRaw) ? durationRaw : photoSeconds,
@@ -758,22 +780,28 @@ export const PlaylistEditor: React.FC<{
   // (round-52). The host buttons live OUTSIDE this editor's root, and
   // a WKWebView mouse click on them never blurs the photos input, so
   // without this the blur-commit below never fires and Save persists
-  // the pre-commit draft. Scoped to Save/Cancel/Undo-labelled buttons
-  // outside the editor root; presses inside the editor keep their
-  // existing blur/Enter/switch commits.
+  // the pre-commit draft. Scoped (round-53) to PRIMARY-button
+  // activations (event.button === 0 — a right/middle press opens a
+  // menu and never activates the button, so it must not commit) of
+  // the editor's own host buttons, identified by their `data-action`
+  // attribute (save/cancel/undo) outside the editor root; presses
+  // inside the editor keep their existing blur/Enter/switch commits.
   useEffect(() => {
     const onHostPointerDown = (event: PointerEvent) => {
       try {
         if (heldPhotosTextRef.current === null) return;
+        let button = -1;
+        try { button = event.button; } catch { return; }
+        if (button !== 0) return;
         const target: unknown = event.target;
         if (!(target instanceof Node)) return;
         try { if (editorRootRef.current?.contains(target)) return; } catch { return; }
         let btn: Element | null = null;
         try { btn = target instanceof Element ? target.closest('button') : null; } catch { btn = null; }
         if (!btn) return;
-        let label = '';
-        try { label = `${btn.textContent ?? ''} ${btn.getAttribute?.('aria-label') ?? ''}`.toLowerCase(); } catch { return; }
-        if (!label.includes('save') && !label.includes('cancel') && !label.includes('undo')) return;
+        let action = '';
+        try { action = (btn.getAttribute?.('data-action') ?? '').trim().toLowerCase(); } catch { return; }
+        if (action !== 'save' && action !== 'cancel' && action !== 'undo') return;
         commitPhotosDraftRef.current();
       } catch { /* held-text commit is best-effort */ }
     };

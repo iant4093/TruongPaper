@@ -1983,6 +1983,16 @@
       // computation below: holes/null skipped, deduped), and update the
       // recorded fn to the fn actually invoked (applied only after the
       // rechecks below pass — an aborted delivery must not adopt it).
+      // The forget itself is likewise deferred until after every
+      // recheck below (round-53): clearing here, before the handler /
+      // post-copy / staleness rechecks, left every delivered set wiped
+      // when one of those rechecks aborted the delivery (its undo only
+      // reversed this property's record), so the retry re-delivered
+      // other properties' files the old fn had already received. The
+      // snapshot below (`deliveredSnapshot`) additionally lets the undo
+      // restore ALL delivered sets (not only this property's) to their
+      // pre-record state — the record-before-invoke above may already
+      // have mutated this set by the time a recheck aborts.
       // A bound-getter adoption (sentinel/`boundAdopted`) is the same
       // slot, not a replacement; a fresh-per-access re-read likewise
       // proves no stable replacement, so the diff proceeds unchanged.
@@ -1990,6 +2000,15 @@
       // (round-44); a `undefined` record is a first appearance.
       let effectiveFiles = files;
       let pendingRecordedFn;
+      // Deferred replacement forget (round-53, see above): set only
+      // when the replacement branch below fires; applied after every
+      // recheck passes, immediately before invocation.
+      let pendingReplacementClear = false;
+      // Snapshot of every delivered set taken when the replacement
+      // branch fires (before the record-before-invoke mutation), so an
+      // aborted delivery's undo can restore all sets, not only this
+      // property's (round-53).
+      let deliveredSnapshot = null;
       if (name === 'userDirectoryFilesAddedOrChanged') {
         let recorded;
         try { recorded = directoryAddedFnByListener.get(listener); } catch (err) { recorded = undefined; }
@@ -2013,7 +2032,18 @@
                 fullFiles.push(file);
               }
               if (fullFiles.length) {
-                for (const existingSet of delivered.values()) existingSet.clear();
+                // Snapshot every delivered set for the undo below, but
+                // do NOT clear them yet (round-53): the clear is
+                // deferred until after the rechecks pass, so an aborted
+                // delivery leaves the delivered sets exactly as they
+                // were instead of wiped.
+                try {
+                  deliveredSnapshot = new Map();
+                  for (const [existingProperty, existingSet] of delivered) {
+                    deliveredSnapshot.set(existingProperty, new Set(existingSet));
+                  }
+                } catch (err) { deliveredSnapshot = null; }
+                pendingReplacementClear = true;
                 effectiveFiles = fullFiles;
                 pendingRecordedFn = fn;
               }
@@ -2030,6 +2060,28 @@
         for (const file of effectiveFiles) set.delete(file);
       }
       const undoRecord = () => {
+        if (deliveredSnapshot) {
+          // Replacement delivery aborted (round-53): restore EVERY
+          // delivered set from the snapshot taken before the record
+          // (in place, so the caller's per-property set refs stay live;
+          // a set the snapshot holds but `delivered` no longer does is
+          // recreated). Sets created since the snapshot (by a nested
+          // reconcile during a recheck) are left alone — they are not
+          // this delivery's to undo.
+          try {
+            for (const [existingProperty, snapshotSet] of deliveredSnapshot) {
+              let existingSet = delivered.get(existingProperty);
+              if (!existingSet) {
+                existingSet = new Set(snapshotSet);
+                delivered.set(existingProperty, existingSet);
+              } else {
+                existingSet.clear();
+                for (const file of snapshotSet) existingSet.add(file);
+              }
+            }
+          } catch (err) { /* best-effort restore */ }
+          return;
+        }
         if (name === 'userDirectoryFilesAddedOrChanged') {
           for (const file of effectiveFiles) set.delete(file);
         } else {
@@ -2096,11 +2148,23 @@
         }
       }
       if (reconciliationStale()) { undoRecord(); return null; }
-      // Delivering to a new Added fn (above): update its record now —
-      // after every recheck, immediately before invocation (no page
-      // code runs between), so a reentrant reconcile during the
-      // callback sees the recipient the record names instead of
-      // clearing+replaying the set this delivery just recorded.
+      // Delivering to a new Added fn (above): forget every delivered
+      // set and update its record now — after every recheck,
+      // immediately before invocation (no page code runs between), so
+      // a reentrant reconcile during the callback sees the recipient
+      // the record names instead of clearing+replaying the set this
+      // delivery just recorded. The deferred clear (round-53) runs
+      // here, not at replacement detection: every abort above left the
+      // sets untouched (its undo restoring the snapshot). The
+      // record-before-invoke added `effectiveFiles` (the full
+      // snapshot for a replacement) to this property's set already;
+      // the clear wipes it along with the rest, so re-add it after.
+      if (pendingReplacementClear) {
+        try {
+          for (const existingSet of delivered.values()) existingSet.clear();
+          for (const file of effectiveFiles) set.add(file);
+        } catch (err) { /* best-effort, as above */ }
+      }
       if (pendingRecordedFn) {
         try {
           directoryAddedFnByListener.set(listener, { fn: pendingRecordedFn });
@@ -2112,6 +2176,33 @@
         safeConsoleError('[TruongPaper WebBridge] ' + name + ' error:', err);
       }
       return true;
+    };
+    // Recorded-Added-fn replacement check for the Removed legs below
+    // (round-53): the reconcile's identity check adopted the Added fn
+    // the delivered sets belong to (`directoryAddedFnByListener`), but
+    // page code since then (a hostile snapshot array/iterator, a
+    // Removed callback for an earlier property) may have stably
+    // replaced that handler. The Removed diff is computed against the
+    // OLD fn's delivered set, so delivering it would notify the
+    // listener of removals of files the new Added fn never received —
+    // its full-snapshot replacement delivery (in `deliverFiles` above)
+    // supersedes any Removed for those files. Mirrors that branch's
+    // rule exactly: a bound-getter adoption is the same slot, the
+    // unknown sentinel resolves to its `lastKnownFn`, a throwing or
+    // fresh-per-access re-read proves no stable replacement, and a
+    // non-function read is a disappearance (the Removed leg still
+    // owes the listener its removals), not a replacement.
+    const addedHandlerStablyReplaced = () => {
+      let recorded;
+      try { recorded = directoryAddedFnByListener.get(listener); } catch (err) { return false; }
+      if (!recorded) return false;
+      if (recorded.fn === directoryAddedFnBound || !!recorded.boundAdopted) return false;
+      const recordedFn = recorded.fn === directoryAddedFnUnknown
+        ? recorded.lastKnownFn : recorded.fn;
+      let currentFn;
+      try { currentFn = listener.userDirectoryFilesAddedOrChanged; } catch (err) { return false; }
+      if (typeof currentFn !== 'function' || currentFn === recordedFn) return false;
+      try { return listener.userDirectoryFilesAddedOrChanged === currentFn; } catch (err) { return false; }
     };
     for (const [propertyName, files] of snapshot) {
       if (reconciliationStale()) return false;
@@ -2125,7 +2216,21 @@
       for (const file of [...set]) {
         if (!snapshotSet.has(file)) removed.push(file);
       }
-      if (removed.length) {
+      if (removed.length && addedHandlerStablyReplaced()) {
+        // The Added handler was stably replaced since the identity
+        // check adopted the fn these delivered sets belong to
+        // (round-53, see `addedHandlerStablyReplaced`): skip the
+        // Removed leg — the new fn never received `removed`, and the
+        // Added leg below delivers it the full snapshot as a
+        // replacement (forgetting every delivered set). Forget this
+        // property's set now (in place) so the Added computation
+        // below recomputes as the full snapshot even when the
+        // snapshot for this property is empty (where no Added call
+        // would fire to forget it). A stale pass aborts first,
+        // leaving every set untouched for the retry.
+        if (reconciliationStale()) return false;
+        set.clear();
+      } else if (removed.length) {
         const removedResult = deliverFiles('userDirectoryFilesRemoved', propertyName, removed);
         // A `null` here is a THROWING Removed getter: UNKNOWN, not
         // "delivered" and not "no handler" (round-43). Abort the whole
@@ -2190,6 +2295,15 @@
       if (snapshot.has(propertyName)) continue;
       const set = delivered.get(propertyName);
       if (set && set.size) {
+        if (addedHandlerStablyReplaced()) {
+          // Twin of the per-property check above (round-53): the new
+          // Added fn never received this gone property's files, so no
+          // Removed is owed for them — forget the entry instead (a
+          // stale pass aborts first, leaving the sets for the retry).
+          if (reconciliationStale()) return false;
+          delivered.delete(propertyName);
+          continue;
+        }
         const removedResult = deliverFiles('userDirectoryFilesRemoved', propertyName, [...set]);
         // Throwing Removed getter = UNKNOWN (round-43, twin of the
         // per-property site above): return `false` before the entry
@@ -2564,9 +2678,34 @@
             let skipDelivery = false;
             for (let attempt = 0; attempt < 8; attempt++) {
               const generationAtRecord = payloadGeneration(name);
+              // Delivery sequence at record time (round-53, as in
+              // `deliverProperties` round-52): the post-copy
+              // already-called recheck below keys off it to tell a
+              // nested replay made *during this copy* (seq after this
+              // point) from our own in-flight records.
+              const seqAtRecord = deliverySeq;
               recordDelivery(listener, name, current, payload, false);
               recordWatcherReplay(listener, name, payload, false);
               deliveryCopy = copyPayloadForDelivery(payload);
+              if (payloadGeneration(name) === generationAtRecord
+                  && (deliveredMatchesSince(listener, name, current, payload, seqAtRecord)
+                    || watcherReplayMatchesSince(listener, name, payload, seqAtRecord))) {
+                // Post-copy already-called recheck (round-53, as in
+                // `deliverProperties`): the copy above can run page
+                // getters that trigger a nested replay of this same
+                // payload generation to this same fn (recorded called,
+                // seq after `seqAtRecord`) without moving the
+                // generation. Our own in-flight records are still
+                // never-called here, so the called-only matchers see
+                // only the nested delivery. It already invoked the
+                // fn — skip this tick's invocation instead of
+                // delivering twice. The nested records stay called
+                // (they are the delivery); do not unmark them. The
+                // tick's baselines were already advanced above, which
+                // is correct here: the payload did reach this fn.
+                skipDelivery = true;
+                break;
+              }
               if (payloadGeneration(name) === generationAtRecord) {
                 // Flip the in-flight attempt to called (round-45) and
                 // recheck AFTER marking (round-46, as in
@@ -3018,11 +3157,32 @@
           let skipDelivery = false;
           for (let attempt = 0; attempt < 8; attempt++) {
             const generationAtRecord = payloadGeneration(name);
+            // Delivery sequence at record time (round-53, as in
+            // `deliverProperties` round-52): the post-copy
+            // already-called recheck below keys off it.
+            const seqAtRecord = deliverySeq;
             // In-flight attempt only (round-45): `called: false`
             // until the actual call below.
             recordDelivery(listener, name, effectiveFn, payload, false);
             recordWatcherReplay(listener, name, payload, false);
             deliveryCopy = copyPayloadForDelivery(payload);
+            if (payloadGeneration(name) === generationAtRecord
+                && (deliveredMatchesSince(listener, name, effectiveFn, payload, seqAtRecord)
+                  || watcherReplayMatchesSince(listener, name, payload, seqAtRecord))) {
+              // Post-copy already-called recheck (round-53, as in
+              // `deliverProperties`): the copy above can run page
+              // getters that trigger a nested replay of this same
+              // payload generation to this same fn (recorded called,
+              // seq after `seqAtRecord`) without moving the
+              // generation. Our own in-flight records are still
+              // never-called here, so the called-only matchers see
+              // only the nested delivery. It already invoked the
+              // fn — skip this replay instead of delivering twice.
+              // The nested records stay called (they are the
+              // delivery); do not unmark them.
+              skipDelivery = true;
+              break;
+            }
             if (payloadGeneration(name) === generationAtRecord) {
               // Flip the in-flight attempt to called (round-45) and
               // recheck AFTER marking (round-46, as in
@@ -3785,13 +3945,30 @@
       // prototype* to its array value and creates no own property —
       // `directoryMapFromSource` recovers that entry from an array
       // prototype when no own one exists.
+      // Stale-overwrite guard (round-53, mirroring
+      // `snapshotFromLiveDirectorySource`): capture the current
+      // snapshot map as the token BEFORE reading/converting the
+      // source. Both steps can run page code (a redefined source
+      // getter, accessor values, proxy traps) that assigns a newer
+      // snapshot — its setter reconcile runs reentrantly and installs
+      // a fresh `directorySnapshotMap`. If the token moved, the map
+      // converted here is stale: assigning it (and its source) would
+      // overwrite the fresh snapshot, and the pick below would answer
+      // from the superseded file list. Serve the pick (and leave the
+      // fresh source/token state untouched) from the fresh map
+      // instead; the nested reconcile already delivered its diffs.
+      const directoryToken = directorySnapshotMap;
       const filesByProp = window.__truongpaper_files_by_prop;
-      const byProp = directoryMapFromSource(filesByProp);
-      try {
-        directorySnapshotMap = byProp;
-        lastDirectorySource = filesByProp;
-        hasDirectorySource = true;
-      } catch (err) { /* baseline tracking is best-effort */ }
+      const convertedByProp = directoryMapFromSource(filesByProp);
+      const byProp = directorySnapshotMap !== directoryToken
+        ? directorySnapshotMap : convertedByProp;
+      if (directorySnapshotMap === directoryToken) {
+        try {
+          directorySnapshotMap = byProp;
+          lastDirectorySource = filesByProp;
+          hasDirectorySource = true;
+        } catch (err) { /* baseline tracking is best-effort */ }
+      }
       const list = byProp.get(propertyName);
       // Sparse holes (round-44): a hole reads back as `undefined`, and
       // pushing it put `undefined` into the pick bag — the callback

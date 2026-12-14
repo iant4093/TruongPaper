@@ -2864,3 +2864,159 @@ describe('round-46 #95 ContextMenu Next claim + field flips', () => {
 
 });
 
+describe('round-53 #95 ContextMenu CE branch legs', () => {
+  afterEach(() => {
+    cleanup();
+    window.getSelection()?.removeAllRanges();
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: vi.fn(async () => {}), readText: vi.fn(async () => '') } });
+    useAppStore.setState(initialStoreState, true);
+  });
+  const byLabel = (items: ReturnType<typeof contextMenuItems>, label: string) => items.find((i) => i.label === label)!;
+  const setClipboard = (value: unknown) => Object.defineProperty(navigator, 'clipboard', { configurable: true, value });
+  const selectRange = (node: Node, start: number, end: number) => {
+    const range = document.createRange();
+    range.setStart(node, start);
+    range.setEnd(node, end);
+    window.getSelection()?.removeAllRanges();
+    window.getSelection()?.addRange(range);
+    return range;
+  };
+  const makeHost = (text: string) => {
+    const host = document.createElement('div');
+    host.setAttribute('contenteditable', 'true');
+    const mid = document.createElement('div');
+    const span = document.createElement('span');
+    span.textContent = text;
+    mid.appendChild(span);
+    host.appendChild(mid);
+    document.body.appendChild(host);
+    return { host, mid, span, textNode: span.firstChild! };
+  };
+
+  it('CE nested host: element AND text-node targets deep inside the host offer the CE items; Copy copies the host subrange, Cut deletes it + fires input, Select all ranges the host contents', async () => {
+    const writeText = vi.fn(async () => {});
+    setClipboard({ writeText, readText: vi.fn(async () => '') });
+    const { host, span, textNode } = makeHost('hello brave world');
+    try {
+      selectRange(textNode, 0, 5);
+      for (const target of [span, textNode] as EventTarget[]) {
+        const items = contextMenuItems(target, actions());
+        expect(items.map((i) => i.label)).toEqual(['Cut', 'Copy', 'Paste', 'Select all', 'Next wallpaper', 'Pause all', 'Settings']);
+        expect(byLabel(items, 'Cut').disabled).toBe(false);
+        expect(byLabel(items, 'Copy').disabled).toBe(false);
+        expect(byLabel(items, 'Paste').disabled).toBe(false);
+        expect(byLabel(items, 'Select all').disabled).toBe(false);
+      }
+      await byLabel(contextMenuItems(span, actions()), 'Copy').run();
+      expect(writeText).toHaveBeenCalledWith('hello');
+      const inputs: Event[] = [];
+      host.addEventListener('input', (e) => inputs.push(e));
+      await byLabel(contextMenuItems(span, actions()), 'Cut').run();
+      expect(host.textContent).toBe(' brave world');
+      expect(inputs).toHaveLength(1);
+      await byLabel(contextMenuItems(span, actions()), 'Select all').run();
+      expect(window.getSelection()?.toString()).toBe(' brave world');
+    } finally {
+      host.remove();
+    }
+  });
+
+  it('CE inert disables: an inert ancestor (then the host itself inert, then inert flipped AFTER build) disables Cut/Copy/Paste/Select all and makes their runs no-ops', async () => {
+    const writeText = vi.fn(async () => {});
+    setClipboard({ writeText, readText: vi.fn(async () => 'XX') });
+    const wrapper = document.createElement('div');
+    const { host, span, textNode } = makeHost('hello inert world');
+    document.body.appendChild(wrapper);
+    wrapper.appendChild(host);
+    try {
+      selectRange(textNode, 0, 5);
+      // Inert ANCESTOR at build: every CE item disabled.
+      wrapper.setAttribute('inert', '');
+      const inertItems = contextMenuItems(span, actions());
+      for (const label of ['Cut', 'Copy', 'Paste', 'Select all']) {
+        expect(byLabel(inertItems, label).disabled, label).toBe(true);
+      }
+      await byLabel(inertItems, 'Copy').run();
+      expect(writeText).not.toHaveBeenCalled();
+      expect(host.textContent).toBe('hello inert world');
+      // Host ITSELF inert (ancestor cleared first).
+      wrapper.removeAttribute('inert');
+      host.setAttribute('inert', '');
+      const selfInertItems = contextMenuItems(span, actions());
+      for (const label of ['Cut', 'Copy', 'Paste', 'Select all']) {
+        expect(byLabel(selfInertItems, label).disabled, label).toBe(true);
+      }
+      // Post-build flip: built enabled, inerted behind the menu — run is a no-op.
+      host.removeAttribute('inert');
+      const built = contextMenuItems(span, actions());
+      expect(byLabel(built, 'Cut').disabled).toBe(false);
+      host.setAttribute('inert', '');
+      await byLabel(built, 'Cut').run();
+      expect(writeText).not.toHaveBeenCalled();
+      expect(host.textContent).toBe('hello inert world');
+    } finally {
+      wrapper.remove();
+      host.remove();
+    }
+  });
+
+  it('CE paste range legs: a collapsed caret in the host pastes + fires input; a range reaching OUTSIDE the host and a range inside a contenteditable=false island are both rejected (no clipboard read/write, text intact)', async () => {
+    // Happy path first.
+    {
+      const readText = vi.fn(async () => 'XYZ');
+      const writeText = vi.fn(async () => {});
+      setClipboard({ writeText, readText });
+      const { host, span, textNode } = makeHost('hello world');
+      try {
+        selectRange(textNode, 5, 5);
+        const inputs: Event[] = [];
+        host.addEventListener('input', (e) => inputs.push(e));
+        await byLabel(contextMenuItems(span, actions()), 'Paste').run();
+        expect(readText).toHaveBeenCalledTimes(1);
+        expect(host.textContent).toBe('helloXYZ world');
+        expect(inputs).toHaveLength(1);
+      } finally { host.remove(); }
+    }
+    // Cross-boundary range: start in host, end outside -> Paste never reads.
+    {
+      const readText = vi.fn(async () => 'XYZ');
+      setClipboard({ writeText: vi.fn(async () => {}), readText });
+      const { host, span, textNode } = makeHost('inside text');
+      const outside = document.createElement('div');
+      outside.textContent = 'outside';
+      document.body.appendChild(outside);
+      try {
+        const range = document.createRange();
+        range.setStart(textNode, 0);
+        range.setEnd(outside.firstChild!, 3);
+        window.getSelection()?.removeAllRanges();
+        window.getSelection()?.addRange(range);
+        await byLabel(contextMenuItems(span, actions()), 'Paste').run();
+        expect(readText).not.toHaveBeenCalled();
+        expect(host.textContent).toBe('inside text');
+        expect(outside.textContent).toBe('outside');
+      } finally { host.remove(); outside.remove(); }
+    }
+    // Island range: fully inside the host DOM but inside a
+    // contenteditable=false island -> not an editable selection.
+    {
+      const writeText = vi.fn(async () => {});
+      setClipboard({ writeText, readText: vi.fn(async () => '') });
+      const { host, span } = makeHost('host text');
+      const island = document.createElement('div');
+      island.setAttribute('contenteditable', 'false');
+      island.textContent = 'island words';
+      host.appendChild(island);
+      try {
+        selectRange(island.firstChild!, 0, 6);
+        const items = contextMenuItems(span, actions());
+        expect(byLabel(items, 'Copy').disabled).toBe(true); // some=false: island range rejected
+        expect(byLabel(items, 'Cut').disabled).toBe(true);
+        await byLabel(items, 'Copy').run();
+        expect(writeText).not.toHaveBeenCalled();
+        expect(host.textContent).toBe('host textisland words');
+      } finally { host.remove(); }
+    }
+  });
+});
+

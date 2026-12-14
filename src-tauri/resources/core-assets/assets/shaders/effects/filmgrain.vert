@@ -15,12 +15,13 @@ void main() {
 	v_TexCoord = a_TexCoord;
 	float aspect = g_Texture0Resolution.z / max(g_Texture0Resolution.w, 1.0);
 	// Jump to a new random offset 24 times a second, like grain on film frames.
-	// Reduce the frame modulo its exact jitter period first: both
-	// multipliers below are k/10^7 with integer k (6180339, 7548776),
-	// so the fract sequence repeats every 10^7 frames unchanged —
-	// while the unbounded frame product would lose all precision
-	// (and eventually stand still) in float after long sessions.
-	float frame = mod(floor(g_Time * 24.0), 10000000.0);
+	// Reduce the frame modulo a small period first: at a 10^7-frame
+	// period the frame*multiplier products reach ~10^6-10^7 where
+	// float ulp swallows the fractional jitter entirely. At 65536
+	// frames (~45 minutes at 24 fps) the products stay below ~5*10^4
+	// (ulp ~0.004), so the hash keeps jumping pseudo-randomly per
+	// frame for the whole period instead of standing still.
+	float frame = mod(floor(g_Time * 24.0), 65536.0);
 	vec2 jitter = fract(vec2(frame * 0.6180339, frame * 0.7548776));
 	vec2 grainUv = a_TexCoord * vec2(aspect, 1.0) * g_NoiseScale;
 	v_NoiseCoord.xy = grainUv + jitter;

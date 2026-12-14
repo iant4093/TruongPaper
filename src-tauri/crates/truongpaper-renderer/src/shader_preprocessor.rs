@@ -3359,13 +3359,10 @@ fn binary_operand_width(
                                 i += 1;
                                 continue;
                             }
-                            // Exponent sign: `1e-3` (the `e` directly before
-                            // the sign itself follows a digit or `.`), as
-                            // opposed to an identifier ending in `e`.
-                            if i >= 2
-                                && matches!(bytes[i - 1], b'e' | b'E')
-                                && (bytes[i - 2].is_ascii_digit() || bytes[i - 2] == b'.')
-                            {
+                            // Exponent sign: `1e-3`, only for a token that
+                            // started as a numeric literal (an identifier
+                            // ending in digit+`e` keeps its binary minus).
+                            if is_numeric_exponent_sign(bytes, i) {
                                 i += 1;
                                 continue;
                             }
@@ -3649,9 +3646,7 @@ fn widen_narrow_binary_operand_depth(
                                         | '|'
                                 )
                             });
-                            let exponent = i >= 2
-                                && matches!(bytes[i - 1], b'e' | b'E')
-                                && (bytes[i - 2].is_ascii_digit() || bytes[i - 2] == b'.');
+                            let exponent = is_numeric_exponent_sign(bytes, i);
                             if unary || exponent {
                                 None
                             } else {
@@ -4020,7 +4015,10 @@ fn rewrite_linked_assignments(
                     }
                     format!(", {}", parts.join(", "))
                 }
-                "*=" | "/=" => format!(", {}", vec!["1.0"; fillers].join(", ")),
+                // `*=`/`/=` take the multiplicative identity; `%=` takes
+                // 1.0 too (the identity filler), not 0.0 — a 0.0 filler
+                // divisor component makes the widened lanes NaN.
+                "*=" | "/=" | "%=" => format!(", {}", vec!["1.0"; fillers].join(", ")),
                 _ => format!(", {}", vec!["0.0"; fillers].join(", ")),
             };
             let lhs = &code[idx..idx + target_len];
@@ -5403,7 +5401,14 @@ fn truncate_arithmetic_texcoord(src: &str) -> String {
             // the masked lookahead skips blank lines and every comment
             // (a trailing `// comment` or a `/* … */` run reads as
             // spaces, never as a `/` operator).
-            let after_code = after_masked;
+            // Neighbour-width reads use the JOINED multi-line masked
+            // context (whole-source prefix/suffix), not the line-local
+            // slices: an operator or operand wrapped onto the next line
+            // (`vec3col *\n v_TexCoord`, `v_TexCoord *\n vec3col`) left
+            // the line-local slices empty and the width fell back to
+            // `.xy` beside a vec3 neighbour.
+            let before_joined = &masked_src[..global];
+            let after_code = &masked_src[global + NAME.len()..];
             let next = masked_src[global + NAME.len()..]
                 .trim_start()
                 .chars()
@@ -5526,7 +5531,7 @@ fn truncate_arithmetic_texcoord(src: &str) -> String {
                     };
                     let prev_is_op = matches!(prev, Some('*' | '/' | '+' | '-' | '%'));
                     let left_w = if prev_is_op {
-                        let b = before_masked.trim_end();
+                        let b = before_joined.trim_end();
                         b.len().checked_sub(1).and_then(|end| {
                             texcoord_left_operand_width(
                                 &b[..end],
@@ -5634,11 +5639,9 @@ fn truncate_arithmetic_texcoord(src: &str) -> String {
             // narrow a vec4 computation and mismatch in GLSL).
             let mut other_widths: Vec<usize> = Vec::new();
             if prev_compound {
-                let lhs_text = if before_masked.trim().is_empty() {
-                    masked_src[..global].trim_end()
-                } else {
-                    before_masked.trim_end()
-                };
+                // Joined prefix (see `before_joined`): a compound op or
+                // its LHS wrapped onto earlier lines reads here too.
+                let lhs_text = before_joined.trim_end();
                 let base = ["+=", "-=", "*=", "/=", "%="]
                     .iter()
                     .find_map(|op| lhs_text.strip_suffix(op))
@@ -5649,7 +5652,7 @@ fn truncate_arithmetic_texcoord(src: &str) -> String {
                     other_widths.push(w);
                 }
             } else if prev.is_some_and(is_op) {
-                let b = before_masked.trim_end();
+                let b = before_joined.trim_end();
                 if b.len() > 1 {
                     if let Some(w) = texcoord_left_operand_width(
                         &b[..b.len() - 1],
@@ -7880,6 +7883,29 @@ fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'.'
 }
 
+/// Whether the `+`/`-` at `bytes[i]` is an exponent sign of a numeric
+/// literal (`1e-3`, `.5e+2`): the `e`/`E` directly before the sign must
+/// belong to a token that STARTED as a number (digit/dot-start mantissa
+/// of digits with at most one dot, scanned back over the whole token).
+/// An identifier ending in digit+`e` (`a1e-3`, where the `-` is a binary
+/// minus after the identifier `a1e`) is not a numeric literal.
+fn is_numeric_exponent_sign(bytes: &[u8], i: usize) -> bool {
+    if i < 2 || !matches!(bytes[i - 1], b'e' | b'E') {
+        return false;
+    }
+    let mut tok = i - 1;
+    while tok > 0 && is_ident_byte(bytes[tok - 1]) {
+        tok -= 1;
+    }
+    let mantissa = &bytes[tok..i - 1];
+    mantissa
+        .first()
+        .is_some_and(|b| b.is_ascii_digit() || *b == b'.')
+        && mantissa.iter().any(|b| b.is_ascii_digit())
+        && mantissa.iter().filter(|b| **b == b'.').count() <= 1
+        && mantissa.iter().all(|b| b.is_ascii_digit() || *b == b'.')
+}
+
 /// Byte index where the operand ending at the end of `s` starts. Handles calls
 /// (`f(x)`), grouping (`(g + 1)`), indexing (`a[0]`), member chains (`a.b[0]`,
 /// `get().x`) and plain identifiers/numbers.
@@ -8940,14 +8966,10 @@ fn modulo_operand_width_depth(
                 b'*' | b'/' | b'+' | b'-'
                     if depth == 0
                         && i > 0
-                        // Exponent sign only in a numeric literal: `1e-3`
-                        // (`e` preceded by a digit/dot). An identifier
-                        // ending in e/E (`value-1.0`) is a binary minus,
-                        // and `1e+3`'s `+` is an exponent sign too.
-                        && !(matches!(b, b'-' | b'+')
-                            && i >= 2
-                            && matches!(bytes[i - 1], b'e' | b'E')
-                            && (bytes[i - 2].is_ascii_digit() || bytes[i - 2] == b'.')) =>
+                        // Exponent sign only for a numeric-literal token:
+                        // `1e-3`/`1e+3` count, an identifier ending in
+                        // digit+`e` (`a1e-3`, `value-1.0`) is a binary minus.
+                        && !(matches!(b, b'-' | b'+') && is_numeric_exponent_sign(bytes, i)) =>
                 {
                     let lw = modulo_operand_width_depth(
                         &s[..i],
@@ -13810,6 +13832,48 @@ fn upgrade_to_naga_glsl450(
                     .trim_end_matches(';')
                     .trim_end()
                     .trim_end_matches(',');
+                // Directive-broken segment with NO declarator yet
+                // (`attribute vec4` before a `#…` line, the declarator
+                // resuming after it): hold it — do not emit a
+                // location-without-declarator line (`… in vec4;` is
+                // invalid GLSL) and do not advance the location. The
+                // `join_resume` prefix re-emits the type when the
+                // resumed declarator line converts.
+                let has_declarator = {
+                    let mut r = decl_rest_clean;
+                    loop {
+                        let after_layout = skip_layout_prefix(r);
+                        if after_layout.len() < r.trim_start().len() {
+                            r = after_layout;
+                            continue;
+                        }
+                        let first = r.split_whitespace().next().unwrap_or("");
+                        if matches!(
+                            first,
+                            "highp"
+                                | "mediump"
+                                | "lowp"
+                                | "flat"
+                                | "smooth"
+                                | "centroid"
+                                | "noperspective"
+                                | "sample"
+                                | "invariant"
+                        ) && r.len() > first.len()
+                        {
+                            r = r[first.len()..].trim_start();
+                            continue;
+                        }
+                        break;
+                    }
+                    let mut toks = r.splitn(2, char::is_whitespace);
+                    let _ty = toks.next().unwrap_or("");
+                    toks.next()
+                        .is_some_and(|rest| !rest.trim().trim_start_matches('*').trim().is_empty())
+                };
+                if !has_declarator && !decl_rest.contains(';') {
+                    continue;
+                }
                 out.push_str(&format!(
                     "layout(location = {attr_loc}) in {decl_rest_clean};\n"
                 ));

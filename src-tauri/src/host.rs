@@ -691,17 +691,18 @@ fn restore_clobbered_entry(
         // also wipe policy / pause / volume / adjustments set on it since (live
         // mutators create or update the entry independently of the routed write).
         // Only the fields a routed write installs revert; everything else stays.
-        // `transition_secs` is not one of them (a routed `set_source` never
-        // installs it), so — like the `Some` branch preserving its snapshot's
-        // value — the entry's current transition stays: resetting it to the
-        // default discarded a direct `set_transition_secs` on this entry-less
-        // span source.
+        // `transition_secs` *is* one of the routed fields: a paired routed
+        // `set_transition_secs` installs it on this entry (and the entry's
+        // `written` snapshot), so it reverts with the rest to the default
+        // (`None` = the global setting) instead of leaking the routed
+        // target's transition onto the restored entry-less source.
         None => {
             let defaults = MonitorRuntime::default();
             rt.source = defaults.source;
             rt.wallpaper_id = defaults.wallpaper_id;
             rt.runtime_wallpaper_id = defaults.runtime_wallpaper_id;
             rt.uniforms = defaults.uniforms;
+            rt.transition_secs = defaults.transition_secs;
             true
         }
     }
@@ -6378,12 +6379,12 @@ mod tests {
     }
 
     #[test]
-    fn entryless_span_source_transition_survives_pending_routed_restore() {
+    fn entryless_span_source_transition_resets_to_global_default_on_restore() {
         // Entry-less span source: the routed write creates A's entry (stash
-        // `previous: None`). A direct transition set on A must survive the
-        // restore that branch performs — it used to reset `transition_secs`
-        // to the default, discarding the direct set (the `Some` branch
-        // preserves its snapshot's value).
+        // `previous: None`). A routed transition set for B installs on A;
+        // the `previous: None` restore must reset it to the global default
+        // (`None`) with the other routed fields, not leak B's transition
+        // onto the restored entry-less source.
         let host = WallpaperHost::new();
         host.set_span_source(Some("A".to_string()));
         assert!(host.monitor("A").is_none(), "span source starts entry-less");
@@ -6395,10 +6396,10 @@ mod tests {
             Some("scene-b".into()),
             CompositorUniforms::default(),
         );
-        host.set_transition_secs("A", Some(4.0));
+        host.set_transition_secs("B", Some(4.0));
         assert_eq!(host.monitor("A").unwrap().transition_secs, Some(4.0));
-        // B lands per-display: restoring A's entry-less previous must not
-        // revert the direct transition.
+        // B lands per-display: restoring A's entry-less previous resets the
+        // transition to the global default along with the source fields.
         host.set_runtime(
             "B",
             webview(WebviewKind::Web, "B"),
@@ -6407,8 +6408,8 @@ mod tests {
         );
         assert_eq!(
             host.monitor("A").unwrap().transition_secs,
-            Some(4.0),
-            "the previous:None restore preserves the current transition_secs"
+            MonitorRuntime::default().transition_secs,
+            "the previous:None restore resets transition_secs to the global default"
         );
     }
 
@@ -6627,6 +6628,224 @@ mod tests {
         assert!(
             predecessor.written.matches_snapshot(restored),
             "the cascade guard still recognises the predecessor after the restore"
+        );
+    }
+
+    #[test]
+    fn photo_defaults_refresh_a_landed_standing_photo_entry_in_isolation() {
+        use crate::models::{IpcFitMode, IpcTransitionType};
+        // A landed-deferred photo entry still current on its span source
+        // (identity fields match the live entry; the fit fields this update
+        // just moved are deliberately not compared) takes the new globals
+        // through the `landed_standing_photo` path alone: its `written`
+        // fit differs from the live pre-update snapshot (so the standing
+        // wholesale refresh cannot match it) and its `previous` generation
+        // differs from `written`'s (so the qualified chain refresh cannot
+        // seed it). A landed entry whose identity no longer matches the
+        // live source keeps its stale fit.
+        let host = WallpaperHost::new();
+        host.set_span_source(Some("S".to_string()));
+        host.set_photo("S", PathBuf::from("/s.jpg"), None);
+        let live = SpanSourceSnapshot::of(&host.monitor("S").unwrap());
+        assert!(live.is_photo_snapshot());
+        let sentinel = truongpaper_renderer::FitMode::Stretch as u32;
+        let mut standing_written = live.clone();
+        standing_written.uniforms.from_fit_mode = sentinel;
+        standing_written.uniforms.to_fit_mode = sentinel;
+        standing_written.uniforms.transition_mode = 99;
+        standing_written.adjustments.fit_mode = IpcFitMode::Stretch;
+        let mut standing_previous = live.clone();
+        standing_previous.uniforms.zoom = 55.0;
+        standing_previous.generation += 3;
+        standing_previous.uniforms.to_fit_mode = sentinel;
+        let mut stale_written = live.clone();
+        stale_written.generation += 9;
+        stale_written.uniforms.zoom = 77.0;
+        stale_written.uniforms.to_fit_mode = sentinel;
+        let mut stale_previous = live.clone();
+        stale_previous.generation += 10;
+        stale_previous.uniforms.zoom = 78.0;
+        stale_previous.uniforms.to_fit_mode = sentinel;
+        {
+            let mut stash = host.clobbered_span_source.lock();
+            stash.insert(
+                ("S".to_string(), "T1".to_string()),
+                ClobberedSpanSource {
+                    previous: Some(standing_previous),
+                    written: standing_written,
+                    paired_uniforms: None,
+                    landed: true,
+                    seq: 2,
+                },
+            );
+            stash.insert(
+                ("S".to_string(), "T2".to_string()),
+                ClobberedSpanSource {
+                    previous: Some(stale_previous),
+                    written: stale_written,
+                    paired_uniforms: None,
+                    landed: true,
+                    seq: 1,
+                },
+            );
+        }
+        host.update_photo_defaults(IpcFitMode::Fill, IpcTransitionType::Crossfade);
+        let fill = truongpaper_renderer::FitMode::Fill as u32;
+        let stash = host.clobbered_span_source.lock();
+        let standing = &stash[&("S".to_string(), "T1".to_string())];
+        assert_eq!(
+            standing.written.uniforms.to_fit_mode, fill,
+            "the landed standing photo's written takes the new globals"
+        );
+        assert_eq!(standing.written.uniforms.from_fit_mode, fill);
+        assert_eq!(
+            standing.written.uniforms.transition_mode,
+            IpcTransitionType::Crossfade.to_renderer() as u32
+        );
+        assert_eq!(standing.written.adjustments.fit_mode, IpcFitMode::Fill);
+        assert_eq!(
+            standing
+                .previous
+                .as_ref()
+                .expect("previous snapshot")
+                .uniforms
+                .to_fit_mode,
+            fill,
+            "its photo previous takes the new globals too"
+        );
+        let stale = &stash[&("S".to_string(), "T2".to_string())];
+        assert_eq!(
+            stale.written.uniforms.to_fit_mode, sentinel,
+            "a landed entry no longer current on the source keeps its fit"
+        );
+        assert_eq!(
+            stale
+                .previous
+                .as_ref()
+                .expect("previous snapshot")
+                .uniforms
+                .to_fit_mode,
+            sentinel,
+            "…and so does its previous"
+        );
+    }
+
+    #[test]
+    fn photo_defaults_refresh_a_multi_link_landed_chain_transitively() {
+        use crate::models::{IpcFitMode, IpcTransitionType};
+        // Standing pending scene write on S (live photo skipped) whose
+        // photo `previous` is link snap_b; landed P2 written=snap_b /
+        // previous=snap_a; landed P1 written=snap_a / previous=snap_0.
+        // The pairing closure must walk past the direct predecessor P2 to
+        // P1, or P1's snapshots strand at the old fit and the cascade
+        // guard misses two links deep.
+        let host = WallpaperHost::new();
+        host.set_span_source(Some("S".to_string()));
+        host.set_photo("S", PathBuf::from("/s.jpg"), None);
+        let photo_live = SpanSourceSnapshot::of(&host.monitor("S").unwrap());
+        assert!(photo_live.is_photo_snapshot());
+        host.set_source(
+            "S",
+            WallpaperSource::Workshop {
+                wallpaper_id: "scene-id".to_string(),
+            },
+            Some("scene-id".to_string()),
+            CompositorUniforms::default(),
+        );
+        let scene_written = SpanSourceSnapshot::of(&host.monitor("S").unwrap());
+        let scene_fit = scene_written.uniforms.to_fit_mode;
+        let sentinel = truongpaper_renderer::FitMode::Stretch as u32;
+        let photo_link = |zoom: f32| {
+            let mut snap = photo_live.clone();
+            snap.uniforms.zoom = zoom;
+            snap.uniforms.from_fit_mode = sentinel;
+            snap.uniforms.to_fit_mode = sentinel;
+            snap.uniforms.transition_mode = 99;
+            snap.adjustments.fit_mode = IpcFitMode::Stretch;
+            snap
+        };
+        let (snap_0, snap_a, snap_b) = (photo_link(10.0), photo_link(20.0), photo_link(30.0));
+        {
+            let mut stash = host.clobbered_span_source.lock();
+            stash.insert(
+                ("S".to_string(), "P1".to_string()),
+                ClobberedSpanSource {
+                    previous: Some(snap_0),
+                    written: snap_a.clone(),
+                    paired_uniforms: None,
+                    landed: true,
+                    seq: 1,
+                },
+            );
+            stash.insert(
+                ("S".to_string(), "P2".to_string()),
+                ClobberedSpanSource {
+                    previous: Some(snap_a),
+                    written: snap_b.clone(),
+                    paired_uniforms: None,
+                    landed: true,
+                    seq: 2,
+                },
+            );
+            stash.insert(
+                ("S".to_string(), "A".to_string()),
+                ClobberedSpanSource {
+                    previous: Some(snap_b),
+                    written: scene_written,
+                    paired_uniforms: None,
+                    landed: false,
+                    seq: 3,
+                },
+            );
+        }
+        host.update_photo_defaults(IpcFitMode::Fill, IpcTransitionType::Crossfade);
+        let fill = truongpaper_renderer::FitMode::Fill as u32;
+        let stash = host.clobbered_span_source.lock();
+        let standing = &stash[&("S".to_string(), "A".to_string())];
+        let p2 = &stash[&("S".to_string(), "P2".to_string())];
+        let p1 = &stash[&("S".to_string(), "P1".to_string())];
+        assert_eq!(
+            standing.written.uniforms.to_fit_mode, scene_fit,
+            "the standing scene write keeps its own fit"
+        );
+        for (name, entry) in [("P2", p2), ("P1", p1)] {
+            assert_eq!(
+                entry.written.uniforms.to_fit_mode, fill,
+                "{name} written takes the new globals"
+            );
+            assert_eq!(
+                entry.written.adjustments.fit_mode,
+                IpcFitMode::Fill,
+                "{name} written adjustments too"
+            );
+            assert_eq!(
+                entry
+                    .previous
+                    .as_ref()
+                    .expect("previous snapshot")
+                    .uniforms
+                    .to_fit_mode,
+                fill,
+                "{name} previous takes the new globals"
+            );
+        }
+        // Every cascade link still recognises the snapshot it restores to,
+        // and the links' own distinguishing fields are untouched.
+        assert!(p2
+            .written
+            .matches_snapshot(standing.previous.as_ref().expect("previous snapshot")));
+        assert!(p1
+            .written
+            .matches_snapshot(p2.previous.as_ref().expect("previous snapshot")));
+        assert_eq!(p2.written.uniforms.zoom, 30.0);
+        assert_eq!(p1.written.uniforms.zoom, 20.0);
+        assert_eq!(
+            p1.previous
+                .as_ref()
+                .expect("previous snapshot")
+                .uniforms
+                .zoom,
+            10.0
         );
     }
 

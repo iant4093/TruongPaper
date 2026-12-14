@@ -162,6 +162,23 @@ fn parse_mdat_at(bytes: &[u8], start: usize) -> Option<Vec<PuppetAttachment>> {
             }
             continue;
         }
+        if idx == 0 {
+            // First-entry plausibility: a genuine attachment matrix is
+            // a bone-relative transform with a full-rank linear part.
+            // A false tag's finite garbage (zero/singular payload) has
+            // a zero (or non-finite-overflow) 3x3 determinant — reject
+            // the candidate so the scan continues to the real section
+            // instead of shadowing it with a degenerate first entry.
+            let det3 = (cols[0] as f64)
+                * ((cols[5] as f64) * (cols[10] as f64) - (cols[6] as f64) * (cols[9] as f64))
+                - (cols[4] as f64)
+                    * ((cols[1] as f64) * (cols[10] as f64) - (cols[2] as f64) * (cols[9] as f64))
+                + (cols[8] as f64)
+                    * ((cols[1] as f64) * (cols[6] as f64) - (cols[2] as f64) * (cols[5] as f64));
+            if !det3.is_finite() || det3 == 0.0 {
+                return None;
+            }
+        }
         out.push(PuppetAttachment {
             name,
             bone: bone as usize,

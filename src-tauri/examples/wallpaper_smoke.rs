@@ -759,6 +759,125 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 )
                 .into());
             }
+            // The precomputed Kawase outputs must actually be SAMPLED,
+            // not just encoded (the solids above blur to themselves):
+            // a split black/white pattern has distinct sharp vs blurred
+            // colours at the split. Crossfade (mode 0) at progress 0
+            // samples the sharp texture (white just right of the split);
+            // BlurDissolve (mode 1) at progress 0.5 samples BOTH blurred
+            // textures and lands mid-grey there. A blur that never ran
+            // (black) or copied the sharp input (white) misses the band.
+            let pattern = |label: &str| -> Result<wgpu::Texture, Box<dyn std::error::Error>> {
+                let mut pixels = Vec::with_capacity(64 * 64 * 4);
+                for _y in 0..64 {
+                    for x in 0..64 {
+                        let v = if x >= 32 { 255 } else { 0 };
+                        pixels.extend_from_slice(&[v, v, v, 255]);
+                    }
+                }
+                truongpaper_renderer::upload_rgba_texture(
+                    &device,
+                    &queue,
+                    &truongpaper_renderer::RgbaImageData {
+                        width: 64,
+                        height: 64,
+                        pixels,
+                    },
+                    label,
+                )
+                .ok_or_else(|| format!("{label} upload failed").into())
+            };
+            let pat_tex = pattern("smoke_compositor_pattern")?;
+            let pat_view = pat_tex.create_view(&Default::default());
+            let read_centre_right = |mut encoder: wgpu::CommandEncoder| -> [u8; 4] {
+                let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("smoke_compositor_pattern_readback"),
+                    size: (64 * 4 * 64) as u64,
+                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                encoder.copy_texture_to_buffer(
+                    wgpu::ImageCopyTexture {
+                        texture: &dest,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::ImageCopyBuffer {
+                        buffer: &buffer,
+                        layout: wgpu::ImageDataLayout {
+                            offset: 0,
+                            bytes_per_row: Some(64 * 4),
+                            rows_per_image: Some(64),
+                        },
+                    },
+                    wgpu::Extent3d {
+                        width: 64,
+                        height: 64,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                queue.submit(Some(encoder.finish()));
+                let slice = buffer.slice(..);
+                slice.map_async(wgpu::MapMode::Read, |r| r.unwrap());
+                device.poll(wgpu::Maintain::Wait);
+                let pixel = {
+                    let data = slice.get_mapped_range();
+                    let i = (32 * 64 + 33) * 4;
+                    [data[i], data[i + 1], data[i + 2], data[i + 3]]
+                };
+                drop(slice);
+                pixel
+            };
+            let mut pat_encoder = device.create_command_encoder(&Default::default());
+            pipeline.precompute_kawase_blur(&device, &mut pat_encoder, &pat_view, false);
+            pipeline.precompute_kawase_blur(&device, &mut pat_encoder, &pat_view, true);
+            let mut cross_uniforms = uniforms;
+            cross_uniforms.progress = 0.0;
+            cross_uniforms.transition_mode = 0;
+            pipeline.render_frame(
+                &device,
+                &queue,
+                &mut pat_encoder,
+                &pat_view,
+                &pat_view,
+                &dest_view,
+                &cross_uniforms,
+            );
+            let sharp_centre = read_centre_right(pat_encoder);
+            let mut blur_uniforms = uniforms;
+            blur_uniforms.progress = 0.5;
+            blur_uniforms.transition_mode = 1;
+            let mut pat_encoder2 = device.create_command_encoder(&Default::default());
+            pipeline.render_frame(
+                &device,
+                &queue,
+                &mut pat_encoder2,
+                &pat_view,
+                &pat_view,
+                &dest_view,
+                &blur_uniforms,
+            );
+            let blur_centre = read_centre_right(pat_encoder2);
+            if !(sharp_centre[0] > 240 && sharp_centre[1] > 240 && sharp_centre[2] > 240) {
+                return Err(format!(
+                    "compositor crossfade at progress 0 must land the sharp pattern (white right of split), got {sharp_centre:?}"
+                )
+                .into());
+            }
+            if !(blur_centre[0] >= 120
+                && blur_centre[0] <= 238
+                && blur_centre[1] >= 120
+                && blur_centre[1] <= 238
+                && blur_centre[2] >= 120
+                && blur_centre[2] <= 238
+                && blur_centre[0] + 15 < sharp_centre[0])
+            {
+                return Err(format!(
+                    "compositor blur-dissolve at progress 0.5 must sample the kawase-blurred outputs (mid-grey right of split, softer than sharp {sharp_centre:?}), got {blur_centre:?}"
+                )
+                .into());
+            }
         }
         // Model3d (production `ensure_pipeline`: bounded variant
         // module, explicit BGL, additive OVER blend — colour
@@ -954,6 +1073,182 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             ..Default::default()
                         },
                     );
+                }
+            }
+        }
+
+        // Production `ModelResources` pipelines DRAWN (Alpha / Additive /
+        // Front-cull): `ModelResources::new` + `create_model` +
+        // `draw_sized_with_color_identity` exercise the production BGL,
+        // bounded-variant pipelines and depth handling end to end — the
+        // hand-built pipelines above only validate creation against a
+        // hand-copied layout. A front-facing triangle must draw under
+        // Alpha and Additive, and cull away under Front.
+        {
+            use truongpaper_renderer::{Mat4, Vec3, Vec4};
+            let fmt = wgpu::TextureFormat::Rgba8UnormSrgb;
+            let mut res = truongpaper_renderer::model3d::ModelResources::new(&device, fmt, 64, 64);
+            let solid_tex =
+                |label: &str, rgba: [u8; 4]| -> Result<wgpu::Texture, Box<dyn std::error::Error>> {
+                    truongpaper_renderer::upload_rgba_texture(
+                        &device,
+                        &queue,
+                        &truongpaper_renderer::RgbaImageData {
+                            width: 1,
+                            height: 1,
+                            pixels: rgba.to_vec(),
+                        },
+                        label,
+                    )
+                    .ok_or_else(|| format!("{label} upload failed").into())
+                };
+            let white_tex = solid_tex("smoke_model_white", [255, 255, 255, 255])?;
+            let black_tex = solid_tex("smoke_model_black", [0, 0, 0, 255])?;
+            let white_view = white_tex.create_view(&Default::default());
+            let black_view = black_tex.create_view(&Default::default());
+            let mesh = truongpaper_we_formats::StaticMdl {
+                version: "MDLV0023".into(),
+                material: "materials/smoke_model.json".into(),
+                bbox_min: [-1.0; 3],
+                bbox_max: [1.0; 3],
+                vertices: [[-0.5, -0.5, 0.0], [0.5, -0.5, 0.0], [0.0, 0.5, 0.0]]
+                    .iter()
+                    .map(|&position| truongpaper_we_formats::StaticMdlVertex {
+                        position,
+                        normal: [0.0, 0.0, 1.0],
+                        tangent: [1.0, 0.0, 0.0, 1.0],
+                        uv: [0.5, 0.5],
+                    })
+                    .collect(),
+                // Winding matched to the production baseline front face
+                // (`FrontFace::Cw` for unmirrored transforms).
+                indices: vec![0, 2, 1],
+            };
+            let frame = truongpaper_renderer::model3d::ModelFrame {
+                mvp: Mat4::IDENTITY,
+                model: Mat4::IDENTITY,
+                view: Mat4::IDENTITY,
+                capture: Mat4::IDENTITY,
+                tint: Vec4::ONE,
+                ambient: Vec3::ONE,
+                light_dir: truongpaper_renderer::model3d::DEFAULT_LIGHT_DIR,
+                light_color: Vec3::ZERO,
+            };
+            for (case_idx, (label, blend, cull, expect_lit)) in [
+                (
+                    "alpha-back",
+                    truongpaper_renderer::model3d::ModelBlend::Alpha,
+                    truongpaper_renderer::model3d::ModelCull::Back,
+                    true,
+                ),
+                (
+                    "additive-back",
+                    truongpaper_renderer::model3d::ModelBlend::Additive,
+                    truongpaper_renderer::model3d::ModelCull::Back,
+                    true,
+                ),
+                (
+                    "alpha-front-cull",
+                    truongpaper_renderer::model3d::ModelBlend::Alpha,
+                    truongpaper_renderer::model3d::ModelCull::Front,
+                    false,
+                ),
+            ]
+            .iter()
+            .enumerate()
+            {
+                let material = truongpaper_renderer::model3d::ModelMaterial {
+                    lit: false,
+                    color: Vec3::ONE,
+                    brightness: 1.0,
+                    alpha: 1.0,
+                    emissive: Vec3::ZERO,
+                    blend: *blend,
+                    cull: *cull,
+                    depth_test: true,
+                    depth_write: true,
+                };
+                let model = res.create_model(&device, &mesh, material, &white_view, &black_view);
+                let target = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("smoke_model_target"),
+                    size: wgpu::Extent3d {
+                        width: 64,
+                        height: 64,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: fmt,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                    view_formats: &[],
+                });
+                let view = target.create_view(&Default::default());
+                let mut encoder = device.create_command_encoder(&Default::default());
+                {
+                    let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: None,
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &view,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                    });
+                }
+                res.draw_sized_with_color_identity(
+                    &device,
+                    &queue,
+                    &mut encoder,
+                    &view,
+                    (64, 64),
+                    1001 + case_idx * 1000,
+                    &model,
+                    &frame,
+                );
+                let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("smoke_model_readback"),
+                    size: (64 * 4 * 64) as u64,
+                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                encoder.copy_texture_to_buffer(
+                    target.as_image_copy(),
+                    wgpu::ImageCopyBuffer {
+                        buffer: &buffer,
+                        layout: wgpu::ImageDataLayout {
+                            offset: 0,
+                            bytes_per_row: Some(64 * 4),
+                            rows_per_image: Some(64),
+                        },
+                    },
+                    wgpu::Extent3d {
+                        width: 64,
+                        height: 64,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                queue.submit(Some(encoder.finish()));
+                let slice = buffer.slice(..);
+                slice.map_async(wgpu::MapMode::Read, |r| r.unwrap());
+                device.poll(wgpu::Maintain::Wait);
+                let centre = {
+                    let data = slice.get_mapped_range();
+                    let i = (32 * 64 + 32) * 4;
+                    [data[i], data[i + 1], data[i + 2], data[i + 3]]
+                };
+                drop(slice);
+                let lit = centre[0] > 200 && centre[1] > 200 && centre[2] > 200;
+                if lit != *expect_lit {
+                    return Err(format!(
+                        "production ModelResources draw {label}: centre {centre:?} lit={lit}, expected lit={expect_lit}"
+                    )
+                    .into());
                 }
             }
         }
@@ -1206,12 +1501,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     _ => sign * (1.0 + frac / 1024.0) * 2f32.powi(exp - 15),
                 }
             };
-            let (tinted_red, bloom_halo, max_red, halo_max) = {
+            let (tinted_red, bloom_halo, max_red, halo_max, pic_first_dist) = {
                 let data = slice.get_mapped_range();
                 let mut tinted_red = false;
                 let mut bloom_halo = false;
                 let mut max_red = 0.0f32;
                 let mut halo_max = 0.0f32;
+                // Pic's first texel is [10, 20, 30] (the rest is a flat
+                // [200, 100, 50] fill): its linear-sRGB value is the
+                // predecoded texture's fingerprint in the render.
+                let srgb_lin = |v: f32| {
+                    let s = v / 255.0;
+                    if s <= 0.04045 {
+                        s / 12.92
+                    } else {
+                        ((s + 0.055) / 1.055).powf(2.4)
+                    }
+                };
+                let (pic_r, pic_g, pic_b) = (srgb_lin(10.0), srgb_lin(20.0), srgb_lin(30.0));
+                let mut pic_first_dist = f32::INFINITY;
                 for (idx, px) in data.chunks_exact(8).enumerate() {
                     let r = f16_to_f32(u16::from_le_bytes([px[0], px[1]]));
                     let g = f16_to_f32(u16::from_le_bytes([px[2], px[3]]));
@@ -1255,8 +1563,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if outside_child && r.is_finite() && r > 0.02 && r > g * 2.0 && r > b * 2.0 {
                         bloom_halo = true;
                     }
+                    // Predecoded Pic layer: 8x8 centred at (8, 8) —
+                    // cols 4..12, rows 4..12 (or the y-flipped 52..60).
+                    // Track the closest match to its first texel inside
+                    // that rect; the flat fill texels are far in colour
+                    // space, so a close hit proves the predecoded
+                    // contents reached the render, not just the map.
+                    if (4..12).contains(&x)
+                        && ((4..12).contains(&y) || (52..60).contains(&y))
+                        && r.is_finite()
+                        && g.is_finite()
+                        && b.is_finite()
+                    {
+                        let dist = (r - pic_r)
+                            .abs()
+                            .max((g - pic_g).abs())
+                            .max((b - pic_b).abs());
+                        if dist < pic_first_dist {
+                            pic_first_dist = dist;
+                        }
+                    }
                 }
-                (tinted_red, bloom_halo, max_red, halo_max)
+                (tinted_red, bloom_halo, max_red, halo_max, pic_first_dist)
             };
             if !tinted_red {
                 return Err(format!(
@@ -1267,6 +1595,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if !bloom_halo {
                 return Err(format!(
                     "production WE bloom halo not found in readback (max_red={max_red}, halo_max={halo_max})"
+                )
+                .into());
+            }
+            if !(pic_first_dist < 0.15) {
+                return Err(format!(
+                    "production WE predecoded Pic first-texel pixel not found in readback (min channel distance {pic_first_dist})"
                 )
                 .into());
             }

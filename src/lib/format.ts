@@ -156,6 +156,11 @@ export function offlinePhotosForDisplay(
   if (!monitor || !matchOrientation) return queue;
   let isPortrait: unknown;
   try { isPortrait = monitor.isPortrait; } catch { return queue; }
+  // A non-boolean orientation (foreign/malformed monitor entry) can never
+  // match a boolean portrait comparison — without this gate every
+  // known-size photo filters out. Unknown orientation reads as
+  // unfiltered, like unknown dimensions below.
+  if (typeof isPortrait !== 'boolean') return queue;
   // Unknown dimensions (null, non-positive, or unreadable NaN) pass for
   // BOTH orientations: only a KNOWN size can fail the monitor's orientation.
   // A row whose width/height read throws is hostile: skip that row.

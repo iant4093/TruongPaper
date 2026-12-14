@@ -1567,4 +1567,26 @@ describe('round-52 #95 LocalImport CLOSED-trigger drag-off (touch/pen arm + thro
     expect(trigger.getAttribute('aria-expanded')).toBe('true');
     expect(screen.queryByRole('menu')).toBeTruthy();
   });
+
+  it('round-53 #95: closed-trigger BLUR between press and release — a window blur after the touch press (before any release) drops the pending press, so the later outside release arms NO suppression and the retargeted click OPENS the menu; the next genuine click closes it (no stale arm swallowed)', async () => {
+    render(<LocalImport />);
+    const trigger = screen.getByRole('button', { name: /Import from computer/ }) as HTMLButtonElement;
+    expect(trigger.getAttribute('aria-expanded')).toBe('false');
+    // Touch press on the CLOSED trigger records the pending press...
+    dispatchPointer52('pointerdown', trigger, { pointerId: 95, clientX: 10, clientY: 10, pointerType: 'touch' });
+    // ...window BLUR lands between press and release: pending press dropped.
+    await act(async () => { window.dispatchEvent(new Event('blur')); });
+    // The release lands far outside the snapshot rect — with no pending
+    // press left, it must arm nothing.
+    dispatchPointer52('pointerup', document.body, { pointerId: 95, clientX: 500, clientY: 50, pointerType: 'touch' });
+    // The capture-retargeted click is therefore treated as genuine: opens.
+    dispatchClick52(trigger);
+    await act(async () => {});
+    expect(trigger.getAttribute('aria-expanded')).toBe('true');
+    expect(screen.queryByRole('menu')).toBeTruthy();
+    // No stale suppression arm survives: the next genuine click closes.
+    await act(async () => { fireEvent.click(trigger); });
+    expect(trigger.getAttribute('aria-expanded')).toBe('false');
+    expect(screen.queryByRole('menu')).toBeNull();
+  });
 });

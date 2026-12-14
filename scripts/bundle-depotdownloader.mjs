@@ -5,7 +5,7 @@
 // the copy into src-tauri/bin/ — both verified before anything is executed.
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, copyFileSync, createReadStream, createWriteStream, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync } from 'node:fs';
+import { chmodSync, copyFileSync, createReadStream, createWriteStream, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, unlinkSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -52,6 +52,37 @@ const windows = target ? target.includes('windows') : false; // pinForTarget abo
 const outDir = join(root, 'src-tauri', 'bin');
 const downloadsDir = join(outDir, 'downloads');
 mkdirSync(downloadsDir, { recursive: true });
+
+/**
+ * Startup sweep of orphaned download temp files: a bundle run killed
+ * mid-download (SIGKILL, power loss, a hard crash the stream catch
+ * cannot run for) leaves `<dest>.tmp-<pid>` files behind forever —
+ * up to the 512 MiB download cap each. Remove regular files matching
+ * that temp naming in `dir` at startup. The CURRENT process's own
+ * temp suffix is excluded (sequential downloads in this run reuse
+ * it), and every failure is best-effort: a locked or racing temp
+ * must never abort the bundle before it starts.
+ * @param {string} dir
+ */
+function sweepStaleTemps(dir) {
+  /** @type {string[]} */
+  let entries;
+  try {
+    entries = readdirSync(dir);
+  } catch {
+    return;
+  }
+  const ownSuffix = `.tmp-${process.pid}`;
+  for (const entry of entries) {
+    if (!/\.tmp-\d+$/.test(entry) || entry.endsWith(ownSuffix)) continue;
+    const path = join(dir, entry);
+    try {
+      if (!statSync(path).isFile()) continue;
+      unlinkSync(path);
+    } catch { /* best effort: racing removal / locked temp */ }
+  }
+}
+sweepStaleTemps(downloadsDir);
 
 const destBinary = join(outDir, `DepotDownloader-${target}${windows ? '.exe' : ''}`);
 let alreadyBundled = false;
@@ -265,6 +296,9 @@ async function downloadFile(url, destPath, expectedSha256) {
 async function ensureLicenses() {
   const licensesDir = join(outDir, 'licenses');
   mkdirSync(licensesDir, { recursive: true });
+  // Same startup temp sweep as the downloads dir (a killed license
+  // fetch orphans its `.tmp-<pid>` here too).
+  sweepStaleTemps(licensesDir);
   const licensePath = join(licensesDir, 'DepotDownloader-LICENSE.txt');
   const licenseOk = () => {
     // Any stat/read failure (racing unlink, a directory in place,

@@ -260,8 +260,13 @@ export const TrayApp: React.FC = () => {
     // registration failure, the `focusin` listeners below still
     // register, and the effect cleanup is always returned.
     try {
-      void getCurrentWebviewWindow()
-        .onFocusChanged(({ payload: focused }) => { if (focused) onFocused(); })
+      // Promise-normalized registration: `Promise.resolve(...)` tames a
+      // non-promise return (whose `.then` access would throw) or a hostile
+      // thenable, so the chain below always exists and a registration
+      // failure (sync throw above, rejection here) lands in the same DOM
+      // fallback instead of escaping the effect.
+      void Promise.resolve(getCurrentWebviewWindow()
+        .onFocusChanged(({ payload: focused }) => { if (focused) onFocused(); }))
         .then((fn) => {
           if (cancelled) {
             try { if (typeof fn === 'function') fn(); } catch { /* already gone */ }
@@ -272,7 +277,12 @@ export const TrayApp: React.FC = () => {
           // will ever fire for this focus, so a failed init would otherwise
           // never retry while the popover sits open and focused.
           let focusedNow = false;
-          try { focusedNow = document.hasFocus(); } catch { focusedNow = !document.hidden; }
+          try { focusedNow = document.hasFocus(); } catch {
+            // Guarded fallback: a throwing `document.hidden` read must not
+            // escape this `.then` (it would reject into the DOM-fallback
+            // `.catch` below and lose the registration entirely).
+            try { focusedNow = !document.hidden; } catch { focusedNow = false; }
+          }
           if (focusedNow && initFailedRef.current) {
             initFailedRef.current = false;
             setInitAttempt((n) => n + 1);
@@ -312,8 +322,10 @@ export const TrayApp: React.FC = () => {
         void hidePromise.catch(() => {});
       } catch { /* a hostile event read never escapes the listener */ }
     };
-    document.addEventListener('keydown', onKey);
-    return () => document.removeEventListener('keydown', onKey);
+    try { document.addEventListener('keydown', onKey); } catch { /* no document events */ }
+    return () => {
+      try { document.removeEventListener('keydown', onKey); } catch { /* already gone */ }
+    };
   }, []);
 
   const activeMonitor = ((): MonitorInfo | undefined => {
@@ -565,7 +577,13 @@ export const TrayApp: React.FC = () => {
     // The previous display's error/retry state must not follow the switch.
     refreshSeqRef.current += 1;
     setActionError(null);
-    selectMonitor(monitorId);
+    // Promise-normalized/guarded: a synchronous throw from `selectMonitor`
+    // (or a rejecting thenable returned by a foreign/async replacement)
+    // must not escape the dropdown handler or the auto-reselect effect —
+    // selection is best-effort and the next landing repairs it.
+    try {
+      void Promise.resolve(selectMonitor(monitorId)).catch(() => {});
+    } catch { /* selection is best-effort */ }
   };
   // Automatic reselection (the selected display vanished; activeMonitor fell
   // back to the first remaining display) routes through switchDisplay's
@@ -634,7 +652,7 @@ export const TrayApp: React.FC = () => {
           return;
         }
         clearSwitchMark();
-        if (seq === refreshSeqRef.current) setActionError(String(error));
+        if (seq === refreshSeqRef.current && !(error instanceof CancelledError)) setActionError(String(error));
       }
       return;
     }
@@ -661,7 +679,7 @@ export const TrayApp: React.FC = () => {
       })();
       if (freshKind === 'photo_api') {
         if (seq === refreshSeqRef.current) setActionError(null);
-      } else if (seq === refreshSeqRef.current) setActionError(String(error));
+      } else if (seq === refreshSeqRef.current && !(error instanceof CancelledError)) setActionError(String(error));
     } finally {
       setSwitchingMonitorIds((set) => { const next = new Set(set); next.delete(monitorId); return next; });
     }
@@ -754,7 +772,7 @@ export const TrayApp: React.FC = () => {
     setActionError(null);
     setPausingMonitorIds((set) => new Set(set).add(monitorId));
     try { await setPlaybackPaused(!pausedAtStart, monitorId); }
-    catch (error) { if (seq === refreshSeqRef.current) setActionError(String(error)); }
+    catch (error) { if (seq === refreshSeqRef.current && !(error instanceof CancelledError)) setActionError(String(error)); }
     finally { setPausingMonitorIds((set) => { const next = new Set(set); next.delete(monitorId); return next; }); }
   };
 
@@ -773,12 +791,21 @@ export const TrayApp: React.FC = () => {
               const seq = ++refreshSeqRef.current;
               try {
                 const studio = await WebviewWindow.getByLabel('main');
+                // Each window op is its OWN guarded leg (Promise-normalized,
+                // sync throws included): one op failing — a rejecting
+                // `show()`, a sync-throwing/non-promise `setFocus()` —
+                // must not abort the remaining ops or skip dismissing
+                // this popover, and must not surface as an action error
+                // over a best-effort bring-to-front.
+                const safeWindowOp = async (op: () => unknown): Promise<void> => {
+                  try { await Promise.resolve(op()); } catch { /* this op only */ }
+                };
                 if (studio) {
-                  await studio.unminimize().catch(() => {});
-                  await studio.show();
-                  await studio.setFocus();
+                  await safeWindowOp(() => studio.unminimize());
+                  await safeWindowOp(() => studio.show());
+                  await safeWindowOp(() => studio.setFocus());
                 }
-                await getCurrentWebviewWindow().hide();
+                await safeWindowOp(() => getCurrentWebviewWindow().hide());
               } catch (error) { if (seq === refreshSeqRef.current) setActionError(String(error)); }
             }}
           >
@@ -929,7 +956,12 @@ export const TrayApp: React.FC = () => {
               monitorName={guardedMonitorOptions.length > 1 ? activeMonitorName : undefined}
               retrying={retryingLoad}
               actionsDisabled={switching}
-              onRetry={retryLoad} onDismiss={() => dismissWallpaperError(activeMonitorId)} />
+              onRetry={retryLoad} onDismiss={() => {
+                // Wrapped safe (Promise-normalized): a sync throw or a
+                // rejecting thenable from a foreign `dismissWallpaperError`
+                // replacement must not escape the card's click handler.
+                try { void Promise.resolve(dismissWallpaperError(activeMonitorId)).catch(() => {}); } catch { /* card stays */ }
+              }} />
           )}
           {actionError && <div className="tray-wallpaper-error" role="alert" title={actionError}>{actionError}</div>}
         </div>

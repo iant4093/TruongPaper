@@ -71,6 +71,61 @@ impl PartialEq for MarkerRead {
 /// allocate the whole blob at startup).
 const MAX_MARKER_BYTES: u64 = 16 * 1024 * 1024;
 
+/// Decodes WTF-8 bytes (Windows `OsStr::as_encoded_bytes`) back to wide
+/// (UTF-16) units, preserving unpaired surrogates losslessly: WTF-8
+/// encodes a surrogate code point as its 3-byte sequence, so this is a
+/// plain UTF-8-shaped decode that admits the surrogate range and emits
+/// it as a single wide unit instead of rejecting it like strict UTF-8.
+/// Overlong forms, stray continuations and values past U+10FFFF are
+/// rejected (`None` → the caller keeps the legacy plain interpretation).
+#[cfg(windows)]
+fn decode_wtf8_to_wide(bytes: &[u8]) -> Option<Vec<u16>> {
+    let mut wide: Vec<u16> = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let lead = bytes[i];
+        let (mut cp, len): (u32, usize) = if lead < 0x80 {
+            (u32::from(lead), 1)
+        } else if (0xC2..=0xDF).contains(&lead) {
+            (u32::from(lead & 0x1F), 2)
+        } else if (0xE0..=0xEF).contains(&lead) {
+            (u32::from(lead & 0x0F), 3)
+        } else if (0xF0..=0xF4).contains(&lead) {
+            (u32::from(lead & 0x07), 4)
+        } else {
+            return None;
+        };
+        if i + len > bytes.len() {
+            return None;
+        }
+        for slot in bytes.iter().skip(i + 1).take(len - 1) {
+            if !(0x80..=0xBF).contains(slot) {
+                return None;
+            }
+            cp = (cp << 6) | u32::from(slot & 0x3F);
+        }
+        let minimum = match len {
+            1 => 0,
+            2 => 0x80,
+            3 => 0x800,
+            _ => 0x1_0000,
+        };
+        if cp < minimum || cp > 0x10_FFFF {
+            return None;
+        }
+        if cp < 0x1_0000 {
+            // Includes the surrogate range D800..DFFF (WTF-8): one unit.
+            wide.push(cp as u16);
+        } else {
+            let v = cp - 0x1_0000;
+            wide.push(0xD800 + (v >> 10) as u16);
+            wide.push(0xDC00 + (v & 0x3FF) as u16);
+        }
+        i += len;
+    }
+    Some(wide)
+}
+
 fn read_marker(new_dir: &Path) -> MarkerRead {
     // Regular-file, no-follow, size-capped read (see `MAX_MARKER_BYTES`):
     // a symlink at the marker path fails the no-follow open (or opens as
@@ -130,7 +185,7 @@ fn read_marker(new_dir: &Path) -> MarkerRead {
             // first-line spelling (back-compat with markers written
             // before the encoding).
             let decoded;
-            #[cfg(not(unix))]
+            #[cfg(not(any(unix, windows)))]
             let decoded_bytes;
             let line = if line.starts_with('"') {
                 match serde_json::from_str::<String>(line) {
@@ -161,7 +216,33 @@ fn read_marker(new_dir: &Path) -> MarkerRead {
                                 ))
                             };
                         }
-                        #[cfg(not(unix))]
+                        #[cfg(windows)]
+                        {
+                            // Windows encodes unpaired surrogates in WTF-8,
+                            // which `String::from_utf8_lossy` would collapse
+                            // to replacement characters (pointing the resumed
+                            // migration at a folder that does not exist).
+                            // Decode the WTF-8 bytes back to wide units —
+                            // surrogates preserved — and build the OsString
+                            // losslessly from them. An undecodable array
+                            // keeps the legacy plain interpretation below.
+                            match decode_wtf8_to_wide(&bytes) {
+                                Some(wide) => {
+                                    use std::os::windows::ffi::OsStringExt as _;
+                                    let path = PathBuf::from(std::ffi::OsString::from_wide(&wide));
+                                    return if path.is_absolute() {
+                                        MarkerRead::Present(path)
+                                    } else {
+                                        MarkerRead::Unreadable(std::io::Error::new(
+                                            std::io::ErrorKind::InvalidData,
+                                            "migration marker does not name an absolute folder",
+                                        ))
+                                    };
+                                }
+                                None => line,
+                            }
+                        }
+                        #[cfg(not(any(unix, windows)))]
                         {
                             decoded_bytes = bytes;
                             String::from_utf8_lossy(&decoded_bytes).into_owned().leak()
@@ -762,20 +843,66 @@ fn canonical_or_lexical_path(path: &Path) -> PathBuf {
     append_components_physically(PathBuf::new(), path)
 }
 
+/// The canonical-or-lexical form of `path` as encoded OsStr bytes
+/// (verbatim-stripped, trailing-separator-trimmed), for equality
+/// compares: byte-exact, so two distinct non-UTF-8 (or Windows
+/// unpaired-surrogate) spellings that would collapse to the same
+/// lossy string stay distinct. The verbatim prefix is pure ASCII, so
+/// its strip is byte-wise; separators unify `/` → `\` exactly like
+/// [`strip_verbatim_prefix`].
+fn canonical_dir_bytes(path: &Path) -> Vec<u8> {
+    let raw = canonical_or_lexical_path(path);
+    let mut unified: Vec<u8> = raw
+        .as_os_str()
+        .as_encoded_bytes()
+        .iter()
+        .map(|&b| if b == b'/' { b'\\' } else { b })
+        .collect();
+    let unc_prefix: &[u8] = b"\\\\?\\UNC\\";
+    let verbatim_prefix: &[u8] = b"\\\\?\\";
+    if unified.len() >= unc_prefix.len()
+        && unified[..unc_prefix.len()].eq_ignore_ascii_case(unc_prefix)
+    {
+        let mut rest = vec![b'\\', b'\\'];
+        rest.extend_from_slice(&unified[unc_prefix.len()..]);
+        unified = rest;
+    } else if unified.len() >= verbatim_prefix.len()
+        && unified[..verbatim_prefix.len()].eq_ignore_ascii_case(verbatim_prefix)
+    {
+        unified.drain(..verbatim_prefix.len());
+    }
+    match unified.iter().rposition(|&b| b != b'\\' && b != b'/') {
+        // All separators (or empty): keep the stripped form whole,
+        // mirroring `canonical_dir_string`'s empty-trim fallback.
+        None => unified,
+        Some(last) => {
+            unified.truncate(last + 1);
+            unified
+        }
+    }
+}
+
+/// Whether the path's encoded OsStr bytes are valid UTF-8 (on Windows:
+/// no unpaired surrogates — WTF-8 suffices for lossy string compares
+/// to be exact, which is what gates the lossy compares below).
+fn os_bytes_are_utf8(path: &Path) -> bool {
+    std::str::from_utf8(path.as_os_str().as_encoded_bytes()).is_ok()
+}
+
+/// ASCII case-insensitive equality of two encoded-OsStr byte strings.
+fn encoded_bytes_eq_ignore_ascii(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b.iter())
+            .all(|(x, y)| x.eq_ignore_ascii_case(y))
+}
+
 /// The canonical-or-lexical form of `path` as a plain (verbatim-stripped,
 /// trailing-separator-trimmed) string, for prefix matching against
-/// canonicalized roots.
+/// canonicalized roots. Equality compares that must distinguish
+/// non-UTF-8 spellings use [`canonical_dir_bytes`] instead.
 fn canonical_dir_string(path: &Path) -> String {
-    let raw = canonical_or_lexical_path(path)
-        .to_string_lossy()
-        .into_owned();
-    let stripped = strip_verbatim_prefix(&raw);
-    let trimmed = stripped.trim_end_matches(['\\', '/']);
-    if trimmed.is_empty() {
-        stripped
-    } else {
-        trimmed.to_string()
-    }
+    String::from_utf8_lossy(&canonical_dir_bytes(path)).into_owned()
 }
 
 /// Physical-spelling variants of `path` obtained by resolving its deepest
@@ -1718,13 +1845,33 @@ fn marker_matches(marker_old: &Path, expected_old: &Path) -> bool {
     // itself a junction (or vice versa) — otherwise the marker is ignored
     // and cleared, the move/rewrite never resumes, and every stored path
     // stays stranded at the old root.
+    // Byte-exact canonical compare first (OsStr bytes, not lossy
+    // strings): distinct non-UTF-8 / unpaired-surrogate spellings must
+    // not collapse onto each other through replacement characters.
+    // On Windows the byte compare is ASCII case-insensitive; the
+    // Unicode-folded string compare below only runs when both sides
+    // are valid UTF-8 (where lossy conversion is exact).
+    let marker_canon_bytes = canonical_dir_bytes(marker_old);
+    let expected_canon_bytes = canonical_dir_bytes(expected_old);
+    #[cfg(windows)]
+    if !marker_canon_bytes.is_empty()
+        && encoded_bytes_eq_ignore_ascii(&marker_canon_bytes, &expected_canon_bytes)
+    {
+        return true;
+    }
+    #[cfg(not(windows))]
+    if !marker_canon_bytes.is_empty() && marker_canon_bytes == expected_canon_bytes {
+        return true;
+    }
+    let both_utf8 = os_bytes_are_utf8(marker_old) && os_bytes_are_utf8(expected_old);
     let marker_canon = canonical_dir_string(marker_old);
     let expected_canon = canonical_dir_string(expected_old);
     #[cfg(windows)]
-    let canon_matches =
-        !marker_canon.is_empty() && eq_ignore_case_unicode(&marker_canon, &expected_canon);
+    let canon_matches = both_utf8
+        && !marker_canon.is_empty()
+        && eq_ignore_case_unicode(&marker_canon, &expected_canon);
     #[cfg(not(windows))]
-    let canon_matches = !marker_canon.is_empty() && marker_canon == expected_canon;
+    let canon_matches = both_utf8 && !marker_canon.is_empty() && marker_canon == expected_canon;
     if canon_matches {
         return true;
     }
@@ -1756,19 +1903,29 @@ fn marker_matches(marker_old: &Path, expected_old: &Path) -> bool {
     // carry physical spellings (canonicalized longest-existing-ancestor
     // forms and `read_link`-resolved targets), so a genuine alias match
     // still intersects here directly.
-    if marker_variants.iter().any(|marker_variant| {
-        expected_variants
-            .iter()
-            .any(|expected_variant| variant_eq(marker_variant, expected_variant))
-    }) {
+    // The expanded variants are lossy strings: only intersect them
+    // when both spellings are valid UTF-8 (lossy-exact). A non-UTF-8
+    // alias pair is already decided by the byte-canonical compare
+    // above (canonical-or-lexical resolves dangling links physically).
+    if both_utf8
+        && marker_variants.iter().any(|marker_variant| {
+            expected_variants
+                .iter()
+                .any(|expected_variant| variant_eq(marker_variant, expected_variant))
+        })
+    {
         return true;
     }
     #[cfg(windows)]
     {
-        eq_ignore_case_unicode(
-            &marker_old.to_string_lossy(),
-            &expected_old.to_string_lossy(),
-        )
+        encoded_bytes_eq_ignore_ascii(
+            marker_old.as_os_str().as_encoded_bytes(),
+            expected_old.as_os_str().as_encoded_bytes(),
+        ) || (both_utf8
+            && eq_ignore_case_unicode(
+                &marker_old.to_string_lossy(),
+                &expected_old.to_string_lossy(),
+            ))
     }
     #[cfg(not(windows))]
     {
@@ -1785,6 +1942,26 @@ fn marker_matches(marker_old: &Path, expected_old: &Path) -> bool {
 fn same_canonical_dir(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;
+    }
+    // Byte compare on OsStr bytes first (exact off Windows, ASCII
+    // case-insensitive on Windows): distinct non-UTF-8 spellings must
+    // not collapse through the lossy string forms below, which only
+    // decide when both sides are valid UTF-8.
+    let canon_a_bytes = canonical_dir_bytes(a);
+    let canon_b_bytes = canonical_dir_bytes(b);
+    if canon_a_bytes.is_empty() || canon_b_bytes.is_empty() {
+        return false;
+    }
+    #[cfg(windows)]
+    if encoded_bytes_eq_ignore_ascii(&canon_a_bytes, &canon_b_bytes) {
+        return true;
+    }
+    #[cfg(not(windows))]
+    if canon_a_bytes == canon_b_bytes {
+        return true;
+    }
+    if !(os_bytes_are_utf8(a) && os_bytes_are_utf8(b)) {
+        return false;
     }
     let canon_a = canonical_dir_string(a);
     let canon_b = canonical_dir_string(b);

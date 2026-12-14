@@ -1054,4 +1054,156 @@ describe('round-52 #98 cf:false defineProperty matrix (BOTH providers)', () => {
     expect(back.getItem('restore-probe52')).toBe('alive');
     back.removeItem('restore-probe52');
   });
+
+  // Round-53 #98: STUB-ONLY legs (force-installed setup.ts stub, like the
+  // leg above): trap-level shadow handling so assignments land and
+  // get/descriptor/enumeration keep working after cf:false defines whose
+  // shadows the Proxy invariants constrain. Native Storage behavior
+  // (probed on Node 26): every define is a plain item write reporting
+  // all-true flags, assignments/setItem always land, accessor/generic
+  // defines are no-ops, promotions succeed, symbols never enumerate, and
+  // deleting a symbol accessor returns true — the stub divergences pinned
+  // below are exactly the ones the Proxy invariants force.
+  const withStub = async (fn: (s: StorageLike & Record<string, unknown> & Record<symbol, unknown>) => void): Promise<void> => {
+    const g = globalThis as unknown as Record<string, unknown>;
+    const ssDesc = Object.getOwnPropertyDescriptor(g, 'sessionStorage');
+    const stDesc = Object.getOwnPropertyDescriptor(g, 'Storage');
+    delete g.sessionStorage;
+    delete g.Storage;
+    vi.resetModules();
+    try {
+      await import('./setup');
+      const s = g.sessionStorage as StorageLike & Record<string, unknown> & Record<symbol, unknown>;
+      expect(s).toBeTypeOf('object');
+      s.clear();
+      fn(s);
+    } finally {
+      delete g.sessionStorage;
+      delete g.Storage;
+      if (ssDesc) Object.defineProperty(g, 'sessionStorage', ssDesc);
+      if (stDesc) Object.defineProperty(g, 'Storage', stDesc);
+      vi.resetModules();
+    }
+  };
+
+  it('round-53 #98 STUB writable:false assignment/setItem: the item LANDS for getItem in both paths (assignment raises the strict read-only TypeError only after landing), while the named read + descriptor stay frozen at the shadow value (forced divergence: the non-writable target backing may only report its actual value)', async () => {
+    await withStub((s) => {
+      Object.defineProperty(s, 'r53wf', { value: 'one', writable: false, configurable: false });
+      expect(Object.getOwnPropertyDescriptor(s, 'r53wf'))
+        .toMatchObject({ value: 'one', writable: false, enumerable: true, configurable: false });
+      // Assignment: the set trap stores first, then reports failure — in
+      // strict mode the assignment expression throws, but getItem landed.
+      expect(() => { s.r53wf = 'two'; }).toThrow(TypeError);
+      expect(s.getItem('r53wf')).toBe('two');
+      expect(s.r53wf).toBe('one'); // frozen named read (forced)
+      expect(Object.getOwnPropertyDescriptor(s, 'r53wf'))
+        .toMatchObject({ value: 'one', writable: false, configurable: false });
+      // setItem never throws and lands the same way; reads stay frozen.
+      expect(() => { s.setItem('r53wf', 'three'); }).not.toThrow();
+      expect(s.getItem('r53wf')).toBe('three');
+      expect(s.r53wf).toBe('one');
+      expect(Object.getOwnPropertyDescriptor(s, 'r53wf')?.value).toBe('one');
+      // writable:false with configurable:true creates NO shadow: assignment
+      // and setItem land cleanly with all-true descriptors (native parity).
+      Object.defineProperty(s, 'r53wfc', { value: 'one', writable: false, configurable: true });
+      expect(() => { s.r53wfc = 'two'; }).not.toThrow();
+      expect(s.r53wfc).toBe('two');
+      expect(s.getItem('r53wfc')).toBe('two');
+      s.setItem('r53wfc', 'three');
+      expect(s.r53wfc).toBe('three');
+      expect(Object.getOwnPropertyDescriptor(s, 'r53wfc'))
+        .toMatchObject({ value: 'three', writable: true, enumerable: true, configurable: true });
+    });
+    // Ambient provider functional again after restore.
+    expect(storage().getItem('r53wf')).toBeNull();
+  });
+
+  it('round-53 #98 STUB promotion-after-accessor/generic: accessor shadows are setter-backed so assignments land; data promotions over accessor/generic cf:false shadows throw the define invariant AFTER the value landed (read/getItem show it, descriptors stay target-consistent, enumeration keeps working)', async () => {
+    await withStub((s) => {
+      // Accessor cf:false: no item natively; assignment lands via the setter-backed shadow.
+      let accCalls = 0;
+      Object.defineProperty(s, 'r53acc', { configurable: false, enumerable: true, get() { accCalls += 1; return 'ACC53'; } });
+      expect(s.r53acc).toBeUndefined();
+      expect(s.getItem('r53acc')).toBeNull();
+      expect(() => { s.r53acc = 'via-assign'; }).not.toThrow();
+      expect(s.getItem('r53acc')).toBe('via-assign');
+      expect(s.r53acc).toBe('via-assign');
+      expect(accCalls).toBe(0); // the user getter is never invoked through the proxy
+      // Promotion accessor -> data (cf:false): the define throws the Proxy
+      // invariant, but the value landed in the item store first.
+      expect(() => {
+        Object.defineProperty(s, 'r53acc', { value: 'promoted53', writable: true, configurable: false });
+      }).toThrow(TypeError);
+      expect(s.getItem('r53acc')).toBe('promoted53');
+      expect(s.r53acc).toBe('promoted53');
+      expect(Object.getOwnPropertyDescriptor(s, 'r53acc')?.configurable).toBe(false); // accessor-shaped (forced)
+      expect(Object.keys(s)).toContain('r53acc'); // enumeration not poisoned
+      // Generic cf:false -> data cf:true promotion: same forced throw, value landed.
+      Object.defineProperty(s, 'r53gen', { configurable: false, enumerable: true });
+      expect(s.getItem('r53gen')).toBeNull();
+      expect(() => {
+        Object.defineProperty(s, 'r53gen', { value: 'genpromoted53', writable: true, configurable: true });
+      }).toThrow(TypeError);
+      expect(s.r53gen).toBe('genpromoted53');
+      expect(s.getItem('r53gen')).toBe('genpromoted53');
+      expect(Object.getOwnPropertyDescriptor(s, 'r53gen'))
+        .toMatchObject({ value: 'genpromoted53', configurable: false });
+      // Generic cf:false -> accessor cf:false: throws, and NO item is created.
+      Object.defineProperty(s, 'r53genacc', { configurable: false, enumerable: true });
+      expect(() => {
+        Object.defineProperty(s, 'r53genacc', { configurable: false, get: () => 'should-not-land' });
+      }).toThrow(TypeError);
+      expect(s.r53genacc).toBeUndefined();
+      expect(s.getItem('r53genacc')).toBeNull();
+      expect(Object.keys(s)).toContain('r53genacc'); // invariant shadow still enumerates
+    });
+  });
+
+  it('round-53 #98 STUB ownKeys enumeration after a SYMBOL define: enumeration no longer throws (symbol shadow keys are included for the invariant), Object.keys still excludes symbols by type, and plain (unshadowed) symbols stay unenumerated like native', async () => {
+    await withStub((s) => {
+      s.setItem('r53key', 'v53');
+      const sym = Symbol('r53sym');
+      Object.defineProperty(s, sym, { value: 'sym53', writable: false, configurable: false, enumerable: true });
+      expect(s[sym]).toBe('sym53');
+      expect(Object.getOwnPropertyDescriptor(s, sym))
+        .toMatchObject({ value: 'sym53', writable: false, enumerable: true, configurable: false });
+      // Enumeration works (previously threw the ownKeys invariant):
+      expect(Object.keys(s)).toContain('r53key');
+      expect(Object.keys(s)).not.toContain(sym as unknown as string);
+      expect(Reflect.ownKeys(s)).toContain(sym); // forced: invariant requires non-configurable target keys
+      expect(Object.getOwnPropertySymbols(s)).toContain(sym); // forced divergence (native lists none)
+      // A plain symbol assignment (no shadow) is NOT enumerated, like native.
+      const plain = Symbol('r53plain');
+      s[plain] = 'plain53';
+      expect(s[plain]).toBe('plain53');
+      expect(Object.getOwnPropertySymbols(s)).not.toContain(plain);
+      expect(Reflect.ownKeys(s)).not.toContain(plain);
+    });
+  });
+
+  it('round-53 #98 STUB delete of a cf symbol-accessor: Reflect.deleteProperty reports false honestly (no invariant throw), the side entry + accessor descriptor persist (read stays undefined) — native delete returns true yet leaves its data-shaped descriptor standing, so only the return value diverges (forced)', async () => {
+    await withStub((s) => {
+      const sym = Symbol('r53delacc');
+      let calls = 0;
+      Object.defineProperty(s, sym, { configurable: false, enumerable: true, get() { calls += 1; return 'ACC53'; } });
+      expect(s[sym]).toBeUndefined();
+      expect(sym in s).toBe(true);
+      expect(Reflect.deleteProperty(s, sym)).toBe(false);
+      expect(s[sym]).toBeUndefined(); // unchanged: accessor getter still discarded
+      expect(calls).toBe(0);
+      const d = Object.getOwnPropertyDescriptor(s, sym);
+      expect(d?.configurable).toBe(false); // descriptor persists (accessor-shaped, forced)
+      expect(typeof d?.get).toBe('function');
+      // The delete OPERATOR in strict mode surfaces the falsish trap as a
+      // TypeError (native returns true and cannot throw here).
+      expect(() => { delete s[sym]; }).toThrow(TypeError);
+      expect(s[sym]).toBeUndefined();
+      // String accessor twin: assignment lands (setter-backed), delete reports false.
+      Object.defineProperty(s, 'r53delaccs', { configurable: false, get: () => 'ACC53S' });
+      expect(() => { s.r53delaccs = 'landed53'; }).not.toThrow();
+      expect(s.getItem('r53delaccs')).toBe('landed53');
+      expect(Reflect.deleteProperty(s, 'r53delaccs')).toBe(false);
+      expect(s.getItem('r53delaccs')).toBeNull(); // item removed by the delete leg, shadow stands
+    });
+  });
 });

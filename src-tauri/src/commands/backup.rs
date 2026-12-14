@@ -8,7 +8,7 @@ use crate::state::AppState;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Manager, State};
 use truongpaper_core::{now_ms, AppSettings, SavedAlbumRow, SavedAlbumUpsert};
@@ -322,6 +322,16 @@ fn load_pending_wallpaper_customizations(
                     *properties = Value::Null;
                 }
             }
+            // A non-array (and non-null) `presets` value salvages to an
+            // empty list for THIS entry alone: left in place it failed
+            // the whole entry's `Vec<WallpaperPreset>` parse, dropping
+            // its favorite/properties/adjustments with it.
+            if entry_obj
+                .get("presets")
+                .is_some_and(|v| !v.is_array() && !v.is_null())
+            {
+                entry_obj.insert("presets".to_string(), Value::Array(Vec::new()));
+            }
             if let Some(presets) = entry_obj.get_mut("presets").and_then(Value::as_array_mut) {
                 presets.retain(|preset| {
                     serde_json::from_value::<WallpaperPreset>(preset.clone()).is_ok()
@@ -390,28 +400,54 @@ fn pending_wallpaper_entry_bytes(id: &str, entry: &PendingWallpaperCustomization
 /// and replacing a loaded entry's field charges (or credits) just
 /// the size change, never the full entry again. Returns whether the
 /// field fits the cap (and was charged + recorded in `staged`).
+/// Canonical-key cache for [`charge_pending_wallpaper_field`], built
+/// ONCE per import from the loaded pending record (the loaded record
+/// is immutable for the import's duration, and `staged_*` entries are
+/// only ever inserted by the charge fn itself, which keeps
+/// `staged_by_canonical` in sync): canonical key -> map key, first
+/// spelling wins (BTreeMap iteration order, matching the old linear
+/// scans). Without it every charge re-canonicalized every loaded and
+/// staged key — O(entries²) canonicalizations per import.
+struct PendingChargeCache {
+    loaded_by_canonical: HashMap<String, String>,
+    staged_by_canonical: HashMap<String, String>,
+}
+
+impl PendingChargeCache {
+    fn new(loaded: &PendingWallpaperCustomizations) -> Self {
+        let mut loaded_by_canonical: HashMap<String, String> = HashMap::new();
+        for key in loaded.wallpapers.keys() {
+            loaded_by_canonical
+                .entry(db::wallpaper_id_canonical_key(key))
+                .or_insert_with(|| key.clone());
+        }
+        Self {
+            loaded_by_canonical,
+            staged_by_canonical: HashMap::new(),
+        }
+    }
+}
+
 fn charge_pending_wallpaper_field(
     pending_blob_bytes: &mut usize,
     loaded: &PendingWallpaperCustomizations,
+    cache: &mut PendingChargeCache,
     staged: &mut BTreeMap<String, PendingWallpaperCustomization>,
     id: &str,
     apply_field: impl FnOnce(&mut PendingWallpaperCustomization),
 ) -> bool {
-    // Canonical-key lookup: the loaded record may carry this
-    // wallpaper under a twin spelling (padded/zero-padded), and the
-    // staged map is keyed by caller id — an exact-only lookup missed
-    // the loaded entry, double-charging the wrapper overhead and
-    // letting the field replace instead of merge with it.
+    // Canonical-key lookup (via the per-import cache above): the
+    // loaded record may carry this wallpaper under a twin spelling
+    // (padded/zero-padded), and the staged map is keyed by caller id —
+    // an exact-only lookup missed the loaded entry, double-charging
+    // the wrapper overhead and letting the field replace instead of
+    // merge with it.
     let canonical = db::wallpaper_id_canonical_key(id);
-    let staged_key = staged
-        .keys()
-        .find(|key| db::wallpaper_id_canonical_key(key) == canonical)
-        .cloned();
-    let loaded_entry = loaded
-        .wallpapers
-        .iter()
-        .find(|(key, _)| db::wallpaper_id_canonical_key(key) == canonical)
-        .map(|(_, entry)| entry);
+    let staged_key = cache.staged_by_canonical.get(&canonical).cloned();
+    let loaded_entry = cache
+        .loaded_by_canonical
+        .get(&canonical)
+        .and_then(|key| loaded.wallpapers.get(key));
     let mut candidate = staged_key
         .as_ref()
         .and_then(|key| staged.get(key))
@@ -434,6 +470,7 @@ fn charge_pending_wallpaper_field(
         *pending_blob_bytes = pending_blob_bytes.saturating_sub(old_bytes - new_bytes);
     }
     staged.insert(id.to_string(), candidate);
+    cache.staged_by_canonical.insert(canonical, id.to_string());
     true
 }
 
@@ -657,6 +694,28 @@ pub(crate) fn apply_pending_wallpaper_customizations(conn: &Connection) -> Resul
 pub(crate) fn apply_pending_wallpaper_customizations_with_sources(
     conn: &Connection,
 ) -> Result<(usize, Vec<(String, WallpaperSource)>), String> {
+    apply_pending_wallpaper_customizations_inner(conn, None)
+}
+
+/// [`apply_pending_wallpaper_customizations_with_sources`] restricted
+/// to the given covered set of stored wallpaper ids: only pending
+/// entries whose wallpaper resolves to a covered id are applied
+/// (monitor-source materialization is unaffected — it carries its
+/// own expected-current check). The library listing holds the write
+/// targets of exactly its covered set under lock, so a wallpaper
+/// that only became ready after that union was locked must not be
+/// applied unguarded by this pass; it retries on the next listing.
+pub(crate) fn apply_pending_wallpaper_customizations_covered(
+    conn: &Connection,
+    covered: &BTreeSet<String>,
+) -> Result<(usize, Vec<(String, WallpaperSource)>), String> {
+    apply_pending_wallpaper_customizations_inner(conn, Some(covered))
+}
+
+fn apply_pending_wallpaper_customizations_inner(
+    conn: &Connection,
+    covered: Option<&BTreeSet<String>>,
+) -> Result<(usize, Vec<(String, WallpaperSource)>), String> {
     let mut pending = load_pending_wallpaper_customizations(conn)?;
     if pending.wallpapers.is_empty() && pending.monitor_sources.is_empty() {
         return Ok((0, Vec::new()));
@@ -690,7 +749,13 @@ pub(crate) fn apply_pending_wallpaper_customizations_with_sources(
     let mut ready_groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for id in pending.wallpapers.keys() {
         let canonical_key = db::wallpaper_id_canonical_key(id);
-        if existing.contains_key(&canonical_key) {
+        if let Some(stored_id) = existing.get(&canonical_key) {
+            // Covered-only passes (see
+            // `apply_pending_wallpaper_customizations_covered`) skip
+            // wallpapers outside the caller's locked set.
+            if covered.is_some_and(|covered| !covered.contains(stored_id)) {
+                continue;
+            }
             ready_groups
                 .entry(canonical_key)
                 .or_default()
@@ -2312,6 +2377,11 @@ pub fn apply_backup(
     // the serialized size change of that entry, and `staged_*` dedupes
     // the id/wrapper overhead across fields staged for the same id.
     let loaded_pending_at_start = load_pending_wallpaper_customizations(conn)?;
+    // Canonical-key cache built once per import (see
+    // `PendingChargeCache`): every deferred-field charge below looks
+    // its loaded/staged entry up here instead of re-canonicalizing
+    // every key.
+    let mut pending_charge_cache = PendingChargeCache::new(&loaded_pending_at_start);
     let mut pending_blob_bytes = json_blob_len(&loaded_pending_at_start);
     let mut staged_wallpaper_entries: BTreeMap<String, PendingWallpaperCustomization> =
         BTreeMap::new();
@@ -2402,6 +2472,7 @@ pub fn apply_backup(
                     if charge_pending_wallpaper_field(
                         &mut pending_blob_bytes,
                         &loaded_pending_at_start,
+                        &mut pending_charge_cache,
                         &mut staged_wallpaper_entries,
                         id,
                         |entry| entry.favorite = true,
@@ -2477,6 +2548,7 @@ pub fn apply_backup(
                     if charge_pending_wallpaper_field(
                         &mut pending_blob_bytes,
                         &loaded_pending_at_start,
+                        &mut pending_charge_cache,
                         &mut staged_wallpaper_entries,
                         id,
                         |entry| entry.properties = Some(props.clone()),
@@ -2597,6 +2669,7 @@ pub fn apply_backup(
                     if charge_pending_wallpaper_field(
                         &mut pending_blob_bytes,
                         &loaded_pending_at_start,
+                        &mut pending_charge_cache,
                         &mut staged_wallpaper_entries,
                         id,
                         |entry| entry.adjustments = Some(sanitized.clone()),
@@ -2708,6 +2781,7 @@ pub fn apply_backup(
                     if charge_pending_wallpaper_field(
                         &mut pending_blob_bytes,
                         &loaded_pending_at_start,
+                        &mut pending_charge_cache,
                         &mut staged_wallpaper_entries,
                         id,
                         |entry| entry.presets = sanitized_presets.clone(),
@@ -4912,11 +4986,13 @@ mod tests {
             },
         );
         let mut total = json_blob_len(&loaded);
+        let mut cache = PendingChargeCache::new(&loaded);
         let mut staged: BTreeMap<String, PendingWallpaperCustomization> = BTreeMap::new();
         let small_props = Map::new();
         assert!(charge_pending_wallpaper_field(
             &mut total,
             &loaded,
+            &mut cache,
             &mut staged,
             "w1",
             |entry| entry.properties = Some(small_props.clone()),
@@ -4931,6 +5007,7 @@ mod tests {
         assert!(charge_pending_wallpaper_field(
             &mut total,
             &loaded,
+            &mut cache,
             &mut staged,
             "w2",
             |entry| entry.favorite = true,
@@ -4950,6 +5027,7 @@ mod tests {
         assert!(charge_pending_wallpaper_field(
             &mut total,
             &loaded,
+            &mut cache,
             &mut staged,
             "w2",
             |entry| entry.properties = Some(fav_props.clone()),

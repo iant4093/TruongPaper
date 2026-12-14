@@ -903,4 +903,103 @@ describe('round-52 #94 focus-tracker legs', () => {
       opener.remove();
     }
   });
+
+  it('round-53 #94: Dialog POPOVER NON-TABBABLE containment — focus on a NON-TABBABLE (tabindex=-1) element inside the gathered popover still counts as inside (element containment, not tabbable-list membership), so the tracker never adopts it as the outside opener', async () => {
+    const PopDialog: React.FC<{ onClose: () => void }> = ({ onClose }) => {
+      const ref = useRef<HTMLDivElement>(null);
+      useModalFocus(true, ref, onClose);
+      return (
+        <div ref={ref} role="dialog">
+          <button type="button" popoverTarget="pop94x">open-pop94</button>
+          <button type="button">middle94</button>
+        </div>
+      );
+    };
+    const opener = makeOpener('openerPop94');
+    const popover = document.createElement('div');
+    popover.id = 'pop94x';
+    popover.setAttribute('popover', 'auto');
+    // NON-TABBABLE but focusable: never in any tabbableIn list, so only
+    // gathered-popover ELEMENT containment can count it as inside.
+    const inside = document.createElement('div');
+    inside.tabIndex = -1;
+    inside.textContent = 'popover-nontabbable94';
+    popover.appendChild(inside);
+    document.body.appendChild(popover);
+    try {
+      opener.focus();
+      opener.blur(); // tracker=opener, mount focus <body>
+      const view = render(<PopDialog onClose={() => {}} />);
+      expect(document.activeElement?.textContent).toBe('open-pop94');
+      inside.focus();
+      expect(document.activeElement).toBe(inside);
+      popover.remove();
+      await act(async () => { view.unmount(); });
+      // Restores to the real opener — a tabbable-only containment check
+      // would have stored `inside` and stranded focus on <body> here.
+      expect(document.activeElement).toBe(opener);
+    } finally {
+      popover.remove();
+      opener.remove();
+    }
+  });
+
+  it('round-53 #94: Dialog DIRECT-LAYER aria-controls MULTI-IDREF — a direct layer anchored inside the dialog extends its territory to EVERY menu in the anchor\'s whitespace-separated aria-controls list (both ids, sloppy spacing), so focus in the second listed menu is inside focus, never the outside opener', async () => {
+    const { pushEscapeLayer, popEscapeLayer } = await import('../src/lib/escapeStack');
+    const opener = makeOpener('openerAria94');
+    const menuA = document.createElement('div');
+    menuA.id = 'menuA94';
+    const btnA = document.createElement('button');
+    btnA.textContent = 'menu-a-btn94';
+    menuA.appendChild(btnA);
+    const menuB = document.createElement('div');
+    menuB.id = 'menuB94';
+    const btnB = document.createElement('button');
+    btnB.textContent = 'menu-b-btn94';
+    menuB.appendChild(btnB);
+    document.body.appendChild(menuA);
+    document.body.appendChild(menuB);
+    let anchorEl: HTMLDivElement | null = null;
+    const AriaDialog: React.FC<{ onClose: () => void }> = ({ onClose }) => {
+      const ref = useRef<HTMLDivElement>(null);
+      useModalFocus(true, ref, onClose);
+      return (
+        <div ref={ref} role="dialog">
+          <div
+            ref={(el) => { anchorEl = el; }}
+            aria-controls={'  menuA94\tmenuB94  '}
+          >
+            <button type="button">anchor-btn94</button>
+          </div>
+          <button type="button">middle94b</button>
+        </div>
+      );
+    };
+    let token: symbol | undefined;
+    try {
+      opener.focus();
+      opener.blur(); // tracker=opener, mount focus <body>
+      const view = render(<AriaDialog onClose={() => {}} />);
+      expect(document.activeElement?.textContent).toBe('anchor-btn94');
+      expect(anchorEl).toBeTruthy();
+      token = pushEscapeLayer(anchorEl!);
+      // First listed menu: inside via the anchor's aria-controls territory.
+      btnA.focus();
+      expect(document.activeElement).toBe(btnA);
+      // Second listed menu (multi-IDREF tail): equally inside.
+      btnB.focus();
+      expect(document.activeElement).toBe(btnB);
+      popEscapeLayer(token);
+      token = undefined;
+      menuA.remove();
+      menuB.remove();
+      await act(async () => { view.unmount(); });
+      expect(document.activeElement).toBe(opener);
+    } finally {
+      if (token) popEscapeLayer(token);
+      menuA.remove();
+      menuB.remove();
+      opener.remove();
+    }
+  });
 });

@@ -149,6 +149,79 @@ const safeStringField = (entry: unknown, field: string): string => {
  *  reads as '' instead of rendering as a React child / option label. */
 const guardedMonitorName = (m: unknown): string => safeStringField(m, 'name');
 
+/** A monitor's id, string-guarded: a null/foreign entry, a non-string/
+ *  empty id, or a throwing `monitorId` getter reads as null (no usable
+ *  identity) instead of throwing a find/filter derivation. */
+const guardedMonitorIdOf = (m: unknown): string | null => {
+  try {
+    const id: unknown = (m as { monitorId?: unknown } | null | undefined)?.monitorId;
+    return typeof id === 'string' && id ? id : null;
+  } catch { return null; }
+};
+
+/** Plain-record shape probe (format.ts `isPlainPhotoEntry` parity): a
+ *  non-null, non-array object whose prototype is `Object.prototype` or
+ *  `null`. Class instances, arrays and hostile proxies (throwing probe)
+ *  are not plain rows. */
+const isPlainEntryObject = (entry: unknown): entry is Record<string, unknown> => {
+  try {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return false;
+    const proto: unknown = Object.getPrototypeOf(entry);
+    return proto === Object.prototype || proto === null;
+  } catch { return false; }
+};
+
+/** Saved-album completeness snapshot: a plain record whose consumed fields
+ *  each read ONCE, guarded — string `albumSlug` (non-empty) + `displayName`,
+ *  string-or-null/absent `coverThumbnailUrl`, finite-number-or-null/absent
+ *  `imageCount`, boolean `isEnabled` (the optional cover/count fields are
+ *  nullable in the wire type, so null/absent passes but a wrong-typed value
+ *  does not). Returns a plain COPY carrying the captured fields (never the
+ *  live row, whose getters could throw/change on a later read); anything
+ *  incomplete reads as null and is skipped per entry. */
+const completeSavedAlbum = (entry: unknown): SavedAlbum | null => {
+  try {
+    if (!isPlainEntryObject(entry)) return null;
+    const record = entry;
+    const albumSlug: unknown = record.albumSlug;
+    const displayName: unknown = record.displayName;
+    const coverThumbnailUrl: unknown = record.coverThumbnailUrl;
+    const imageCount: unknown = record.imageCount;
+    const isEnabled: unknown = record.isEnabled;
+    const albumUrl: unknown = record.albumUrl;
+    const addedAt: unknown = record.addedAt;
+    if (typeof albumSlug !== 'string' || !albumSlug) return null;
+    if (typeof displayName !== 'string') return null;
+    if (coverThumbnailUrl !== undefined && coverThumbnailUrl !== null && typeof coverThumbnailUrl !== 'string') return null;
+    if (imageCount !== undefined && imageCount !== null && (typeof imageCount !== 'number' || !Number.isFinite(imageCount))) return null;
+    if (typeof isEnabled !== 'boolean') return null;
+    return {
+      albumSlug,
+      displayName,
+      albumUrl: typeof albumUrl === 'string' ? albumUrl : '',
+      isEnabled,
+      coverThumbnailUrl: typeof coverThumbnailUrl === 'string' ? coverThumbnailUrl : null,
+      imageCount: typeof imageCount === 'number' ? imageCount : null,
+      addedAt: typeof addedAt === 'number' && Number.isFinite(addedAt) ? addedAt : 0,
+    };
+  } catch { return null; }
+};
+
+/** Sanitized saved-albums snapshot: a non-array list reads as [], and each
+ *  entry must be complete (see above) — hostile/incomplete rows are skipped
+ *  individually instead of throwing the grid/count derivations. */
+const sanitizedSavedAlbumsList = (list: unknown): SavedAlbum[] => {
+  try {
+    if (!Array.isArray(list)) return [];
+    const out: SavedAlbum[] = [];
+    for (const entry of list) {
+      const valid = completeSavedAlbum(entry);
+      if (valid) out.push(valid);
+    }
+    return out;
+  } catch { return []; }
+};
+
 /** Photo-entry completeness for queue/favorite tiles: a plain non-array
  *  object with a usable string `id`, `filePath` (dereferenced by
  *  `photoPreviewSrc`) and `albumSlug` (dereferenced by `photoAlbumTitle`),
@@ -163,9 +236,15 @@ const completePhotoEntry = (entry: unknown): PhotoItem | null => {
     const filePath: unknown = record.filePath;
     const albumSlug: unknown = record.albumSlug;
     if (typeof id !== 'string' || !id || typeof filePath !== 'string' || typeof albumSlug !== 'string') return null;
-    // Touch the fields the tile/filter re-read: a throwing getter here
-    // excludes the entry now instead of throwing mid-render.
-    void record.width; void record.height; void record.bytes;
+    // Touch EVERY field a consumer re-reads (tile badges/meta/preview,
+    // favorite state, current-photo actions, album link): featured
+    // (PhotoBadges), downloadedAt (preview cache-buster + tile memo),
+    // isFavorite (current-photo favorite toggle), width/height (dims +
+    // orientation filter), bytes (tile meta), albumUrl (safeAlbumUrl).
+    // A throwing getter on any of them excludes the entry now instead of
+    // throwing mid-render (id/filePath/albumSlug are type-checked above).
+    void record.featured; void record.downloadedAt; void record.isFavorite;
+    void record.width; void record.height; void record.bytes; void record.albumUrl;
     return entry as PhotoItem;
   } catch { return null; }
 };
@@ -208,8 +287,10 @@ const PhotoTileMedia = React.memo(
   (a, b) =>
     a.photo.id === b.photo.id &&
     a.photo.featured === b.photo.featured &&
+    a.photo.isFavorite === b.photo.isFavorite &&
     a.photo.bytes === b.photo.bytes &&
     a.photo.albumSlug === b.photo.albumSlug &&
+    a.photo.albumUrl === b.photo.albumUrl &&
     a.photo.width === b.photo.width &&
     a.photo.height === b.photo.height &&
     a.photo.downloadedAt === b.photo.downloadedAt &&
@@ -236,20 +317,39 @@ export const CaptionControls: React.FC<{
   onUseAllDisplaysActivate?: () => void;
 }> = ({ settings, monitors, onChange, onUseAllDisplaysActivate }) => {
   const [scope, setScope] = useState<string>(ALL_DISPLAYS);
+  // Monitors snapshot guards: a non-array monitors prop (or null/foreign
+  // entries, entries without a usable string monitorId, throwing getters)
+  // reads as no usable displays instead of throwing the length/find/map
+  // derivations below; every read keys off this snapshot + guarded ids.
+  const safeMonitors: MonitorInfo[] = ((): MonitorInfo[] => {
+    try {
+      if (!Array.isArray(monitors)) return [];
+      const out: MonitorInfo[] = [];
+      for (const m of monitors) {
+        try {
+          if (!m || typeof m !== 'object' || Array.isArray(m)) continue;
+          if (guardedMonitorIdOf(m) === null) continue;
+          out.push(m);
+        } catch { continue; }
+      }
+      return out;
+    } catch { return []; }
+  })();
   // With exactly one display there is no picker: scope to that display
   // only while it HAS its own override (patching the All-displays default
   // would leave the override shadowing the change on the only display that
   // exists); with no override, edits go to the All-displays default it
   // follows instead of minting a shadowing per-display override. With
   // several displays, an unplugged selection falls back to "All displays".
-  const current = monitors.length === 1
-    ? (hasOwnCaption(settings, monitors[0].monitorId) ? monitors[0].monitorId : ALL_DISPLAYS)
-    : monitors.some((m) => m.monitorId === scope) ? scope : ALL_DISPLAYS;
+  const firstMonitorId = safeMonitors.length === 1 ? guardedMonitorIdOf(safeMonitors[0]) : null;
+  const current = safeMonitors.length === 1 && firstMonitorId
+    ? (hasOwnCaption(settings, firstMonitorId) ? firstMonitorId : ALL_DISPLAYS)
+    : safeMonitors.some((m) => guardedMonitorIdOf(m) === scope) ? scope : ALL_DISPLAYS;
   const parts = captionFor(settings, current);
   const own = hasOwnCaption(settings, current);
   const nameOf = (id: string) => {
     try {
-      const found = monitors.find((m) => { try { return m.monitorId === id; } catch { return false; } });
+      const found = safeMonitors.find((m) => guardedMonitorIdOf(m) === id);
       const name = found ? guardedMonitorName(found) : '';
       return name || undefined;
     } catch { return undefined; }
@@ -293,13 +393,13 @@ export const CaptionControls: React.FC<{
   return (
     <>
       <div style={{ fontSize: 13, fontWeight: 600, margin: '14px 0 4px' }}>On the wallpaper</div>
-      {monitors.length > 1 && (
+      {safeMonitors.length > 1 && (
         <div className="settings-field" style={{ marginBottom: 4 }}>
           <span>Display</span>
           <Dropdown<string>
             label="Caption display"
             value={current}
-            options={[[ALL_DISPLAYS, 'All displays'] as const, ...monitors.map((m) => [m.monitorId, guardedMonitorName(m) || m.monitorId] as const)]}
+            options={[[ALL_DISPLAYS, 'All displays'] as const, ...safeMonitors.map((m) => [guardedMonitorIdOf(m) ?? '', guardedMonitorName(m) || guardedMonitorIdOf(m) || ''] as const)]}
             onChange={setScope}
           />
           <span className="view-subtitle">
@@ -321,7 +421,7 @@ export const CaptionControls: React.FC<{
           )}
         </div>
       )}
-      {monitors.length === 1 && own && (
+      {safeMonitors.length === 1 && own && (
         <div>
           <button type="button" className="button" style={{ marginTop: 6 }} data-settle-key="use-all-displays"
             onClick={useAllDisplays}>
@@ -361,7 +461,11 @@ export const PhotoSchemeColorControls: React.FC<{
   const trimmed = rustTrim(raw);
   const isSixDigitHex = /^#?[0-9a-f]{6}$/i.test(trimmed);
   const mode = trimmed.toLowerCase() === 'auto' ? 'auto' : isSixDigitHex ? 'custom' : '';
-  const turnedOff = settings?.adjustWindowsColor === false;
+  // Guarded read: a throwing/non-boolean adjustWindowsColor reads as not
+  // explicitly turned off instead of throwing the controls render.
+  const turnedOff = ((): boolean => {
+    try { return settings?.adjustWindowsColor === false; } catch { return false; }
+  })();
   return (
     <div className="settings-field" style={{ marginTop: 12 }}>
       <span>Windows color</span>
@@ -592,9 +696,18 @@ export const PhotosApiView: React.FC = () => {
   const drawnNextMonitorId = ((): string | null => {
     let activeId: string | null = null;
     try {
-      activeId = (Array.isArray(monitors)
-        ? monitors.find((monitor) => monitor.monitorId === selectedMonitorId) ?? monitors[0]
-        : undefined)?.monitorId ?? null;
+      if (Array.isArray(monitors)) {
+        // Guarded derivation: per-entry guarded ids (a null/throwing entry
+        // is skipped, never aborts the find for the remaining entries).
+        let firstId: string | null = null;
+        for (const monitor of monitors) {
+          const id = guardedMonitorIdOf(monitor);
+          if (id === null) continue;
+          if (firstId === null) firstId = id;
+          if (id === selectedMonitorId) { activeId = id; break; }
+        }
+        if (activeId === null) activeId = firstId;
+      }
     } catch { activeId = null; }
     if (!activeId) return null;
     return drawnPlaybackNextMonitorIdFor(activeId);
@@ -827,8 +940,33 @@ export const PhotosApiView: React.FC = () => {
           // tombstone set): a removed album stored as e.g. "Nature" must
           // still match a snapshot slug "nature" (and vice versa), or the
           // merge resurrects/duplicates it.
-          const have = new Set(state.savedAlbums.map((a) => canonicalAlbumSlugKey(a.albumSlug)));
-          const tombstoned = new Set([...tombstonedAlbumsRef.current].map(canonicalAlbumSlugKey));
+          // Per-entry GUARDED slug reads (store rows AND snapshot rows): a
+          // hostile row (throwing albumSlug getter, null/foreign entry,
+          // non-string slug) is SKIPPED for the key sets instead of throwing
+          // the whole setState — one poisoned row must not fail the load
+          // (ready + Retry semantics) or resurrect via a thrown merge.
+          const existing: unknown[] = ((): unknown[] => {
+            try { return Array.isArray(state.savedAlbums) ? state.savedAlbums : []; } catch { return []; }
+          })();
+          const guardedSlugKeyOf = (row: unknown): string | null => {
+            try {
+              if (!row || typeof row !== 'object') return null;
+              const slug: unknown = (row as { albumSlug?: unknown }).albumSlug;
+              if (typeof slug !== 'string') return null;
+              return canonicalAlbumSlugKey(slug);
+            } catch { return null; }
+          };
+          const have = new Set<string>();
+          for (const row of existing) {
+            const key = guardedSlugKeyOf(row);
+            if (key !== null) have.add(key);
+          }
+          const tombstoned = new Set<string>();
+          try {
+            for (const slug of tombstonedAlbumsRef.current) {
+              try { tombstoned.add(canonicalAlbumSlugKey(slug)); } catch { /* skip hostile tombstone */ }
+            }
+          } catch { /* tombstone set unreadable: no exclusions */ }
           // Merge result in BACKEND order (addedAt, slug code-unit): newly
           // appended albums must slot into place and existing entries
           // reorder accordingly, not sit after them until the next reload.
@@ -836,14 +974,18 @@ export const PhotosApiView: React.FC = () => {
           // canonically-equal snapshot rows (same slug, different spelling)
           // dedupe against each other, not only against the store rows.
           const accepted: SavedAlbum[] = [];
-          for (const a of list) {
-            const key = canonicalAlbumSlugKey(a.albumSlug);
-            if (have.has(key) || tombstoned.has(key)) continue;
+          const snapshotRows: unknown[] = Array.isArray(list) ? (list as unknown[]) : [];
+          for (const a of snapshotRows) {
+            const key = guardedSlugKeyOf(a);
+            if (key === null || have.has(key) || tombstoned.has(key)) continue;
             have.add(key);
-            accepted.push(a);
+            accepted.push(a as SavedAlbum);
           }
-          const merged = [...state.savedAlbums, ...accepted];
-          merged.sort(compareSavedAlbums);
+          const merged = [...(existing as SavedAlbum[]), ...accepted];
+          // Guarded sort: a hostile row already in the store (kept verbatim)
+          // can make the comparator throw — keep the merged order instead
+          // of poisoning the load after the merge already landed.
+          try { merged.sort(compareSavedAlbums); } catch { /* keep merged order */ }
           return { savedAlbums: merged };
         });
         setAlbumsLoadState('ready');
@@ -863,7 +1005,15 @@ export const PhotosApiView: React.FC = () => {
   const mode: FilterMode = photoStatus === null
     ? '__loading_photo_status__' as FilterMode
     : PHOTO_POOL_OPTIONS.some(([key]) => key === photoStatus.filterMode) ? photoStatus.filterMode : 'all';
-  const rotationSeconds = settings?.rotationIntervalSeconds ?? 1800;
+  // Finite-guarded scalars: a non-number/NaN/Infinity/throwing rotation or
+  // downloads value reads as the default instead of minting a bogus picker
+  // option (`NaNs`) or comparison; finite values clamp at 0.
+  const rotationSeconds = ((): number => {
+    try {
+      const raw: unknown = settings?.rotationIntervalSeconds;
+      return typeof raw === 'number' && Number.isFinite(raw) ? Math.max(0, raw) : 1800;
+    } catch { return 1800; }
+  })();
   const rotationOptions = PHOTO_ROTATION_INTERVALS.some((r) => r.seconds === rotationSeconds)
     ? PHOTO_ROTATION_INTERVALS.map((r) => [r.seconds, r.label] as const)
     : [...PHOTO_ROTATION_INTERVALS.map((r) => [r.seconds, r.label] as const), [rotationSeconds, `${rotationSeconds}s`] as const];
@@ -871,7 +1021,12 @@ export const PhotosApiView: React.FC = () => {
   // stored as defaultFitMode would otherwise pass the label lookup and pose
   // as a known fit mode in the picker.
   const fitMode = settings?.defaultFitMode && Object.hasOwn(FIT_MODE_LABEL, settings.defaultFitMode) ? settings.defaultFitMode : 'fill';
-  const downloadsPerDay = settings?.photoDownloadsPerDay ?? DEFAULT_PHOTO_DOWNLOADS_PER_DAY;
+  const downloadsPerDay = ((): number => {
+    try {
+      const raw: unknown = settings?.photoDownloadsPerDay;
+      return typeof raw === 'number' && Number.isFinite(raw) ? Math.max(0, raw) : DEFAULT_PHOTO_DOWNLOADS_PER_DAY;
+    } catch { return DEFAULT_PHOTO_DOWNLOADS_PER_DAY; }
+  })();
   const downloadsOptions = DOWNLOADS_PER_DAY.some(([value]) => value === downloadsPerDay)
     ? DOWNLOADS_PER_DAY
     : [...DOWNLOADS_PER_DAY, [downloadsPerDay, downloadsPerDay === 0 ? 'Unlimited' : `${downloadsPerDay} a day`] as const];
@@ -909,14 +1064,50 @@ export const PhotosApiView: React.FC = () => {
     }
     prevModeRef.current = mode;
   }, [mode, featuredOnly, photoStatus, persistedFeaturedOnly]);
-  const maxCache = photoStatus?.maxCacheBytes ?? settings?.maxPhotoCacheBytes ?? 250 * MB;
-  const cached = photoStatus?.cachedBytes ?? 0;
+  // Finite-guarded cache scalars: NaN/Infinity/non-number/throwing reads
+  // fall through the chain to the defaults instead of poisoning the
+  // effective-limit clamp (NaN slider/percent) or the cached figure.
+  const maxCache = ((): number => {
+    try {
+      const raw: unknown = (photoStatus as { maxCacheBytes?: unknown } | null)?.maxCacheBytes;
+      if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
+    } catch { /* fall through to settings */ }
+    try {
+      const raw: unknown = (settings as { maxPhotoCacheBytes?: unknown } | null)?.maxPhotoCacheBytes;
+      if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
+    } catch { /* fall through to default */ }
+    return 250 * MB;
+  })();
+  const cached = ((): number => {
+    try {
+      const raw: unknown = (photoStatus as { cachedBytes?: unknown } | null)?.cachedBytes;
+      return typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? raw : 0;
+    } catch { return 0; }
+  })();
   // Storage is only presentable once BOTH settings and photo status have
   // loaded: before that, the fallbacks above pose a fictitious 250 MB
   // limit with 0 cached (and Clear would confirm "Clear 0 MB").
   const storageLoading = settings === null || photoStatus === null;
-  const activeMonitor = monitors.find((monitor) => monitor.monitorId === selectedMonitorId) ?? monitors[0];
-  const activeMonitorId = activeMonitor?.monitorId;
+  // Guarded main-monitor derivation: a non-array monitors list reads as no
+  // monitor (never a throw in render); the match and the fallback both use
+  // per-entry guarded ids/objects (null/foreign/throwing entries skipped),
+  // and activeMonitorId is the captured guarded string snapshot.
+  const activeMonitor = ((): MonitorInfo | undefined => {
+    try {
+      if (!Array.isArray(monitors)) return undefined;
+      let firstUsable: MonitorInfo | undefined;
+      for (const m of monitors) {
+        try {
+          if (!m || typeof m !== 'object') continue;
+          if (firstUsable === undefined) firstUsable = m as MonitorInfo;
+          const id = guardedMonitorIdOf(m);
+          if (id !== null && id === selectedMonitorId) return m as MonitorInfo;
+        } catch { continue; }
+      }
+      return firstUsable;
+    } catch { return undefined; }
+  })();
+  const activeMonitorId = guardedMonitorIdOf(activeMonitor) ?? undefined;
   // String-guarded display name for the heading below: a non-string or
   // throwing `name` falls back to a generic label instead of rendering
   // as a React child.
@@ -935,14 +1126,12 @@ export const PhotosApiView: React.FC = () => {
       if (typeof monitorId !== 'string' || !monitorId) return null;
       if (!Object.hasOwn(byMonitor as Record<string, unknown>, monitorId)) return null;
       const entry: unknown = (byMonitor as Record<string, unknown>)[monitorId];
-      // Complete-entry requirement: `photoPreviewSrc` dereferences a
-      // string `filePath` and `photoAlbumTitle` dereferences a string
-      // `albumSlug` — an entry missing either (or with a throwing getter)
-      // reads as no direct entry instead of throwing a later render.
-      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null;
-      const filePath: unknown = (entry as { filePath?: unknown }).filePath;
-      const albumSlug: unknown = (entry as { albumSlug?: unknown }).albumSlug;
-      return typeof filePath === 'string' && typeof albumSlug === 'string' ? entry as PhotoItem : null;
+      // FULL completeness (completePhotoEntry parity): a usable string id +
+      // filePath + albumSlug AND every other consumed field touchable
+      // without throwing (featured/downloadedAt/isFavorite/dims/bytes/
+      // albumUrl) — an incomplete/hostile entry reads as no direct entry
+      // instead of throwing a later tile/action render.
+      return completePhotoEntry(entry);
     } catch { return null; }
   };
   const directCurrentPhoto =
@@ -1015,7 +1204,7 @@ export const PhotosApiView: React.FC = () => {
     // `?? activeMonitor` fallback made every secondary the span source).
     const routedSpanSource = spanSourceMonitor(monitors, wallpapers, photoStatus, inSpanMode);
     const spanSource = routedSpanSource ?? activeMonitor;
-    const activeIsSpanSource = routedSpanSource !== null && activeMonitor.monitorId === routedSpanSource.monitorId;
+    const activeIsSpanSource = routedSpanSource !== null && activeMonitorId !== undefined && guardedMonitorIdOf(routedSpanSource) === activeMonitorId;
     // Span-eligibility gate (useHere / MonitorsView landed checks): only an
     // ELIGIBLE span source is what a secondary draws. When the primary is
     // not span-eligible (video/web/application/none, or a playlist drawing
@@ -1032,7 +1221,7 @@ export const PhotosApiView: React.FC = () => {
     // routed source, or an ineligible source this display does not draw,
     // is never 'spanning' — the display keeps its own runtime.
     const drawnMonitor = secondaryDrawsSpan ? spanSource : activeMonitor;
-    const drawingSpan = inSpanMode && routedSpanSource !== null && routedSpanSource.monitorId === drawnMonitor.monitorId;
+    const drawingSpan = inSpanMode && routedSpanSource !== null && guardedMonitorIdOf(routedSpanSource) !== null && guardedMonitorIdOf(routedSpanSource) === guardedMonitorIdOf(drawnMonitor);
     // For a spanned secondary the DRAWN source is the span source, so the
     // same source-kind + drawn-item gates the generic fallback applies to
     // the span source (:649) and to this display (:657) must also gate the
@@ -1059,13 +1248,19 @@ export const PhotosApiView: React.FC = () => {
     const guardedResolvedPhotoFor = (m: MonitorInfo): PhotoItem | null => {
       const resolved = currentWallpaperForMonitor(m, wallpapers, photoStatus).photo ?? null;
       if (!resolved) return null;
-      return ownCurrentPhotoFor(m.monitorId) ? resolved : null;
+      return ownCurrentPhotoFor(guardedMonitorIdOf(m) ?? '') ? resolved : null;
     };
     const partnerPhotos = (partners: MonitorInfo[]): Array<PhotoItem | null> => partners.flatMap((partner) => [
       guardedResolvedPhotoFor(partner),
-      isPhotoSource(partner) && !drawnIsNonPhoto(partner) ? ownCurrentPhotoFor(partner.monitorId) : null,
+      isPhotoSource(partner) && !drawnIsNonPhoto(partner) ? ownCurrentPhotoFor(guardedMonitorIdOf(partner) ?? '') : null,
     ]);
-    const others = monitors.filter((m) => m.monitorId !== activeMonitor.monitorId);
+    // Guarded others derivation: a non-array list reads as no partners;
+    // entries without a usable guarded id are skipped (they can never be
+    // routed partners), the rest compare by captured guarded ids.
+    const others = (Array.isArray(monitors) ? monitors : []).filter((m) => {
+      const id = guardedMonitorIdOf(m);
+      return id !== null && id !== activeMonitorId;
+    });
     // Direct branch, under the same gates: the entry keyed by THIS display
     // counts only when this display's own source is a photo/playlist
     // source (or, for a spanned secondary drawn from the span source, that
@@ -1132,8 +1327,8 @@ export const PhotosApiView: React.FC = () => {
     const spanSourceKey = guardedSourceKeyOf(spanSource);
     const spanRoutedPhoto = latestPhoto([
       guardedResolvedPhotoFor(spanSource),
-      isPhotoSource(spanSource) ? ownCurrentPhotoFor(spanSource.monitorId) : null,
-      ...partnerPhotos(others.filter((m) => m.monitorId !== spanSource.monitorId && !!spanSourceKey && guardedSourceKeyOf(m) === spanSourceKey)),
+      isPhotoSource(spanSource) ? ownCurrentPhotoFor(guardedMonitorIdOf(spanSource) ?? '') : null,
+      ...partnerPhotos(others.filter((m) => guardedMonitorIdOf(m) !== guardedMonitorIdOf(spanSource) && !!spanSourceKey && guardedSourceKeyOf(m) === spanSourceKey)),
     ]);
     if (!spanRoutedPhoto) return null;
     if (drawnIsNonPhoto(activeMonitor)) return null;
@@ -1478,7 +1673,9 @@ export const PhotosApiView: React.FC = () => {
   const useHere = () => {
     if (!activeMonitorId) { clearSettleFocusKey('use-photos'); return; }
     const monitorId = activeMonitorId;
-    const displayName = activeMonitor?.name ?? 'this display';
+    // Guarded name: a non-string/throwing monitor name reads as the generic
+    // fallback instead of a throwing/interpolated-object success toast.
+    const displayName = guardedMonitorName(activeMonitor) || 'this display';
     void (async () => {
       const ok = await runPhotoAction(() => applyMonitorSource(monitorId, { kind: 'photo_api' }));
       if (!ok) return;
@@ -1487,7 +1684,17 @@ export const PhotosApiView: React.FC = () => {
       // promise over a discarded landing must not toast "now on" over a
       // display showing something else.
       const landedState = useAppStore.getState();
-      const landed = landedState.monitors.find((m) => m.monitorId === monitorId);
+      // Guarded landed find: a non-array monitors list reads as not landed;
+      // per-entry guarded ids (null/throwing entries skipped, never abort).
+      const landed = ((): MonitorInfo | undefined => {
+        try {
+          if (!Array.isArray(landedState.monitors)) return undefined;
+          for (const m of landedState.monitors) {
+            if (guardedMonitorIdOf(m) === monitorId) return m as MonitorInfo;
+          }
+          return undefined;
+        } catch { return undefined; }
+      })();
       // Span mode (MonitorsView's span-source landed check, mirrored):
       // a spanned secondary draws the span source, and the backend
       // leaves the secondary's own source pinned at its previous entry
@@ -1502,15 +1709,20 @@ export const PhotosApiView: React.FC = () => {
       const landedItem = landed
         ? currentWallpaperForMonitor(landed, landedState.wallpapers, landedState.photoStatus).wallpaper
         : undefined;
-      const landedType = landedItem ? canonicalMonitorWallpaperType(landedItem.type) : '';
-      const pinnedNative = !!landedItem && (landedType === 'video' || landedType === 'web' || isApplicationWallpaperType(landedItem.type));
+      // Guarded type read (once): a throwing `type` getter reads as absent
+      // instead of throwing the landed verification.
+      const landedTypeRaw: unknown = ((): unknown => {
+        try { return landedItem ? (landedItem as { type?: unknown }).type : undefined; } catch { return undefined; }
+      })();
+      const landedType = landedItem ? canonicalMonitorWallpaperType(landedTypeRaw) : '';
+      const pinnedNative = !!landedItem && (landedType === 'video' || landedType === 'web' || isApplicationWallpaperType(landedTypeRaw));
       // Span-eligibility gate (MonitorsView's landed check): only a span-
       // eligible span source's source is what a spanned secondary draws.
       // When the span source is not span-eligible (e.g. pinned to a
       // video/web/application runtime), the apply landed on this display's
       // own entry, so verify this display's own source instead of the
       // span source's unrelated kind.
-      const landedKind = spanSourceLanded && spanSourceLanded.monitorId !== monitorId && !pinnedNative
+      const landedKind = spanSourceLanded && guardedMonitorIdOf(spanSourceLanded) !== monitorId && !pinnedNative
         && isSpanEligibleMonitor(spanSourceLanded, landedState.monitors, landedState.wallpapers, landedState.photoStatus)
         ? guardedSourceKindOf(spanSourceLanded)
         : guardedSourceKindOf(landed);
@@ -1651,18 +1863,56 @@ export const PhotosApiView: React.FC = () => {
     }
   };
 
+  // Saved-albums completeness SNAPSHOT (see completeSavedAlbum): a
+  // non-array list reads as empty and incomplete/hostile rows are skipped
+  // wholesale — every saved-albums derivation below (saved-slug set,
+  // no-albums-enabled hint, the grid) reads ONLY these plain copies, never
+  // the live store rows.
+  const completeSavedAlbums = sanitizedSavedAlbumsList(savedAlbums);
   // Saved check on CANONICAL slugs (both sides): the backend canonicalizes
   // slugs (case/whitespace/URL spellings), so a saved row stored as e.g.
   // "Nature" or a legacy URL form must match a catalog slug "nature" (and
   // vice versa) — an exact-string set would show "Add album" for an album
   // that is already saved (and enabled-limiting to a duplicate add).
-  const savedSlugs = new Set(savedAlbums.flatMap((a) => {
+  const savedSlugs = new Set(completeSavedAlbums.flatMap((a) => {
     try {
-      const slug: unknown = (a as { albumSlug?: unknown } | null | undefined)?.albumSlug;
-      const canonical = typeof slug === 'string' ? parseCanonicalAlbumSlug(slug) : null;
+      const canonical = parseCanonicalAlbumSlug(a.albumSlug);
       return canonical ? [canonical] : [];
     } catch { return []; }
   }));
+  // Catalog tiles SNAPSHOT: a non-array catalog reads as empty; each entry
+  // must be a plain record with guarded albumId/slug/cover/count (title/
+  // category string-guarded) — incomplete/hostile rows are skipped per
+  // entry, and the tiles render only these captured plain copies (never a
+  // live re-read of key/cover/count/slug at render or click time).
+  const catalogAlbums: Array<{ albumId: string; slug: string; coverThumbnailUrl: string; imageCount: number; title: string; category: string }> = ((): Array<{ albumId: string; slug: string; coverThumbnailUrl: string; imageCount: number; title: string; category: string }> => {
+    try {
+      if (!Array.isArray(publicCatalog)) return [];
+      const out: Array<{ albumId: string; slug: string; coverThumbnailUrl: string; imageCount: number; title: string; category: string }> = [];
+      for (const entry of publicCatalog) {
+        try {
+          if (!isPlainEntryObject(entry)) continue;
+          const albumId: unknown = entry.albumId;
+          const slug: unknown = entry.slug;
+          const coverThumbnailUrl: unknown = entry.coverThumbnailUrl;
+          const imageCount: unknown = entry.imageCount;
+          if (typeof albumId !== 'string' || !albumId) continue;
+          if (typeof slug !== 'string' || !slug) continue;
+          if (typeof coverThumbnailUrl !== 'string') continue;
+          if (typeof imageCount !== 'number' || !Number.isFinite(imageCount)) continue;
+          out.push({
+            albumId,
+            slug,
+            coverThumbnailUrl,
+            imageCount,
+            title: safeStringField(entry, 'title'),
+            category: safeStringField(entry, 'category'),
+          });
+        } catch { continue; }
+      }
+      return out;
+    } catch { return []; }
+  })();
   const isSavedCatalogSlug = (slug: unknown): boolean => {
     // String guard: `parseCanonicalAlbumSlug` dereferences string
     // methods, so a non-string catalog slug reads as not-saved instead
@@ -1674,9 +1924,12 @@ export const PhotosApiView: React.FC = () => {
     } catch { return false; }
   };
   const albumsConfirmed = albumsLoadState === 'ready';
-  const noAlbumsEnabled = albumsConfirmed && savedAlbums.length > 0 && !savedAlbums.some((a) => a.isEnabled);
+  const noAlbumsEnabled = albumsConfirmed && completeSavedAlbums.length > 0 && !completeSavedAlbums.some((a) => a.isEnabled);
   const effectiveMaxCache = Math.min(MAX_CACHE, Math.max(MIN_CACHE, maxCache));
-  const displayedCache = Math.min(MAX_CACHE, Math.max(MIN_CACHE, cacheDraft ?? effectiveMaxCache));
+  const displayedCache = ((): number => {
+    const raw = cacheDraft ?? effectiveMaxCache;
+    return typeof raw === 'number' && Number.isFinite(raw) ? Math.min(MAX_CACHE, Math.max(MIN_CACHE, raw)) : effectiveMaxCache;
+  })();
   const storagePercent = effectiveMaxCache > 0 ? Math.min(100, Math.max(0, (cached / effectiveMaxCache) * 100)) : 0;
 
   return (
@@ -1946,19 +2199,17 @@ export const PhotosApiView: React.FC = () => {
               </div>
             )}
             <div style={cardGrid}>
-              {publicCatalog.map((album) => {
-                // String-guarded title/category snapshot (read once): a
-                // non-string/throwing title or category reads as '' —
-                // never a throwing React child or attribute — and the
-                // aria-label / addAlbum call reuse the same snapshot.
-                if (!album || typeof album !== 'object') return null;
-                const catalogTitle = safeStringField(album, 'title');
-                const catalogCategory = safeStringField(album, 'category');
+              {catalogAlbums.map((album) => {
+                // Entry-creation snapshot (catalogAlbums above): title/
+                // category/id/slug/cover/count were each read ONCE guarded
+                // there; this tile and its addAlbum call reuse only those
+                // plain captured copies — never a live re-read.
+                const catalogTitle = album.title;
                 return (
                 <div key={album.albumId} className="card" style={{ padding: 12 }}>
                   <Thumb src={album.coverThumbnailUrl} alt={catalogTitle} height={110} lazy />
                   <div style={{ display: 'flex', gap: 6, marginTop: 8 }}>
-                    <Badge>{catalogCategory}</Badge>
+                    <Badge>{album.category}</Badge>
                     <Badge tone="muted">{plural(album.imageCount, 'photo')}</Badge>
                   </div>
                   <div style={{ fontWeight: 600, marginTop: 6 }}>{catalogTitle}</div>
@@ -1992,7 +2243,7 @@ export const PhotosApiView: React.FC = () => {
                 </div>
                 );
               })}
-              {publicCatalog.length === 0 && !catalogError && (catalogReady
+              {catalogAlbums.length === 0 && !catalogError && (catalogReady
                 ? <div style={{ fontSize: 13, color: 'var(--text-muted)' }}>No albums in the catalog yet.</div>
                 : <div style={{ fontSize: 13, color: 'var(--text-muted)' }}>Loading catalog…</div>)}
             </div>
@@ -2027,8 +2278,8 @@ export const PhotosApiView: React.FC = () => {
       {albumsLoadState === 'failed' && mode !== 'albums' && (
         <p className="saved-album-hint" role="alert">Your saved albums could not be loaded. <button type="button" className="button" data-settle-key="saved-albums-retry" disabled={photoActionPending || albumSubmitting} onClick={() => { unmountFocusKeyRef.current = 'saved-albums-retry'; setAlbumsLoadState('unknown'); setAlbumsRetry((n) => n + 1); }}>Retry</button></p>
       )}
-      {savedAlbums.length ? <div style={cardGrid}>
-        {savedAlbums.map((album) => {
+      {completeSavedAlbums.length ? <div style={cardGrid}>
+        {completeSavedAlbums.map((album) => {
           // String-guarded displayName snapshot (read once): a
           // non-string/throwing displayName reads as '' for the title,
           // alt, aria-labels and the remove call — never a throwing
@@ -2064,7 +2315,17 @@ export const PhotosApiView: React.FC = () => {
                   // the checkbox back until then. Flip the store row now
                   // and roll it back below if the toggle fails.
                   useAppStore.setState((state) => ({
-                    savedAlbums: state.savedAlbums.map((a) => (a.albumSlug === slug ? { ...a, isEnabled: next } : a)),
+                    // Guarded flip map: a non-array list or a hostile row
+                    // (throwing slug/spread) reads as unchanged instead of
+                    // throwing the toggle handler.
+                    savedAlbums: ((): SavedAlbum[] => {
+                      try {
+                        if (!Array.isArray(state.savedAlbums)) return state.savedAlbums;
+                        return state.savedAlbums.map((a) => {
+                          try { return a.albumSlug === slug ? { ...a, isEnabled: next } : a; } catch { return a; }
+                        });
+                      } catch { return state.savedAlbums; }
+                    })(),
                   }));
                   // Seq bump INSIDE the action (after runPhotoAction's
                   // backup-import gate, like catalog-add): a backup-
@@ -2082,7 +2343,14 @@ export const PhotosApiView: React.FC = () => {
                       // Roll back only if the row still shows the
                       // optimistic value (a newer landing wins).
                       useAppStore.setState((state) => ({
-                        savedAlbums: state.savedAlbums.map((a) => (a.albumSlug === slug && a.isEnabled === next ? { ...a, isEnabled: previous } : a)),
+                        savedAlbums: ((): SavedAlbum[] => {
+                          try {
+                            if (!Array.isArray(state.savedAlbums)) return state.savedAlbums;
+                            return state.savedAlbums.map((a) => {
+                              try { return a.albumSlug === slug && a.isEnabled === next ? { ...a, isEnabled: previous } : a; } catch { return a; }
+                            });
+                          } catch { return state.savedAlbums; }
+                        })(),
                       }));
                     }
                   });
@@ -2323,7 +2591,7 @@ export const PhotosApiView: React.FC = () => {
         <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginBottom: 12 }}>
           {photoStatus === null
             ? 'Loading…'
-            : <>{plural(photoStatus.historyCount, 'photo')} shown, {plural(photoStatus.blacklistCount, 'photo')} hidden</>}
+            : <>{plural(photoStatus.historyCount ?? 0, 'photo')} shown, {plural(photoStatus.blacklistCount ?? 0, 'photo')} hidden</>}
         </div>
 
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>

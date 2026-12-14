@@ -7948,7 +7948,7 @@ it('round-36 #21c: per-SVG pauseAnimations THROW — throwing sibling skipped, g
     p.win.__truongpaper_set_paused(false);
     expect(goodSvg.setTimeCalls).toEqual([9]);
     expect(goodSvg.unpauseCalls).toBe(1);
-    expect(badSvg.unpauseCalls).toBe(0); // never recorded → never resumed
+    expect(badSvg.unpauseCalls).toBe(1); // round-53: recorded BEFORE native pause → resumed at thaw despite the throw
   }
 });
 
@@ -12013,5 +12013,461 @@ it('round-52 #93: readable-running play() SKIP control — an animation recorded
     win.__truongpaper_set_paused(false);
     expect(plays()).toBe(0); // skipped: already running (readable)
     expect(animation.playState).toBe('running');
+  }
+});
+
+it('round-53 #93: isActivelyPlaying SPLIT legs — a throwing ended getter does not poison a readable paused=false (was-playing park reached by detached volume/pause sweeps), a throwing paused getter does not poison a readable ended=false; readable ended=true / paused=true controls do NOT park (detached sweeps cannot reach them)', async () => {
+  // Stray (document-query-unreachable) media, removed while playing: only
+  // a was-playing PARK keeps the detached volume/pause sweeps reaching it.
+  const straySetup = async () => {
+    const p = page();
+    const observer = p.mutationObservers[0];
+    const stray = new p.Media();
+    stray.tagName = 'AUDIO';
+    p.win.__truongpaper_set_volume(0.5);
+    await stray.play();
+    expect(stray.paused).toBe(false);
+    expect(stray.outputLevel()).toBeCloseTo(0.5);
+    const remove = () => {
+      stray.isConnected = false;
+      observer.cb([{ target: p.root, removedNodes: [stray], addedNodes: [] }] as never);
+    };
+    return { p, win: p.win, stray, remove };
+  };
+  // Phase A — ended THROWS, paused readable false: unknown ended reads
+  // not-ended, so the removal parks was-playing.
+  {
+    const s = await straySetup();
+    let endedLevel = false;
+    Object.defineProperty(s.stray, 'ended', {
+      configurable: true, enumerable: true,
+      get() { throw new Error('ended getter exploded53'); },
+      set(v: boolean) { endedLevel = v; },
+    });
+    s.remove();
+    Object.defineProperty(s.stray, 'ended', { configurable: true, writable: true, enumerable: true, value: endedLevel });
+    s.win.__truongpaper_set_volume(0.375);
+    expect(s.stray.outputLevel()).toBeCloseTo(0.375); // parked: detached volume sweep reaches it
+    s.win.__truongpaper_set_paused(true);
+    expect(s.stray.paused).toBe(true); // parked: detached pause sweep reaches it
+  }
+  // Phase B — paused THROWS, ended readable false: unknown paused reads
+  // not-paused, so the removal still parks was-playing.
+  {
+    const s = await straySetup();
+    let pausedLevel = false;
+    Object.defineProperty(s.stray, 'paused', {
+      configurable: true, enumerable: true,
+      get() { throw new Error('paused getter exploded53'); },
+      set(v: boolean) { pausedLevel = v; },
+    });
+    s.remove();
+    Object.defineProperty(s.stray, 'paused', { configurable: true, writable: true, enumerable: true, value: pausedLevel });
+    s.win.__truongpaper_set_volume(0.375);
+    expect(s.stray.outputLevel()).toBeCloseTo(0.375); // parked despite the throwing paused read
+    s.win.__truongpaper_set_paused(true);
+    expect(s.stray.paused).toBe(true);
+  }
+  // Phase C — readable ended=true, paused=false: NOT actively playing, so
+  // no park; detached sweeps cannot reach it after healing.
+  {
+    const s = await straySetup();
+    s.stray.ended = true;
+    s.remove();
+    s.stray.ended = false; // heal
+    s.win.__truongpaper_set_volume(0.375);
+    expect(s.stray.outputLevel()).toBeCloseTo(0.5); // NOT parked: volume sweep misses it
+    s.win.__truongpaper_set_paused(true);
+    expect(s.stray.paused).toBe(false); // NOT parked: pause sweep misses it
+  }
+  // Phase D — readable paused=true, ended=false: NOT actively playing, no park.
+  {
+    const s = await straySetup();
+    s.stray.paused = true; // raw page-paused state (no wrapper intent)
+    s.remove();
+    s.stray.paused = false; // heal to playing
+    s.win.__truongpaper_set_volume(0.375);
+    expect(s.stray.outputLevel()).toBeCloseTo(0.5); // NOT parked
+    s.win.__truongpaper_set_paused(true);
+    expect(s.stray.paused).toBe(false); // NOT parked
+  }
+});
+
+it('round-53 #93: clearDeferredPlay SPLIT legs — paused throws but ended readable true drops activeMedia membership (volume probe), ended throws but paused readable true drops it, and BOTH throwing keeps membership (each unknown reads false)', async () => {
+  // Setup: tracked outsider with a PROVEN activeMedia baseline (volume
+  // sweep reaches it while unpaused), then a RAW paused=true assignment —
+  // no native pause() call, so NO pause event fires and the pause-event
+  // listener cannot be the dropper: only clearDeferredPlay's own
+  // paused/ended reads (via the src-reset trigger) can drop it. (A host
+  // pause would fire that event and drop it before the leg even starts;
+  // the fake's native pause() also reads `paused` itself.)
+  const outsiderSetup = async () => {
+    const p = page();
+    const { win, playing } = p;
+    const outsider = new p.Media();
+    outsider.tagName = 'AUDIO';
+    outsider.isConnected = false; // only activeMedia can reach it
+    win.__truongpaper_set_volume(0.5);
+    await outsider.play();
+    expect(outsider.paused).toBe(false);
+    expect(outsider.outputLevel()).toBeCloseTo(0.5); // baseline: in activeMedia
+    outsider.paused = true; // raw: no pause event, membership intact
+    return { p, win, playing, outsider };
+  };
+  // Phase A — paused THROWS, ended readable true: the ended read alone drops it.
+  {
+    const { win, playing, outsider } = await outsiderSetup();
+    outsider.ended = true;
+    let pausedLevel = true;
+    Object.defineProperty(outsider, 'paused', {
+      configurable: true, enumerable: true,
+      get() { throw new Error('paused getter exploded53'); },
+      set(v: boolean) { pausedLevel = v; },
+    });
+    expect(() => { outsider.src = 'reset53.mp4'; }).not.toThrow();
+    expect(outsider.src).toBe('reset53.mp4');
+    Object.defineProperty(outsider, 'paused', { configurable: true, writable: true, enumerable: true, value: pausedLevel });
+    outsider.ended = false; // heal
+    win.__truongpaper_set_volume(0.25);
+    expect(outsider.outputLevel()).toBeCloseTo(0.5); // dropped from activeMedia by the ended read
+    expect(playing.outputLevel()).toBeCloseTo(0.25); // document control still swept
+  }
+  // Phase B — ended THROWS, paused readable true: the paused read alone drops it.
+  {
+    const { win, playing, outsider } = await outsiderSetup();
+    let endedLevel = false;
+    Object.defineProperty(outsider, 'ended', {
+      configurable: true, enumerable: true,
+      get() { throw new Error('ended getter exploded53'); },
+      set(v: boolean) { endedLevel = v; },
+    });
+    expect(() => { outsider.src = 'reset53.mp4'; }).not.toThrow();
+    expect(outsider.src).toBe('reset53.mp4');
+    Object.defineProperty(outsider, 'ended', { configurable: true, writable: true, enumerable: true, value: endedLevel });
+    win.__truongpaper_set_volume(0.25);
+    expect(outsider.outputLevel()).toBeCloseTo(0.5); // dropped from activeMedia by the paused read
+    expect(playing.outputLevel()).toBeCloseTo(0.25);
+  }
+  // Phase C — BOTH getters throw: each unknown reads false, so NEITHER read
+  // drops activeMedia membership.
+  {
+    const { win, playing, outsider } = await outsiderSetup();
+    let pausedLevel = true;
+    let endedLevel = false;
+    Object.defineProperty(outsider, 'paused', {
+      configurable: true, enumerable: true,
+      get() { throw new Error('paused getter exploded53'); },
+      set(v: boolean) { pausedLevel = v; },
+    });
+    Object.defineProperty(outsider, 'ended', {
+      configurable: true, enumerable: true,
+      get() { throw new Error('ended getter exploded53'); },
+      set(v: boolean) { endedLevel = v; },
+    });
+    expect(() => { outsider.src = 'reset53e.mp4'; }).not.toThrow();
+    expect(outsider.src).toBe('reset53e.mp4');
+    Object.defineProperty(outsider, 'paused', { configurable: true, writable: true, enumerable: true, value: pausedLevel });
+    Object.defineProperty(outsider, 'ended', { configurable: true, writable: true, enumerable: true, value: endedLevel });
+    win.__truongpaper_set_volume(0.25);
+    expect(outsider.outputLevel()).toBeCloseTo(0.25); // STILL in activeMedia: no read dropped it
+    expect(playing.outputLevel()).toBeCloseTo(0.25);
+  }
+});
+
+it('round-53 #93: AudioNode connect/disconnect HOSTILE legs — throwing context/mediaElement/resume/destination/state/createGain/gain reads never escape: the native connect/disconnect is always attempted with the caller\'s arguments (master fallthroughs pinned)', async () => {
+  const makeContext = () => ({
+    destination: {} as unknown,
+    state: 'running',
+    createGain: vi.fn(() => ({ gain: { value: 1 } })),
+    addEventListener: vi.fn(),
+    suspend: vi.fn(async () => {}),
+    resume: vi.fn(async () => {}),
+  });
+  // Phase 1 — node.context getter throws: passthrough native, no master.
+  {
+    const p = page();
+    const { AudioNode } = p;
+    const ctx = makeContext();
+    const node = new AudioNode(ctx as never);
+    Object.defineProperty(node, 'context', { configurable: true, get() { throw new Error('context exploded53'); } });
+    const dest = { marker: 'dest53' };
+    AudioNode.nativeConnect.mockClear();
+    expect(() => node.connect(dest)).not.toThrow();
+    expect(node.connect(dest)).toBe(dest);
+    expect(AudioNode.nativeConnect.mock.calls).toEqual([[dest], [dest]]);
+    expect(ctx.createGain).not.toHaveBeenCalled();
+  }
+  // Phase 2 — context.destination getter throws: passthrough native.
+  {
+    const p = page();
+    const { AudioNode } = p;
+    const ctx = makeContext();
+    const realDest = ctx.destination;
+    Object.defineProperty(ctx, 'destination', { configurable: true, get() { throw new Error('destination exploded53'); } });
+    const node = new AudioNode(ctx as never);
+    AudioNode.nativeConnect.mockClear();
+    expect(() => node.connect(realDest)).not.toThrow();
+    expect(node.connect(realDest)).toBe(realDest);
+    expect(AudioNode.nativeConnect.mock.calls).toEqual([[realDest], [realDest]]);
+    expect(ctx.createGain).not.toHaveBeenCalled();
+  }
+  // Phase 3 — context.resume getter throws: capability unknown -> bypass master.
+  {
+    const p = page();
+    const { AudioNode } = p;
+    const ctx = makeContext();
+    Object.defineProperty(ctx, 'resume', { configurable: true, get() { throw new Error('resume exploded53'); } });
+    const node = new AudioNode(ctx as never);
+    AudioNode.nativeConnect.mockClear();
+    expect(() => node.connect(ctx.destination)).not.toThrow();
+    expect(AudioNode.nativeConnect.mock.calls).toEqual([[ctx.destination]]);
+    expect(ctx.createGain).not.toHaveBeenCalled();
+  }
+  // Phase 4 — createGain throws: master build fails -> native direct connect attempted.
+  {
+    const p = page();
+    const { AudioNode } = p;
+    const ctx = makeContext();
+    ctx.createGain.mockImplementation(() => { throw new Error('createGain exploded53'); });
+    const node = new AudioNode(ctx as never);
+    AudioNode.nativeConnect.mockClear();
+    expect(() => node.connect(ctx.destination)).not.toThrow();
+    expect(node.connect(ctx.destination)).toBe(ctx.destination);
+    expect(AudioNode.nativeConnect.mock.calls).toEqual([[ctx.destination], [ctx.destination]]);
+  }
+  // Phase 5 — master.gain access throws: same fallthrough to the direct native connect.
+  {
+    const p = page();
+    const { AudioNode } = p;
+    const ctx = makeContext();
+    ctx.createGain.mockImplementation(() => ({ get gain() { throw new Error('gain exploded53'); } }) as never);
+    const node = new AudioNode(ctx as never);
+    AudioNode.nativeConnect.mockClear();
+    expect(() => node.connect(ctx.destination)).not.toThrow();
+    expect(AudioNode.nativeConnect.mock.calls).toEqual([[ctx.destination]]);
+  }
+  // Phase 6 — mediaElement getter throws: routing mark skipped, master routing still runs.
+  {
+    const p = page();
+    const { AudioNode } = p;
+    const master = { gain: { value: 1 } };
+    const ctx = makeContext();
+    ctx.createGain.mockImplementation(() => master);
+    const node = new AudioNode(ctx as never);
+    Object.defineProperty(node, 'mediaElement', { configurable: true, get() { throw new Error('mediaElement exploded53'); } });
+    AudioNode.nativeConnect.mockClear();
+    expect(() => node.connect(ctx.destination)).not.toThrow();
+    expect(node.connect(ctx.destination)).toBe(ctx.destination);
+    // First connect builds the master ([dest] master->dest, [master] node->master);
+    // the second reuses it ([master] only).
+    expect(AudioNode.nativeConnect.mock.calls).toEqual([[ctx.destination], [master], [master]]);
+  }
+  // Phase 7 — context.state getter throws WHILE PAUSED at a destination connect:
+  // unknown state reads running, so the host suspend is still attempted.
+  {
+    const p = page();
+    const { win, AudioNode } = p;
+    const master = { gain: { value: 1 } };
+    const ctx = makeContext();
+    ctx.createGain.mockImplementation(() => master);
+    Object.defineProperty(ctx, 'state', { configurable: true, get() { throw new Error('state exploded53'); } });
+    win.__truongpaper_set_paused(true);
+    const node = new AudioNode(ctx as never);
+    AudioNode.nativeConnect.mockClear();
+    expect(() => node.connect(ctx.destination)).not.toThrow();
+    expect(ctx.suspend).toHaveBeenCalled();
+    expect(AudioNode.nativeConnect.mock.calls).toEqual([[ctx.destination], [master]]);
+  }
+  // Phase 8 — disconnect with a throwing node.context: native disconnect with the
+  // caller's original arguments, receiver preserved.
+  {
+    const p = page();
+    const { AudioNode } = p;
+    const ctx = makeContext();
+    const node = new AudioNode(ctx as never);
+    node.connect(ctx.destination); // build the master first
+    Object.defineProperty(node, 'context', { configurable: true, get() { throw new Error('context exploded53'); } });
+    const port = { marker: 'port53' };
+    AudioNode.nativeDisconnect.mockClear();
+    AudioNode.disconnectReceivers.length = 0;
+    expect(() => node.disconnect(ctx.destination, port)).not.toThrow();
+    expect(AudioNode.nativeDisconnect.mock.calls).toEqual([[ctx.destination, port]]);
+    expect(AudioNode.disconnectReceivers.at(-1)).toBe(node);
+  }
+  // Phase 9 — disconnect with a throwing context.destination: passthrough native.
+  {
+    const p = page();
+    const { AudioNode } = p;
+    const ctx = makeContext();
+    const node = new AudioNode(ctx as never);
+    node.connect(ctx.destination); // build the master first
+    const realDest = ctx.destination;
+    Object.defineProperty(ctx, 'destination', { configurable: true, get() { throw new Error('destination exploded53'); } });
+    const port = { marker: 'port53b' };
+    AudioNode.nativeDisconnect.mockClear();
+    expect(() => node.disconnect(realDest, port)).not.toThrow();
+    expect(AudioNode.nativeDisconnect.mock.calls).toEqual([[realDest, port]]);
+  }
+});
+
+it('round-53 #93: mediaFromEvent HOSTILE composedPath legs — a throwing/non-array/poison-entry path falls back per-entry to the next path media or to event.target, and unresolvable events track nothing without throwing', () => {
+  // The raw Media fixture is never in the document query, so a host pause
+  // reaching it proves the play listener tracked it via mediaFromEvent.
+  const attempt = (makeEvent: (media: InstanceType<ReturnType<typeof page>['Media']>, host: unknown) => unknown) => {
+    const p = page();
+    const media = new p.Media();
+    media.paused = false;
+    const handler = (p.documentListeners.get('play') ?? []).at(-1)?.handler as (e: unknown) => void;
+    expect(handler).toBeTruthy();
+    expect(() => handler(makeEvent(media, p.root))).not.toThrow();
+    p.win.__truongpaper_set_paused(true);
+    return media.paused;
+  };
+  // A: composedPath() THROWS, target is the media -> fallback target tracks.
+  expect(attempt((media) => ({ target: media, composedPath() { throw new Error('composedPath exploded53'); } }))).toBe(true);
+  // B: composedPath returns a NON-ARRAY -> fallback target tracks.
+  expect(attempt((media) => ({ target: media, composedPath: () => 'not-a-path' }))).toBe(true);
+  // C: path[0] instanceof check THROWS (poison prototype), path[1] is media,
+  // target is the host -> the per-entry guard skips only the poison entry.
+  {
+    const poison = new Proxy({}, { getPrototypeOf() { throw new Error('proto exploded53'); } });
+    expect(attempt((media, host) => ({ target: host, composedPath: () => [poison, media] }))).toBe(true);
+  }
+  // D: path has NO media, target is the media -> fallback target tracks.
+  expect(attempt((media, host) => ({ target: media, composedPath: () => [host] }))).toBe(true);
+  // E: composedPath PROPERTY getter throws, target is the media -> fallback tracks.
+  {
+    const ev: Record<string, unknown> = {};
+    expect(attempt((media) => {
+      Object.defineProperty(ev, 'target', { configurable: true, value: media });
+      Object.defineProperty(ev, 'composedPath', { configurable: true, get() { throw new Error('composedPath getter exploded53'); } });
+      return ev;
+    })).toBe(true);
+  }
+  // F: no composedPath, target is a NON-media host -> nothing tracked, no throw.
+  expect(attempt((_media, host) => ({ target: host }))).toBe(false);
+  // G: empty event / null event -> nothing tracked, no throw.
+  expect(attempt(() => ({}))).toBe(false);
+  {
+    const p = page();
+    const handler = (p.documentListeners.get('play') ?? []).at(-1)?.handler as (e: unknown) => void;
+    expect(() => handler(null)).not.toThrow();
+    expect(() => handler(undefined)).not.toThrow();
+  }
+});
+
+it('round-53 #93: SMIL NaN/Infinity/non-number time legs — a bogus getCurrentTime at pause records the 0 fallback (thaw seeks 0, never NaN) and the rate stepper SKIPS the bogus timeline frame-by-frame while stepping good siblings, resuming it once readable', () => {
+  // Phase A — NaN at pause: recorded fallback 0, thaw seeks exactly [0].
+  {
+    const p = page();
+    const bad = p.makeSvg(7);
+    p.documentSvgs.push(bad);
+    (bad as unknown as Record<string, unknown>).getCurrentTime = () => Number.NaN;
+    expect(() => p.win.__truongpaper_set_paused(true)).not.toThrow();
+    expect(bad.pauseCalls).toBe(1); // pause still attempted/recorded
+    expect(() => p.win.__truongpaper_set_paused(false)).not.toThrow();
+    expect(bad.setTimeCalls).toEqual([0]); // finite fallback, never NaN
+    expect(bad.setTimeCalls.every((t) => Number.isFinite(t))).toBe(true);
+    expect(bad.unpauseCalls).toBe(1);
+  }
+  // Phase B — Infinity and a non-number string take the same 0 fallback.
+  for (const bogus of [Number.POSITIVE_INFINITY, '3.5'] as unknown[]) {
+    const p = page();
+    const bad = p.makeSvg(5);
+    p.documentSvgs.push(bad);
+    (bad as unknown as Record<string, unknown>).getCurrentTime = () => bogus;
+    p.win.__truongpaper_set_paused(true);
+    expect(bad.pauseCalls).toBe(1);
+    p.win.__truongpaper_set_paused(false);
+    expect(bad.setTimeCalls).toEqual([0]);
+    expect(bad.unpauseCalls).toBe(1);
+  }
+  // Phase C — rate stepper: NaN timeline skipped (no bogus seek), good sibling
+  // steps; after healing the read the timeline steps again from its live time.
+  {
+    const p = page();
+    const bad = p.makeSvg(3.25);
+    const good = p.makeSvg(2);
+    p.documentSvgs.push(bad, good);
+    (bad as unknown as Record<string, unknown>).getCurrentTime = () => Number.NaN;
+    p.win.__truongpaper_apply_web_adjustments({ playbackSpeed: 2 });
+    p.frame(1000); // seed
+    p.frame(1500); // dt 500ms at rate 2
+    expect(bad.setTimeCalls).toEqual([]); // skipped: NaN never reaches setCurrentTime
+    expect(good.setTimeCalls).toEqual([2.5]);
+    p.frame(2000);
+    expect(bad.setTimeCalls).toEqual([]);
+    expect(good.setTimeCalls).toEqual([2.5, 3]);
+    delete (bad as unknown as Record<string, unknown>).getCurrentTime; // heal: prototype timeLevel 3.25
+    p.frame(2500);
+    expect(bad.setTimeCalls).toEqual([3.75]); // stepped again once readable
+    expect(bad.setTimeCalls.every((t) => Number.isFinite(t))).toBe(true);
+  }
+});
+
+it('round-53 #93: NS removeAttributeNode legs — a probe-HIT whose native removal THROWS preserves the deferred play (null-ns and foreign-ns), while a probe-hit whose native removal SUCCEEDS clears it (null-ns and foreign-ns)', async () => {
+  // Phase A — null-ns probe hit (rigged getAttributeNodeNS) + native throws:
+  // the throw propagates and the deferred play is PRESERVED.
+  {
+    const p = page();
+    const { win, idle, playing } = p;
+    win.__truongpaper_set_paused(true);
+    await idle.play();
+    await playing.play();
+    const ghost = new p.FakeAttr('src', 'ghost53.mp4');
+    Object.defineProperty(idle, 'getAttributeNodeNS', { configurable: true, value: () => ghost });
+    expect(() => idle.removeAttributeNodeNS(null, 'src')).toThrow(/not associated/);
+    delete (idle as unknown as Record<string, unknown>).getAttributeNodeNS; // probe heals to the prototype
+    win.__truongpaper_set_paused(false);
+    expect(idle.paused).toBe(false); // PRESERVED: replayed at thaw
+    expect(playing.paused).toBe(false);
+  }
+  // Phase B — null-ns probe hit + native succeeds: returns the node, clears.
+  {
+    const p = page();
+    const { win, idle, playing } = p;
+    const attr = new p.FakeAttr('src', 'ns53.mp4');
+    idle.setAttributeNodeNS(null, attr);
+    win.__truongpaper_set_paused(true);
+    await idle.play();
+    await playing.play();
+    expect(idle.removeAttributeNodeNS(null, 'src')).toBe(attr);
+    expect(idle.getAttributeNodeNS(null, 'src')).toBeNull();
+    win.__truongpaper_set_paused(false);
+    expect(idle.paused).toBe(true); // CLEARED by the successful removal
+    expect(playing.paused).toBe(false);
+  }
+  // Phase C — foreign-ns probe hit + native succeeds: returns the node, clears.
+  {
+    const p = page();
+    const { win, idle, playing } = p;
+    const fattr = new p.FakeAttr('src', 'foreign53.mp4', 'urn:foreign53');
+    idle.setAttributeNodeNS('urn:foreign53', fattr);
+    win.__truongpaper_set_paused(true);
+    await idle.play();
+    await playing.play();
+    expect(idle.removeAttributeNodeNS('urn:foreign53', 'src')).toBe(fattr);
+    expect(idle.getAttributeNodeNS('urn:foreign53', 'src')).toBeNull();
+    win.__truongpaper_set_paused(false);
+    expect(idle.paused).toBe(true); // CLEARED
+    expect(playing.paused).toBe(false);
+  }
+  // Phase D — foreign-ns probe hit (rigged) + native throws: PRESERVED.
+  {
+    const p = page();
+    const { win, idle, playing } = p;
+    win.__truongpaper_set_paused(true);
+    await idle.play();
+    await playing.play();
+    const ghost = new p.FakeAttr('src', 'ghost53f.mp4', 'urn:ghost53');
+    Object.defineProperty(idle, 'getAttributeNodeNS', {
+      configurable: true,
+      value: (ns: string | null, name: string) => (ns === 'urn:ghost53' && name === 'src' ? ghost : null),
+    });
+    expect(() => idle.removeAttributeNodeNS('urn:ghost53', 'src')).toThrow(/not associated/);
+    delete (idle as unknown as Record<string, unknown>).getAttributeNodeNS;
+    win.__truongpaper_set_paused(false);
+    expect(idle.paused).toBe(false); // PRESERVED
+    expect(playing.paused).toBe(false);
   }
 });

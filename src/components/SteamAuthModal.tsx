@@ -665,7 +665,6 @@ export const SteamAuthModal: React.FC = () => {
                   className="button"
                   style={{ width: '100%', textAlign: 'center', fontFamily: 'var(--font-mono)', fontSize: 16 }}
                   ref={twoFaInputRef}
-                  autoFocus
                   required
                   readOnly={verifying}
                   aria-busy={verifying}

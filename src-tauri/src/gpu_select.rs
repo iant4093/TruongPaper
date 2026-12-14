@@ -43,7 +43,9 @@ pub struct GpuAdapterInfo {
 }
 
 const ADAPTER_PREFIX: &str = "adapter:";
-const MAX_ADAPTER_NAME: usize = 200;
+/// Cap on a named-adapter setting's name, counted on the TRIMMED name
+/// (surrounding padding never counts against it).
+pub(crate) const MAX_ADAPTER_NAME: usize = 200;
 
 /// Parsed `AppSettings::render_gpu`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,7 +73,8 @@ impl GpuPreference {
         match raw {
             "auto" | "integrated" | "dedicated" => true,
             other => other.strip_prefix(ADAPTER_PREFIX).is_some_and(|name| {
-                !name.trim().is_empty() && name.chars().count() <= MAX_ADAPTER_NAME
+                let name = name.trim();
+                !name.is_empty() && name.chars().count() <= MAX_ADAPTER_NAME
             }),
         }
     }
@@ -231,6 +234,43 @@ mod tests {
             "adapter:{}",
             "x".repeat(201)
         )));
+    }
+
+    #[test]
+    fn device_types_map_to_kinds() {
+        assert_eq!(
+            GpuKind::from_device_type(wgpu::DeviceType::IntegratedGpu),
+            GpuKind::Integrated
+        );
+        assert_eq!(
+            GpuKind::from_device_type(wgpu::DeviceType::DiscreteGpu),
+            GpuKind::Dedicated
+        );
+        // Everything else (software/CPU, virtual, unknown) is `Other`:
+        // callers filter CPU adapters out before ranking, and a virtual
+        // or unrecognized adapter must never masquerade as integrated or
+        // dedicated.
+        assert_eq!(
+            GpuKind::from_device_type(wgpu::DeviceType::Cpu),
+            GpuKind::Other
+        );
+        assert_eq!(
+            GpuKind::from_device_type(wgpu::DeviceType::VirtualGpu),
+            GpuKind::Other
+        );
+        assert_eq!(
+            GpuKind::from_device_type(wgpu::DeviceType::Other),
+            GpuKind::Other
+        );
+    }
+
+    #[test]
+    fn adapter_name_cap_counts_the_trimmed_name() {
+        // Padding around the name never counts against the 200-char cap.
+        let padded = format!("adapter:  {}  ", "x".repeat(200));
+        assert!(GpuPreference::is_valid_setting(&padded));
+        let over = format!("adapter:  {}  ", "x".repeat(201));
+        assert!(!GpuPreference::is_valid_setting(&over));
     }
 
     #[test]

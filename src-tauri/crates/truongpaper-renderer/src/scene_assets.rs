@@ -773,7 +773,7 @@ fn parse_constants(v: &Value) -> HashMap<String, Value> {
                 Some(Value::Object(_))
             )
     });
-    let entries = if use_unwrapped {
+    let plain_entries = if use_unwrapped {
         match get_unwrapped(v, "constantshadervalues") {
             Some(Value::Object(entries)) => Some(entries),
             _ => raw_entries,
@@ -781,13 +781,69 @@ fn parse_constants(v: &Value) -> HashMap<String, Value> {
     } else {
         raw_entries
     };
-    // Sole-array whole-field (`"constantshadervalues": [{…}]`): the
-    // wrapped map is the constants map when no object candidate read.
-    let entries = entries.or_else(|| match sole_array_whole_field(v, "constantshadervalues") {
-        Some(Value::Object(entries)) => Some(entries),
-        _ => None,
-    });
-    if let Some(entries) = entries {
+    // Sole-array × failure cross (like `parse_combos`): walk the raw
+    // field through sole-element arrays and multi-key `value`-member
+    // failure unwraps TOGETHER to the deepest object landing —
+    // `[{"value": {…map…}, "extra": …}]` and
+    // `{"value": [{…map…}], "extra": …}` reached neither the plain
+    // object read nor the sole-array candidate (which parsed the
+    // wrapper's filler keys instead). The cross candidate is tried
+    // FIRST (empty-gated by the loop below): the wrapper entries parse
+    // non-empty bogus constants (`value`/`extra`) that would shadow
+    // the real inner map. A landing that is not an object (a legit
+    // scalar constant named `value`) yields no cross candidate.
+    let cross_entries: Option<&Vec<(String, Value)>> = (|| {
+        let mut cur = v.get("constantshadervalues")?;
+        let mut stepped = false;
+        loop {
+            cur = unwrap_value(cur);
+            match cur {
+                Value::Array(items) if items.len() == 1 => {
+                    let inner = unwrap_value(&items[0]);
+                    if matches!(inner, Value::Object(_) | Value::Array(_)) {
+                        cur = inner;
+                        stepped = true;
+                        continue;
+                    }
+                    break;
+                }
+                Value::Object(_) => {
+                    let failed = failure_value_member_unwrap(cur);
+                    if std::ptr::eq(failed, cur) {
+                        break;
+                    }
+                    cur = failed;
+                    stepped = true;
+                }
+                _ => break,
+            }
+        }
+        if stepped {
+            if let Value::Object(entries) = cur {
+                return Some(entries);
+            }
+        }
+        None
+    })();
+    // Candidate order: cross landing, then the plain selected map,
+    // then the sole-array whole-field map (`"constantshadervalues":
+    // [{…}]` when no object candidate read).
+    let mut candidates: Vec<&Vec<(String, Value)>> = Vec::new();
+    if let Some(entries) = cross_entries {
+        candidates.push(entries);
+    }
+    if let Some(entries) = plain_entries {
+        if !candidates.iter().any(|c| std::ptr::eq(*c, entries)) {
+            candidates.push(entries);
+        }
+    }
+    if let Some(Value::Object(entries)) = sole_array_whole_field(v, "constantshadervalues") {
+        if !candidates.iter().any(|c| std::ptr::eq(*c, entries)) {
+            candidates.push(entries);
+        }
+    }
+    let parse_list = |entries: &Vec<(String, Value)>| -> HashMap<String, Value> {
+        let mut out = HashMap::new();
         // Dedup/evict over the full entry list, cap after dedup (see
         // `parse_entries`): a raw `take(MAX)` first dropped unique
         // later keys behind early duplicates.
@@ -816,6 +872,13 @@ fn parse_constants(v: &Value) -> HashMap<String, Value> {
                 .map(String::as_str)
                 .collect();
             out.retain(|k, _| keep.contains(k.as_str()));
+        }
+        out
+    };
+    for entries in candidates {
+        out = parse_list(entries);
+        if !out.is_empty() {
+            break;
         }
     }
     out
@@ -1207,7 +1270,37 @@ fn parse_conditions(v: &Value) -> Vec<EffectCondition> {
                     let mut stack: Vec<(&Value, usize)> =
                         items.iter().rev().map(|i| (i, 0)).collect();
                     while let Some((raw_item, depth)) = stack.pop() {
+                        // Failure-unwrap for wrapper items: a multi-key
+                        // `{"value": {…condition…}, "extra": …}` item (or
+                        // one whose `value` is a condition list) unwraps
+                        // to its member so the condition parses — gated
+                        // to unnamed items whose `value` member is an
+                        // object/array, so a genuine named condition
+                        // (`{"name": "x", "value": 1}`) or a scalar combo
+                        // literally named `value` keeps the whole-item
+                        // parse below.
                         let item = unwrap_value(raw_item);
+                        let is_wrapper_item = match item {
+                            Value::Object(entries) => {
+                                get_str(item, "name").is_none()
+                                    && entries
+                                        .iter()
+                                        .rev()
+                                        .find(|(k, _)| k == "value")
+                                        .is_some_and(|(_, val)| {
+                                            matches!(
+                                                unwrap_value(val),
+                                                Value::Object(_) | Value::Array(_)
+                                            )
+                                        })
+                            }
+                            _ => false,
+                        };
+                        let item = if is_wrapper_item {
+                            scalar_unwrapped(item)
+                        } else {
+                            item
+                        };
                         if let Value::Array(inner) = item {
                             if depth < MAX_CONDITION_NESTING {
                                 for sub in inner.iter().rev() {
@@ -1557,12 +1650,15 @@ impl MaterialFile {
         // Sole-element form (`"passes": {…}` — one pass object instead
         // of a one-element array) reads as that single pass, like the
         // `get_array` lists; a missing/scalar `passes` still errors.
-        // Failure-unwrap in scalar position terms: a multi-key
+        // Placeholder-gated failure-unwrap: a multi-key
         // `{"value":[…passes…],"extra":…}` passes wrapper unwraps to
-        // its list, like the `get_array` whole fields.
+        // its list, but a sole-object pass carrying real pass keys
+        // (`shader`, `textures`, …) is data at this position and stays
+        // a single pass even if it also carries a `value` filler key —
+        // the ungated scalar unwrap stole its `value` member instead.
         let pass_source = v
             .get("passes")
-            .map(scalar_unwrapped)
+            .map(|p| failure_unwrap_gated(p, ASSET_ENTRY_DATA_KEYS))
             .ok_or(SceneAssetError::MissingField("material", "passes"))?;
         // Sole-array flattening (field `[[…]]` and per-entry sole
         // arrays), like the `get_array` lists: a wrapped pass list

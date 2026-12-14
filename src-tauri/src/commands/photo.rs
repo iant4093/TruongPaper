@@ -510,8 +510,13 @@ impl PhotoServiceState {
     }
 
     fn emit_status(&self, app: &AppHandle) {
-        if let Ok(status) = self.status() {
-            let _ = app.emit(EVENT_PHOTO_QUEUE_UPDATED, status);
+        match self.status() {
+            Ok(status) => {
+                let _ = app.emit(EVENT_PHOTO_QUEUE_UPDATED, status);
+            }
+            Err(err) => {
+                tracing::warn!("photo status could not be built for emit: {err}");
+            }
         }
     }
 
@@ -1727,24 +1732,60 @@ pub(crate) async fn rotate_photo_next(
     // rotation waited on its locks still counts as having been live
     // (and is then refused by the recheck), instead of reading as
     // never-live from a post-wait capture.
-    let (result, applied_ids) = rotate_photo_targets(app, state, targets, false, live).await;
+    let (result, applied_ids) = rotate_photo_targets(app, state, targets, false, live, None).await;
     // Manual bump under the still-held apply locks (see `note_manual_rotation`):
     // a scheduler cloned draw waiting on these locks rechecks the generation
     // only after acquiring them, so it observes this bump and stands down. The
     // bump covers every monitor sharing a drawn runtime — the *applied*
     // monitors, their routed span sources, and siblings routed to the same
-    // source — restricted to the monitors locked above (bumping a monitor
-    // whose lock is not held would race its draw's generation recheck). It
-    // runs for the applied monitors even when the rotation as a whole
-    // failed (partial failure): those monitors did rotate manually, so
-    // their timers/generations must say so; monitors that applied nothing
-    // are not bumped.
+    // source — restricted to the monitors locked above for the
+    // entry-time set (bumping a monitor whose lock neither we nor the
+    // settle-time joiner acquisition below holds would race its draw's
+    // generation recheck). It runs for the applied monitors even when
+    // the rotation as a whole failed (partial failure): those monitors
+    // did rotate manually, so their timers/generations must say so;
+    // monitors that applied nothing are not bumped.
     if manual && !applied_ids.is_empty() {
-        for id in manual_note_ids(host.as_deref(), &applied_ids, &candidate_ids)
+        // Re-derive the note set at settle time from the CURRENT live
+        // monitors: a hot-plug joiner that connected (sharing the
+        // drawn spanned runtime) while this rotation ran is not in
+        // the entry-time `candidate_ids`/`locked_ids`, but its
+        // scheduler restore/plan must still be superseded by this
+        // manual rotation — without the note it would redraw over
+        // the manual photo. Joiners' apply locks are taken here
+        // (bounded wait, mirroring the routed-lock acquisition in
+        // `rotate_photo_for_locked_monitor`: holding the entry locks
+        // while acquiring another monitor's lock out of sorted order
+        // could deadlock against a sorted multi-lock acquisition, so
+        // a timeout notes without the lock rather than parking —
+        // the generation bump still supersedes its stamped plans).
+        let settle_candidates: Vec<String> = live_monitor_orientations(app)
             .into_iter()
-            .filter(|id| locked_ids.contains(id))
-        {
-            crate::scheduler::note_manual_rotation(Some(&id), false);
+            .map(|(id, _)| id)
+            .collect();
+        let settle_ids = manual_note_ids(host.as_deref(), &applied_ids, &settle_candidates);
+        let mut _joiner_guards: Vec<tokio::sync::OwnedMutexGuard<()>> = Vec::new();
+        for id in &settle_ids {
+            if locked_ids.contains(id) {
+                continue;
+            }
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                crate::commands::monitor::lock_monitor_apply(id),
+            )
+            .await
+            {
+                Ok(guard) => _joiner_guards.push(guard),
+                Err(_) => {
+                    tracing::warn!(
+                        "photo rotation: display {id} joined during the rotation and \
+                         stayed busy; noting its manual rotation without its apply lock"
+                    );
+                }
+            }
+        }
+        for id in &settle_ids {
+            crate::scheduler::note_manual_rotation(Some(id), false);
         }
     }
     result
@@ -1845,8 +1886,21 @@ pub(crate) async fn rotate_photo_for_locked_monitor(
     }
     let live = live_monitor_orientations(app);
     let targets = select_rotation_targets(&live, &HashMap::new(), Some(monitor_id));
-    let (result, _applied_ids) =
-        rotate_photo_targets(app, state, targets, mix_favorites, entry_live).await;
+    // Hand the settled routed entry to the rotation: each group
+    // rechecks its grouping-time routed entry against it, so a
+    // routing change between settling (under `_routed_apply`) and
+    // grouping refuses the draw instead of landing it on the new
+    // routed entry, whose lock this caller never took.
+    let expected_routed = settled_routed.map(|routed| (monitor_id.to_string(), routed));
+    let (result, _applied_ids) = rotate_photo_targets(
+        app,
+        state,
+        targets,
+        mix_favorites,
+        entry_live,
+        expected_routed,
+    )
+    .await;
     result
 }
 
@@ -1917,6 +1971,12 @@ async fn rotate_photo_targets(
     target_monitors: Vec<(String, bool)>,
     mix_favorites: bool,
     entry_live: Vec<(String, bool)>,
+    // `(monitor, settled routed entry)` for the single-monitor locked
+    // path (`rotate_photo_for_locked_monitor`): the caller settled
+    // routing under that entry's apply lock, so a group whose
+    // grouping-time routed entry differs must be refused below
+    // rather than drawn onto an entry nobody locked.
+    expected_routed: Option<(String, String)>,
 ) -> (Result<PhotoItem, String>, Vec<String>) {
     if target_monitors.is_empty() {
         return (
@@ -2023,6 +2083,26 @@ async fn rotate_photo_targets(
     }
 
     for (mid, is_portrait, group_routed) in &grouped_targets {
+        // Settled-vs-group routing recheck (single-monitor locked
+        // path): the caller settled routing under the settled routed
+        // entry's apply lock, but grouping re-derived routing here —
+        // if it moved since settling, this group's draw would land
+        // on the new routed entry, whose lock was never taken.
+        // Refuse this group (collected like the other per-monitor
+        // failures) instead of drawing unlocked.
+        if let Some((expected_monitor, settled_routed)) = &expected_routed {
+            if expected_monitor == mid && settled_routed != group_routed {
+                let err = format!(
+                    "photo routing for {mid} changed from {settled_routed} to \
+                     {group_routed} before rotation; rotation skipped"
+                );
+                tracing::warn!("photo rotation for {mid}: {err}");
+                if first_recording_error.is_none() {
+                    first_recording_error = Some(err);
+                }
+                continue;
+            }
+        }
         // Register this monitor's whole refill/decode/show span as an in-flight photo
         // apply and bump the host epoch, so the updater drain observes the apply even
         // while it awaits a refill/decode that installs nothing yet.
@@ -2613,7 +2693,9 @@ async fn rotate_photo_targets(
         let app = app.clone();
         tauri::async_runtime::spawn(async move {
             if let Some(state) = app.try_state::<PhotoServiceState>() {
-                let _ = trigger_refill(&app, &state, false, false).await;
+                if let Err(err) = trigger_refill(&app, &state, false, false).await {
+                    log_trigger_refill_error(&err);
+                }
             }
         });
     }
@@ -2872,6 +2954,19 @@ struct RefillingGuard(Arc<AtomicBool>);
 impl Drop for RefillingGuard {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Relaxed);
+    }
+}
+
+/// Logs a background refill failure: hard errors (DB/refill) at warn,
+/// the updater-shutdown refusal at debug (expected while hosts are
+/// being torn down, not a failure). Callers that already succeeded
+/// their own command (toggle album, filter change, …) must not
+/// swallow a hard refill error silently behind their `Ok`.
+fn log_trigger_refill_error(err: &str) {
+    if crate::commands::updater::updater_shutdown_requested() {
+        tracing::debug!("photo refill skipped during updater shutdown: {err}");
+    } else {
+        tracing::warn!("photo refill failed: {err}");
     }
 }
 
@@ -3205,7 +3300,7 @@ fn retry_empty_displays_with_budget(
             }
             if let Some(photo) = app.try_state::<PhotoServiceState>() {
                 if let Err(err) = trigger_refill(&app, &photo, false, false).await {
-                    tracing::debug!("photo retry for empty displays: {err}");
+                    log_trigger_refill_error(&err);
                 }
             }
         }
@@ -3619,7 +3714,9 @@ pub async fn photo_add_album(
     // — otherwise a filter exhausted before the re-add keeps suppressing
     // downloads for up to the 6 h quiet period.
     if enabled_set_changed {
-        let _ = photo_trigger_refill(app, state).await;
+        if let Err(err) = photo_trigger_refill(app, state).await {
+            log_trigger_refill_error(&err);
+        }
     }
 
     Ok(SavedAlbum {
@@ -3707,7 +3804,9 @@ pub async fn photo_toggle_album(
         let slug = resolve_stored_album_slug(&conn, &album_slug)?;
         set_album_enabled(&conn, &slug, enabled).map_err(e)?;
     }
-    let _ = photo_trigger_refill(app, state).await;
+    if let Err(err) = photo_trigger_refill(app, state).await {
+        log_trigger_refill_error(&err);
+    }
     Ok(())
 }
 
@@ -3748,7 +3847,9 @@ pub async fn photo_remove_album(
     // — a later re-add must not inherit the stale exhausted-filter verdict
     // (and suppress downloads for up to the 6 h quiet period).
     if was_enabled {
-        let _ = photo_trigger_refill(app, state).await;
+        if let Err(err) = photo_trigger_refill(app, state).await {
+            log_trigger_refill_error(&err);
+        }
     }
     Ok(())
 }
@@ -3765,7 +3866,9 @@ pub async fn photo_set_filter(
         let conn = state.db.lock();
         save_photo_filter(&conn, mode, featured_only).map_err(e)?;
     }
-    let _ = photo_trigger_refill(app, state).await;
+    if let Err(err) = photo_trigger_refill(app, state).await {
+        log_trigger_refill_error(&err);
+    }
     Ok(())
 }
 
@@ -4553,7 +4656,7 @@ pub async fn photo_set_cache_limit(
     // concurrent settings update cannot re-mirror a stale value between
     // the save and the mirror assignment, and mirror readers never see
     // the new DB value paired with the old mirror (or vice versa).
-    let (displayed_ids, pre_eviction_ids) = {
+    let displayed_ids = {
         let mut settings = state.settings.lock();
         let conn = state.db.lock();
         // Read the displayed ids BEFORE committing the new limit: the
@@ -4562,26 +4665,10 @@ pub async fn photo_set_cache_limit(
         // the old limit when the read failed (DB and mirror diverged).
         // Reading first keeps a failure here side-effect free; once the
         // save lands, the mirror assignment below cannot fail.
-        // The pre-eviction present-row snapshot is taken HERE too,
-        // before the commit: the restore pass derives its part-failed
-        // candidates from rows present before this eviction, and a
-        // snapshot taken after the commit could already include rows
-        // a racing eviction under the old limit claimed.
         let displayed_ids = list_displayed_photo_ids(&conn).map_err(e)?;
-        let pre_eviction_ids: std::collections::HashSet<String> = {
-            let mut stmt = conn
-                .prepare("SELECT id FROM photos_cache WHERE file_present = 1")
-                .map_err(e)?;
-            let ids = stmt
-                .query_map([], |r| r.get::<_, String>(0))
-                .map_err(e)?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(e)?;
-            ids.into_iter().collect()
-        };
         save_max_cache_bytes(&conn, max_bytes).map_err(e)?;
         settings.max_photo_cache_bytes = max_bytes;
-        (displayed_ids, pre_eviction_ids)
+        displayed_ids
     };
 
     // Command-side confinement before delegating to the core evictor: the
@@ -4604,21 +4691,38 @@ pub async fn photo_set_cache_limit(
 
     let db = Arc::clone(&state.db);
     let dir = state.app_data_dir.clone();
+    // The evictor reports every claim it makes into this sink as it
+    // lands, so the restore candidates below are CLAIMED-ONLY on
+    // every outcome — including a part-failed eviction, where the
+    // returned evicted list is lost to the `Err`. (The previous
+    // pre-eviction present-row snapshot also matched rows a
+    // concurrent pass claimed in the window, and this restore would
+    // have flipped those back to present under the other pass.)
+    let eviction_claimed: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let claimed_sink = Arc::clone(&eviction_claimed);
     let evict_outcome = tokio::task::spawn_blocking(move || {
-        evict_old_cached_files_preserving_history_unlocked(&db, &dir, 0, max_bytes, &displayed_ids)
+        truongpaper_core::evict_old_cached_files_preserving_history_unlocked_with_claimed(
+            &db,
+            &dir,
+            0,
+            max_bytes,
+            &displayed_ids,
+            &claimed_sink,
+        )
     })
     .await;
+    let claimed_only: std::collections::HashSet<String> =
+        eviction_claimed.lock().iter().cloned().collect();
     // Restore candidates are ONLY rows this eviction claimed: on
-    // success exactly the evictor's claimed set; on a part-failed
-    // eviction (where that list is unavailable) the pre-limit
-    // present-row snapshot above, intersected with the flipped rows
-    // the restore scan finds. Rows a concurrent pass claimed in the
-    // window are never restored here.
+    // success exactly the evictor's evicted set; on a part-failed
+    // eviction (or a panicked task) the claimed-only sink above.
+    // Rows a concurrent pass claimed in the window are never
+    // restored here.
     let (candidate_ids, evict_error): (std::collections::HashSet<String>, Option<String>) =
         match &evict_outcome {
             Ok(Ok(evicted)) => (evicted.iter().cloned().collect(), None),
-            Ok(Err(err)) => (pre_eviction_ids, Some(e(err))),
-            Err(join_err) => (pre_eviction_ids, Some(e(join_err))),
+            Ok(Err(err)) => (claimed_only, Some(e(err))),
+            Err(join_err) => (claimed_only, Some(e(join_err))),
         };
     // Restore pass — runs on every outcome, before propagating any
     // eviction error (see `restore_cache_eviction_survivors`): rows
@@ -4761,7 +4865,9 @@ pub async fn photo_reset_history(
         reset_exhausted_filter_history(&mut conn, &filter, &displayed_ids).map_err(e)?;
     }
 
-    let _ = photo_trigger_refill(app, state).await;
+    if let Err(err) = photo_trigger_refill(app, state).await {
+        log_trigger_refill_error(&err);
+    }
     Ok(())
 }
 

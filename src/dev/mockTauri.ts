@@ -3461,6 +3461,14 @@ export function createMockBackend(
         && ['mp4', 'webm', 'mov', 'mkv'].includes(rustExtension.toLowerCase())) {
         throw new Error('Choose a folder with project.json or a .mp4, .webm, .mov or .mkv video.');
       }
+      // Rust branches on the real filesystem (dir -> folder, file -> video
+      // only); the mock has no FS, so known media files outside the video
+      // list reject as files while dotted folder names import as scenes.
+      if (!isVideo && rustExtension !== null
+        && ['avi', 'm4v', 'wmv', 'flv', 'mpg', 'mpeg', '3gp', '3gpp', 'ogv', 'ts', 'm2ts', 'rm', 'rmvb', 'asf', 'divx', 'f4v', 'vob']
+          .includes(asciiLowerExtension(rustExtension))) {
+        throw new Error('Choose a folder with project.json or a .mp4, .webm, .mov or .mkv video.');
+      }
       // Mirror Rust `slugify` (local_import.rs) EXACTLY: map each char
       // (ASCII-alphanumeric → lowercase, anything else → `-`, NO collapsing
       // of dash runs), truncate to 40 chars, THEN trim ALL leading/trailing

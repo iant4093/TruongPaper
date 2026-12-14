@@ -4202,7 +4202,13 @@ globalThis.__WEColor = {
         // Round-52 #3: whether the block comment currently being
         // scanned has contained a LineTerminator (evaluated for
         // newline-ASI at its close; see __declAsiPop52 below).
+        // Round-53 #1: also whether a LineTerminator preceded the
+        // comment since the last significant token (captured at the
+        // `/*` entry, where __sawLTsinceToken48 is cleared for the
+        // `/` token), so a comment with no terminator inside still
+        // re-evaluates the pop at its close.
         let __blockCommentHadLT52 = false;
+        let __blockCommentHadLTBefore53 = false;
         // Round-49 #4: depth snapshot per '{' (parallel to
         // __braceKind45), so a '#' directly in a class body (no nested
         // bracket/brace/template since the class '{') can be told from
@@ -4867,15 +4873,38 @@ globalThis.__WEColor = {
         // initializer mode for the following tokens' comma to put
         // it in binding mode, swallowing a following
         // `let {pattern}` (2000 bindings) as an expression frame.
+        // Round-53 #1: the lookahead is comment-aware (it reuses
+        // __paramLookaheadAfter44): `/*...*/` block comments (and
+        // line/HTML-like comments) are skipped like whitespace,
+        // including comments with no terminator inside and
+        // unterminated ones (skipped to end of input, where the
+        // `j2 >= n` return below leaves the frame alone, exactly
+        // as the main scan then stays inside the comment). Without
+        // this, `1` <newline> `/*c*/x` read the comment's `/` as a
+        // division continuation and kept the frame. The pop is
+        // also re-evaluated at a block comment's close when a
+        // terminator preceded the comment but none was inside it
+        // (see the blockComment branch), so the same payload pops
+        // there even if the pre-comment evaluation saw only `/`.
+        // Round-53 #2: a regex-literal close sets
+        // `prevSig === '/'` with prevIsValue43 true (a division `/`
+        // sets prevIsValue43 false), so a regex close is an
+        // expression-complete token for the pop.
+        // Round-53 #3: for a genuine `await` operand
+        // (awaitOperand49), `!` not followed by `=`, `~`, prefix
+        // `++`/`--`, and `.` followed by a digit ARE continuation
+        // operand starts (`await !x`, `await ~x`, `await ++x`,
+        // `await .5`), so the frame is kept across the terminator;
+        // the Round-52 exclusions above still apply in every
+        // non-await context.
         const __declAsiPop52 = (from52) => {
             if (!__declStack35.length) return;
             const ctxN = __declStack35[__declStack35.length - 1];
             if (ctxN.brackets.length || !(ctxN.mode === 'afterBinding' || ctxN.mode === 'initializer')) return;
             const lastCh = prevSig ? prevSig[prevSig.length - 1] : '';
-            const complete52 = prevIsValue43 && !!lastCh && (isIdChar(lastCh.charCodeAt(0)) || lastCh === ')' || lastCh === ']' || lastCh === '}' || lastCh === '\'' || lastCh === '"' || lastCh === '`' || prevSig === '++' || prevSig === '--');
+            const complete52 = prevIsValue43 && !!lastCh && (isIdChar(lastCh.charCodeAt(0)) || lastCh === ')' || lastCh === ']' || lastCh === '}' || lastCh === '\'' || lastCh === '"' || lastCh === '`' || prevSig === '++' || prevSig === '--' || prevSig === '/');
             if (!complete52) return;
-            let j2 = from52;
-            while (j2 < n && (src[j2] === ' ' || src[j2] === '\t' || src[j2] === '\r' || src[j2] === '\n' || src[j2] === '\v' || src[j2] === '\f' || isUnicodeSep43(src.charCodeAt(j2)))) j2++;
+            let j2 = __paramLookaheadAfter44(from52);
             if (j2 >= n) return;
             const nc = src[j2];
             let nextWord52 = '';
@@ -4903,7 +4932,7 @@ globalThis.__WEColor = {
             const cont52 = (nc === '.' && !(src[j2 + 1] >= '0' && src[j2 + 1] <= '9')) || nc === ',' || nc === '=' || nc === '?' || nc === ':' || (nc === '+' && src[j2 + 1] !== '+') || (nc === '-' && src[j2 + 1] !== '-') || nc === '*' || nc === '/' || nc === '%' || nc === '<' || nc === '>' || nc === '&' || nc === '|' || nc === '^' || (nc === '!' && src[j2 + 1] === '=') || nc === '(' || nc === '[' || nc === '`'
                 || (nc === '{' && (fnBodyPending48 || classHeadPending48 || prevSig === 'typeof' || awaitOperand49))
                 || (nextIsId52 && (fnHeadPending48 || classHeadPending48 || prevSig === 'typeof' || prevSig === 'extends' || awaitOperand49))
-                || (awaitOperand49 && (nc === '"' || nc === '\'' || (nc >= '0' && nc <= '9')));
+                || (awaitOperand49 && (nc === '"' || nc === '\'' || (nc >= '0' && nc <= '9') || nc === '~' || (nc === '!' && src[j2 + 1] !== '=') || ((nc === '+' || nc === '-') && src[j2 + 1] === nc) || (nc === '.' && src[j2 + 1] >= '0' && src[j2 + 1] <= '9')));
             if (!cont52 && nextWord52 !== 'in' && nextWord52 !== 'instanceof') __declStack35.pop();
         };
         if (paramString44) {
@@ -4971,7 +5000,7 @@ globalThis.__WEColor = {
             // `let {pattern}` uncharged. A CRLF terminator is
             // consumed as one sequence (evaluated once).
             if (mode === 'lineComment') { if (isLineTerm43(ch)) { mode = 'code'; __sawLTsinceToken48 = true; if (__restricted46) __restrictedLT46 = true; __declAsiPop52(i); if (ch === '\r' && src[i + 1] === '\n') i++; } i++; continue; }
-            if (mode === 'blockComment') { if (isLineTerm43(ch)) { __sawLTsinceToken48 = true; if (__restricted46) __restrictedLT46 = true; __blockCommentHadLT52 = true; } if (ch === '*' && src[i + 1] === '/') { mode = 'code'; i += 2; const hadLT52 = __blockCommentHadLT52; __blockCommentHadLT52 = false; if (hadLT52) __declAsiPop52(i); continue; } i++; continue; }
+            if (mode === 'blockComment') { if (isLineTerm43(ch)) { __sawLTsinceToken48 = true; if (__restricted46) __restrictedLT46 = true; __blockCommentHadLT52 = true; } if (ch === '*' && src[i + 1] === '/') { mode = 'code'; i += 2; const hadLT52 = __blockCommentHadLT52; __blockCommentHadLT52 = false; const hadLTBefore53 = __blockCommentHadLTBefore53; __blockCommentHadLTBefore53 = false; if (hadLT52 || hadLTBefore53) __declAsiPop52(i); continue; } i++; continue; }
             if (mode === 'regex') {
                 // Round-51 #1: a regex ends (natively, with an error)
                 // at ANY LineTerminator, not just \n: \r, U+2028 and
@@ -5007,7 +5036,7 @@ globalThis.__WEColor = {
             if (__isHtmlOpen50(i)) { mode = 'lineComment'; i += 4; continue; }
             if (__isHtmlClose50(i)) { mode = 'lineComment'; i += 3; continue; }
             if (ch === '/' && src[i + 1] === '/') { mode = 'lineComment'; i += 2; continue; }
-            if (ch === '/' && src[i + 1] === '*') { mode = 'blockComment'; __blockCommentHadLT52 = false; i += 2; continue; }
+            if (ch === '/' && src[i + 1] === '*') { mode = 'blockComment'; __blockCommentHadLT52 = false; __blockCommentHadLTBefore53 = ltBeforeThis48; i += 2; continue; }
             if (ch === '/') {
                 __pendingDeclName45 = ''; __arrowBody45 = false;
                 if (regexAllowed) { mode = 'regex'; regexClass = false; __paramMark44(); __paramPendingFn44 = false; i++; continue; }
@@ -22121,6 +22150,214 @@ export function update(v) { return v; }",
         )
         .unwrap();
         assert_eq!(step(&e)["ok52"], "7");
+    }
+
+    #[test]
+    fn round53_asi_decl_frame_bypasses() {
+        // Round-53 ASI / declaration-frame scanner bypasses, all at
+        // __declAsiPop52 (see there). #1 the continuation lookahead
+        // skipped only whitespace, so a block comment after the
+        // LineTerminator read as a `/` division continuation (and a
+        // no-terminator block comment never re-evaluated the pop at
+        // its close): the frame survived, a comma put it in binding
+        // mode, and a following `let {2000 names} = {}` was swallowed
+        // uncharged. #2 a regex-literal close (`prevSig === '/'`,
+        // prevIsValue43) was not an expression-complete token, so
+        // `let a=/re/` <newline> `x,let{2000}` never popped either.
+        // #3 an `await` operand starting with `!`/`~`/`++`/`--`/`.digit`
+        // was excluded by the Round-52 non-await continuation rules,
+        // so the frame popped at the newline and the declarators
+        // after the operand comma went uncharged. Every bypass
+        // payload must RangeError; plain-\n controls must match, and
+        // genuine continuations / Round-52 exclusions in non-await
+        // contexts must behave exactly as in Round-52.
+        let e = engine();
+        e.set_frame_budget(Duration::from_secs(30));
+        let out1 = run(
+            &e,
+            "r",
+            "L",
+            r#"export function update(v) {
+                 const parts = [];
+                 const att = (f) => { try { return f(); } catch (err) { return 'X' + err.name; } };
+                 const names = (n) => Array.from({ length: n }, (_, i) => 'a' + i).join(',');
+                 const pat = (n) => '{' + names(n) + '}';
+                 parts.push(att(() => String(eval('let a=1\nx,let' + pat(2000) + '={};1'))));
+                 parts.push(att(() => String(eval('let a=1\n/*c*/x,let' + pat(2000) + '={};1'))));
+                 parts.push(att(() => String(eval('let a=1\n/*c*/ /*d*/x,let' + pat(2000) + '={};1'))));
+                 parts.push(att(() => String(eval('let a=1\n/*c\nc*/x,let' + pat(2000) + '={};1'))));
+                 parts.push(att(() => String(eval('let a=1/*c\nc*/x,let' + pat(2000) + '={};1'))));
+                 parts.push(att(() => String(eval('let a=1/*c*/\nx,let' + pat(2000) + '={};1'))));
+                 parts.push(att(() => String(eval('let a=1\n/*c*/\nx,let' + pat(2000) + '={};1'))));
+                 parts.push(att(() => String(eval('let a=1\r/*c*/x,let' + pat(2000) + '={};1'))));
+                 parts.push(att(() => String(eval('let a=1\u2028/*c*/x,let' + pat(2000) + '={};1'))));
+                 parts.push(att(() => String(eval('let a=1\n/*c*/+2,' + names(2000) + ';a'))));
+                 parts.push(att(() => String(eval('let a=1\n/*c*/.toString(),' + names(2000) + ';a'))));
+                 parts.push(att(() => String(eval('let a=1\n/*c*/!=2,' + names(2000) + ';a'))));
+                 parts.push(att(() => String(eval('let a=async/*c*/function(){},' + names(2000) + ';a'))));
+                 parts.push(att(() => String(eval('let a=1\n/*c*/!x,let' + pat(2000) + '={};1'))));
+                 parts.push(att(() => String(eval('let a=1\n/*c*/~x,let' + pat(2000) + '={};1'))));
+                 parts.push(att(() => String(eval('let a=1\n/*c*/++x,let' + pat(2000) + '={};1'))));
+                 parts.push(att(() => String(eval('let a=1\n/*c*/--x,let' + pat(2000) + '={};1'))));
+                 parts.push(att(() => String(eval('let a=1\n/*c*/.5,let' + pat(2000) + '={};1'))));
+                 parts.push(String(eval('let a=1\n/*c*/+2; a')));
+                 parts.push(String(eval('let a=1\n/*c*/.toString(); a')));
+                 parts.push(String(eval('let a=1/*c*/+2; a')));
+                 parts.push(String(eval('let x=2; let a=1\n/*c*/!x; a')));
+                 parts.push(String(eval('let x=2; let a=1\n/*c*/++x; a+x')));
+                 parts.push(String(eval('let a=1\n/*c*/.5; a')));
+                 parts.push(String(eval('let a=1\n/*c*/,b=2; a+b')));
+                 parts.push(String(eval('let a=1\n/*c*/; a')));
+                 return parts.join('|');
+               }"#,
+        );
+        assert_eq!(
+            out1,
+            "XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|3|1|3|1|4|1|3|1"
+        );
+        let out2 = run(
+            &e,
+            "r",
+            "L2",
+            r#"export function update(v) {
+                 const parts = [];
+                 const att = (f) => { try { return f(); } catch (err) { return 'X' + err.name; } };
+                 const names = (n) => Array.from({ length: n }, (_, i) => 'a' + i).join(',');
+                 const pat = (n) => '{' + names(n) + '}';
+                 parts.push(att(() => String(eval('let a=1\nx,let' + pat(2000) + '={};1'))));
+                 parts.push(att(() => String(eval('let a=/re/\nx,let' + pat(2000) + '={};1'))));
+                 parts.push(att(() => String(eval('let a=/re/\rx,let' + pat(2000) + '={};1'))));
+                 parts.push(att(() => String(eval('let a=/re/\r\nx,let' + pat(2000) + '={};1'))));
+                 parts.push(att(() => String(eval('let a=/re/g\nx,let' + pat(2000) + '={};1'))));
+                 parts.push(att(() => String(eval('let a=/[/]/\nx,let' + pat(2000) + '={};1'))));
+                 parts.push(att(() => String(eval('let a=/re/ /*c\nc*/x,let' + pat(2000) + '={};1'))));
+                 parts.push(att(() => String(eval('let a=/re/\n/*c*/x,let' + pat(2000) + '={};1'))));
+                 parts.push(att(() => String(eval('let a=/re///c\nx,let' + pat(2000) + '={};1'))));
+                 parts.push(att(() => String(eval('let a=/re/\n!x,let' + pat(2000) + '={};1'))));
+                 parts.push(att(() => String(eval('let a=/re/\n/2,' + names(2000) + ';a'))));
+                 parts.push(att(() => String(eval('let a=/re/\n.toString(),' + names(2000) + ';a'))));
+                 parts.push(att(() => String(eval('let a=/re/\ninstanceof RegExp,' + names(2000) + ';a'))));
+                 parts.push(String(eval('let a=/re/\n.toString(); a')));
+                 parts.push(String(eval('let a=/re/ /2; String(a)')));
+                 parts.push(String(eval('let a=/re/\n/2; String(a)')));
+                 parts.push(String(eval('let x=2; let a=8/2\nx; a')));
+                 parts.push(String(eval('let a=/re/; a.source')));
+                 parts.push(String(eval('let a=/re/\ninstanceof RegExp; String(a)')));
+                 return parts.join('|');
+               }"#,
+        );
+        assert_eq!(
+            out2,
+            "XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|/re/|NaN|NaN|4|re|true"
+        );
+        let out3 = run(
+            &e,
+            "r",
+            "L3",
+            r#"export function update(v) {
+                 const parts = [];
+                 const att = (f) => { try { return f(); } catch (err) { return 'X' + err.name; } };
+                 const names = (n) => Array.from({ length: n }, (_, i) => 'a' + i).join(',');
+                 const pat = (n) => '{' + names(n) + '}';
+                 parts.push(att(() => String(eval('async function f(){ let x=await\nPromise, ' + names(2000) + '; return 1 } typeof f'))));
+                 parts.push(att(() => String(eval('async function f(){ let y=1; let x=await\n!y, ' + names(2000) + '; return 1 } typeof f'))));
+                 parts.push(att(() => String(eval('async function f(){ let y=1; let x=await\n~y, ' + names(2000) + '; return 1 } typeof f'))));
+                 parts.push(att(() => String(eval('async function f(){ let y=1; let x=await\n++y, ' + names(2000) + '; return 1 } typeof f'))));
+                 parts.push(att(() => String(eval('async function f(){ let y=1; let x=await\n--y, ' + names(2000) + '; return 1 } typeof f'))));
+                 parts.push(att(() => String(eval('async function f(){ let x=await\n.5, ' + names(2000) + '; return 1 } typeof f'))));
+                 parts.push(att(() => String(eval('async function f(){ let y=1; let x=await\n/*c*/!y, ' + names(2000) + '; return 1 } typeof f'))));
+                 parts.push(att(() => String((async function(){}).constructor('let y=1; let x=await\n!y, ' + names(2000) + '; return x'))));
+                 parts.push(att(() => String(eval('function* g(){ var y=1; var x=yield/*c*/y, ' + names(2000) + '; return 1 } typeof g'))));
+                 parts.push(att(() => String(eval('let a=1\n!x,let' + pat(2000) + '={};1'))));
+                 parts.push(att(() => String(eval('let a=1\n~x,let' + pat(2000) + '={};1'))));
+                 parts.push(att(() => String(eval('let a=1\n++x,let' + pat(2000) + '={};1'))));
+                 parts.push(att(() => String(eval('let a=1\n--x,let' + pat(2000) + '={};1'))));
+                 parts.push(att(() => String(eval('let a=1\n.5,let' + pat(2000) + '={};1'))));
+                 parts.push(att(() => String(eval('let o={await:8}; let a=o.await\n!x,let' + pat(2000) + '={};1'))));
+                 parts.push(String(eval('async function f(){ let x=await\nPromise.resolve(7), y=8; return x } typeof f')));
+                 parts.push(String(eval('async function f(){ let y=0; let x=await\n!y, z=5; return x+z } typeof f')));
+                 parts.push(String(eval('async function f(){ let y=1; let x=await\n~y, z=5; return x+z } typeof f')));
+                 parts.push(String(eval('async function f(){ let y=1; let x=await\n++y, z=5; return x+z } typeof f')));
+                 parts.push(String(eval('async function f(){ let y=1; let x=await\n--y, z=5; return x+z } typeof f')));
+                 parts.push(String(eval('async function f(){ let x=await\n.5, z=5; return x+z } typeof f')));
+                 parts.push(String(eval('let o={await:8}; let a=o.await\n; a')));
+                 parts.push(String(eval('let x=2; let a=1\n!x; a')));
+                 parts.push(String(eval('let x=2; let a=1\n++x; a+x')));
+                 parts.push(String(eval('let x=2; let a=1\n~x; a')));
+                 parts.push(String(eval('let a=1\n.5; a')));
+                 parts.push(String(eval('let x=2; let a=1\n--x; a+x')));
+                 return parts.join('|');
+               }"#,
+        );
+        assert_eq!(
+            out3,
+            "XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|function|function|function|function|function|function|8|1|4|1|1|2"
+        );
+        // #1/#2/#3 through the registration prescan.
+        let joined53 = |n: usize, f: &dyn Fn(usize) -> String| -> String {
+            (0..n).map(|i| f(i)).collect::<Vec<_>>().join(",")
+        };
+        let decl_names53 = joined53(2000, &|i| format!("a{i}"));
+        let err = e
+            .register_property_script(
+                "bigr53block",
+                "L",
+                &format!("let a53=1\n/*c*/x,let{{{decl_names53}}}={{}}; export function update(v) {{ return v; }}"),
+                "0",
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("RangeError"), "{err}");
+        let err = e
+            .register_property_script(
+                "bigr53blockcont",
+                "L",
+                &format!(
+                    "let a53=1\n/*c*/+2,{decl_names53}; export function update(v) {{ return v; }}"
+                ),
+                "0",
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("RangeError"), "{err}");
+        let err = e
+            .register_property_script(
+                "bigr53regex",
+                "L",
+                &format!("let a53=/re/\nx,let{{{decl_names53}}}={{}}; export function update(v) {{ return v; }}"),
+                "0",
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("RangeError"), "{err}");
+        let err = e
+            .register_property_script(
+                "bigr53regexcont",
+                "L",
+                &format!(
+                    "let a53=/re/\n/2,{decl_names53}; export function update(v) {{ return v; }}"
+                ),
+                "0",
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("RangeError"), "{err}");
+        for (label53, operand53) in [("bang", "!y53"), ("preinc", "++y53"), ("pointfive", ".5")] {
+            let err = e
+                .register_property_script(
+                    &format!("bigr53await{label53}"),
+                    "L",
+                    &format!("let y53=1; let x53=await\n{operand53},{decl_names53}; export function update(v) {{ return v; }}"),
+                    "0",
+                )
+                .unwrap_err();
+            assert!(err.to_string().contains("RangeError"), "{err}");
+        }
+        // Small legit forms of #1/#2/#3 register and run cleanly.
+        e.register_property_script(
+            "ok53",
+            "L",
+            "let a53=/re/\n.toString();\nlet b53=1\n/*c*/+2;\nasync function f53(){ var y53=0; var x53=await\n!y53, z53=5; return x53; }\nexport function update(v) { return a53 + ':' + b53; }",
+            "0",
+        )
+        .unwrap();
+        assert_eq!(step(&e)["ok53"], "/re/:3");
     }
 
     #[test]

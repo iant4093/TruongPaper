@@ -47,6 +47,7 @@ fn render_hdr_with(
     bundled: bool,
 ) -> Option<(Vec<f32>, Vec<String>, Vec<String>)> {
     let (device, queue) = device()?;
+    device.push_error_scope(wgpu::ErrorFilter::Validation);
     t.write("scene.json", scene);
     let mut vfs = WeVirtualFileSystem::mount(t.path().to_path_buf(), t.path().join("core"));
     if bundled {
@@ -117,10 +118,19 @@ fn render_hdr_with(
     slice.map_async(wgpu::MapMode::Read, |r| r.unwrap());
     device.poll(wgpu::Maintain::Wait);
     let data = slice.get_mapped_range();
-    let px = data
+    let px: Vec<f32> = data
         .chunks_exact(2)
         .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
         .collect();
+    drop(data);
+    drop(slice);
+    assert!(
+        px.iter().all(|v| v.is_finite()),
+        "non-finite pixels in scene_gpu framebuffer"
+    );
+    if let Some(err) = pollster::block_on(device.pop_error_scope()) {
+        panic!("wgpu validation errors during scene_gpu render: {err:?}");
+    }
     Some((px, renderer.diagnostics(), load_warnings))
 }
 

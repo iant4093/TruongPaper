@@ -144,7 +144,7 @@ const canonicalPlaylistItem = (i: unknown): Playlist['items'][number] | null => 
       if (i.length === 1 && i[0] === 'photo_api_draw') return { kind: 'photo_api_draw' };
       if (i.length === 2 && i[0] === 'workshop' && typeof i[1] === 'string') {
         const wallpaperId = rustTrim(i[1]);
-        if (wallpaperId !== '' && charCount(wallpaperId) <= MAX_ID_CHARS) return { kind: 'workshop', wallpaperId };
+        if (wallpaperId !== '' && !/^workshop:$/i.test(wallpaperId) && charCount(wallpaperId) <= MAX_ID_CHARS) return { kind: 'workshop', wallpaperId };
       }
       return null;
     }
@@ -152,7 +152,7 @@ const canonicalPlaylistItem = (i: unknown): Playlist['items'][number] | null => 
     if (i.kind === 'photo_api_draw') return { kind: 'photo_api_draw' };
     if (i.kind === 'workshop' && typeof i.wallpaperId === 'string') {
       const wallpaperId = rustTrim(i.wallpaperId);
-      if (wallpaperId !== '' && charCount(wallpaperId) <= MAX_ID_CHARS) return { kind: 'workshop', wallpaperId };
+      if (wallpaperId !== '' && !/^workshop:$/i.test(wallpaperId) && charCount(wallpaperId) <= MAX_ID_CHARS) return { kind: 'workshop', wallpaperId };
     }
     return null;
   } catch { return null; }
@@ -243,7 +243,7 @@ const isValidPreset = (p: unknown): p is WallpaperPreset => {
   try {
     return isPlainRecord(p) &&
       typeof p.presetId === 'string' && rustTrim(p.presetId) !== '' &&
-      typeof p.wallpaperId === 'string' && rustTrim(p.wallpaperId) !== '' &&
+      typeof p.wallpaperId === 'string' && rustTrim(p.wallpaperId) !== '' && !/^workshop:$/i.test(rustTrim(p.wallpaperId)) &&
       typeof p.name === 'string' && rustTrim(p.name) !== '' && charCount(rustTrim(p.name)) <= MAX_NAME_CHARS &&
       isPlainRecord(p.properties) &&
       Object.keys(p.properties).length <= MAX_PRESET_PROPERTIES &&
@@ -294,7 +294,7 @@ const canonicalWallpaperIdKey = (id: unknown): string | null => {
  *  `workshop:<id>` row there — bare numeric is only safe for the
  *  frontend-internal match key above. Any other id keeps its trimmed
  *  spelling. */
-const canonicalWallpaperIdValue = (id: string): string => {
+const canonicalWallpaperIdValue = (id: string): string | null => {
   try {
     const trimmed = rustTrim(id);
     // Mirror canonicalWallpaperIdKey's remainder-trim: the numeric check
@@ -306,9 +306,13 @@ const canonicalWallpaperIdValue = (id: string): string => {
     // Non-numeric ids mirror canonicalWallpaperIdKey exactly: the
     // (case-insensitive) `workshop:` prefix is stripped and the
     // remainder Rust-trimmed, so `Workshop:  local-1 ` values to
-    // `local-1` — the same key the match side compares by.
+    // `local-1` — the same key the match side compares by. An EMPTY
+    // remainder (`workshop:`, `workshop:  `, or a blank id) is invalid
+    // and values to null — never '' (an empty id would pose as a
+    // usable pick/preset downstream and miss every stored row).
+    if (remainder === '') return null;
     return /^\d+$/.test(remainder) ? `workshop:${remainder.replace(/^0+(?=\d)/, '')}` : remainder;
-  } catch { return id; }
+  } catch { return typeof id === 'string' && id !== '' ? id : null; }
 };
 
 /** Shape-guarded trimmed playlist id for STORE entries during import: a
@@ -597,15 +601,30 @@ export function parsePlaylistExport(raw: string): PlaylistExportFile {
     const playlistId = rustTrim(p.playlistId);
     if (seenIds.has(playlistId)) continue;
     seenIds.add(playlistId);
+    // Imported workshop picks rewrite to the backend-resolvable
+    // `workshop:<canonical digits>` spelling (round-50): a bare or
+    // zero-padded numeric id would miss the stored `workshop:<id>`
+    // row in backend raw-id writes. A pick whose id canonicalizes to
+    // null (`workshop:` with an empty remainder) invalidates the
+    // whole playlist — it is dropped (counted below), never imported
+    // with an empty-string id.
+    const mappedItems: Playlist['items'] = [];
+    let itemsInvalid = false;
+    for (const i of p.items) {
+      if (i.kind === 'workshop') {
+        const canonicalId = canonicalWallpaperIdValue(i.wallpaperId);
+        if (canonicalId === null) { itemsInvalid = true; break; }
+        mappedItems.push({ kind: 'workshop', wallpaperId: canonicalId });
+      } else {
+        mappedItems.push(i);
+      }
+    }
+    if (itemsInvalid) continue;
     playlists.push({
       ...p,
       playlistId,
       name: rustTrim(p.name),
-      // Imported workshop picks rewrite to the backend-resolvable
-      // `workshop:<canonical digits>` spelling (round-50): a bare or
-      // zero-padded numeric id would miss the stored `workshop:<id>`
-      // row in backend raw-id writes.
-      items: p.items.map((i) => (i.kind === 'workshop' ? { kind: 'workshop' as const, wallpaperId: canonicalWallpaperIdValue(i.wallpaperId) } : i)),
+      items: mappedItems,
     });
   }
   // A present-but-non-array section is CORRUPT, not empty: coercing it to
@@ -616,7 +635,10 @@ export function parsePlaylistExport(raw: string): PlaylistExportFile {
   const rawPresets = Array.isArray(data.presets) ? data.presets : [];
   // Trim ids/names like playlists above: padded values would miss their wallpaper
   // lookup (and the duplicate-name check) downstream.
-  const validPresets = rawPresets.filter(isValidPreset).map((p) => ({ ...p, presetId: rustTrim(p.presetId), wallpaperId: canonicalWallpaperIdValue(p.wallpaperId), name: rustTrim(p.name) }));
+  const validPresets: WallpaperPreset[] = rawPresets.filter(isValidPreset).flatMap((p) => {
+    const wallpaperId = canonicalWallpaperIdValue(p.wallpaperId);
+    return wallpaperId === null ? [] : [{ ...p, presetId: rustTrim(p.presetId), wallpaperId, name: rustTrim(p.name) }];
+  });
   // Aggregate budget: stop admitting presets once the total property count
   // would exceed the cap (the rest count as dropped, like invalid ones).
   let totalPresetProperties = 0;
@@ -1154,7 +1176,7 @@ export const PlaylistsView: React.FC<{
       let intervalSeconds = 1800;
       try {
         const configured: unknown = settings?.rotationIntervalSeconds;
-        if (typeof configured === 'number' && Number.isFinite(configured)) intervalSeconds = configured;
+        if (typeof configured === 'number' && Number.isFinite(configured)) intervalSeconds = Math.min(86400, Math.max(0, Math.trunc(configured)));
       } catch { intervalSeconds = 1800; }
       openDraft({
         playlistId: newPlaylistId(),
@@ -1256,6 +1278,11 @@ export const PlaylistsView: React.FC<{
         }
         setDraft(refreshed);
         setDraftOriginal(cloneViaJson(normalizedStore as Playlist));
+        // The refreshed draft IS the store copy now, so it existed
+        // (round-53): a later deletion elsewhere must take the
+        // deleted-elsewhere close below instead of resurrecting it
+        // through a false draftExisted=false from a new-draft open.
+        setDraftExisted(true);
         setDraftStash(null);
         toast.error(new Error('It was changed elsewhere, so this draft was refreshed to the saved version. Your unsaved edits were not saved — edit again and save to apply them.'), 'Playlist changed elsewhere');
         return;
@@ -1864,7 +1891,9 @@ export const PlaylistsView: React.FC<{
       presets: exportPresets.map((preset) => {
         try {
           const wid: unknown = (preset as { wallpaperId?: unknown } | null)?.wallpaperId;
-          return typeof wid === 'string' ? { ...preset, wallpaperId: canonicalWallpaperIdValue(wid) } : preset;
+          if (typeof wid !== 'string') return preset;
+          const canonicalId = canonicalWallpaperIdValue(wid);
+          return canonicalId !== null ? { ...preset, wallpaperId: canonicalId } : preset;
         } catch { return preset; }
       }),
       albumSlugs: exportAlbumSlugs,
@@ -2055,11 +2084,20 @@ export const PlaylistsView: React.FC<{
     // (`workshop:00123` vs installed `123`) missed every pending write.
     // Snapshot the stored spelling once per drain pass series; the
     // savePreset arg below uses the same installed spelling.
+    // Memoized snapshot (round-53): ONE stored spelling per phase —
+    // every queue op (drains, hasPending, generation checks), the
+    // rewrite loop, savePreset and the rollback below read this same
+    // snapshot instead of re-reading a per-read-varying `wallpaperId`
+    // getter into different spellings mid-restore. The cache resets
+    // when `wallpaper` is replaced by the post-drain refresh below.
+    let installedWallpaperIdCache: string | undefined;
     const installedWallpaperId = (): string => {
+      if (installedWallpaperIdCache !== undefined) return installedWallpaperIdCache;
       try {
         const installed: unknown = wallpaper?.wallpaperId;
-        return typeof installed === 'string' && installed !== '' ? installed : preset.wallpaperId;
-      } catch { return preset.wallpaperId; }
+        installedWallpaperIdCache = typeof installed === 'string' && installed !== '' ? installed : preset.wallpaperId;
+      } catch { installedWallpaperIdCache = preset.wallpaperId; }
+      return installedWallpaperIdCache;
     };
     const drainWritesQuiescent = async (): Promise<void> => {
       // Bounded (like the rollback loops below): a writer that keeps
@@ -2087,6 +2125,7 @@ export const PlaylistsView: React.FC<{
     // from the stale snapshot taken before it.
     if (!refreshedWallpaper) return { outcome: 'skipped', missingKeys: 0, duplicateKeys: 0 };
     wallpaper = refreshedWallpaper;
+    installedWallpaperIdCache = undefined;
     // Duplicate-name recheck after the awaits: a preset with this name may
     // have been saved while the drain above was in flight.
     if (presetNameAlreadySaved(preset.wallpaperId, preset.name)) return { outcome: 'skipped', missingKeys: 0, duplicateKeys: 0 };
@@ -2153,7 +2192,21 @@ export const PlaylistsView: React.FC<{
         else missingKeys += 1;
       }
     }
-    const snapshotAdjustments = { ...wallpaper.adjustments };
+    // Guarded snapshot (round-53): a throwing/non-object `adjustments`
+    // read (or a per-key throwing getter) must not abort the restore —
+    // unreadable reads snapshot as {}, and a throwing key drops only
+    // that key, keeping the accumulated copy.
+    const snapshotAdjustments: Record<string, unknown> = ((): Record<string, unknown> => {
+      try {
+        const raw: unknown = wallpaper.adjustments;
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+        const out: Record<string, unknown> = {};
+        for (const key of Object.keys(raw)) {
+          try { out[key] = (raw as Record<string, unknown>)[key]; } catch { /* drop only this key */ }
+        }
+        return out;
+      } catch { return {}; }
+    })();
     // Partial file adjustments: unspecified keys keep the wallpaper's current
     // values instead of resetting to backend defaults when the (whole-object)
     // adjustments write lands — the saved preset must capture the file's
@@ -2259,6 +2312,12 @@ export const PlaylistsView: React.FC<{
     };
     const rollback = async (): Promise<boolean> => {
       try {
+        // Installed-row spelling snapshot for EVERY queue op below
+        // (round-53): drains, scheduled-since checks and hasPending
+        // must key on the stored spelling pending writes are
+        // scheduled under — the memoized snapshot savePreset used —
+        // never the file's `preset.wallpaperId` spelling.
+        const rollbackQueueWallpaperId = installedWallpaperId();
         const fresh = findWallpaperById(useAppStore.getState(), preset.wallpaperId);
         const effectiveRollback: Record<string, string | number | boolean> = Object.create(null);
         for (const [k, v] of Object.entries(rollbackProps)) effectiveRollback[k] = v;
@@ -2356,7 +2415,7 @@ export const PlaylistsView: React.FC<{
           let failed = false;
           const noteError = (err: unknown): void => { if (!failed) { failed = true; firstError = err; } };
           for (const propKey of Object.keys(effectiveRollback)) {
-            const fullKey = `prop:${preset.wallpaperId}:${propKey}`;
+            const fullKey = `prop:${rollbackQueueWallpaperId}:${propKey}`;
             let target = effectiveRollback[propKey];
             let keyFailed = false;
             let quiescent = false;
@@ -2365,7 +2424,7 @@ export const PlaylistsView: React.FC<{
             // with no prior/default target); kept in sync per attempt.
             let revertMissingCounted = false;
             for (let attempt = 0; attempt < 25 && !quiescent; attempt += 1) {
-              try { await wallpaperWrites.drain(`prop:${preset.wallpaperId}:`); }
+              try { await wallpaperWrites.drain(`prop:${rollbackQueueWallpaperId}:`); }
               catch (err) { noteError(err); keyFailed = true; }
               const freshNow = findWallpaperById(useAppStore.getState(), preset.wallpaperId);
               const freshNowUserProperties = freshNow ? safeUserProperties(freshNow) : {};
@@ -2429,15 +2488,15 @@ export const PlaylistsView: React.FC<{
           // write that would resurrect the imported adjustments.
           let adjustmentsQuiescent = false;
           for (let pass = 0; pass < 100 && !adjustmentsQuiescent; pass += 1) {
-            try { await wallpaperWrites.drain(adjustmentWriteKey(preset.wallpaperId)); } catch { /* best effort: the re-read below still sees local state */ }
+            try { await wallpaperWrites.drain(adjustmentWriteKey(rollbackQueueWallpaperId)); } catch { /* best effort: the re-read below still sees local state */ }
             const generationBeforeInvoke = wallpaperWrites.scheduleGeneration();
             // Always the merge (never the bare snapshot): when no fresh
             // adjustments can be read, mergeAdjustments(undefined) still
             // applies the captured during-restore adjustment edits over
             // the snapshot instead of silently dropping them.
             await invoke('monitor_update_adjustments', { wallpaperId: preset.wallpaperId, adjustments: mergeAdjustments(readFreshAdjustments()) });
-            const scheduledDuringInvoke = wallpaperWrites.keysScheduledSince(adjustmentWriteKey(preset.wallpaperId), generationBeforeInvoke).length > 0
-              || wallpaperWrites.hasPending(adjustmentWriteKey(preset.wallpaperId));
+            const scheduledDuringInvoke = wallpaperWrites.keysScheduledSince(adjustmentWriteKey(rollbackQueueWallpaperId), generationBeforeInvoke).length > 0
+              || wallpaperWrites.hasPending(adjustmentWriteKey(rollbackQueueWallpaperId));
             if (!scheduledDuringInvoke) adjustmentsQuiescent = true;
           }
           if (!adjustmentsQuiescent) rolledBack = false;
@@ -3049,6 +3108,7 @@ export const PlaylistsView: React.FC<{
           <div style={{ display: 'flex', gap: 8, marginTop: 14 }}>
             <button
               type="button"
+              data-action="save"
               ref={draftSaveBtnRef}
               className="button button-primary"
               disabled={!playlistsLoaded || loadFailed || !playlistIsValid(draft) || savingDraft || importingPlaylists || deletingPlaylist}
@@ -3061,7 +3121,7 @@ export const PlaylistsView: React.FC<{
             >
               <Save size={14} /> {savingDraft ? 'Saving…' : 'Save playlist'}
             </button>
-            <button type="button" className="button" disabled={savingDraft} onClick={() => void cancelDraft()}>
+            <button type="button" data-action="cancel" className="button" disabled={savingDraft} onClick={() => void cancelDraft()}>
               Cancel
             </button>
           </div>

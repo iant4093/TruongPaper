@@ -3887,4 +3887,137 @@ describe('round-52 #94 legs', () => {
       });
     }
   });
+
+  it('round-53 #94: SEQ over-cap export refusal — a seq-form playlist with 1001 items (over the 1000 item cap) is REFUSED at export (error toast naming the count, no save dialog, no playlist_export invoke); the at-cap 1000-item seq twin exports cleanly', async () => {
+    const seqWithItems = (count: number) => [[
+      'pl-seqover94', 'SeqOver94', 'mixed', 120,
+      Array.from({ length: count }, () => ['photo_api_draw']),
+      ['crossfade', 1.5],
+    ] as never];
+    useAppStore.setState({
+      playlistsLoaded: true, loaded: true, savedAlbumsLoaded: true, presetsLoaded: true,
+      playlists: seqWithItems(1001),
+      presetsByWallpaper: {},
+      savedAlbums: [],
+    });
+    render(<PlaylistsView />);
+    invokeMock.mockClear();
+    saveMock.mockClear();
+    useFeedback.setState({ toasts: [] });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Save playlists to a file/ })); });
+    expect(saveMock).not.toHaveBeenCalled();
+    expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'playlist_export')).toBe(false);
+    expect(useFeedback.getState().toasts.some((t) => t.tone === 'error' && t.message.includes('has too many items to export (1001, limit 1000)'))).toBe(true);
+    // At-cap twin: exactly 1000 seq items export (canonical copy in the file).
+    invokeMock.mockClear();
+    saveMock.mockClear();
+    useFeedback.setState({ toasts: [] });
+    await act(async () => {
+      useAppStore.setState({ playlists: seqWithItems(1000) });
+    });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Save playlists to a file/ })); });
+    expect(saveMock).toHaveBeenCalledTimes(1);
+    const call = invokeMock.mock.calls.find(([cmd]) => cmd === 'playlist_export');
+    expect(call).toBeTruthy();
+    const exported = JSON.parse((call![1] as { contents: string }).contents);
+    expect(exported.playlists).toHaveLength(1);
+    expect(exported.playlists[0].playlistId).toBe('pl-seqover94');
+    expect(exported.playlists[0].items).toHaveLength(1000);
+  });
+
+  it('round-53 #94: parsePlaylistExport CAPS + TAXONOMY — over-cap sections throw their exact limit texts (1000-boundary passes); dropped/invalid/duplicate/over-budget counts are exact per taxonomy, and non-array sections count as one invalid entry each', () => {
+    const validRow = (id: string) => ({
+      playlistId: id, name: id, mode: 'mixed', intervalSeconds: 60,
+      items: [{ kind: 'photo_api_draw' }],
+    });
+    const validPreset = (id: string, properties: Record<string, unknown> = {}) => ({
+      presetId: id, wallpaperId: 'workshop:1', name: id, properties, adjustments: {},
+    });
+    const base = { format: 'truongpaper-playlists', version: 1, exportedAt: 0, presets: [] as unknown[], albumSlugs: [] as unknown[] };
+    const parse = (over: Record<string, unknown>) => parsePlaylistExport(JSON.stringify({ ...base, ...over }));
+    // Caps: 1001 in any section throws its exact text; exactly 1000 passes.
+    expect(() => parse({ playlists: Array.from({ length: 1001 }, (_, i) => validRow(`pl-cap-${i}`)) }))
+      .toThrow('Too many playlists in the file (limit 1000)');
+    expect(parse({ playlists: Array.from({ length: 1000 }, (_, i) => validRow(`pl-cap-${i}`)) }).playlists).toHaveLength(1000);
+    expect(() => parse({ playlists: [validRow('pl-x')], presets: Array.from({ length: 1001 }, (_, i) => validPreset(`p-cap-${i}`)) }))
+      .toThrow('Too many presets in the file (limit 1000)');
+    expect(() => parse({ playlists: [validRow('pl-x')], albumSlugs: Array.from({ length: 1001 }, (_, i) => `album-${i}`) }))
+      .toThrow('Too many albums in the file (limit 1000)');
+    // Taxonomy: invalid (canonicalize-null) vs duplicate/items-invalid (second pass).
+    const taxonomy = parse({
+      playlists: [
+        validRow('pl-a94'),
+        { ...validRow('pl-a94'), name: 'Dup94' }, // duplicate trimmed id -> duplicatePlaylists
+        { ...validRow('pl-b94'), intervalSeconds: 1.5 }, // canonicalize null -> invalidPlaylists
+        { playlistId: 'pl-c94', name: 'BadItem94', mode: 'mixed', intervalSeconds: 60, items: [{ kind: 'workshop', wallpaperId: 'workshop:' }] }, // canonicalize null (empty workshop id) -> invalidPlaylists
+        { ...validRow('pl-d94'), items: [{ kind: 'workshop', wallpaperId: '2841928371' }] },
+      ],
+      presets: [
+        validPreset('p-ok94', { rain: 1 }),
+        { presetId: 'p-bad94' }, // invalid shape
+        { ...validPreset('p-null94'), wallpaperId: 'workshop:' }, // canonical-null -> invalidPresets
+      ],
+      albumSlugs: ['Cape-Horn', 'cape-horn', ' CAPE-HORN ', 'other-album', 42, '   '],
+    });
+    expect(taxonomy.playlists.map((p) => p.playlistId)).toEqual(['pl-a94', 'pl-d94']);
+    expect(taxonomy.playlists[1].items).toEqual([{ kind: 'workshop', wallpaperId: 'workshop:2841928371' }]);
+    expect(taxonomy.invalidPlaylists).toBe(2); // bad interval + empty-workshop item (both canonicalize-null)
+    expect(taxonomy.duplicatePlaylists).toBe(1); // the trimmed-id duplicate only
+    expect(taxonomy.droppedPlaylists).toBe(3);
+    expect(taxonomy.presets.map((p) => p.presetId)).toEqual(['p-ok94']);
+    expect(taxonomy.invalidPresets).toBe(2);
+    expect(taxonomy.droppedPresets).toBe(2);
+    expect(taxonomy.overBudgetPresets).toBe(0);
+    expect(taxonomy.albumSlugs).toEqual(['cape-horn', 'other-album']);
+    expect(taxonomy.droppedAlbumSlugs).toBe(4);
+    expect(taxonomy.invalidAlbumSlugs).toBe(0);
+    // Non-array sections: exactly one invalid/dropped entry each.
+    const nonArray = parse({ playlists: [validRow('pl-na94')], presets: 'nope', albumSlugs: 42 });
+    expect(nonArray.presets).toEqual([]);
+    expect(nonArray.invalidPresets).toBe(1);
+    expect(nonArray.droppedPresets).toBe(1);
+    expect(nonArray.albumSlugs).toEqual([]);
+    expect(nonArray.invalidAlbumSlugs).toBe(1);
+    expect(nonArray.droppedAlbumSlugs).toBe(1);
+    // Aggregate budget: 101 valid presets x 1000 properties — the 101st is
+    // over-budget (not invalid), admitted count 100.
+    const bigProps = () => Object.fromEntries(Array.from({ length: 1000 }, (_, i) => [`k${i}`, i]));
+    const overBudget = parse({
+      playlists: [validRow('pl-ob94')],
+      presets: Array.from({ length: 101 }, (_, i) => validPreset(`p-ob-${i}`, bigProps())),
+    });
+    expect(overBudget.presets).toHaveLength(100);
+    expect(overBudget.overBudgetPresets).toBe(1);
+    expect(overBudget.invalidPresets).toBe(0);
+    expect(overBudget.droppedPresets).toBe(1);
+  });
+
+  it('round-53 #94: THROWING mode getter row — a playlist row whose mode getter THROWS still renders (guarded snapshot: mixed fallback label, name/items intact, no render throw); healing to photos_only flips the row label exactly', async () => {
+    const hostileRow: Record<string, unknown> = {
+      playlistId: 'pl-modeboom94', name: 'ModeBoom94', intervalSeconds: 60,
+      items: [{ kind: 'photo_api_draw' }],
+    };
+    Object.defineProperty(hostileRow, 'mode', {
+      configurable: true, enumerable: true,
+      get() { throw new Error('mode getter exploded94'); },
+    });
+    useAppStore.setState({
+      playlistsLoaded: true, loaded: true, savedAlbumsLoaded: true, presetsLoaded: true,
+      playlists: [hostileRow] as never,
+      presetsByWallpaper: {},
+      savedAlbums: [],
+    });
+    render(<PlaylistsView />);
+    const rowText = () => screen.getByText('ModeBoom94').closest('.playlist-row')?.textContent ?? '';
+    expect(rowText()).toContain('Photos + wallpapers'); // mixed fallback, row survived
+    expect(rowText()).toContain('1 item');
+    // Heal: a plain photos_only row flips the label exactly.
+    await act(async () => {
+      useAppStore.setState({
+        playlists: [{ playlistId: 'pl-modeboom94', name: 'ModeBoom94', mode: 'photos_only', intervalSeconds: 60, items: [{ kind: 'photo_api_draw' }] }] as never,
+      });
+    });
+    await waitFor(() => expect(rowText()).toContain('Photos · 1 item'));
+    expect(rowText()).not.toContain('Photos + wallpapers');
+  });
 });

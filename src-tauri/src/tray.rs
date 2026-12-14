@@ -59,15 +59,26 @@ impl TrayClickPairing {
     }
 
     /// `true` when this `Up` completes the pending `Down` (consuming it either way).
-    fn on_up(&mut self, now: std::time::Instant, rect: IRect) -> bool {
+    /// `up_cursor` is the release's cursor position, supplied only on macOS:
+    /// there the backend reports the same icon rect for `Down` and `Up`
+    /// regardless of where the cursor was released, so rect pairing alone
+    /// pairs a press dragged off the icon and let go elsewhere; the macOS
+    /// caller therefore also requires the cursor inside the icon rect.
+    fn on_up(
+        &mut self,
+        now: std::time::Instant,
+        rect: IRect,
+        up_cursor: Option<(f64, f64)>,
+    ) -> bool {
         let Some((at, down_rect)) = self.pending.take() else {
             // Bare `Up` with no press ever seen: only Up-only backends (Linux/ksni)
             // produce those legitimately. On platforms whose backend sends `Down`
             // (macOS/Windows) a bare release is a drag-in/stray release — reject it.
             return cfg!(target_os = "linux") && !self.seen_down;
         };
-        let paired =
-            now.duration_since(at) <= CLICK_PAIR_TIMEOUT && tray_rects_close(down_rect, rect);
+        let paired = now.duration_since(at) <= CLICK_PAIR_TIMEOUT
+            && tray_rects_close(down_rect, rect)
+            && up_cursor.is_none_or(|point| tray_point_inside_rect(point, rect));
         if paired {
             self.last_completed_down = Some(at);
         }
@@ -105,6 +116,12 @@ static CLICK_PAIRING: parking_lot::Mutex<TrayClickPairing> =
         seen_down: false,
         last_completed_down: None,
     });
+
+/// Whether a cursor point lies inside a tray-icon rect (left/top inclusive,
+/// right/bottom exclusive, like [`PhysicalMonitor::contains`]). Pure; unit tested.
+fn tray_point_inside_rect(point: (f64, f64), rect: IRect) -> bool {
+    point.0 >= rect.x && point.0 < rect.right() && point.1 >= rect.y && point.1 < rect.bottom()
+}
 
 /// `true` when two tray-icon rects describe the same icon (overlap allowing a few px of
 /// DPI rounding between the press and release reports).
@@ -655,9 +672,17 @@ pub fn setup_system_tray(app: &AppHandle) -> tauri::Result<()> {
                     &collect_physical_monitors(tray.app_handle()),
                 );
                 // Only a release that pairs with a press on the icon toggles the popover.
+                // macOS reports the same icon rect on `Up` wherever the cursor
+                // is released, so it additionally requires the cursor inside
+                // that rect (see `TrayClickPairing::on_up`).
+                #[cfg(target_os = "macos")]
+                let up_cursor = Some((position.x, position.y));
+                #[cfg(not(target_os = "macos"))]
+                let up_cursor: Option<(f64, f64)> = None;
                 let (paired, down_at) = {
                     let mut pairing = CLICK_PAIRING.lock();
-                    let paired = pairing.on_up(std::time::Instant::now(), tray_rect_raw(&rect));
+                    let paired =
+                        pairing.on_up(std::time::Instant::now(), tray_rect_raw(&rect), up_cursor);
                     (paired, paired.then(|| pairing.paired_down_at()).flatten())
                 };
                 if paired {
@@ -1527,30 +1552,73 @@ mod tests {
         let mut pairing = TrayClickPairing::default();
         // No press ever seen: accepted only on Up-only backends (Linux/ksni); on
         // Down-sending platforms (macOS/Windows) a bare release is rejected.
-        assert_eq!(pairing.on_up(now, rect), cfg!(target_os = "linux"));
+        assert_eq!(pairing.on_up(now, rect, None), cfg!(target_os = "linux"));
         pairing.on_down(now, rect);
         // Paired release: toggles, and consumes the press.
-        assert!(pairing.on_up(now + std::time::Duration::from_millis(120), rect));
+        assert!(pairing.on_up(now + std::time::Duration::from_millis(120), rect, None));
         // A second stray release after a real press was seen: ignored.
-        assert!(!pairing.on_up(now + std::time::Duration::from_millis(200), rect));
+        assert!(!pairing.on_up(now + std::time::Duration::from_millis(200), rect, None));
         // A release far from the press (dragged away and back off-icon): ignored.
         pairing.on_down(now, rect);
         assert!(!pairing.on_up(
             now + std::time::Duration::from_millis(50),
-            IRect::new(900.0, 200.0, 24.0, 24.0)
+            IRect::new(900.0, 200.0, 24.0, 24.0),
+            None
         ));
         // An expired press does not pair with a much later release.
         pairing.on_down(now, rect);
         assert!(!pairing.on_up(
             now + CLICK_PAIR_TIMEOUT + std::time::Duration::from_secs(1),
-            rect
+            rect,
+            None
         ));
         // A few px of rounding between press/release reports still pair.
         pairing.on_down(now, rect);
         assert!(pairing.on_up(
             now + std::time::Duration::from_millis(80),
-            IRect::new(102.0, 198.0, 24.0, 24.0)
+            IRect::new(102.0, 198.0, 24.0, 24.0),
+            None
         ));
+    }
+
+    #[test]
+    fn macos_pairing_requires_up_cursor_inside_icon_rect() {
+        // macOS reports the identical icon rect on `Up` even when the
+        // cursor was dragged off the icon, so rect pairing alone would
+        // toggle on release anywhere: the supplied cursor must be inside.
+        let rect = IRect::new(100.0, 200.0, 24.0, 24.0);
+        let now = std::time::Instant::now();
+        let mut pairing = TrayClickPairing::default();
+        // Cursor inside the icon at release: pairs.
+        pairing.on_down(now, rect);
+        assert!(pairing.on_up(
+            now + std::time::Duration::from_millis(50),
+            rect,
+            Some((112.0, 212.0))
+        ));
+        // Same rects, cursor dragged off the icon: does not pair.
+        pairing.on_down(now, rect);
+        assert!(!pairing.on_up(
+            now + std::time::Duration::from_millis(50),
+            rect,
+            Some((300.0, 212.0))
+        ));
+        // Just past the right/bottom edges is outside too.
+        pairing.on_down(now, rect);
+        assert!(!pairing.on_up(
+            now + std::time::Duration::from_millis(50),
+            rect,
+            Some((124.0, 212.0))
+        ));
+        pairing.on_down(now, rect);
+        assert!(!pairing.on_up(
+            now + std::time::Duration::from_millis(50),
+            rect,
+            Some((112.0, 199.0))
+        ));
+        // No cursor supplied (non-macOS callers): rect pairing stands.
+        pairing.on_down(now, rect);
+        assert!(pairing.on_up(now + std::time::Duration::from_millis(50), rect, None));
     }
 
     #[test]

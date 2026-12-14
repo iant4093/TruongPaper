@@ -11,7 +11,7 @@ import { WALLPAPER_TYPE_LABEL, formatBytes, photoPreviewSrc, plural, rustTrim, s
 import { PhotoSourceSettings, PlaylistDetails } from './SourceDetails';
 import { ensureApplicationTrusted } from './applicationTrust';
 import { anyModalOpenInDom, beginWallpaperFavorite, beginWallpaperRemoving, endWallpaperFavorite, endWallpaperRemoving, isWallpaperRemoving, useAnyModalOpen, useWallpaperFavoritePending } from './WallpaperCard';
-import type { PhotoItem, ProjectJsonSchema, UniversalAdjustments, WallpaperSource } from '../types/ipc';
+import type { PhotoItem, ProjectJsonSchema, UniversalAdjustments, WallpaperItem, WallpaperSource } from '../types/ipc';
 import type { StudioTab } from '../App';
 import { geometryOriginMonitor, isSpanEligibleMonitor, routedSpanPhoto, spanSourceMonitor } from './views/MonitorsView';
 import { isWorkshopPreviewApplyInFlight } from './WorkshopPreviewModal';
@@ -318,14 +318,29 @@ export const DetailsDrawer: React.FC<{
       return list.find((p) => { try { return !!p && trimmedIdEquals((p as { playlistId?: unknown }).playlistId, id); } catch { return false; } }) as typeof s.playlists[number] | undefined;
     } catch { return undefined; }
   });
+  // Store-selected wallpaper id (round-53 fallback): the `selected`
+  // selector above only resolves an entry whose wallpaperId TRIM-
+  // matches `selectedWallpaperId`, so that raw store string is the
+  // matched identity when the entry's own getter throws/varies.
+  const storeSelectedWallpaperId = useAppStore((s) => {
+    try {
+      const v: unknown = s.selectedWallpaperId;
+      return typeof v === 'string' ? v : undefined;
+    } catch { return undefined; }
+  });
   // Guarded wallpaper-id local (round-48, moved above the effects/deps
-  // that key on it): a throwing `wallpaperId` getter degrades to ''
-  // instead of escaping selectionKey/the settle effects' dep arrays.
+  // that key on it): a throwing `wallpaperId` getter falls back to the
+  // store trim-matched id (round-53) instead of escaping
+  // selectionKey/the settle effects' dep arrays as ''.
   const selectedWallpaperId = ((): string => {
     try {
       const v: unknown = selected?.wallpaperId;
-      return typeof v === 'string' ? v : '';
-    } catch { return ''; }
+      if (typeof v === 'string' && rustTrim(v) !== '') return v;
+    } catch { /* fall through to the store-matched fallback */ }
+    try {
+      if (selected && typeof storeSelectedWallpaperId === 'string' && rustTrim(storeSelectedWallpaperId) !== '') return storeSelectedWallpaperId;
+    } catch { /* fall through */ }
+    return '';
   })();
   // Selector-matched playlist id (round-52): the `playlist` selector
   // above only resolves an entry whose playlistId TRIM-matches
@@ -362,9 +377,13 @@ export const DetailsDrawer: React.FC<{
       let sourcePlaylistId: string | undefined;
       try {
         const src = m?.activeSource;
+        // Single-read kind (round-53): read ONCE into sourceKind and
+        // branch on the variable — re-reading `src.kind` per leg let a
+        // per-read-varying getter pair one read's kind with another
+        // read's id field.
         sourceKind = src?.kind;
-        if (src && src.kind === 'workshop') sourceWallpaperId = src.wallpaperId;
-        else if (src && src.kind === 'playlist') sourcePlaylistId = src.playlistId;
+        if (src && sourceKind === 'workshop') sourceWallpaperId = (src as { wallpaperId?: string }).wallpaperId;
+        else if (src && sourceKind === 'playlist') sourcePlaylistId = (src as { playlistId?: string }).playlistId;
       } catch { sourceKind = undefined; sourceWallpaperId = undefined; sourcePlaylistId = undefined; }
       return {
         id: m?.monitorId, sourceKind,
@@ -977,7 +996,17 @@ export const DetailsDrawer: React.FC<{
     }
     setApplying(true);
     try {
-      if (selected && isApplicationWallpaperType(selectedType) && !await ensureApplicationTrusted(selected)) {
+      // Plain snapshot to the trust check (round-53): the live store
+      // entry's getters must not be re-read (and possibly vary/throw)
+      // across the prompt/fingerprint awaits inside
+      // ensureApplicationTrusted — it gets one plain
+      // {wallpaperId,title,type} copy from the render-time locals.
+      const trustedSnapshot: Pick<WallpaperItem, 'wallpaperId' | 'title' | 'type'> = {
+        wallpaperId: applyingWallpaperId ?? selectedWallpaperId,
+        title,
+        type: selectedType as WallpaperItem['type'],
+      };
+      if (selected && isApplicationWallpaperType(selectedType) && !await ensureApplicationTrusted(trustedSnapshot)) {
         // Guarded title (the render-time `title` above): a throwing
         // `title` getter must not turn this info toast into the
         // catch's error toast.

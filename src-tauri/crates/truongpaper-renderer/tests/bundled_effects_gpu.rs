@@ -98,6 +98,7 @@ fn render(
 /// tex0-format paths (R8/RG88) can be exercised end to end.
 fn render_with_tex(t: &TempDir, tex: Vec<u8>, effects: &str) -> Option<(Vec<f32>, Vec<String>)> {
     let (device, queue) = device()?;
+    device.push_error_scope(wgpu::ErrorFilter::Validation);
     std::fs::create_dir_all(t.path().join("materials")).unwrap();
     std::fs::write(t.path().join("materials/img.tex"), &tex).unwrap();
     t.write(
@@ -172,11 +173,19 @@ fn render_with_tex(t: &TempDir, tex: Vec<u8>, effects: &str) -> Option<(Vec<f32>
     let slice = buffer.slice(..);
     slice.map_async(wgpu::MapMode::Read, |r| r.unwrap());
     device.poll(wgpu::Maintain::Wait);
-    let px = slice
+    let px: Vec<f32> = slice
         .get_mapped_range()
         .chunks_exact(2)
         .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
         .collect();
+    drop(slice);
+    assert!(
+        px.iter().all(|v| v.is_finite()),
+        "non-finite pixels in bundled_effects_gpu framebuffer"
+    );
+    if let Some(err) = pollster::block_on(device.pop_error_scope()) {
+        panic!("wgpu validation errors during bundled_effects_gpu render: {err:?}");
+    }
     Some((px, renderer.diagnostics()))
 }
 

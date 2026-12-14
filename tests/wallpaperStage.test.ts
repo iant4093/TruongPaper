@@ -1754,3 +1754,63 @@ it('round-52 #93: missing natives AT LOAD — signalReady throws the first leg e
   p.reveal();
   expect(p.dispatched).toEqual(['truongpaper:revealed']);
 });
+
+it('round-53 #93: stage reveal DOCUMENT/ROOT replacement — the latch is keyed to (document, root) identity: same pair no-ops, a replaced root (same document) reveals again, and a replaced document global reveals again on its new root', () => {
+  const p = page();
+  p.reveal();
+  expect(p.root.animate).toHaveBeenCalledTimes(1);
+  expect(p.dispatched).toEqual(['truongpaper:revealed']);
+  // Same (document, root): latched no-op.
+  p.reveal();
+  expect(p.root.animate).toHaveBeenCalledTimes(1);
+  expect(p.dispatched).toEqual(['truongpaper:revealed']);
+  // Root replacement under the SAME document: reveals again on the new root.
+  const root2 = { append: vi.fn(), animate: vi.fn(() => ({})) };
+  p.document.documentElement = root2;
+  p.reveal();
+  expect(root2.animate).toHaveBeenCalledTimes(1);
+  expect(p.dispatched).toEqual(['truongpaper:revealed', 'truongpaper:revealed']);
+  p.reveal(); // latched for the new pair
+  expect(root2.animate).toHaveBeenCalledTimes(1);
+  expect(p.dispatched).toHaveLength(2);
+  // Document replacement (the sandbox global swaps): reveals again on root3.
+  const root3 = { append: vi.fn(), animate: vi.fn(() => ({})) };
+  p.sandbox.document = { documentElement: root3 };
+  p.reveal();
+  expect(root3.animate).toHaveBeenCalledTimes(1);
+  expect(p.dispatched).toEqual(['truongpaper:revealed', 'truongpaper:revealed', 'truongpaper:revealed']);
+  p.reveal(); // latched for (new document, root3)
+  expect(root3.animate).toHaveBeenCalledTimes(1);
+  expect(p.dispatched).toHaveLength(3);
+});
+
+it('round-53 #93: stage reveal LIVE matchMedia replacement — matchMedia is read per reveal (not captured at load): a post-eval replacement returning reduced-motion skips the fade yet still dispatches, and a throwing replacement propagates unlatched until healed', () => {
+  // Phase A — replacement says reduced motion: no fade, still reveals+dispatches.
+  {
+    const p = page();
+    const liveMatchMedia = vi.fn((_query: string) => ({ matches: true }));
+    p.sandbox.matchMedia = liveMatchMedia;
+    p.reveal();
+    expect(liveMatchMedia).toHaveBeenCalledWith('(prefers-reduced-motion: reduce)');
+    expect(p.root.animate).not.toHaveBeenCalled(); // fade skipped under reduced motion
+    expect(p.cover.remove).toHaveBeenCalledTimes(1);
+    expect(p.dispatched).toEqual(['truongpaper:revealed']);
+    expect(p.matchMedia).not.toHaveBeenCalled(); // the load-time fake was bypassed
+  }
+  // Phase B — a THROWING live replacement: propagates, no latch/dispatch;
+  // restoring the original lets the retry run the full fade reveal once.
+  {
+    const p = page();
+    p.sandbox.matchMedia = vi.fn(() => { throw new Error('live matchMedia exploded53'); });
+    expect(() => p.reveal()).toThrow(/live matchMedia exploded53/);
+    expect(p.dispatched).toEqual([]);
+    expect(p.cover.remove).not.toHaveBeenCalled();
+    p.sandbox.matchMedia = p.matchMedia; // heal to the original (matches=false)
+    p.reveal();
+    expect(p.root.animate).toHaveBeenCalledTimes(1); // full fade on the retry
+    expect(p.dispatched).toEqual(['truongpaper:revealed']);
+    p.reveal(); // latched now
+    expect(p.root.animate).toHaveBeenCalledTimes(1);
+    expect(p.dispatched).toEqual(['truongpaper:revealed']);
+  }
+});

@@ -889,6 +889,19 @@ export const MonitorsView: React.FC = () => {
     closeSlotClearConfirmFlight(wallpaperId);
     setUntrustedApps((set) => { const next = new Set(set); next.delete(wallpaperId); return next; });
   };
+  // Application-id SET key for the trust effect below: the effect re-runs
+  // only when the SET of application wallpaper ids changes (sorted, deduped,
+  // JSON-encoded), not on every whole-`wallpapers` identity swap — an
+  // unrelated list landing (title/preview/photo churn) must not bump the
+  // check seq and abort in-flight bounded rechecks.
+  const applicationIdsKey = ((): string => {
+    try {
+      const ids = snapshotWallpapers(wallpapers)
+        .filter((w) => typeof w.wallpaperId === 'string' && !!w.wallpaperId && isApplicationWallpaperType(w.type))
+        .map((w) => w.wallpaperId as string);
+      return JSON.stringify([...new Set(ids)].sort());
+    } catch { return '[]'; }
+  })();
   useEffect(() => {
     let alive = true;
     const seq = ++sharedTrustCheckSeq;
@@ -1047,7 +1060,7 @@ export const MonitorsView: React.FC = () => {
       }
     });
     return () => { alive = false; };
-  }, [wallpapers, pendingUntrustedApplication]);
+  }, [applicationIdsKey, pendingUntrustedApplication]);
   // Watch MONITOR landings too (bounded to the recheck targets): the
   // confirm's replay landing is the event that proves trust was recorded,
   // and it changes only `monitors` — with the timed recheck above aborted
@@ -1055,6 +1068,31 @@ export const MonitorsView: React.FC = () => {
   // clears the stale "(Application — not trusted)" label. Every pending
   // park id is checked: an earlier park dropped here would stick forever
   // when its grant lands after a later park overwrote a single target.
+  // Watched-source identity key for the landing recheck below: the watched
+  // id set (recheck watches + the live park) plus, per monitor drawing a
+  // watched id, its source identity (monitorId + active id + source key).
+  // The effect re-runs only when that identity changes — an unrelated
+  // monitors landing (volume/pause churn) must not bump the recheck token
+  // and abort/re-fire checks for watches whose drawn source never moved.
+  const watchedLandingKey = ((): string => {
+    try {
+      const ids = new Set<string>(sharedTrustRecheckIds);
+      const parkId = pendingWallpaperIdOf(pendingUntrustedApplication);
+      if (parkId) ids.add(parkId);
+      if (ids.size === 0) return '';
+      const parts: string[] = [];
+      for (const m of snapshotMonitors(monitors)) {
+        const activeId: unknown = m.activeWallpaperId;
+        const src = guardedActiveSource(m);
+        const srcKey = src?.key ?? '';
+        const relevant = (typeof activeId === 'string' && ids.has(activeId))
+          || (srcKey.startsWith('w:') && ids.has(srcKey.slice(2)));
+        if (!relevant) continue;
+        parts.push(`${m.monitorId}|${typeof activeId === 'string' ? activeId : ''}|${srcKey}|${src?.kind ?? ''}`);
+      }
+      return `${[...ids].sort().join(',')}#${parts.sort().join(';')}`;
+    } catch { return ''; }
+  })();
   useEffect(() => {
     // Recheck the shared trust park id regardless of the timed-loop watch
     // set: a timed-out loop keeps its id while the park exists (above),
@@ -1114,7 +1152,7 @@ export const MonitorsView: React.FC = () => {
       }).catch(() => { /* keep watching until a landing reads trusted */ });
     }
     return () => { alive = false; };
-  }, [monitors]);
+  }, [watchedLandingKey]);
   // Track global confirm flights inferred from park-slot transitions (see
   // the shared flag above): a slot clearing for an id opens the flight, a
   // park (re)appearing for an id closes it (parkPending covers that id at

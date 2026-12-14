@@ -3989,6 +3989,12 @@ describe('Workshop page', () => {
     expect(retryStub).toHaveBeenCalledTimes(2);
     expect(isDownloadRetrying(ID)).toBe(false);
     } finally {
+      // Round-53 #92: release the retry gate FIRST (rejecting a settled gate
+      // is a no-op) — an assert failure above must never strand the gated
+      // retry flight (its reject would otherwise never settle).
+      try { rejectRetry(new Error('retry gate released53')); } catch { /* keep restoring */ }
+      try { await act(async () => {}); } catch { /* keep restoring */ }
+      try { await act(async () => {}); } catch { /* keep restoring */ }
       try { await act(async () => { useAppStore.setState({ downloadWorkshopItem: realDownloadShared, cancelWorkshopDownload: realCancelShared }); }); } catch { /* keep restoring */ }
       expect(useAppStore.getState().downloadWorkshopItem).toBe(realDownloadShared);
       expect(useAppStore.getState().cancelWorkshopDownload).toBe(realCancelShared);
@@ -4748,16 +4754,16 @@ describe('status banner and photo timer', () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(2); });
     expect(bannerText()).toBeNull();
     expect(useFeedback.getState().toasts).toEqual([]);
-    // Round-41 #22 (slice93) PRIMITIVE-DEPS churn leg: recreate the SAME
-    // banner snapshot as a fresh object (same id/tone, no undo) midway —
-    // the primitive-deps timer effect must NOT re-arm: expiry still
-    // lands at the ORIGINAL t=2500, not 2500ms after the churn clone.
-    // A whole-object dep would re-arm on the clone and keep it alive.
+    // Round-41 #22 (slice93) PRIMITIVE-DEPS churn leg (round-53: the
+    // banner is keyed by toast birth identity, so a same-object churn
+    // must NOT re-arm: expiry still lands at the ORIGINAL t=2500).
+    // A fresh-object clone is a new birth (successor) and re-arms by
+    // design; churn with the identical entry object instead.
     act(() => { toast.success('Banner churn41'); });
     expect(bannerText()).toContain('Banner churn41');
     await act(async () => { await vi.advanceTimersByTimeAsync(2000); }); // t=2000 of 2500
     const churnSnapshot = useFeedback.getState().toasts[0];
-    await act(async () => { useFeedback.setState({ toasts: [{ ...churnSnapshot }] }); });
+    await act(async () => { useFeedback.setState({ toasts: [churnSnapshot] }); });
     expect(bannerText()).toContain('Banner churn41');
     await act(async () => { await vi.advanceTimersByTimeAsync(499); }); // t=2499: still up
     expect(bannerText()).toContain('Banner churn41');
@@ -5573,6 +5579,9 @@ describe('round-50 #92 flight-record legs', () => {
       // settled gate is a no-op.
       try { rejectRetry(new Error('retry gate released52')); } catch { /* keep restoring */ }
       try { await act(async () => {}); } catch { /* keep restoring */ }
+      // Round-53 #92: DOUBLE-act flush — the reject -> stub-throw -> view
+      // settle chain needs two act turns to land before the restore below.
+      try { await act(async () => {}); } catch { /* keep restoring */ }
       try { await act(async () => { useAppStore.setState({ downloadWorkshopItem: realDownload, cancelWorkshopDownload: realCancel }); }); } catch { /* keep restoring */ }
       expect(useAppStore.getState().downloadWorkshopItem).toBe(realDownload);
       expect(useAppStore.getState().cancelWorkshopDownload).toBe(realCancel);
@@ -5775,6 +5784,10 @@ describe('round-51 #94 seq-form stored playlist draft open/save', () => {
     await act(async () => {
       useAppStore.setState((s) => ({ playlists: [seqEntry, ...s.playlists] as never }));
     });
+    // Round-53 #92: the try wraps EVERY assert below (not just the delete) —
+    // a mid-leg failure must still delete the seeded playlist from the shared
+    // backend instead of stranding 'pl-seq94' for later legs.
+    try {
     // Draft-open: the seq row renders under its name and Edit opens it.
     const editBtn = await screen.findByRole('button', { name: 'Edit SeqForm94' });
     await act(async () => { fireEvent.click(editBtn); });
@@ -5814,14 +5827,15 @@ describe('round-51 #94 seq-form stored playlist draft open/save', () => {
       { kind: 'photo_api_draw' },
       { kind: 'workshop', wallpaperId: 'workshop:2841928371' },
     ]);
-    // Round-52 #92: cleanup runs in try/finally and the BACKEND absence
-    // is verified inside the finally — a failed delete must fail here,
-    // never strand the seeded playlist in the shared backend.
-    try {
-      await act(async () => { await useAppStore.getState().deletePlaylist('pl-seq94'); });
     } finally {
+      // Round-52 #92: cleanup runs in try/finally and the BACKEND absence
+      // is verified inside the finally — a failed delete must fail here,
+      // never strand the seeded playlist in the shared backend.
+      // Round-53 #92: this finally now backs the WHOLE leg (asserts included).
+      try { await act(async () => { await useAppStore.getState().deletePlaylist('pl-seq94'); }); } catch { /* the verifies below judge */ }
       const listedAfter = await invoke<Array<{ playlistId: string }>>('playlist_list');
       expect(listedAfter.map((p) => p.playlistId)).not.toContain('pl-seq94');
+      expect(useAppStore.getState().playlists.map((p) => p.playlistId)).not.toContain('pl-seq94');
     }
   }, 15000);
 });

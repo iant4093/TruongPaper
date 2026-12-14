@@ -104,36 +104,65 @@ function removeAllFlagOccurrences(flag) {
 {
   const end = flagEndIndex();
   // The exact standalone tokens `-h`/`--help`/`-V`/`--version`
-  // passthrough, and so do BOOLEAN-SHORT CLUSTERS containing `h` or
-  // `V` (`-vh`, `-dh`, `-vV`): every char in the cluster is a known
-  // boolean short of the Tauri CLI (`d` debug, `v` verbose, `h`
-  // help, `V` version), so the token IS a help/version request from
-  // this script. A cluster carrying any other char (`-hotfix`,
-  // `-th`) is not: unknown/value-taking shorts own the rest of the
-  // cluster as their value. An attached value (`--notes=-h`) is
-  // likewise not a help request, and a token consumed as a
-  // value-taking flag's separate value is data, not a flag —
-  // `--notes -h` / `--notes -vh` are release-notes text, never
-  // help. A following token starting `--` is never consumed as a
-  // value (mirroring `peekValueFlag`), so a valueless `--notes`
-  // next to `--help` still passthroughs.
+  // passthrough, and so does any short CLUSTER carrying `h`/`V` at a
+  // flag position (`-vh`, `-dh`, `-hd`, `-ht<triple>`, `-hx`): the
+  // cluster is scanned left to right exactly like the peek helpers
+  // below — booleans (`d` debug, `v` verbose) pass through, an `h`/`V`
+  // met before anything else IS the help/version request (the CLI
+  // answers it there, whatever follows in the cluster), a
+  // value-taking short (`r`/`t`/`c` required-value, `f`/`b`
+  // optional-value) owns the REST of the cluster as its value so an
+  // `h`/`V` after it is data (`-th`, `-ch` are target/config values,
+  // never help), and an unknown short stops the scan (it owns the
+  // rest or the CLI rejects it, like `-xh`). The old every-char-known-
+  // boolean rule missed `-ht…`/`-hx`-style clusters the CLI answers
+  // as help. An attached value (`--notes=-h`) is likewise not a help
+  // request, and a token consumed as a value-taking flag's separate
+  // value is data, not a flag — `--notes -h` / `--notes -vh` are
+  // release-notes text, never help; the separate-value skip covers
+  // exact flags and required-value shorts at a cluster's end
+  // (`-dt <v>`), mirroring `peekTargetFlag`. A following token
+  // starting `--` is never consumed as a value (mirroring
+  // `peekValueFlag`), so a valueless `--notes` next to `--help`
+  // still passthroughs.
   const HELP_VERSION_TOKENS = new Set(['-h', '--help', '-V', '--version']);
-  const VALUE_FLAGS = new Set(['--notes', '--target', '--config', '-c', '-t']);
-  const isHelpCluster = (/** @type {string} */ a) =>
-    a.length > 2
-    && a.startsWith('-')
-    && !a.startsWith('--')
-    && [...a.slice(1)].every((ch) => 'dvhV'.includes(ch))
-    && (a.includes('h') || a.includes('V'));
+  const VALUE_FLAGS = new Set(['--notes', '--target', '--config', '--runner', '-c', '-t', '-r']);
+  const REQUIRED_VALUE_SHORTS = new Set(['r', 't', 'c']);
+  const OPTIONAL_VALUE_SHORTS = new Set(['f', 'b']);
+  /** @param {string} a @returns {boolean} `h`/`V` at a flag position in this short cluster */
+  const clusterHelpVersion = (/** @type {string} */ a) => {
+    if (!a.startsWith('-') || a.startsWith('--') || a.length <= 1) return false;
+    for (const ch of a.slice(1)) {
+      if (ch === 'h' || ch === 'V') return true;
+      if (REQUIRED_VALUE_SHORTS.has(ch) || OPTIONAL_VALUE_SHORTS.has(ch)) return false;
+      if (ch === 'd' || ch === 'v') continue;
+      return false;
+    }
+    return false;
+  };
+  /** @param {string} a @returns {boolean} whether `a` consumes the NEXT token as its separate value */
+  const consumesNextAsValue = (/** @type {string} */ a) => {
+    if (VALUE_FLAGS.has(a)) return true;
+    if (!a.startsWith('-') || a.startsWith('--') || a.length <= 1) return false;
+    const cluster = [...a.slice(1)];
+    for (let j = 0; j < cluster.length; j += 1) {
+      const ch = cluster[j];
+      if (REQUIRED_VALUE_SHORTS.has(ch)) return j === cluster.length - 1;
+      if (OPTIONAL_VALUE_SHORTS.has(ch)) return false;
+      if (ch === 'd' || ch === 'v' || ch === 'h' || ch === 'V') continue;
+      return false;
+    }
+    return false;
+  };
   let passthrough = false;
   for (let i = 0; i < end; i += 1) {
     const a = args[i];
-    if (VALUE_FLAGS.has(a)) {
+    if (consumesNextAsValue(a)) {
       const next = args[i + 1];
       if (next !== undefined && !next.startsWith('--')) i += 1; // its value: data
       continue;
     }
-    if (HELP_VERSION_TOKENS.has(a) || isHelpCluster(a)) {
+    if (HELP_VERSION_TOKENS.has(a) || clusterHelpVersion(a)) {
       passthrough = true;
       break;
     }
@@ -1430,19 +1459,81 @@ function cargoPackageVersion() {
     const nl = text.indexOf('\n', start);
     return text.slice(start, nl < 0 ? text.length : nl).replace(/\r$/, '');
   };
-  /** The body of `[header]` (whitespace inside the brackets allowed, as
-   *  TOML permits `[ package ]`), up to the next table header — both
+  /** First `=` in `text` outside any quoted string (the key/value
+   *  separator scan shared by the version and inheritance probes:
+   *  a quoted key segment may itself contain `=`). */
+  const findEqOutsideQuotes = (/** @type {string} */ text) => {
+    let quote = '';
+    for (let i = 0; i < text.length; i += 1) {
+      const ch = text[i];
+      if (quote) {
+        const [nextQuote, advance] = tomlQuoteStep(quote, text, i);
+        quote = nextQuote;
+        i += advance - 1;
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        const [nextQuote, advance] = tomlQuoteStep(quote, text, i);
+        quote = nextQuote;
+        i += advance - 1;
+        continue;
+      }
+      if (ch === '=') return i;
+    }
+    return -1;
+  };
+  /** Decoded dotted-key segments of a `[header]` line, or `null` when
+   *  the line is not a plain table header. Quote-aware: the closing
+   *  bracket is found outside quoted key segments, segments decode
+   *  through `tomlKeySegments` (so `["package"]`, `['workspace' .
+   *  "package"]`, and escaped spellings count), whitespace inside the
+   *  brackets is allowed as TOML permits, `[[array]]` headers and a
+   *  trailing comment are handled. Leading whitespace before `[` is
+   *  legal TOML — the scan does not demand column 0.
+   *  @param {string} line @returns {string[] | null} */
+  const headerSegmentsOfLine = (/** @type {string} */ line) => {
+    let i = 0;
+    while (i < line.length && (line[i] === ' ' || line[i] === '\t')) i += 1;
+    if (line[i] !== '[' || line[i + 1] === '[') return null;
+    let quote = '';
+    for (let j = i + 1; j < line.length; j += 1) {
+      const ch = line[j];
+      if (quote) {
+        const [nextQuote, advance] = tomlQuoteStep(quote, line, j);
+        quote = nextQuote;
+        j += advance - 1;
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        const [nextQuote, advance] = tomlQuoteStep(quote, line, j);
+        quote = nextQuote;
+        j += advance - 1;
+        continue;
+      }
+      if (ch === '#') return null;
+      if (ch === ']') {
+        const after = line.slice(j + 1).trim();
+        if (after !== '' && !after.startsWith('#')) return null;
+        try {
+          return tomlKeySegments(line.slice(i + 1, j).trim());
+        } catch {
+          return null;
+        }
+      }
+    }
+    return null;
+  };
+  /** The body of the `[header]` table (segments compared decoded, so
+   *  quoted spellings count), up to the next table header — both
    *  located only at outside-string line starts (see above).
-   *  @param {string} text @param {string} header @returns {string | undefined} */
-  const sectionBody = (text, header) => {
-    // Leading whitespace before `[` is legal TOML: the header anchor
-    // must not demand column 0 (and a following header may likewise be
-    // indented).
-    const headRe = new RegExp(`^[ \\t]*\\[\\s*${header}\\s*\\][^\\S\\n]*(?:#[^\\n]*)?$`);
+   *  @param {string} text @param {string[]} headerSegments @returns {string | undefined} */
+  const sectionBody = (text, headerSegments) => {
     const lines = outsideLineInfo(text);
     for (let s = 0; s < lines.length; s += 1) {
       const { start, depth } = lines[s];
-      if (depth !== 0 || start >= text.length || !headRe.test(lineAt(text, start))) continue;
+      if (depth !== 0 || start >= text.length) continue;
+      const segs = headerSegmentsOfLine(lineAt(text, start));
+      if (!segs || segs.length !== headerSegments.length || segs.some((seg, idx) => seg !== headerSegments[idx])) continue;
       const nl = text.indexOf('\n', start);
       const bodyStart = nl < 0 ? text.length : nl + 1;
       for (let t = s + 1; t < lines.length; t += 1) {
@@ -1457,23 +1548,34 @@ function cargoPackageVersion() {
     return undefined;
   };
   /** A `version = "…"` / `version = '…'` (basic or literal TOML string)
-   *  at an outside-string line start within a section body.
+   *  at an outside-string line start within a section body. The key is
+   *  decoded through `tomlKeySegments` like the inheritance probe, so
+   *  quoted spellings (`"version" = …`, `'version' = …`, escaped basic
+   *  keys) count; dotted keys (`version.workspace = …`) are not the
+   *  direct version and are skipped here.
    *  @param {string | undefined} body @returns {string | undefined} */
   const versionIn = (body) => {
     if (body === undefined) return undefined;
-    // Leading whitespace before the key is legal TOML and common in
-    // indented tables: do not anchor `version` at column 0.
-    const versionRe = /^[ \t]*version\s*=\s*(?:"([^"]+)"|'([^']+)')/;
+    const versionValueRe = /^\s*(?:"([^"]+)"|'([^']+)')/;
     for (const { start, depth } of outsideLineInfo(body)) {
       if (depth !== 0 || start >= body.length) continue;
-      const m = versionRe.exec(lineAt(body, start));
+      const line = lineAt(body, start);
+      const eq = findEqOutsideQuotes(line);
+      if (eq < 0) continue;
+      /** @type {string[]} */
+      let keys;
+      try {
+        keys = tomlKeySegments(line.slice(0, eq).trim());
+      } catch { continue; }
+      if (keys.length !== 1 || keys[0] !== 'version') continue;
+      const m = versionValueRe.exec(line.slice(eq + 1));
       if (m) return m[1] !== undefined ? m[1] : m[2];
     }
     return undefined;
   };
   try {
     const cargo = readFileSync(join(root, 'src-tauri', 'Cargo.toml'), 'utf8');
-    const packageBody = sectionBody(cargo, 'package');
+    const packageBody = sectionBody(cargo, ['package']);
     const direct = versionIn(packageBody);
     if (direct !== undefined) return direct;
     // Workspace inheritance: `version.workspace = true` (dotted) or
@@ -1487,26 +1589,7 @@ function cargoPackageVersion() {
     // count), and the inline-table form is scanned with brace
     // depth so a nested table's `}` cannot hide a later
     // `workspace = true` entry (or a string's contents fake one).
-    const findEqOutsideQuotes = (/** @type {string} */ text) => {
-      let quote = '';
-      for (let i = 0; i < text.length; i += 1) {
-        const ch = text[i];
-        if (quote) {
-          const [nextQuote, advance] = tomlQuoteStep(quote, text, i);
-          quote = nextQuote;
-          i += advance - 1;
-          continue;
-        }
-        if (ch === '"' || ch === "'") {
-          const [nextQuote, advance] = tomlQuoteStep(quote, text, i);
-          quote = nextQuote;
-          i += advance - 1;
-          continue;
-        }
-        if (ch === '=') return i;
-      }
-      return -1;
-    };
+    // (`findEqOutsideQuotes` is defined once above, shared with `versionIn`.)
     /** @param {string | undefined} body @returns {boolean} */
     const packageBodyInherited = (body) => {
       if (body === undefined) return false;
@@ -1580,13 +1663,15 @@ function cargoPackageVersion() {
     };
     const inherited = packageBodyInherited(packageBody);
     if (!inherited) return undefined;
-    // Dotted headers allow whitespace around the dot (`[ workspace . package ]`).
-    const ownWorkspace = versionIn(sectionBody(cargo, 'workspace\\s*\\.\\s*package'));
+    // Dotted headers allow whitespace around the dot (`[ workspace . package ]`)
+    // and quoted segments (`[ "workspace" . 'package' ]`) — both decode
+    // through `tomlKeySegments` in `sectionBody`.
+    const ownWorkspace = versionIn(sectionBody(cargo, ['workspace', 'package']));
     if (ownWorkspace !== undefined) return ownWorkspace;
     let dir = dirname(join(root, 'src-tauri'));
     for (;;) {
       try {
-        const ancestor = versionIn(sectionBody(readFileSync(join(dir, 'Cargo.toml'), 'utf8'), 'workspace\\s*\\.\\s*package'));
+        const ancestor = versionIn(sectionBody(readFileSync(join(dir, 'Cargo.toml'), 'utf8'), ['workspace', 'package']));
         if (ancestor !== undefined) return ancestor;
       } catch { /* no manifest at this level: keep walking */ }
       const parent = dirname(dir);
@@ -1943,8 +2028,19 @@ const archiveFileVersion = (/** @type {string} */ file) => basename(file).match(
 const pickCandidates = archives
   // An orphan .sig whose archive was deleted must not abort the release:
   // filter it out before statSync, so a fresh valid archive can still win.
-  .filter((a) => existsSync(join(a.dir, a.file)))
-  .map((a) => ({ ...a, mtimeMs: statSync(join(a.dir, a.file)).mtimeMs }))
+  // The archive must be a regular FILE (the existsSync-only filter let a
+  // DIRECTORY named like the archive through: its mtime won the pick and
+  // the copy/manifest then pointed at a directory). One stat validates
+  // and timestamps; any stat failure (deleted in the gap) drops only
+  // that candidate.
+  .flatMap((a) => {
+    try {
+      const stat = statSync(join(a.dir, a.file));
+      return stat.isFile() ? [{ ...a, mtimeMs: stat.mtimeMs }] : [];
+    } catch {
+      return [];
+    }
+  })
   .filter((a) => a.dir.endsWith(preferredDirSuffix)
     && (!archiveFileVersion(a.file) || archiveFileVersion(a.file) === String(version))
     && a.mtimeMs >= startedAt

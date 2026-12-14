@@ -591,32 +591,34 @@ fn png_text_chunk_validity<R: BufRead + Seek>(
     }
 }
 
-/// Actual Latin-1 -> UTF-8 expansion GROWTH of a text chunk's keyword:
-/// the count of bytes >= 0x80 before the keyword's NUL terminator
-/// (each such byte becomes a 2-byte UTF-8 char, growing the keyword
-/// `String` by exactly one byte over its Latin-1 length — and that
-/// Latin-1 length is already inside the whole-chunk copy charge, so
-/// only this growth is charged on top). Parses the keyword directly
-/// (at most the 80 bytes a valid 1..=79-byte keyword plus its NUL can
-/// occupy) instead of bounding the expansion by the whole chunk.
-/// `None` when no NUL is found within the chunk/first 80 bytes or the
-/// bytes cannot be read — callers keep the fail-closed full bound.
+/// A text chunk keyword's Latin-1 length and its actual Latin-1 ->
+/// UTF-8 expansion GROWTH: `(keyword_len, high_count)` where
+/// `high_count` is the count of bytes >= 0x80 before the keyword's NUL
+/// terminator (each such byte becomes a 2-byte UTF-8 char, so the
+/// decoded keyword `String` is `keyword_len + high_count` bytes).
+/// Parses the keyword directly (at most the 80 bytes a valid
+/// 1..=79-byte keyword plus its NUL can occupy) instead of bounding
+/// the expansion by the whole chunk. `None` when no NUL is found
+/// within the chunk/first 80 bytes or the bytes cannot be read —
+/// callers keep the fail-closed full bound.
 fn png_text_keyword_high_count<R: BufRead + Seek>(
     reader: &mut R,
     payload_abs: u64,
     chunk_len: u64,
-) -> Option<usize> {
+) -> Option<(usize, usize)> {
     if reader.seek(SeekFrom::Start(payload_abs)).is_err() {
         return None;
     }
+    let mut keyword_len = 0usize;
     let mut high = 0usize;
     let limit = chunk_len.min(80);
     for _ in 0..limit {
         let mut b = [0u8; 1];
         reader.read_exact(&mut b).ok()?;
         if b[0] == 0 {
-            return Some(high);
+            return Some((keyword_len, high));
         }
+        keyword_len += 1;
         if b[0] >= 0x80 {
             high += 1;
         }
@@ -651,8 +653,10 @@ fn png_text_keyword_high_count<R: BufRead + Seek>(
 ///   COMPRESSED copy at its exact length (`to_vec` of the text slice,
 ///   never decompressed on the decode path; the keyword slice is part
 ///   of that exact copy — no phantom growth-peak/capacity charge on
-///   the whole chunk) plus the keyword `String`'s actual Latin-1 ->
-///   UTF-8 expansion growth (high-byte count before the keyword NUL)
+///   the whole chunk) plus the keyword `String`'s doubling-growth
+///   PEAK on its Latin-1 -> UTF-8 expansion, net of the keyword's
+///   Latin-1 length already inside that copy (expanded length and
+///   high-byte count parsed before the keyword NUL)
 ///   plus per-entry overhead.
 /// - `tEXt`: raw chunk buffer growth plus the retained Latin-1
 ///   `String` growth peak on its up-to-2B/byte UTF-8 expansion plus
@@ -929,24 +933,34 @@ fn png_ancillary_retained_bound<R: BufRead + Seek>(
                         itxt_entries = itxt_entries.saturating_add(1);
                     }
                     // Retained text copy (whole-chunk proxy above) PLUS
-                    // only the keyword `String`'s actual Latin-1 -> UTF-8
-                    // expansion GROWTH (`decode_iso_8859_1` collect):
-                    // every keyword byte >= 0x80 becomes a 2-byte UTF-8
-                    // char, growing the keyword by one byte per high
-                    // byte over its Latin-1 length — and that length is
-                    // already inside the whole-chunk copy above, so the
-                    // growth (the actual high-byte count before the
-                    // keyword NUL, parsed directly) is all that is
-                    // charged on top. A parse failure, or an `Unknown`
-                    // (truncated) validity where the keyword cannot be
-                    // trusted, keeps the fail-closed 2 * chunk_len bound.
+                    // the keyword `String`'s doubling-GROWTH PEAK
+                    // (`decode_iso_8859_1` collect), net of its Latin-1
+                    // length: every keyword byte >= 0x80 becomes a 2-byte
+                    // UTF-8 char, so the decoded keyword is
+                    // `keyword_len + high_count` bytes — and that
+                    // Latin-1 length is already inside the whole-chunk
+                    // copy above. The String is built by doubling
+                    // growth, so its allocation peaks at
+                    // `png_growth_peak(expanded)` (capacity + half
+                    // capacity coexisting at the final growth), not at
+                    // its exact expanded length: charging only the
+                    // high-byte count undercharged that peak (a 79-byte
+                    // all-high keyword expands to 158 B but peaks at
+                    // 384 B). Charge `peak(expanded) - keyword_len` on
+                    // top of the chunk copy. A parse failure, or an
+                    // `Unknown` (truncated) validity where the keyword
+                    // cannot be trusted, keeps the fail-closed
+                    // 2 * chunk_len bound.
                     let keyword_growth = if validity == PngTextValidity::Valid {
                         png_text_keyword_high_count(
                             reader,
                             start.saturating_add(rel).saturating_add(8),
                             chunk_len,
                         )
-                        .map(|n| n as u64)
+                        .map(|(keyword_len, high)| {
+                            let expanded = keyword_len as u64 + high as u64;
+                            png_growth_peak(expanded).saturating_sub(keyword_len as u64)
+                        })
                         .unwrap_or_else(|| chunk_len.saturating_mul(2))
                     } else {
                         chunk_len.saturating_mul(2)
@@ -3123,8 +3137,29 @@ fn jpeg_prescan<R: BufRead + Seek>(reader: &mut R, start: u64) -> JpegPrescanInf
                 }
             }
             // Skip this segment's payload by seek (bounded header read).
+            // APP0 seg_len==6 exception (zune AVI1 mirror): zune's APP(0)
+            // arm reads a fixed 5-byte buffer whenever seg_len > 5 (to
+            // test for "AVI1\0"/MJPEG), then skips
+            // `seg_len-5` saturating-sub-2 more bytes. At seg_len == 6
+            // the payload is 4 bytes, so the read consumes one byte PAST
+            // the segment — the 0xFF opening the next marker — and the
+            // skip adds nothing: zune's stream lands one byte past the
+            // payload end, its marker scan resyncs by skipping the
+            // following segment entirely as junk, and a following SOF is
+            // never seen. Seek to the same landed position here
+            // (payload_len + 1) so this walk resyncs identically instead
+            // of recognizing the following segment zune skips (at EOF
+            // zune's read fails outright; seeking past the end ends this
+            // walk unfinished the same way). Every other APP0 length is
+            // exact: seg_len == 7 reads precisely its 5 payload bytes,
+            // shorter lengths skip payload_len.
+            let skip_len = if marker == 0xE0 && seg_len == 6 {
+                payload_len + 1
+            } else {
+                payload_len
+            };
             if reader
-                .seek(SeekFrom::Start(payload_start.saturating_add(payload_len)))
+                .seek(SeekFrom::Start(payload_start.saturating_add(skip_len)))
                 .is_err()
             {
                 return Some(acc);
@@ -4003,6 +4038,47 @@ mod tests {
         assert_eq!(inspect_display_dimensions_from_bytes(&jpeg), Some((64, 48)));
     }
 
+    #[test]
+    fn app0_seg_len6_avi1_overread_mirrors_zune_stream_position() {
+        // zune's APP(0) arm reads a fixed 5-byte "AVI1\0" buffer
+        // whenever seg_len > 5. At seg_len == 6 the payload is 4 bytes,
+        // so the read eats the next marker's 0xFF and zune's stream
+        // lands one byte past the payload end; its marker scan then
+        // resyncs by skipping the FOLLOWING segment entirely. Mirror
+        // that landed position in the prescan skip: a following SOF2 is
+        // never seen (no dims), while seg_len == 7 (read is exactly the
+        // 5 payload bytes) still reaches it.
+        fn seg(out: &mut Vec<u8>, marker: u8, payload: &[u8]) {
+            out.extend_from_slice(&[0xFF, marker]);
+            out.extend_from_slice(&((payload.len() + 2) as u16).to_be_bytes());
+            out.extend_from_slice(payload);
+        }
+        let make = |app0_payload: &[u8]| -> Vec<u8> {
+            let mut jpg = vec![0xFF, 0xD8];
+            seg(&mut jpg, 0xE0, app0_payload);
+            seg(
+                &mut jpg,
+                0xC2,
+                &[8u8, 0, 48, 0, 64, 3, 1, 0x22, 0, 2, 0x11, 0, 3, 0x11, 0],
+            );
+            seg(&mut jpg, 0xDA, &[1u8, 1, 0, 0, 0, 0]);
+            jpg.extend_from_slice(&[0x11, 0xFF, 0x00, 0xFF, 0xD9]);
+            jpg
+        };
+        let mut cursor = Cursor::new(make(b"AVI1"));
+        assert_eq!(
+            jpeg_prescan(&mut cursor, 0).dims,
+            None,
+            "APP0 seg_len==6 overreads the SOF2 marker's 0xFF in zune: SOF never seen"
+        );
+        let mut cursor = Cursor::new(make(b"AVI1\0"));
+        assert_eq!(
+            jpeg_prescan(&mut cursor, 0).dims,
+            Some((64, 48)),
+            "APP0 seg_len==7 reads exactly its 5 payload bytes: SOF2 seen"
+        );
+    }
+
     fn png_chunk(ty: &[u8; 4], data: &[u8]) -> Vec<u8> {
         fn crc32(bytes: &[u8]) -> u32 {
             let mut crc = 0xFFFF_FFFFu32;
@@ -4085,8 +4161,9 @@ mod tests {
             .saturating_add(png_growth_peak(700_000))
             .saturating_add(PNG_ENTRY_OVERHEAD_BYTES)
             .saturating_add(ztxt_len as u64)
-            // Keyword UTF-8 expansion growth: the keyword is "k" (no
-            // byte >= 0x80 before its NUL), so growth is 0.
+            // Keyword String peak: the keyword is "k" (expanded length
+            // 1, growth peak 1, net of its Latin-1 length 1), so the
+            // keyword charge on top of the chunk copy is 0 here.
             .saturating_add(png_growth_peak(2000))
             .saturating_add(4000)
             .saturating_add(PNG_ENTRY_OVERHEAD_BYTES)
@@ -4095,6 +4172,35 @@ mod tests {
         assert_eq!(
             bound, expected,
             "raw growth once at the largest chunk; retained charges per entry (iCCP profile peak, zTXt exact copy + keyword expansion bound, tEXt expanded peak pre-IDAT only, eXIf retained+orientation clones; post-final-IDAT tEXt peek-only 0; 112B/entry overhead)"
+        );
+    }
+
+    #[test]
+    fn png_keyword_string_charges_capacity_doubling_peak() {
+        // Keyword [0xE9, 0xE9, 'k']: Latin-1 length 3, high count 2, so
+        // the decoded String is 5 bytes but its doubling-growth PEAK is
+        // png_growth_peak(5) = 12; net of the 3 Latin-1 bytes already
+        // inside the whole-chunk copy charge, the keyword adds 9 —
+        // not its exact byte growth (2) and not its exact expanded
+        // length (5).
+        let mut ztxt_data = vec![0xE9u8, 0xE9, b'k', 0, 0];
+        ztxt_data.extend_from_slice(&vec![b'z'; 100]);
+        let chunk_len = ztxt_data.len() as u64;
+        assert_eq!(chunk_len, 105);
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.extend(png_chunk(b"IHDR", &[0u8; 13]));
+        png.extend(png_chunk(b"zTXt", &ztxt_data));
+        png.extend(png_chunk(b"IDAT", &[]));
+        png.extend(png_chunk(b"IEND", &[]));
+        let mut cursor = Cursor::new(&png);
+        let bound = png_ancillary_retained_bound(&mut cursor, 0, Some(png.len() as u64));
+        let expected = png_growth_peak(chunk_len)
+            .saturating_add(chunk_len)
+            .saturating_add(png_growth_peak(5).saturating_sub(3))
+            .saturating_add(png_capacity_bound(1).saturating_mul(PNG_ENTRY_OVERHEAD_BYTES));
+        assert_eq!(
+            bound, expected,
+            "keyword charge is the doubling peak net of Latin-1 length"
         );
     }
 

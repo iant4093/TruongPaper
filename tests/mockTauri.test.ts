@@ -6207,4 +6207,186 @@ describe('round-52 #91 mockTauri legs', () => {
     expect(() => h2.backend.handle('steam_login_credentials', { username: '-bad', password: '' }))
       .toThrow('Steam password must not be empty');
   });
+
+  it('round-53 #91 runtime_shutdown_for_update ABORT: steam download errors terminally, GG download cancels, pending QR AND credentials logins reject cancelled (pre-shutdown flights), registry deregisters (pumped steps silent, no completion, no rows), new Steam work refuses, account survives', async () => {
+    const h = makeBackend();
+    await signIn(h, 'alice53');
+    h.backend.handle('steam_download_workshop_item', { urlOrId: '3000001011' }); // steam (signed in)
+    h.backend.handle('steam_download_workshop_item', { urlOrId: '3000001012', source: 'ggnetwork' });
+    const qr = track(h.backend.handle('steam_login_qr'));
+    const before = progressOf(h).length;
+    expect(h.backend.handle('runtime_shutdown_for_update')).toBeNull();
+    const abortEvents = progressOf(h).slice(before);
+    expect(abortEvents).toEqual([
+      expect.objectContaining({ workshopId: '3000001011', progressPercent: 0, state: 'error', error: 'Steam task was cancelled' }),
+      expect.objectContaining({ workshopId: '3000001012', progressPercent: 0, state: 'cancelled' }),
+    ]);
+    expect('error' in (abortEvents[1] as Record<string, unknown>)).toBe(false);
+    await flushMicro();
+    expect((qr.error as Error).message).toBe('Steam sign-in was cancelled.');
+    h.pump();
+    expect(progressOf(h).some((p) => p.state === 'completed' || p.progressPercent === 100)).toBe(false);
+    expect((h.backend.handle('library_list_wallpapers') as Array<{ workshopId?: string }>).some((w) => w.workshopId === '3000001011' || w.workshopId === '3000001012')).toBe(false);
+    expect(h.backend.handle('steam_cancel_download', { urlOrId: '3000001011' })).toBe(false);
+    expect(() => h.backend.handle('steam_download_workshop_item', { urlOrId: '3000001013', source: 'ggnetwork' }))
+      .toThrow('Downloads are unavailable while TruongPaper is shutting down');
+    expect(() => h.backend.handle('steam_login_credentials', { username: 'bob53', password: 'pw' }))
+      .toThrow('Steam session is shutting down');
+    expect(() => h.backend.handle('steam_login_qr')).toThrow('Steam session is shutting down');
+    expect(h.backend.handle('steam_account')).toBe('alice53');
+    // Credentials-pending twin via the shutdown command (not restart).
+    const h2 = makeBackend();
+    const cred = track(h2.backend.handle('steam_login_credentials', { username: 'carol53', password: 'pw' }));
+    h2.backend.handle('steam_download_workshop_item', { urlOrId: '3000001014', source: 'ggnetwork' });
+    expect(h2.backend.handle('runtime_shutdown_for_update')).toBeNull();
+    await flushMicro();
+    expect((cred.error as Error).message).toBe('Steam sign-in was cancelled.');
+    expect(() => h2.backend.handle('steam_submit_2fa_code', { code: 'AB12C' }))
+      .toThrow('No Steam sign-in is waiting for a code');
+    expect(h2.backend.handle('steam_account')).toBeNull();
+    expect(() => h2.backend.handle('steam_login_credentials', { username: '-bad', password: '' }))
+      .toThrow('Steam password must not be empty');
+    h2.pump();
+    expect(progressOf(h2).some((p) => p.state === 'completed')).toBe(false);
+  });
+
+  it('round-53 #91 account-switch STEAM-SOURCE download quiesce: a steam-source flight is cancelled (no error detail) at login START and a during-switch steam-source flight at FINISH; pumped steps stay silent, no rows', async () => {
+    const h = makeBackend();
+    await signIn(h, 'alice53b');
+    h.backend.handle('steam_download_workshop_item', { urlOrId: '3000001021', source: 'steam' });
+    const beforeStart = progressOf(h).length;
+    const bob = track(h.backend.handle('steam_login_credentials', { username: 'bob53', password: 'pw' }));
+    const atStart = progressOf(h).slice(beforeStart);
+    expect(atStart).toEqual([expect.objectContaining({ workshopId: '3000001021', progressPercent: 0, state: 'cancelled' })]);
+    expect('error' in (atStart[0] as Record<string, unknown>)).toBe(false);
+    h.pump();
+    expect(progressOf(h).some((p) => p.workshopId === '3000001021' && p.state === 'completed')).toBe(false);
+    // During-switch steam-source flight quiesces at finish.
+    h.backend.handle('steam_download_workshop_item', { urlOrId: '3000001022', source: 'steam' });
+    const beforeFinish = progressOf(h).length;
+    h.setFireNow(true);
+    h.backend.handle('steam_submit_2fa_code', { code: 'AB12C' });
+    h.setFireNow(false);
+    await flushMicro();
+    expect(bob.value).toBe('bob53');
+    const atFinish = progressOf(h).slice(beforeFinish);
+    expect(atFinish).toEqual([expect.objectContaining({ workshopId: '3000001022', progressPercent: 0, state: 'cancelled' })]);
+    expect('error' in (atFinish[0] as Record<string, unknown>)).toBe(false);
+    h.pump();
+    expect(progressOf(h).some((p) => p.workshopId === '3000001022' && p.state === 'completed')).toBe(false);
+    expect((h.backend.handle('library_list_wallpapers') as Array<{ workshopId?: string }>).some((w) => w.workshopId === '3000001021' || w.workshopId === '3000001022')).toBe(false);
+    expect(h.backend.handle('steam_account')).toBe('bob53');
+  });
+
+  it('round-53 #91 library_import_local MULTI-DOT stem + EXT-LIST: only the LAST dot splits stem/ext (my.clip.final.MP4, clip.mp4.mp4, .hidden.mp4, folder-ish my.clip.final / clip.mp4.bak); every listed video ext (mixed case) imports as video with slug.ext; media exts outside the list (avi/m4v/wmv, any case) reject as files with no row', () => {
+    const h = makeBackend();
+    const importLocal = (path: string) => h.backend.handle('library_import_local', { path }) as Record<string, unknown>;
+    const pj = (row: Record<string, unknown>) => row.projectJson as { title: string; type: string; file: string };
+    // Multi-dot video: stem keeps the inner dots, slug maps them to dashes.
+    const multi = importLocal('/Users/me/Videos/my.clip.final.MP4');
+    expect(multi.type).toBe('video');
+    expect(multi.title).toBe('my.clip.final');
+    expect(String(multi.wallpaperId)).toMatch(/^local:my-clip-final-[0-9a-f]+$/);
+    expect(pj(multi)).toEqual(expect.objectContaining({ title: 'my.clip.final', type: 'video', file: 'my-clip-final.mp4' }));
+    // Double extension: stem is everything before the LAST dot only.
+    const dbl = importLocal('/Users/me/Videos/clip.mp4.mp4');
+    expect(dbl.type).toBe('video');
+    expect(dbl.title).toBe('clip.mp4');
+    expect(String(dbl.wallpaperId)).toMatch(/^local:clip-mp4-[0-9a-f]+$/);
+    expect(pj(dbl).file).toBe('clip-mp4.mp4');
+    // Leading-dot multi-dot video: stem '.hidden' (leading dot is not the separator).
+    const hidden = importLocal('/Users/me/Videos/.hidden.mp4');
+    expect(hidden.type).toBe('video');
+    expect(hidden.title).toBe('.hidden');
+    expect(String(hidden.wallpaperId).startsWith('local:hidden-')).toBe(true);
+    expect(pj(hidden).file).toBe('hidden.mp4');
+    // Every listed ext, mixed case: video named `<slug>.<lowercase ext>`.
+    const extCases: Array<[string, string]> = [
+      ['/v/alpha.webm', 'alpha.webm'],
+      ['/v/bravo.WEBM', 'bravo.webm'],
+      ['/v/charlie.Mov', 'charlie.mov'],
+      ['/v/delta.MKV', 'delta.mkv'],
+      ['/v/echo.mp4', 'echo.mp4'],
+    ];
+    for (const [path, file] of extCases) {
+      const row = importLocal(path);
+      expect(row.type, path).toBe('video');
+      expect(pj(row).file, path).toBe(file);
+    }
+    // Multi-dot folder-ish names: a non-video last ext is a scene folder
+    // whose stem still cuts only at the last dot.
+    const folderish = importLocal('/Users/me/Videos/my.clip.final');
+    expect(folderish.type).toBe('scene');
+    expect(folderish.title).toBe('my.clip');
+    expect(String(folderish.wallpaperId)).toMatch(/^local:my-clip-[0-9a-f]+$/);
+    expect(pj(folderish).file).toBe('scene.json');
+    const bak = importLocal('/Users/me/Videos/clip.mp4.bak');
+    expect(bak.type).toBe('scene');
+    expect(bak.title).toBe('clip.mp4');
+    expect(pj(bak).file).toBe('scene.json');
+    // Media files outside the ext list reject (Rust file branch) and add no row.
+    for (const name of ['clip.avi', 'clip.AVI', 'clip.m4v', 'clip.M4V', 'clip.wmv']) {
+      const rowsBefore = (h.backend.handle('library_list_wallpapers') as unknown[]).length;
+      expect(() => importLocal(`/Users/me/Videos/${name}`), name)
+        .toThrow('Choose a folder with project.json or a .mp4, .webm, .mov or .mkv video.');
+      expect((h.backend.handle('library_list_wallpapers') as unknown[]).length, name).toBe(rowsBefore);
+    }
+  });
+
+  it('round-53 #91 invalid-credentials attempt leaves the pending login STILL FINISHABLE: after empty-password and bad-username throws, the ORIGINAL credentials attempt completes via 2FA and lands its account', async () => {
+    const h = makeBackend();
+    const first = track(h.backend.handle('steam_login_credentials', { username: 'first53', password: 'pw' }));
+    expect(() => h.backend.handle('steam_login_credentials', { username: 'other53', password: '' }))
+      .toThrow('Steam password must not be empty');
+    expect(() => h.backend.handle('steam_login_credentials', { username: '-bad53', password: 'pw' }))
+      .toThrow('Invalid Steam account name');
+    await flushMicro();
+    expect(first.settled).toBe(false);
+    h.setFireNow(true);
+    h.backend.handle('steam_submit_2fa_code', { code: 'AB12C' });
+    h.setFireNow(false);
+    await flushMicro();
+    expect(first.value).toBe('first53');
+    expect(h.backend.handle('steam_account')).toBe('first53');
+  });
+
+  it('round-53 #91 post-supersede PUMP: queued steps of a superseded login stay silent when pumped (no need-2fa from the dead credentials attempt, no qr-matrix from the dead QR attempt); the survivor emits and finishes', async () => {
+    const h = makeBackend();
+    const need2faCount = () => h.events.filter(([e]) => e === 'steam-auth://need-2fa').length;
+    const alpha = track(h.backend.handle('steam_login_credentials', { username: 'alpha53', password: 'pw' }));
+    const beta = track(h.backend.handle('steam_login_credentials', { username: 'beta53', password: 'pw' }));
+    await flushMicro();
+    expect((alpha.error as Error).message).toBe('Steam sign-in was cancelled.');
+    expect(beta.settled).toBe(false);
+    expect(need2faCount()).toBe(0); // both need-2fa steps still queued
+    h.pump(); // alpha's queued step must be generation-silent; beta's emits once
+    await flushMicro();
+    expect(need2faCount()).toBe(1);
+    expect(beta.settled).toBe(false);
+    expect(h.backend.handle('steam_account')).toBeNull();
+    h.setFireNow(true);
+    h.backend.handle('steam_submit_2fa_code', { code: 'AB12C' });
+    h.setFireNow(false);
+    await flushMicro();
+    expect(beta.value).toBe('beta53');
+    expect(h.backend.handle('steam_account')).toBe('beta53');
+    // QR superseded by credentials: pumping emits no qr-matrix for the dead attempt.
+    const h2 = makeBackend();
+    const qrMatrixCount = () => h2.events.filter(([e]) => e === 'steam-auth://qr-matrix').length;
+    const qr = track(h2.backend.handle('steam_login_qr'));
+    const cred = track(h2.backend.handle('steam_login_credentials', { username: 'gamma53', password: 'pw' }));
+    await flushMicro();
+    expect((qr.error as Error).message).toBe('Steam sign-in was cancelled.');
+    expect(cred.settled).toBe(false);
+    h2.pump();
+    await flushMicro();
+    expect(qrMatrixCount()).toBe(0);
+    expect(cred.settled).toBe(false);
+    expect(h2.backend.handle('steam_account')).toBeNull();
+    h2.setFireNow(true);
+    h2.backend.handle('steam_submit_2fa_code', { code: 'AB12C' });
+    h2.setFireNow(false);
+    await flushMicro();
+    expect(cred.value).toBe('gamma53');
+  });
 });

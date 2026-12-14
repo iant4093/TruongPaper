@@ -80,6 +80,7 @@ fn render_hdr_with(
     bundled: bool,
 ) -> Option<(Vec<f32>, Vec<String>, usize)> {
     let (device, queue) = device()?;
+    device.push_error_scope(wgpu::ErrorFilter::Validation);
     t.write("scene.json", scene);
     let mut vfs = WeVirtualFileSystem::mount(t.path().to_path_buf(), t.path().join("core"));
     if bundled {
@@ -150,10 +151,19 @@ fn render_hdr_with(
     slice.map_async(wgpu::MapMode::Read, |r| r.unwrap());
     device.poll(wgpu::Maintain::Wait);
     let data = slice.get_mapped_range();
-    let px = data
+    let px: Vec<f32> = data
         .chunks_exact(2)
         .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
         .collect();
+    drop(data);
+    drop(slice);
+    assert!(
+        px.iter().all(|v| v.is_finite()),
+        "non-finite pixels in direct_draw_ab framebuffer"
+    );
+    if let Some(err) = pollster::block_on(device.pop_error_scope()) {
+        panic!("wgpu validation errors during direct_draw_ab render: {err:?}");
+    }
     // Load warnings + render diagnostics together: the A/B test asserts
     // this combined list is clean on BOTH paths (no skipped pass, no
     // plain-copy fallback) as positive evidence the intended paths ran.

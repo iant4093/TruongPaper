@@ -14,7 +14,10 @@ uniform float g_FlowPhaseScale; // {"material":"ui_editor_properties_phase_scale
 void main() {
 	vec2 flow = (texSample2D(g_Texture1, v_TexCoord).rg - 0.5) * 2.0;
 	float offset = texSample2D(g_Texture2, v_TexCoord * g_FlowPhaseScale).r;
-	float t = g_Time * g_FlowSpeed + offset;
+	// Wrap the phase before adding the flow offset: both phases below
+	// are fract()ed, so this is exact-mod-1 identical while keeping
+	// large `g_Time` values precise in float.
+	float t = fract(g_Time * g_FlowSpeed) + offset;
 	float phaseA = fract(t);
 	float phaseB = fract(t + 0.5);
 	float weightA = 1.0 - abs(phaseA * 2.0 - 1.0);

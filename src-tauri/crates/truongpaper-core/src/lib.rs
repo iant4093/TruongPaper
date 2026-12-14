@@ -2376,9 +2376,10 @@ fn stamped_schema_check(conn: &Connection) -> rusqlite::Result<SchemaIntact> {
         }
     }
     // Definition-text identity on every stamped table: no `CHECK`
-    // constraint unless expected (none are), no `STRICT` table suffix
-    // (the stamped tables declare none — a STRICT suffix changes type
-    // enforcement the heal path cannot undo), and no primary-key
+    // constraint unless expected (none are), no `STRICT`/`WITHOUT ROWID`
+    // table suffix (the stamped tables declare none — a STRICT suffix
+    // changes type enforcement and a WITHOUT ROWID suffix changes the
+    // rowid/PK storage the heal path cannot undo), and no primary-key
     // `ON CONFLICT` clause (the stamped PKs declare none — a conflict
     // resolution action changes insert semantics in place). All three
     // read from the stored definition text, outside literals/quoted
@@ -2412,6 +2413,13 @@ fn stamped_schema_check(conn: &Connection) -> rusqlite::Result<SchemaIntact> {
         {
             return Ok(SchemaIntact::IdentityDefect(format!(
                 "table {table} has a STRICT suffix; the stamped schema declares none"
+            )));
+        }
+        if create_table_suffix(&table_sql)
+            .is_some_and(|suffix| contains_sql_phrase(&suffix, "WITHOUT", "ROWID"))
+        {
+            return Ok(SchemaIntact::IdentityDefect(format!(
+                "table {table} has a WITHOUT ROWID suffix; the stamped schema declares none"
             )));
         }
         if contains_sql_phrase(&table_sql, "ON", "CONFLICT") {
@@ -3662,6 +3670,18 @@ mod tests {
         )
         .unwrap();
         defect(&conn, "STRICT suffix");
+
+        // WITHOUT ROWID table suffix.
+        let conn = fresh();
+        conn.execute_batch(
+            "DROP TABLE settings;
+             CREATE TABLE settings (
+                 key TEXT PRIMARY KEY,
+                 value_json TEXT NOT NULL
+             ) WITHOUT ROWID;",
+        )
+        .unwrap();
+        defect(&conn, "WITHOUT ROWID suffix");
 
         // PK ON CONFLICT clause.
         let conn = fresh();

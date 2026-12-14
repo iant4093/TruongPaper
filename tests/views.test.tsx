@@ -1725,7 +1725,11 @@ describe('round-47 #96 TrayApp hostile wallpaperErrors / activeSource', () => {
       await act(async () => { useAppStore.setState({ wallpaperErrors: foreign }); });
       await act(async () => {});
       expect(tray.container.querySelector('.tray-load-error')).toBeNull();
-      expect(trayUi.getByRole('button', { name: /Next|Use photos/ })).toBeTruthy();
+      // Round-53 #92: EXACT label — DISPLAY-2's workshop source offers
+      // 'Use photos' only (never a Next variant) under foreign error maps.
+      expect(trayUi.getByRole('button', { name: 'Use photos' })).toBeTruthy();
+      expect(trayUi.queryByRole('button', { name: 'Next photo' })).toBeNull();
+      expect(trayUi.queryByRole('button', { name: 'Next in playlist' })).toBeNull();
     }
     // Phase C — entry with a THROWING message getter (valid wallpaperId):
     // the card renders with the fallback message (PlaybackBar parity),
@@ -1739,7 +1743,10 @@ describe('round-47 #96 TrayApp hostile wallpaperErrors / activeSource', () => {
     await act(async () => {});
     expect(trayUi.getByText(/couldn.t be set as wallpaper/)).toBeTruthy();
     expect(trayUi.getByText('Wallpaper failed to load')).toBeTruthy();
-    expect(trayUi.getByRole('button', { name: /Next|Use photos/ })).toBeTruthy();
+    // Round-53 #92: EXACT label (workshop source — 'Use photos', no Next).
+    expect(trayUi.getByRole('button', { name: 'Use photos' })).toBeTruthy();
+    expect(trayUi.queryByRole('button', { name: 'Next photo' })).toBeNull();
+    expect(trayUi.queryByRole('button', { name: 'Next in playlist' })).toBeNull();
     // Heal: a healthy map again renders its verbatim card.
     await act(async () => {
       useAppStore.setState({ wallpaperErrors: { 'DISPLAY-2': { wallpaperId: NEON_TRAY, message: 'GPU healed tray47' } } as never });
@@ -1835,10 +1842,11 @@ describe('round-50 #92 top-button drawer content identity', () => {
         // Round-52 #92: verify the restore INSIDE the finally too — the
         // post-finally verify below is the backstop, but a restore that
         // silently failed must be caught here even on the error path.
-        try {
-          const listedInFinally = await invoke<Array<{ monitorId: string; activeSource: unknown }>>('monitors_list');
-          expect(listedInFinally.find((m) => m.monitorId === monitorId)?.activeSource).toEqual(originalSource);
-        } catch { /* the post-finally verify (or original failure) reports it */ }
+        // Round-53 #92: NO swallow around this expect — a catch here made
+        // the in-finally verify toothless (its assertion failure vanished;
+        // on the error path the post-finally backstop never runs).
+        const listedInFinally = await invoke<Array<{ monitorId: string; activeSource: unknown }>>('monitors_list');
+        expect(listedInFinally.find((m) => m.monitorId === monitorId)?.activeSource).toEqual(originalSource);
       }
     }
     // Verify the restore actually landed in the BACKEND (not just the
@@ -1962,6 +1970,10 @@ describe('round-52 #92/#96 TrayApp hostile labels + failedTitle', () => {
     expect(photoTitleBefore).toBeTruthy();
     const originalMonitors = useAppStore.getState().monitors;
     const selectedId = useAppStore.getState().selectedMonitorId ?? originalMonitors[0].monitorId;
+    // Round-53 #92: the WHOLE hostile/hostile-heal leg runs in try/finally —
+    // a mid-leg assertion failure must restore the original monitors instead
+    // of stranding the throwing-getter playlist entry for later legs.
+    try {
     const hostile = originalMonitors.map((m) => ({ ...m }));
     const target = hostile.find((m) => m.monitorId === selectedId)! as unknown as Record<string, unknown>;
     target.activeSource = { kind: 'playlist', playlistId: 'demo-playlist-1' };
@@ -1982,6 +1994,10 @@ describe('round-52 #92/#96 TrayApp hostile labels + failedTitle', () => {
     await act(async () => {});
     expect(trayUi.getByRole('button', { name: 'Next photo' })).toBeTruthy();
     expect(trayUi.queryByRole('button', { name: 'Next in playlist' })).toBeNull();
+    } finally {
+      await act(async () => { useAppStore.setState({ monitors: originalMonitors }); });
+      expect(useAppStore.getState().monitors).toBe(originalMonitors);
+    }
   });
 
   it('failedTitle legs: a wallpaperErrors entry whose wallpaperId getter THROWS degrades the load-error card title to exactly "Wallpaper" (message shown, no render throw); a throwing wallpaper TITLE likewise; healing restores the real title', async () => {
@@ -1996,8 +2012,12 @@ describe('round-52 #92/#96 TrayApp hostile labels + failedTitle', () => {
     const monitors = originalMonitors.map((m) => (m.monitorId === selectedId
       ? { ...m, activeSource: { kind: 'workshop', wallpaperId: NEON52 }, activeWallpaperId: NEON52 }
       : { ...m }));
-    const cardTitle = () => tray.container.querySelector('.tray-load-error')?.querySelector('strong, [class*="title"]')?.textContent
-      ?? tray.container.querySelector('.tray-load-error')?.textContent ?? '';
+    // Round-53 #92: target the title element EXACTLY ([data-load-error-title]
+    // inside the tray card) — no whole-card fallback that could pass on the
+    // summary/buttons text instead of the degraded title.
+    const cardTitle = () => tray.container.querySelector('.tray-load-error [data-load-error-title]')?.textContent ?? '';
+    const selectedName = originalMonitors.find((m) => m.monitorId === selectedId)?.name;
+    const wallpaperTitleExact = `Wallpaper couldn’t be set as wallpaper.${selectedName ? ` (${selectedName})` : ''}`;
     const setFailure = async (failure: unknown, wallpapers: unknown = originalWallpapers) => {
       await act(async () => {
         useAppStore.setState({
@@ -2017,7 +2037,7 @@ describe('round-52 #92/#96 TrayApp hostile labels + failedTitle', () => {
       });
       await setFailure(hostileFailure);
       expect(tray.container.querySelector('.tray-load-error')).toBeTruthy();
-      expect(cardTitle()).toContain('Wallpaper');
+      expect(cardTitle()).toBe(wallpaperTitleExact);
       expect(tray.container.querySelector('.tray-load-error')?.textContent).toContain('shader52 exploded');
       expect(trayUi.getByRole('button', { name: 'Use photos' })).toBeTruthy();
       // (B) Readable id but the wallpaper's TITLE getter throws.
@@ -2028,16 +2048,21 @@ describe('round-52 #92/#96 TrayApp hostile labels + failedTitle', () => {
         get() { throw new Error('wallpaper title exploded52'); },
       });
       await setFailure({ wallpaperId: NEON52, message: 'texture52 exploded' }, hostileWallpapers);
-      expect(tray.container.querySelector('.tray-load-error')?.textContent).toContain('Wallpaper');
+      expect(cardTitle()).toBe(wallpaperTitleExact);
       expect(tray.container.querySelector('.tray-load-error')?.textContent).not.toContain('Neon Rain City');
       expect(tray.container.querySelector('.tray-load-error')?.textContent).toContain('texture52 exploded');
       // Heal: plain title + readable failure id -> the real title lands.
       await setFailure({ wallpaperId: NEON52, message: 'texture52 exploded' });
-      await vi.waitFor(() => expect(tray.container.querySelector('.tray-load-error')?.textContent).toContain('Neon Rain City'));
+      await vi.waitFor(() => expect(cardTitle()).toBe(`Neon Rain City couldn’t be set as wallpaper.${selectedName ? ` (${selectedName})` : ''}`));
     } finally {
       await act(async () => {
         useAppStore.setState({ monitors: originalMonitors, wallpapers: originalWallpapers, wallpaperErrors: originalErrors });
       });
+      // Round-53 #92: verify the restore INSIDE the finally (no swallow) —
+      // a silently-failed restore must fail here even on the error path.
+      expect(useAppStore.getState().monitors).toBe(originalMonitors);
+      expect(useAppStore.getState().wallpapers).toBe(originalWallpapers);
+      expect(useAppStore.getState().wallpaperErrors).toBe(originalErrors);
     }
   });
 });

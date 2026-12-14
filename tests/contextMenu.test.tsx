@@ -2318,5 +2318,110 @@ describe('round-46 #95 ContextMenu Next claim + field flips', () => {
     }
   });
 
+  it('round-48 #95: editable-flip DURING await legs — readOnly/type/disabled flips landing while the clipboard await is pending lose intent: no paste, no cut-insert, no late toast', async () => {
+    const byLabel = (items: ReturnType<typeof contextMenuItems>, label: string) => items.find((i) => i.label === label)!;
+    const exec = vi.fn(() => false);
+    Object.defineProperty(document, 'execCommand', { configurable: true, value: exec });
+    const restoreClipboard = () => {
+      Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: vi.fn(async () => {}), readText: vi.fn(async () => '') } });
+    };
+    const makeField = () => {
+      const field = document.createElement('input');
+      field.value = 'hello';
+      document.body.appendChild(field);
+      field.focus();
+      field.setSelectionRange(1, 3);
+      return field;
+    };
+    try {
+      // Phase A — PASTE, readOnly flips during the readText await:
+      // the clipboard agonist resolves 'XYZ' but nothing is pasted.
+      {
+        useFeedback.setState({ toasts: [] });
+        let releaseRead!: (v: string) => void;
+        const readGate = new Promise<string>((resolve) => { releaseRead = resolve; });
+        const readText = vi.fn(() => readGate);
+        Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: vi.fn(async () => {}), readText } });
+        const field = makeField();
+        try {
+          const run = byLabel(contextMenuItems(field, actions()), 'Paste').run();
+          await vi.waitFor(() => expect(readText).toHaveBeenCalledTimes(1));
+          field.readOnly = true; // flip DURING the await
+          releaseRead('XYZ');
+          await run;
+          expect(field.value).toBe('hello'); // no paste landed
+          expect(useFeedback.getState().toasts).toEqual([]);
+        } finally { field.remove(); }
+      }
+      // Phase B — PASTE, type flips text→checkbox during the await:
+      // fieldStillEditable fails — no paste into the flipped control.
+      {
+        useFeedback.setState({ toasts: [] });
+        let releaseRead!: (v: string) => void;
+        const readGate = new Promise<string>((resolve) => { releaseRead = resolve; });
+        const readText = vi.fn(() => readGate);
+        Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: vi.fn(async () => {}), readText } });
+        const field = makeField();
+        try {
+          const run = byLabel(contextMenuItems(field, actions()), 'Paste').run();
+          await vi.waitFor(() => expect(readText).toHaveBeenCalledTimes(1));
+          field.type = 'checkbox'; // flip DURING the await
+          releaseRead('XYZ');
+          await run;
+          expect(field.value).not.toContain('XYZ'); // flipped control not pasted into
+          expect(useFeedback.getState().toasts).toEqual([]);
+        } finally { field.remove(); }
+      }
+      // Phase C — CUT fallback (execCommand false), disabled flips
+      // during the writeText await: insertText('') must NOT run —
+      // value and selection intact, no toast.
+      {
+        useFeedback.setState({ toasts: [] });
+        exec.mockClear();
+        let releaseWrite!: () => void;
+        const writeGate = new Promise<void>((resolve) => { releaseWrite = resolve; });
+        const writeText = vi.fn(() => writeGate);
+        Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText, readText: vi.fn(async () => '') } });
+        const field = makeField();
+        try {
+          const run = byLabel(contextMenuItems(field, actions()), 'Cut').run();
+          await vi.waitFor(() => expect(writeText).toHaveBeenCalledWith('el'));
+          field.disabled = true; // flip DURING the await
+          releaseWrite();
+          await run;
+          expect(field.value).toBe('hello'); // selection NOT deleted
+          expect(exec).not.toHaveBeenCalledWith('insertText', false, '');
+          expect(useFeedback.getState().toasts).toEqual([]);
+          field.disabled = false;
+          expect(field.selectionStart).toBe(1);
+          expect(field.selectionEnd).toBe(3);
+        } finally { field.remove(); }
+      }
+      // Phase D — COPY fallback, type flips to password during the
+      // writeText await AND the write rejects late: intent lost —
+      // no toast over the flipped field.
+      {
+        useFeedback.setState({ toasts: [] });
+        let rejectWrite!: (err: Error) => void;
+        const writeGate = new Promise<void>((_resolve, reject) => { rejectWrite = reject; });
+        const writeText = vi.fn(() => writeGate);
+        Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText, readText: vi.fn(async () => '') } });
+        const field = makeField();
+        try {
+          const run = byLabel(contextMenuItems(field, actions()), 'Copy').run();
+          await vi.waitFor(() => expect(writeText).toHaveBeenCalledWith('el'));
+          field.type = 'password'; // flip DURING the await
+          rejectWrite(new Error('write denied late48'));
+          await run;
+          expect(field.value).toBe('hello');
+          expect(useFeedback.getState().toasts).toEqual([]);
+        } finally { field.remove(); }
+      }
+    } finally {
+      delete (document as unknown as Record<string, unknown>).execCommand;
+      restoreClipboard();
+      useFeedback.setState({ toasts: [] });
+    }
+  });
 
 });

@@ -28,8 +28,44 @@ const isPinnedNativeWallpaperType = (type: unknown): boolean => {
   return canonical === 'video' || canonical === 'web' || isApplicationWallpaperType(type);
 };
 
-/** Display name with a stable fallback when the backend sends an empty one. */
-export const monitorLabel = (m: MonitorInfo) => m.name?.trim() || m.monitorId || 'Display';
+/** Display name with a stable fallback when the backend sends an empty one.
+ *  Non-string guards: a numeric/object `name` has no `.trim` (calling it
+ *  throws) and a throwing getter must not escape — each field is read
+ *  safely, a non-string/blank name falls through to a string monitor id,
+ *  then 'Display'. */
+export const monitorLabel = (m: MonitorInfo) => {
+  try {
+    const name: unknown = (m as { name?: unknown } | null | undefined)?.name;
+    if (typeof name === 'string' && name.trim()) return name.trim();
+  } catch { /* fall through to the id */ }
+  try {
+    const id: unknown = (m as { monitorId?: unknown } | null | undefined)?.monitorId;
+    if (typeof id === 'string' && id) return id;
+  } catch { /* fall through */ }
+  return 'Display';
+};
+
+/** Wallpaper title with a stable fallback: a non-string/blank title (or a
+ *  throwing getter) reads as 'Wallpaper', never a throwing/non-string
+ *  React child or a "[object Object]" option label. */
+export const wallpaperTitleOf = (w: unknown): string => {
+  try {
+    const title: unknown = (w as { title?: unknown } | null | undefined)?.title;
+    return typeof title === 'string' && title ? title : 'Wallpaper';
+  } catch { return 'Wallpaper'; }
+};
+
+/** Caption dimensions ("1920 × 1080"): only finite numeric width/height
+ *  render — a NaN/Infinity/string/object dimension (or a throwing getter)
+ *  reads as no dims, never "NaN × Infinity" or a throwing React child. */
+export const monitorDimsLabel = (m: MonitorInfo, separator = ' × '): string => {
+  try {
+    const w: unknown = (m as { width?: unknown } | null | undefined)?.width;
+    const h: unknown = (m as { height?: unknown } | null | undefined)?.height;
+    return typeof w === 'number' && typeof h === 'number' && Number.isFinite(w) && Number.isFinite(h)
+      ? `${w}${separator}${h}` : '';
+  } catch { return ''; }
+};
 /** The primary display's reported refresh rate (“165 Hz”), or null when none is reported.
  *  The payload cannot distinguish a measured rate from a 60 Hz fallback, so the label
  *  makes no “measured” claim. The backend sends the primary's rate on every monitor,
@@ -158,7 +194,7 @@ export function isSpanEligibleMonitor(
   photoStatus: PhotoStatus | null,
 ): boolean {
   if (!source) return false;
-  if (source.activeSource?.kind === 'photo_api') return true;
+  if (guardedActiveSource(source)?.kind === 'photo_api') return true;
   const { wallpaper: item, photo: itemPhoto } = currentWallpaperForMonitor(source, wallpapers, photoStatus);
   if (item) return canonicalMonitorWallpaperType(item.type) === 'scene' || canonicalMonitorWallpaperType(item.type) === 'photo';
   if (itemPhoto) return true;
@@ -189,19 +225,24 @@ export function geometryOriginMonitor(monitors: MonitorInfo[]): MonitorInfo | nu
     return nx !== null && ny !== null ? [nx, ny] as const : null;
   };
   const coordsOf = (m: MonitorInfo): readonly [number, number] | null => {
-    const raw = m as unknown as Record<string, unknown>;
-    const origin = raw.origin && typeof raw.origin === 'object' ? raw.origin as Record<string, unknown> : null;
-    const position = raw.position && typeof raw.position === 'object' ? raw.position as Record<string, unknown> : null;
-    return pair(raw.x, raw.y)
-      ?? pair(raw.originX, raw.originY)
-      ?? pair(raw.origin_x, raw.origin_y)
-      ?? pair(raw.positionX, raw.positionY)
-      ?? pair(raw.position_x, raw.position_y)
-      ?? (origin ? pair(origin.x, origin.y) : null)
-      ?? (position ? pair(position.x, position.y) : null);
+    // Per-entry guarded: a throwing getter on one coordinate field (or on
+    // `origin`/`position`) reads as coord-less for THIS entry instead of
+    // aborting the whole origin scan.
+    try {
+      const raw = m as unknown as Record<string, unknown>;
+      const origin = raw.origin && typeof raw.origin === 'object' ? raw.origin as Record<string, unknown> : null;
+      const position = raw.position && typeof raw.position === 'object' ? raw.position as Record<string, unknown> : null;
+      return pair(raw.x, raw.y)
+        ?? pair(raw.originX, raw.originY)
+        ?? pair(raw.origin_x, raw.origin_y)
+        ?? pair(raw.positionX, raw.positionY)
+        ?? pair(raw.position_x, raw.position_y)
+        ?? (origin ? pair(origin.x, origin.y) : null)
+        ?? (position ? pair(position.x, position.y) : null);
+    } catch { return null; }
   };
   const withCoords: Array<{ monitor: MonitorInfo; coords: readonly [number, number] }> = [];
-  for (const m of monitors) {
+  for (const m of (Array.isArray(monitors) ? monitors : [])) {
     const coords = coordsOf(m);
     if (coords) withCoords.push({ monitor: m, coords });
   }
@@ -796,9 +837,26 @@ export const MonitorsView: React.FC = () => {
   }, []);
   const showsOptions = useMemo(() => [
     ['photo_api', 'Photos'] as const,
-    ...wallpapers.filter((w) => canonicalMonitorWallpaperType(w.type) !== 'photo').map((w) =>
-      [`w:${w.wallpaperId}`, isApplicationWallpaperType(w.type) && untrustedApps.has(w.wallpaperId) ? `${w.title} (Application — not trusted)` : w.title] as const),
-    ...playlists.map((p) => [`p:${p.playlistId}`, `Playlist: ${p.name}`] as const),
+    ...(Array.isArray(wallpapers) ? wallpapers : [])
+      .filter((w) => { try { return !!w && typeof w === 'object' && canonicalMonitorWallpaperType((w as { type?: unknown }).type) !== 'photo'; } catch { return false; } })
+      .map((w) => {
+        // Title guard fallback: a non-string/throwing title reads as
+        // 'Wallpaper', never a non-string option label.
+        const title = wallpaperTitleOf(w);
+        let wid: unknown;
+        try { wid = (w as { wallpaperId?: unknown }).wallpaperId; } catch { wid = undefined; }
+        let isApp = false;
+        try { isApp = isApplicationWallpaperType((w as { type?: unknown }).type); } catch { isApp = false; }
+        let untrusted = false;
+        try { untrusted = typeof wid === 'string' && untrustedApps.has(wid); } catch { untrusted = false; }
+        return [`w:${typeof wid === 'string' ? wid : ''}`, isApp && untrusted ? `${title} (Application — not trusted)` : title] as const;
+      }),
+    ...(Array.isArray(playlists) ? playlists : []).map((p) => {
+      let pid: unknown; let pname: unknown;
+      try { pid = (p as { playlistId?: unknown } | null)?.playlistId; } catch { pid = undefined; }
+      try { pname = (p as { name?: unknown } | null)?.name; } catch { pname = undefined; }
+      return [`p:${typeof pid === 'string' ? pid : ''}`, `Playlist: ${typeof pname === 'string' && pname ? pname : 'Playlist'}`] as const;
+    }),
     ['none', 'No wallpaper (system wallpaper)'] as const,
   ], [wallpapers, playlists, untrustedApps]);
   // A newer picker change supersedes an older one's toasts: only the latest
@@ -829,7 +887,8 @@ export const MonitorsView: React.FC = () => {
     const isCurrent = () =>
       sharedShowsSeqByMonitor.get(monitorId) === seq && sharedCloneEpoch === cloneEpoch;
     const source = sourceFromKey(key);
-    let label = showsOptions.find(([k]) => k === key)?.[1] ?? 'Photos';
+    const optionLabel: unknown = showsOptions.find(([k]) => k === key)?.[1];
+    let label = typeof optionLabel === 'string' && optionLabel ? optionLabel : 'Photos';
     const name = monitorLabel(monitor);
     if (source.kind === 'workshop') {
       const wallpaper = wallpapers.find((w) => w.wallpaperId === source.wallpaperId);
@@ -837,14 +896,14 @@ export const MonitorsView: React.FC = () => {
         beginTrustConfirmFlight(wallpaper.wallpaperId);
         try {
           if (!await ensureApplicationTrusted(wallpaper)) {
-            if (isCurrent()) toast.info(`“${wallpaper.title}” was not run — it needs your trust first.`);
+            if (isCurrent()) toast.info(`“${wallpaperTitleOf(wallpaper)}” was not run — it needs your trust first.`);
             return;
           }
           forgetUntrusted(wallpaper.wallpaperId);
           // Recompute the label after the grant: the pre-trust label says "not trusted".
           label = label.replace(/\s*\(Application — not trusted\)$/, '');
         } catch (err) {
-          if (isCurrent()) toast.error(err, `Could not check trust for ${wallpaper.title}`);
+          if (isCurrent()) toast.error(err, `Could not check trust for ${wallpaperTitleOf(wallpaper)}`);
           return;
         } finally {
           endTrustConfirmFlight(wallpaper.wallpaperId);
@@ -1065,22 +1124,34 @@ export const MonitorsView: React.FC = () => {
       // coincidentally equals the expected source must not short-circuit
       // past it (the secondary is showing the span source's, not its own).
       const matchesExpected = (monitorId: string, expected: WallpaperSource): boolean => {
-        const state = useAppStore.getState();
-        const landed = state.monitors.find((m) => m.monitorId === monitorId);
-        if (!landed) return false;
-        if (state.settings?.multiMonitorMode === 'span') {
-          const spanSource = spanSourceMonitor(state.monitors, state.wallpapers, state.photoStatus, state.settings?.multiMonitorMode === 'span');
-          if (spanSource && spanSource.monitorId !== monitorId) {
-            const landedItem = currentWallpaperForMonitor(landed, state.wallpapers, state.photoStatus).wallpaper;
-            const pinnedNative = !!landedItem && isPinnedNativeWallpaperType(landedItem.type);
-            // Eligibility from routed state: a playlist photo that reached
-            // the span source via routing is keyed by the secondary target
-            // in photoStatus, not by the span source.
-            const spanEligible = isSpanEligibleMonitor(spanSource, state.monitors, state.wallpapers, state.photoStatus);
-            if (!pinnedNative && spanEligible) return sourceKey(spanSource.activeSource) === sourceKey(expected);
+        // Guarded snapshot keys (never raw `sourceKey`): a sparse/foreign
+        // activeSource (`{kind:'workshop'}` with no id, a throwing getter,
+        // a null source) reads as UNKNOWN (null key) and simply does not
+        // match — it must not throw through the verify pass (call sites in
+        // the apply loop / slot tracker / final verify) nor match a bogus
+        // `w:undefined`/`p:undefined` key. Whole-body guarded: any throw
+        // reads as not-matched.
+        try {
+          const expectedKey = guardedActiveSource({ activeSource: expected })?.key ?? null;
+          if (!expectedKey) return false;
+          const state = useAppStore.getState();
+          const landedList: unknown = state.monitors;
+          const landed = Array.isArray(landedList) ? landedList.find((m) => { try { return (m as MonitorInfo).monitorId === monitorId; } catch { return false; } }) : undefined;
+          if (!landed) return false;
+          if (state.settings?.multiMonitorMode === 'span') {
+            const spanSource = spanSourceMonitor(state.monitors, state.wallpapers, state.photoStatus, state.settings?.multiMonitorMode === 'span');
+            if (spanSource && spanSource.monitorId !== monitorId) {
+              const landedItem = currentWallpaperForMonitor(landed as MonitorInfo, state.wallpapers, state.photoStatus).wallpaper;
+              const pinnedNative = !!landedItem && isPinnedNativeWallpaperType(landedItem.type);
+              // Eligibility from routed state: a playlist photo that reached
+              // the span source via routing is keyed by the secondary target
+              // in photoStatus, not by the span source.
+              const spanEligible = isSpanEligibleMonitor(spanSource, state.monitors, state.wallpapers, state.photoStatus);
+              if (!pinnedNative && spanEligible) return guardedSourceKeyOf(spanSource) === expectedKey;
+            }
           }
-        }
-        return sourceKey(landed.activeSource) === sourceKey(expected);
+          return guardedSourceKeyOf(landed) === expectedKey;
+        } catch { return false; }
       };
       // Continue past a single display's failure and report the partial result,
       // instead of aborting the remaining displays on the first error.
@@ -1587,7 +1658,7 @@ export const MonitorsView: React.FC = () => {
             >
               <strong style={{ fontSize: 12 }}>{monitorLabel(m)}</strong>
               <span style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
-                {m.width}×{m.height}{refreshRateLabel(m) ? ` · ${refreshRateLabel(m)}` : ''}
+                {[monitorDimsLabel(m, '×'), refreshRateLabel(m)].filter(Boolean).join(' · ')}
               </span>
               {m.isPrimary && <Badge>Primary</Badge>}
             </button>
@@ -1618,7 +1689,7 @@ export const MonitorsView: React.FC = () => {
               <div key={m.monitorId} className="shows-row">
                 <div className="shows-name">
                   <strong>{monitorLabel(m)}</strong>
-                  <span className="view-subtitle">{m.width} × {m.height}{refreshRateLabel(m) ? ` · ${refreshRateLabel(m)}` : ''}</span>
+                  <span className="view-subtitle">{[monitorDimsLabel(m), refreshRateLabel(m)].filter(Boolean).join(' · ')}</span>
                   {displayedWallpaper && isApplicationWallpaperType(displayedWallpaper.type) && untrustedApps.has(displayedWallpaper.wallpaperId) && (
                     <span><Badge tone="warn">Untrusted application</Badge></span>
                   )}
@@ -1693,7 +1764,7 @@ export const MonitorsView: React.FC = () => {
         {spanUnsupported && spanOffender && (
           <div role="alert" className="offline-notice" style={{ marginTop: 4 }}>
             <span>
-              Span is on, but “{spanOffender.item!.title}” can’t span displays — {monitorLabel(spanOffender.monitor)} keeps showing it on its own.
+              Span is on, but “{wallpaperTitleOf(spanOffender.item)}” can’t span displays — {monitorLabel(spanOffender.monitor)} keeps showing it on its own.
               Choose a photo or scene for {monitorLabel(spanOffender.monitor)} to stretch one picture across every display, or turn Span off above to run each display independently.
             </span>
           </div>

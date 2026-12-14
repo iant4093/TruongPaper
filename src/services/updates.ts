@@ -136,9 +136,19 @@ const safeMessage = async (...args: Parameters<typeof message>): Promise<void> =
 
 // Promise-normalized: a SYNCHRONOUS throw from `getVersion()` becomes a
 // rejected promise the caller's `.catch` handles (null version), instead
-// of escaping the call site before any `.then` chain exists.
+// of escaping the call site before any `.then` chain exists. A non-string
+// RESOLUTION (plugin drift / test double resolving a number, object, or
+// null) likewise rejects, so the caller's `.catch` degrades to a null
+// version instead of rendering garbage as the version string.
 export const appVersion = (): Promise<string> => {
-  try { return Promise.resolve(getVersion()); } catch (error) { return Promise.reject(error); }
+  try {
+    return Promise.resolve(getVersion()).then((value) => {
+      if (typeof value !== 'string') {
+        throw new Error('Invalid app version');
+      }
+      return value;
+    });
+  } catch (error) { return Promise.reject(error); }
 };
 
 export function availableUpdate(): AvailableUpdate | null {
@@ -351,6 +361,20 @@ async function installSnapshot(onProgress: (downloaded: number, total: number | 
   // download/install/restart sequence is running (its plugin events belong to the old one).
   const update = pending;
   if (!update) throw new Error('No update available');
+  // Re-run the usable-methods gate at install time: the pending Update's
+  // methods could have been removed/replaced (or its getters turned
+  // hostile) since the check that offered it. An unusable update can
+  // never download/install, so drop it from `pending` (listeners told
+  // `null`) and error BEFORE any download — and therefore before the
+  // `runtime_shutdown_for_update` invoke below.
+  if (!hasUsableUpdateMethods(update)) {
+    if (pending === update) {
+      pending = null;
+      notify(null);
+    }
+    closeUpdate(update);
+    throw new Error('No update available');
+  }
   installingUpdate = update;
   try {
   let downloaded = 0;
@@ -414,6 +438,18 @@ async function installSnapshot(onProgress: (downloaded: number, total: number | 
   }, { timeout: 30 * 60 * 1000 });
   } finally {
     downloadSettled = true;
+  }
+  // Re-run the usable-methods gate immediately before install/shutdown:
+  // the methods could have been removed during the download (a progress
+  // callback or plugin mutation). If unusable now, drop the pending
+  // update and error BEFORE the shutdown invoke — the desktop hosts
+  // must not be torn down for an install that cannot run.
+  if (!hasUsableUpdateMethods(update)) {
+    if (pending === update) {
+      pending = null;
+      notify(null);
+    }
+    throw new Error('No update available');
   }
   // Detach the desktop wallpaper hosts before the installer replaces the executable.
   await safeInvoke('runtime_shutdown_for_update');

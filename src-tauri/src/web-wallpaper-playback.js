@@ -1736,7 +1736,15 @@
         // element left running through the host pause.
         let endedNow = false;
         try { endedNow = !!this.ended; } catch {}
-        if (!this.paused && !endedNow) pauseMedia(this);
+        // Guarded paused read, unknown = not-paused (round-48,
+        // mirroring the ended read above and `pauseMedia` itself):
+        // a throwing `paused` getter previously threw into this
+        // catch with the sounding element left running through the
+        // host pause. Unknown reads as not paused, so the
+        // already-playing pause still runs.
+        let pausedNow = false;
+        try { pausedNow = !!this.paused; } catch {}
+        if (!pausedNow && !endedNow) pauseMedia(this);
       } catch {}
       // Ended-deferred restart (round-45): a `play()` issued while
       // the element has ended is explicit restart intent — record
@@ -2230,7 +2238,15 @@
     // ensures the maps even when no intent is recorded this time.
     wrapAttrMap(element);
     wrapChildSourceAttrMaps(element);
-    if (element.paused) return;
+    // Guarded paused read, unknown = not-paused (round-48): a
+    // throwing `paused` getter previously escaped `pauseMedia` here,
+    // losing the pause entirely (no intent recorded, no native
+    // pause) for the wrapped `play()` leg and every sweep caller.
+    // Unknown reads as not paused, so the pause proceeds: intent is
+    // recorded and the native pause is issued below.
+    let pausedNow = false;
+    try { pausedNow = !!element.paused; } catch {}
+    if (pausedNow) return;
     // Guarded ended read, unknown = not-ended (round-47): a throwing
     // `ended` getter previously escaped `pauseMedia` here (the wrapped
     // `play()` leg's already-playing pause, and every sweep caller,

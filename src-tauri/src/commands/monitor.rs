@@ -1878,19 +1878,29 @@ fn is_executable_companion_name(name: &str) -> bool {
         // the text form by path, like the binary `.wasm` above.
         || lower.ends_with(".wat")
         || lower.ends_with(".pyc")
+        // Legacy CPython optimized bytecode (`.pyo`, the pre-3.5
+        // spelling of `.pyc`): loadable by path like `.pyc` above.
+        || lower.ends_with(".pyo")
         || lower.ends_with(".py")
         || lower.ends_with(".pyw")
         || lower.ends_with(".tcl")
+        // Tcl module files (`.tm`, loaded by path via `package require`
+        // module paths) alongside plain `.tcl` scripts above.
+        || lower.ends_with(".tm")
         || lower.ends_with(".lua")
         // Scheme-family scripts (`.scm`/`.ss`/`.rkt` — Scheme/Racket
         // interpreters load these by path), Emacs Lisp (`.el`, loaded
-        // by an Emacs host), OCaml/Standard ML sources (`.ml`/`.sml`,
-        // compiled/loaded by path) and sed scripts (`.sed`, executed
-        // by path) — text, so magic probing cannot see them.
+        // by an Emacs host), Common Lisp sources (`.lisp`/`.lsp`, loaded
+        // by a Lisp host by path), OCaml/Standard ML sources
+        // (`.ml`/`.sml`, compiled/loaded by path) and sed scripts
+        // (`.sed`, executed by path) — text, so magic probing cannot
+        // see them.
         || lower.ends_with(".scm")
         || lower.ends_with(".ss")
         || lower.ends_with(".rkt")
         || lower.ends_with(".el")
+        || lower.ends_with(".lisp")
+        || lower.ends_with(".lsp")
         || lower.ends_with(".ml")
         || lower.ends_with(".sml")
         || lower.ends_with(".sed")
@@ -1924,16 +1934,22 @@ fn is_executable_companion_name(name: &str) -> bool {
         // AutoHotkey / AutoIt scripts an interpreter host loads by path.
         || lower.ends_with(".ahk")
         || lower.ends_with(".au3")
-        // AWK programs (`.awk`) a host runs by path with awk/gawk.
+        // AWK programs (`.awk`, plus the gawk spelling `.gawk`) a host
+        // runs by path with awk/gawk.
         || lower.ends_with(".awk")
+        || lower.ends_with(".gawk")
         // JVM scripting languages a host runs by path: Kotlin scripts
         // (`.kts`), Groovy (`.groovy`, also the Grape/`@Grab` loader
-        // form), Clojure (`.clj`), Scala scripts (`.sc`) and BeanShell
-        // (`.bsh`), plus plain JVM sources (`.java`/`.scala`) a `java`
-        // single-file-source launcher compiles/runs by path.
+        // form), Clojure (`.clj`, plus ClojureScript `.cljs` and shared
+        // `.cljc` sources a JVM/JS host loads by path), Scala scripts
+        // (`.sc`) and BeanShell (`.bsh`), plus plain JVM sources
+        // (`.java`/`.scala`) a `java` single-file-source launcher
+        // compiles/runs by path.
         || lower.ends_with(".kts")
         || lower.ends_with(".groovy")
         || lower.ends_with(".clj")
+        || lower.ends_with(".cljs")
+        || lower.ends_with(".cljc")
         || lower.ends_with(".sc")
         || lower.ends_with(".scala")
         || lower.ends_with(".java")
@@ -5577,20 +5593,31 @@ pub(crate) async fn apply_source(
 
 /// Applies the PhotoApi fallback to `monitor_id` only while
 /// `still_current` still holds — rechecked and persisted under ONE
-/// DB-lock hold at the apply's own persist point. Returns
-/// `Ok(true)` when the fallback was persisted and shown, `Ok(false)`
-/// when the recheck found a newer persisted choice (nothing persisted,
-/// nothing shown), and `Err` on a DB failure (fail-closed, nothing
-/// persisted).
+/// DB-lock hold at the apply's own persist point, then rechecked
+/// AGAIN after the show. Returns `Ok(true)` when the fallback was
+/// persisted and shown (and is still the persisted source after the
+/// show), `Ok(false)` when a recheck found a newer persisted choice
+/// (nothing persisted by the first recheck; or, for the post-show
+/// recheck, the newer choice is re-applied to the display so the
+/// transient photo show does not stick over it), and `Err` on a DB
+/// failure (fail-closed, nothing persisted).
 ///
 /// This is the atomic form of playlist-delete's live fallback: its
 /// precheck used to persist PhotoApi under one lock hold and then call
 /// [`apply_source`] after releasing it, leaving a window in which a
 /// DB-only newer choice (a backup import) could land and then be
 /// overwritten — persisted, then shown over — by the fallback apply.
-/// Holding the DB lock across that apply is not possible (the apply
-/// path locks the DB itself), so the recheck moves to the one moment
-/// that matters: inside the same lock hold that writes PhotoApi.
+/// Holding the DB lock across that apply is not possible (`show_photo`
+/// locks the DB itself, and the DB lock is a plain `Mutex`), so the
+/// persist-point recheck stays inside the lock hold that writes
+/// PhotoApi, and the window the show itself opens (decodes/rotations
+/// await) is closed by the post-show recheck: if the persisted source
+/// is no longer ours (PhotoApi) when the show returns, the newer
+/// persisted choice wins and is applied to the display in place of
+/// the photo just shown. On a show failure the persist is rolled
+/// back to the pre-fallback source ONLY if the DB still holds ours —
+/// a newer choice landing during the failed show is never clobbered
+/// by the rollback.
 pub(crate) async fn apply_photo_fallback_checked<F>(
     app: &AppHandle,
     state: &AppState,
@@ -5603,14 +5630,59 @@ where
 {
     // Same creation-time seeding as `apply_source`'s PhotoApi arm.
     seed_persisted_pause_volume(state, monitor_id);
-    {
+    let prior_source = {
         let conn = state.db.lock();
         if !still_current(&conn)? {
             return Ok(false);
         }
+        let prior_source = db::monitor_sources(&conn)?
+            .get(monitor_id)
+            .cloned()
+            .unwrap_or_default();
         db::set_monitor_source(&conn, monitor_id, &WallpaperSource::PhotoApi)?;
+        prior_source
+    };
+    if let Err(err) = show_photo(app, state, photo, monitor_id, false).await {
+        // Roll the persist back to the pre-fallback source, but only
+        // while the DB still holds OUR PhotoApi write: if a newer
+        // choice landed during the show, it stands (see above) and
+        // the error propagates for the caller to surface/retry.
+        let conn = state.db.lock();
+        let still_ours = db::monitor_sources(&conn)
+            .map(|sources| {
+                sources.get(monitor_id).cloned().unwrap_or_default() == WallpaperSource::PhotoApi
+            })
+            .unwrap_or(false);
+        if still_ours {
+            if let Err(rollback_err) = db::set_monitor_source(&conn, monitor_id, &prior_source) {
+                tracing::warn!(
+                    "could not roll back the photo fallback persist for {monitor_id} after a failed show ({rollback_err}); keeping PhotoApi"
+                );
+            }
+        }
+        return Err(err);
     }
-    show_photo(app, state, photo, monitor_id, false).await?;
+    // Post-show recheck: a DB-only newer choice may have landed while
+    // `show_photo` awaited (decode/rotate). If the persisted source is
+    // no longer ours, the photo just shown must not stick over it —
+    // re-apply the newer persisted source to the display. The lock is
+    // dropped before applying (the apply path locks the DB itself).
+    let superseding_source = {
+        let conn = state.db.lock();
+        let current = db::monitor_sources(&conn)?
+            .get(monitor_id)
+            .cloned()
+            .unwrap_or_default();
+        (current != WallpaperSource::PhotoApi).then_some(current)
+    };
+    if let Some(newer) = superseding_source {
+        tracing::info!(
+            "photo fallback for {monitor_id} was superseded during its show; \
+             re-applying the newer persisted source"
+        );
+        apply_source(app, state, photo, monitor_id, &newer).await?;
+        return Ok(false);
+    }
     Ok(true)
 }
 
@@ -6149,6 +6221,22 @@ mod tests {
             "sandbox.wsb",
             "MOD.VB",
             "SANDBOX.WSB",
+        ] {
+            assert!(is_executable_companion_name(name), "{name} must bind");
+        }
+        // Round-48 interpreter-script bindings: ClojureScript/shared
+        // sources, Tcl modules, legacy Python bytecode, gawk programs
+        // and Common Lisp sources.
+        for name in [
+            "app.cljs",
+            "app.cljc",
+            "mod.tm",
+            "mod.pyo",
+            "prog.gawk",
+            "prog.lisp",
+            "prog.lsp",
+            "APP.CLJS",
+            "APP.CLJC",
         ] {
             assert!(is_executable_companion_name(name), "{name} must bind");
         }

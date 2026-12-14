@@ -43,6 +43,16 @@ where
     D: Deserializer<'de>,
 {
     let v = unwrap_value_wrapper(serde_json::Value::deserialize(deserializer)?);
+    // Failure-unwrap: a non-scalar here can only be a (multi-key)
+    // wrapper object — its `value` member is the authored condition
+    // (mirrors `authored_convertible`'s conversion-failure branch).
+    let v = match v {
+        serde_json::Value::Null
+        | serde_json::Value::String(_)
+        | serde_json::Value::Number(_)
+        | serde_json::Value::Bool(_) => v,
+        other => failure_value_member_unwrap(other),
+    };
     Ok(match v {
         serde_json::Value::Null => None,
         serde_json::Value::String(s) => Some(s),
@@ -63,6 +73,15 @@ where
 {
     use serde::de::Error as _;
     let v = unwrap_value_wrapper(serde_json::Value::deserialize(deserializer)?);
+    // Failure-unwrap (mirrors `de_condition`): a non-scalar here can
+    // only be a (multi-key) wrapper object — retry with its `value`
+    // member before failing the conditional.
+    let v = match v {
+        serde_json::Value::String(_)
+        | serde_json::Value::Number(_)
+        | serde_json::Value::Bool(_) => v,
+        other => failure_value_member_unwrap(other),
+    };
     match v {
         serde_json::Value::String(s) => Ok(s),
         serde_json::Value::Number(n) => Ok(n.to_string()),
@@ -303,12 +322,27 @@ where
                 // `scriptproperties` is NOT unwrapped: a sole `"value"`
                 // key there is a script property literally named
                 // "value", not a wrapper around the map.
-                user: obj
-                    .get("user")
-                    .and_then(|u| serde_json::from_value(unwrap_value_wrapper(u.clone())).ok()),
+                // Multi-key failure-unwrap (both fields): only when
+                // the primary parse of the single-key-unwrapped field
+                // fails does a multi-key `{"value": …, "extra": …}`
+                // wrapper's `value` member get its turn — a primary
+                // parse that succeeds (e.g. a conditional carrying a
+                // stray `value` member) is never re-interpreted.
+                user: obj.get("user").and_then(|u| {
+                    let primary = unwrap_value_wrapper(u.clone());
+                    match serde_json::from_value(primary.clone()) {
+                        Ok(spec) => Some(spec),
+                        Err(_) => serde_json::from_value(failure_value_member_unwrap(primary)).ok(),
+                    }
+                }),
                 script: obj.get("script").and_then(|s| {
                     let unwrapped = unwrap_value_wrapper(s.clone());
-                    unwrapped.as_str().map(str::to_string)
+                    match unwrapped.as_str() {
+                        Some(src) => Some(src.to_string()),
+                        None => failure_value_member_unwrap(unwrapped)
+                            .as_str()
+                            .map(str::to_string),
+                    }
                 }),
                 scriptproperties: obj
                     .get("scriptproperties")
@@ -649,8 +683,16 @@ fn resolve_json_binding_depth(
     } else {
         default
     };
-    let spec: Option<UserConditionSpec> =
-        serde_json::from_value(unwrap_value_wrapper(obj["user"].clone())).ok();
+    // Multi-key failure-unwrap: only when the primary parse of the
+    // single-key-unwrapped `user` fails does a multi-key
+    // `{"value": …, "extra": …}` wrapper's `value` member retry.
+    let spec: Option<UserConditionSpec> = {
+        let primary = unwrap_value_wrapper(obj["user"].clone());
+        match serde_json::from_value(primary.clone()) {
+            Ok(spec) => Some(spec),
+            Err(_) => serde_json::from_value(failure_value_member_unwrap(primary)).ok(),
+        }
+    };
     match spec {
         Some(UserConditionSpec::PropertyName(key))
         | Some(UserConditionSpec::Conditional {
@@ -3364,6 +3406,75 @@ mod tests {
         assert_eq!(holder.level.as_ref().unwrap().default_value(), &2.5);
         assert_eq!(holder.depth, Some(3.5));
         assert_eq!(holder.width, Some(960));
+    }
+
+    #[test]
+    fn round48_condition_name_user_script_multi_key_failure_unwrap() {
+        // `condition`/`name`: multi-key `{"value": …, "extra": …}`
+        // wrappers failure-unwrap to their scalar `value` member.
+        let spec: UserConditionSpec = serde_json::from_value(serde_json::json!({
+            "name": {"value": "weather_mode", "extra": 1},
+            "condition": {"value": "2", "extra": 1},
+        }))
+        .unwrap();
+        match spec {
+            UserConditionSpec::Conditional { name, condition } => {
+                assert_eq!(name, "weather_mode");
+                assert_eq!(condition.as_deref(), Some("2"));
+            }
+            other => panic!("expected Conditional, got {other:?}"),
+        }
+        // A primary parse that SUCCEEDS is never re-interpreted: a
+        // conditional carrying a stray multi-key `value` member keeps
+        // its real name/condition.
+        let spec: UserConditionSpec = serde_json::from_value(serde_json::json!({
+            "name": "weather_mode", "condition": "2", "value": 999,
+        }))
+        .unwrap();
+        match spec {
+            UserConditionSpec::Conditional { name, condition } => {
+                assert_eq!(name, "weather_mode");
+                assert_eq!(condition.as_deref(), Some("2"));
+            }
+            other => panic!("expected Conditional, got {other:?}"),
+        }
+        // `user`/`script` in a bound field: multi-key wrappers
+        // failure-unwrap after the primary parse fails.
+        let bound: UserBoundValue<f64> = serde_json::from_value(serde_json::json!({
+            "user": {"value": "opacity", "extra": 1},
+            "script": {"value": "opacity()", "extra": 1},
+            "value": 0.5,
+        }))
+        .unwrap();
+        match bound {
+            UserBoundValue::Bound {
+                user,
+                script,
+                value,
+                ..
+            } => {
+                assert!(matches!(
+                    user,
+                    Some(UserConditionSpec::PropertyName(ref n)) if n == "opacity"
+                ));
+                assert_eq!(script.as_deref(), Some("opacity()"));
+                assert_eq!(value, 0.5);
+            }
+            other => panic!("expected Bound, got {other:?}"),
+        }
+        // The JSON resolve path: a multi-key wrapper around a whole
+        // conditional spec failure-unwraps, then the condition
+        // evaluates against the user property.
+        let mut props = UserPropertyMap::new();
+        props.insert("mode".to_string(), serde_json::json!(2));
+        let resolved = resolve_json_binding(
+            &serde_json::json!({
+                "user": {"value": {"name": "mode", "condition": "2"}, "extra": 1},
+                "value": false,
+            }),
+            &props,
+        );
+        assert_eq!(resolved, serde_json::json!(true));
     }
 
     #[test]

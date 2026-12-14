@@ -360,3 +360,52 @@ fn passthrough_composition_with_zero_alpha_output_keeps_the_scene() {
         &px[i..i + 4]
     );
 }
+
+/// A particle layer must actually draw through the production
+/// particle pipeline (`SCENE_PARTICLE_WGSL` + the production
+/// `PARTICLE_ATTRS` vertex layout): the smoke example builds those
+/// pipelines but never renders a quad with them, so a layout/pipeline
+/// mismatch would only surface as missing particles in real scenes.
+/// No material texture is named, so the soft-dot fallback texture is
+/// drawn (the vertex path is identical either way).
+#[test]
+fn particle_layer_draws_lit_pixels() {
+    let t = TempDir::new("gpu-particle-layer");
+    t.write(
+        "particles/test.json",
+        // `starttime` prewarm spawns the instantaneous burst at load
+        // (the host steps systems per frame; `render_hdr` renders the
+        // load state, like a first frame after prewarm).
+        r#"{ "maxcount": 40, "starttime": 0.5,
+            "emitter": [ { "name": "boxrandom", "rate": 0, "instantaneous": 30,
+                           "distancemax": "2 2 0", "origin": "0 0 0" } ],
+            "initializer": [
+              { "name": "lifetimerandom", "min": 100, "max": 100 },
+              { "name": "sizerandom", "min": 10, "max": 14 },
+              { "name": "colorrandom", "min": "255 255 255", "max": "255 255 255" }
+            ],
+            "operator": [ { "name": "movement", "gravity": "0 0 0", "drag": 0 } ],
+            "renderer": [ { "name": "sprite" } ] }"#,
+    );
+    let scene = r#"{ "general": { "orthogonalprojection": { "width": 64, "height": 64 },
+                       "clearcolor": "0 0 0" },
+        "objects": [ { "name": "P", "particle": "particles/test.json",
+                       "origin": "32 32 0", "size": "64 64" } ] }"#;
+    let Some((px, diag, warnings)) = render_hdr(&t, scene, 64) else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    assert!(diag.is_empty(), "particle load diagnostics: {diag:?}");
+    assert!(warnings.is_empty(), "particle load warnings: {warnings:?}");
+    let lit = px
+        .chunks_exact(4)
+        .filter(|p| p[0] > 0.5 && p[1] > 0.5 && p[2] > 0.5)
+        .count();
+    assert!(lit > 40, "particle layer should light pixels, got {lit}");
+    let mid = ((32 * 64 + 32) * 4) as usize;
+    assert!(
+        px[mid..mid + 3].iter().any(|v| *v > 0.5),
+        "centre pixel should be lit by spawned particles: {:?}",
+        &px[mid..mid + 4]
+    );
+}

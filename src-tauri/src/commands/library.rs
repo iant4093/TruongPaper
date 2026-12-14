@@ -1181,9 +1181,20 @@ pub fn upsert_local(
     // batch joins it instead of failing to BEGIN inside one.
     let write_both = |conn: &rusqlite::Connection| -> Result<(), String> {
         db::upsert_discovered(conn, item)?;
+        // NULL the workshop id on the row `upsert_discovered` actually
+        // stored/refreshed: it resolves a canonical/trim twin to the
+        // stored spelling (`resolve_stored_wallpaper_id`), so keying
+        // this UPDATE by the discovered spelling missed that row (a
+        // padded/zero-padded twin kept its workshop id) and left the
+        // local row classified as a Workshop row. Resolve the same way
+        // here; fall back to the discovered spelling only when no
+        // stored row resolves (the INSERT spelling).
+        let stored_id = db::resolve_stored_wallpaper_id(conn, &item.wallpaper_id)
+            .map_err(|e| e.to_string())?
+            .unwrap_or_else(|| item.wallpaper_id.clone());
         conn.execute(
             "UPDATE wallpaper_configs SET workshop_id = NULL WHERE wallpaper_id = ?1",
-            [&item.wallpaper_id],
+            [&stored_id],
         )
         .map_err(|e| e.to_string())?;
         // Live-row marker INSIDE the same transaction, before commit:
@@ -3620,10 +3631,20 @@ fn import_aside_still_pending_for_dir(
         if std::fs::symlink_metadata(import_backup_discard_marker_path(&entry.path())).is_ok() {
             continue;
         }
-        return match import_backup_origin_identity(&entry.path()) {
+        // Any-aside pending check: one matching aside whose recorded
+        // origin IS this folder (already restored over it) must not
+        // mask a second aside for the same folder that is still
+        // pending restore — returning on the first match cleared the
+        // tombstone for a live row while the later aside's restore
+        // was still owed, again guessing the winner past the restored
+        // copy. Keep scanning: pending if ANY matching aside is.
+        let pending = match import_backup_origin_identity(&entry.path()) {
             Some(origin) => dir_identity_string(Path::new(dir)).as_deref() != Some(origin.as_str()),
             None => true,
         };
+        if pending {
+            return true;
+        }
     }
     false
 }

@@ -484,6 +484,68 @@ describe('node-env storage globals (no jsdom window)', () => {
     expect(desc?.configurable).toBe(false);
   });
 
+  it('round-48 #98: Storage.prototype own-property ORDER pin — length,clear,getItem,key,removeItem,setItem,constructor on BOTH providers', () => {
+    const s = nodeGlobal.sessionStorage as StorageLike;
+    const proto = Object.getPrototypeOf(s) as object;
+    expect(Object.getOwnPropertyNames(proto)).toEqual([
+      'length', 'clear', 'getItem', 'key', 'removeItem', 'setItem', 'constructor',
+    ]);
+  });
+
+  it('round-48 #98: symbol ACCESSOR/generic defineProperty — native legacy-platform shape on BOTH providers (accessor discarded, data backing undefined; no string item)', () => {
+    // Native Storage defines a symbol prop as a plain data backing:
+    // an accessor descriptor's getter is discarded (value undefined,
+    // writable/enumerable/configurable from the define), and a
+    // generic descriptor lands the same way. Neither creates a
+    // string item or counts toward length.
+    const s = nodeGlobal.sessionStorage as StorageLike & Record<string | symbol, unknown>;
+    s.clear();
+    const symAcc = Symbol('round48-acc');
+    expect(() => {
+      Object.defineProperty(s, symAcc, { get: () => 'must-not-read', configurable: true, enumerable: true });
+    }).not.toThrow();
+    expect(s[symAcc]).toBeUndefined();
+    expect(Object.getOwnPropertyDescriptor(s, symAcc)).toMatchObject({
+      value: undefined, writable: true, enumerable: true, configurable: true,
+    });
+    const symGen = Symbol('round48-gen');
+    expect(() => {
+      Object.defineProperty(s, symGen, { configurable: true, enumerable: true });
+    }).not.toThrow();
+    expect(s[symGen]).toBeUndefined();
+    expect(Object.getOwnPropertyDescriptor(s, symGen)).toMatchObject({
+      value: undefined, writable: true, enumerable: true, configurable: true,
+    });
+    expect(s.length).toBe(0);
+    expect(s.getItem('Symbol(round48-acc)')).toBeNull();
+    expect(Object.keys(s)).toEqual([]);
+  });
+
+  it('round-48 #98: reserved-name defineProperty (implicit descriptor) — item stored via getItem, interface wins reads, no own descriptor/keys entry (BOTH providers)', () => {
+    // A value define under a reserved name ('length', 'getItem')
+    // routes to item creation on the native legacy platform object:
+    // getItem sees it and length counts it, but the interface member
+    // keeps winning the named read and there is no own descriptor.
+    const s = nodeGlobal.sessionStorage as StorageLike & Record<string, unknown>;
+    s.clear();
+    Object.defineProperty(s, 'length', { value: 'len48', writable: true, enumerable: true });
+    expect(s.getItem('length')).toBe('len48');
+    expect(typeof s.length).toBe('number');
+    expect(s.length).toBe(1);
+    expect(Object.keys(s)).toEqual([]);
+    expect(Object.getOwnPropertyDescriptor(s, 'length')).toBeUndefined();
+    Object.defineProperty(s, 'getItem', { value: 'gi48', writable: true, enumerable: true });
+    expect(s.getItem('getItem')).toBe('gi48');
+    expect(typeof s.getItem).toBe('function');
+    expect(s.length).toBe(2);
+    expect(Object.getOwnPropertyDescriptor(s, 'getItem')).toBeUndefined();
+    expect(Object.keys(s)).toEqual([]);
+    s.removeItem('length');
+    s.removeItem('getItem');
+    expect(s.length).toBe(0);
+    expect(s.getItem('length')).toBeNull();
+  });
+
   // Round-47 #98 LAST LEG (file-local ordering is load-bearing): the
   // nc-define leg below leaves a non-configurable shadow backing on the
   // stub's proxy target (Node 22); no later leg in this file may run
@@ -518,5 +580,33 @@ describe('node-env storage globals (no jsdom window)', () => {
     // assertions after this point (documented stub divergence above).
     s.removeItem('nc-round47');
     expect(s.getItem('nc-round47')).toBeNull();
+  });
+
+  it('round-48 #98: reserved-name defineProperty with explicit configurable:false — define succeeds as item write, interface wins reads (LAST leg: stub shadow backing persists)', () => {
+    // Native: the define routes to item creation; 'length' still
+    // reads as the numeric count and 'getItem' still reads as the
+    // method, while getItem('length'/'getItem') returns the stored
+    // strings. Descriptor/keys views for a cf:false reserved define
+    // are NOT pinned (the stub's Proxy-invariant shadow backing
+    // necessarily diverges there, like the round-47 leg above); the
+    // interface-wins reads are the load-bearing behavior. This leg
+    // runs LAST in the file because the stub's shadow keys persist.
+    const s = nodeGlobal.sessionStorage as StorageLike & Record<string, unknown>;
+    s.clear();
+    expect(() => {
+      Object.defineProperty(s, 'length', { value: 'len48-cf', configurable: false, writable: true, enumerable: true });
+    }).not.toThrow();
+    expect(s.getItem('length')).toBe('len48-cf');
+    expect(typeof s.length).toBe('number');
+    expect(s.length).toBe(1);
+    expect(() => {
+      Object.defineProperty(s, 'getItem', { value: 'gi48-cf', configurable: false, writable: true, enumerable: true });
+    }).not.toThrow();
+    expect(typeof s.getItem).toBe('function');
+    expect(s.getItem('getItem')).toBe('gi48-cf');
+    expect(s.length).toBe(2);
+    expect(s.getItem('probe-still-works')).toBeNull();
+    s.setItem('probe-still-works', 'alive');
+    expect(s.getItem('probe-still-works')).toBe('alive');
   });
 });

@@ -1399,9 +1399,12 @@ impl ForeignHtmlStack {
         match tag {
             "p" | "button" => self.has_scope_stop_above(idx) || above(&self.button_scope_slots),
             "li" => self.has_scope_stop_above(idx) || above(&self.list_scope_slots),
-            // Table scope also bounds `td`/`th` searches (the in-cell
-            // end-tag rule): `html`/`table`/`template` only.
-            "table" | "td" | "th" => above(&self.table_scope_slots),
+            // Table scope also bounds `td`/`th`/`tr`/section searches
+            // (the in-cell/in-row/in-table-body end-tag rules):
+            // `html`/`table`/`template` only.
+            "table" | "td" | "th" | "tr" | "tbody" | "thead" | "tfoot" => {
+                above(&self.table_scope_slots)
+            }
             _ => self.has_scope_stop_above(idx),
         }
     }
@@ -1416,7 +1419,9 @@ impl ForeignHtmlStack {
         match tag {
             "p" | "button" => self.has_scope_stop_seq_gt(seq) || seq_gt(&self.button_scope_slots),
             "li" => self.has_scope_stop_seq_gt(seq) || seq_gt(&self.list_scope_slots),
-            "table" | "td" | "th" => seq_gt(&self.table_scope_slots),
+            "table" | "td" | "th" | "tr" | "tbody" | "thead" | "tfoot" => {
+                seq_gt(&self.table_scope_slots)
+            }
             _ => self.has_scope_stop_seq_gt(seq),
         }
     }
@@ -2379,6 +2384,47 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                 "a" => {
                     foreign_html_close_in_segment(stack, depth, "a", boundary_seq, cross_blocked);
                 }
+                // Table modes: a cell start closes an open cell, a row
+                // start closes the open cell and row, and a section
+                // start closes the open cell, row, and section (the
+                // in-cell / in-row / in-table-body start-tag rules).
+                // Each close is scope-bound (table scope for cells)
+                // and generates implied ends above its target.
+                "td" | "th" => {
+                    foreign_html_close_in_segment(stack, depth, "td", boundary_seq, cross_blocked);
+                    foreign_html_close_in_segment(stack, depth, "th", boundary_seq, cross_blocked);
+                }
+                "tr" => {
+                    foreign_html_close_in_segment(stack, depth, "td", boundary_seq, cross_blocked);
+                    foreign_html_close_in_segment(stack, depth, "th", boundary_seq, cross_blocked);
+                    foreign_html_close_in_segment(stack, depth, "tr", boundary_seq, cross_blocked);
+                }
+                "tbody" | "thead" | "tfoot" => {
+                    foreign_html_close_in_segment(stack, depth, "td", boundary_seq, cross_blocked);
+                    foreign_html_close_in_segment(stack, depth, "th", boundary_seq, cross_blocked);
+                    foreign_html_close_in_segment(stack, depth, "tr", boundary_seq, cross_blocked);
+                    foreign_html_close_in_segment(
+                        stack,
+                        depth,
+                        "tbody",
+                        boundary_seq,
+                        cross_blocked,
+                    );
+                    foreign_html_close_in_segment(
+                        stack,
+                        depth,
+                        "thead",
+                        boundary_seq,
+                        cross_blocked,
+                    );
+                    foreign_html_close_in_segment(
+                        stack,
+                        depth,
+                        "tfoot",
+                        boundary_seq,
+                        cross_blocked,
+                    );
+                }
                 "option" => {
                     pop_segment_top_if(stack, &["option"]);
                 }
@@ -2443,7 +2489,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
             tag: &str,
             special: &[&str],
         ) -> bool {
-            const SPECIFIC: [&str; 35] = [
+            const SPECIFIC: [&str; 41] = [
                 "address",
                 "applet",
                 "article",
@@ -2476,6 +2522,12 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                 "ul",
                 "form",
                 "table",
+                "td",
+                "th",
+                "tr",
+                "tbody",
+                "thead",
+                "tfoot",
                 "p",
                 "li",
                 "dd",
@@ -2509,10 +2561,12 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                         .segment_rposition(depth, "select")
                         .is_some_and(|sel| sel > pos)
             };
-            // `td`/`th` join the specific branch via the in-cell rule:
-            // they pop through intervening SPECIAL elements (below)
-            // instead of taking the any-other SPECIAL-blocked walk.
-            if SPECIFIC.contains(&tag) || is_heading || tag == "dt" || matches!(tag, "td" | "th") {
+            // The table family (`td`/`th`/`tr`/sections, in SPECIFIC
+            // above) joins the specific branch via the in-cell /
+            // in-row / in-table-body rules: they pop through
+            // intervening SPECIAL elements (below) instead of taking
+            // the any-other SPECIAL-blocked walk.
+            if SPECIFIC.contains(&tag) || is_heading || tag == "dt" {
                 let exclude = if matches!(tag, "li" | "dd" | "dt" | "p" | "button") {
                     Some(tag)
                 } else {
@@ -2677,7 +2731,9 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
             match tag {
                 "p" | "button" => &BUTTON_SCOPE_STOP_TAGS,
                 "li" => &LIST_ITEM_SCOPE_STOP_TAGS,
-                "table" | "td" | "th" => &TABLE_SCOPE_STOP_TAGS,
+                "table" | "td" | "th" | "tr" | "tbody" | "thead" | "tfoot" => {
+                    &TABLE_SCOPE_STOP_TAGS
+                }
                 _ => &HTML_SCOPE_STOP_TAGS,
             }
         }
@@ -2686,7 +2742,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
         // rule is the br/p breakout above): these pop through their match
         // anywhere in scope, including an HTML ancestor below the current
         // foreign root.
-        const IN_BODY_ANCESTOR_END_TAGS: [&str; 41] = [
+        const IN_BODY_ANCESTOR_END_TAGS: [&str; 47] = [
             "address",
             "applet",
             "article",
@@ -2719,6 +2775,12 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
             "ul",
             "form",
             "table",
+            "td",
+            "th",
+            "tr",
+            "tbody",
+            "thead",
+            "tfoot",
             "li",
             "dd",
             "dt",
@@ -3041,6 +3103,29 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                 "a" => {
                     html_ancestor_close_in(stack, counts, seqs, base, "a", cross_blocked);
                 }
+                // Table modes: a cell start closes an open cell, a row
+                // start closes the open cell and row, and a section
+                // start closes the open cell, row, and section (the
+                // in-cell / in-row / in-table-body start-tag rules).
+                // Each close is scope-bound (table scope for cells)
+                // and generates implied ends above its target.
+                "td" | "th" => {
+                    html_ancestor_close_in(stack, counts, seqs, base, "td", cross_blocked);
+                    html_ancestor_close_in(stack, counts, seqs, base, "th", cross_blocked);
+                }
+                "tr" => {
+                    html_ancestor_close_in(stack, counts, seqs, base, "td", cross_blocked);
+                    html_ancestor_close_in(stack, counts, seqs, base, "th", cross_blocked);
+                    html_ancestor_close_in(stack, counts, seqs, base, "tr", cross_blocked);
+                }
+                "tbody" | "thead" | "tfoot" => {
+                    html_ancestor_close_in(stack, counts, seqs, base, "td", cross_blocked);
+                    html_ancestor_close_in(stack, counts, seqs, base, "th", cross_blocked);
+                    html_ancestor_close_in(stack, counts, seqs, base, "tr", cross_blocked);
+                    html_ancestor_close_in(stack, counts, seqs, base, "tbody", cross_blocked);
+                    html_ancestor_close_in(stack, counts, seqs, base, "thead", cross_blocked);
+                    html_ancestor_close_in(stack, counts, seqs, base, "tfoot", cross_blocked);
+                }
                 "option" => {
                     pop_top_if(stack, counts, seqs, &["option"]);
                 }
@@ -3090,7 +3175,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
             tag: &str,
             special: &[&str],
         ) -> bool {
-            const SPECIFIC: [&str; 35] = [
+            const SPECIFIC: [&str; 41] = [
                 "address",
                 "applet",
                 "article",
@@ -3123,6 +3208,12 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                 "ul",
                 "form",
                 "table",
+                "td",
+                "th",
+                "tr",
+                "tbody",
+                "thead",
+                "tfoot",
                 "p",
                 "li",
                 "dd",
@@ -3155,9 +3246,11 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                 !matches!(tag, "select" | "script")
                     && rpos_fresh(counts, "select").is_some_and(|sel_pos| sel_pos > pos)
             };
-            // `td`/`th` join via the in-cell rule (table scope, pop
-            // through SPECIAL elements), not the any-other walk below.
-            if SPECIFIC.contains(&tag) || is_heading || tag == "dt" || matches!(tag, "td" | "th") {
+            // The table family (`td`/`th`/`tr`/sections, in SPECIFIC
+            // above) joins via the in-cell / in-row / in-table-body
+            // rules (table scope, pop through SPECIAL elements), not
+            // the any-other walk below.
+            if SPECIFIC.contains(&tag) || is_heading || tag == "dt" {
                 let scope_blocked = |counts: &NameIndex, pos: usize| {
                     scope_stop_tags_for(tag)
                         .iter()
@@ -3330,9 +3423,12 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                 // those blockers entirely.
                 // Foreign scope stops (default list) block every scope
                 // except table scope, whose list has no foreign stops.
-                let integration_above = !matches!(tag, "table" | "td" | "th")
-                    && foreign_elem_integration.partition_point(|&p| p < elem_base)
-                        < foreign_elem_integration.len();
+                let integration_above = !matches!(
+                    tag,
+                    "table" | "td" | "th" | "tr" | "tbody" | "thead" | "tfoot"
+                ) && foreign_elem_integration
+                    .partition_point(|&p| p < elem_base)
+                    < foreign_elem_integration.len();
                 let target_seq = foreign_html_stack.seq_at(idx);
                 let ordinary_stop_above = scope_stop_tags_for(tag)
                     .iter()
@@ -3455,7 +3551,10 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                     || foreign_html_stack.has_name_seq_gt("select", target_seq));
             if select_blocked
                 || special_blocked
-                || (!matches!(tag, "table" | "td" | "th") && !foreign_elem_integration.is_empty())
+                || (!matches!(
+                    tag,
+                    "table" | "td" | "th" | "tr" | "tbody" | "thead" | "tfoot"
+                ) && !foreign_elem_integration.is_empty())
                 || foreign_html_stack.has_scope_stop_seq_gt_for(tag, target_seq)
                 || scope_stop_tags_for(tag)
                     .iter()
@@ -3631,13 +3730,25 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
         // popping both on every close let alternating ordinary/
         // foreign nested templates prematurely pop the outer marker.)
         enum TemplateMarker {
-            Html(usize),
+            // Previous HTML base, plus the foreign-stack lengths when
+            // the nested template opened: closing the inner template
+            // pops THROUGH every foreign entry opened inside it (the
+            // depth-1 close truncates all three foreign stacks to
+            // their template-open bases the same way), so a nested
+            // close must restore all of them, not just the ordinary
+            // ancestor marker.
+            Html(usize, usize, usize, usize),
             Foreign(usize),
         }
         let mut template_marker_stack: Vec<TemplateMarker> = Vec::new();
         macro_rules! push_nested_template_marker {
             () => {{
-                template_marker_stack.push(TemplateMarker::Html(template_html_base));
+                template_marker_stack.push(TemplateMarker::Html(
+                    template_html_base,
+                    foreign_elem_stack.len(),
+                    foreign_stack.len(),
+                    foreign_html_stack.open.len(),
+                ));
                 html_ancestor_push(
                     &mut html_ancestor_stack,
                     &mut html_ancestor_counts,
@@ -3652,7 +3763,12 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
             () => {{
                 if let Some(marker) = template_marker_stack.pop() {
                     match marker {
-                        TemplateMarker::Html(prev_base) => {
+                        TemplateMarker::Html(
+                            prev_base,
+                            foreign_elem_base,
+                            foreign_root_base,
+                            foreign_html_base,
+                        ) => {
                             let marker_len = template_html_base.min(html_ancestor_stack.len());
                             if marker_len > 0
                                 && html_ancestor_stack.get(marker_len - 1).map(String::as_str)
@@ -3664,6 +3780,34 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                     &mut html_ancestor_seqs,
                                     marker_len - 1,
                                 );
+                                // Pop through the foreign entries opened
+                                // inside the inner template too: without
+                                // this, `</template>` at depth > 1 left
+                                // foreign elements/roots (and HTML
+                                // elements inside them) open past the
+                                // inner template's close, so following
+                                // tokens were still judged as inside
+                                // that foreign content. (Gated on the
+                                // template entry still being present:
+                                // on a desync the recorded bases are
+                                // stale and must not eat outer entries
+                                // opened after the inner close.)
+                                let keep_elem = foreign_elem_base.min(foreign_elem_stack.len());
+                                let keep_root = foreign_root_base.min(foreign_stack.len());
+                                let keep_html =
+                                    foreign_html_base.min(foreign_html_stack.open.len());
+                                foreign_elem_truncate(
+                                    &mut foreign_elem_stack,
+                                    &mut foreign_elem_counts,
+                                    &mut foreign_elem_integration,
+                                    keep_elem,
+                                );
+                                foreign_stack_truncate(
+                                    &mut foreign_stack,
+                                    &mut foreign_counts,
+                                    keep_root,
+                                );
+                                foreign_html_stack.truncate(keep_html);
                             }
                             template_html_base = prev_base.min(html_ancestor_stack.len());
                         }
@@ -3671,7 +3815,27 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                             if mpos < foreign_html_stack.open.len()
                                 && foreign_html_stack.open[mpos] == "template"
                             {
+                                // The marker entry recorded the
+                                // foreign-element/root lengths when the
+                                // nested template opened: pop through
+                                // foreign entries opened inside it as
+                                // well (mirror of the Html arm above).
+                                let elem_base = foreign_html_stack.elem_lens[mpos];
+                                let root_base = foreign_html_stack.depths[mpos];
                                 foreign_html_stack.truncate(mpos);
+                                let keep_elem = elem_base.min(foreign_elem_stack.len());
+                                let keep_root = root_base.min(foreign_stack.len());
+                                foreign_elem_truncate(
+                                    &mut foreign_elem_stack,
+                                    &mut foreign_elem_counts,
+                                    &mut foreign_elem_integration,
+                                    keep_elem,
+                                );
+                                foreign_stack_truncate(
+                                    &mut foreign_stack,
+                                    &mut foreign_counts,
+                                    keep_root,
+                                );
                             }
                         }
                     }
@@ -3894,6 +4058,21 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                 // flag, as in ordinary text.
                 match lower_bytes[i] {
                     b']' => {
+                        // A `]` run already at the terminator length
+                        // makes THIS bracket surplus character data
+                        // (the `]]>` terminator pair itself emits no
+                        // character token): surplus brackets are
+                        // non-whitespace text and clear frameset-ok
+                        // exactly like the default arm below. Brackets
+                        // still in the candidate terminator run emit
+                        // nothing yet — if a non-`>` byte follows, that
+                        // byte's default-arm handling clears the flag.
+                        if cdata_brackets >= 2 {
+                            if template_depth == 0 {
+                                body_inserted = true;
+                            }
+                            frameset_ok = false;
+                        }
                         cdata_brackets = (cdata_brackets + 1).min(2);
                         i += 1;
                     }
@@ -8179,6 +8358,52 @@ mod tests {
         assert!(
             parse_browse_page(&font_eq).is_err(),
             "leading-= font breakout makes the decoy the marker"
+        );
+    }
+
+    #[test]
+    fn round48_table_family_template_popthrough_and_cdata_bracket_cases() {
+        let real = fixture(json!([
+            {"publishedfileid":"1234567890","consumer_appid":431960,"title":"Ocean"}
+        ]));
+        // `</tr>` / `</tbody>` are table-scope specific end tags: they
+        // pop through the open cell and the foreign root (like the
+        // in-cell `</td>`), landing the real marker on an HTML node.
+        for end in ["tr", "tbody"] {
+            let page = parse_browse_page(&format!("<table><tbody><tr><td><svg><g></{end}>{real}"))
+                .unwrap_or_else(|e| panic!("</{end}> pop-through must parse: {e}"));
+            assert_eq!(page.items[0].preview.title, "Ocean", "</{end}>");
+        }
+        // Cell/row/section START tags auto-close the open cell, row,
+        // and section: the second `<td>` closes the first cell (and
+        // the div inside it), so the later `</td>` pops the SECOND
+        // cell through the svg and the real marker counts.
+        let cell_start = format!("<table><tr><td><div><td><svg><g></td></tr></table>{real}");
+        let page = parse_browse_page(&cell_start).expect("td start auto-close parses");
+        assert_eq!(page.items[0].preview.title, "Ocean");
+        let row_start = format!("<table><tr><td><svg><g><tr><td></td></tr></table>{real}");
+        let page = parse_browse_page(&row_start).expect("tr start auto-close parses");
+        assert_eq!(page.items[0].preview.title, "Ocean");
+        // Nested `</template>` (depth > 1) pops through foreign
+        // entries opened inside the INNER template: the svg opened
+        // inside the inner template leaves with its close, so the
+        // outer close and the real marker parse cleanly.
+        let nested_foreign =
+            format!("<template><template><svg><foreignObject><div></template></template>{real}");
+        let page = parse_browse_page(&nested_foreign).expect("nested template pop-through parses");
+        assert_eq!(page.items[0].preview.title, "Ocean");
+        // CDATA surplus bracket: `]]]>` emits the extra `]` as
+        // character data (non-whitespace), clearing frameset-ok so
+        // the frameset is ignored and the real marker counts. An
+        // EMPTY CDATA section emits no characters: frameset-ok
+        // survives, the frameset latches, and the marker is inert.
+        let surplus = format!("<svg><![CDATA[]]]]> </svg><frameset>{real}</frameset>");
+        let page = parse_browse_page(&surplus).expect("surplus CDATA bracket clears frameset-ok");
+        assert_eq!(page.items[0].preview.title, "Ocean");
+        let empty = format!("<svg><![CDATA[]]></svg><frameset>{real}</frameset>");
+        assert!(
+            parse_browse_page(&empty).is_err(),
+            "empty CDATA section emits no character token, frameset latches"
         );
     }
 

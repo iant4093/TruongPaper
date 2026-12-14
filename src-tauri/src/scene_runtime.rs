@@ -1979,11 +1979,14 @@ impl SceneRuntime {
         // trap in this phase): the read-path strike below handles these.
         let mut trapped: Vec<String> = Vec::new();
         // Layers with no enabled owner at read-back time: verified by
-        // the same per-layer read (above), and a mismatch stays failed
-        // below instead of being accepted as synced by the
-        // owner-disabled drain path (that path is for owners the
-        // re-strikes themselves drained, not for layers that never had
-        // an enabled owner).
+        // the same per-layer read (above), and a mismatch is NOT
+        // accepted by the owner-disabled drain path below (that path
+        // is for owners the re-strikes themselves drained, not for
+        // layers that never had an enabled owner). It becomes
+        // tombstone-acceptable only after the re-strike loop below is
+        // exhausted with the layer still ownerless (see the accept
+        // loop): an ownerless freeze has no slot left to strike, so
+        // failing it forever would bail every frame behind it.
         let mut ownerless_at_readback: HashSet<String> = HashSet::new();
         for s in &changed {
             if !self.layer_has_enabled_owner(&s.name) {
@@ -2073,12 +2076,16 @@ impl SceneRuntime {
                         .map(|owner| (s.name.clone(), owner))
                 })
                 .collect();
+            // Layers whose re-strike sync itself trapped: lifted out of
+            // the loop so the accept loop below can tell an exhausted
+            // re-strike (full rounds, or the no-enabled-owner break)
+            // from one cut short by a trap.
+            let mut restrike_trapped: HashSet<String> = HashSet::new();
             if !failed_states.is_empty() {
-                let mut trapped_layers: HashSet<String> = HashSet::new();
                 for _ in 0..HANDLER_ERROR_STRIKES {
                     let mut any_owner_enabled = false;
                     for state in &failed_states {
-                        if trapped_layers.contains(&state.name)
+                        if restrike_trapped.contains(&state.name)
                             || !self.layer_has_enabled_owner(&state.name)
                         {
                             continue;
@@ -2100,7 +2107,7 @@ impl SceneRuntime {
                             .is_err()
                         {
                             self.strike_layer_exchange();
-                            trapped_layers.insert(state.name.clone());
+                            restrike_trapped.insert(state.name.clone());
                             continue;
                         }
                         self.drop_disabled_slots(DisableContext::LayerExchange);
@@ -2141,15 +2148,31 @@ impl SceneRuntime {
                     name,
                     owner_slots.get(name).map(|s| s.as_str()),
                 );
-                // An ownerless-at-readback mismatch stays failed: it was
+                // An ownerless-at-readback mismatch stays failed only
+                // while it is still ownerless-unresolved: it was
                 // verified by read-back and did not land, and no owner
-                // drain explains it (see `ownerless_at_readback`).
-                if ownerless_at_readback.contains(name)
+                // drain explains it (see `ownerless_at_readback`). But
+                // once the re-strike loop above is exhausted (full
+                // rounds, or the no-enabled-owner break) with the layer
+                // STILL ownerless and untrapped by a re-strike sync,
+                // there is no slot left whose disable could unfreeze
+                // it — the freeze is irreversible and ownerless, so
+                // tombstone it into `wedged_layers` and accept it as
+                // synced (the wedged-accept below) instead of bailing
+                // every frame behind it forever. An owner that appeared
+                // since read-back, or a trapping re-strike, keeps it
+                // failed for the next push's fresh verification.
+                let ownerless_exhausted_accept = ownerless_at_readback.contains(name)
+                    && !owner_enabled
+                    && !restrike_trapped.contains(name);
+                if (ownerless_at_readback.contains(name) && !ownerless_exhausted_accept)
                     || (owner_enabled && !wedger_disabled && !self.wedged_layers.contains(name))
                 {
                     still_failed.push(name.clone());
                 } else if let Some(s) = changed.iter().find(|s| &s.name == name) {
-                    if owner_enabled && wedger_disabled && !self.wedged_layers.contains(name) {
+                    if ((owner_enabled && wedger_disabled) || ownerless_exhausted_accept)
+                        && !self.wedged_layers.contains(name)
+                    {
                         self.wedged_layers.push(name.clone());
                     }
                     self.record_synced(s);

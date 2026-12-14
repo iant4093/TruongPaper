@@ -85,24 +85,25 @@ if (typeof (g as { window?: unknown }).window === 'undefined' && !('sessionStora
     throw new TypeError('Illegal constructor');
   }
   Object.defineProperty(StorageStub, 'name', { value: 'Storage', configurable: true });
+  // Round-48 #98: own-property ORDER on the prototype matches the
+  // native Storage.prototype enumeration (length, clear, getItem, key,
+  // removeItem, setItem, constructor — the constructor define below
+  // appends last), pinned by tests/setupNode.test.ts. The literal
+  // order here IS the own-key order, so keep it native-shaped.
   const sessionStorageProto = {
+    // Round-46 #98: the length getter is brand-checked exactly like
+    // the methods — invoked with any receiver other than the stub
+    // (e.g. the destructured prototype getter called with a foreign
+    // `this`) it throws the native Illegal-invocation TypeError
+    // instead of leaking the stub's item count.
+    get length() { brandCheck.call(this, 'length'); return data.size; },
+    clear: function () { brandCheck.call(this, 'clear'); data.clear(); },
     getItem: function (...args: [key?: unknown]) {
       brandCheck.call(this, 'getItem');
       requiredArgs('getItem', 1, args.length);
       const k = toDomString(args[0]);
       return data.has(k) ? (data.get(k) as string) : null;
     },
-    setItem: function (...args: [key?: unknown, value?: unknown]) {
-      brandCheck.call(this, 'setItem');
-      requiredArgs('setItem', 2, args.length);
-      data.set(toDomString(args[0]), toDomString(args[1]));
-    },
-    removeItem: function (...args: [key?: unknown]) {
-      brandCheck.call(this, 'removeItem');
-      requiredArgs('removeItem', 1, args.length);
-      data.delete(toDomString(args[0]));
-    },
-    clear: function () { brandCheck.call(this, 'clear'); data.clear(); },
     key: function (...args: [index?: unknown]) {
       brandCheck.call(this, 'key');
       // WebIDL unsigned-long (ToUint32) conversion: Number → truncate
@@ -120,12 +121,16 @@ if (typeof (g as { window?: unknown }).window === 'undefined' && !('sessionStora
         : 0;
       return [...data.keys()][i] ?? null;
     },
-    // Round-46 #98: the length getter is brand-checked exactly like
-    // the methods — invoked with any receiver other than the stub
-    // (e.g. the destructured prototype getter called with a foreign
-    // `this`) it throws the native Illegal-invocation TypeError
-    // instead of leaking the stub's item count.
-    get length() { brandCheck.call(this, 'length'); return data.size; },
+    removeItem: function (...args: [key?: unknown]) {
+      brandCheck.call(this, 'removeItem');
+      requiredArgs('removeItem', 1, args.length);
+      data.delete(toDomString(args[0]));
+    },
+    setItem: function (...args: [key?: unknown, value?: unknown]) {
+      brandCheck.call(this, 'setItem');
+      requiredArgs('setItem', 2, args.length);
+      data.set(toDomString(args[0]), toDomString(args[1]));
+    },
   };
   Object.defineProperty(sessionStorageProto, 'constructor', {
     value: StorageStub, writable: true, configurable: true,
@@ -182,6 +187,16 @@ if (typeof (g as { window?: unknown }).window === 'undefined' && !('sessionStora
     },
     get(target, prop, receiver) {
       if (typeof prop === 'symbol' && symbolData.has(prop)) return symbolData.get(prop);
+      // Round-48 #98: reserved names read the INTERFACE member even
+      // when a non-configurable shadow backing exists on the target
+      // (a cf:false define of 'length'/'getItem' must not shadow the
+      // getter/method with the stored item string — interface wins,
+      // exactly like the native legacy platform object). Resolving
+      // through the prototype with the proxy as receiver keeps the
+      // brand-checked length getter/methods working.
+      if (typeof prop === 'string' && RESERVED_NAMES.has(prop)) {
+        return Reflect.get(sessionStorageProto, prop, receiver);
+      }
       // nc-shadow backing values are suppressed once the item itself is
       // gone (removeItem/clear): the stale target value must not resurface
       // as a named read after the item left the Map.
@@ -243,6 +258,13 @@ if (typeof (g as { window?: unknown }).window === 'undefined' && !('sessionStora
       // the raw value on the side map (round-47 #98, set-trap parity).
       if (typeof prop === 'symbol') {
         if (descriptor && 'value' in descriptor) symbolData.set(prop, descriptor.value);
+        // Round-48 #98: a symbol ACCESSOR/generic descriptor defines
+        // like the native legacy platform object: the accessor is
+        // discarded and the prop lands as a plain data backing with
+        // value undefined (descriptor reports writable/enumerable/
+        // configurable from the define). Storing undefined on the
+        // side map reproduces that read/descriptor shape.
+        else if (descriptor) symbolData.set(prop, undefined);
         return true;
       }
       if (!descriptor || !('value' in descriptor)) return true;
@@ -253,6 +275,10 @@ if (typeof (g as { window?: unknown }).window === 'undefined' && !('sessionStora
       // this trap returns true (the native define succeeds as an item
       // write). Implicit (omitted-configurable) descriptors pass the
       // invariant without a shadow and stay Map-only as before.
+      // Round-48 #98: reserved names keep the shadow ONLY as the
+      // invariant backing — the get trap above resolves reserved
+      // reads through the prototype, so the interface member wins
+      // over the shadow's stored string exactly like the native.
       if (descriptor.configurable === false) {
         try {
           if (shadowProps.has(prop)) {

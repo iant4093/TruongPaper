@@ -1302,6 +1302,19 @@ it('uses column counts that fill a 30-result page evenly', async () => {
   for (const width of [300, 500, 800, 1100, 1300, 1800]) expect(30 % columnsFor(width)).toBe(0);
   expect(columnsFor(1200)).toBe(5);
   expect(columnsFor(700)).toBe(3);
+  // Round-48 #95: EXACT boundary asserts — the largest count whose
+  // tiles stay >=200px (width/n - 16 >= 200), at and just below each
+  // threshold (1296/1080/648/432 are the exact 6/5/3/2 thresholds).
+  expect(columnsFor(1296)).toBe(6); // 1296/6-16 = 200 exactly
+  expect(columnsFor(1295)).toBe(5);
+  expect(columnsFor(1800)).toBe(6);
+  expect(columnsFor(1080)).toBe(5); // 1080/5-16 = 200 exactly
+  expect(columnsFor(1079)).toBe(3);
+  expect(columnsFor(648)).toBe(3); // 648/3-16 = 200 exactly
+  expect(columnsFor(647)).toBe(2);
+  expect(columnsFor(432)).toBe(2); // 432/2-16 = 200 exactly
+  expect(columnsFor(431)).toBe(1);
+  expect(columnsFor(0)).toBe(1);
 });
 
 it('wires ResizeObserver width changes to the results grid columns', async () => {
@@ -1905,4 +1918,86 @@ it('round-47 #95: item/tag-ENTRY malformed legs — null/id-less items skipped (
   expect(screen.getByLabelText('Okay47')).toBeTruthy();
   expect(screen.queryByLabelText('Numeric47')).toBeNull();
   expect(screen.queryByLabelText('Dropped47')).toBeNull();
+});
+
+it('round-48 #95: guest SUCCESS-after-close leg — the latest probe resolving AFTER the preview closed still publishes into the store (badge survives for tiles/reopen) and never reopens the preview', async () => {
+  useAppStore.setState({ inspectedWorkshop: item, guestAvailability: {} });
+  let resolveProbe!: (v: Record<string, string>) => void;
+  invokeMock.mockImplementation(async (cmd: string) => {
+    if (cmd === 'steam_guest_availability') return new Promise<Record<string, string>>((resolve) => { resolveProbe = resolve; });
+    return {};
+  });
+  const view = render(<WorkshopPreviewModal />);
+  // Probe in flight: GG offer held disabled at the checking label.
+  const checking = await screen.findByRole('button', { name: 'Checking GGNetwork…' });
+  expect((checking as HTMLButtonElement).disabled).toBe(true);
+  // CLOSE the preview while the probe is still pending (no reopen:
+  // this probe stays the LATEST for the item).
+  await act(async () => { useAppStore.getState().closeWorkshopPreview(); });
+  expect(useAppStore.getState().inspectedWorkshop).toBeNull();
+  expect(useAppStore.getState().guestAvailability['1234567890']).toBeUndefined();
+  // The probe now SUCCEEDS after close: it publishes into the store
+  // even though nothing is mounted to show it…
+  await act(async () => { resolveProbe({ '1234567890': 'available' }); });
+  await act(async () => {});
+  expect(useAppStore.getState().guestAvailability['1234567890']).toBe('available');
+  // …and the preview stays closed (a late settle never resurrects
+  // it: the store preview stays null; the mounted component's
+  // exit-animation DOM is not the pin).
+  expect(useAppStore.getState().inspectedWorkshop).toBeNull();
+  view.unmount();
+});
+
+it('round-48 #96: search DEBOUNCE timer-reset leg — typing again inside the 450ms window re-arms the timer: nothing browses at the first deadline, exactly one browse (latest text) at the reset deadline', async () => {
+  vi.useFakeTimers();
+  render(<WorkshopBrowser />);
+  const input = screen.getByLabelText('Search Steam Workshop');
+  await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+  expect(screen.getByRole('button', { name: 'Preview Test mountain' })).toBeTruthy();
+  invokeMock.mockClear();
+  try {
+    fireEvent.change(input, { target: { value: 'moun' } });
+    await act(async () => { await vi.advanceTimersByTimeAsync(449); });
+    expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'steam_browse_workshop')).toBe(false);
+    // Second keystroke batch inside the window RESETS the timer.
+    fireEvent.change(input, { target: { value: 'mountain' } });
+    await act(async () => { await vi.advanceTimersByTimeAsync(449); });
+    // 898ms after the first change, 449ms after the second: a
+    // non-resetting mutant already browsed 'moun' at 450ms.
+    expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'steam_browse_workshop')).toBe(false);
+    await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'steam_browse_workshop')).toHaveLength(1);
+    expectLastBrowse({ query: expect.objectContaining({ search: 'mountain', page: 1 }) });
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('round-48 #96: sort DEFAULT + TYPE legs — initial query is trending/7d with the Period control live; most_subscribed/top_rated browse their exact sort values with Period gone, days preserved across the round trip', async () => {
+  render(<WorkshopBrowser />);
+  await screen.findByRole('button', { name: 'Preview Test mountain' });
+  // Default leg: trending sort, 7-day period, Period control present.
+  expectLastBrowse({ query: { search: '', sort: 'trending', page: 1, days: 7, tags: [] } });
+  expect(screen.getByRole('combobox', { name: 'Workshop sort' }).textContent).toContain('Trending');
+  expect(screen.getByRole('combobox', { name: 'Trending period' })).toBeTruthy();
+  // Move Period off-default so preservation is observable.
+  fireEvent.click(screen.getByRole('combobox', { name: 'Trending period' }));
+  await act(async () => { fireEvent.click(await screen.findByRole('option', { name: 'This month' })); });
+  expectLastBrowse({ query: { search: '', sort: 'trending', page: 1, days: 30, tags: [] } });
+  // most_subscribed: exact sort value in the query, Period control gone.
+  fireEvent.click(screen.getByRole('combobox', { name: 'Workshop sort' }));
+  await act(async () => { fireEvent.click(await screen.findByRole('option', { name: 'Most subscribed' })); });
+  expectLastBrowse({ query: { search: '', sort: 'most_subscribed', page: 1, days: 30, tags: [] } });
+  expect(screen.getByRole('combobox', { name: 'Workshop sort' }).textContent).toContain('Most subscribed');
+  expect(screen.queryByRole('combobox', { name: 'Trending period' })).toBeNull();
+  // top_rated: same shape, its own exact value.
+  fireEvent.click(screen.getByRole('combobox', { name: 'Workshop sort' }));
+  await act(async () => { fireEvent.click(await screen.findByRole('option', { name: 'Top rated' })); });
+  expectLastBrowse({ query: { search: '', sort: 'top_rated', page: 1, days: 30, tags: [] } });
+  expect(screen.queryByRole('combobox', { name: 'Trending period' })).toBeNull();
+  // Back to trending: Period returns with the preserved 30 days.
+  fireEvent.click(screen.getByRole('combobox', { name: 'Workshop sort' }));
+  await act(async () => { fireEvent.click(await screen.findByRole('option', { name: 'Trending' })); });
+  expectLastBrowse({ query: { search: '', sort: 'trending', page: 1, days: 30, tags: [] } });
+  expect(screen.getByRole('combobox', { name: 'Trending period' }).textContent).toContain('This month');
 });

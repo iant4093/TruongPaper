@@ -2132,7 +2132,17 @@ impl RotationScheduler {
                 // draw retries) are user/launcher intent rather than timer
                 // rotations and still fire, exactly as the timer guard
                 // sits after the restore/forced branches in `plan`.
-                if m.renderable && (m.interval_secs != 0 || plan_runs_despite_suspended(&retry)) {
+                // The renderable gate gets the same exception: a
+                // despite-suspended retry (forced press, restore, photo
+                // draw retry) was already consumed at plan time, so
+                // holding it for renderability would strand it behind a
+                // suspension its fresh emission ignored — and
+                // `execute_plan`'s recheck exempts these plans from the
+                // suspended/unrenderable drop, so emitting is safe.
+                let runs_despite_suspended = plan_runs_despite_suspended(&retry);
+                if (m.renderable || runs_despite_suspended)
+                    && (m.interval_secs != 0 || runs_despite_suspended)
+                {
                     let playable_ids = self.playable_workshop_ids.as_ref();
                     // The retry was planned against an older snapshot: revalidate it
                     // against the current playlist (mode + playability + item identity)
@@ -8349,6 +8359,56 @@ mod tests {
             recovered[0].action,
             RotationAction::ShowPlaylistItem { index: 1, .. }
         ));
+    }
+
+    #[test]
+    fn due_retry_for_a_forced_press_runs_while_unrenderable() {
+        let _guard = MANUAL_NOTES_TEST_LOCK.lock();
+        let t0 = Instant::now();
+        // A forced "next" press failed and its retry comes due while the
+        // monitor is unrenderable (and the interval is "Never"): the
+        // despite-suspended exception must emit it anyway, like the fresh
+        // forced branch does — its pending state was consumed at plan time.
+        let mut s = RotationScheduler::new(0);
+        let monitors = [photo_tick("m", 0)];
+        s.plan(t0, &monitors, 0, false); // launch restore, consumed
+        s.note_force_next("m");
+        let forced = s.plan(secs(t0, 1), &monitors, 0, false);
+        assert_eq!(forced.len(), 1);
+        assert_eq!(forced[0].trigger, RotationTrigger::Manual);
+        assert!(plan_runs_despite_suspended(&forced[0]));
+        s.note_failed(forced[0].clone(), secs(t0, 1));
+        assert_eq!(s.retries.len(), 1);
+        let mut paused = photo_tick("m", 0);
+        paused.renderable = false;
+        let retried = s.plan(secs(t0, 1) + RETRY_DELAY, &[paused], 0, false);
+        assert_eq!(retried.len(), 1, "forced retry emits while unrenderable");
+        assert_eq!(retried[0].trigger, RotationTrigger::Manual);
+        assert!(
+            s.retries.is_empty(),
+            "the retry was consumed by its emission"
+        );
+
+        // Control: a normal timer retry has no exception and stays queued
+        // while unrenderable, then fires once renderable again.
+        let mut s = RotationScheduler::new(0);
+        let monitors = [photo_tick("m", 60)];
+        s.plan(t0, &monitors, 0, false);
+        let timer = s.plan(secs(t0, 60), &monitors, 0, false);
+        assert_eq!(timer.len(), 1);
+        assert!(!plan_runs_despite_suspended(&timer[0]));
+        s.note_failed(timer[0].clone(), secs(t0, 60));
+        let mut paused = photo_tick("m", 60);
+        paused.renderable = false;
+        let due = secs(t0, 60) + RETRY_DELAY;
+        assert!(s.plan(due, &[paused], 0, false).is_empty());
+        assert_eq!(s.retries.len(), 1, "timer retry stays queued, not executed");
+        let recovered = s.plan(due + NOT_RENDERABLE_RECHECK, &monitors, 0, false);
+        assert_eq!(
+            recovered.len(),
+            1,
+            "timer retry fires once renderable again"
+        );
     }
 
     #[test]

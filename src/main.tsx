@@ -67,10 +67,17 @@ function showBootError(error: unknown): void {
     if (root) { root.append(box); appended = true; }
   } catch { appended = false; }
   if (!appended) {
-    try {
-      document.body?.append(box);
-      appended = true;
-    } catch { appended = false; }
+    // Only mark appended when the append ACTUALLY happened: a null body
+    // (no document body yet) must fall through to the `<html>` fallback
+    // below instead of claiming success with nothing painted.
+    let bodyEl: Element | null = null;
+    try { bodyEl = document.body; } catch { bodyEl = null; }
+    if (bodyEl) {
+      try {
+        bodyEl.append(box);
+        appended = true;
+      } catch { appended = false; }
+    }
   }
   if (!appended) {
     try { document.documentElement?.append(box); } catch { /* nothing left to paint on */ }
@@ -84,7 +91,7 @@ async function boot() {
   // against it either way.
   if (import.meta.env.DEV) {
     try {
-      (await import('./dev/mockTauri')).installBrowserPreviewMocksIfNeeded();
+      await (await import('./dev/mockTauri')).installBrowserPreviewMocksIfNeeded();
     } catch { /* preview unavailable: boot continues on the real IPC */ }
   }
   const root = document.getElementById('root');

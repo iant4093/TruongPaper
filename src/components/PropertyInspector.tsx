@@ -6,7 +6,7 @@ import { open } from '@tauri-apps/plugin-dialog';
 import { open as openExternal } from '@tauri-apps/plugin-shell';
 import { ColorPicker, normalizeHex } from './ColorPicker';
 import { anyModalOpenInDom, useAnyModalOpen } from './WallpaperCard';
-import { FIT_MODE_LABEL } from '../lib/format';
+import { FIT_MODE_LABEL, rustTrim } from '../lib/format';
 import { toast } from '../store/feedback';
 import { adjustmentWriteKey, propertyWriteKey, wallpaperWrites } from '../lib/writeQueue';
 import type {
@@ -2740,7 +2740,7 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
                         reportDialogError(err);
                         return;
                       }
-                      if (typeof selected === 'string') {
+                      if (typeof selected === 'string' && rustTrim(selected) !== '') {
                         const value = prop.type === 'scenetexture' || prop.type === 'directory'
                           ? relativizeToInstallDir(selected, installDir)
                           : selected;

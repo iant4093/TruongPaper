@@ -523,4 +523,98 @@ describe('SettingsView updates (round-37 #14)', () => {
       expect((checkBtn() as HTMLButtonElement).disabled).toBe(false);
     }
   });
+
+  it('round-48 #95: AWAY-MID-CHECK settle — navigating away (unmount) during a check: the settle still clears the shared checking flag (resolve AND reject phases), and a remount shows clean enabled controls with the settled message', async () => {
+    // Phase A — RESOLVE while away.
+    {
+      let releaseCheck!: (found: unknown) => void;
+      const checkGate = new Promise<unknown>((resolve) => { releaseCheck = resolve; });
+      checkMock.mockImplementation(() => checkGate);
+      await renderSettings();
+      await act(async () => { fireEvent.click(checkBtn()); });
+      expect(checkMock).toHaveBeenCalledTimes(1);
+      expect(getSettingsBusyState().checking).toBe(true);
+      expect(checkBtn().textContent).toContain('Checking…');
+      cleanup(); // away mid-check: the view unmounts, the flight keeps running
+      expect(screen.queryByRole('button', { name: /Check for Updates|Checking…/ })).toBeNull();
+      await act(async () => { releaseCheck(null); });
+      await vi.waitFor(() => expect(getSettingsBusyState().checking).toBe(false));
+      // Remount: settled message from the shared registry, live controls.
+      await renderSettings();
+      expect(statusText()).toBe('You are on the latest version');
+      expect((checkBtn() as HTMLButtonElement).disabled).toBe(false);
+      expect(checkBtn().textContent).toContain('Check for Updates');
+      cleanup();
+    }
+    // Phase B — REJECT while away: the error lands in the shared
+    // registry and is what the remounted view shows; checking clears.
+    {
+      let rejectCheck!: (error: Error) => void;
+      const checkGate = new Promise<unknown>((_resolve, reject) => { rejectCheck = reject; });
+      checkMock.mockImplementation(() => checkGate);
+      const callsBefore = checkMock.mock.calls.length;
+      await renderSettings();
+      await act(async () => { fireEvent.click(checkBtn()); });
+      expect(checkMock.mock.calls.length).toBe(callsBefore + 1);
+      expect(getSettingsBusyState().checking).toBe(true);
+      cleanup(); // away mid-check again
+      await act(async () => { rejectCheck(new Error('check exploded48')); });
+      await vi.waitFor(() => expect(getSettingsBusyState().checking).toBe(false));
+      expect(getSettingsBusyState().updateMsg).toContain('check exploded48');
+      await renderSettings();
+      expect(statusText()).toContain('check exploded48');
+      expect((checkBtn() as HTMLButtonElement).disabled).toBe(false);
+    }
+  });
+
+  it('round-48 #96: settle-focus jsdom DROP-REPLAY legs (Check + Install) — focus DROPPED to <body> mid-flight (the real-browser disable drop, replayed) is handed back on settle', async () => {
+    const replayDropToBody = (btn: HTMLButtonElement) => {
+      // jsdom keeps focus on the now-disabled button and blur() on a
+      // disabled element is a no-op: temporarily un-disable to blur
+      // (the gpuPicker/localImport replay pattern), then restore.
+      btn.removeAttribute('disabled');
+      btn.blur();
+      btn.setAttribute('disabled', '');
+    };
+    // Check phase: focused Check → click disables → drop to body →
+    // settle replays focus to Check.
+    {
+      let releaseCheck!: (found: unknown) => void;
+      const checkGate = new Promise<unknown>((resolve) => { releaseCheck = resolve; });
+      checkMock.mockImplementation(() => checkGate);
+      await renderSettings();
+      const btn = checkBtn() as HTMLButtonElement;
+      await act(async () => { btn.focus(); });
+      expect(document.activeElement).toBe(btn);
+      await act(async () => { fireEvent.click(btn); });
+      expect(btn.disabled).toBe(true);
+      await act(async () => { replayDropToBody(btn); });
+      expect(document.activeElement).toBe(document.body); // drop precondition
+      await act(async () => { releaseCheck(null); });
+      await vi.waitFor(() => expect(statusText()).toBe('You are on the latest version'));
+      await vi.waitFor(() => expect(document.activeElement).toBe(checkBtn()));
+      expect(document.activeElement).not.toBe(document.body);
+      cleanup();
+    }
+    // Install phase: focused Install → click disables → drop to
+    // body → settle (installing+progress clear) replays to Install.
+    {
+      availableMock.mockReturnValue(FAKE_UPDATE);
+      let releaseInstall!: () => void;
+      const installGate = new Promise<void>((resolve) => { releaseInstall = resolve; });
+      installMock.mockImplementation(() => installGate);
+      await renderSettings();
+      const installBtn = () => screen.getByRole('button', { name: /Install 9\.9\.9/ }) as HTMLButtonElement;
+      await act(async () => { installBtn().focus(); });
+      expect(document.activeElement).toBe(installBtn());
+      await act(async () => { fireEvent.click(installBtn()); });
+      expect(installBtn().disabled).toBe(true);
+      await act(async () => { replayDropToBody(installBtn()); });
+      expect(document.activeElement).toBe(document.body);
+      await act(async () => { releaseInstall(); });
+      await vi.waitFor(() => expect(installBtn().disabled).toBe(false));
+      await vi.waitFor(() => expect(document.activeElement).toBe(installBtn()));
+      expect(document.activeElement).not.toBe(document.body);
+    }
+  });
 });

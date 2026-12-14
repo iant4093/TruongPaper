@@ -881,10 +881,16 @@ fn backup_before_migration(
                         alternate = Some(candidate);
                         break;
                     }
-                    Ok(_) if backup_is_valid(&candidate, old_version) => {
+                    Ok(_)
+                        if backup_is_distinct_from_live(&candidate, db_path)
+                            && backup_is_valid(&candidate, old_version) =>
+                    {
                         // A valid snapshot already published under this
                         // alternate name: keep it (oldest wins, exactly
-                        // like the primary-name fast path above).
+                        // like the primary-name fast path above — including
+                        // the distinct-from-live gate, so an alternate name
+                        // hard/symlinked to the live DB is never kept as the
+                        // snapshot while the migration proceeds over it).
                         let _ = std::fs::remove_file(&tmp);
                         return Ok(());
                     }
@@ -1041,10 +1047,17 @@ enum SchemaIntact {
 fn type_affinity_matches(declared: &str, definition: &str) -> bool {
     let expected = definition.split_whitespace().next().unwrap_or_default();
     let declared = declared.to_ascii_uppercase();
-    if expected.eq_ignore_ascii_case("INTEGER") {
-        declared.contains("INT")
-    } else if expected.eq_ignore_ascii_case("TEXT") {
-        declared.contains("TEXT") || declared.contains("CHAR") || declared.contains("CLOB")
+    // SQLite affinity precedence: a type containing `INT` is INTEGER
+    // affinity FIRST, ahead of any CHAR/CLOB/TEXT substring — a declared
+    // `TEXTINT`/`CHARINT` column is an INTEGER column, so checking the
+    // TEXT substrings for a TEXT expectation (without the INT precedence)
+    // wrongly admitted it as TEXT.
+    if declared.contains("INT") {
+        expected.eq_ignore_ascii_case("INTEGER")
+    } else if declared.contains("TEXT") || declared.contains("CHAR") || declared.contains("CLOB") {
+        expected.eq_ignore_ascii_case("TEXT")
+    } else if expected.eq_ignore_ascii_case("INTEGER") || expected.eq_ignore_ascii_case("TEXT") {
+        false
     } else {
         true
     }
@@ -1083,8 +1096,12 @@ fn index_list(conn: &Connection, table: &str) -> rusqlite::Result<Vec<(String, i
 }
 
 /// The column names of `index` in key order via
-/// `PRAGMA index_xinfo` (expression columns, which have no name, read
-/// as empty and so never match an expected column list). The rowid
+/// `PRAGMA index_xinfo`, compared in full (every key row counts):
+/// expression columns (`cid = -2`, which have no name and read as
+/// empty) are INCLUDED as an empty entry, so an index over an
+/// expression never matches an expected plain-column list — skipping
+/// them used to read `(lower(x))` as an empty/no-column index (or, in a
+/// mixed index, as just its plain columns). Only the rowid
 /// pseudo-column row (`cid = -1`, present on rowid-table autoindexes)
 /// is skipped: it is not an indexed column.
 fn index_columns(conn: &Connection, index: &str) -> rusqlite::Result<Vec<String>> {
@@ -1098,7 +1115,7 @@ fn index_columns(conn: &Connection, index: &str) -> rusqlite::Result<Vec<String>
     let mut columns = Vec::new();
     for row in rows {
         let (cid, name) = row?;
-        if cid >= 0 {
+        if cid >= 0 || cid == -2 {
             columns.push(name);
         }
     }

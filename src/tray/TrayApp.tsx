@@ -42,8 +42,14 @@ export const TrayApp: React.FC = () => {
     switchFailsafeTimersRef.current.forEach((timer) => window.clearTimeout(timer));
     switchFailsafeTimersRef.current.clear();
   }, []);
-  const itemTuple = (m: MonitorInfo | undefined, ps: PhotoStatus | null | undefined): string =>
-    m ? `${sourceKey(m.activeSource)}|${m.activeWallpaperId ?? ''}|${ps?.currentPhotoByMonitor?.[m.monitorId]?.id ?? ''}` : '';
+  const itemTuple = (m: MonitorInfo | undefined, ps: PhotoStatus | null | undefined): string => {
+    // Guarded: a hostile monitor/photo entry (throwing `activeSource` /
+    // `monitorId` getter, a nullish source) degrades to the empty tuple
+    // instead of escaping the watcher/showPhotos paths.
+    try {
+      return m ? `${sourceKey(m.activeSource)}|${m.activeWallpaperId ?? ''}|${ps?.currentPhotoByMonitor?.[m.monitorId]?.id ?? ''}` : '';
+    } catch { return ''; }
+  };
   const [pausingMonitorIds, setPausingMonitorIds] = useState<ReadonlySet<string>>(new Set());
   // Photo-favorite write in flight, keyed by photo id: a second click while
   // the write runs must not race a duplicate toggle.
@@ -182,9 +188,32 @@ export const TrayApp: React.FC = () => {
     return () => document.removeEventListener('keydown', onKey);
   }, []);
 
-  const activeMonitor = monitors.find((monitor) => monitor.monitorId === selectedMonitorId) ?? monitors[0];
-  const activeMonitorId = activeMonitor?.monitorId;
-  const isPaused = activeMonitor?.userPaused ?? false;
+  const activeMonitor = ((): MonitorInfo | undefined => {
+    // Guarded derivation: a foreign non-array list, a hostile `find`
+    // iteration step, or a throwing per-entry `monitorId` getter degrades
+    // to the first readable entry (then undefined) instead of escaping
+    // render into the tray boundary.
+    try {
+      if (!Array.isArray(monitors)) return undefined;
+      for (const monitor of monitors) {
+        try {
+          if (monitor?.monitorId === selectedMonitorId) return monitor;
+        } catch { /* keep scanning: a hostile entry is simply not the match */ }
+      }
+      try { return monitors[0]; } catch { return undefined; }
+    } catch {
+      try { return Array.isArray(monitors) ? monitors[0] : undefined; } catch { return undefined; }
+    }
+  })();
+  const activeMonitorId = ((): string | undefined => {
+    try {
+      const id: unknown = activeMonitor?.monitorId;
+      return typeof id === 'string' ? id : undefined;
+    } catch { return undefined; }
+  })();
+  const isPaused = ((): boolean => {
+    try { return !!activeMonitor?.userPaused; } catch { return false; }
+  })();
   const { wallpaper: currentWallpaper, photo: currentPhoto } =
     currentWallpaperForMonitor(activeMonitor, wallpapers, photoStatus);
   const activeSourceKind = ((): string | undefined => {
@@ -233,8 +262,19 @@ export const TrayApp: React.FC = () => {
   const retryLoad = () => {
     if (!activeMonitor || !loadFailure || retryingLoad) return;
     // The display's own source (a playlist stays a playlist), not only the item that failed.
-    const source: WallpaperSource = activeMonitor.activeSource;
-    const monitorId = activeMonitor.monitorId;
+    // Guarded capture: a throwing `activeSource`/`monitorId` getter (or a
+    // foreign non-object source / non-string id) aborts the retry instead
+    // of escaping the click handler — the failure card stays up.
+    let source: WallpaperSource;
+    let monitorId: string;
+    try {
+      const capturedSource: unknown = activeMonitor.activeSource;
+      const capturedMonitorId: unknown = activeMonitor.monitorId;
+      if (!capturedSource || typeof capturedSource !== 'object'
+        || typeof capturedMonitorId !== 'string' || !capturedMonitorId) return;
+      source = capturedSource as WallpaperSource;
+      monitorId = capturedMonitorId;
+    } catch { return; }
     // Mutually exclusive with an in-flight Next/switch on this display.
     if (switchingMonitorIds.has(monitorId)) return;
     // Keep the card until the retry settles so a failure doesn't lose it (and its error).
@@ -333,8 +373,17 @@ export const TrayApp: React.FC = () => {
       // the apply worked — no error toast over a successful switch.
       try { await refreshLive(); } catch { /* fall through to the live check */ }
       const fresh = useAppStore.getState();
-      const freshMonitor = fresh.monitors.find((m) => m.monitorId === monitorId);
-      if (freshMonitor?.activeSource.kind === 'photo_api') {
+      const freshMonitor = ((): MonitorInfo | undefined => {
+        try {
+          return Array.isArray(fresh.monitors)
+            ? fresh.monitors.find((m) => { try { return m?.monitorId === monitorId; } catch { return false; } })
+            : undefined;
+        } catch { return undefined; }
+      })();
+      const freshKind = ((): unknown => {
+        try { return freshMonitor?.activeSource?.kind; } catch { return undefined; }
+      })();
+      if (freshKind === 'photo_api') {
         if (seq === refreshSeqRef.current) setActionError(null);
       } else if (seq === refreshSeqRef.current) setActionError(String(error));
     } finally {

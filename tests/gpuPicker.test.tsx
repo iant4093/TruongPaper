@@ -2132,4 +2132,84 @@ describe('GpuPicker', () => {
       vi.useRealTimers();
     }
   });
+
+  it('round-48 #96: gpuPicker away-CANCEL leg — an outside pointerdown during the disabled window cancels the settle reclaim (focus stays away); the no-away twin reclaims', async () => {
+    invokeMock.mockResolvedValue(twoGpus);
+    const onChange = vi.fn();
+    const { rerender } = render(<GpuPicker value="auto" onChange={onChange} />);
+    const combo = () => screen.getByRole('combobox', { name: 'Graphics card' }) as HTMLButtonElement;
+    await act(async () => { combo().focus(); });
+    expect(document.activeElement).toBe(combo());
+    document.body.tabIndex = -1;
+    const away = document.createElement('button');
+    away.textContent = 'Away48';
+    document.body.appendChild(away);
+    try {
+      // Disable (save in flight) and replay the browser focus drop.
+      await act(async () => { rerender(<GpuPicker value="auto" onChange={onChange} disabled />); });
+      expect(combo().disabled).toBe(true);
+      await act(async () => {
+        combo().removeAttribute('disabled');
+        combo().blur();
+        combo().setAttribute('disabled', '');
+      });
+      expect(document.activeElement).toBe(document.body);
+      // AWAY move during the disabled window: pointerdown outside
+      // the picker cancels the pending settle reclaim.
+      await act(async () => { fireEvent.pointerDown(away); });
+      await act(async () => { rerender(<GpuPicker value="auto" onChange={onChange} disabled={false} />); });
+      await act(async () => {});
+      expect(document.activeElement).toBe(document.body); // NOT reclaimed
+      expect(document.activeElement).not.toBe(combo());
+      // Control twin: a fresh disabled cycle WITHOUT an away move
+      // reclaims the trigger on re-enable (record was consumed).
+      await act(async () => { combo().focus(); });
+      expect(document.activeElement).toBe(combo());
+      await act(async () => { rerender(<GpuPicker value="auto" onChange={onChange} disabled />); });
+      await act(async () => {
+        combo().removeAttribute('disabled');
+        combo().blur();
+        combo().setAttribute('disabled', '');
+      });
+      expect(document.activeElement).toBe(document.body);
+      await act(async () => { rerender(<GpuPicker value="auto" onChange={onChange} disabled={false} />); });
+      await waitFor(() => expect(document.activeElement).toBe(combo()));
+    } finally {
+      away.remove();
+      document.body.removeAttribute('tabindex');
+    }
+  });
+
+  it('round-48 #96: Dropdown TAB leg — Tab closes the menu WITHOUT choosing or preventing default, and clears the type-ahead search (closed-menu Tab likewise inert)', async () => {
+    const onChange = vi.fn();
+    const options: Array<readonly [string, string]> = [
+      ['alpine', 'Alpine'], ['apple', 'Apple'], ['beta', 'Beta'],
+    ];
+    render(<Dropdown label="Test" value="beta" options={options} onChange={onChange} />);
+    const combo = screen.getByRole('combobox', { name: 'Test' }) as HTMLButtonElement;
+    combo.focus();
+    // Closed-menu Tab: not claimed, nothing chooses, stays closed.
+    expect(fireEvent.keyDown(combo, { key: 'Tab' })).toBe(true);
+    expect(screen.queryByRole('listbox')).toBeNull();
+    expect(onChange).not.toHaveBeenCalled();
+    // Open via type-ahead ('a' → Alpine highlighted, menu open).
+    await act(async () => { fireEvent.keyDown(combo, { key: 'a' }); });
+    expect(screen.getByRole('listbox', { name: 'Test' })).toBeTruthy();
+    expect(screen.getAllByRole('option').findIndex((o) => o.className.includes('is-highlighted'))).toBe(0);
+    // Tab: closes WITHOUT choosing the highlighted Alpine and
+    // WITHOUT preventing default (focus must continue tabbing on).
+    expect(fireEvent.keyDown(combo, { key: 'Tab' })).toBe(true);
+    expect(screen.queryByRole('listbox')).toBeNull();
+    expect(combo.getAttribute('aria-expanded')).toBe('false');
+    expect(onChange).not.toHaveBeenCalled();
+    expect(combo.textContent).toContain('Beta'); // value unchanged
+    expect(document.activeElement).toBe(combo); // handler does not move focus itself
+    // Type-ahead search was CLEARED by the Tab: an immediate 'p'
+    // (well within 650ms of the 'a') starts FRESH — no option starts
+    // with 'p', so the menu stays closed. A retained 'a' would
+    // accumulate to 'ap' and open on Apple.
+    await act(async () => { fireEvent.keyDown(combo, { key: 'p' }); });
+    expect(screen.queryByRole('listbox')).toBeNull();
+    expect(onChange).not.toHaveBeenCalled();
+  });
 });

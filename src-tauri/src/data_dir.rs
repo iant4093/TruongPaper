@@ -219,6 +219,16 @@ fn remove_file_surface(path: &Path) -> std::io::Result<()> {
 /// migration complete must not do so while the marker remains — the
 /// next launch retries the move/rewrite from the retained marker.
 fn clear_marker(new_dir: &Path) -> std::io::Result<()> {
+    // Capture the marker's recorded old folder BEFORE deleting it: if
+    // the manifest removal below then fails, the marker is rewritten
+    // from this so the next launch retries the cleanup from the
+    // retained marker instead of starting from a marker-less folder
+    // with a stale manifest beside it (success is only reported once
+    // BOTH files are gone).
+    let marker_before = match read_marker(new_dir) {
+        MarkerRead::Present(old) => Some(old),
+        _ => None,
+    };
     // Order matters: the manifest is only deleted once the marker
     // deletion has SUCCEEDED. Deleting the manifest first (or doing
     // both unconditionally, as before) destroyed the pre-move link
@@ -245,6 +255,19 @@ fn clear_marker(new_dir: &Path) -> std::io::Result<()> {
              remove the link manifest ({err}); the manifest remains",
             new_dir.display()
         );
+        // The marker is already gone, so nothing would retry this
+        // cleanup: rewrite it (when its old folder was captured) to
+        // force the retry on the next launch, manifest still kept
+        // beside it for that resumed migration.
+        if let Some(old) = &marker_before {
+            if let Err(restore_err) = write_marker(new_dir, old) {
+                tracing::error!(
+                    "could not rewrite the migration marker in {} to retry \
+                     the link-manifest cleanup ({restore_err})",
+                    new_dir.display()
+                );
+            }
+        }
     }
     manifest_result
 }
@@ -823,12 +846,45 @@ fn moved_link_old_prefix_len(
         let rest = &segments[vsegs.len()..];
         let rest_refs: Vec<&str> = rest.iter().map(String::as_str).collect();
         for rel in link_rels {
-            if rel.len() >= rest.len()
-                || !segments_start_with(
-                    &rest_refs,
-                    &rel.iter().map(String::as_str).collect::<Vec<_>>(),
-                )
-            {
+            if rel.is_empty() {
+                continue;
+            }
+            let rel_refs: Vec<&str> = rel.iter().map(String::as_str).collect();
+            // Locate the link rel at the lexical root position of
+            // `rest`, skipping lexically-cancelled leading components
+            // first: `<root>\sub\..\link\..\w` and
+            // `<root>\a\b\..\..\link\..\w` name the same
+            // `<root>\link\..\w` moved-link tail (their plain leading
+            // dirs cancel out), which a raw prefix match on `rest`
+            // missed. The stack only ever holds components the `..`
+            // segments cancel; the rel is a candidate only while the
+            // stack is empty (a `link` nested under an uncancelled
+            // `other\` is a different folder, never the interior
+            // link), and a `..` against an empty stack climbs above
+            // the root, ending the search. A tail must follow the rel
+            // (the `..` that escapes it), as before.
+            let mut prefix_stack: Vec<&str> = Vec::new();
+            let mut tail_start: Option<usize> = None;
+            let mut idx = 0usize;
+            while idx < rest.len() {
+                if prefix_stack.is_empty() && segments_start_with(&rest_refs[idx..], &rel_refs) {
+                    tail_start = Some(idx + rel.len());
+                    break;
+                }
+                let seg = rest[idx].as_str();
+                if seg == ".." {
+                    if prefix_stack.pop().is_none() {
+                        break;
+                    }
+                } else if !seg.is_empty() && seg != "." {
+                    prefix_stack.push(seg);
+                }
+                idx += 1;
+            }
+            let Some(tail_start) = tail_start else {
+                continue;
+            };
+            if tail_start >= rest.len() {
                 continue;
             }
             // Normalize the link-relative tail lexically for *detection
@@ -840,7 +896,7 @@ fn moved_link_old_prefix_len(
             // link) does not.
             let mut normalized: Vec<String> = rel.clone();
             let mut escaped_link = false;
-            for segment in &rest[rel.len()..] {
+            for segment in &rest[tail_start..] {
                 if segment.is_empty() || *segment == "." {
                     continue;
                 } else if *segment == ".." {
@@ -2597,13 +2653,44 @@ fn relative_escaping_link_target(
     // below, even though both final resolutions are inside.
     let escaped_intermediately = {
         use std::path::Component;
+        fn stack_path(stack: &[std::ffi::OsString]) -> PathBuf {
+            let mut path = PathBuf::new();
+            for component in stack {
+                path.push(component);
+            }
+            path
+        }
+        // Physical resolution of the walk stack: canonicalize the
+        // longest existing ancestor of the stack path (resolving any
+        // symlink/junction intermediate component) and rebuild the
+        // stack from the canonical components. A purely lexical walk
+        // read `external\back\...` (external -> outside, back -> old
+        // root) as never leaving the root, while physically it left
+        // and re-entered — verbatim preservation from the new location
+        // then re-enters through the old spelling.
+        fn physically_resolved_stack(stack: &[std::ffi::OsString]) -> Vec<std::ffi::OsString> {
+            canonical_or_lexical_path(&stack_path(stack))
+                .components()
+                .map(|c| c.as_os_str().to_os_string())
+                .collect()
+        }
         let root_components: Vec<std::ffi::OsString> = root_lexical
             .components()
             .map(|c| c.as_os_str().to_os_string())
             .collect();
+        // The canonical root spelling too: once a stack entry is
+        // physically resolved it carries canonical components, which
+        // must be compared against the canonical root, not only the
+        // lexical spelling (the two differ across a symlinked root).
+        let root_canonical_components: Vec<std::ffi::OsString> = root_canonical
+            .components()
+            .map(|c| c.as_os_str().to_os_string())
+            .collect();
         let under_root = |stack: &[std::ffi::OsString]| {
-            stack.len() >= root_components.len()
-                && stack[..root_components.len()] == root_components[..]
+            (stack.len() >= root_components.len()
+                && stack[..root_components.len()] == root_components[..])
+                || (stack.len() >= root_canonical_components.len()
+                    && stack[..root_canonical_components.len()] == root_canonical_components[..])
         };
         let mut stack: Vec<std::ffi::OsString> = lexical_normalize_path(old_link_dir)
             .components()
@@ -2614,12 +2701,20 @@ fn relative_escaping_link_target(
             match component {
                 Component::CurDir => {}
                 Component::ParentDir => {
+                    // Resolve first, then pop: `symlink\..` physically
+                    // climbs to the symlink TARGET's parent, not the
+                    // lexical parent of the symlink's own spelling
+                    // (the seed stack may end in such a component).
+                    stack = physically_resolved_stack(&stack);
                     stack.pop();
                 }
                 Component::RootDir | Component::Prefix(_) => {
                     stack.push(component.as_os_str().to_os_string());
                 }
-                Component::Normal(part) => stack.push(part.to_os_string()),
+                Component::Normal(part) => {
+                    stack.push(part.to_os_string());
+                    stack = physically_resolved_stack(&stack);
+                }
             }
             if !under_root(&stack) {
                 escaped = true;
@@ -3769,7 +3864,15 @@ pub fn rewrite_moved_paths(
             "completed_delete_gen",
             "completed_delete_seen",
         ] {
-            let mut stmt = conn.prepare("SELECT key FROM settings WHERE typeof(key) = 'text'")?;
+            // Aligned with the rename scan above (`typeof(key)` AND
+            // `typeof(value_json)` both TEXT): a non-TEXT-value row is
+            // skipped by the rename, so counting it here as uncovered
+            // would keep the marker (and retry the rewrite) forever
+            // over a row no rewrite can ever apply to.
+            let mut stmt = conn.prepare(
+                "SELECT key FROM settings \
+                 WHERE typeof(key) = 'text' AND typeof(value_json) = 'text'",
+            )?;
             let mapped = stmt.query_map([], |r| r.get::<_, String>(0))?;
             for row in mapped {
                 let key = match row {
@@ -4074,6 +4177,33 @@ mod tests {
         assert!(new.join("truongpaper.db").is_file());
         assert!(!new.join("other.txt").exists(), "foreign folder untouched");
         assert!(other.join("truongpaper.db").is_file());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn clear_marker_rewrites_the_marker_when_the_manifest_removal_fails() {
+        let root = temp("clear-marker-manifest");
+        let new = root.join("New");
+        let old = root.join("Old");
+        std::fs::create_dir_all(&new).unwrap();
+        write_marker(&new, &old).unwrap();
+        // A directory at the manifest name cannot be removed as a
+        // file: clearing must fail AND leave a rewritten marker so
+        // the next launch retries the cleanup (success is only
+        // reported once both files are gone).
+        std::fs::create_dir(new.join(LINK_RELS_MANIFEST)).unwrap();
+        assert!(
+            clear_marker(&new).is_err(),
+            "a failed manifest removal is not a successful clear"
+        );
+        assert!(
+            read_marker(&new) == MarkerRead::Present(old.clone()),
+            "the marker is rewritten naming the recorded old folder"
+        );
+        assert!(
+            new.join(LINK_RELS_MANIFEST).exists(),
+            "the unremovable manifest remains for the retry"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -4984,6 +5114,10 @@ mod tests {
             r"C:\old\link\sub\..\..\w",
             r"C:\old\link\.\..\w",
             r"C:/old/link/sub/../..\\w",
+            // Lexically-cancelled leading components before the link
+            // rel cancel out of the root-relative position.
+            r"C:\old\sub\..\link\..\w",
+            r"C:\old\a\b\..\..\link\..\w",
         ] {
             assert!(
                 moved_link_old_prefix_len(value, &olds, &rels).is_some(),
@@ -4991,7 +5125,14 @@ mod tests {
             );
         }
         // `sub\..` stays inside the link; unrelated tails never match.
-        for value in [r"C:\old\link\sub\..\w", r"C:\old\other\..\w"] {
+        // A `link` under an uncancelled `other\` is not the interior
+        // link at the root position, cancelled or not.
+        for value in [
+            r"C:\old\link\sub\..\w",
+            r"C:\old\other\..\w",
+            r"C:\old\other\link\..\w",
+            r"C:\old\..\old\link\..\w",
+        ] {
             assert!(
                 moved_link_old_prefix_len(value, &olds, &rels).is_none(),
                 "{value} does not escape the link"
@@ -5176,6 +5317,42 @@ mod tests {
                 &new,
             ),
             None
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relative_reenter_via_intermediate_external_symlink_maps_to_new_root() {
+        let root = temp("relative-intermediate-escape");
+        let old = root.join("old");
+        let new = root.join("deep").join("new");
+        std::fs::create_dir_all(old.join("wallpaper")).unwrap();
+        std::fs::create_dir_all(old.join("linkdir")).unwrap();
+        std::fs::create_dir_all(root.join("outside")).unwrap();
+        std::fs::write(old.join("wallpaper/w.txt"), "x").unwrap();
+        // Intermediate physical escape + re-entry: lexically
+        // `../external/back/wallpaper/w.txt` from `old/linkdir` stays
+        // inside the old root, but physically `external` leaves to
+        // `<root>/outside` and only `back` re-enters the old root.
+        // Keeping the text verbatim would re-enter through the moved
+        // `external` spelling from the new location, so it must map
+        // to the new-root counterpart like the lexical re-enter.
+        std::os::unix::fs::symlink(&old, root.join("outside").join("back")).unwrap();
+        std::os::unix::fs::symlink(root.join("outside"), old.join("external")).unwrap();
+        let target = PathBuf::from("../external/back/wallpaper/w.txt");
+        let mapped = relative_escaping_link_target(
+            &old.join("linkdir"),
+            &new.join("linkdir"),
+            &target,
+            &old,
+            &new,
+        )
+        .expect("intermediate physical escape is rewritten, not kept verbatim");
+        assert_eq!(
+            lexical_normalize_path(&new.join("linkdir").join(&mapped)),
+            lexical_normalize_path(&new.join("wallpaper/w.txt")),
+            "intermediate-escape re-enter rewritten to the new-root counterpart: {mapped:?}"
         );
         let _ = std::fs::remove_dir_all(&root);
     }

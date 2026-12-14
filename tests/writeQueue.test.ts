@@ -410,6 +410,66 @@ describe('round-44 #96 WriteQueue sibling-prefix boundary + key constructors', (
     expect(q.firstFailureSince('prop:w:a47', 0)?.error).toBe(boomA);
     expect(q.firstFailureSince('prop:w:a47', 1)).toBeUndefined();
   });
+
+  it('round-48 #96: drain strict-> boundary — a failure recorded BEFORE drain starts (seq == startFailureSeq) does not poison the drain; a failure settling DURING the drain (seq > start) still rejects it with THAT error', async () => {
+    const q = new WriteQueue(60_000);
+    // Failure 1 settles with NO drain running (recorded seq 1).
+    const boomBefore = new Error('pre-drain boom48');
+    const first = q.schedule('prop:w:before', () => Promise.reject(boomBefore));
+    const firstOutcome = first.then(() => 'resolved', (e: unknown) => e);
+    q.flush('prop:');
+    await expect(firstOutcome).resolves.toBe(boomBefore);
+    expect(q.failureGeneration()).toBe(1);
+    expect(q.hasPending('prop:')).toBe(false);
+    // Boundary: fresh drain with nothing pending — the recorded
+    // failure's seq EQUALS the drain's startFailureSeq (1), and the
+    // strict `>` filter excludes it. A `>=` mutant rejects here.
+    await expect(q.drain('prop:')).resolves.toBeUndefined();
+    // Twin: a failure settling DURING a drain (seq 2 > start 1)
+    // still rejects that drain with the NEW error only.
+    let rejectSecond!: (e: unknown) => void;
+    const gate = new Promise<unknown>((_resolve, reject) => { rejectSecond = reject; });
+    const boomDuring = new Error('during-drain boom48');
+    const second = q.schedule('prop:w:during', () => gate);
+    const secondOutcome = second.then(() => 'resolved', (e: unknown) => e);
+    q.flush('prop:');
+    const draining = q.drain('prop:');
+    const drainOutcome = draining.then(() => 'resolved', (e: unknown) => e);
+    rejectSecond(boomDuring);
+    await expect(secondOutcome).resolves.toBe(boomDuring);
+    await expect(drainOutcome).resolves.toBe(boomDuring);
+    expect(q.failureGeneration()).toBe(2);
+    // And the boundary moves with it: the NEXT fresh drain starts
+    // at seq 2, so failure 2 is now the excluded boundary case.
+    await expect(q.drain('prop:')).resolves.toBeUndefined();
+  });
+
+  it('round-48 #96: schedule TIMER-RESET leg — rescheduling the same key inside the debounce window re-arms the timer (coalesced write fires once, latest fn, at the RESET deadline)', async () => {
+    vi.useFakeTimers();
+    try {
+      const q = new WriteQueue(150);
+      const firstWrite = vi.fn(async () => 'first');
+      const secondWrite = vi.fn(async () => 'second');
+      const first = q.schedule('prop:w:reset', firstWrite);
+      await vi.advanceTimersByTimeAsync(149);
+      expect(firstWrite).not.toHaveBeenCalled(); // 1ms short of the deadline
+      const second = q.schedule('prop:w:reset', secondWrite); // coalesce + reset
+      await vi.advanceTimersByTimeAsync(149);
+      // 298ms after the FIRST schedule but only 149ms after the
+      // re-schedule: a non-reset mutant fires here.
+      expect(secondWrite).not.toHaveBeenCalled();
+      expect(firstWrite).not.toHaveBeenCalled(); // coalesced away, never runs
+      await vi.advanceTimersByTimeAsync(1);
+      expect(secondWrite).toHaveBeenCalledTimes(1);
+      expect(firstWrite).not.toHaveBeenCalled();
+      await expect(first).resolves.toBeUndefined(); // coalesced waiter settles with the final write
+      await expect(second).resolves.toBeUndefined();
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(secondWrite).toHaveBeenCalledTimes(1); // exactly once
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 // Flush pending microtasks without advancing any timer.

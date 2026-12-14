@@ -500,39 +500,77 @@ fn startup_fail_with_handle(
 ///
 /// Roots mirror the manual sync's resolution: the app workshop dir
 /// ([`AppState::workshop_dir`], whose scan the manual sync runs first)
-/// plus every local Steam `431960` content dir. The watcher retries roots
-/// that do not exist yet, so a workshop dir created by a later download
-/// starts being watched too; a Steam library added after launch is only
-/// picked up on the next launch (the root list is a spawn-time snapshot).
+/// plus every local Steam `431960` content dir. Two watchers feed the
+/// one consumer channel: the app dir is a single fixed root (the watcher
+/// retries it until a later download creates it), while the local Steam
+/// dirs go through `spawn_local_workshop_watcher`, whose roots provider
+/// re-scans library discovery on every retry tick — so a Steam library
+/// added after launch starts being watched without a restart, instead
+/// of only the spawn-time snapshot of existing content dirs.
 ///
-/// Returns the watcher token for the caller to store in
+/// Returns one watcher token for the caller to store in
 /// `AppState.workshop_watcher_token` (dropping it at app shutdown stops
-/// and joins the watcher thread, bounded): the slot is assigned before
-/// `app.manage(state)` in `setup_app`, since managed state is immutable
-/// afterwards. The consumer coalesces a burst of changed paths into one
-/// sync — the watcher already debounces per path, and a Steam download
-/// rewrites many files.
+/// and joins that watcher thread, bounded); the other watcher's token is
+/// held by the consumer task below for its lifetime and drops (bounded
+/// join) when the consumer exits on the shutdown-cancellation poll or
+/// the channel closes: the slot is assigned before `app.manage(state)`
+/// in `setup_app`, since managed state is immutable afterwards. The
+/// consumer coalesces a burst of changed paths into one sync — the
+/// watchers already debounce per path, and a Steam download rewrites
+/// many files.
 fn spawn_workshop_watcher(
     app: &tauri::AppHandle,
     workshop_dir: std::path::PathBuf,
 ) -> Option<truongpaper_steam::WorkshopWatcherToken> {
     let (changed_tx, mut changed_rx) = tokio::sync::mpsc::unbounded_channel::<std::path::PathBuf>();
-    let mut roots = vec![workshop_dir];
-    roots.extend(truongpaper_steam::local_sync::local_workshop_content_dirs());
-    roots.sort();
-    roots.dedup();
-    let token = match truongpaper_steam::spawn_workshop_watcher(&roots, changed_tx) {
-        Ok(token) => token,
+    let app_token = match truongpaper_steam::spawn_workshop_watcher(
+        std::slice::from_ref(&workshop_dir),
+        changed_tx.clone(),
+    ) {
+        Ok(token) => Some(token),
         Err(err) => {
-            tracing::warn!("workshop watcher unavailable, continuing without it: {err}");
-            return None;
+            tracing::warn!("app workshop watcher unavailable, continuing without it: {err}");
+            None
         }
+    };
+    let local_token = match truongpaper_steam::spawn_local_workshop_watcher(changed_tx) {
+        Ok(token) => Some(token),
+        Err(err) => {
+            tracing::warn!("local workshop watcher unavailable, continuing without it: {err}");
+            None
+        }
+    };
+    // One token fills the state slot; the consumer task holds the other.
+    let (token, held_token) = match (local_token, app_token) {
+        (Some(local), app) => (local, app),
+        (None, Some(app)) => (app, None),
+        (None, None) => return None,
     };
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        loop {
-            if changed_rx.recv().await.is_none() {
-                break;
+        // Held for the consumer's lifetime: dropping it when this loop
+        // breaks stops and bounded-joins the second watcher thread.
+        let _held_token = held_token;
+        'consumer: loop {
+            // Wait for the first change, polling the shutdown flag so an
+            // idle consumer still exits (and drops `_held_token`) once
+            // shutdown cancels it, instead of parking on the channel
+            // that the held watcher keeps open forever.
+            loop {
+                match tokio::time::timeout(std::time::Duration::from_millis(500), changed_rx.recv())
+                    .await
+                {
+                    Ok(Some(_)) => break,
+                    Ok(None) => break 'consumer,
+                    Err(_) => {
+                        if app
+                            .try_state::<AppState>()
+                            .is_some_and(|state| state.watcher_consumer_cancelled())
+                        {
+                            break 'consumer;
+                        }
+                    }
+                }
             }
             // Coalesce the burst: keep draining while changes keep arriving
             // within a short quiet window, then sync once for all of them.

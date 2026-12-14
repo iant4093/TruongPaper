@@ -1385,6 +1385,63 @@ describe('DownloadCard', () => {
     expect(firstRetry).not.toHaveBeenCalled();
     view.unmount();
   });
+
+  it('round-48 #96: CANCEL-during-retry SHARED flight — cancel begun while the retry flight is pending shares that flight (no fresh flight, retrying mark survives the cancel settle, retry settle ends the flight; a later Retry runs clean)', async () => {
+    await openApp();
+    const ID = '654321';
+    let rejectRetry!: (error: Error) => void;
+    const retryGate = new Promise<void>((_resolve, reject) => { rejectRetry = reject; });
+    let retryMode: 'gated' | 'ok' = 'gated';
+    const retryStub = vi.fn(async () => { if (retryMode === 'gated') await retryGate; });
+    const cancelStub = vi.fn(async () => true);
+    useAppStore.setState({
+      downloadWorkshopItem: retryStub as never,
+      cancelWorkshopDownload: cancelStub as never,
+      downloadsById: { [ID]: { workshopId: ID, title: 'Shared Peaks', progressPercent: 30, state: 'error', error: 'Disk full' } },
+    });
+    useFeedback.setState({ toasts: [] });
+    const card = (await screen.findByText('Shared Peaks')).closest('article')!;
+    // Retry begins; its flight stays pending behind the gate.
+    await act(async () => { fireEvent.click(within(card).getByRole('button', { name: 'Retry download: Shared Peaks' })); });
+    expect(retryStub).toHaveBeenCalledTimes(1);
+    expect(isDownloadRetrying(ID)).toBe(true);
+    // Progress arrives: the card swaps to downloading (Cancel offered)
+    // while the retry promise is STILL pending.
+    await act(async () => {
+      useAppStore.setState((s) => ({
+        downloadsById: { ...s.downloadsById, [ID]: { ...s.downloadsById[ID], state: 'downloading', error: undefined } },
+      }));
+    });
+    const cancelBtn = within(card).getByRole('button', { name: 'Cancel download: Shared Peaks' }) as HTMLButtonElement;
+    await act(async () => { fireEvent.click(cancelBtn); });
+    await act(async () => {});
+    expect(cancelStub).toHaveBeenCalledTimes(1);
+    expect(cancelStub).toHaveBeenCalledWith(ID);
+    // Shared flight: the cancel settle (found-running) must NOT end
+    // the retry-owned flight or clear its Retrying mark — the mark
+    // survives until the retry itself settles. Its own Cancelling…
+    // mark DOES clear (shared-flight branch), so Cancel is live again.
+    expect(isDownloadRetrying(ID)).toBe(true);
+    const cancelAgain = within(card).getByRole('button', { name: 'Cancel download: Shared Peaks' }) as HTMLButtonElement;
+    expect(cancelAgain.textContent).not.toContain('Cancelling…');
+    // The retry now rejects: its settle clears Retrying, ends the
+    // shared flight, and surfaces the failure (no dismiss handled it).
+    rejectRetry(new Error('retry exploded48'));
+    await act(async () => {});
+    await act(async () => {});
+    expect(isDownloadRetrying(ID)).toBe(false);
+    expect(useFeedback.getState().toasts.some((t) => t.tone === 'error' && t.message.includes('retry exploded48'))).toBe(true);
+    // Flight truly ended (not stranded in-flight): re-seed the failed
+    // card and Retry again — a fresh flight runs to completion.
+    retryMode = 'ok';
+    await act(async () => {
+      useAppStore.setState({ downloadsById: { [ID]: { workshopId: ID, title: 'Shared Peaks', progressPercent: 30, state: 'error', error: 'Disk full' } } });
+    });
+    await act(async () => { fireEvent.click(within(card).getByRole('button', { name: 'Retry download: Shared Peaks' })); });
+    await act(async () => {});
+    expect(retryStub).toHaveBeenCalledTimes(2);
+    expect(isDownloadRetrying(ID)).toBe(false);
+  });
 });
 
 describe('download previews', () => {

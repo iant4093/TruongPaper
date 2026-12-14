@@ -173,14 +173,21 @@ export function VirtualGrid<T>({ items, getKey, renderItem, label, minColumn = 2
     boundScroller?.addEventListener('scroll', schedule, { passive: true });
     window.addEventListener('scroll', schedule, { passive: true });
     window.addEventListener('resize', schedule);
-    const observer = typeof ResizeObserver !== 'undefined' && node ? new ResizeObserver(schedule) : null;
-    if (node) observer?.observe(node);
+    // Guarded ctor/observe/disconnect: a throwing ResizeObserver
+    // constructor or observe() must not escape the effect (losing the
+    // cleanup registration), and a throwing disconnect must not escape
+    // unmount cleanup.
+    let observer: ResizeObserver | null = null;
+    try { observer = typeof ResizeObserver !== 'undefined' && node ? new ResizeObserver(schedule) : null; } catch { observer = null; }
+    if (node && observer) {
+      try { observer.observe(node); } catch { try { observer.disconnect(); } catch { /* guarded */ } observer = null; }
+    }
     return () => {
       safeCancelFrame(frame);
       boundScroller?.removeEventListener('scroll', schedule);
       window.removeEventListener('scroll', schedule);
       window.removeEventListener('resize', schedule);
-      observer?.disconnect();
+      try { observer?.disconnect(); } catch { /* guarded */ }
     };
   }, [measure]);
 

@@ -443,16 +443,48 @@ fn hoist_sampler_declarations(source: &str) -> String {
             // no code (and no `;`), exactly as in the starter test.
             let mut joined_code = code.to_string();
             let mut j = idx + 1;
-            while j < lines.len() && !joined_code.contains(';') {
+            // Directive-wrapped grouped declarations resume: a `#…`
+            // line between wrapped declarators (`uniform sampler2D
+            // g_A,\n#if X\n g_B,\n#else\n g_C,\n#endif\n g_D;`) is
+            // carried inside the hoisted block (in order, so the
+            // branches still wrap their declarators) and joining
+            // continues after it. The block ends at the terminating
+            // `;` seen at the relative conditional depth the block
+            // started at (a `;` inside a branch does not end it);
+            // `#include`/`#version` still break (moving them would
+            // reorder the include expansion itself).
+            let mut cond_depth = 0i32;
+            while j < lines.len() {
                 let cont = lines[j];
                 let cont_masked = masked_lines.get(j).copied().unwrap_or(cont);
                 if cont_masked.trim().starts_with('#') {
-                    break;
+                    let kw = directive_keyword(cont_masked.trim());
+                    if matches!(kw, Some("include" | "version")) {
+                        break;
+                    }
+                    match kw {
+                        Some("if" | "ifdef" | "ifndef") => cond_depth += 1,
+                        Some("endif") => {
+                            if cond_depth > 0 {
+                                cond_depth -= 1;
+                            }
+                        }
+                        _ => {}
+                    }
+                    block.push(cont);
+                    j += 1;
+                    if cond_depth == 0 && joined_code.contains(';') {
+                        break;
+                    }
+                    continue;
                 }
                 joined_code.push(' ');
                 joined_code.push_str(cont_masked.trim());
                 block.push(cont);
                 j += 1;
+                if cond_depth == 0 && joined_code.contains(';') {
+                    break;
+                }
             }
             let target = if depth == 0 && sampler2d_declarator_names(&joined_code).is_some() {
                 &mut hoisted
@@ -825,6 +857,51 @@ fn split_real_line_comment(line: &str, starts_in_block: bool) -> (&str, Option<&
     (line, None)
 }
 
+/// Block-comment state at byte offset `at` within one line started
+/// with `starts_in_block` (string-aware, mirroring
+/// [`split_real_line_comment`]): used to carry the correct state
+/// onto a synthesized suffix line re-entering a scan.
+fn block_comment_state_at(text: &str, at: usize, starts_in_block: bool) -> bool {
+    let bytes = text.as_bytes();
+    let (mut i, mut in_block, mut in_string) = (0usize, starts_in_block, false);
+    while i < at.min(bytes.len()) {
+        let b = bytes[i];
+        if in_block {
+            if b == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                in_block = false;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if in_string {
+            match b {
+                b'\\' => i += 2,
+                b'"' => {
+                    in_string = false;
+                    i += 1;
+                }
+                _ => i += 1,
+            }
+            continue;
+        }
+        match b {
+            b'/' if bytes.get(i + 1) == Some(&b'/') => break,
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                in_block = true;
+                i += 2;
+            }
+            b'"' => {
+                in_string = true;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    in_block
+}
+
 /// Whether each physical line of `src` starts inside a `/* … */`
 /// block comment (state carried across lines, string-aware per line —
 /// the same convention the 450 rewrite's per-line mask uses).
@@ -1150,13 +1227,48 @@ pub fn apply_linked_varying_compatibility(vert_src: &str, frag_src: &str) -> Str
     // own lines, and the tail after the declaration's `;` re-enters
     // the worklist so a second linked declaration on the same line
     // upgrades too.
-    let mut worklist: std::collections::VecDeque<String> =
-        joined_varying_decl_lines(vert_src).into_iter().collect();
-    while let Some(owned_line) = worklist.pop_front() {
+    // Whole-source masked twin of the joined vertex lines (aligned
+    // 1:1, like the fragment scan above): the per-line mask used
+    // before started outside every block comment on each line, so a
+    // declaration on the CLOSING line of a multi-line `/* … */`
+    // (`*/ varying vec2 v_X;`) read `*/` as its first token and
+    // never upgraded. Each worklist entry carries its masked core
+    // (byte-aligned with the raw core) and its block-start state.
+    let joined_vert = joined_varying_decl_lines(vert_src);
+    let masked_vert_src = strip_comments(&joined_vert.join("\n"));
+    let masked_vert_lines: Vec<&str> = masked_vert_src.split('\n').collect();
+    let vert_in_block = line_block_comment_starts(&joined_vert.join("\n"));
+    let mut worklist: std::collections::VecDeque<(String, String, bool)> =
+        std::collections::VecDeque::new();
+    for (line_idx, raw_line) in joined_vert.into_iter().enumerate() {
+        let starts_in_block = vert_in_block.get(line_idx).copied().unwrap_or(false);
+        let indent_len = raw_line.len() - raw_line.trim_start().len();
+        let code_len = split_real_line_comment(raw_line.trim(), starts_in_block)
+            .0
+            .trim()
+            .len();
+        let masked_line = masked_vert_lines.get(line_idx).copied().unwrap_or("");
+        let masked_core = if indent_len + code_len <= masked_line.len() {
+            masked_line[indent_len..indent_len + code_len].to_string()
+        } else {
+            strip_comments(
+                split_real_line_comment(raw_line.trim(), starts_in_block)
+                    .0
+                    .trim(),
+            )
+        };
+        worklist.push_back((raw_line, masked_core, starts_in_block));
+    }
+    while let Some((owned_line, owned_masked_core, starts_in_block)) = worklist.pop_front() {
         let line = owned_line.as_str();
         let trimmed = line.trim();
         let indent = &line[..line.len() - line.trim_start().len()];
-        let core = split_real_line_comment(trimmed, false).0.trim();
+        let core = split_real_line_comment(trimmed, starts_in_block).0.trim();
+        let masked_core = if owned_masked_core.len() == core.len() {
+            owned_masked_core
+        } else {
+            strip_comments(core)
+        };
         let base_of = |seg: &str| {
             // Masked scan (see the fragment scan above): a comment-led
             // declarator segment's first token is the comment, not the name.
@@ -1176,20 +1288,29 @@ pub fn apply_linked_varying_compatibility(vert_src: &str, frag_src: &str) -> Str
         // declaration needing the upgrade: `(seg_start, seg_end,
         // kind, declarator segments, upgraded names)` in `core`
         // offsets (`core` aligns with `trimmed` at its start).
-        let mut found: Option<(usize, usize, String, Vec<String>, Vec<String>, String)> = None;
+        let mut found: Option<(
+            usize,
+            usize,
+            usize,
+            String,
+            Vec<String>,
+            Vec<String>,
+            String,
+        )> = None;
         {
             // Masked boundary scan (byte-length preserving, so offsets
             // still index `core`): a `;`/`{`/`}` inside a block comment
-            // is not a statement boundary.
-            let masked_core = strip_comments(core);
+            // is not a statement boundary. `masked_core` is the
+            // whole-source mask carried on the worklist entry.
             let mut seg_start = 0usize;
             let mut idx = 0usize;
             while idx <= core.len() {
                 let at_end = idx == core.len();
                 let boundary = at_end || matches!(masked_core.as_bytes()[idx], b';' | b'{' | b'}');
                 if boundary {
-                    let seg = core[seg_start..idx].trim();
-                    if let Some((kind, _, rest)) = parse_varying_decl(seg)
+                    let _seg = core[seg_start..idx].trim();
+                    let masked_seg_text = masked_core[seg_start..idx].trim();
+                    if let Some((kind, _, rest)) = parse_varying_decl(masked_seg_text)
                         .filter(|decl| decl.1 == 2 && matches!(decl.0, "varying" | "out"))
                     {
                         let segments: Vec<String> = split_top_level_commas(rest.trim())
@@ -1217,8 +1338,8 @@ pub fn apply_linked_varying_compatibility(vert_src: &str, frag_src: &str) -> Str
                                 // read as the first token and ended the
                                 // qualifier run (or a comment token spelled
                                 // like a qualifier counted as one).
-                                let masked_seg = strip_comments(seg);
-                                let cleaned = strip_layout_parens(&masked_seg);
+                                let masked_seg = masked_seg_text;
+                                let cleaned = strip_layout_parens(masked_seg);
                                 let mut seen: Vec<&str> = Vec::new();
                                 for tok in cleaned.split_whitespace() {
                                     let tok = tok.trim_end_matches(';');
@@ -1250,9 +1371,20 @@ pub fn apply_linked_varying_compatibility(vert_src: &str, frag_src: &str) -> Str
                                     format!("{} ", seen.join(" "))
                                 }
                             };
+                            // Lead end: offset of the declaration's
+                            // first token in `core` (masked slice
+                            // leading whitespace = comment bytes). The
+                            // raw lead (e.g. a block-comment closing
+                            // `*/` on this line) is emitted as the
+                            // prefix line so the upgrade cannot drop
+                            // it and leave the comment unclosed.
+                            let lead_end = seg_start
+                                + (masked_core[seg_start..idx].len()
+                                    - masked_core[seg_start..idx].trim_start().len());
                             found = Some((
                                 seg_start,
                                 idx,
+                                lead_end,
                                 kind.to_string(),
                                 segments,
                                 upgraded_here,
@@ -1266,7 +1398,9 @@ pub fn apply_linked_varying_compatibility(vert_src: &str, frag_src: &str) -> Str
                 idx += 1;
             }
         }
-        let Some((seg_start, seg_end, kind, segments, upgraded_here, interp_prefix)) = found else {
+        let Some((seg_start, seg_end, lead_end, kind, segments, upgraded_here, interp_prefix)) =
+            found
+        else {
             // Bare (compound) assignments to an upgraded varying are
             // rewritten in a second pass below, once every declaration
             // upgrade is known.
@@ -1276,11 +1410,12 @@ pub fn apply_linked_varying_compatibility(vert_src: &str, frag_src: &str) -> Str
         // Declaration upgrade. Grouped declarations are split into one line per
         // declarator so only the linked names change width (a grouped `vec2` type is
         // shared by every declarator in GLSL).
-        let comment = match split_real_line_comment(line, false).1 {
+        let comment = match split_real_line_comment(line, starts_in_block).1 {
             Some(c) => format!(" //{c}"),
             None => String::new(),
         };
-        let prefix = trimmed[..seg_start].trim_end();
+        let _ = seg_start;
+        let prefix = trimmed[..lead_end.min(trimmed.len())].trim_end();
         if !prefix.is_empty() {
             out_lines.push(format!("{indent}{prefix}"));
         }
@@ -1312,7 +1447,26 @@ pub fn apply_linked_varying_compatibility(vert_src: &str, frag_src: &str) -> Str
             }
         }
         if !suffix.is_empty() {
-            worklist.push_front(format!("{indent}{suffix}{comment}"));
+            // The suffix re-enters with its whole-source masked core
+            // slice (aligned with the trimmed suffix) and the block
+            // state at its offset in the original line.
+            let raw_suffix = &core[suffix_start.min(core.len())..];
+            let lead = raw_suffix.len() - raw_suffix.trim_start().len();
+            let masked_suffix_start = (suffix_start + lead).min(masked_core.len());
+            let masked_suffix = if masked_core.len() == core.len()
+                && masked_suffix_start + suffix.len() <= masked_core.len()
+            {
+                masked_core[masked_suffix_start..masked_suffix_start + suffix.len()].to_string()
+            } else {
+                strip_comments(suffix)
+            };
+            let suffix_in_block =
+                block_comment_state_at(trimmed, suffix_start.min(trimmed.len()), starts_in_block);
+            worklist.push_front((
+                format!("{indent}{suffix}{comment}"),
+                masked_suffix,
+                suffix_in_block,
+            ));
         }
     }
 
@@ -3841,16 +3995,7 @@ pub fn apply_fragment_texcoord_compatibility(frag_src: &str) -> String {
             out.push_str(&frag_src[pos..at]);
             tracker.feed_str(&frag_src[fed..at]);
             fed = at;
-            let proj = matches!(
-                tracker.sample_call().as_deref(),
-                Some(
-                    "textureProj"
-                        | "textureLodProj"
-                        | "textureProjGrad"
-                        | "textureProjLod"
-                        | "tex2DProj"
-                )
-            );
+            let proj = tracker.sample_call().is_some_and(|n| n.contains("Proj"));
             out.push_str(if proj { from } else { to });
             pos = at + from.len();
         }
@@ -3864,22 +4009,45 @@ pub fn apply_fragment_texcoord_compatibility(frag_src: &str) -> String {
 /// needs the *name*: `textureProj`/`textureLodProj`/`textureProjGrad` take
 /// vec4 projected coordinates and must never see a `.xy` truncation, while
 /// `textureGrad` takes a plain vec2 coordinate like `texture` and truncates.
+/// Sampling-builtin spellings returning vec4 (all `texture*` forms
+/// including the `*Offset`/`*LodOffset`/`*GradOffset`/`*ProjOffset`
+/// family, `texelFetch*`, `textureGather*`, and the legacy
+/// `tex2D*`/`texSample2D*` spellings). One predicate shared by the
+/// sample-call stacks and the texcoord neighbour-width analysis so
+/// a new spelling cannot land in one list and miss the others.
+fn is_sampling_call_name(word: &str) -> bool {
+    matches!(
+        word,
+        "texSample2D"
+            | "texSample2DLod"
+            | "texture"
+            | "textureLod"
+            | "textureGrad"
+            | "textureProj"
+            | "textureLodProj"
+            | "textureProjGrad"
+            | "textureProjLod"
+            | "texture2D"
+            | "tex2D"
+            | "tex2DLod"
+            | "tex2DProj"
+            | "tex2DGrad"
+            | "textureOffset"
+            | "textureProjOffset"
+            | "textureLodOffset"
+            | "textureGradOffset"
+            | "textureProjGradOffset"
+            | "texelFetch"
+            | "texelFetchOffset"
+            | "textureGather"
+            | "textureGatherOffset"
+            | "textureGatherOffsets"
+    ) || (word.starts_with("texture") && word.ends_with("Offset"))
+        || word.starts_with("texelFetch")
+        || word.starts_with("textureGather")
+}
+
 fn inside_sample_call(src: &str) -> Option<String> {
-    const CALLS: &[&str] = &[
-        "texSample2D",
-        "texSample2DLod",
-        "texture",
-        "textureLod",
-        "textureGrad",
-        "textureProj",
-        "textureLodProj",
-        "textureProjGrad",
-        "textureProjLod",
-        "tex2DProj",
-        "texture2D",
-        "tex2D",
-        "tex2DLod",
-    ];
     let chars: Vec<char> = src.chars().collect();
     let mut stack: Vec<String> = Vec::new();
     let mut i = 0;
@@ -3910,10 +4078,7 @@ fn inside_sample_call(src: &str) -> Option<String> {
         }
         i += 1;
     }
-    stack
-        .into_iter()
-        .rev()
-        .find(|n| CALLS.contains(&n.as_str()))
+    stack.into_iter().rev().find(|n| is_sampling_call_name(n))
 }
 
 /// Parameter widths of functions declared in `src` (prototypes and
@@ -4415,10 +4580,10 @@ fn innermost_call_total_args(src: &str, at: usize) -> Option<usize> {
 /// Sampling builtins (`texture`, `tex2D`, …) return vec4, so a texcoord
 /// next to one must not truncate (the neighbour width is 4, not unknown).
 fn texcoord_ctor_width(word: &str) -> Option<usize> {
+    if is_sampling_call_name(word) {
+        return Some(4);
+    }
     match word {
-        "texture" | "texture2D" | "textureProj" | "textureLod" | "textureProjLod"
-        | "textureGrad" | "textureProjGrad" | "tex2D" | "tex2DLod" | "tex2DProj" | "tex2DGrad"
-        | "texSample2D" | "texSample2DLod" => Some(4),
         "float1" | "int1" | "uint1" | "bool1" => Some(1),
         "vec2" | "float2" | "int2" | "uint2" | "bool2" | "ivec2" | "uvec2" | "bvec2" | "CAST2" => {
             Some(2)
@@ -4956,25 +5121,10 @@ impl PrefixTracker {
     /// Innermost enclosing sample-function name, mirroring
     /// `inside_sample_call`'s result on the fed prefix.
     fn sample_call(&self) -> Option<String> {
-        const CALLS: &[&str] = &[
-            "texSample2D",
-            "texSample2DLod",
-            "texture",
-            "textureLod",
-            "textureGrad",
-            "textureProj",
-            "textureLodProj",
-            "textureProjGrad",
-            "textureProjLod",
-            "tex2DProj",
-            "texture2D",
-            "tex2D",
-            "tex2DLod",
-        ];
         self.sample_stack
             .iter()
             .rev()
-            .find(|n| CALLS.contains(&n.as_str()))
+            .find(|n| is_sampling_call_name(n))
             .cloned()
     }
 }
@@ -5114,16 +5264,7 @@ fn truncate_arithmetic_texcoord(src: &str) -> String {
             // `textureProj`/`textureLodProj` take vec4 projected coordinates:
             // truncating their UV argument to `.xy` would drop the divisor.
             let sample_call = tracker.sample_call();
-            let proj_sampled = matches!(
-                sample_call.as_deref(),
-                Some(
-                    "textureProj"
-                        | "textureLodProj"
-                        | "textureProjGrad"
-                        | "textureProjLod"
-                        | "tex2DProj"
-                )
-            );
+            let proj_sampled = sample_call.as_ref().is_some_and(|n| n.contains("Proj"));
             let sampled = matches!(prev, Some(',') | Some('('))
                 && matches!(next, Some(',') | Some(')'))
                 && sample_call.is_some()
@@ -6088,7 +6229,8 @@ pub fn apply_scalar_conversion_compatibility(src: &str) -> String {
     let mut out = String::with_capacity(src.len() + 64);
     for (line_no, chunk) in logical_line_chunks(src) {
         let line = chunk.as_str();
-        let decl_converted = convert_scalar_decl(line, &int_names, &widths, &array_dims);
+        let decl_converted =
+            convert_scalar_decl(line, &int_names, &widths, &array_dims, &fn_returns);
         // Declaration conversion is per-segment, so a line may carry both a
         // converted declaration and plain statements: run the plain pass on
         // the declaration-converted text instead of skipping it entirely.
@@ -6681,7 +6823,8 @@ fn convert_plain_scalar_statement(
         if !balanced || depth != 0 {
             return None;
         }
-        let rewritten = rewrite_modulo_typed_dims(rhs, int_names, widths, array_dims);
+        let rewritten =
+            rewrite_modulo_typed_dims_fn(rhs, int_names, widths, array_dims, fn_returns);
         // Already target-typed: a whole-RHS call of the target constructor,
         // or an RHS whose known width already equals the target width
         // (a bare/swizzled/indexed identifier, a literal, a same-width
@@ -6711,7 +6854,8 @@ fn convert_plain_scalar_statement(
                 None
             }
         };
-        let rhs_width = modulo_operand_width_typed(rhs, widths, array_dims).or(call_width);
+        let rhs_width =
+            modulo_operand_width_typed_fn(rhs, widths, array_dims, fn_returns).or(call_width);
         // Equal width alone is not already-target-typed across families:
         // an `ivec3` RHS stored into a `vec3` (or an int literal into a
         // float, a float vector into an int vector) still needs the target
@@ -7035,6 +7179,7 @@ fn convert_for_init_decls(
     int_names: &HashSet<String>,
     widths: &HashMap<String, usize>,
     array_dims: &HashMap<String, usize>,
+    fn_returns: &HashMap<String, usize>,
 ) -> String {
     let mut result = code.to_string();
     let mut search = 0usize;
@@ -7048,7 +7193,7 @@ fn convert_for_init_decls(
             if core.is_empty() {
                 None
             } else {
-                convert_one_scalar_decl(core, int_names, widths, array_dims)
+                convert_one_scalar_decl(core, int_names, widths, array_dims, fn_returns)
             }
         };
         match converted {
@@ -7125,13 +7270,14 @@ fn convert_scalar_decl(
     int_names: &HashSet<String>,
     widths: &HashMap<String, usize>,
     array_dims: &HashMap<String, usize>,
+    fn_returns: &HashMap<String, usize>,
 ) -> Option<String> {
     // A trailing `// comment` is stripped before the semicolon matching (and
     // reattached verbatim): `float x = f(y); // note` is still a single
     // declaration, and a `;` inside the comment must not count.
     let (stripped_owned, comment) = strip_chunk_comments(line, true);
     let code = stripped_owned.as_str();
-    let code_owned = convert_for_init_decls(code, int_names, widths, array_dims);
+    let code_owned = convert_for_init_decls(code, int_names, widths, array_dims, fn_returns);
     let for_init_changed = code_owned != code;
     let code = code_owned.as_str();
     // Per-segment conversion (like the plain-statement pass): a declaration
@@ -7165,7 +7311,7 @@ fn convert_scalar_decl(
         let stripped = crate::shader_compat::strip_braceless_prefix(stmt);
         let core_start = boundary + (stmt.len() - stripped.len());
         let core = stripped.trim();
-        match convert_one_scalar_decl(core, int_names, widths, array_dims) {
+        match convert_one_scalar_decl(core, int_names, widths, array_dims, fn_returns) {
             Some(text) => {
                 changed = true;
                 out_segments.push(format!("{}{}", &segment[..core_start], text));
@@ -7220,6 +7366,7 @@ fn convert_one_scalar_decl(
     int_names: &HashSet<String>,
     widths: &HashMap<String, usize>,
     array_dims: &HashMap<String, usize>,
+    fn_returns: &HashMap<String, usize>,
 ) -> Option<String> {
     // Tokenise the comment-masked twin first (block comments blanked to
     // spaces, byte length and string literals preserved): an unspaced
@@ -7327,7 +7474,8 @@ fn convert_one_scalar_decl(
                 if !balanced || depth != 0 {
                     return None;
                 }
-                let rewritten = rewrite_modulo_typed_dims(init, int_names, widths, array_dims);
+                let rewritten =
+                    rewrite_modulo_typed_dims_fn(init, int_names, widths, array_dims, fn_returns);
                 if init_is_wrapped(init, ty) {
                     out_declarators.push(format!("{name} = {rewritten}"));
                 } else {
@@ -8201,15 +8349,29 @@ fn operand_is_int_literal(op: &str) -> bool {
 /// for unknown (call results etc. — treated as scalar by the caller).
 #[allow(dead_code)] // test/entry compat wrapper
 fn modulo_operand_width(op: &str, widths: &HashMap<String, usize>) -> Option<usize> {
-    modulo_operand_width_depth(op, widths, &HashMap::new(), 0)
+    modulo_operand_width_depth(op, widths, &HashMap::new(), &HashMap::new(), 0)
 }
 
+#[allow(dead_code)] // entry-compat wrapper (typed_fn is the live path)
 fn modulo_operand_width_typed(
     op: &str,
     widths: &HashMap<String, usize>,
     array_dims: &HashMap<String, usize>,
 ) -> Option<usize> {
-    modulo_operand_width_depth(op, widths, array_dims, 0)
+    modulo_operand_width_depth(op, widths, array_dims, &HashMap::new(), 0)
+}
+
+/// [`modulo_operand_width_typed`] with declared function return
+/// widths threaded in: a call operand (`getWide() % 2.0`, a sampling
+/// builtin) takes its width from the callee instead of reading as
+/// unknown/scalar.
+fn modulo_operand_width_typed_fn(
+    op: &str,
+    widths: &HashMap<String, usize>,
+    array_dims: &HashMap<String, usize>,
+    fn_returns: &HashMap<String, usize>,
+) -> Option<usize> {
+    modulo_operand_width_depth(op, widths, array_dims, fn_returns, 0)
 }
 
 /// Depth-capped worker for [`modulo_operand_width`]: a long binary chain
@@ -8220,6 +8382,7 @@ fn modulo_operand_width_depth(
     op: &str,
     widths: &HashMap<String, usize>,
     array_dims: &HashMap<String, usize>,
+    fn_returns: &HashMap<String, usize>,
     level: usize,
 ) -> Option<usize> {
     if level > 256 {
@@ -8288,6 +8451,36 @@ fn modulo_operand_width_depth(
     if is_ident(s) {
         return widths.get(s).copied();
     }
+    // Whole-expression call result: sampling builtins return vec4,
+    // constructors encode their width in the spelling, scalar casts
+    // return 1, and a declared user function's return width comes
+    // from `fn_returns` (threaded from the enclosing pass). Unknown
+    // callees stay unknown (None -> scalar by the caller).
+    {
+        let name_end = s
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(s.len());
+        let callee = &s[..name_end];
+        let rest = s[name_end..].trim_start();
+        if !callee.is_empty() && is_ident(callee) && rest.starts_with('(') {
+            if let Some(close) = matching_close_after(rest.as_bytes(), 0, b'(', b')') {
+                if close == rest.len() - 1 {
+                    if let Some(w) = texcoord_ctor_width(callee) {
+                        return Some(w);
+                    }
+                    if matches!(callee, "float" | "int" | "uint" | "bool") {
+                        return Some(1);
+                    }
+                    if let Some(w) = fn_returns.get(callee) {
+                        return Some(*w);
+                    }
+                    if is_sampling_call_name(callee) {
+                        return Some(4);
+                    }
+                }
+            }
+        }
+    }
     // A generated `mod(a, b)` (from an earlier `%` rewrite in a chain)
     // takes its width from its operands: `vec2var % a % b` rewrites the
     // first `%` to a vec2 `mod(...)`, and the chained second rewrite must
@@ -8301,9 +8494,13 @@ fn modulo_operand_width_depth(
                     if close == rest.len() - 1 {
                         let mut best: Option<usize> = None;
                         for arg in split_top_level_commas(&rest[1..close]) {
-                            if let Some(w) =
-                                modulo_operand_width_depth(arg, widths, array_dims, level + 1)
-                            {
+                            if let Some(w) = modulo_operand_width_depth(
+                                arg,
+                                widths,
+                                array_dims,
+                                fn_returns,
+                                level + 1,
+                            ) {
                                 best = Some(best.unwrap_or(0).max(w));
                             }
                         }
@@ -8351,8 +8548,20 @@ fn modulo_operand_width_depth(
                 }
             }
             if let Some(c) = colon {
-                let tw = modulo_operand_width_depth(&s[q + 1..c], widths, array_dims, level + 1);
-                let ew = modulo_operand_width_depth(&s[c + 1..], widths, array_dims, level + 1);
+                let tw = modulo_operand_width_depth(
+                    &s[q + 1..c],
+                    widths,
+                    array_dims,
+                    fn_returns,
+                    level + 1,
+                );
+                let ew = modulo_operand_width_depth(
+                    &s[c + 1..],
+                    widths,
+                    array_dims,
+                    fn_returns,
+                    level + 1,
+                );
                 return match (tw, ew) {
                     (Some(a), Some(bv)) => Some(a.max(bv)),
                     (Some(a), None) => Some(a),
@@ -8382,8 +8591,20 @@ fn modulo_operand_width_depth(
                             && matches!(bytes[i - 1], b'e' | b'E')
                             && (bytes[i - 2].is_ascii_digit() || bytes[i - 2] == b'.')) =>
                 {
-                    let lw = modulo_operand_width_depth(&s[..i], widths, array_dims, level + 1);
-                    let rw = modulo_operand_width_depth(&s[i + 1..], widths, array_dims, level + 1);
+                    let lw = modulo_operand_width_depth(
+                        &s[..i],
+                        widths,
+                        array_dims,
+                        fn_returns,
+                        level + 1,
+                    );
+                    let rw = modulo_operand_width_depth(
+                        &s[i + 1..],
+                        widths,
+                        array_dims,
+                        fn_returns,
+                        level + 1,
+                    );
                     return match (lw, rw) {
                         (Some(a), Some(bv)) => Some(a.max(bv)),
                         (Some(a), None) => Some(a),
@@ -8449,6 +8670,40 @@ fn modulo_operand_width_depth(
                     return Some(1);
                 }
                 break;
+            }
+        }
+    }
+    // Indexed call result (`getWide()[0]`, `texture(t, uv)[0]`):
+    // indexing a vector/sampling result yields a scalar when the
+    // callee width is known.
+    if s.ends_with(']') {
+        let mut base = s;
+        while base.ends_with(']') {
+            let mut depth = 0i32;
+            let mut open = None;
+            for (i, &b) in base.as_bytes().iter().enumerate().rev() {
+                match b {
+                    b']' => depth += 1,
+                    b'[' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            open = Some(i);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let Some(open) = open else { break };
+            base = base[..open].trim_end();
+            if base.is_empty() {
+                break;
+            }
+        }
+        if base.len() < s.len() && !base.is_empty() {
+            if modulo_operand_width_depth(base, widths, array_dims, fn_returns, level + 1).is_some()
+            {
+                return Some(1);
             }
         }
     }
@@ -8551,6 +8806,21 @@ fn rewrite_modulo_typed_dims(
     widths: &HashMap<String, usize>,
     array_dims: &HashMap<String, usize>,
 ) -> String {
+    rewrite_modulo_typed_dims_fn(expr, int_names, widths, array_dims, &HashMap::new())
+}
+
+/// [`rewrite_modulo_typed_dims`] with declared function return
+/// widths: call operands take their width from the callee's
+/// declared return (and sampling builtins read as vec4), so
+/// `wide() % 2.0` promotes the literal to vec4 instead of wrapping
+/// the call result in `float(...)`.
+fn rewrite_modulo_typed_dims_fn(
+    expr: &str,
+    int_names: &HashSet<String>,
+    widths: &HashMap<String, usize>,
+    array_dims: &HashMap<String, usize>,
+    fn_returns: &HashMap<String, usize>,
+) -> String {
     let mut s = expr.to_string();
     let mut searched = 0usize;
     // Loop until no `%` remains (integer-kept `%`s are searched past): the
@@ -8645,8 +8915,8 @@ fn rewrite_modulo_typed_dims(
         // to the vector width (`vecN(float(x))`), and an int-vector operand
         // converts to the float vector (`vecN(ivec)`), so `mod()` always
         // sees two same-width float vectors — or two scalars, as before.
-        let lw = modulo_operand_width_typed(&left_clean, widths, array_dims);
-        let rw = modulo_operand_width_typed(&right_clean, widths, array_dims);
+        let lw = modulo_operand_width_typed_fn(&left_clean, widths, array_dims, fn_returns);
+        let rw = modulo_operand_width_typed_fn(&right_clean, widths, array_dims, fn_returns);
         let target = lw
             .filter(|w| *w > 0)
             .unwrap_or(1)
@@ -10977,6 +11247,10 @@ fn collect_global_const_ints(
         // while joining: a `#…` inside a block comment is not a break.
         let masked_physical_src = strip_comments(src);
         let masked_physical: Vec<&str> = masked_physical_src.lines().collect();
+        // Block-comment start state per physical line: the `//` splits
+        // below must be real-comment aware (a `//` inside a carried
+        // `/* … */` span is block text, not a line comment).
+        let physical_in_block = line_block_comment_starts(src);
         let mut logical: Vec<String> = Vec::with_capacity(physical.len());
         let mut li = 0usize;
         // Directive-break resume (like the uniform/attribute joins): a
@@ -11036,14 +11310,19 @@ fn collect_global_const_ints(
                 resume_armed = false;
                 format!(
                     "{prefix}{}",
-                    physical[li].split("//").next().unwrap_or(physical[li])
+                    split_real_line_comment(
+                        physical[li],
+                        physical_in_block.get(li).copied().unwrap_or(false)
+                    )
+                    .0
                 )
             } else {
-                physical[li]
-                    .split("//")
-                    .next()
-                    .unwrap_or(physical[li])
-                    .to_string()
+                split_real_line_comment(
+                    physical[li],
+                    physical_in_block.get(li).copied().unwrap_or(false),
+                )
+                .0
+                .to_string()
             };
             let code_i = code_i_owned.as_str();
             // Masked starter segment: a block-comment-led wrapped `const`
@@ -11094,7 +11373,11 @@ fn collect_global_const_ints(
                         resume_cond_depth = 0;
                         break;
                     }
-                    let cont_code = physical[j].split("//").next().unwrap_or(physical[j]);
+                    let cont_code = split_real_line_comment(
+                        physical[j],
+                        physical_in_block.get(j).copied().unwrap_or(false),
+                    )
+                    .0;
                     let terminated = strip_comments(cont_code).contains(';');
                     acc.push(' ');
                     acc.push_str(cont_code.trim());
@@ -11136,9 +11419,14 @@ fn collect_global_const_ints(
         // length, so segment offsets in `code` index the mask directly.
         let masked_logical = strip_comments(&logical.join("\n"));
         let masked_lines: Vec<&str> = masked_logical.split('\n').collect();
+        let logical_in_block = line_block_comment_starts(&logical.join("\n"));
         let mut depth = 0i32;
         for (line_idx, line) in logical.iter().enumerate() {
-            let code = line.split("//").next().unwrap_or(line);
+            let code = split_real_line_comment(
+                line,
+                logical_in_block.get(line_idx).copied().unwrap_or(false),
+            )
+            .0;
             let masked_code = masked_lines
                 .get(line_idx)
                 .copied()
@@ -11254,60 +11542,350 @@ fn collect_global_const_ints(
     (out, varying)
 }
 
-/// Evaluates the simple `#if` shapes (`0`/`1`/integer literal,
-/// `defined(NAME)`, `!defined(NAME)`, a bare defined name) the 450
-/// rewrite can prove; `None` leaves the branch treated as active
-/// (the pre-existing location allocation behaviour).
+/// Recursive-descent evaluator for `#if` conditions: literals,
+/// names, `defined(...)`/`defined NAME`, unary `!`/`-`/`+`/`~`,
+/// arithmetic/bitwise/shift, comparisons (`==`,`!=`,`<`,`>`,`<=`,`>=`)
+/// and compounds (`&&`,`||`) with C precedence. Three-valued: an
+/// undecidable operand yields `None` (the caller treats the branch
+/// as active), except the logical short-circuits (`0 && x` is false,
+/// `1 || x` is true regardless of `x`).
+struct PreprocCondParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    defined: &'a HashSet<String>,
+    int_defines: &'a HashMap<String, i64>,
+    depth: usize,
+}
+
+impl<'a> PreprocCondParser<'a> {
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_whitespace() {
+            self.pos += 1;
+        }
+    }
+    fn peek(&mut self) -> Option<u8> {
+        self.skip_ws();
+        self.bytes.get(self.pos).copied()
+    }
+    fn eat(&mut self, tok: &str) -> bool {
+        self.skip_ws();
+        if self.bytes[self.pos..].starts_with(tok.as_bytes()) {
+            self.pos += tok.len();
+            true
+        } else {
+            false
+        }
+    }
+    fn ident(&mut self) -> Option<String> {
+        self.skip_ws();
+        let start = self.pos;
+        if !matches!(self.bytes.get(self.pos), Some(b) if b.is_ascii_alphabetic() || *b == b'_') {
+            return None;
+        }
+        while matches!(self.bytes.get(self.pos), Some(b) if b.is_ascii_alphanumeric() || *b == b'_')
+        {
+            self.pos += 1;
+        }
+        Some(
+            std::str::from_utf8(&self.bytes[start..self.pos])
+                .ok()?
+                .to_string(),
+        )
+    }
+    fn parse_or(&mut self) -> Option<i64> {
+        let mut left = self.parse_and();
+        while self.eat("||") {
+            let right = self.parse_and();
+            left = match (left, right) {
+                (Some(a), Some(b)) => Some(i64::from(a != 0 || b != 0)),
+                (Some(a), None) if a != 0 => Some(1),
+                (None, Some(b)) if b != 0 => Some(1),
+                _ => None,
+            };
+        }
+        left
+    }
+    fn parse_and(&mut self) -> Option<i64> {
+        let mut left = self.parse_bitor();
+        while self.eat("&&") {
+            let right = self.parse_bitor();
+            left = match (left, right) {
+                (Some(a), Some(b)) => Some(i64::from(a != 0 && b != 0)),
+                (Some(0), _) | (_, Some(0)) => Some(0),
+                _ => None,
+            };
+        }
+        left
+    }
+    fn parse_bitor(&mut self) -> Option<i64> {
+        let mut left = self.parse_bitxor();
+        while self.peek() == Some(b'|') && !self.bytes[self.pos..].starts_with(b"||") {
+            self.pos += 1;
+            let right = self.parse_bitxor();
+            left = match (left, right) {
+                (Some(a), Some(b)) => Some(a | b),
+                _ => None,
+            };
+        }
+        left
+    }
+    fn parse_bitxor(&mut self) -> Option<i64> {
+        let mut left = self.parse_bitand();
+        while self.eat("^") {
+            let right = self.parse_bitand();
+            left = match (left, right) {
+                (Some(a), Some(b)) => Some(a ^ b),
+                _ => None,
+            };
+        }
+        left
+    }
+    fn parse_bitand(&mut self) -> Option<i64> {
+        let mut left = self.parse_equality();
+        while self.peek() == Some(b'&') && !self.bytes[self.pos..].starts_with(b"&&") {
+            self.pos += 1;
+            let right = self.parse_equality();
+            left = match (left, right) {
+                (Some(a), Some(b)) => Some(a & b),
+                _ => None,
+            };
+        }
+        left
+    }
+    fn parse_equality(&mut self) -> Option<i64> {
+        let mut left = self.parse_relational();
+        loop {
+            let op = if self.eat("==") {
+                0
+            } else if self.eat("!=") {
+                1
+            } else {
+                break;
+            };
+            let right = self.parse_relational();
+            left = match (left, right) {
+                (Some(a), Some(b)) => Some(i64::from(if op == 0 { a == b } else { a != b })),
+                _ => None,
+            };
+        }
+        left
+    }
+    fn parse_relational(&mut self) -> Option<i64> {
+        let mut left = self.parse_shift();
+        loop {
+            let op = if self.eat("<=") {
+                0
+            } else if self.eat(">=") {
+                1
+            } else if self.eat("<") {
+                2
+            } else if self.eat(">") {
+                3
+            } else {
+                break;
+            };
+            let right = self.parse_shift();
+            left = match (left, right) {
+                (Some(a), Some(b)) => Some(i64::from(match op {
+                    0 => a <= b,
+                    1 => a >= b,
+                    2 => a < b,
+                    _ => a > b,
+                })),
+                _ => None,
+            };
+        }
+        left
+    }
+    fn parse_shift(&mut self) -> Option<i64> {
+        let mut left = self.parse_additive();
+        loop {
+            let is_left = if self.eat("<<") {
+                true
+            } else if self.eat(">>") {
+                false
+            } else {
+                break;
+            };
+            let right = self.parse_additive();
+            left = match (left, right) {
+                (Some(a), Some(b)) => u32::try_from(b).ok().and_then(|amount| {
+                    if is_left {
+                        a.checked_shl(amount)
+                    } else {
+                        a.checked_shr(amount)
+                    }
+                }),
+                _ => None,
+            };
+        }
+        left
+    }
+    fn parse_additive(&mut self) -> Option<i64> {
+        let mut left = self.parse_multiplicative();
+        loop {
+            if self.eat("+") {
+                let right = self.parse_multiplicative();
+                left = match (left, right) {
+                    (Some(a), Some(b)) => a.checked_add(b),
+                    _ => None,
+                };
+            } else if self.eat("-") {
+                let right = self.parse_multiplicative();
+                left = match (left, right) {
+                    (Some(a), Some(b)) => a.checked_sub(b),
+                    _ => None,
+                };
+            } else {
+                break;
+            }
+        }
+        left
+    }
+    fn parse_multiplicative(&mut self) -> Option<i64> {
+        let mut left = self.parse_unary();
+        loop {
+            if self.eat("*") {
+                let right = self.parse_unary();
+                left = match (left, right) {
+                    (Some(a), Some(b)) => a.checked_mul(b),
+                    _ => None,
+                };
+            } else if self.eat("/") {
+                let right = self.parse_unary();
+                left = match (left, right) {
+                    (Some(a), Some(b)) => a.checked_div(b),
+                    _ => None,
+                };
+            } else if self.eat("%") {
+                let right = self.parse_unary();
+                left = match (left, right) {
+                    (Some(a), Some(b)) => a.checked_rem(b),
+                    _ => None,
+                };
+            } else {
+                break;
+            }
+        }
+        left
+    }
+    fn parse_unary(&mut self) -> Option<i64> {
+        if self.depth > 64 {
+            return None;
+        }
+        self.depth += 1;
+        let out = match self.peek() {
+            Some(b'!') if !self.bytes[self.pos..].starts_with(b"!=") => {
+                self.pos += 1;
+                self.parse_unary().map(|v| i64::from(v == 0))
+            }
+            Some(b'-') => {
+                self.pos += 1;
+                self.parse_unary().and_then(|v| v.checked_neg())
+            }
+            Some(b'+') => {
+                self.pos += 1;
+                self.parse_unary()
+            }
+            Some(b'~') => {
+                self.pos += 1;
+                self.parse_unary().map(|v| !v)
+            }
+            _ => self.parse_primary(),
+        };
+        self.depth -= 1;
+        out
+    }
+    fn parse_primary(&mut self) -> Option<i64> {
+        match self.peek()? {
+            b'(' => {
+                self.pos += 1;
+                let v = self.parse_or();
+                if !self.eat(")") {
+                    return None;
+                }
+                v
+            }
+            b if b.is_ascii_digit() => {
+                let start = self.pos;
+                while matches!(self.bytes.get(self.pos), Some(c) if c.is_ascii_alphanumeric() || *c == b'_')
+                {
+                    self.pos += 1;
+                }
+                let tok = std::str::from_utf8(&self.bytes[start..self.pos]).ok()?;
+                let cleaned = tok.trim_end_matches(['u', 'U', 'l', 'L']);
+                if let Some(hex) = cleaned
+                    .strip_prefix("0x")
+                    .or_else(|| cleaned.strip_prefix("0X"))
+                {
+                    i64::from_str_radix(hex, 16).ok()
+                } else if cleaned.starts_with("0b") || cleaned.starts_with("0B") {
+                    i64::from_str_radix(&cleaned[2..], 2).ok()
+                } else {
+                    cleaned.parse::<i64>().ok()
+                }
+            }
+            b if b.is_ascii_alphabetic() || b == b'_' => {
+                let name = self.ident()?;
+                if name == "defined" {
+                    let inner = if self.eat("(") {
+                        let n = self.ident()?;
+                        if !self.eat(")") {
+                            return None;
+                        }
+                        n
+                    } else {
+                        self.ident()?
+                    };
+                    let known =
+                        self.defined.contains(&inner) || self.int_defines.contains_key(&inner);
+                    Some(i64::from(known))
+                } else if let Some(v) = self.int_defines.get(&name) {
+                    Some(*v)
+                } else if self.defined.contains(&name) {
+                    // Bare defined name (no int value tracked): truthy
+                    // in boolean position, as before.
+                    Some(1)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Evaluates a `#if` condition the 450 rewrite / LightingV1 tracking
+/// can prove: integer literals, `defined(NAME)`/`defined NAME`, bare
+/// names (tracked int defines, then defined-ness), unary `!`, and
+/// comparisons/compounds (`==`,`!=`,`<`,`>`,`<=`,`>=`,`&&`,`||` with
+/// arithmetic operands) — shared by both call sites so a compound
+/// condition keeps the same activity in the LightingV1 emission
+/// scan and the needed-set/450 activity scan. `None` (unknown name,
+/// unsupported shape) leaves the branch treated as active (the
+/// pre-existing location allocation behaviour).
 fn simple_preproc_cond(
     expr: &str,
     defined: &HashSet<String>,
     int_defines: &HashMap<String, i64>,
 ) -> Option<bool> {
-    let expr = expr.split("//").next().unwrap_or(expr).trim();
-    if let Ok(v) = expr.parse::<i64>() {
-        return Some(v != 0);
+    let expr = split_real_line_comment(expr, false).0.trim();
+    if expr.is_empty() {
+        return None;
     }
-    let defined_name = |s: &str| -> Option<String> {
-        let rest = s.trim().strip_prefix("defined")?.trim_start();
-        if let Some(inner) = rest.strip_prefix('(') {
-            let name = inner.split(')').next()?.trim();
-            let after = inner.split_once(')')?.1;
-            if !after.trim().is_empty() || name.is_empty() {
-                return None;
-            }
-            (!name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
-                .then(|| name.to_string())
-        } else {
-            let end = rest
-                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                .unwrap_or(rest.len());
-            if end == 0 || !rest[end..].trim().is_empty() {
-                return None;
-            }
-            Some(rest[..end].to_string())
-        }
+    let mut parser = PreprocCondParser {
+        bytes: expr.as_bytes(),
+        pos: 0,
+        defined,
+        int_defines,
+        depth: 0,
     };
-    let is_defined = |name: &str| defined.contains(name) || int_defines.contains_key(name);
-    if let Some(rest) = expr.strip_prefix('!') {
-        if let Some(name) = defined_name(rest) {
-            return Some(!is_defined(&name));
-        }
+    let value = parser.parse_or()?;
+    parser.skip_ws();
+    if parser.pos != parser.bytes.len() {
+        return None;
     }
-    if let Some(name) = defined_name(expr) {
-        return Some(is_defined(&name));
-    }
-    // Bare macro name: known only through the sequentially tracked
-    // int-define map / tracked defines for this stage; unknown names
-    // stay undecidable (treated active).
-    if !expr.is_empty() && expr.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-        if let Some(v) = int_defines.get(expr) {
-            return Some(*v != 0);
-        }
-        if defined.contains(expr) {
-            return Some(true);
-        }
-    }
-    None
+    Some(value != 0)
 }
 
 fn upgrade_to_naga_glsl450(
@@ -13655,9 +14233,19 @@ pub fn parse_uniform_comment_metadata(source: &str) -> Vec<UniformCommentMetadat
     let mut out = Vec::new();
     // Wrapped declarations join first (comment carried along): on
     // physical lines the continuation declarators lost their defaults.
-    for line in joined_uniform_lines_with_comments(source) {
+    let joined = joined_uniform_lines_with_comments(source);
+    // Block-comment start state per joined line: the code/comment
+    // split must be comment-aware (split_real_line_comment), so a
+    // `//` inside a carried `/* … */` span or a string literal on the
+    // joined line is not taken as the metadata comment start.
+    let joined_in_block = line_block_comment_starts(&joined.join("\n"));
+    for (line_idx, line) in joined.iter().enumerate() {
         let line = line.as_str();
-        let Some((code, comment)) = line.split_once("//") else {
+        let (code, comment) = split_real_line_comment(
+            line,
+            joined_in_block.get(line_idx).copied().unwrap_or(false),
+        );
+        let Some(comment) = comment else {
             continue;
         };
         // Split at `;`: the trailing comment belongs to the last
@@ -15889,5 +16477,129 @@ mod compat_tests {
             "/*\n#define TP99 1\n*/\nvarying vec4 v_A;\n#ifdef TP99\nvarying vec4 v_B;\n#endif\n",
         );
         assert_eq!(frag.matches("layout(location").count(), 1, "{frag}");
+    }
+
+    #[test]
+    fn round48_preproc_cond_compounds_and_modulo_call_widths() {
+        // (1) Comparisons/compounds with defined/names/literals.
+        let defined: HashSet<String> = ["FLAG".to_string(), "ON".to_string()].into_iter().collect();
+        let ints: HashMap<String, i64> = [("VERSION".to_string(), 450i64), ("N".to_string(), 3)]
+            .into_iter()
+            .collect();
+        let ev = |s: &str| simple_preproc_cond(s, &defined, &ints);
+        assert_eq!(ev("VERSION >= 450"), Some(true));
+        assert_eq!(ev("VERSION < 450"), Some(false));
+        assert_eq!(ev("VERSION == 450"), Some(true));
+        assert_eq!(ev("VERSION != 450"), Some(false));
+        assert_eq!(ev("N > 1 && N < 5"), Some(true));
+        assert_eq!(ev("N > 1 && N < 3"), Some(false));
+        assert_eq!(ev("defined(FLAG)"), Some(true));
+        assert_eq!(ev("defined(MISSING)"), Some(false));
+        assert_eq!(ev("!defined(MISSING) && VERSION == 450"), Some(true));
+        assert_eq!(ev("defined FLAG || MISSING == 1"), Some(true));
+        assert_eq!(ev("!(N == 3)"), Some(false));
+        assert_eq!(ev("ON"), Some(true));
+        assert_eq!(ev("ON == 1"), Some(true));
+        // Short-circuits decide despite an unknown operand.
+        assert_eq!(ev("0 && UNKNOWN"), Some(false));
+        assert_eq!(ev("1 || UNKNOWN"), Some(true));
+        // Unknown names stay undecidable (treated active downstream).
+        assert_eq!(ev("UNKNOWN"), None);
+        assert_eq!(ev("UNKNOWN == 1"), None);
+        assert_eq!(ev("UNKNOWN && 1"), None);
+        // (2) Modulo call widths: user fn returns and sampling calls.
+        let mut fn_returns: HashMap<String, usize> = HashMap::new();
+        fn_returns.insert("wide".to_string(), 4);
+        fn_returns.insert("pair".to_string(), 2);
+        let out = rewrite_modulo_typed_dims_fn(
+            "wide(x) % 2.0",
+            &HashSet::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            &fn_returns,
+        );
+        assert_eq!(out, "mod(wide(x), vec4(float(2.0)))", "{out}");
+        let out = rewrite_modulo_typed_dims_fn(
+            "texture(t, uv) % 2.0",
+            &HashSet::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            &fn_returns,
+        );
+        assert_eq!(out, "mod(texture(t, uv), vec4(float(2.0)))", "{out}");
+        let widths: HashMap<String, usize> = [("v".to_string(), 2usize)].into_iter().collect();
+        let out = rewrite_modulo_typed_dims_fn(
+            "v % pair(x)",
+            &HashSet::new(),
+            &widths,
+            &HashMap::new(),
+            &fn_returns,
+        );
+        assert_eq!(out, "mod(v, pair(x))", "{out}");
+        // (3) Offset/fetch/gather sampling spellings: width 4 in the
+        // texcoord neighbour analysis and sample-call stacks.
+        assert_eq!(texcoord_ctor_width("textureOffset"), Some(4));
+        assert_eq!(texcoord_ctor_width("textureLodOffset"), Some(4));
+        assert_eq!(texcoord_ctor_width("textureProjOffset"), Some(4));
+        assert_eq!(texcoord_ctor_width("texelFetch"), Some(4));
+        assert_eq!(texcoord_ctor_width("texelFetchOffset"), Some(4));
+        assert_eq!(texcoord_ctor_width("textureGather"), Some(4));
+        assert_eq!(texcoord_ctor_width("textureGatherOffset"), Some(4));
+        assert_eq!(
+            inside_sample_call("x = textureOffset(t, uv, ivec2(0),").as_deref(),
+            Some("textureOffset")
+        );
+        assert_eq!(
+            inside_sample_call("x = texelFetch(t, ivec2(0), 0,").as_deref(),
+            Some("texelFetch")
+        );
+        // A wide texcoord beside a textureOffset result must not
+        // truncate (neighbour width 4), and a bare texcoord arg to
+        // textureProjOffset keeps its projected vec4.
+        let frag = "varying vec4 v_TexCoord;\nvec4 c = v_TexCoord * textureOffset(t, uv, ivec2(1));\nvec4 d = textureProjOffset(t, v_TexCoord, ivec2(1));\nvec4 e = textureOffset(t, v_TexCoord, ivec2(1));\n";
+        let out = apply_fragment_texcoord_compatibility(frag);
+        assert!(out.contains("v_TexCoord * textureOffset"), "{out}");
+        assert!(out.contains("textureProjOffset(t, v_TexCoord,"), "{out}");
+        assert!(out.contains("textureOffset(t, v_TexCoord.xy,"), "{out}");
+        // (4) collect_global_const_ints: a `//` inside a block comment
+        // is not a line comment (the const after it still collects).
+        let (consts, _) = collect_global_const_ints(
+            &["/* // */ const int A = 1;\nconst int B = /* // */ 2;\n// const int C = 3;\nconst int D = 4; // note\n"],
+            &HashMap::new(),
+        );
+        assert_eq!(consts.get("A"), Some(&1), "{consts:?}");
+        assert_eq!(consts.get("B"), Some(&2), "{consts:?}");
+        assert!(!consts.contains_key("C"), "{consts:?}");
+        assert_eq!(consts.get("D"), Some(&4), "{consts:?}");
+        // (5) Linked varying on the closing line of a multi-line block
+        // comment upgrades (whole-source masked vertex scan), and the
+        // `*/` closing the comment survives as its own prefix line.
+        let vert = "/*\n*/ varying vec2 v_X;\nvoid main() { v_X = vec2(1.0); }\n";
+        let frag = "varying vec4 v_X;\nvoid main() {}\n";
+        let out = apply_linked_varying_compatibility(vert, frag);
+        assert!(out.contains("*/"), "comment close dropped: {out}");
+        assert!(out.contains("varying vec4 v_X;"), "{out}");
+        assert!(out.contains("v_X = vec4(vec2(1.0), 0.0, 1.0);"), "{out}");
+        // (6) Directive-wrapped grouped sampler hoists whole (with its
+        // conditional lines) above the include.
+        let src = "#include \"hdr.h\"\nuniform sampler2D g_A,\n#if X\ng_B,\n#else\ng_C,\n#endif\ng_D;\nvoid main() {}\n";
+        let out = hoist_sampler_declarations(src);
+        let include_at = out.find("#include").expect("include");
+        for name in ["g_B,", "g_C,", "g_D;"] {
+            assert!(
+                out.find(name).expect(name) < include_at,
+                "{name} not hoisted: {out}"
+            );
+        }
+        assert!(out.contains("#if X"), "{out}");
+        assert!(out.contains("#endif"), "{out}");
+        // (7) Uniform metadata: a `//` inside a block comment before
+        // the declaration does not become the metadata split.
+        let meta = parse_uniform_comment_metadata(
+            "/* // not metadata */ uniform float g_A; // {\"default\": 2.5}\nuniform float g_B; /* // */ // {\"default\": 1.0}\n",
+        );
+        let get = |n: &str| meta.iter().find(|m| m.name == n).map(|m| m.default.clone());
+        assert_eq!(get("g_A"), Some(Some(Value::parse("2.5").unwrap())));
+        assert_eq!(get("g_B"), Some(Some(Value::parse("1.0").unwrap())));
     }
 }

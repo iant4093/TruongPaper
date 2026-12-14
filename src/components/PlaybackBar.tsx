@@ -98,8 +98,26 @@ const wallpaperErrorFor = (state: PlaybackState, monitorId: string): PlaybackSta
   try {
     const map: unknown = state.wallpaperErrors;
     if (!map || typeof map !== 'object') return undefined;
-    return safeRead(() => (map as Record<string, PlaybackState['wallpaperErrors'][string] | undefined>)[monitorId], undefined);
+    // hasOwn-guarded: a monitor id colliding with an Object.prototype
+    // member ('toString', 'constructor', …) must not resolve to the
+    // inherited value as if it were a recorded error.
+    return safeRead(() => (Object.hasOwn(map as Record<string, unknown>, monitorId)
+      ? (map as Record<string, PlaybackState['wallpaperErrors'][string] | undefined>)[monitorId]
+      : undefined), undefined);
   } catch { return undefined; }
+};
+
+/** Dismiss wrapped safe: a synchronously throwing dismiss action must not
+ *  escape the click (LoadErrorEntry) or turn a landed retry settle into a
+ *  false error toast (the retry `.then` below feeds `.catch`). A
+ *  promise-returning dismiss's rejection is likewise contained. */
+const safeDismissWallpaperError = (dismiss: unknown, monitorId: string): void => {
+  try {
+    const result: unknown = typeof dismiss === 'function' ? (dismiss as (id: string) => unknown)(monitorId) : undefined;
+    if (result && typeof result === 'object' && typeof (result as { catch?: unknown }).catch === 'function') {
+      void (result as Promise<unknown>).catch(() => { /* guarded */ });
+    }
+  } catch { /* guarded */ }
 };
 
 /** Safe `Object.entries` for the wallpaper-errors map: a throwing
@@ -189,7 +207,7 @@ export function drawnPlaybackFor(state: PlaybackState, monitorId: string | undef
         drawsSpan = true;
       } else {
         const ownItem = safeRead(() => currentWallpaperForMonitor(monitor, state.wallpapers, state.photoStatus).wallpaper, undefined);
-        const pinnedNative = !!ownItem && isPinnedNativePlaybackType(ownItem.type);
+        const pinnedNative = !!ownItem && isPinnedNativePlaybackType(safeRead(() => ownItem.type, undefined));
         if (!pinnedNative && safeRead(() => isSpanEligibleMonitor(spanSource, state.monitors, state.wallpapers, state.photoStatus), false)) {
           drawn = spanSource;
           drawsSpan = true;
@@ -200,7 +218,7 @@ export function drawnPlaybackFor(state: PlaybackState, monitorId: string | undef
   const resolved = currentWallpaperForMonitor(drawn, state.wallpapers, state.photoStatus);
   let photo = resolved.photo ?? null;
   if (drawsSpan && !photo && !resolved.wallpaper) {
-    photo = routedSpanPhoto(drawn, state.monitors, state.wallpapers, state.photoStatus);
+    photo = safeRead(() => routedSpanPhoto(drawn, state.monitors, state.wallpapers, state.photoStatus), null);
   }
   return { monitor: drawn, wallpaper: resolved.wallpaper, photo, drawsSpan };
 }
@@ -259,7 +277,12 @@ function usePlaybackInfo() {
       const drawn = drawnPlaybackFor(s, monitor?.monitorId);
       const drawnMonitor = drawn.monitor;
       const { wallpaper, photo } = drawn;
-      const policy = monitor ? s.policyStateByMonitor[monitor.monitorId] : undefined;
+      const policy = monitor ? safeRead(() => {
+        const map: unknown = s.policyStateByMonitor;
+        const id: unknown = monitor.monitorId;
+        return map && typeof map === 'object' && typeof id === 'string' && Object.hasOwn(map as Record<string, unknown>, id)
+          ? (map as Record<string, string>)[id] : undefined;
+      }, undefined) : undefined;
       const autoPaused = s.systemPowerReasons.length > 0 || (!!monitor && !!policy && policy !== 'playing');
       // Title/monitor-name string guards: a non-string stored title or
       // name must fall back to the label, never render as a React child.
@@ -284,7 +307,13 @@ function usePlaybackInfo() {
         itemId: drawnMonitor?.activeWallpaperId ?? photo?.id ?? null,
         canRotate: drawnMonitor?.activeSource.kind === 'photo_api' || drawnMonitor?.activeSource.kind === 'playlist',
         playlistName: drawnMonitor?.activeSource.kind === 'playlist'
-          ? stringFieldOf(s.playlists.find((p) => drawnMonitor.activeSource.kind === 'playlist' && p.playlistId === drawnMonitor.activeSource.playlistId)?.name)
+          ? stringFieldOf(safeRead(() => {
+            const list: unknown = s.playlists;
+            const targetId: unknown = (drawnMonitor.activeSource as { playlistId?: unknown }).playlistId;
+            return Array.isArray(list)
+              ? list.find((p) => safeRead(() => (p as { playlistId?: unknown } | null)?.playlistId, undefined) === targetId)?.name
+              : undefined;
+          }, undefined))
           : undefined,
         title: infoTitle,
         preview: wallpaperPreviewSrc(wallpaper) ?? photoPreviewSrc(photo),
@@ -309,7 +338,14 @@ function usePlaybackInfo() {
         photo = resolved?.photo ?? null;
       } catch { wallpaper = undefined; photo = null; }
       let policy: string | undefined;
-      try { policy = monitor?.monitorId ? s.policyStateByMonitor?.[monitor.monitorId] : undefined; } catch { policy = undefined; }
+      try {
+        policy = safeRead(() => {
+          const map: unknown = s.policyStateByMonitor;
+          const id: unknown = monitor?.monitorId;
+          return map && typeof map === 'object' && typeof id === 'string' && Object.hasOwn(map as Record<string, unknown>, id)
+            ? (map as Record<string, string>)[id] : undefined;
+        }, undefined);
+      } catch { policy = undefined; }
       let powerPaused = false;
       try { powerPaused = Array.isArray(s.systemPowerReasons) && s.systemPowerReasons.length > 0; } catch { powerPaused = false; }
       let kind: string | undefined;
@@ -421,7 +457,7 @@ const LoadErrorEntry: React.FC<{
     monitorName={monitorName}
     retrying={retrying}
     actionsDisabled={actionsDisabled || targetNextPending}
-    onRetry={() => onRetry(monitorId, drawnMonitorId ?? monitorId)} onDismiss={() => dismiss(monitorId)} />;
+    onRetry={() => onRetry(monitorId, drawnMonitorId ?? monitorId)} onDismiss={() => safeDismissWallpaperError(dismiss, monitorId)} />;
 };
 
 const LoadErrors: React.FC<{
@@ -555,7 +591,7 @@ export const PlaybackBar: React.FC = () => {
         // Dismiss only the error instance captured at retry start, and only if no
         // removal superseded this retry meanwhile.
         if (removalSeqRef.current !== removalSeq) return;
-        if (wallpaperErrorFor(useAppStore.getState(), monitorId) === failure) dismissWallpaperError(monitorId);
+        if (wallpaperErrorFor(useAppStore.getState(), monitorId) === failure) safeDismissWallpaperError(dismissWallpaperError, monitorId);
       })
       .catch(async (err) => {
         // The apply may have landed with only its follow-up refresh failing:

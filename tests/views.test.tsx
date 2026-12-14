@@ -346,9 +346,13 @@ describe('Main studio window', () => {
       const savedScene = await invoke<Array<{ wallpaperId: string; adjustments: { fitMode?: string } }>>('library_list_wallpapers');
       expect(savedScene.find((w) => w.wallpaperId === scene.wallpaperId)?.adjustments.fitMode).toBe(seededSceneFit);
     } finally {
-      await act(async () => {
-        useAppStore.setState({ updateWallpaperAdjustments: realAdjustments, updateSettings: realSettings });
-      });
+      // Round-48 #92: stub restore in its OWN try — a throwing
+      // setState here must not skip the real restores + verify below.
+      try {
+        await act(async () => {
+          useAppStore.setState({ updateWallpaperAdjustments: realAdjustments, updateSettings: realSettings });
+        });
+      } catch { /* keep cleaning up */ }
       await restoreEachInOwnTry([
         async () => { await realAdjustments(scene.wallpaperId, scene.adjustments); },
         async () => { await realSettings({ defaultFitMode: photoFitOriginal }); },
@@ -563,6 +567,10 @@ describe('Main studio window', () => {
       await restoreEachInOwnTry([
         async () => { useAppStore.setState({ refreshAll: realRefreshAll }); },
       ]);
+      // Round-48 #92: identity-verify the stub restore (the helper
+      // swallows restore failures; a stranded stub would fail the
+      // recovery leg below confusingly instead of here).
+      expect(useAppStore.getState().refreshAll).toBe(realRefreshAll);
     }
     // Recovery: with the real refreshAll restored, Retry succeeds — the
     // failed twin above did not strand the view.
@@ -1469,6 +1477,9 @@ describe('Tray popover', () => {
       await restoreEachInOwnTry([
         async () => { useAppStore.setState({ retryPhotoNow: realRetry, refreshLive: realRefreshLive }); },
       ]);
+      // Round-48 #92: identity-verify both stub restores.
+      expect(useAppStore.getState().retryPhotoNow).toBe(realRetry);
+      expect(useAppStore.getState().refreshLive).toBe(realRefreshLive);
     }
   });
 

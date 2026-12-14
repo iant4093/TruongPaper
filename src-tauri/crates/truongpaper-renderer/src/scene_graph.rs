@@ -658,7 +658,7 @@ impl SceneProjection {
                     None,
                 );
                 let view = match view_matrix {
-                    Some(vm) if vm.is_finite() => vm,
+                    Some(vm) if view_matrix_sane(&vm) => vm,
                     _ => look_at_rh_sane(eye, center, up),
                 };
                 mat4_mul_sane(
@@ -1555,7 +1555,13 @@ fn sole_objects_array<'a>(v: &'a Value) -> Option<&'a Vec<Value>> {
         match v {
             Value::Array(a) => {
                 if a.len() == 1 {
-                    let inner = sole_value_unwrapped(&a[0]);
+                    // Sole-element failure-unwrap too: a sole
+                    // multi-key wrapper holding the array flattens
+                    // when the candidate actually is an array
+                    // (mirroring the schema `tolerant_list`).
+                    let inner = crate::scene_assets::failure_value_member_unwrap(
+                        sole_value_unwrapped(&a[0]),
+                    );
                     if inner.as_array().is_some() {
                         v = inner;
                         continue;
@@ -1563,9 +1569,33 @@ fn sole_objects_array<'a>(v: &'a Value) -> Option<&'a Vec<Value>> {
                 }
                 return Some(a);
             }
-            _ => return None,
+            // Multi-key whole-field failure-unwrap: `objects` held as
+            // `{"value":[…objects…],"extra":…}` unwraps to its
+            // authored list (a raw object cannot be the objects
+            // array, so its `value` member is).
+            _ => {
+                let failed = crate::scene_assets::failure_value_member_unwrap(v);
+                if failed.as_array().is_some() {
+                    v = failed;
+                    continue;
+                }
+                return None;
+            }
         }
     }
+}
+
+/// A stored inverse-world view matrix is usable only when it is
+/// finite *and* non-singular with a finite determinant: a finite
+/// but singular (or overflow-determinant) matrix collapses the
+/// scene to a plane/line instead of falling back to the look-at
+/// basis.
+fn view_matrix_sane(m: &Mat4) -> bool {
+    if !m.is_finite() {
+        return false;
+    }
+    let det = m.determinant();
+    det.is_finite() && det != 0.0
 }
 
 /// Conditional-name string form (the `de_condition_name` equivalent):
@@ -1590,6 +1620,10 @@ fn condition_name_string(v: &Value) -> Option<String> {
             _ => break,
         }
     }
+    // Failure-unwrap (mirrors `de_condition`/`de_condition_name`): a
+    // non-scalar here can only be a (multi-key) wrapper object — its
+    // `value` member is the authored scalar.
+    let v = crate::scene_assets::failure_value_member_unwrap(v);
     match v {
         Value::String(s) => Some(s.clone()),
         Value::Bool(b) => Some(b.to_string()),
@@ -1708,6 +1742,15 @@ where
                                     _ => break,
                                 }
                             }
+                            // Failure-unwrap (mirrors `de_condition`):
+                            // a still-object condition can only be a
+                            // multi-key wrapper — its `value` member
+                            // is the authored condition.
+                            let v = if matches!(v, Value::Object(_)) {
+                                crate::scene_assets::failure_value_member_unwrap(v)
+                            } else {
+                                v
+                            };
                             match v {
                                 Value::String(s) => Some(s.clone()),
                                 Value::Bool(b) => Some(b.to_string()),
@@ -3086,6 +3129,9 @@ impl SceneGraph {
             .as_deref()
             .filter(|p| !p.trim().is_empty() && p.trim() != "None")
         {
+            // Trimmed once here: an untrimmed `" models/x "` missed
+            // the VFS lookup (and keyed `solid_as_image` differently).
+            let model_path = model_path.trim();
             return match self.load_model_kind(vfs, model_path) {
                 // A solid layer with effects runs them on a white image (tinted by `color`,
                 // like any image layer): 3122339805's audio bars are an effect on a solid.
@@ -3122,6 +3168,9 @@ impl SceneGraph {
             .as_deref()
             .filter(|p| !p.trim().is_empty() && p.trim() != "None")
         {
+            // Trimmed once here: the trimmed spelling is the VFS key
+            // and the path recorded on the layer kind.
+            let path = path.trim();
             let spec = vfs
                 .read_string(path)
                 .map_err(|e| format!("cannot read particle {path}: {e}"))
@@ -3166,7 +3215,9 @@ impl SceneGraph {
             );
             return Some((
                 SceneLayerKind::Sound {
-                    paths: paths.clone(),
+                    // Trimmed entries: a padded `" a.ogg "` missed the
+                    // VFS lookup downstream.
+                    paths: paths.iter().map(|s| s.trim().to_string()).collect(),
                     playbackmode: resolve_sound_playback(
                         &fb.0,
                         mode_bound.as_ref(),
@@ -3900,7 +3951,7 @@ impl SceneGraph {
                 // Mirrored camera: the stored inverse world matrix is the
                 // view; the parallax eye offset shifts the world eye, so
                 // it composes on the world side (`vm * T(-off)`).
-                if let Some(vm) = view_matrix.filter(|m| m.is_finite()) {
+                if let Some(vm) = view_matrix.filter(|m| view_matrix_sane(m)) {
                     let (fov_degrees, aspect, nearz, farz, ..) = sane_perspective_params(
                         fov_degrees,
                         aspect,
@@ -3979,7 +4030,7 @@ impl SceneGraph {
                 view_matrix,
             } => {
                 let off = Vec3::new(eye_offset.x, eye_offset.y, 0.0);
-                if let Some(vm) = view_matrix.filter(|m| m.is_finite()) {
+                if let Some(vm) = view_matrix.filter(|m| view_matrix_sane(m)) {
                     return mat4_mul_sane(vm, Mat4::from_translation(-off));
                 }
                 let (eye64, delta64) = shifted_eye_center_f64(eye, center, off);
@@ -5078,7 +5129,10 @@ mod round2_tests {
             ("{\"value\":2}", Some("2")),
             ("{\"value\":{\"value\":true}}", Some("true")),
             ("{\"value\":null}", None),
-            ("{\"value\":2,\"x\":1}", None),
+            // Multi-key wrapper: failure-unwrap (mirrors
+            // `de_condition`'s conversion-failure branch) — the
+            // round32 parity test compares against the schema parse.
+            ("{\"value\":2,\"x\":1}", Some("2")),
         ] {
             let src =
                 format!(r#"{{"user":{{"name":"mode","condition":{cond_json}}},"value":"x"}}"#);

@@ -119,6 +119,11 @@ jobs:
           TRUONGPAPER_SMOKE_PROBE: "1"
         run: cargo run --example wallpaper_smoke
 
+      - name: Desktop wallpaper smoke test (macOS pipelines)
+        if: matrix.os == 'macos-latest'
+        working-directory: src-tauri
+        run: cargo run --example wallpaper_smoke
+
       # Signing secrets are never exposed to pull_request runs (including forks,
       # where GitHub withholds them, and same-repo PRs). PRs build unsigned
       # installers; pushes to main and manual workflow_dispatch (tag-style

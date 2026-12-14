@@ -102,8 +102,48 @@ fn get_unwrapped<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
     v.get(key).map(unwrap_value)
 }
 
+/// Failure-path multi-key unwrap, mirroring the schema parser's
+/// `failure_value_member_unwrap` (round-47): a multi-key
+/// `{"value": …, "extra": …}` object is legitimate data in general and
+/// `unwrap_value` leaves it alone — but in a position that requires a
+/// specific non-object shape (a scalar field, a whole list field, a
+/// texture/combo scalar), a raw object there cannot convert at all,
+/// so its `value` member is the authored payload: unwrap it
+/// (repeating through `unwrap_value` layers and further multi-key
+/// `value` members) instead of yielding empty/placeholder. Objects
+/// without a `value` member pass through unchanged, so callers only
+/// reach for this after their primary parse has failed.
+pub(crate) fn failure_value_member_unwrap(mut v: &Value) -> &Value {
+    loop {
+        match v {
+            Value::Object(entries) => match entries.iter().rev().find(|(k, _)| k == "value") {
+                Some((_, inner)) => v = unwrap_value(inner),
+                None => break,
+            },
+            _ => break,
+        }
+    }
+    v
+}
+
+/// [`unwrap_value`] with the failure-path multi-key unwrap applied
+/// when the result is still an object: the scalar-position variant
+/// (mirroring `authored_convertible`'s conversion-failure branch).
+pub(crate) fn scalar_unwrapped(v: &Value) -> &Value {
+    let u = unwrap_value(v);
+    if matches!(u, Value::Object(_)) {
+        failure_value_member_unwrap(u)
+    } else {
+        u
+    }
+}
+
+fn get_scalar_unwrapped<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
+    v.get(key).map(scalar_unwrapped)
+}
+
 fn get_str(v: &Value, key: &str) -> Option<String> {
-    get_unwrapped(v, key)
+    get_scalar_unwrapped(v, key)
         .and_then(Value::as_str)
         .map(str::to_string)
 }
@@ -117,7 +157,7 @@ fn get_string_or(v: &Value, key: &str, default: &str) -> String {
 /// (`"1.0"`), numbers by zero/non-zero — over the unwrapped value, so
 /// model bools authored as `1`, `"true"` or `{"value": true}` count.
 fn get_bool(v: &Value, key: &str) -> Option<bool> {
-    match get_unwrapped(v, key)? {
+    match get_scalar_unwrapped(v, key)? {
         Value::Bool(b) => Some(*b),
         Value::String(s) => {
             let t = s.trim().to_ascii_lowercase();
@@ -139,7 +179,7 @@ fn get_bool(v: &Value, key: &str) -> Option<bool> {
 /// Loose bool: JSON bool, `"true"`/`"false"` string, or a number (`0` is
 /// false, anything else true) — FBO flags appear in all three spellings.
 fn get_bool_loose(v: &Value, key: &str) -> Option<bool> {
-    match get_unwrapped(v, key)? {
+    match get_scalar_unwrapped(v, key)? {
         Value::Bool(b) => Some(*b),
         Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
             "true" | "1" | "yes" => Some(true),
@@ -159,7 +199,16 @@ fn get_bool_loose(v: &Value, key: &str) -> Option<bool> {
 
 /// `[u0, v0, u1, v1]` UV sub-rectangle, when declared as four numbers.
 fn get_uvs(v: &Value) -> Option<[f32; 4]> {
-    let items = get_unwrapped(v, "uvs")?.as_array()?;
+    // Whole-field failure-unwrap: a multi-key `{"value":[…],"extra":…}`
+    // uvs wrapper unwraps to its list when the authored form is not an
+    // array (mirroring the schema list fields).
+    let raw = get_unwrapped(v, "uvs")?;
+    let list = if matches!(raw, Value::Array(_)) {
+        raw
+    } else {
+        failure_value_member_unwrap(raw)
+    };
+    let items = list.as_array()?;
     if items.len() != 4 {
         return None;
     }
@@ -168,7 +217,7 @@ fn get_uvs(v: &Value) -> Option<[f32; 4]> {
         // Numeric-only parse: `condition_number` maps bools to 1.0/0.0,
         // which silently turned a bool UV component into a full/empty
         // sub-rect instead of falling back to the full target.
-        out[i] = match unwrap_value(item) {
+        out[i] = match scalar_unwrapped(item) {
             Value::Number(n) | Value::BigNumber(n, _) if n.is_finite() => *n as f32,
             Value::String(s) => s.trim().parse::<f32>().ok().filter(|n| n.is_finite())?,
             _ => return None,
@@ -184,7 +233,7 @@ fn get_uvs(v: &Value) -> Option<[f32; 4]> {
 /// Non-finite values (`"inf"`, `1e999` already rejected by the JSON parser) are treated as
 /// absent instead of saturating into absurd widths/scales downstream.
 fn get_number(v: &Value, key: &str) -> Option<f64> {
-    match get_unwrapped(v, key)? {
+    match get_scalar_unwrapped(v, key)? {
         Value::Number(n) | Value::BigNumber(n, _) => n.is_finite().then_some(*n),
         Value::String(s) => s.trim().parse().ok().filter(|n: &f64| n.is_finite()),
         _ => None,
@@ -200,11 +249,18 @@ fn get_number(v: &Value, key: &str) -> Option<f64> {
 /// file); without the entry level a wrapped entry did the same.
 fn flatten_sole_array_items<'a>(mut items: Vec<&'a Value>) -> Vec<&'a Value> {
     // Field level: `[[…]]` -> inner list, repeatedly through any
-    // `{value}` wrappers around the sole element.
+    // `{value}` wrappers around the sole element. A sole multi-key
+    // wrapper holding the array (`[{"value":[…],"extra":…}]`) flattens
+    // too (failure-unwrap, only taken when the candidate actually is
+    // an array, mirroring the schema `tolerant_list`).
     while items.len() == 1 {
-        match unwrap_value(items[0]) {
+        let only = unwrap_value(items[0]);
+        match only {
             Value::Array(inner) => items = inner.iter().collect(),
-            _ => break,
+            _ => match failure_value_member_unwrap(only) {
+                Value::Array(inner) => items = inner.iter().collect(),
+                _ => break,
+            },
         }
     }
     // Entry level: a sole-element array entry unwraps (through any
@@ -226,13 +282,47 @@ fn flatten_sole_array_items<'a>(mut items: Vec<&'a Value>) -> Vec<&'a Value> {
 fn get_array<'a>(v: &'a Value, key: &str) -> Vec<&'a Value> {
     match get_unwrapped(v, key) {
         Some(Value::Array(items)) => flatten_sole_array_items(items.iter().collect()),
+        // Whole-field failure-unwrap (mirroring the schema
+        // `unwrap_list_field`): a multi-key `{"value":[…],"extra":…}`
+        // wrapper is not an array to `unwrap_value`, so its `value`
+        // member is the authored list.
         // Sole-element form: a single spec object where the list belongs
         // (`"passes": {…}` / `"fbos": {…}` / `"bind": {…}` instead of a
-        // one-element array) reads as that one element, not as empty.
+        // one-element array) reads as that one element, not as empty
+        // (through the same failure-unwrap when the sole object is a
+        // multi-key wrapper around the spec).
         Some(obj @ Value::Object(entries)) if !entries.is_empty() => {
-            flatten_sole_array_items(vec![obj])
+            match failure_value_member_unwrap(obj) {
+                Value::Array(items) => flatten_sole_array_items(items.iter().collect()),
+                Value::Object(_) => {
+                    flatten_sole_array_items(vec![failure_value_member_unwrap(obj)])
+                }
+                _ => Vec::new(),
+            }
         }
         _ => Vec::new(),
+    }
+}
+
+/// Asset-root unwrap for the `Model`/`Effect`/`Material` `from_json`
+/// entry points: a document held behind sole-`value` wrappers
+/// (`{"value": {…}}`) or a sole-element array (`[{…}]`, repeatedly)
+/// reads as the object inside it, like the field-level unwraps. A
+/// genuine multi-entry array (or any scalar) is left alone so the
+/// `expect_object` error below still reports it.
+fn unwrap_asset_root<'a>(mut v: &'a Value) -> &'a Value {
+    loop {
+        v = unwrap_value(v);
+        if let Value::Array(items) = v {
+            if items.len() == 1 {
+                let inner = unwrap_value(&items[0]);
+                if inner.is_object() || matches!(inner, Value::Array(_)) {
+                    v = inner;
+                    continue;
+                }
+            }
+        }
+        return v;
     }
 }
 
@@ -253,7 +343,10 @@ fn parse_texture_slots(v: &Value) -> Vec<Option<String>> {
         .map(|t| {
             // Whitespace-only slots are no texture at all (trim-empty ->
             // `None`, position preserved); a padded real name is trimmed.
-            unwrap_value(t).as_str().and_then(|s| {
+            // Entry failure-unwrap: a multi-key string entry
+            // (`{"value":"bg.png","extra":1}`) unwraps its `value`
+            // before `as_str`, like the schema texture slots.
+            scalar_unwrapped(t).as_str().and_then(|s| {
                 let s = s.trim();
                 (!s.is_empty()).then(|| s.to_string())
             })
@@ -282,7 +375,10 @@ fn parse_combos(v: &Value) -> HashMap<String, i32> {
             // Fractional combo values are rejected, not truncated (`1.9`
             // must not silently become combo 1); out-of-i32-range saturates
             // in an `as` cast, so those are rejected too.
-            let n = match unwrap_value(val) {
+            // Entry failure-unwrap: a multi-key combo value
+            // (`{"value":true,"extra":1}`) unwraps its `value` before
+            // the scalar match, mirroring the schema combos map.
+            let n = match scalar_unwrapped(val) {
                 Value::Number(n) | Value::BigNumber(n, _)
                     if n.is_finite()
                         && n.fract() == 0.0
@@ -374,6 +470,18 @@ fn parse_combos(v: &Value) -> HashMap<String, i32> {
             if !candidates.iter().any(|c| std::ptr::eq(*c, entries)) {
                 candidates.push(entries);
             }
+        }
+    }
+    // Whole-map failure-unwrap behind the empty-gated fallback below:
+    // a multi-key wrapper (`{"value":{"MASK":1},"extra":…}`) is not an
+    // object map to `unwrap_value`, so the raw/unwrapped candidates
+    // parse to nothing and the failure-unwrapped inner map is the
+    // real combos map (mirroring the schema `combos_map`).
+    if let Some(Value::Object(entries)) =
+        get_unwrapped(v, "combos").map(failure_value_member_unwrap)
+    {
+        if !candidates.iter().any(|c| std::ptr::eq(*c, entries)) {
+            candidates.push(entries);
         }
     }
     let mut out = HashMap::new();
@@ -483,6 +591,7 @@ impl ModelJsonFile {
     }
 
     pub fn from_json(v: &Value) -> Result<Self, SceneAssetError> {
+        let v = unwrap_asset_root(v);
         expect_object(v, "model")?;
         Ok(Self {
             // Paths are trimmed (and empty-filtered) at parse: an
@@ -972,6 +1081,7 @@ impl EffectFile {
     }
 
     pub fn from_json(v: &Value) -> Result<Self, SceneAssetError> {
+        let v = unwrap_asset_root(v);
         expect_object(v, "effect")?;
         check_len("effect fbos", get_array(v, "fbos").len(), MAX_EFFECT_FBOS)?;
         check_len(
@@ -1101,11 +1211,17 @@ impl MaterialFile {
     }
 
     pub fn from_json(v: &Value) -> Result<Self, SceneAssetError> {
+        let v = unwrap_asset_root(v);
         expect_object(v, "material")?;
         // Sole-element form (`"passes": {…}` — one pass object instead
         // of a one-element array) reads as that single pass, like the
         // `get_array` lists; a missing/scalar `passes` still errors.
-        let pass_source = get_unwrapped(v, "passes")
+        // Failure-unwrap in scalar position terms: a multi-key
+        // `{"value":[…passes…],"extra":…}` passes wrapper unwraps to
+        // its list, like the `get_array` whole fields.
+        let pass_source = v
+            .get("passes")
+            .map(scalar_unwrapped)
             .ok_or(SceneAssetError::MissingField("material", "passes"))?;
         // Sole-array flattening (field `[[…]]` and per-entry sole
         // arrays), like the `get_array` lists: a wrapped pass list
@@ -1609,5 +1725,70 @@ mod tests {
             m.passes[0].textures,
             vec![Some("bg".to_string()), Some("fg".to_string())]
         );
+    }
+
+    #[test]
+    fn round48_multi_key_failure_unwrap_and_asset_roots() {
+        // Scalar getters: a multi-key `{"value":…,"extra":…}` field
+        // failure-unwraps its `value` (authored_convertible parity).
+        let m = ModelJsonFile::from_json_str(
+            r#"{"material":{"value":" materials/x ","extra":1},"width":{"value":64,"extra":2},"solidlayer":{"value":true,"extra":3}}"#,
+        )
+        .unwrap();
+        assert_eq!(m.material, "materials/x");
+        assert_eq!(m.width, Some(64));
+        assert_eq!(m.solidlayer, Some(true));
+        // get_array whole-field: multi-key wrapper around the list,
+        // and a sole-element field holding one.
+        let f = EffectFile::from_json_str(
+            r#"{"fbos":{"value":[{"name":"a"}],"extra":1},"passes":[{"value":[{"material":"m1"},{"material":"m2"}],"extra":9}]}"#,
+        )
+        .unwrap();
+        assert_eq!(f.fbos.len(), 1);
+        assert_eq!(f.fbos[0].name, "a");
+        assert_eq!(f.passes.len(), 2);
+        let f = EffectFile::from_json_str(
+            r#"{"passes":[{"bind":[{"value":[{"name":"x","index":1}],"extra":2}]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(f.passes[0].bind.len(), 1);
+        assert_eq!(f.passes[0].bind[0].index, 1);
+        // Texture entries + combos entries/whole-map failure-unwrap.
+        let m = MaterialFile::from_json_str(
+            r#"{"passes":[{"shader":"s","textures":[{"value":"bg","extra":1},null,{"value":"fg","x":2}],
+              "combos":{"ON":{"value":true,"extra":1},"N":{"value":3,"extra":3},"bad":{"value":[],"extra":4}}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            m.passes[0].textures,
+            vec![Some("bg".to_string()), None, Some("fg".to_string())]
+        );
+        assert_eq!(m.passes[0].combos.get("ON"), Some(&1));
+        assert_eq!(m.passes[0].combos.get("N"), Some(&3));
+        assert!(!m.passes[0].combos.contains_key("bad"));
+        let m = MaterialFile::from_json_str(
+            r#"{"passes":[{"shader":"s","combos":{"value":{"WRAPPED":1},"extra":"x"}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(m.passes[0].combos.get("WRAPPED"), Some(&1));
+        // Passes whole-field multi-key wrapper (Material path).
+        let m = MaterialFile::from_json_str(r#"{"passes":{"value":[{"shader":"s"}],"extra":1}}"#)
+            .unwrap();
+        assert_eq!(m.passes.len(), 1);
+        assert_eq!(m.passes[0].shader, "s");
+        // Asset roots: sole-value and sole-array wrappers unwrap.
+        let m = ModelJsonFile::from_json_str(r#"{"value":{"material":"mat","width":8}}"#).unwrap();
+        assert_eq!(m.material, "mat");
+        assert_eq!(m.width, Some(8));
+        let m = ModelJsonFile::from_json_str(r#"[{"value":{"material":"mat2"}}]"#).unwrap();
+        assert_eq!(m.material, "mat2");
+        let f = EffectFile::from_json_str(r#"{"value":{"passes":[{"material":"m"}]}}"#).unwrap();
+        assert_eq!(f.passes[0].material.as_deref(), Some("m"));
+        let f = EffectFile::from_json_str(r#"[[{"passes":[{"material":"m2"}]}]]"#).unwrap();
+        assert_eq!(f.passes[0].material.as_deref(), Some("m2"));
+        let m = MaterialFile::from_json_str(r#"[{"passes":[{"shader":"s"}]}]"#).unwrap();
+        assert_eq!(m.passes[0].shader, "s");
+        // A genuine multi-entry root array still errors.
+        assert!(ModelJsonFile::from_json_str(r#"[{"material":"a"},{"material":"b"}]"#).is_err());
     }
 }

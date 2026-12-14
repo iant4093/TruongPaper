@@ -2195,4 +2195,24 @@ describe('round-47 #95 PropertyInspector file-picker dialog routing (cancel/arra
       } finally { unmount(); }
     }
   });
+
+  it('round-48 #95: EMPTY-STRING dialog result — "" / whitespace-only selections are NOT picks: no change, no write, no error callbacks, no toast (like cancel)', async () => {
+    for (const empty of ['', '   ']) {
+      dialogOpenMock.mockResolvedValue(empty as never);
+      const onWriteError = vi.fn();
+      const onDialogError = vi.fn();
+      useFeedback.setState({ toasts: [] });
+      const { onPropertyChange, unmount } = renderInspector({}, project, undefined, true, onWriteError, onDialogError);
+      try {
+        await chooseLogo();
+        expect(dialogOpenMock).toHaveBeenCalledTimes(1);
+        expect(onPropertyChange, JSON.stringify(empty)).not.toHaveBeenCalled();
+        expect(propertyWrites(), JSON.stringify(empty)).toEqual([]);
+        expect(onWriteError, JSON.stringify(empty)).not.toHaveBeenCalled();
+        expect(onDialogError, JSON.stringify(empty)).not.toHaveBeenCalled();
+        expect(useFeedback.getState().toasts, JSON.stringify(empty)).toEqual([]);
+      } finally { unmount(); }
+      dialogOpenMock.mockClear();
+    }
+  });
 });

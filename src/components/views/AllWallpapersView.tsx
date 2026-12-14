@@ -239,9 +239,12 @@ export const AllWallpapersView: React.FC<{
   // out BEFORE the orientation filter (which destructures width/height
   // per row) so a later valid row still supplies the preview.
   const photoPreview = useMemo(() => {
-    const validCurrent = validPhotoPreviewRow(currentPhoto);
-    if (validCurrent) return photoPreviewSrc(validCurrent);
+    // The valid-current check AND its `photoPreviewSrc` read sit inside the
+    // try: a changing/throwing `filePath` getter on the second read must
+    // degrade to no preview, never throw the memo.
     try {
+      const validCurrent = validPhotoPreviewRow(currentPhoto);
+      if (validCurrent) return photoPreviewSrc(validCurrent);
       const rawQueue: unknown = photoStatus?.unusedQueue;
       const queue = Array.isArray(rawQueue)
         ? rawQueue.flatMap((entry) => { const valid = validPhotoPreviewRow(entry); return valid ? [valid] : []; })
@@ -1522,6 +1525,93 @@ export const AllWallpapersView: React.FC<{
   // focusin+blur is how a disable/unmount drop is experienced).
   const loadFailedInitiationHadFocusRef = useRef(false);
   const softFailedInitiationHadFocusRef = useRef(false);
+  // Retry-flight guards (mirroring the offline Retry above): while a
+  // retry flight runs its button stays disabled and a second activation
+  // (same tick, before the disabled render lands) must not fire a
+  // concurrent duplicate `refreshAll` or overwrite the initiation
+  // snapshot. A flight's reject may clear the initiation refs ONLY if it
+  // still owns them (seq check in the finally below).
+  const loadFailedRetrySeqRef = useRef(0);
+  const loadFailedRetryInFlightRef = useRef(false);
+  const [loadFailedRetrying, setLoadFailedRetrying] = useState(false);
+  const softFailedRetrySeqRef = useRef(0);
+  const softFailedRetryInFlightRef = useRef(false);
+  const [softFailedRetrying, setSoftFailedRetrying] = useState(false);
+  const onLoadFailedRetry = (event: React.MouseEvent<HTMLButtonElement>) => {
+    if (loadFailedRetrying || loadFailedRetryInFlightRef.current) return;
+    loadFailedRetryInFlightRef.current = true;
+    const flight = ++loadFailedRetrySeqRef.current;
+    const retryButton = event.currentTarget;
+    const hadFocusAtInitiation = document.activeElement === event.currentTarget || loadFailedHadFocusRef.current;
+    loadFailedHadFocusRef.current = hadFocusAtInitiation;
+    loadFailedInitiationHadFocusRef.current = hadFocusAtInitiation;
+    setLoadFailedRetrying(true);
+    let rejected = false;
+    let refreshPromise: Promise<void>;
+    try { refreshPromise = Promise.resolve(refreshAll()); } catch (err) { refreshPromise = Promise.reject(err); }
+    void refreshPromise
+      .catch(() => { rejected = true; })
+      .finally(() => {
+        if (loadFailedRetrySeqRef.current !== flight) return;
+        loadFailedRetryInFlightRef.current = false;
+        setLoadFailedRetrying(false);
+        if (!rejected) return;
+        // Disabled-now focus recovery on rejection (mirroring the
+        // Workshop Installed retry): the focused button's disable-drop
+        // stranded focus on <body>; hand it back to the re-enabled Retry
+        // (else search) when the initiation snapshot still stands.
+        // Re-minted through the frame so a post-settle away move cancels.
+        const shouldRecover = hadFocusAtInitiation && loadFailedInitiationHadFocusRef.current;
+        loadFailedHadFocusRef.current = false;
+        loadFailedInitiationHadFocusRef.current = false;
+        if (!shouldRecover) return;
+        loadFailedInitiationHadFocusRef.current = true;
+        requestAnimationFrame(() => {
+          const stillOwed = loadFailedInitiationHadFocusRef.current;
+          loadFailedInitiationHadFocusRef.current = false;
+          loadFailedHadFocusRef.current = false;
+          if (!stillOwed) return;
+          if (document.activeElement !== document.body) return;
+          if (retryButton.isConnected && !retryButton.disabled) retryButton.focus();
+          else searchRef.current?.focus();
+        });
+      });
+  };
+  const onSoftFailedRetry = (event: React.MouseEvent<HTMLButtonElement>) => {
+    if (softFailedRetrying || softFailedRetryInFlightRef.current) return;
+    softFailedRetryInFlightRef.current = true;
+    const flight = ++softFailedRetrySeqRef.current;
+    const retryButton = event.currentTarget;
+    const hadFocusAtInitiation = document.activeElement === event.currentTarget || softFailedHadFocusRef.current;
+    softFailedHadFocusRef.current = hadFocusAtInitiation;
+    softFailedInitiationHadFocusRef.current = hadFocusAtInitiation;
+    setSoftFailedRetrying(true);
+    let rejected = false;
+    let refreshPromise: Promise<void>;
+    try { refreshPromise = Promise.resolve(refreshAll()); } catch (err) { refreshPromise = Promise.reject(err); }
+    void refreshPromise
+      .catch(() => { rejected = true; })
+      .finally(() => {
+        if (softFailedRetrySeqRef.current !== flight) return;
+        softFailedRetryInFlightRef.current = false;
+        setSoftFailedRetrying(false);
+        if (!rejected) return;
+        const shouldRecover = hadFocusAtInitiation && softFailedInitiationHadFocusRef.current;
+        softFailedHadFocusRef.current = false;
+        softFailedInitiationHadFocusRef.current = false;
+        if (!shouldRecover) return;
+        softFailedInitiationHadFocusRef.current = true;
+        requestAnimationFrame(() => {
+          const stillOwed = softFailedInitiationHadFocusRef.current;
+          softFailedInitiationHadFocusRef.current = false;
+          softFailedHadFocusRef.current = false;
+          if (!stillOwed) return;
+          if (document.activeElement !== document.body) return;
+          if (retryButton.isConnected && !retryButton.disabled) retryButton.focus();
+          else searchRef.current?.focus();
+        });
+      });
+  };
   useEffect(() => {
     const blockOf = (target: EventTarget | null): string | null =>
       target instanceof Element ? (target.closest?.('[data-focus-block]')?.getAttribute('data-focus-block') ?? null) : null;
@@ -1758,15 +1848,15 @@ export const AllWallpapersView: React.FC<{
       {loadFailed && (
         <div className="view-loading" role="alert" data-focus-block="load-failed" onFocusCapture={() => { loadFailedHadFocusRef.current = true; }}>
           {loaded ? 'Could not refresh your library.' : 'Could not load your library.'}
-          <button type="button" className="button" style={{ marginLeft: 10 }}
-            onClick={(event) => { const hadFocusAtInitiation = document.activeElement === event.currentTarget || loadFailedHadFocusRef.current; loadFailedHadFocusRef.current = hadFocusAtInitiation; loadFailedInitiationHadFocusRef.current = hadFocusAtInitiation; let refreshPromise: Promise<void>; try { refreshPromise = Promise.resolve(refreshAll()); } catch (err) { refreshPromise = Promise.reject(err); } void refreshPromise.catch(() => { loadFailedHadFocusRef.current = false; loadFailedInitiationHadFocusRef.current = false; }); }}>Retry</button>
+          <button type="button" className="button" style={{ marginLeft: 10 }} disabled={loadFailedRetrying} aria-busy={loadFailedRetrying}
+            onClick={onLoadFailedRetry}>Retry</button>
         </div>
       )}
       {showSoftPlaylistsFailed && (
         <div className="view-loading" role="alert" data-focus-block="soft-failed" onFocusCapture={() => { softFailedHadFocusRef.current = true; }}>
           Could not load your playlists.
-          <button type="button" className="button" style={{ marginLeft: 10 }}
-            onClick={(event) => { const hadFocusAtInitiation = document.activeElement === event.currentTarget || softFailedHadFocusRef.current; softFailedHadFocusRef.current = hadFocusAtInitiation; softFailedInitiationHadFocusRef.current = hadFocusAtInitiation; let refreshPromise: Promise<void>; try { refreshPromise = Promise.resolve(refreshAll()); } catch (err) { refreshPromise = Promise.reject(err); } void refreshPromise.catch(() => { softFailedHadFocusRef.current = false; softFailedInitiationHadFocusRef.current = false; }); }}>Retry</button>
+          <button type="button" className="button" style={{ marginLeft: 10 }} disabled={softFailedRetrying} aria-busy={softFailedRetrying}
+            onClick={onSoftFailedRetry}>Retry</button>
         </div>
       )}
       {!loaded && !loadFailed && <div className="view-loading" role="status">Loading…</div>}

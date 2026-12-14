@@ -65,23 +65,41 @@ export function currentWallpaperForMonitor(
   wallpapers: WallpaperItem[],
   photoStatus: PhotoStatus | null,
 ) {
+  // Per-half INDEPENDENT guards: `activeWallpaperId` and `monitorId` are
+  // each read ONCE into captured locals under their OWN guard, and the
+  // wallpaper half and the photo half compute in separate tries — a
+  // throwing `monitorId` (photo-half) getter must not discard a valid
+  // wallpaper, and a throwing `activeWallpaperId` must not discard a
+  // valid photo.
+  let capturedActiveWallpaperId: unknown;
+  let activeWallpaperIdReadOk = true;
+  try { capturedActiveWallpaperId = monitor?.activeWallpaperId; } catch {
+    activeWallpaperIdReadOk = false;
+    capturedActiveWallpaperId = undefined;
+  }
+  let wallpaper: WallpaperItem | undefined;
+  if (activeWallpaperIdReadOk && capturedActiveWallpaperId) {
+    try {
+      wallpaper = wallpapers.find((item) => { try { return item.wallpaperId === capturedActiveWallpaperId; } catch { return false; } });
+    } catch { wallpaper = undefined; }
+  }
+  let photo: PhotoStatus['currentPhotoByMonitor'][string] | undefined;
   try {
-    const wallpaper = monitor?.activeWallpaperId
-      ? wallpapers.find((item) => { try { return item.wallpaperId === monitor.activeWallpaperId; } catch { return false; } })
-      : undefined;
     let sourceKind: unknown;
     let sourceReadOk = true;
     try { sourceKind = monitor?.activeSource?.kind; } catch { sourceReadOk = false; sourceKind = undefined; }
     const byMonitor: unknown = ((): unknown => { try { return photoStatus?.currentPhotoByMonitor; } catch { return undefined; } })();
-    const photo = monitor && sourceReadOk && !monitor.activeWallpaperId && sourceKind !== 'workshop' && sourceKind !== 'none'
+    let capturedMonitorId: unknown;
+    let monitorIdReadOk = true;
+    try { capturedMonitorId = monitor?.monitorId; } catch { monitorIdReadOk = false; capturedMonitorId = undefined; }
+    photo = monitor && sourceReadOk && monitorIdReadOk && capturedMonitorId !== undefined
+      && !capturedActiveWallpaperId && sourceKind !== 'workshop' && sourceKind !== 'none'
       && byMonitor && typeof byMonitor === 'object'
-      && Object.hasOwn(byMonitor, monitor.monitorId)
-      ? (byMonitor as Record<string, PhotoStatus['currentPhotoByMonitor'][string]>)[monitor.monitorId]
+      && Object.hasOwn(byMonitor, capturedMonitorId as string)
+      ? (byMonitor as Record<string, PhotoStatus['currentPhotoByMonitor'][string]>)[capturedMonitorId as string]
       : undefined;
-    return { wallpaper, photo };
-  } catch {
-    return { wallpaper: undefined, photo: undefined };
-  }
+  } catch { photo = undefined; }
+  return { wallpaper, photo };
 }
 
 export interface LoadOptions { light?: boolean }
@@ -852,40 +870,82 @@ export function presetsFrom(raw: unknown): Record<string, WallpaperPreset[]> {
  * would then be written, and the disabled legacy album would silently end
  * up enabled. Including it re-runs the add + disable toggle until it lands.
  */
+/** One album entry snapshotted field-by-field, ONCE, into a plain copy:
+ *  `albumSlug`, `displayName`, and `isEnabled` are each read exactly once
+ *  here (each in its own guard — a throwing getter drops the entry as
+ *  malformed instead of escaping), and every later decision/landing
+ *  reads ONLY this snapshot, never the source object again, so a
+ *  per-read-varying getter can never pair one read's slug with another
+ *  read's flag/name. The plain copy first tries a spread (preserving
+ *  sibling fields like `albumUrl`/`addedAt`, with the three captured
+ *  fields overriding whatever the spread re-read), degrading to the
+ *  three-field snapshot when the spread throws on a hostile getter. */
+const snapshotSavedAlbumFields = (a: unknown): { entry: SavedAlbum; slug: string; displayName: unknown; isEnabled: unknown } | null => {
+  if (!a || typeof a !== 'object' || Array.isArray(a)) return null;
+  let slug: unknown;
+  try { slug = (a as { albumSlug?: unknown }).albumSlug; } catch { return null; }
+  if (typeof slug !== 'string') return null;
+  let displayName: unknown;
+  try { displayName = (a as { displayName?: unknown }).displayName; } catch { return null; }
+  let isEnabled: unknown;
+  try { isEnabled = (a as { isEnabled?: unknown }).isEnabled; } catch { return null; }
+  let entry: SavedAlbum;
+  try {
+    const base = { ...(a as Record<string, unknown>) };
+    // Sparse rows stay sparse: a captured field overrides the spread
+    // only when it was actually present (an absent displayName/isEnabled
+    // must not materialize as an explicit `undefined` key).
+    base.albumSlug = slug;
+    if (displayName !== undefined || Object.hasOwn(base, 'displayName')) base.displayName = displayName;
+    if (isEnabled !== undefined || Object.hasOwn(base, 'isEnabled')) base.isEnabled = isEnabled;
+    entry = base as unknown as SavedAlbum;
+  } catch {
+    entry = {
+      albumSlug: slug,
+      ...(displayName !== undefined ? { displayName } : {}),
+      ...(isEnabled !== undefined ? { isEnabled } : {}),
+    } as unknown as SavedAlbum;
+  }
+  return { entry, slug, displayName, isEnabled };
+};
+
 export function legacyAlbumsToMigrate(local: SavedAlbum[], backend: SavedAlbum[]): SavedAlbum[] {
   // A malformed legacy payload (a non-array JSON value in localStorage) must
   // migrate as empty, never throw on `.filter` — the caller runs void from
   // `loadAll`, so a throw there is an unhandled rejection on every launch.
   const localList = Array.isArray(local) ? local : [];
   const backendList = Array.isArray(backend) ? backend : [];
-  const backendBySlug = new Map<string, SavedAlbum>();
+  const backendBySlug = new Map<string, { slug: string; isEnabled: unknown }>();
   for (const a of backendList) {
-    if (a && typeof a.albumSlug === 'string') {
-      backendBySlug.set(a.albumSlug, a);
+    const snap = snapshotSavedAlbumFields(a);
+    if (snap && rustTrim(snap.slug)) {
+      backendBySlug.set(snap.slug, snap);
       // The backend canonicalizes slugs (lowercase etc.): a backend row
       // stored under a non-canonical spelling must still be found by the
       // legacy row's canonical slug (and vice versa below), or a
       // `Cape-Horn` legacy record would re-migrate over the `cape-horn`
       // backend row it already matches.
-      const canonical = parseCanonicalAlbumSlug(a.albumSlug);
-      if (canonical && !backendBySlug.has(canonical)) backendBySlug.set(canonical, a);
+      const canonical = parseCanonicalAlbumSlug(snap.slug);
+      if (canonical && !backendBySlug.has(canonical)) backendBySlug.set(canonical, snap);
     }
   }
-  return localList.filter((a) => {
-    if (!a || typeof a.albumSlug !== 'string') return false;
+  const toMigrate: SavedAlbum[] = [];
+  for (const a of localList) {
+    const snap = snapshotSavedAlbumFields(a);
+    if (!snap || !rustTrim(snap.slug)) continue;
     // A present non-string `displayName` (other than null, which the backend
     // `Option<String>` reads as absent) can never succeed: `photo_add_album`
     // rejects it on every launch, `failed` stays set, and the migrated flag
     // is never written — an endless retry loop. Drop the malformed entry
     // like a non-string slug instead (the migration then completes).
-    const legacyDisplayName: unknown = (a as { displayName?: unknown }).displayName;
-    if (legacyDisplayName !== undefined && legacyDisplayName !== null && typeof legacyDisplayName !== 'string') return false;
-    const canonicalLocal = parseCanonicalAlbumSlug(a.albumSlug);
-    const backendAlbum = backendBySlug.get(a.albumSlug)
+    if (snap.displayName !== undefined && snap.displayName !== null && typeof snap.displayName !== 'string') continue;
+    const canonicalLocal = parseCanonicalAlbumSlug(snap.slug);
+    const backendSnap = backendBySlug.get(snap.slug)
       ?? (canonicalLocal ? backendBySlug.get(canonicalLocal) : undefined);
-    if (!backendAlbum) return true;
-    return a.isEnabled === false && backendAlbum.isEnabled !== false;
-  });
+    if (!backendSnap) { toMigrate.push(snap.entry); continue; }
+    if (snap.isEnabled === false && backendSnap.isEnabled !== false) toMigrate.push(snap.entry);
+  }
+  return toMigrate;
 }
 
 /** Only one migration runs at a time, however many refreshes start it. */
@@ -1300,6 +1360,48 @@ export const useAppStore = create<AppState>((set, get) => {
       }
       return true;
     } catch { return false; }
+  };
+  /** Validated wallpaper-list SNAPSHOT: sanitized plain copies of every
+   *  entry plus the captured ids, or `null` when the value is malformed
+   *  (not an array, a non-plain entry, a missing/non-string id, a
+   *  non-string present title, or a throwing `wallpaperId`/`title` read —
+   *  the whole-payload fail rule of `isValidWallpaperList`). Each entry's
+   *  `wallpaperId`/`title` are read ONCE and reused; every other own
+   *  field is copied with its own guard (a throwing sibling getter drops
+   *  that field from the copy instead of failing the list or escaping a
+   *  later merge). Landing sites merge THESE copies and spend tombstones
+   *  from the captured ids — never re-reading the source objects, whose
+   *  getters could throw/vary between validation and landing. */
+  const snapshotValidWallpaperList = (value: unknown): { items: WallpaperItem[]; ids: string[] } | null => {
+    try {
+      if (!Array.isArray(value)) return null;
+      const items: WallpaperItem[] = [];
+      const ids: string[] = [];
+      for (const entry of value) {
+        if (!isPlainObjectValue(entry)) return null;
+        let wallpaperId: unknown;
+        let titleValue: unknown;
+        try {
+          wallpaperId = entry.wallpaperId;
+          if (typeof wallpaperId !== 'string' || wallpaperId.length === 0) return null;
+          titleValue = entry.title;
+          if (titleValue !== undefined && typeof titleValue !== 'string') return null;
+        } catch { return null; }
+        const snap: Record<string, unknown> = {};
+        let keys: string[] = [];
+        try { keys = Object.keys(entry); } catch { keys = []; }
+        for (const key of keys) {
+          if (key === 'wallpaperId') { snap[key] = wallpaperId; continue; }
+          if (key === 'title') { snap[key] = titleValue; continue; }
+          try { snap[key] = entry[key]; } catch { /* sanitized copy: drop the unreadable field */ }
+        }
+        snap.wallpaperId = wallpaperId;
+        if (titleValue !== undefined) snap.title = titleValue;
+        items.push(snap as unknown as WallpaperItem);
+        ids.push(wallpaperId);
+      }
+      return { items, ids };
+    } catch { return null; }
   };
   const isValidPlaylistList = (value: unknown): value is Playlist[] => {
     try {
@@ -2143,13 +2245,47 @@ export const useAppStore = create<AppState>((set, get) => {
     let backendIsArray = false;
     try { backendIsArray = Array.isArray(backendAlbums); } catch { backendIsArray = false; }
     if (!backendIsArray) return;
+    // Distinguished shape-throw: a getter that throws while the validation
+    // snapshots below are captured is RETRYABLE (the catch must not write
+    // the migrated flag or delete the legacy keys — the entries may be
+    // perfectly valid on a later launch once the hostile read settles).
+    let migrationShapeThrow = false;
     try {
       // Validate the stored payload: `readJson` returns whatever JSON was
       // stored (an older/corrupt build may have written a non-array), and a
       // non-array must migrate as empty instead of throwing in the filter.
       const rawLegacy = readJson<unknown>(LEGACY_ALBUMS_KEY, []);
       const legacyStored = Array.isArray(rawLegacy) ? (rawLegacy as SavedAlbum[]) : [];
-      const legacy = legacyAlbumsToMigrate(legacyStored, backendAlbums);
+      // Plain validation-time snapshots of BOTH lists (slug/displayName/
+      // isEnabled read ONCE each, guarded by the flagging inner catch):
+      // everything below — the filter, the slug maps, the per-album loop —
+      // reads only these copies, never the source objects again, so a
+      // getter throwing/varying on a later read cannot pair one read's
+      // verdict with another's or abort the migration into the catch.
+      const backendSnapshot: SavedAlbum[] = [];
+      const legacyStoredSnapshot: SavedAlbum[] = [];
+      try {
+        for (const backendAlbum of backendAlbums) {
+          if (!backendAlbum || typeof backendAlbum !== 'object') continue;
+          const slug: unknown = (backendAlbum as { albumSlug?: unknown }).albumSlug;
+          if (typeof slug !== 'string') continue;
+          const snapshotDisplayName: unknown = (backendAlbum as { displayName?: unknown }).displayName;
+          const snapshotIsEnabled: unknown = (backendAlbum as { isEnabled?: unknown }).isEnabled;
+          backendSnapshot.push({ albumSlug: slug, displayName: snapshotDisplayName, isEnabled: snapshotIsEnabled } as SavedAlbum);
+        }
+        for (const legacyAlbum of legacyStored) {
+          if (!legacyAlbum || typeof legacyAlbum !== 'object') continue;
+          const slug: unknown = (legacyAlbum as { albumSlug?: unknown }).albumSlug;
+          if (typeof slug !== 'string') continue;
+          const snapshotDisplayName: unknown = (legacyAlbum as { displayName?: unknown }).displayName;
+          const snapshotIsEnabled: unknown = (legacyAlbum as { isEnabled?: unknown }).isEnabled;
+          legacyStoredSnapshot.push({ albumSlug: slug, displayName: snapshotDisplayName, isEnabled: snapshotIsEnabled } as SavedAlbum);
+        }
+      } catch (snapshotError) {
+        migrationShapeThrow = true;
+        throw snapshotError;
+      }
+      const legacy = legacyAlbumsToMigrate(legacyStoredSnapshot, backendSnapshot);
       // Per-slug mutation epoch baseline: the loop must recheck it before
       // EACH add/toggle (like the reload fallback below rechecks its
       // fetch-start snapshot). A user toggle/remove landing while an earlier
@@ -2191,7 +2327,7 @@ export const useAppStore = create<AppState>((set, get) => {
         for (const k of stampKeysForSlug(legacyAlbum.albumSlug)) legacyAlbumBySlugKey.set(k, legacyAlbum);
       }
       const backendAlbumBySlugKey = new Map<string, SavedAlbum>();
-      for (const backendAlbum of (Array.isArray(backendAlbums) ? backendAlbums : [])) {
+      for (const backendAlbum of backendSnapshot) {
         if (!backendAlbum || typeof backendAlbum.albumSlug !== 'string') continue;
         for (const k of stampKeysForSlug(backendAlbum.albumSlug)) backendAlbumBySlugKey.set(k, backendAlbum);
       }
@@ -2242,7 +2378,7 @@ export const useAppStore = create<AppState>((set, get) => {
       // add/toggle leaves the slug PRESENT in the snapshot and is covered
       // by the `> baseline` check / the legacy filter instead.
       const backendAlbumSlugKeys = new Set<string>();
-      for (const backendAlbum of (Array.isArray(backendAlbums) ? backendAlbums : [])) {
+      for (const backendAlbum of backendSnapshot) {
         if (!backendAlbum || typeof backendAlbum.albumSlug !== 'string') continue;
         backendAlbumSlugKeys.add(backendAlbum.albumSlug);
         const canonicalBackendSlug = parseCanonicalAlbumSlug(backendAlbum.albumSlug);
@@ -2324,7 +2460,7 @@ export const useAppStore = create<AppState>((set, get) => {
               // `failed`, or the flag/legacy keys are retained and the
               // album resurrects on the next launch. Any other error is a
               // genuine retryable failure.
-              const message = errorMessage(error);
+              const message = (() => { try { return errorMessage(error); } catch { return safeErrorText(error); } })();
               const canonicalSlug = parseCanonicalAlbumSlug(album.albumSlug);
               const albumNotSaved = canonicalSlug !== null
                 ? message === `Album '${canonicalSlug}' is not saved`
@@ -2377,7 +2513,7 @@ export const useAppStore = create<AppState>((set, get) => {
           // route does not exist yet), writing MIGRATED_KEY and deleting the
           // legacy keys: every saved album would be lost permanently instead
           // of retrying next launch.
-          const message = errorMessage(error);
+          const message = (() => { try { return errorMessage(error); } catch { return safeErrorText(error); } })();
           const canonicalSlug = parseCanonicalAlbumSlug(album.albumSlug);
           const albumGone = canonicalSlug !== null
             ? message === `Album '${canonicalSlug}' not found or has no public photos`
@@ -2539,6 +2675,12 @@ export const useAppStore = create<AppState>((set, get) => {
       }
       } catch { /* best-effort reload: a landing failure must not fail (or un-fail) the migration */ }
     } catch {
+      // Distinguished shape-throw (a getter threw while capturing the
+      // validation snapshots above): RETRYABLE — return WITHOUT writing
+      // the migrated flag or deleting the legacy keys, so the next
+      // launch re-runs the migration instead of permanently losing
+      // albums whose only fault was an unreadable read this time.
+      if (migrationShapeThrow) return;
       // Any other migration error (a payload/argument shape the guards above
       // did not absorb) must never surface as the unhandled rejection of the
       // void `migrateLegacyLists` call in `loadAll` — and it must not retry
@@ -2683,8 +2825,13 @@ export const useAppStore = create<AppState>((set, get) => {
         // throwing getter/iterator) soft-fails ONLY the wallpaper slice —
         // prior list kept in the publish below, no landed-seq bump, and
         // no delete-tombstone spend for ids this snapshot never validly
-        // carried.
-        const wallpapersValid = isValidWallpaperList(wallpapers);
+        // carried. The validated snapshot (sanitized copies + captured
+        // ids) is what the merge/spend below consume — the raw resolution
+        // is never re-read for ids after validation.
+        const wallpapersSnapshot = snapshotValidWallpaperList(wallpapers);
+        const wallpapersValid = wallpapersSnapshot !== null;
+        const wallpapersForMerge = wallpapersSnapshot?.items ?? [];
+        const capturedWallpaperIds = wallpapersSnapshot?.ids ?? [];
         // Displays this snapshot removes (captured pre-landing): their per-monitor
         // landed seqs bump with the landing too, so an in-flight per-display list
         // fetch for one cannot re-insert it (same rule as `refreshLive`).
@@ -2702,7 +2849,7 @@ const snapshotMonitorIds = new Set(monitorsValid ? validSnapshotMonitorIds : [])
           // flight keeps its (possibly empty) live value — array emptiness is
           // not a never-landed signal (the seq only moves on an actual landing).
           const keepLiveMonitors = monitorsStale || !monitorsValid;
-          const effectiveWallpapers = wallpapersStale || !wallpapersValid ? state.wallpapers : mergeListedWallpapers(state.wallpapers, wallpapers, pendingWrites);
+          const effectiveWallpapers = wallpapersStale || !wallpapersValid ? state.wallpapers : mergeListedWallpapers(state.wallpapers, wallpapersForMerge, pendingWrites);
           return {
             loaded: true,
             photoStatus: photoStale && state.photoStatus ? state.photoStatus : (photoStatusValid ? photoStatus : state.photoStatus),
@@ -2739,7 +2886,7 @@ const snapshotMonitorIds = new Set(monitorsValid ? validSnapshotMonitorIds : [])
         // This authoritative snapshot actually landed for wallpapers: ids it carries
         // spend any earlier delete tombstone (a discarded/stale snapshot spends none,
         // and neither does a malformed wallpaper list).
-        if (!wallpapersStale && wallpapersValid) spendDeletedWallpaperTombstones(wallpapers.map((w) => w.wallpaperId), deleteInFlightAtLoadStart);
+        if (!wallpapersStale && wallpapersValid) spendDeletedWallpaperTombstones(capturedWallpaperIds, deleteInFlightAtLoadStart);
         emitSelectedMonitorRepairIfChanged(selectedBeforeLanding, selectedWasKnownBeforeLanding);
         // Monitor-removal / supersede landing: evict a trust occupant whose
         // monitor this landing removed (or whose apply a newer one superseded
@@ -2811,7 +2958,13 @@ const snapshotMonitorIds = new Set(monitorsValid ? validSnapshotMonitorIds : [])
       // `library_list_wallpapers` resolution soft-fails ONLY the wallpaper
       // slice — prior list kept in the publish below, no landed-seq bump,
       // and no delete-tombstone spend for ids it never validly carried.
-      const wallpapersValid = isValidWallpaperList(wallpapers);
+      // The validated snapshot (sanitized copies + captured ids) is what
+      // the merge/spend below consume — the raw resolution is never
+      // re-read for ids after validation.
+      const wallpapersSnapshot = snapshotValidWallpaperList(wallpapers);
+      const wallpapersValid = wallpapersSnapshot !== null;
+      const wallpapersForMerge = wallpapersSnapshot?.items ?? [];
+      const capturedWallpaperIds = wallpapersSnapshot?.ids ?? [];
       // Displays this snapshot removes (captured pre-landing): bumped with the
       // landing below so an in-flight per-display fetch cannot re-insert them
       // (same rule as the light path / `refreshLive`).
@@ -2830,7 +2983,7 @@ const snapshotMonitorIds = new Set(monitorsValid ? validSnapshotMonitorIds : [])
         const keepLiveMonitors = monitorsStale || !monitorsValid;
         const effectiveWallpapers = wallpapersStale || !wallpapersValid
           ? state.wallpapers
-          : mergeListedWallpapers(state.wallpapers, wallpapers, pendingWrites);
+          : mergeListedWallpapers(state.wallpapers, wallpapersForMerge, pendingWrites);
         const playlistsValid = playlists !== null && isValidPlaylistList(playlists);
         const presetsValid = presets !== null && isValidPresetList(presets);
         const effectivePlaylists = playlistsStale || !playlistsValid ? state.playlists : playlists;
@@ -2860,8 +3013,11 @@ const snapshotMonitorIds = new Set(monitorsValid ? validSnapshotMonitorIds : [])
           presetsLoadFailed: presetsStale ? state.presetsLoadFailed : !presetsValid,
           presetsByWallpaper: effectivePresets,
           // Epoch-guarded like settings: a login/logout landing during the flight owns
-          // the account value; this snapshot's read predates it.
-          steamAccount: steamAccount === undefined || steamAccountLandedSeq !== startSteamAccountLandedSeq
+          // the account value; this snapshot's read predates it. Shape guard:
+          // only a string|null `steam_account` resolution may land (the
+          // `undefined` catch sentinel and any malformed non-string/null
+          // resolution keep the prior account).
+          steamAccount: (typeof steamAccount !== 'string' && steamAccount !== null) || steamAccountLandedSeq !== startSteamAccountLandedSeq
             ? state.steamAccount : steamAccount,
           photoStatus: photoStale && state.photoStatus ? state.photoStatus : (photoStatusValid ? photoStatus : state.photoStatus),
           monitors: keepLiveMonitors ? state.monitors : mergeLiveMonitors(state.monitors, monitors, false, pendingVolumes, pendingVolumeSeq),
@@ -2914,7 +3070,7 @@ const snapshotMonitorIds = new Set(monitorsValid ? validSnapshotMonitorIds : [])
       // Landed epoch, like the light path: bump so a consumption re-read
       // started before this publish cannot overwrite it after the fact.
       if (!settingsStale && settingsValid) { settingsLandedSeq += 1; noteConfirmedSettings(startSettingsSeq, settings); }
-      if (!wallpapersStale && wallpapersValid) spendDeletedWallpaperTombstones(wallpapers.map((w) => w.wallpaperId), deleteInFlightAtLoadStart);
+      if (!wallpapersStale && wallpapersValid) spendDeletedWallpaperTombstones(capturedWallpaperIds, deleteInFlightAtLoadStart);
       emitSelectedMonitorRepairIfChanged(selectedBeforeLanding, selectedWasKnownBeforeLanding);
       // Monitor-removal / supersede landing (same rule as the light path):
       // evict a trust occupant this landing orphaned and promote the queue.
@@ -3554,16 +3710,35 @@ const snapshotMonitorIds = new Set(monitorsValid ? validSnapshotMonitorIds : [])
             // guarded read, so the photo half below still lands) while
             // the monitor/source half still applies. A per-read-varying
             // title getter is decided by this single read.
-            let titleIsString = false;
+            let capturedTitle: string | null = null;
             if (widReadOk) {
               try {
                 const title: unknown = currentItem.title;
-                titleIsString = typeof title === 'string';
-              } catch { titleIsString = false; }
+                if (typeof title === 'string') capturedTitle = title;
+              } catch { capturedTitle = null; }
             }
-            if (widReadOk && typeof wid === 'string' && wid && titleIsString) {
-              wallpaper = currentItem as unknown as WallpaperItem;
+            if (widReadOk && typeof wid === 'string' && wid && capturedTitle !== null) {
               capturedWallpaperId = wid;
+              // Captured wid/title SNAPSHOT copy: a plain object built
+              // NOW from the single captured reads (wid/title override
+              // whatever a re-read would yield; every other own field is
+              // copied with its own guard, dropped if unreadable). The
+              // deferred flush's preserve/upsert reads ONLY this copy —
+              // `wallpaper.wallpaperId`/`title` getters on the source
+              // payload are never consulted again at flush time.
+              const wallpaperSnapshot: Record<string, unknown> = {
+                wallpaperId: wid,
+                title: capturedTitle,
+              };
+              try {
+                let itemKeys: string[] = [];
+                try { itemKeys = Object.keys(currentItem); } catch { itemKeys = []; }
+                for (const key of itemKeys) {
+                  if (key === 'wallpaperId' || key === 'title') continue;
+                  try { wallpaperSnapshot[key] = currentItem[key]; } catch { /* drop the unreadable field */ }
+                }
+              } catch { /* keys enumeration guarded above; wid/title snapshot stands */ }
+              wallpaper = wallpaperSnapshot as unknown as WallpaperItem;
             }
             try {
               const slug: unknown = currentItem.albumSlug;
@@ -4753,12 +4928,20 @@ const snapshotMonitorIds = new Set(monitorsValid ? validSnapshotMonitorIds : [])
         // over a null entry may replace it), and a deferred
         // `wallpaper://changed` re-add flushes in the finally below.
         let recoveryListedMalformed = false;
+        // Captured ids from the validated snapshot: the row-gone `.some`
+        // check below consumes THESE instead of re-reading `wallpaperId`
+        // getters on the raw resolution (a per-read-varying/throwing id
+        // getter must not flip or abort the recovery verdict).
+        let listedCapturedIds: string[] = [];
         try {
           if (Array.isArray(listedResolved)) {
-            if (isValidWallpaperList(listedResolved)) listed = listedResolved;
-            else recoveryListedMalformed = true;
+            const listedSnapshot = snapshotValidWallpaperList(listedResolved);
+            if (listedSnapshot) {
+              listed = listedSnapshot.items;
+              listedCapturedIds = listedSnapshot.ids;
+            } else recoveryListedMalformed = true;
           }
-        } catch { listed = null; }
+        } catch { listed = null; listedCapturedIds = []; }
         // Backend `library_delete_wallpaper` ordering: pre-row aborts (row not in
         // the library, tombstone/owner-token writes, the row delete itself failing
         // with tombstone rollback) leave EVERYTHING intact — no playlist/monitor
@@ -4768,8 +4951,8 @@ const snapshotMonitorIds = new Set(monitorsValid ? validSnapshotMonitorIds : [])
         // confirmed: the re-list no longer contains it, or, when the re-list
         // itself failed, the post-row error wording.
         const rowGone = listed !== null
-          ? !listed.some((w) => w.wallpaperId === wallpaperId)
-          : errorMessage(error).startsWith('Removed from library but');
+          ? !listedCapturedIds.includes(wallpaperId)
+          : safeErrorText(error).startsWith('Removed from library but');
         recoveryRowGone = rowGone;
         if (!rowGone) {
           // Row still there: leave local state intact. Drop this attempt's
@@ -4782,7 +4965,7 @@ const snapshotMonitorIds = new Set(monitorsValid ? validSnapshotMonitorIds : [])
           // already gone at the preamble), not its intactness — the
           // tombstone stays. A generic/uncertain error with a failed re-list
           // proves neither: keep the tombstone.
-          const provesPreRow = errorMessage(error).startsWith('Could not record the pending deletion');
+          const provesPreRow = safeErrorText(error).startsWith('Could not record the pending deletion');
           recoveryProvedRowIntact = listed !== null || provesPreRow;
           // Malformed-entries re-list (unknown row presence): flush a
           // deferred changed re-add in the finally (the backend showed
@@ -5069,8 +5252,16 @@ const snapshotMonitorIds = new Set(monitorsValid ? validSnapshotMonitorIds : [])
         const account = await invoke<string>('steam_login_qr');
         if (run === steamLoginRun) {
           if (activeSteamLoginAttempt === run) activeSteamLoginAttempt = 0;
-          steamAccountLandedSeq += 1;
-          set({ steamAccount: account, steamSigningIn: false, authModalOpen: false, qrMatrix: null, need2Fa: null, steamAuthError: null });
+          // Shape guard: only a string|null account may land (bumping the
+          // landed epoch); a malformed resolution keeps the prior account
+          // and bumps nothing, while the sign-in surface still settles.
+          const accountValue: unknown = account;
+          if (typeof accountValue === 'string' || accountValue === null) {
+            steamAccountLandedSeq += 1;
+            set({ steamAccount: accountValue, steamSigningIn: false, authModalOpen: false, qrMatrix: null, need2Fa: null, steamAuthError: null });
+          } else {
+            set({ steamSigningIn: false, authModalOpen: false, qrMatrix: null, need2Fa: null, steamAuthError: null });
+          }
         }
       } catch (err) {
         // A newer sign-in or a closed window replaced this run, so its error is stale.
@@ -5090,8 +5281,16 @@ const snapshotMonitorIds = new Set(monitorsValid ? validSnapshotMonitorIds : [])
         const account = await invoke<string>('steam_login_credentials', { username, password });
         if (run === steamLoginRun) {
           if (activeSteamLoginAttempt === run) activeSteamLoginAttempt = 0;
-          steamAccountLandedSeq += 1;
-          set({ steamAccount: account, steamSigningIn: false, authModalOpen: false, qrMatrix: null, need2Fa: null, steamAuthError: null });
+          // Shape guard: only a string|null account may land (bumping the
+          // landed epoch); a malformed resolution keeps the prior account
+          // and bumps nothing, while the sign-in surface still settles.
+          const accountValue: unknown = account;
+          if (typeof accountValue === 'string' || accountValue === null) {
+            steamAccountLandedSeq += 1;
+            set({ steamAccount: accountValue, steamSigningIn: false, authModalOpen: false, qrMatrix: null, need2Fa: null, steamAuthError: null });
+          } else {
+            set({ steamSigningIn: false, authModalOpen: false, qrMatrix: null, need2Fa: null, steamAuthError: null });
+          }
         }
       } catch (err) {
         if (run === steamLoginRun) {

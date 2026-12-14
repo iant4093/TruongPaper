@@ -10466,6 +10466,9 @@ it('round-46 #93: ended-deferred-restart POSITIVE — play() while ended records
     win.__truongpaper_set_paused(false);
     expect(ct(el).currentTime).toBe(0); // restart survived the detach park
     expect(el.paused).toBe(false);
+    // Round-48 #93 seek-order: the thaw's native play() also saw
+    // currentTime 0 (seek landed BEFORE play, recorded at entry).
+    expect(el.playCurrentTimes).toEqual([0]);
     expect(playing.paused).toBe(false);
   }
   // Phase C — negative control: deferred play recorded while NOT ended,
@@ -10509,6 +10512,9 @@ it('round-46 #93: ended-deferred-restart POSITIVE — play() while ended records
     win.__truongpaper_set_paused(false);
     expect(seekAttempts).toBe(1); // the throwing seek was attempted once
     expect(el.paused).toBe(false); // …and the play still landed
+    // Round-48 #93 seek-order record: native play ran at the
+    // pre-seek position (the seek threw, guarded separately).
+    expect(el.playCurrentTimes).toEqual([55]);
     expect(playing.paused).toBe(false);
   }
 });
@@ -10847,5 +10853,146 @@ it('round-47 #93: prune-DRAIN hostile-record leg — queuedRecords [hostile, goo
     win.__truongpaper_set_paused(false);
     expect(idle.paused).toBe(true); // drain append leg discarded, hostile target notwithstanding
     expect(playing.paused).toBe(false);
+  }
+});
+
+it('round-48 #93: ended-restart intent recorded while DETACHED (never-connected): the thaw replays it WITH the restart seek (never-connected media is never pruned) and a later unpaused reattach does not double-restart', async () => {
+  const p = page();
+  const { win, playing } = p;
+  const observer = p.mutationObservers[0];
+  const el = new p.Media();
+  el.tagName = 'VIDEO';
+  el.ended = true;
+  el.currentTime = 88;
+  el.isConnected = false; // never connected at play time
+  win.__truongpaper_set_paused(true);
+  await playing.play();
+  await el.play(); // ended-deferred restart intent, recorded off-DOM
+  expect(el.paused).toBe(true);
+  expect(el.playCurrentTimes).toEqual([]);
+  // Thaw while still detached: never-connected media keeps its
+  // tracking through the prune (the documented pool-media
+  // exception), so the thaw itself performs the restart —
+  // seek-to-0 first, then the native play.
+  win.__truongpaper_set_paused(false);
+  expect(el.currentTime).toBe(0);
+  expect(el.paused).toBe(false);
+  expect(el.playCurrentTimes).toEqual([0]); // seek BEFORE the native play
+  // Reinsertion while unpaused: already playing, the restart flag
+  // was consumed at the thaw — no second seek, no second play.
+  el.isConnected = true;
+  observer.cb([{ target: p.root, addedNodes: [el], removedNodes: [] }] as never);
+  expect(el.currentTime).toBe(0);
+  expect(el.paused).toBe(false);
+  expect(el.playCurrentTimes).toEqual([0]);
+  expect(playing.paused).toBe(false);
+});
+
+it('round-48 #93: thaw with a THROWING `ended` getter and a recorded restart flag — unknown reads as not-ended: plain replay play() with NO seek, flag consumed', async () => {
+  const p = page();
+  const { win, playing } = p;
+  const el = new p.Media();
+  el.tagName = 'VIDEO';
+  el.ended = true;
+  el.currentTime = 55;
+  win.__truongpaper_set_paused(true);
+  await playing.play();
+  await el.play(); // ended-deferred restart intent (flag recorded)
+  Object.defineProperty(el, 'ended', {
+    configurable: true,
+    enumerable: true,
+    get() { throw new Error('thaw ended getter exploded48'); },
+  });
+  expect(() => el.ended).toThrow(/exploded48/); // precondition
+  win.__truongpaper_set_paused(false);
+  // Unknown = not-ended at the thaw read: the restart seek is
+  // skipped (it keys on a KNOWN ended) but the replay still plays —
+  // native play() on a genuinely-ended element restarts in real
+  // engines, so no seek is needed to recover playback.
+  expect(el.paused).toBe(false);
+  expect(el.currentTime).toBe(55); // NO restart seek
+  expect(el.playCurrentTimes).toEqual([55]); // plain replay at position
+  expect(playing.paused).toBe(false);
+});
+
+it('round-48 #93: prune-DRAIN hostile SHAPE legs — (A) up-front takeRecords throws once: the late drain still lands the batch; (B) takeRecords always throws: prune does not escape and the thaw still replays; (C) null + throwing-removedNodes records before a good record: good record still drains/discards', async () => {
+  const p = page();
+  const { win, idle, playing } = p;
+  const observer = p.mutationObservers[0];
+  // Phase A — up-front takeRecords() THROWS (once): the up-front
+  // batch reads as no records (caught), but the LATE takeRecords()
+  // at the drain's end returns the queued batch and drains it
+  // through the scan — the source-reset discard still lands.
+  {
+    win.__truongpaper_set_paused(true);
+    await idle.play();
+    await playing.play();
+    const sourceNode = new p.FakeSourceElement();
+    sourceNode.parentNode = idle;
+    const good = { target: idle, addedNodes: [sourceNode], removedNodes: [] };
+    observer.queuedRecords.push(good as never);
+    observer.takeRecords.mockImplementationOnce(() => { throw new Error('takeRecords exploded48a'); });
+    expect(() => observer.cb([])).not.toThrow();
+    expect(observer.queuedRecords).toHaveLength(0); // late drain consumed it
+    win.__truongpaper_set_paused(false);
+    expect(idle.paused).toBe(true); // discard landed via the late drain
+    expect(playing.paused).toBe(false);
+  }
+  // Phase B — takeRecords() ALWAYS throws: neither drain can take
+  // the batch, but the prune must not escape into the callback and
+  // the thaw still replays deferred intent on the surviving paths.
+  {
+    win.__truongpaper_set_paused(true);
+    await idle.play();
+    await playing.play();
+    observer.takeRecords.mockImplementation(() => { throw new Error('takeRecords exploded48b'); });
+    try {
+      expect(() => observer.cb([])).not.toThrow();
+      win.__truongpaper_set_paused(false);
+      expect(playing.paused).toBe(false); // control replayed despite the dead drain
+      expect(idle.paused).toBe(false); // source-reset leg never drained: intent replays (degraded, unwedged)
+    } finally {
+      observer.takeRecords.mockImplementation(() => observer.queuedRecords.splice(0));
+      observer.queuedRecords.length = 0;
+    }
+    // Not wedged: a later healthy prune drains normally again
+    // (fresh harness page: the Phase-A/B source nodes still parent
+    // to this page's idle element, which would spare the append).
+    const p2 = page();
+    p2.win.__truongpaper_set_paused(true);
+    await p2.idle.play();
+    expect(p2.idle.paused).toBe(true);
+    const sourceNode2 = new p2.FakeSourceElement();
+    sourceNode2.parentNode = p2.idle;
+    p2.mutationObservers[0].queuedRecords.push({ target: p2.idle, addedNodes: [sourceNode2], removedNodes: [] } as never);
+    expect(() => p2.mutationObservers[0].cb([])).not.toThrow();
+    p2.win.__truongpaper_set_paused(false);
+    expect(p2.idle.paused).toBe(true); // healthy drain discards again
+  }
+  // Phase C — null record + throwing-removedNodes record ahead of a
+  // good append record: per-record isolation skips both hostiles
+  // and the good record's source-reset leg still discards.
+  // (Fresh page: the host-pause/thaw cycles above leave this page's
+  // idle element with prior intent generations.)
+  {
+    const p3 = page();
+    p3.win.__truongpaper_set_paused(true);
+    await p3.idle.play();
+    await p3.playing.play();
+    const hostile: { target: typeof p3.idle; addedNodes: unknown[] } = { target: p3.idle, addedNodes: [] };
+    Object.defineProperty(hostile, 'removedNodes', {
+      configurable: true,
+      enumerable: true,
+      get() { throw new Error('drain removedNodes exploded48c'); },
+    });
+    const sourceNode = new p3.FakeSourceElement();
+    sourceNode.parentNode = p3.idle;
+    const good = { target: p3.idle, addedNodes: [sourceNode], removedNodes: [] };
+    p3.mutationObservers[0].queuedRecords.push(null as never, hostile as never, good as never);
+    expect(() => p3.mutationObservers[0].cb([])).not.toThrow();
+    expect(p3.mutationObservers[0].queuedRecords).toHaveLength(0);
+    p3.win.__truongpaper_set_paused(false);
+    expect(p3.idle.paused).toBe(true);
+    expect(p3.playing.paused).toBe(false);
   }
 });

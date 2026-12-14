@@ -91,6 +91,41 @@ describe('parseImportLink classification', () => {
     expect(parseImportLink(`steam://url/CommunityFilePage/${id}/extra`)).toEqual({ kind: 'photo_album', albumSlug: 'extra' });
   });
 
+  it('round-48 #96: steam://openurl PREPROCESSING legs — tab/LF/CR removed ANYWHERE in the wrapped rest, the C0+JS-trim union trims rest edges (NBSP/FEFF/C0), NEL is NOT trimmed; C0-padded nested steam:// still hits the guard', () => {
+    const id = '2841928371';
+    const wrapped = (rest: string) => `steam://openurl/${rest}`;
+    const https = `https://steamcommunity.com/sharedfiles/filedetails/?id=${id}`;
+    // Tab/LF/CR inside the rest (scheme, host, and id digits) are
+    // removed before the recursive parse — the backend's exact
+    // preprocessing, mirrored.
+    expect(parseImportLink(wrapped(`ht\ttps://steamcommunity.com/sharedfiles/filedetails/?id=${id}`)))
+      .toEqual({ kind: 'steam_workshop', workshopId: id });
+    expect(parseImportLink(wrapped('https://steamcommunit\ty.com/sharedfiles/filedetails/?id=' + id)))
+      .toEqual({ kind: 'steam_workshop', workshopId: id });
+    expect(parseImportLink(wrapped(`https://steamcommunity.com/sharedfiles/filedetails/?id=28419\n2837\r1`)))
+      .toEqual({ kind: 'steam_workshop', workshopId: id });
+    // Leading tab right after the prefix removed by the same pass.
+    expect(parseImportLink(wrapped(`\t${https}`))).toEqual({ kind: 'steam_workshop', workshopId: id });
+    // Rest-edge union trim: C0 controls (\u0001), NBSP and FEFF all
+    // trim (JS trim set ∪ C0-to-space) — on BOTH edges.
+    expect(parseImportLink(wrapped(`\u0001${https}`))).toEqual({ kind: 'steam_workshop', workshopId: id });
+    expect(parseImportLink(wrapped(`\u00a0${https}`))).toEqual({ kind: 'steam_workshop', workshopId: id });
+    expect(parseImportLink(wrapped(`\ufeff${https}`))).toEqual({ kind: 'steam_workshop', workshopId: id });
+    expect(parseImportLink(wrapped(`${https}\u0001`))).toEqual({ kind: 'steam_workshop', workshopId: id });
+    expect(parseImportLink(wrapped(`${https}\u00a0`))).toEqual({ kind: 'steam_workshop', workshopId: id });
+    // NEL (\u0085) is in NEITHER trim set for the workshop parser:
+    // the padded rest never parses as a workshop URL (and the
+    // terminal filedetails segment trips the workshop guard → null).
+    expect(parseImportLink(wrapped(`\u0085${https}`))).toBeNull();
+    // C0-padded NESTED steam:// is still caught by the guard AFTER
+    // preprocessing (rest starts with steam:// once trimmed):
+    // workshop-refused, terminal digits fall through to an album slug.
+    expect(parseImportLink(wrapped(`\u0001steam://url/CommunityFilePage/${id}`)))
+      .toEqual({ kind: 'photo_album', albumSlug: id });
+    expect(parseImportLink(wrapped(`\u0085steam://url/CommunityFilePage/${id}`)))
+      .toEqual({ kind: 'photo_album', albumSlug: id });
+  });
+
   it('round-42 #96: slug shape parity — 256-char cap boundary, hyphen rules, and the literal "album" rejection (incl. /ALBUM/)', () => {
     // Cap: exactly 256 chars accepted, 257 rejected.
     const slug256 = 'a'.repeat(256);

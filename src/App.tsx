@@ -93,6 +93,14 @@ export function safeConsoleError(...args: unknown[]): void {
   try { console.error(...args); } catch { /* logging never breaks the boundary */ }
 }
 
+/** Guarded reload for boundary fallback buttons: a throwing
+ *  `window.location` read/accessor (hostile test double, revoked proxy)
+ *  must never escape the click into the boundary/root — the fallback
+ *  notice simply stays on screen. */
+export function safeReload(): void {
+  try { window.location.reload(); } catch { /* reload is best-effort */ }
+}
+
 export class ModalErrorBoundary extends React.Component<{ children: React.ReactNode; onError?: (error: unknown) => void }, { message: string; hasError: boolean }> {
   state: { message: string; hasError: boolean } = { message: '', hasError: false };
 
@@ -137,7 +145,7 @@ export class ModalErrorBoundary extends React.Component<{ children: React.ReactN
     return (
       <div role="alert" style={{ position: 'fixed', right: 16, bottom: 16, zIndex: 120, display: 'flex', gap: 10, alignItems: 'center', maxWidth: 420, padding: '10px 12px' }} className="card">
         <span>That dialog could not be loaded: {message || 'Unknown error'}.</span>
-        <button type="button" className="button button-primary" onClick={() => window.location.reload()}>Reload app</button>
+        <button type="button" className="button button-primary" onClick={safeReload}>Reload app</button>
       </div>
     );
   }
@@ -173,7 +181,7 @@ export class ErrorBoundary extends React.Component<{ children: React.ReactNode; 
   }
 
   private reload = (): void => {
-    window.location.reload();
+    safeReload();
   };
 
   render(): React.ReactNode {
@@ -968,7 +976,11 @@ export const App: React.FC = () => {
       let m: unknown;
       for (const x of monitors) {
         try {
-          if (x?.monitorId === selectedMonitorId) { m = x; break; }
+          const entryId: unknown = x?.monitorId;
+          // String-id guard: only a non-empty STRING entry id equal to the
+          // captured selection matches — a missing/foreign (null/undefined/
+          // number) id on both sides must never pair up as "selected".
+          if (typeof entryId === 'string' && entryId.length > 0 && entryId === selectedMonitorId) { m = x; break; }
         } catch { /* keep scanning: a hostile entry is simply not the match */ }
       }
       if (m === undefined) {
@@ -1172,8 +1184,32 @@ export const App: React.FC = () => {
     // fallback instead of throwing out of the report path.
     const message = safeErrorText(err);
     const key = `${kind}:${message || 'Unknown error'}`;
-    if (reportedModalErrorsRef.current.has(key)) return;
-    reportedModalErrorsRef.current = new Set(reportedModalErrorsRef.current).add(key);
+    // Guarded episode set (mirroring `clearModalErrorEpisode`): a throwing
+    // ref read, a foreign/non-iterable current value, a hostile iterator
+    // step, or a throwing ref write degrades to a fresh episode holding
+    // only this key (or to no dedupe record if even that write refuses)
+    // instead of escaping the report path and skipping the toast below.
+    let alreadyReported = false;
+    try {
+      const current: unknown = reportedModalErrorsRef.current;
+      let existing: string[] = [];
+      try {
+        existing = [...(current as Iterable<unknown>)].filter(
+          (k): k is string => typeof k === 'string',
+        );
+      } catch { existing = []; }
+      alreadyReported = existing.includes(key);
+      if (!alreadyReported) {
+        try {
+          reportedModalErrorsRef.current = new Set([...existing, key]);
+        } catch {
+          try { reportedModalErrorsRef.current = new Set([key]); } catch { /* ref write guarded */ }
+        }
+      }
+    } catch {
+      try { reportedModalErrorsRef.current = new Set([key]); } catch { /* ref write guarded */ }
+    }
+    if (alreadyReported) return;
     toast.error(err, kind === 'steam' ? 'Steam sign-in could not be loaded' : 'Workshop preview could not be loaded');
   }, []);
   const openCurrentDetails = useCallback(() => {
@@ -1199,7 +1235,10 @@ export const App: React.FC = () => {
     try {
       for (const x of monitorList) {
         try {
-          if ((x as { monitorId?: unknown } | null | undefined)?.monitorId === selectedMonitorId) { m = x; break; }
+          const entryId: unknown = (x as { monitorId?: unknown } | null | undefined)?.monitorId;
+          // String-id guard (mirroring `showingCurrent`): a missing/foreign
+          // entry id must never match a missing/foreign selection.
+          if (typeof entryId === 'string' && entryId.length > 0 && entryId === selectedMonitorId) { m = x; break; }
         } catch { /* keep scanning */ }
       }
     } catch { /* iteration failure: fall through to the first-valid fallback */ }
@@ -1442,15 +1481,34 @@ export const App: React.FC = () => {
   const drawerEscapeLayerRef = useRef<symbol | null>(null);
   useLayoutEffect(() => {
     if (!showInspector) return;
-    // Anchor at the inspector slot: a descendant modal queued earlier in
-    // this same commit must land ABOVE this ancestor drawer layer (the
-    // flush slots the drawer token below it by tree order).
-    const layer = pushEscapeLayer(inspectorSlotRef.current);
-    drawerEscapeLayerRef.current = layer;
-    return () => {
-      popEscapeLayer(layer);
-      if (drawerEscapeLayerRef.current === layer) drawerEscapeLayerRef.current = null;
-    };
+    // Guarded refs + cleanup registered in `finally`: a throwing
+    // `inspectorSlotRef` read, a throwing `pushEscapeLayer`, or a throwing
+    // layer-ref write must neither escape the effect into the root
+    // boundary nor skip cleanup registration — the returned cleanup
+    // (which pops/guards every ref touch individually) is registered
+    // unconditionally so a pushed layer can never leak.
+    let layer: symbol | null = null;
+    let cleanup: (() => void) | undefined;
+    try {
+      // Anchor at the inspector slot: a descendant modal queued earlier in
+      // this same commit must land ABOVE this ancestor drawer layer (the
+      // flush slots the drawer token below it by tree order).
+      let anchor: Element | null = null;
+      try { anchor = inspectorSlotRef.current; } catch { anchor = null; }
+      layer = pushEscapeLayer(anchor);
+      try { drawerEscapeLayerRef.current = layer; } catch { /* ref write guarded */ }
+    } catch { /* push failed: no layer to pop, cleanup still registers */ } finally {
+      const capturedLayer = layer;
+      cleanup = () => {
+        try { if (capturedLayer) popEscapeLayer(capturedLayer); } catch { /* already gone */ }
+        try {
+          if (capturedLayer && drawerEscapeLayerRef.current === capturedLayer) {
+            drawerEscapeLayerRef.current = null;
+          }
+        } catch { /* ref read/write guarded */ }
+      };
+    }
+    return cleanup;
   }, [showInspector]);
   useEffect(() => {
     if (!showInspector) return;
@@ -1460,8 +1518,16 @@ export const App: React.FC = () => {
       // was on top; repeats of that same held press must not cascade
       // into closing the drawer underneath a modal it just closed.
       if (event.repeat) return;
-      const layer = drawerEscapeLayerRef.current;
-      if (layer && !isTopEscapeLayer(layer)) return;
+      // Guarded ref read + top-layer probe: a throwing layer-ref getter
+      // (or a hostile `isTopEscapeLayer` read) degrades to "no layer
+      // recorded" instead of escaping the keydown handler.
+      let layer: symbol | null = null;
+      try { layer = drawerEscapeLayerRef.current; } catch { layer = null; }
+      if (layer) {
+        let isTop = false;
+        try { isTop = isTopEscapeLayer(layer); } catch { isTop = false; }
+        if (!isTop) return;
+      }
       closeDetails();
     };
     try { document.addEventListener('keydown', onKeyDown); } catch { /* no document events */ }
@@ -1652,7 +1718,13 @@ export const App: React.FC = () => {
             return (
               <button type="button" className={`button details-toggle ${hide ? 'is-active' : ''}`} aria-pressed={hide}
                 disabled={!currentInspectable && !hide}
-                onClick={(event) => { openerRef.current = event.currentTarget; if (hide) closeDetails(); else openCurrentDetails(); }}>
+                onClick={(event) => {
+                  // Guarded opener write: a throwing `currentTarget` read
+                  // or ref write must never escape the click or skip the
+                  // hide/open toggle below.
+                  try { openerRef.current = event.currentTarget; } catch { /* opener tracking is best-effort */ }
+                  if (hide) closeDetails(); else openCurrentDetails();
+                }}>
                 {hide ? 'Hide details' : 'Current wallpaper'}
               </button>
             );

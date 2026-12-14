@@ -920,6 +920,29 @@ const subscribeSharedSyncing = (listener: () => void): (() => void) => {
 const useSharedSyncing = (): boolean =>
   useSyncExternalStore(subscribeSharedSyncing, () => sharedSyncing, () => false);
 
+/** Load-retry flight is MODULE-shared (like the syncing flag above): the
+ *  Installed view unmounts when the user leaves the Workshop tab (or its
+ *  parent remounts) mid-refresh, and a mount-local in-flight ref/seq would
+ *  remount enabled — a second click fires a concurrent duplicate
+ *  `refreshAll` and overwrites the initiation snapshot. The shared seq
+ *  also keeps a superseded flight's reject from clearing a newer flight's
+ *  initiation refs across mounts. */
+let sharedLoadRetrying = false;
+let sharedLoadRetryInFlight = false;
+let sharedLoadRetrySeq = 0;
+const loadRetryingListeners = new Set<() => void>();
+const setSharedLoadRetrying = (value: boolean): void => {
+  if (sharedLoadRetrying === value) return;
+  sharedLoadRetrying = value;
+  loadRetryingListeners.forEach((listener) => listener());
+};
+const subscribeSharedLoadRetrying = (listener: () => void): (() => void) => {
+  loadRetryingListeners.add(listener);
+  return () => { loadRetryingListeners.delete(listener); };
+};
+const useSharedLoadRetrying = (): boolean =>
+  useSyncExternalStore(subscribeSharedLoadRetrying, () => sharedLoadRetrying, () => false);
+
 const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () => void; active?: boolean }> = ({ onBrowse, onOpenDetails, active = true }) => {
   const wallpapers = useAppStore((s) => s.wallpapers);
   const loaded = useAppStore((s) => s.loaded);
@@ -980,32 +1003,53 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
   // reject may clear the initiation refs ONLY if it still owns them — a
   // late reject from a superseded flight must not erase a newer flight's
   // snapshot (which its settle recovery reads).
-  const [loadRetrying, setLoadRetrying] = useState(false);
-  const loadRetrySeqRef = useRef(0);
-  const loadRetryInFlightRef = useRef(false);
+  const loadRetrying = useSharedLoadRetrying();
+  const setLoadRetrying = setSharedLoadRetrying;
   const onLoadRetry = (event: React.MouseEvent<HTMLButtonElement>) => {
-    // Synchronous in-flight ref (not only the rendered disabled flag): a
-    // second activation in the same tick, before the disabled render
-    // lands, must not fire a concurrent duplicate either.
-    if (loadRetrying || loadRetryInFlightRef.current) return;
-    loadRetryInFlightRef.current = true;
-    const flight = ++loadRetrySeqRef.current;
+    // Synchronous in-flight guard (module-shared, not mount-local — see
+    // the registry above): a second activation in the same tick, before
+    // the disabled render lands, or from a remount while a flight from
+    // the previous mount is still running, must not fire a duplicate.
+    if (loadRetrying || sharedLoadRetryInFlight) return;
+    sharedLoadRetryInFlight = true;
+    const flight = ++sharedLoadRetrySeq;
+    const retryButton = event.currentTarget;
     const hadFocusAtInitiation = document.activeElement === event.currentTarget || loadRetryHadFocusRef.current;
     loadRetryHadFocusRef.current = hadFocusAtInitiation;
     loadRetryInitiationHadFocusRef.current = hadFocusAtInitiation;
     setLoadRetrying(true);
+    let rejected = false;
     let refreshPromise: Promise<void>;
     try { refreshPromise = Promise.resolve(refreshAll()); } catch (err) { refreshPromise = Promise.reject(err); }
     void refreshPromise
-      .catch(() => {
-        if (loadRetrySeqRef.current !== flight) return;
+      .catch(() => { rejected = true; })
+      .finally(() => {
+        if (sharedLoadRetrySeq !== flight) return;
+        sharedLoadRetryInFlight = false;
+        setLoadRetrying(false);
+        if (!rejected) return;
+        // Disabled-now focus recovery on rejection: disabling the focused
+        // Retry dropped its focus to <body>. Success unmounts the block
+        // (the effects above reclaim to search), but a REJECTED retry
+        // re-enables the same button with focus stranded on <body> — hand
+        // focus back to the Retry successor (else search) when the
+        // initiation snapshot still stands (no away move cleared it).
+        // Re-minted through the frame so a post-settle away move (which
+        // clears the initiation record) cancels the recovery.
+        const shouldRecover = hadFocusAtInitiation && loadRetryInitiationHadFocusRef.current;
         loadRetryHadFocusRef.current = false;
         loadRetryInitiationHadFocusRef.current = false;
-      })
-      .finally(() => {
-        if (loadRetrySeqRef.current !== flight) return;
-        loadRetryInFlightRef.current = false;
-        setLoadRetrying(false);
+        if (!shouldRecover || !active) return;
+        loadRetryInitiationHadFocusRef.current = true;
+        requestAnimationFrame(() => {
+          const stillOwed = loadRetryInitiationHadFocusRef.current;
+          loadRetryInitiationHadFocusRef.current = false;
+          loadRetryHadFocusRef.current = false;
+          if (!stillOwed) return;
+          if (document.activeElement !== document.body) return;
+          if (retryButton.isConnected && !retryButton.disabled) retryButton.focus();
+          else (searchRef.current ?? safeQuerySelector<HTMLInputElement>('[aria-label="Search Workshop library"]'))?.focus();
+        });
       });
   };
   // Away tracking for the load-retry / refresh recoveries below (mirroring

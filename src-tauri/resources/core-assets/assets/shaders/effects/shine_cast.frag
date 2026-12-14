@@ -25,11 +25,15 @@ void main() {
 #else
 	const int taps = 8;
 #endif
+	// Clamp the authored EDGES combo to its documented 2..5 options:
+	// 0/negative would loop never and divide by zero below, and a
+	// huge authored value would explode the tap loop.
+	const int edges = clamp(EDGES, 2, 5);
 	float angle0 = g_Direction + g_Time * g_Speed;
 	vec4 sum = vec4(0.0);
 	float total = 0.0;
-	for (int e = 0; e < EDGES * 2; ++e) {
-		vec2 dir = rotateVec2(vec2(0.0, g_Length), angle0 + M_PI * float(e) / float(EDGES));
+	for (int e = 0; e < edges * 2; ++e) {
+		vec2 dir = rotateVec2(vec2(0.0, g_Length), angle0 + M_PI * float(e) / float(edges));
 		for (int i = 1; i <= taps; ++i) {
 			float t = float(i) / float(taps);
 			float w = 1.0 - t;
@@ -37,6 +41,6 @@ void main() {
 			total += w;
 		}
 	}
-	sum *= float(EDGES) / max(total, 0.0001);
+	sum *= float(edges) / max(total, 0.0001);
 	gl_FragColor = vec4(sum.rgb * g_ColorRays * g_Intensity, saturate(sum.a * g_Intensity));
 }

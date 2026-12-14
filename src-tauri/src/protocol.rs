@@ -209,17 +209,26 @@ pub fn serve(
     // Belt-and-braces: percent-decode before the reserved-name predicate too (the
     // predicate decodes itself, but a multiply-encoded reserved name must never
     // reach the VFS layer that decodes again). Decode until stable (bounded:
-    // 8 levels) instead of a fixed three: a quintuple-encoded NUL
+    // 16 levels) instead of a fixed three: a quintuple-encoded NUL
     // (`%2525252500`) evaded a 3-level cap — still the literal `%00` at
     // level 3 while the predicate/downstream layers decode on to the real
-    // NUL. Each level is retained for the NUL sweep below.
+    // NUL. Each level is retained for the NUL sweep below. Termination is
+    // stable-output, the level cap, or a length-preserving/growing level
+    // (lossy UTF-8 replacement can hold or grow the byte length while the
+    // result carries no further decodable `%XX`); every produced level is
+    // retained before any break so the sweep still sees it.
     let mut decode_levels: Vec<String> = vec![uri.path().to_string()];
-    for _ in 0..8 {
-        let next = percent_decode(decode_levels.last().unwrap_or(&String::new()));
-        if next == *decode_levels.last().unwrap_or(&String::new()) {
+    for _ in 0..16 {
+        let current = decode_levels.last().cloned().unwrap_or_default();
+        let next = percent_decode(&current);
+        if next == current {
             break;
         }
+        let length_preserving = next.len() >= current.len();
         decode_levels.push(next);
+        if length_preserving {
+            break;
+        }
     }
     let fully_decoded = decode_levels.last().cloned().unwrap_or_default();
     // A decoded NUL truncates the path at the C/NTFS layers downstream

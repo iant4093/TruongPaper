@@ -214,6 +214,17 @@ function unitEnumVariant(value: unknown, variants: readonly string[]): string | 
   return variants.includes(variant) && content === null ? variant : null;
 }
 
+/** XML-escape text interpolated into the SVG markup (`&` first, then the
+ *  markup/quote breakouts `<`, `>`, `"`), so a hostile label can never
+ *  break out of its `<text>` element or forge attributes/markup. */
+function escapeXmlText(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
 /** Inline SVG gradient thumbnails so the preview works fully offline. */
 function svgThumb(a: string, b: string, label: string, w = 640, h = 400): string {
   const svg =
@@ -223,7 +234,7 @@ function svgThumb(a: string, b: string, label: string, w = 640, h = 400): string
     `<rect width="100%" height="100%" fill="url(#g)"/>` +
     `<circle cx="${w * 0.72}" cy="${h * 0.3}" r="${h * 0.16}" fill="rgba(255,255,255,0.35)"/>` +
     `<path d="M0 ${h * 0.78} L${w * 0.3} ${h * 0.45} L${w * 0.55} ${h * 0.7} L${w * 0.78} ${h * 0.5} L${w} ${h * 0.75} L${w} ${h} L0 ${h} Z" fill="rgba(9,11,18,0.55)"/>` +
-    `<text x="24" y="${h - 24}" font-family="sans-serif" font-size="22" fill="rgba(255,255,255,0.85)">${label}</text>` +
+    `<text x="24" y="${h - 24}" font-family="sans-serif" font-size="22" fill="rgba(255,255,255,0.85)">${escapeXmlText(label)}</text>` +
     `</svg>`;
   // Strip lone surrogates (code-point-wise): a split surrogate pair in any
   // interpolated part (e.g. a stem sliced by UTF-16 units by a caller)
@@ -3631,7 +3642,12 @@ export function createMockBackend(
         // executable (different path/file than the reviewed fingerprint)
         // refuses instead of launching under the stale consent.
         if (target.type === 'application') {
-          const trustedFingerprint = trustedApplications.get(target.wallpaperId);
+          // Backend parity: the spawn-gate trust lookup keys on the VERBATIM
+          // caller spelling (`source.wallpaperId` as passed to this apply,
+          // before the canonicalization to the stored row below), matching
+          // `application_trust_key` — a trust recorded under the canonical
+          // spelling must not satisfy a padded-spelling apply, and vice versa.
+          const trustedFingerprint = trustedApplications.get(source.wallpaperId);
           if (trustedFingerprint === undefined) {
             throw new Error(`Application wallpaper '${target.title}' has not been trusted to run its program yet`);
           }
@@ -4065,20 +4081,36 @@ export function createMockBackend(
       // Option `transition` excepted: null is None). Extra elements beyond
       // the 6 fields reject, like the other seq handlers.
       const playlistArg: unknown = args.playlist ?? {};
-      if (Array.isArray(playlistArg) && playlistArg.length > 6) {
+      // Seq-form single-read snapshot: the length is captured ONCE and
+      // each element is read exactly ONCE into a plain local — a
+      // per-read-varying/throwing element (or length) getter must not
+      // pair one read's verdict with a second read's value.
+      const playlistSeqLength = Array.isArray(playlistArg) ? playlistArg.length : 0;
+      if (Array.isArray(playlistArg) && playlistSeqLength > 6) {
         throw new Error('Playlist must have at most 6 fields');
       }
-      const input = (Array.isArray(playlistArg)
-        ? Object.fromEntries(
-          (['playlistId', 'name', 'mode', 'intervalSeconds', 'items', 'transition'] as const)
+      const playlistSeqElements: unknown[] = [];
+      if (Array.isArray(playlistArg)) {
+        for (let index = 0; index < 6; index += 1) {
+          if (index >= playlistSeqLength) {
+            playlistSeqElements.push(undefined);
+          } else {
+            const element: unknown = playlistArg[index];
             // JSON seq semantics: an explicit undefined/hole AND a
             // function/symbol element inside the array length serialize as
             // null (the Option `transition` then reads as None instead of
             // rejecting as a non-object).
-            .map((key, index) => [key, index < playlistArg.length
-              ? (typeof playlistArg[index] === 'function' || typeof playlistArg[index] === 'symbol'
-                ? null : (playlistArg[index] ?? null))
-              : undefined] as const)
+            playlistSeqElements.push(
+              typeof element === 'function' || typeof element === 'symbol'
+                ? null : (element ?? null),
+            );
+          }
+        }
+      }
+      const input = (Array.isArray(playlistArg)
+        ? Object.fromEntries(
+          (['playlistId', 'name', 'mode', 'intervalSeconds', 'items', 'transition'] as const)
+            .map((key, index) => [key, playlistSeqElements[index]] as const)
             .filter(([, value]) => value !== undefined),
         )
         // Map form: JSON-drop snapshot (own keys only; a function/symbol
@@ -4762,7 +4794,31 @@ export function createMockBackend(
   };
 }
 
-export function installBrowserPreviewMocksIfNeeded(currentLabel: string = 'main'): void {
+/** Invoke functions whose version probe ASYNC-rejected or timed out: a
+ *  known-dead invoke must never be probed (and provisionally trusted)
+ *  again — the reinstall it triggers (and any later installer call) reads
+ *  it as missing without calling it, so a dead singleton cannot loop. */
+const deadInvokeFunctions = new WeakSet<object>();
+/** How long the invoke version probe may take to settle before it counts
+ *  as missing (a never-settling thenable is as inert as a rejecting one). */
+const INVOKE_PROBE_TIMEOUT_MS = 500;
+interface InvokeProbeState { promise: Promise<void> | null }
+
+/** Install/repair the browser-preview mocks when needed. The install
+ *  itself runs synchronously (live-singleton repairs and the wholesale
+ *  reinstall land before this returns, exactly as before); the returned
+ *  promise additionally settles once the invoke version probe settles:
+ *  a probe that resolves leaves the provisional verdict standing, while
+ *  an async rejection or a timeout marks that invoke dead and forces
+ *  the reinstall before the promise resolves. The promise never
+ *  rejects. Callers that do not await it keep the synchronous behavior. */
+export function installBrowserPreviewMocksIfNeeded(currentLabel: string = 'main'): Promise<void> {
+  const invokeProbeState: InvokeProbeState = { promise: null };
+  installBrowserPreviewMocksSync(currentLabel, invokeProbeState);
+  return invokeProbeState.promise ?? Promise.resolve();
+}
+
+function installBrowserPreviewMocksSync(currentLabel: string, invokeProbeState: InvokeProbeState): void {
   if (typeof window === 'undefined') {
     return;
   }
@@ -4787,20 +4843,60 @@ export function installBrowserPreviewMocksIfNeeded(currentLabel: string = 'main'
     // read-only app-version command and require a THENABLE result (the
     // real invoke and the mock IPC wrapper both return promises); a
     // sync throw, a non-thenable return, or a throwing `.then` read all
-    // read as missing and force the fresh reinstall. The probe promise's
-    // rejection is swallowed (a settling probe must never surface as an
-    // unhandled rejection from the installer).
+    // read as missing and force the fresh reinstall. A thenable counts
+    // present only PROVISIONALLY: the installer awaits its settlement
+    // (see the exported wrapper) — an async REJECTION or a timeout
+    // counts as missing too, marking that invoke dead and forcing the
+    // reinstall before the returned promise resolves, so a dead
+    // singleton kept by a merely-thenable probe cannot stay live. The
+    // probe promise's rejection is handled here (never unhandled).
     invokePresent = false;
     try {
       const invokeFn: unknown = internals?.invoke;
-      if (typeof invokeFn === 'function') {
+      let invokeFnDead = false;
+      try {
+        invokeFnDead = !!invokeFn
+          && (typeof invokeFn === 'object' || typeof invokeFn === 'function')
+          && deadInvokeFunctions.has(invokeFn as object);
+      } catch { invokeFnDead = false; }
+      if (typeof invokeFn === 'function' && !invokeFnDead) {
         const probeResult: unknown = (invokeFn as (cmd: string) => unknown)('plugin:app|version');
         const isThenable = !!probeResult
           && (typeof probeResult === 'object' || typeof probeResult === 'function')
           && typeof (probeResult as { then?: unknown }).then === 'function';
         if (isThenable) {
           invokePresent = true;
-          try { void Promise.resolve(probeResult as PromiseLike<unknown>).catch(() => {}); } catch { /* normalization is best-effort */ }
+          try {
+            let probeDone = false;
+            let timeoutId: ReturnType<typeof setTimeout> | undefined;
+            let resolveProbe: () => void = () => {};
+            const probePromise = new Promise<void>((resolve) => { resolveProbe = resolve; });
+            invokeProbeState.promise = probePromise;
+            const settleProbe = (failed: boolean): void => {
+              if (probeDone) return;
+              probeDone = true;
+              try { if (timeoutId !== undefined) clearTimeout(timeoutId); } catch { /* timer already gone */ }
+              if (failed) {
+                try { deadInvokeFunctions.add(invokeFn as object); } catch { /* identity tracking is best-effort */ }
+                let stillLive = false;
+                try {
+                  const liveInternals: unknown = (window as unknown as { __TAURI_INTERNALS__?: { invoke?: unknown } }).__TAURI_INTERNALS__;
+                  stillLive = (liveInternals as { invoke?: unknown } | undefined)?.invoke === invokeFn;
+                } catch { stillLive = false; }
+                if (stillLive) {
+                  try { installBrowserPreviewMocksSync(currentLabel, { promise: null }); } catch { /* the fresh install is best-effort */ }
+                }
+              }
+              resolveProbe();
+            };
+            try { timeoutId = setTimeout(() => { settleProbe(true); }, INVOKE_PROBE_TIMEOUT_MS); } catch { timeoutId = undefined; }
+            try {
+              void Promise.resolve(probeResult as PromiseLike<unknown>).then(
+                () => { settleProbe(false); },
+                () => { settleProbe(true); },
+              );
+            } catch { settleProbe(true); }
+          } catch { invokePresent = false; }
         }
       }
     } catch { invokePresent = false; }
@@ -4868,10 +4964,14 @@ export function installBrowserPreviewMocksIfNeeded(currentLabel: string = 'main'
         if (callbacksPresent) {
           try {
             let probeRan = false;
+            let probeReceived: unknown;
             const registry = callbacksField as Map<unknown, unknown>;
             let sizeBefore = -1;
             try { sizeBefore = registry.size; } catch { sizeBefore = -1; }
-            const probeId: unknown = (transformField as (cb: () => void) => unknown)(() => { probeRan = true; });
+            const probeId: unknown = (transformField as (cb: (data: unknown) => void) => unknown)((data: unknown) => {
+              probeRan = true;
+              probeReceived = data;
+            });
             if (typeof probeId !== 'number') {
               callbacksPresent = false;
             } else {
@@ -4881,7 +4981,14 @@ export function installBrowserPreviewMocksIfNeeded(currentLabel: string = 'main'
               let sizeAfterRegister = -1;
               try { sizeAfterRegister = registry.size; } catch { sizeAfterRegister = -1; }
               if (sizeBefore < 0 || sizeAfterRegister !== sizeBefore + 1) callbacksPresent = false;
-              (runField as (id: number, data: unknown) => unknown)(probeId, {});
+              // Data-delivery probe: the transform output (the registered
+              // wrapper) must APPLY the exact probe argument handed to
+              // `runCallback` to the probe callback — a pair that merely
+              // invokes the callback with no/wrong data is inert for real
+              // event delivery (payloads would arrive empty) and must
+              // read as missing.
+              const probeSentinel = 'truongpaper-mock-probe-data-delivery';
+              (runField as (id: number, data: unknown) => unknown)(probeId, probeSentinel);
               try { (unregisterField as (id: number) => unknown)(probeId); } catch { callbacksPresent = false; }
               // Unregistration must actually REMOVE the probe: registry
               // back to its pre-probe size with the id gone. An inert
@@ -4893,7 +5000,7 @@ export function installBrowserPreviewMocksIfNeeded(currentLabel: string = 'main'
                 stillRegistered = registry.has(probeId);
               } catch { stillRegistered = true; }
               if (stillRegistered || sizeAfterUnregister !== sizeBefore) callbacksPresent = false;
-              if (!probeRan) callbacksPresent = false;
+              if (!probeRan || probeReceived !== probeSentinel) callbacksPresent = false;
             }
           } catch { callbacksPresent = false; }
         }
@@ -5159,8 +5266,57 @@ export function installBrowserPreviewMocksIfNeeded(currentLabel: string = 'main'
       (window as unknown as Record<string, unknown>).__TAURI_EVENT_PLUGIN_INTERNALS__ = {};
     } catch { /* best effort: the assigns below may still work */ }
   }
-  mockWindows(currentLabel, otherLabel);
-  mockConvertFileSrc('macos');
+  // Guarded reinstall installs + field-by-field repair fallback: when a
+  // WINDOW field is non-configurable, the wholesale replaces above
+  // refuse, and `mockWindows`/`mockConvertFileSrc` then throw inside
+  // `mockInternals`' window assignment — aborting the whole reinstall.
+  // Catch each install and repair the ONE field it owns directly on the
+  // EXISTING holder (assignment, then a per-field `defineProperty`, each
+  // guarded), so no throw ever escapes the installer and every field
+  // that CAN land does land.
+  const repairInternalsField = (key: string, value: unknown): void => {
+    try {
+      const holder: unknown = (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
+      if (!holder || typeof holder !== 'object') return;
+      try {
+        (holder as Record<string, unknown>)[key] = value;
+        return;
+      } catch { /* fall through to the per-field redefinition */ }
+      try {
+        Object.defineProperty(holder, key, {
+          value, writable: true, configurable: true, enumerable: true,
+        });
+      } catch { /* non-configurable field: that one field stays broken, the rest land */ }
+    } catch { /* holder read guarded: repair is best-effort */ }
+  };
+  const repairEventField = (key: string, value: unknown): void => {
+    try {
+      const holder: unknown = (window as unknown as { __TAURI_EVENT_PLUGIN_INTERNALS__?: unknown }).__TAURI_EVENT_PLUGIN_INTERNALS__;
+      if (!holder || typeof holder !== 'object') return;
+      try {
+        (holder as Record<string, unknown>)[key] = value;
+        return;
+      } catch { /* fall through to the per-field redefinition */ }
+      try {
+        Object.defineProperty(holder, key, {
+          value, writable: true, configurable: true, enumerable: true,
+        });
+      } catch { /* non-configurable field: that one field stays broken, the rest land */ }
+    } catch { /* holder read guarded: repair is best-effort */ }
+  };
+  try {
+    mockWindows(currentLabel, otherLabel);
+  } catch {
+    repairInternalsField('metadata', {
+      currentWindow: { label: currentLabel },
+      currentWebview: { windowLabel: currentLabel, label: currentLabel },
+    });
+  }
+  try {
+    mockConvertFileSrc('macos');
+  } catch {
+    repairInternalsField('convertFileSrc', (filePath: string, protocol = 'asset') => `${protocol}://localhost/${encodeURIComponent(filePath)}`);
+  }
 
   // Minimal event bus (instead of mockIPC's `shouldMockEvents`, whose unlisten
   // leaves stale handler ids behind and logs "Couldn't find callback id").
@@ -5305,7 +5461,7 @@ export function installBrowserPreviewMocksIfNeeded(currentLabel: string = 'main'
 
   const backend = createMockBackend(dispatch);
 
-  mockIPC((cmd, payload) => {
+  const ipcHandler = (cmd: string, payload: unknown): unknown => {
     const args = (payload ?? {}) as Args;
     switch (cmd) {
       case 'plugin:event|listen': {
@@ -5370,7 +5526,46 @@ export function installBrowserPreviewMocksIfNeeded(currentLabel: string = 'main'
       default:
         return backend.handle(cmd, args);
     }
-  });
+  };
+  // Guarded IPC install + field-by-field repair fallback: `mockIPC`
+  // first re-assigns the window internals fields (which throws when a
+  // window field is non-configurable) and then assigns each internals
+  // field in sequence (one getter-only field aborts the rest). Catch
+  // the throw and install the equivalent invoke/callback fields
+  // ONE BY ONE on the existing holders (assign, then per-field
+  // `defineProperty`, each guarded) — no throw escapes the installer,
+  // and every field that can land does.
+  try {
+    mockIPC(ipcHandler);
+  } catch {
+    try {
+      const callbacksMap = new Map<number, (data: unknown) => void>();
+      const unregisterCallback = (id: unknown): void => {
+        try { callbacksMap.delete(id as number); } catch { /* already gone */ }
+      };
+      const registerCallback = (callback: (data: unknown) => void): number => {
+        let identifier = callbacksMap.size + 1;
+        try {
+          identifier = window.crypto.getRandomValues(new Uint32Array(1))[0];
+        } catch { /* fall back to the sequential id */ }
+        while (callbacksMap.has(identifier)) identifier += 1;
+        callbacksMap.set(identifier, (data: unknown) => { callback?.(data); });
+        return identifier;
+      };
+      const runCallback = (id: number, data: unknown): void => {
+        const callback = callbacksMap.get(id);
+        if (callback) callback(data);
+      };
+      const invokeFn = async (cmd: string, payload?: unknown): Promise<unknown> => ipcHandler(cmd, payload);
+      const unregisterListener = (_event: unknown, id: unknown): void => { unregisterCallback(id); };
+      repairInternalsField('invoke', invokeFn);
+      repairInternalsField('transformCallback', registerCallback);
+      repairInternalsField('unregisterCallback', unregisterCallback);
+      repairInternalsField('runCallback', runCallback);
+      repairInternalsField('callbacks', callbacksMap);
+      repairEventField('unregisterListener', unregisterListener);
+    } catch { /* field repair is best-effort per field; never throw out */ }
+  }
 }
 
 /** Reset the browser-preview mocks to a FRESH singleton: clear the Tauri

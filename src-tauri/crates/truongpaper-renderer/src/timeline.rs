@@ -532,8 +532,24 @@ impl Timeline {
                 // `pause()` recomputes from the frozen seconds on demand.
                 (
                     s.frozen,
+                    // Preserve the shown exact frame: held-exact
+                    // verbatim; a playing-consumed frame is captured
+                    // from the playing sample's accumulated offset
+                    // (`offset * fps` is the raw frame last shown —
+                    // playback samples also refresh `frozen_frame`
+                    // from it before clearing the held flag) instead
+                    // of clearing to the f32 `frozen` mirror, whose
+                    // roundtrip drifts off large integral frames.
+                    // TimeOfDay shows wall-clock frames, which the
+                    // sample paths themselves recorded into
+                    // `frozen_frame`, so that record is the shown
+                    // frame there.
                     if s.frozen_frame_held_exact {
                         s.frozen_frame
+                    } else if self.mode == TimelineMode::TimeOfDay {
+                        s.frozen_frame
+                    } else if self.fps.is_finite() && self.fps > 0.0 {
+                        exact_frame_index(s.offset * self.fps as f64, f64::INFINITY)
                     } else {
                         None
                     },
@@ -590,9 +606,17 @@ impl Timeline {
         s.last_wall_frame = if frame.is_finite() {
             frame.max(0.0)
         } else if self.fps.is_finite() && self.fps > 0.0 && s.frozen.is_some() {
-            ((s.frozen.unwrap_or(0.0) as f64 * self.fps as f64)
-                .clamp(0.0, self.length.max(f32::EPSILON) as f64)
-                .clamp(0.0, f32::MAX as f64)) as f32
+            // The preserved exact frame (when captured above) is the
+            // shown wall frame; the f32 `frozen` mirror roundtrip
+            // drifts off large integral frames.
+            match s.frozen_frame {
+                Some(fi) => (fi as f64).clamp(0.0, f32::MAX as f64) as f32,
+                None => {
+                    ((s.frozen.unwrap_or(0.0) as f64 * self.fps as f64)
+                        .clamp(0.0, self.length.max(f32::EPSILON) as f64)
+                        .clamp(0.0, f32::MAX as f64)) as f32
+                }
+            }
         } else {
             f32::NAN
         };
@@ -649,8 +673,19 @@ impl Timeline {
                 s.frozen = Some(s.offset.clamp(0.0, f32::MAX as f64) as f32);
                 // Playback advanced past the held frame: it is stale. A
                 // zero-delta sample consumed nothing, so the held-exact
-                // frame stays authoritative for this sample.
+                // frame stays authoritative for this sample. Before
+                // clearing, capture the frame this sample shows (the
+                // accumulated offset × fps) into `frozen_frame`, so a
+                // later non-finite `set_frame`/`pause` preserves the
+                // shown exact frame instead of the stale held index.
                 if delta > 0.0 {
+                    if self.fps.is_finite() && self.fps > 0.0 {
+                        if let Some(fi) =
+                            exact_frame_index(s.offset * self.fps as f64, f64::INFINITY)
+                        {
+                            s.frozen_frame = Some(fi);
+                        }
+                    }
                     s.frozen_frame_held_exact = false;
                 }
             }
@@ -1427,6 +1462,52 @@ mod tests {
         big.play();
         big.pause();
         assert_eq!(big.frame_at(0.0), 16_777_216.0);
+    }
+
+    #[test]
+    fn round48_nonfinite_set_frame_preserves_playing_shown_exact_frame() {
+        // TimeOfDay playing sample records the shown exact frame
+        // (held flag cleared); a non-finite set_frame afterwards must
+        // preserve that index, not clear it to the f32-seconds
+        // roundtrip (which drifts off large integral frames).
+        let t = tl(
+            r#"{ "c0": [ { "frame": 0, "value": 0 }, { "frame": 20000000, "value": 1 } ],
+            "options": { "fps": 30, "length": 20000000, "mode": "timeofday" } }"#,
+        );
+        let fi = 12_345_671i64;
+        let mut s = t.play_state.get();
+        s.stateful = true;
+        s.playing = true;
+        s.frozen = Some((fi as f64 / 30.0) as f32);
+        s.frozen_frame = Some(fi);
+        s.frozen_frame_held_exact = false;
+        s.last_wall_frame = fi as f32;
+        t.play_state.set(s);
+        t.set_frame(f32::NAN);
+        let s = t.play_state.get();
+        assert_eq!(s.frozen_frame, Some(fi), "shown exact frame preserved");
+        assert!(s.frozen_frame_held_exact);
+        assert_eq!(t.frame_at_wall(0.0, Some(0.0)), fi as f32);
+        // Non-TimeOfDay: capture from the playing sample's offset.
+        let big = tl(
+            r#"{ "c0": [ { "frame": 0, "value": 0 }, { "frame": 20000000, "value": 1 } ],
+            "options": { "fps": 30, "length": 20000000, "mode": "single" } }"#,
+        );
+        let mut s = big.play_state.get();
+        s.stateful = true;
+        s.playing = true;
+        s.offset = fi as f64 / 30.0;
+        s.frozen = Some(s.offset as f32);
+        s.frozen_frame = Some(1);
+        s.frozen_frame_held_exact = false;
+        big.play_state.set(s);
+        big.set_frame(f32::INFINITY);
+        let s = big.play_state.get();
+        assert_eq!(
+            s.frozen_frame,
+            exact_frame_index(s.offset * 30.0, f64::INFINITY)
+        );
+        assert_eq!(s.frozen_frame, Some(fi));
     }
 
     #[test]

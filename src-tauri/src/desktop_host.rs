@@ -5180,8 +5180,14 @@ impl MonitorRenderer {
                 // scene fault-blocked via `fail_scene` after this load was
                 // submitted: the keep path in `sync_content` never clears
                 // it, and the `!load_failed` loaded gate would otherwise
-                // strand this healthy wallpaper forever.
+                // strand this healthy wallpaper forever. The same-pass
+                // `fail_scene` error is superseded too: its `pending_error`
+                // (queued earlier this pass, before `sync_content`/
+                // `finish_scene`) would otherwise drain after this
+                // install's `loaded` emission and show the error card for
+                // the healthy scene just installed, so clear it here.
                 self.load_failed = false;
+                self.pending_error = None;
                 release_free_memory();
                 tracing::debug!(
                     "scene {}: render thread busy {:?} for this switch",

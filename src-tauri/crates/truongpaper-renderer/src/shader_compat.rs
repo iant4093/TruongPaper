@@ -699,6 +699,8 @@ fn skip_shadow_quals(mut rest: &str) -> &str {
                 | "in"
                 | "out"
                 | "inout"
+                | "varying"
+                | "attribute"
         ) && rest.len() > first.len()
         {
             rest = rest[first.len()..].trim_start();
@@ -783,7 +785,14 @@ fn shadow_segment_spans(masked: &str) -> Vec<(&str, Option<char>)> {
 /// (a brace-less `struct S k;` declaration).
 fn shadow_advance_segment(state: &mut ShadowBraceState, seg: &str, delim: Option<char>) -> bool {
     let after_struct_close = state.after_struct_close;
-    state.after_struct_close = false;
+    // An unterminated tail (`None` — the segment runs to the end of
+    // the line) does not consume the flag: the declarator list after
+    // a struct close may continue on the next line (`}` at end of
+    // line, then `k, m;`), and consuming it on the empty/partial
+    // tail lost every following declarator.
+    if delim.is_some() {
+        state.after_struct_close = false;
+    }
     let mut word = String::new();
     for ch in seg.chars().chain(std::iter::once(' ')) {
         if ch.is_ascii_alphanumeric() || ch == '_' {
@@ -825,7 +834,7 @@ fn shadow_decl_names(
     state: &mut ShadowBraceState,
 ) -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
-    let mut note = |name: &str, found: &mut Vec<String>| {
+    let note = |name: &str, found: &mut Vec<String>| {
         if active.contains(name) && !found.iter().any(|n| n == name) {
             found.push(name.to_string());
         }
@@ -1028,11 +1037,38 @@ fn undef_shadowed_macros_from(
     braces: &mut ShadowBraceState,
 ) -> String {
     let mut out: Vec<String> = Vec::new();
+    // Conditional snapshot stack: `#if` pushes the active set,
+    // `#elif`/`#else` restore it (a branch starts from the pre-`#if`
+    // state — `#define`s/`#undef`s/shadow-removals of the previous
+    // branch must not leak into the alternative), and `#endif`
+    // restores-and-pops it (changes made inside the conditional do
+    // not leak past it either).
+    let mut cond_snapshots: Vec<HashSet<String>> = Vec::new();
     for piece in text.split('\n') {
         let masked = mask_comments_line_stateful(piece, in_block);
         let trimmed = masked.trim_start();
         if let Some(directive) = trimmed.strip_prefix('#') {
             let directive = directive.trim_start();
+            let kw: String = directive
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            match kw.as_str() {
+                "if" | "ifdef" | "ifndef" => {
+                    cond_snapshots.push(active.clone());
+                }
+                "elif" | "else" => {
+                    if let Some(snap) = cond_snapshots.last() {
+                        *active = snap.clone();
+                    }
+                }
+                "endif" => {
+                    if let Some(snap) = cond_snapshots.pop() {
+                        *active = snap;
+                    }
+                }
+                _ => {}
+            }
             for (kw, is_define) in [("define", true), ("undef", false)] {
                 if let Some(after) = directive.strip_prefix(kw) {
                     if after.starts_with(char::is_whitespace) {
@@ -1809,7 +1845,7 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                 }
                 chunks.push((start, &inner[start..]));
             }
-            let mut fields: HashMap<String, String> = HashMap::new();
+            let mut fields: Vec<(String, String)> = Vec::new();
             let mut field_dims: HashMap<String, usize> = HashMap::new();
             for (chunk_off, field_decl) in chunks {
                 let rest = strip_q(field_decl).trim();
@@ -1861,7 +1897,14 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                 for declarator in split_top_level(declarators.trim()) {
                     let name = clean_sv_name(declarator);
                     if is_sv_ident(name) {
-                        fields.insert(name.to_string(), raw_ty.clone());
+                        // Declaration order preserved (positional
+                        // struct-ctor args); a duplicate field name
+                        // replaces in place (last wins).
+                        if let Some(slot) = fields.iter_mut().find(|(n, _)| n == name) {
+                            slot.1 = raw_ty.clone();
+                        } else {
+                            fields.push((name.to_string(), raw_ty.clone()));
+                        }
                         // Field array dims from the declarator head
                         // (before any initializer / bitfield colon).
                         let head = declarator.split(['=', ':']).next().unwrap_or(declarator);
@@ -2803,6 +2846,12 @@ pub fn fixup_hlsl_source(body: &str) -> String {
     // first such site (see the conversion sites and the per-line
     // shadow scan at the loop tail).
     let mut macro_defined_active: HashSet<String> = HashSet::new();
+    // Conditional snapshots of `macro_defined_active` (aligned with
+    // `conditionals` below): `#if` pushes, `#elif`/`#else` restore,
+    // `#endif` restores-and-pops — conversions/`#define`s inside one
+    // branch must not leak their active state into the alternative
+    // branch or past the conditional.
+    let mut macro_cond_snapshots: Vec<HashSet<String>> = Vec::new();
     // Struct-brace state for the shadow scan at the loop tail: a
     // struct definition opened on an earlier line (before any macro
     // became active) is still open when its `} k;` instance line
@@ -2832,12 +2881,18 @@ pub fn fixup_hlsl_source(body: &str) -> String {
         // A stray `#endif` / `#else` (the shader author's typo) is ignored by Wallpaper Engine.
         if re!(r"^#\s*if").is_match(trimmed) {
             conditionals += 1;
+            macro_cond_snapshots.push(macro_defined_active.clone());
         } else if re!(r"^#\s*(?:endif|else|elif)\b").is_match(trimmed) {
             if conditionals == 0 {
                 continue;
             }
             if re!(r"^#\s*endif\b").is_match(trimmed) {
                 conditionals -= 1;
+                if let Some(snap) = macro_cond_snapshots.pop() {
+                    macro_defined_active = snap;
+                }
+            } else if let Some(snap) = macro_cond_snapshots.last() {
+                macro_defined_active = snap.clone();
             }
         }
         // Track the enclosing function's return type for `return !h` typing
@@ -5247,9 +5302,27 @@ fn fn_header_types(
     found
 }
 
-/// Struct name -> (field name -> raw field type spelling), recorded from
-/// `struct` definitions during the declaration scan.
-type StructFieldTypes = HashMap<String, HashMap<String, String>>;
+/// Struct name -> ordered `(field name, raw field type spelling)`
+/// list in declaration order, recorded from `struct` definitions
+/// during the declaration scan. Order is preserved (not a map) so
+/// positional struct-constructor arguments can be typed by field
+/// position.
+type StructFieldTypes = HashMap<String, Vec<(String, String)>>;
+
+/// Raw type spelling of `ty`'s field `member`, if recorded (last
+/// duplicate wins, mirroring the old map insert).
+fn struct_field_raw_type<'a>(
+    fields: &'a StructFieldTypes,
+    ty: &str,
+    member: &str,
+) -> Option<&'a str> {
+    fields
+        .get(ty)?
+        .iter()
+        .rev()
+        .find(|(name, _)| name == member)
+        .map(|(_, raw)| raw.as_str())
+}
 /// Array bracket count per struct field (struct name -> field ->
 /// declarator nest): field WIDTHS after indexing (`s.arr[i]`,
 /// `s.mats[i][j]`) need the field's own dims, not just its type.
@@ -5341,7 +5414,7 @@ fn resolve_member_target_conv(
         return if all_swizzle { None } else { Some(None) };
     };
     for (idx, member) in members.iter().enumerate() {
-        let Some(raw) = struct_fields.get(cur).and_then(|f| f.get(*member)) else {
+        let Some(raw) = struct_field_raw_type(struct_fields, cur, member) else {
             // A swizzle on a builtin-typed field (`s.pos.x` on a `vec3`
             // field, `s.n.y` on an `ivec2` field): the component type
             // family decides, not "unknown field". Without this the
@@ -5356,7 +5429,7 @@ fn resolve_member_target_conv(
         if idx + 1 == members.len() {
             return Some(struct_field_conv(raw));
         }
-        cur = raw.as_str();
+        cur = raw;
     }
     Some(None)
 }
@@ -6371,13 +6444,21 @@ fn wrap_bare_bool_operands_typed_depth(
     if depth >= 64 {
         return s.to_string();
     }
-    #[derive(Clone, Copy, PartialEq)]
+    #[derive(Clone, PartialEq)]
     enum Frame {
         /// Call frame: `Some((conversion, is_scalar_cast))` for a known
         /// numeric constructor (`vec2`/`ivec3`/`float`/… — its argument
         /// components are typed by the constructor family), `None` for
         /// a user/builtin call whose parameter types are unknown.
         Call(Option<(&'static str, bool)>),
+        /// Struct-constructor frame (`S(flag, 1.0)`): per-field-position
+        /// conversion families from `struct_fields` (declaration
+        /// order), `None` for a field typed by another struct. The
+        /// current argument index advances on commas at this frame.
+        StructCall {
+            fields: Vec<Option<&'static str>>,
+            arg_index: usize,
+        },
         Group,
         Bracket,
         /// A brace initializer (`{flag, 1.0}` after `=`, `,`, `{`, …):
@@ -6407,11 +6488,38 @@ fn wrap_bare_bool_operands_typed_depth(
                         matches!(callee, "float" | "int" | "uint" | "bool") && conv == callee,
                     )
                 });
-                stack.push(if is_call {
+                // Struct constructor: its positional arguments are
+                // typed by the struct's fields (declaration order),
+                // so a bare bool arg for a numeric field converts
+                // through that field's family (`S(flag)` for
+                // `struct S { float x; }` -> `S(float(flag))`).
+                let member_call = s[..cs].trim_end().ends_with('.');
+                let struct_conv_fields = if is_call && info.is_none() && !member_call {
+                    struct_fields.get(callee).map(|fl| {
+                        fl.iter()
+                            .map(|(_, raw)| struct_field_conv(raw))
+                            .collect::<Vec<_>>()
+                    })
+                } else {
+                    None
+                };
+                stack.push(if let Some(fields) = struct_conv_fields {
+                    Frame::StructCall {
+                        fields,
+                        arg_index: 0,
+                    }
+                } else if is_call {
                     Frame::Call(info)
                 } else {
                     Frame::Group
                 });
+                i += 1;
+                continue;
+            }
+            b',' => {
+                if let Some(Frame::StructCall { arg_index, .. }) = stack.last_mut() {
+                    *arg_index = arg_index.saturating_add(1);
+                }
                 i += 1;
                 continue;
             }
@@ -6446,7 +6554,10 @@ fn wrap_bare_bool_operands_typed_depth(
                 continue;
             }
             b')' => {
-                if matches!(stack.last(), Some(Frame::Call(_) | Frame::Group)) {
+                if matches!(
+                    stack.last(),
+                    Some(Frame::Call(_) | Frame::Group | Frame::StructCall { .. })
+                ) {
                     stack.pop();
                 }
                 i += 1;
@@ -6536,11 +6647,12 @@ fn wrap_bare_bool_operands_typed_depth(
                 // an arithmetic subexpression inside the arguments still
                 // converts (`f(flag * 2.0)` -> `f(float(flag) * 2.0)`),
                 // decided by the neighbour checks below.
-                let (in_call, bracket_index, ctor_info, brace_init) = {
+                let (in_call, bracket_index, ctor_info, brace_init, struct_ctor_conv) = {
                     let mut in_call = false;
                     let mut bracket_index = false;
                     let mut ctor_info: Option<(&'static str, bool)> = None;
                     let mut brace_init = false;
+                    let mut struct_ctor_conv: Option<&'static str> = None;
                     for f in stack.iter().rev() {
                         match f {
                             Frame::Bracket => {
@@ -6552,6 +6664,11 @@ fn wrap_bare_bool_operands_typed_depth(
                                 ctor_info = *info;
                                 break;
                             }
+                            Frame::StructCall { fields, arg_index } => {
+                                in_call = true;
+                                struct_ctor_conv = fields.get(*arg_index).copied().flatten();
+                                break;
+                            }
                             Frame::BraceInit => {
                                 brace_init = true;
                                 break;
@@ -6559,7 +6676,13 @@ fn wrap_bare_bool_operands_typed_depth(
                             Frame::Group | Frame::Brace => continue,
                         }
                     }
-                    (in_call, bracket_index, ctor_info, brace_init)
+                    (
+                        in_call,
+                        bracket_index,
+                        ctor_info,
+                        brace_init,
+                        struct_ctor_conv,
+                    )
                 };
                 // A bare bool operand is a known-bool base (`flag`,
                 // `flags[i]`) or a member chain whose final struct field
@@ -6770,6 +6893,14 @@ fn wrap_bare_bool_operands_typed_depth(
                     && ctor_info.is_some_and(|(_, is_cast)| !is_cast)
                     && matches!(prev_sig_direct, Some('(' | ','))
                     && matches!(next_sig_direct, Some(',' | ')'));
+                // Direct struct-ctor argument for a numeric field
+                // (`S(flag, …)`): the field family types the argument,
+                // like a numeric constructor. A bool-typed field
+                // keeps the bare bool (already its type).
+                let direct_struct_arg = !bracket_index
+                    && struct_ctor_conv.is_some_and(|f| f != "bool")
+                    && matches!(prev_sig_direct, Some('(' | ','))
+                    && matches!(next_sig_direct, Some(',' | ')'));
                 let direct_brace_element = brace_init
                     && !bracket_index
                     && conv != "bool"
@@ -6798,6 +6929,7 @@ fn wrap_bare_bool_operands_typed_depth(
                     || matches!(prev_ch, Some('<' | '>'));
                 let comparison_operand_guarded = prev_is_comparison && next_closed_parens > 0;
                 if !direct_ctor_arg
+                    && !direct_struct_arg
                     && !direct_brace_element
                     && (next_guarded || prev_guarded || comparison_operand_guarded)
                 {
@@ -6817,7 +6949,7 @@ fn wrap_bare_bool_operands_typed_depth(
                 // argument itself stays bool.
                 let convertible = if bracket_index {
                     true
-                } else if direct_ctor_arg || direct_brace_element {
+                } else if direct_ctor_arg || direct_struct_arg || direct_brace_element {
                     true
                 } else if in_call {
                     prev_arith || next_arith || integral
@@ -6836,6 +6968,8 @@ fn wrap_bare_bool_operands_typed_depth(
                 out.push_str(&s[last..start]);
                 out.push_str(if bracket_index {
                     "int"
+                } else if direct_struct_arg {
+                    struct_ctor_conv.unwrap_or(conv)
                 } else if direct_ctor_arg {
                     ctor_info.map(|(c, _)| c).unwrap_or(conv)
                 } else if direct_brace_element {
@@ -10025,7 +10159,7 @@ fn member_target_width(
         let mut cur: String = start_struct.clone();
         for (idx, member) in idents[1..].iter().enumerate() {
             let last = idx + 2 == idents.len();
-            match struct_fields.get(cur.as_str()).and_then(|f| f.get(*member)) {
+            match struct_field_raw_type(struct_fields, &cur, member) {
                 Some(raw) => {
                     if last {
                         // Field dims decide the indexed width: an array
@@ -10040,7 +10174,7 @@ fn member_target_width(
                         let w = width_after_indices(raw, nest, final_indices);
                         return (w > 0).then_some(w);
                     }
-                    cur = raw.clone();
+                    cur = raw.to_string();
                 }
                 None => {
                     if last && idx > 0 && is_swizzle_ident(member) {
@@ -10100,7 +10234,7 @@ fn member_target_raw_type(
     let mut cur: String = var_structs.get(base)?.clone();
     for (idx, member) in idents[1..].iter().enumerate() {
         let last = idx + 2 == idents.len();
-        let Some(raw) = struct_fields.get(cur.as_str()).and_then(|f| f.get(*member)) else {
+        let Some(raw) = struct_field_raw_type(struct_fields, &cur, member) else {
             // A swizzle on a builtin-typed field (`s.pos.x`, `s.flags.xy`):
             // resolve to the component type instead of giving up.
             if last && is_swizzle_ident(member) {
@@ -10109,9 +10243,9 @@ fn member_target_raw_type(
             return None;
         };
         if last {
-            return Some(raw.clone());
+            return Some(raw.to_string());
         }
-        cur = raw.clone();
+        cur = raw.to_string();
     }
     None
 }
@@ -11115,7 +11249,18 @@ fn truncate_operands_typed_full(
                 if digits.is_empty() {
                     return Some(1);
                 }
-                return digits.parse::<usize>().ok().filter(|w| (1..=4).contains(w));
+                // Exact-width ctor spellings only (`vec4`, `float2`):
+                // a digit suffix in range decides here. A non-digit
+                // suffix (`floatWide`, `intense`) or an out-of-range
+                // digit suffix is NOT a constructor spelling — fall
+                // through to the recorded-width lookup below instead
+                // of returning None and skipping it.
+                if digits.chars().all(|c| c.is_ascii_digit()) {
+                    if let Some(w) = digits.parse::<usize>().ok().filter(|w| (1..=4).contains(w)) {
+                        return Some(w);
+                    }
+                }
+                break;
             }
         }
         // User functions declared returning a vector/scalar record their
@@ -11336,7 +11481,7 @@ fn truncate_operands_typed_full(
                                 }
                                 (St::Struct(sname), SegKind::Member) => {
                                     let m = &expr[seg.name_start..seg.name_end];
-                                    match struct_fields.get(sname).and_then(|f| f.get(m)) {
+                                    match struct_field_raw_type(struct_fields, sname, m) {
                                         Some(raw)
                                             if type_width(raw) > 0
                                                 || struct_field_conv(raw).is_some()
@@ -11344,10 +11489,10 @@ fn truncate_operands_typed_full(
                                         {
                                             builtin_field = Some((sname.clone(), m.to_string()));
                                             builtin_indices = 0;
-                                            st = St::Builtin(raw.clone());
+                                            st = St::Builtin(raw.to_string());
                                         }
                                         Some(raw) => {
-                                            st = St::Struct(raw.clone());
+                                            st = St::Struct(raw.to_string());
                                         }
                                         None => {
                                             st = St::Unknown;
@@ -11597,7 +11742,16 @@ pub fn localize_fragment_varyings(vert: &str, frag: &str) -> String {
         let bytes = text.as_bytes();
         let mut out = String::with_capacity(text.len());
         let mut pos = 0usize;
-        for m in start_pat.find_iter(text) {
+        // Masked twin for starter detection (byte-preserving): a
+        // comment between the boundary and the storage keyword (or
+        // between qualifiers/type) is a separator on the mask, so
+        // comment-led wrapped declarations join like bare ones.
+        // Match offsets index the raw text directly.
+        let masked_text = {
+            let mut in_block = false;
+            mask_comments_line_stateful(text, &mut in_block)
+        };
+        for m in start_pat.find_iter(&masked_text) {
             if m.start() < pos {
                 continue;
             }
@@ -11648,6 +11802,19 @@ pub fn localize_fragment_varyings(vert: &str, frag: &str) -> String {
     };
     let frag_joined = join_wrapped(frag, "varying|in");
     let vert_joined = join_wrapped(vert, "varying|out");
+    // Masked twins (byte-preserving) for every declaration-regex
+    // scan below: comments become spaces, so a comment in any token
+    // gap of the declaration (`varying /*c*/ vec2 /*c*/ v_X /*c*/;`,
+    // a comment-led declaration) cannot break the patterns, and
+    // capture offsets still index the raw joined text.
+    let frag_masked = {
+        let mut in_block = false;
+        mask_comments_line_stateful(&frag_joined, &mut in_block)
+    };
+    let vert_masked = {
+        let mut in_block = false;
+        mask_comments_line_stateful(&vert_joined, &mut in_block)
+    };
     let declarator_names = |list: &str| -> Vec<String> {
         split_top_level(list)
             .iter()
@@ -11667,7 +11834,7 @@ pub fn localize_fragment_varyings(vert: &str, frag: &str) -> String {
             .collect()
     };
     let vert_types: HashMap<String, &str> = vert_decl
-        .captures_iter(&vert_joined)
+        .captures_iter(&vert_masked)
         .flat_map(|c| {
             let ty = c.get(1).expect("type").as_str();
             declarator_names(c.get(2).expect("names").as_str())
@@ -11712,7 +11879,7 @@ pub fn localize_fragment_varyings(vert: &str, frag: &str) -> String {
             r"(?m)(?:^|[;{}])\s*(?:(?:static|const|highp|mediump|lowp|inline|extern)\s+)*\w+\s+(\w+)\s*\(([^)]*)\)\s*(?:\{|;)",
         )
         .expect("valid regex");
-        for c in header_re.captures_iter(&frag_joined) {
+        for c in header_re.captures_iter(&frag_masked) {
             let fname = c[1].to_string();
             let params = &c[2];
             let flags: Vec<bool> = if params.trim().is_empty() {
@@ -11845,7 +12012,7 @@ pub fn localize_fragment_varyings(vert: &str, frag: &str) -> String {
         }
         false
     };
-    for c in decl.captures_iter(&frag_joined) {
+    for c in decl.captures_iter(&frag_masked) {
         let ty = &c[2];
         for name_owned in declarator_names(&c[3]) {
             let name = name_owned.as_str();
@@ -12103,7 +12270,14 @@ pub fn localize_fragment_varyings(vert: &str, frag: &str) -> String {
         // (for struct-range positions in `rename_uses`).
         let mut chunk_offset = 0usize;
         loop {
-            let Some(caps) = decl.captures(&remaining) else {
+            // Masked twin of the remaining chunk (byte-preserving):
+            // comment-tolerant declaration detection, with capture
+            // offsets indexing the raw chunk for verbatim emission.
+            let masked_remaining = {
+                let mut in_block = false;
+                mask_comments_line_stateful(&remaining, &mut in_block)
+            };
+            let Some(caps) = decl.captures(&masked_remaining) else {
                 out_line.push_str(&rename_uses(&remaining, chunk_offset, &struct_ranges_line));
                 break;
             };
@@ -15485,8 +15659,8 @@ mod tests {
         // truncate_operands_typed direct
         let mut widths: HashMap<String, usize> = HashMap::new();
         widths.insert("palette".to_string(), 4);
-        let mut fields: HashMap<String, String> = HashMap::new();
-        fields.insert("color".to_string(), "vec4".to_string());
+        let mut fields: Vec<(String, String)> = Vec::new();
+        fields.push(("color".to_string(), "vec4".to_string()));
         let mut sf: StructFieldTypes = HashMap::new();
         sf.insert("S".to_string(), fields);
         let mut vs: StructVarTypes = HashMap::new();
@@ -15721,5 +15895,114 @@ mod tests {
         let out = for_loop_int_bounds("for (int i = lo, j; i <= hi && j <= hj; i++) {}");
         assert!(out.contains("j <= int(hj)"), "{out}");
         assert!(out.contains("int i = int(lo), j;"), "{out}");
+    }
+
+    #[test]
+    fn round48_compat_shadow_restore_known_width_localize_and_struct_ctor() {
+        // (1) skip_shadow_quals: varying/attribute are storage quals.
+        assert_eq!(skip_shadow_quals("varying vec2 v"), "vec2 v");
+        assert_eq!(skip_shadow_quals("attribute vec2 v"), "vec2 v");
+        assert_eq!(skip_shadow_quals("flat varying vec2 v"), "vec2 v");
+        let active: HashSet<String> = ["flag".to_string()].into_iter().collect();
+        let known: HashSet<String> = HashSet::new();
+        let mut state = ShadowBraceState::default();
+        let found = shadow_decl_names("varying vec2 flag;", &active, &known, &mut state);
+        assert_eq!(found, vec!["flag".to_string()]);
+        let found = shadow_decl_names("attribute vec2 flag;", &active, &known, &mut state);
+        assert_eq!(found, vec!["flag".to_string()]);
+        // (2) Unterminated tail after a struct close does not consume
+        // the declarator-list flag (declarators on the next line).
+        let active: HashSet<String> = ["k".to_string(), "m".to_string()].into_iter().collect();
+        let known: HashSet<String> = ["S".to_string()].into_iter().collect();
+        let mut state = ShadowBraceState::default();
+        let _ = shadow_decl_names("struct S { float x; }", &active, &known, &mut state);
+        let found = shadow_decl_names("k, m;", &active, &known, &mut state);
+        assert!(found.contains(&"k".to_string()), "{found:?}");
+        assert!(found.contains(&"m".to_string()), "{found:?}");
+        // (3) macro_defined_active conditional snapshots: each branch
+        // (and the code after #endif) sees the pre-#if active set.
+        let mut active: HashSet<String> = HashSet::new();
+        let mut in_block = false;
+        let mut braces = ShadowBraceState::default();
+        let out = undef_shadowed_macros_from(
+            "#define FOO 1\n#if X\nfloat FOO;\n#else\nfloat FOO;\n#endif\nfloat FOO;",
+            &mut active,
+            &HashSet::new(),
+            &mut in_block,
+            &mut braces,
+        );
+        assert_eq!(out.matches("#undef FOO").count(), 3, "{out}");
+        let mut active: HashSet<String> = HashSet::new();
+        let mut in_block = false;
+        let mut braces = ShadowBraceState::default();
+        let out = undef_shadowed_macros_from(
+            "#if X\n#define BAR 1\n#endif\nfloat BAR;",
+            &mut active,
+            &HashSet::new(),
+            &mut in_block,
+            &mut braces,
+        );
+        assert!(!out.contains("#undef BAR"), "branch define leaked: {out}");
+        // (4) known_call_width: a prefix-nondigit callee falls through
+        // to its recorded width (truncate still applies).
+        let widths: HashMap<String, usize> = [
+            ("floatWide".to_string(), 4usize),
+            ("intense".to_string(), 2usize),
+        ]
+        .into_iter()
+        .collect();
+        let t1 = truncate_operands_typed(
+            "floatWide(x)",
+            2,
+            &widths,
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+        );
+        assert_eq!(t1, "floatWide(x).xy", "{t1}");
+        let t2 = truncate_operands_typed(
+            "intense(x)",
+            1,
+            &widths,
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+        );
+        assert_eq!(t2, "intense(x).x", "{t2}");
+        // (5) Localize varyings: comment-tolerant declaration scans
+        // (comment between tokens, comment-led, vertex-side comment).
+        let out = localize_fragment_varyings(
+            "",
+            "varying /*c*/ vec2 v_P;\nvoid main() { v_P = vec2(1.0); }\n",
+        );
+        assert!(out.contains("tp_local_v_P"), "{out}");
+        let out = localize_fragment_varyings(
+            "varying /*c*/ vec4 v_R;\n",
+            "varying vec2 v_R;\nvoid main() {}\n",
+        );
+        assert!(out.contains("tp_local_v_R"), "{out}");
+        let out = localize_fragment_varyings(
+            "",
+            "/*lead*/ varying vec2 v_Q;\nvoid main() { v_Q = vec2(1.0); }\n",
+        );
+        assert!(out.contains("tp_local_v_Q"), "{out}");
+        // (6) Struct-ctor bool args convert by field position.
+        let bools: HashSet<String> = ["flag".to_string()].into_iter().collect();
+        let mut sf: StructFieldTypes = HashMap::new();
+        sf.insert(
+            "S".to_string(),
+            vec![
+                ("ok".to_string(), "bool".to_string()),
+                ("x".to_string(), "float".to_string()),
+            ],
+        );
+        let mut vs: StructVarTypes = HashMap::new();
+        vs.insert("s".to_string(), "S".to_string());
+        let out = wrap_bare_bool_operands_typed("S(flag, flag)", &bools, "float", &sf, &vs);
+        assert_eq!(out, "S(flag, float(flag))", "{out}");
+        let out = fixup_hlsl_source(
+            "bool flag;\nstruct S { float x; bool ok; };\nvoid main() { S s = S(flag, flag); }\n",
+        );
+        assert!(out.contains("S(float(flag), flag)"), "{out}");
     }
 }

@@ -26,6 +26,7 @@ import { useModalFocus } from '../src/lib/useModalFocus';
 import {
   isCancelMessage,
   isCancelledDownload,
+  legacyAlbumsToMigrate,
   pruneDownloads,
   replaceWallpaper,
   useAppStore,
@@ -782,5 +783,124 @@ describe('Escape layering', () => {
     // mutant landing on the dialog/button fails the body pin).
     expect(document.activeElement).toBe(document.body);
     expect(document.activeElement).not.toBe(button);
+  });
+});
+
+describe('round-48 #94 round12 legs (light-load malformed + empty-string id validators)', () => {
+  const photoBase = {
+    filterMode: 'all', featuredOnly: false, unusedQueue: [], favoritePhotos: [],
+    currentPhotoByMonitor: {}, cachedBytes: 1, maxCacheBytes: 10, historyCount: 0,
+    blacklistCount: 0, isRefilling: false, rateLimitRemaining: 1, offline: false, showingCachedOnly: false,
+  };
+
+  it('loadAll LIGHT malformed photo/settings legs: null/array/string slices soft-fail in place (priors kept, other slices land distinct, loaded settles)', async () => {
+    const priorPhoto = { ...photoBase, cachedBytes: 11148 } as never;
+    const priorSettings = { fpsCap: 30, transitionType: 'crossfade' } as never;
+    const landedWallpapers = [{ wallpaperId: 'w-light48', title: 'Light48', userProperties: {}, adjustments: {} }];
+    const landedMonitors = [{ monitorId: 'M-light48', userPaused: false }];
+    for (const garbage of [null, [], 'not-a-status']) {
+      useAppStore.setState({
+        photoStatus: priorPhoto, settings: priorSettings, wallpapers: [], monitors: [], loaded: false, loadFailed: false,
+      });
+      invokeMock.mockImplementation(async (cmd: string) => {
+        if (cmd === 'photo_get_status') return garbage;
+        if (cmd === 'settings_get') return { fpsCap: 61, transitionType: 'blur_dissolve' };
+        if (cmd === 'library_list_wallpapers') return landedWallpapers;
+        if (cmd === 'monitors_list') return landedMonitors;
+        return null;
+      });
+      await expect(useAppStore.getState().refreshAll({ light: true })).resolves.toBeUndefined();
+      const s = useAppStore.getState();
+      expect(s.loaded, JSON.stringify(garbage)).toBe(true);
+      expect(s.photoStatus).toBe(priorPhoto);
+      expect(s.settings).toMatchObject({ fpsCap: 61 });
+      expect(s.wallpapers.map((w) => w.wallpaperId)).toEqual(['w-light48']);
+      expect(s.monitors.map((m) => m.monitorId)).toEqual(['M-light48']);
+    }
+    for (const garbage of [null, 42]) {
+      const landedPhoto = { ...photoBase, cachedBytes: 22248 };
+      useAppStore.setState({
+        photoStatus: null, settings: priorSettings, wallpapers: [], monitors: [], loaded: false, loadFailed: false,
+      });
+      invokeMock.mockImplementation(async (cmd: string) => {
+        if (cmd === 'photo_get_status') return landedPhoto;
+        if (cmd === 'settings_get') return garbage;
+        if (cmd === 'library_list_wallpapers') return landedWallpapers;
+        if (cmd === 'monitors_list') return landedMonitors;
+        return null;
+      });
+      await expect(useAppStore.getState().refreshAll({ light: true })).resolves.toBeUndefined();
+      const s = useAppStore.getState();
+      expect(s.loaded).toBe(true);
+      expect(s.settings).toBe(priorSettings);
+      expect(s.photoStatus).toEqual(landedPhoto);
+    }
+  });
+
+  it('loadAll LIGHT malformed monitors/library legs: malformed entries (null, numeric id, EMPTY-STRING id) soft-fail only their slice — prior monitors/policy/selection and prior wallpapers survive while photo+settings land', async () => {
+    const priorMonitors = [{ monitorId: 'M-prior48', userPaused: false, name: 'Prior48' } as never];
+    const priorPolicy = { 'M-prior48': { paused: true } } as never;
+    const priorWallpapers = [{ wallpaperId: 'w-prior48', title: 'Prior48', userProperties: {}, adjustments: {} } as never];
+    const landedPhoto = { ...photoBase, cachedBytes: 33348 };
+    const landedSettings = { fpsCap: 77, transitionType: 'liquid_glass' };
+    const runLeg = async (label: string, monitors: unknown, wallpapers: unknown, expectMonitorsKept: boolean, expectWallpapersKept: boolean) => {
+      useAppStore.setState({
+        monitors: priorMonitors, policyStateByMonitor: priorPolicy, selectedMonitorId: 'M-prior48',
+        wallpapers: priorWallpapers, photoStatus: null, settings: null, loaded: false, loadFailed: false,
+      });
+      invokeMock.mockImplementation(async (cmd: string) => {
+        if (cmd === 'photo_get_status') return landedPhoto;
+        if (cmd === 'settings_get') return landedSettings;
+        if (cmd === 'library_list_wallpapers') return wallpapers;
+        if (cmd === 'monitors_list') return monitors;
+        return null;
+      });
+      await expect(useAppStore.getState().refreshAll({ light: true }), label).resolves.toBeUndefined();
+      const s = useAppStore.getState();
+      expect(s.loaded, label).toBe(true);
+      expect(s.photoStatus, label).toEqual(landedPhoto);
+      expect(s.settings, label).toMatchObject({ fpsCap: 77 });
+      if (expectMonitorsKept) {
+        expect(s.monitors, label).toEqual(priorMonitors);
+        expect(s.policyStateByMonitor, label).toEqual(priorPolicy);
+        expect(s.selectedMonitorId, label).toBe('M-prior48');
+      }
+      if (expectWallpapersKept) {
+        expect(s.wallpapers, label).toEqual(priorWallpapers);
+      }
+    };
+    const goodMonitors = [{ monitorId: 'M-new48', userPaused: false }];
+    const goodWallpapers = [{ wallpaperId: 'w-new48', title: 'New48', userProperties: {}, adjustments: {} }];
+    // Malformed monitors (incl. empty-string id), good wallpapers land.
+    await runLeg('monitors [good,null]', [{ monitorId: 'M-new48', userPaused: false }, null], goodWallpapers, true, false);
+    await runLeg('monitors numeric id', [{ monitorId: 42, userPaused: false }], goodWallpapers, true, false);
+    await runLeg('monitors EMPTY-STRING id', [{ monitorId: '', userPaused: false }], goodWallpapers, true, false);
+    // Malformed wallpapers (incl. empty-string id), good monitors land.
+    await runLeg('wallpapers numeric title', goodMonitors, [{ wallpaperId: 'w-new48', title: 42 }], false, true);
+    await runLeg('wallpapers EMPTY-STRING id', goodMonitors, [{ wallpaperId: '', title: 'Empty48' }], false, true);
+    await runLeg('wallpapers [good,null]', goodMonitors, [{ wallpaperId: 'w-new48', title: 'New48' }, null], false, true);
+  });
+
+  it('empty-string id validator legs: legacyAlbumsToMigrate drops empty/blank slugs; isCancelledDownload/pruneDownloads/replaceWallpaper empty-string cells', () => {
+    const album = (albumSlug: string, displayName = 'A48') => ({ albumSlug, displayName, albumUrl: '', isEnabled: true, addedAt: 0 } as never);
+    // Empty and whitespace-only slugs can never migrate (the backend
+    // rejects them on every launch — including them would wedge the
+    // migrated flag forever, like the non-string displayName guard).
+    expect(legacyAlbumsToMigrate([album(''), album('   '), album('good-48')] as never, [])).toEqual([album('good-48')]);
+    expect(legacyAlbumsToMigrate([album('')] as never, [album('')])).toEqual([]);
+    // Cancel classification: an empty error string is NOT a cancel
+    // message (state arm still classifies cancelled state).
+    expect(isCancelledDownload({ state: 'error', error: '' })).toBe(false);
+    expect(isCancelledDownload({ state: 'error', error: null })).toBe(false);
+    expect(isCancelledDownload({ state: 'cancelled', error: '' })).toBe(true);
+    // Prune keys purely by state: an empty-string workshop id key is
+    // kept while downloading, dropped when completed.
+    expect(Object.keys(pruneDownloads({ '': { state: 'downloading' }, done48: { state: 'completed' } }))).toEqual(['']);
+    // replaceWallpaper is a strict-equality replacer with no length
+    // validation at this layer (upstream list guards reject '' ids):
+    // an absent '' id is an identity no-op; a present '' row swaps.
+    const current = [item('a', 'Alpha')];
+    expect(replaceWallpaper(current, [], '')).toBe(current);
+    expect(replaceWallpaper(current, [item('', 'Empty48')], '').map((w) => w.wallpaperId)).toEqual(['a', '']);
   });
 });

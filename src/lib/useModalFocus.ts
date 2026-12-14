@@ -448,7 +448,38 @@ function hasAuthorRuleForPropertyUncached(el: Element, property: string): boolea
           for (const m of t.matchAll(/\(([^)]*)\)/g)) {
             const inner = (m[1] ?? '').trim();
             const colon = inner.indexOf(':');
-            if (colon < 0) continue;
+            if (colon < 0) {
+              // Media range features (round-48): `(width > 400px)`,
+              // `(400px <= width <= 800px)`, `(400px < height)` — a
+              // colon-less numeric comparison of width/height against
+              // a px/em/rem value (either or both sides).
+              const rangeText = inner.toLowerCase();
+              const rangeFeatureValue = (feature: string): number | null =>
+                feature === 'width' ? (typeof window !== 'undefined' ? window.innerWidth : 0)
+                : feature === 'height' ? (typeof window !== 'undefined' ? window.innerHeight : 0) : null;
+              const compareRange = (lhs: number, op: string, rhs: number): boolean =>
+                op === '<' ? lhs < rhs : op === '<=' ? lhs <= rhs : op === '>' ? lhs > rhs : op === '>=' ? lhs >= rhs : op === '=' ? lhs === rhs : false;
+              let rangeMatched: boolean | null = null;
+              const tripleRange = rangeText.match(/^([+-]?[\d.]+(?:px|em|rem)?)\s*(<=|>=|<|>|=)\s*(width|height)\s*(<=|>=|<|>|=)\s*([+-]?[\d.]+(?:px|em|rem)?)$/);
+              if (tripleRange) {
+                const v1 = px(tripleRange[1] ?? ''); const fv = rangeFeatureValue(tripleRange[3] ?? ''); const v2 = px(tripleRange[5] ?? '');
+                if (v1 !== null && fv !== null && v2 !== null) rangeMatched = compareRange(v1, tripleRange[2] ?? '', fv) && compareRange(fv, tripleRange[4] ?? '', v2);
+              } else {
+                const featFirst = rangeText.match(/^(width|height)\s*(<=|>=|<|>|=)\s*([+-]?[\d.]+(?:px|em|rem)?)$/);
+                if (featFirst) {
+                  const fv = rangeFeatureValue(featFirst[1] ?? ''); const v = px(featFirst[3] ?? '');
+                  if (fv !== null && v !== null) rangeMatched = compareRange(fv, featFirst[2] ?? '', v);
+                } else {
+                  const valFirst = rangeText.match(/^([+-]?[\d.]+(?:px|em|rem)?)\s*(<=|>=|<|>|=)\s*(width|height)$/);
+                  if (valFirst) {
+                    const v = px(valFirst[1] ?? ''); const fv = rangeFeatureValue(valFirst[3] ?? '');
+                    if (v !== null && fv !== null) rangeMatched = compareRange(v, valFirst[2] ?? '', fv);
+                  }
+                }
+              }
+              if (rangeMatched !== null && !rangeMatched) result = false;
+              continue;
+            }
             const feature = inner.slice(0, colon).trim();
             const val = inner.slice(colon + 1).trim();
             const w = typeof window !== 'undefined' ? window.innerWidth : 0;
@@ -878,7 +909,36 @@ const authorRuleSimpleMediaMatches = (text: string): boolean => {
       for (const m of t.matchAll(/\(([^)]*)\)/g)) {
         const inner = (m[1] ?? '').trim();
         const colon = inner.indexOf(':');
-        if (colon < 0) continue;
+        if (colon < 0) {
+          // Media range features (round-48, signature-copy twin):
+          // `(width > 400px)`, `(400px <= width <= 800px)`, etc.
+          const rangeText = inner.toLowerCase();
+          const rangeFeatureValue = (feature: string): number | null =>
+            feature === 'width' ? (typeof window !== 'undefined' ? window.innerWidth : 0)
+            : feature === 'height' ? (typeof window !== 'undefined' ? window.innerHeight : 0) : null;
+          const compareRange = (lhs: number, op: string, rhs: number): boolean =>
+            op === '<' ? lhs < rhs : op === '<=' ? lhs <= rhs : op === '>' ? lhs > rhs : op === '>=' ? lhs >= rhs : op === '=' ? lhs === rhs : false;
+          let rangeMatched: boolean | null = null;
+          const tripleRange = rangeText.match(/^([+-]?[\d.]+(?:px|em|rem)?)\s*(<=|>=|<|>|=)\s*(width|height)\s*(<=|>=|<|>|=)\s*([+-]?[\d.]+(?:px|em|rem)?)$/);
+          if (tripleRange) {
+            const v1 = px(tripleRange[1] ?? ''); const fv = rangeFeatureValue(tripleRange[3] ?? ''); const v2 = px(tripleRange[5] ?? '');
+            if (v1 !== null && fv !== null && v2 !== null) rangeMatched = compareRange(v1, tripleRange[2] ?? '', fv) && compareRange(fv, tripleRange[4] ?? '', v2);
+          } else {
+            const featFirst = rangeText.match(/^(width|height)\s*(<=|>=|<|>|=)\s*([+-]?[\d.]+(?:px|em|rem)?)$/);
+            if (featFirst) {
+              const fv = rangeFeatureValue(featFirst[1] ?? ''); const v = px(featFirst[3] ?? '');
+              if (fv !== null && v !== null) rangeMatched = compareRange(fv, featFirst[2] ?? '', v);
+            } else {
+              const valFirst = rangeText.match(/^([+-]?[\d.]+(?:px|em|rem)?)\s*(<=|>=|<|>|=)\s*(width|height)$/);
+              if (valFirst) {
+                const v = px(valFirst[1] ?? ''); const fv = rangeFeatureValue(valFirst[3] ?? '');
+                if (v !== null && fv !== null) rangeMatched = compareRange(v, valFirst[2] ?? '', fv);
+              }
+            }
+          }
+          if (rangeMatched !== null && !rangeMatched) result = false;
+          continue;
+        }
         const feature = inner.slice(0, colon).trim();
         const val = inner.slice(colon + 1).trim();
         const w = typeof window !== 'undefined' ? window.innerWidth : 0;
@@ -1127,9 +1187,11 @@ function hasAuthorRuleForProperty(el: Element, property: string): boolean {
   // position/count and child count) — all of which can flip the
   // verdict for the SAME element object with sheets unchanged. The
   // fingerprint therefore also samples attribute names+values
-  // (bounded count/length), the composed parent's fingerprint, the
-  // previous/next sibling fingerprints, the sibling index (capped),
-  // and the child count — every read independently guarded.
+  // (bounded count/length), the composed ancestor chain to depth 4,
+  // the whole sibling list (identity hash + first/last/prev/next and
+  // uncapped index/total), and a child identity sample beyond the
+  // child count — every read independently guarded (round-48 bounds
+  // widening replaces the round-47 parent-only/capped-index samples).
   const attrSampleOf = (node: unknown, limit: number): string => {
     try {
       const attrs = (node as Element).attributes;
@@ -1150,7 +1212,7 @@ function hasAuthorRuleForProperty(el: Element, property: string): boolean {
       return `${count}[${parts.join(',')}]`;
     } catch { return '?'; }
   };
-  const nodeFingerprint = (node: unknown, attrLimit: number): string => {
+  const nodeFingerprint = (node: unknown, attrLimit: number, includeChildren = true): string => {
     try {
       if (!node || typeof node !== 'object') return '-';
       const n = node as Element;
@@ -1158,29 +1220,116 @@ function hasAuthorRuleForProperty(el: Element, property: string): boolean {
       const id = partOf(() => (typeof n.getAttribute === 'function' ? n.getAttribute('id') : null) ?? (n as HTMLElement).id);
       const cls = partOf(() => (typeof n.getAttribute === 'function' ? n.getAttribute('class') : null) ?? (n as HTMLElement).className);
       const kids = partOf(() => String(n.childElementCount));
-      return `${tag}#${id}.${cls}(${attrSampleOf(n, attrLimit)})kids:${kids}`;
+      // Child identity hash sample (round-48): the count alone missed a
+      // same-count child swap (:empty flips, :has(> .x) first/last child
+      // identity) — sample the first few children's shallow fingerprints
+      // plus the last child's, each read independently guarded.
+      let childSample = '';
+      if (includeChildren) {
+        try {
+          const parts: string[] = [];
+          let child: Element | null = null;
+          try { child = n.firstElementChild; } catch { child = null; }
+          let sampled = 0;
+          while (child && sampled < 8) {
+            parts.push(nodeFingerprint(child, 4, false));
+            sampled += 1;
+            let nextChild: Element | null = null;
+            try { nextChild = child.nextElementSibling; } catch { nextChild = null; }
+            child = nextChild;
+          }
+          try {
+            const lastChild = n.lastElementChild;
+            if (lastChild) parts.push(`last:${nodeFingerprint(lastChild, 4, false)}`);
+          } catch { parts.push('last:?'); }
+          childSample = `|c:[${parts.join(',')}]`;
+        } catch { childSample = '|c:?'; }
+      }
+      return `${tag}#${id}.${cls}(${attrSampleOf(n, attrLimit)})kids:${kids}${childSample}`;
     } catch { return '?'; }
   };
-  const elFp = nodeFingerprint(el, 12);
-  let parentFp = '-';
-  try { parentFp = nodeFingerprint(composedParent(el), 6); } catch { parentFp = '?'; }
+  // Bounds widened (round-48): the element's own attributes sample to
+  // 32 (a matching attribute past the old 12-cap flipped the verdict
+  // invisibly); ancestors walk a bounded chain (below); siblings are
+  // sampled whole (below) instead of the capped index walk.
+  const elFp = nodeFingerprint(el, 32);
+  // Ancestor chain sample (round-48): descendant combinators match on
+  // grandparents and up, so walk composed ancestors to depth 4
+  // (parent/grandparent/great-grandparent/great-great-grandparent)
+  // sampling attrs/classes at each level — the parent-only sample
+  // missed a grandparent attribute flip.
+  let ancestorFp = '-';
+  try {
+    const parts: string[] = [];
+    let ancestor: Element | null = null;
+    try { ancestor = composedParent(el); } catch { ancestor = null; }
+    let depth = 0;
+    const seenAncestors = new Set<Element>();
+    while (ancestor && depth < 4 && !seenAncestors.has(ancestor)) {
+      seenAncestors.add(ancestor);
+      depth += 1;
+      parts.push(nodeFingerprint(ancestor, 6, depth === 1));
+      let nextAncestor: Element | null = null;
+      try { nextAncestor = composedParent(ancestor); } catch { nextAncestor = null; }
+      ancestor = nextAncestor;
+    }
+    ancestorFp = parts.length > 0 ? parts.join('>') : '-';
+  } catch { ancestorFp = '?'; }
   let siblingFp = '?';
   try {
     const prevSib = (el as Element).previousElementSibling;
     const nextSib = (el as Element).nextElementSibling;
+    // All-siblings sample (round-48): walk EVERY previous/next sibling
+    // (the old index walk capped at 16, so :nth-child(20) flips at
+    // index 17+ were invisible) building an identity hash over the
+    // whole sibling list, plus the explicit first/last/prev/next
+    // fingerprints and the uncapped index/total counts. The walk is
+    // seen-set + hard-capped only against a hostile fabricating
+    // fixture (mirrors the descent caps), never at test scale.
     let idxPart = '?';
+    let totalPart = '?';
+    let allHashPart = '?';
+    let firstPart = '-';
+    let lastPart = '-';
     try {
+      const prevParts: string[] = [];
       let idx = 0;
-      let capped = false;
-      for (let s = prevSib; s; s = s.previousElementSibling) {
+      const seenPrev = new Set<Element>();
+      for (let s: Element | null = prevSib; s && !seenPrev.has(s) && seenPrev.size < 10000;) {
+        seenPrev.add(s);
         idx += 1;
-        if (idx >= 16) { capped = true; break; }
+        try { prevParts.push(nodeFingerprint(s, 0, false)); } catch { prevParts.push('?'); }
+        let prevNext: Element | null = null;
+        try { prevNext = s.previousElementSibling; } catch { prevNext = null; }
+        s = prevNext;
       }
-      idxPart = `${idx}${capped ? '+' : ''}`;
-    } catch { idxPart = '?'; }
-    siblingFp = `prev:${nodeFingerprint(prevSib, 4)}|next:${nodeFingerprint(nextSib, 4)}|idx:${idxPart}`;
+      idxPart = String(idx);
+      const nextParts: string[] = [];
+      let nextCount = 0;
+      const seenNext = new Set<Element>();
+      for (let s: Element | null = nextSib; s && !seenNext.has(s) && seenNext.size < 10000;) {
+        seenNext.add(s);
+        nextCount += 1;
+        try { nextParts.push(nodeFingerprint(s, 0, false)); } catch { nextParts.push('?'); }
+        let nextNext: Element | null = null;
+        try { nextNext = s.nextElementSibling; } catch { nextNext = null; }
+        s = nextNext;
+      }
+      totalPart = String(idx + 1 + nextCount);
+      const allSiblingsText = [...prevParts.reverse(), nodeFingerprint(el, 0, false), ...nextParts].join('|');
+      let allHash = 5381;
+      const hashProbeLimit = Math.min(allSiblingsText.length, 8192);
+      for (let i = 0; i < hashProbeLimit; i += 1) allHash = ((allHash * 33) ^ allSiblingsText.charCodeAt(i)) >>> 0;
+      allHashPart = `${allSiblingsText.length}:${allHash.toString(36)}`;
+      try {
+        const parentEl = composedParent(el);
+        firstPart = nodeFingerprint(parentEl?.firstElementChild ?? null, 4, false);
+        lastPart = nodeFingerprint(parentEl?.lastElementChild ?? null, 4, false);
+      } catch { firstPart = '?'; lastPart = '?'; }
+    } catch { /* parts above keep their '?' defaults */ }
+    siblingFp = `all:${allHashPart}|idx:${idxPart}|total:${totalPart}|first:${firstPart}|last:${lastPart}|prev:${nodeFingerprint(prevSib, 8)}|next:${nodeFingerprint(nextSib, 8)}`;
   } catch { siblingFp = '?'; }
-  signature += `|el:${elFp}|parent:${parentFp}|sib:${siblingFp}`;
+  signature += `|el:${elFp}|anc:${ancestorFp}|sib:${siblingFp}`;
   try {
     const hit = authorRulePropertyCache.get(el)?.get(property);
     if (hit && hit.signature === signature) return hit.value;
@@ -2283,28 +2432,43 @@ function collectFocusable(root: HTMLElement): HTMLElement[] {
   // Node budget counts POSITIONS visited (seen), not just matches: the
   // descent itself is the unbounded work on a hostile tree.
   const visit = (node: Element, depth: number): void => {
+    // Per-element guarded (round-48): one hostile element (throwing
+    // matches/tagName/children reads) is skipped for THIS position and
+    // traversal continues with its siblings — never aborting the whole
+    // collection. The budget/seen checks stay outside per-node tries.
     if (seen.has(node) || depth > MAX_DESCENT_DEPTH || seen.size >= MAX_DESCENT_NODES) return;
     seen.add(node);
     try {
-      if (node.matches(FOCUSABLE) || isScrollContainerStop(node as HTMLElement)) out.push(node as HTMLElement);
-    } catch { /* selector unsupported on this node: still traverse below */ }
+      let matchesFocusable = false;
+      try { matchesFocusable = typeof node.matches === 'function' && node.matches(FOCUSABLE); } catch { matchesFocusable = false; }
+      let scrollStop = false;
+      try { scrollStop = isScrollContainerStop(node as HTMLElement); } catch { scrollStop = false; }
+      if (matchesFocusable || scrollStop) out.push(node as HTMLElement);
+    } catch { /* per-element guarded: still traverse below when readable */ }
     const el = node as HTMLElement;
+    let tagName = '';
+    try { tagName = el.tagName; } catch { tagName = ''; }
     // A negative-tabindex scope owner (shadow host / slot) IS entered: its
     // own tabindex only removes ITSELF as a sequential stop — the scope's
     // contents remain sequential stops (at the owner's position), whether
     // the owner is the query root (a tabindex=-1 dialog root) or focus is
     // currently inside the scope. (`isTabbable` still excludes the owner
     // itself via its negative tabindex; only traversal was gated here.)
-    if (el.tagName === 'SLOT') {
+    if (tagName === 'SLOT') {
       let assigned: Node[] = [];
       try {
         const slot = el as unknown as HTMLSlotElement;
         if (typeof slot.assignedNodes === 'function') assigned = slot.assignedNodes({ flatten: true });
       } catch { assigned = []; }
+      if (!Array.isArray(assigned)) assigned = [];
       if (assigned.length > 0) {
         for (const child of assigned) {
           if (seen.size >= MAX_DESCENT_NODES) return;
-          if (child.nodeType === 1) visit(child as Element, depth + 1);
+          let isElementChild = false;
+          try { isElementChild = child.nodeType === 1; } catch { isElementChild = false; }
+          if (isElementChild) {
+            try { visit(child as Element, depth + 1); } catch { /* skip the unreadable assigned node */ }
+          }
         }
         return;
       }
@@ -2317,18 +2481,19 @@ function collectFocusable(root: HTMLElement): HTMLElement[] {
       try { shadowKids = [...shadow.children]; } catch { shadowKids = []; }
       for (const child of shadowKids) {
         if (seen.size >= MAX_DESCENT_NODES) return;
-        visit(child, depth + 1);
+        try { visit(child, depth + 1); } catch { /* skip the unreadable shadow child */ }
       }
       return;
     }
     let kids: Element[] = [];
     try { kids = [...el.children]; } catch { kids = []; }
+    if (!Array.isArray(kids)) kids = [];
     for (const child of kids) {
       if (seen.size >= MAX_DESCENT_NODES) return;
-      visit(child, depth + 1);
+      try { visit(child, depth + 1); } catch { /* skip the unreadable child */ }
     }
   };
-  visit(root, 0);
+  try { visit(root, 0); } catch { /* unreadable root: collected prefix stands */ }
   return out;
 }
 

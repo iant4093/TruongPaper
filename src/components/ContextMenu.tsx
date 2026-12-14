@@ -397,11 +397,21 @@ export function contextMenuItems(
       // snapshot reads above are synchronous, but a focus-event handler
       // fired by focus() may have moved focus again).
       if (!focusLanded(field)) return;
+      // Intent recheck after focusField/focusLanded (round-48): a
+      // focus-event handler may have changed the value/selection or
+      // made the field non-editable after the snapshot above while
+      // focus still lands back on the field — execCommand must not
+      // act on that drifted intent.
+      if (intentLost()) return;
       try { ok = typeof document.execCommand === 'function' && document.execCommand(command); }
       catch { ok = false; }
       if (ok) return;
       try {
         if (typeof navigator.clipboard?.writeText !== 'function') throw new Error('Clipboard is unavailable');
+        // Intent recheck before the fallback selection read (round-48):
+        // execCommand failing synchronously must not mask a drifted
+        // selection/value the read below would then copy.
+        if (intentLost()) return;
         const start = field.selectionStart;
         const end = field.selectionEnd;
         if (start === null || end === null) throw new Error('Could not read the selection');

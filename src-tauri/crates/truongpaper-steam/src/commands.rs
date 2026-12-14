@@ -211,7 +211,7 @@ pub fn write_core_assets_filelist(dir: &Path) -> std::io::Result<std::path::Path
 
 /// Subdirectories of `<dir>/assets` the bootstrap filelist downloads
 /// ([`CORE_ASSETS_FILELIST_CONTENT`]).
-const CORE_ASSETS_SUBDIRS: [&str; 4] = ["shaders", "materials", "effects", "models"];
+pub(crate) const CORE_ASSETS_SUBDIRS: [&str; 4] = ["shaders", "materials", "effects", "models"];
 
 /// Completion marker for the core-assets bootstrap. A caller that runs the
 /// bootstrap sidecar to a successful finish may write it via

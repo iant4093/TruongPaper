@@ -281,7 +281,13 @@ pub fn collect_camera_objects(raw_scene: &Value) -> Vec<CameraObjectRef> {
             match v {
                 Value::Array(a) => {
                     if a.len() == 1 {
-                        let inner = unwrap_camera_value(&a[0]);
+                        // Sole-element failure-unwrap too: a sole
+                        // multi-key wrapper holding the array
+                        // (`[{"value":[…],"extra":…}]`) unwraps when
+                        // the candidate actually is an array.
+                        let inner = crate::scene_assets::failure_value_member_unwrap(
+                            unwrap_camera_value(&a[0]),
+                        );
                         if inner.as_array().is_some() {
                             v = inner;
                             continue;
@@ -289,7 +295,18 @@ pub fn collect_camera_objects(raw_scene: &Value) -> Vec<CameraObjectRef> {
                     }
                     return Some(a);
                 }
-                _ => return None,
+                // Multi-key whole-field unwrap: `objects` held as
+                // `{"value":[…objects…],"extra":…}` failure-unwraps
+                // to its authored list (the raw object cannot be the
+                // objects array, so its `value` member is).
+                _ => {
+                    let failed = crate::scene_assets::failure_value_member_unwrap(v);
+                    if failed.as_array().is_some() {
+                        v = failed;
+                        continue;
+                    }
+                    return None;
+                }
             }
         }
     }
@@ -1193,6 +1210,17 @@ mod tests {
         assert_eq!(refs[0].object_index, 0);
         // Binding-shaped objects array (`{"user": …, "value": […]}`).
         let raw = Value::parse(r#"{"objects": {"user": "u", "value": [{"camera": {}}]}}"#).unwrap();
+        let refs = collect_camera_objects(&raw);
+        assert_eq!(refs.len(), 1, "{refs:?}");
+        assert_eq!(refs[0].object_index, 0);
+        // Multi-key whole-field wrapper failure-unwraps to its list,
+        // both bare and behind a sole-element array.
+        let raw = Value::parse(r#"{"objects": {"value": [{"camera": {}}], "extra": 1}}"#).unwrap();
+        let refs = collect_camera_objects(&raw);
+        assert_eq!(refs.len(), 1, "{refs:?}");
+        assert_eq!(refs[0].object_index, 0);
+        let raw =
+            Value::parse(r#"{"objects": [{"value": [{"camera": {}}], "extra": 1}]}"#).unwrap();
         let refs = collect_camera_objects(&raw);
         assert_eq!(refs.len(), 1, "{refs:?}");
         assert_eq!(refs[0].object_index, 0);

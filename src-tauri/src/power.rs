@@ -582,23 +582,38 @@ mod platform {
     /// retry seeds keep using the silent [`seed_all_states`].
     fn seed_all_states_announced() {
         let remote = seed_all_states();
-        emit(if remote { "pause" } else { "resume" }, "remote_disconnect");
-        emit(
-            if CONSOLE_DISCONNECTED.load(std::sync::atomic::Ordering::Relaxed) {
-                "pause"
-            } else {
-                "resume"
-            },
-            "console_disconnect",
-        );
-        emit(
-            if SESSION_LOCKED.load(std::sync::atomic::Ordering::Relaxed) {
-                "pause"
-            } else {
-                "resume"
-            },
-            "lock",
-        );
+        // Emit pauses before resumes, mirroring `seed_all_states`' own
+        // pause-first application: a resume emitted ahead of a pause for
+        // another reason would transiently empty the frontend's reason
+        // set (briefly unsuspending a hidden desktop) before the pause
+        // landed. Relative order within each kind stays
+        // remote/console/lock.
+        let snapshot: [(&'static str, &'static str); 3] = [
+            (if remote { "pause" } else { "resume" }, "remote_disconnect"),
+            (
+                if CONSOLE_DISCONNECTED.load(std::sync::atomic::Ordering::Relaxed) {
+                    "pause"
+                } else {
+                    "resume"
+                },
+                "console_disconnect",
+            ),
+            (
+                if SESSION_LOCKED.load(std::sync::atomic::Ordering::Relaxed) {
+                    "pause"
+                } else {
+                    "resume"
+                },
+                "lock",
+            ),
+        ];
+        for wanted in ["pause", "resume"] {
+            for (kind, reason) in snapshot {
+                if kind == wanted {
+                    emit(kind, reason);
+                }
+            }
+        }
     }
 
     /// Queries the console-disconnect flag from this session's WTS connect

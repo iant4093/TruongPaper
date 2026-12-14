@@ -74,8 +74,13 @@ export const persistedAlbumsFeaturedOnly = (status: unknown): boolean | null => 
   } catch { return null; }
 };
 export const storedAlbumsFeaturedOnly = (): boolean | null => {
-  const persisted = persistedAlbumsFeaturedOnly(useAppStore.getState().photoStatus);
-  if (persisted !== null) return persisted;
+  // Guarded photo-status read (round-48): a throwing getState/photoStatus
+  // getter must degrade to the remembered mirror, not escape the
+  // selector/effect that consulted it.
+  try {
+    const persisted = persistedAlbumsFeaturedOnly(useAppStore.getState().photoStatus);
+    if (persisted !== null) return persisted;
+  } catch { /* fall through to the remembered mirror */ }
   return rememberedAlbumsFeaturedOnly;
 };
 
@@ -327,6 +332,18 @@ const safeTrimmedPlaylistId = (entry: unknown): string | null => {
     const id = (entry as { playlistId?: unknown }).playlistId;
     return typeof id === 'string' ? rustTrim(id) : null;
   } catch { return null; }
+};
+
+/** Trim-key playlist-id equality (round-48): exact equality, else
+ *  Rust-trimmed equality for non-blank string ids — captured/start/live
+ *  ids may carry different padding for the same playlist. A blank
+ *  trimmed id never matches by trim (exact '' === '' still does). */
+const trimmedPlaylistIdsEqual = (a: unknown, b: unknown): boolean => {
+  try {
+    if (a === b) return true;
+    return typeof a === 'string' && typeof b === 'string'
+      && rustTrim(a) !== '' && rustTrim(a) === rustTrim(b);
+  } catch { return a === b; }
 };
 
 /** Fail-CLOSED playlist existence (PlaylistsView parity): an unreadable
@@ -644,8 +661,10 @@ export const PhotoSourceSettings: React.FC<{ onMore: () => void }> = ({ onMore }
   // "Photos from" write is gated like every other write in this panel
   // instead of landing ungated mid-restore / mid-refill.
   const settingsBusy = useSettingsBusy();
-  const backupImporting = settingsBusy.backupAction === 'import';
-  const settingsSavePending = settingsBusy.savingCount > 0;
+  // Guarded busy reads (round-48): an unreadable snapshot field
+  // degrades to the not-busy fallback instead of throwing the render.
+  const backupImporting = ((): boolean => { try { return settingsBusy?.backupAction === 'import'; } catch { return false; } })();
+  const settingsSavePending = ((): boolean => { try { return typeof settingsBusy?.savingCount === 'number' && settingsBusy.savingCount > 0; } catch { return false; } })();
   const mode = useAppStore((s) => { try { return s.photoStatus?.filterMode ?? 'all'; } catch { return 'all' as FilterMode; } });
   const featuredOnly = useAppStore((s) => { try { return !!s.photoStatus?.featuredOnly; } catch { return false; } });
   const persistedFeaturedOnly = useAppStore((s) => { try { return persistedAlbumsFeaturedOnly(s.photoStatus); } catch { return null; } });
@@ -706,7 +725,9 @@ export const PhotoSourceSettings: React.FC<{ onMore: () => void }> = ({ onMore }
     if (isBackupImporting()) {
       throw new Error('A backup is being restored — wait for it to finish before changing photos');
     }
-    if (useAppStore.getState().photoStatus?.isRefilling) {
+    let isRefillingNow = false;
+    try { isRefillingNow = !!useAppStore.getState().photoStatus?.isRefilling; } catch { isRefillingNow = false; }
+    if (isRefillingNow) {
       throw new Error('Photos are still downloading — wait for it to finish before changing photos');
     }
     bumpSavingCount(1);
@@ -892,6 +913,45 @@ interface ParkedPlaylistDraft {
   incarnationSeq?: number;
 }
 const parkedPlaylistDrafts = new Map<string, ParkedPlaylistDraft>();
+/** Trim-keyed park lookup (round-48): parks are keyed by the RAW draft
+ *  id of the writing instance (possibly padded) while a later instance
+ *  may look up the trimmed store id (or vice versa) — an exact-key get
+ *  missed the park and discarded its edits. Exact key wins, then the
+ *  trimmed key, then any key trimming equal. */
+const parkedDraftFor = (playlistId: unknown): ParkedPlaylistDraft | null => {
+  try {
+    if (typeof playlistId !== 'string') return null;
+    const exact = parkedPlaylistDrafts.get(playlistId);
+    if (exact) return exact;
+    const trimmed = rustTrim(playlistId);
+    if (trimmed === '') return null;
+    if (trimmed !== playlistId) {
+      const trimmedHit = parkedPlaylistDrafts.get(trimmed);
+      if (trimmedHit) return trimmedHit;
+    }
+    for (const [key, park] of parkedPlaylistDrafts) {
+      try { if (typeof key === 'string' && rustTrim(key) === trimmed) return park; } catch { /* skip the unreadable key */ }
+    }
+    return null;
+  } catch { return null; }
+};
+/** Trim-keyed park purge (round-48): deletes the exact key, the trimmed
+ *  key, and every park keyed by a padding variant of the same id — a
+ *  bare delete(rawId) left a trimmed-keyed park to reseed a deleted
+ *  incarnation after a same-id recreate. */
+const deleteParkedPlaylistDraftFor = (playlistId: unknown): void => {
+  try {
+    if (typeof playlistId !== 'string') return;
+    parkedPlaylistDrafts.delete(playlistId);
+    let trimmed = '';
+    try { trimmed = rustTrim(playlistId); } catch { return; }
+    if (trimmed !== '' && trimmed !== playlistId) parkedPlaylistDrafts.delete(trimmed);
+    if (trimmed === '') return;
+    for (const key of [...parkedPlaylistDrafts.keys()]) {
+      try { if (typeof key === 'string' && rustTrim(key) === trimmed) parkedPlaylistDrafts.delete(key); } catch { /* skip the unreadable key */ }
+    }
+  } catch { /* park purge is best-effort */ }
+};
 /** Park invalidation watcher: a playlist deleted from the Playlists tab
  *  while this panel is UNMOUNTED (away) must purge its park — otherwise a
  *  later recreate under the same id reseeds the deleted incarnation's
@@ -995,7 +1055,18 @@ const nextPlaylistParkTick = (): number => ++playlistParkTickSeq;
  *  baseTick still equals this — any later advance to a different base
  *  (including a legitimate elsewhere change) moves it past the park. */
 const playlistLatestBaseTickById = new Map<string, number>();
-const latestPlaylistBaseTick = (playlistId: string): number => playlistLatestBaseTickById.get(playlistId) ?? 0;
+/** Trim-keyed latest-base-tick lookup (round-48, park-watcher parity):
+ *  ticks are recorded under the writing instance's raw id, so a padded
+ *  lookup must still resolve the trimmed entry (raw fallback kept). */
+const latestPlaylistBaseTickIfAny = (playlistId: string): number | undefined => {
+  try {
+    const exact = playlistLatestBaseTickById.get(playlistId);
+    if (exact !== undefined) return exact;
+    const trimmed = typeof playlistId === 'string' ? rustTrim(playlistId) : '';
+    return trimmed !== '' && trimmed !== playlistId ? playlistLatestBaseTickById.get(trimmed) : undefined;
+  } catch { return undefined; }
+};
+const latestPlaylistBaseTick = (playlistId: string): number => latestPlaylistBaseTickIfAny(playlistId) ?? 0;
 /** Guarded playlist-item list: a non-array reads as empty (or the
  *  fallback's list), and only plain valid picks survive (photo draws and
  *  workshop picks with a string id) — a malformed item (null, a throwing
@@ -1104,7 +1175,7 @@ const clonePlaylistStash = (s: PlaylistModeStash | null | undefined): PlaylistMo
 };
 const sanitizeStashForPlaylist = (stash: PlaylistModeStash | null | undefined, playlistId: string): PlaylistModeStash | null => {
   const clean = clonePlaylistStash(stash);
-  try { return clean && clean.playlistId === playlistId ? clean : null; } catch { return null; }
+  try { return clean && trimmedPlaylistIdsEqual(clean.playlistId, playlistId) ? clean : null; } catch { return null; }
 };
 /** String form for base/draft comparisons: safeJsonStringify with an ''
  *  sentinel for unstringifiable values (both sides unstringifiable
@@ -1117,7 +1188,7 @@ const playlistJson = (value: unknown): string => safeJsonStringify(value) ?? '';
  *  A null/stale-playlist stash is exactly that derived seed (clean); a
  *  diverged stash carries other-mode picks the draft alone does not show. */
 const stashDiffersFromDerived = (stash: PlaylistModeStash | null | undefined, base: Playlist): boolean => {
-  if (!stash || stash.playlistId !== base.playlistId) return false;
+  if (!stash || !trimmedPlaylistIdsEqual(stash.playlistId, base.playlistId)) return false;
   // Malformed sides DIFFER, never read clean: a non-object/array-less
   // base (or a stash whose pick lists are not arrays) cannot prove the
   // stash equals the derived seed, so the park must reseed as dirty
@@ -1225,10 +1296,10 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
   // changed-elsewhere save guard still blocks overwriting the new copy.
   // Only a clean park (draft == baseJson AND stash == derived-from-base) is
   // just the old stored copy; either divergence reseeds draft+stash.
-  const parkedAtMount = parkedPlaylistDrafts.get(playlist.playlistId) ?? null;
+  const parkedAtMount = parkedDraftFor(playlist.playlistId);
   const parkSeed: { draft: Playlist; baseJson: string; stash: PlaylistModeStash | null; baseTick?: number; writeTick?: number; isSavePark?: boolean } | null = (() => {
     try {
-    if (!parkedAtMount || parkedAtMount.draft.playlistId !== playlist.playlistId) return null;
+    if (!parkedAtMount || !trimmedPlaylistIdsEqual(parkedAtMount.draft.playlistId, playlist.playlistId)) return null;
     // Incarnation continuity: a park from a deleted incarnation (the
     // playlist was deleted — e.g. from the Playlists tab — and recreated
     // under the same id while this panel was away) must not reseed its
@@ -1243,7 +1314,7 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
   // discarded/StrictMode-doubled render can never eat a seed it did not
   // commit): whatever was seeded above, the park is gone afterwards.
   useEffect(() => {
-    parkedPlaylistDrafts.delete(playlist.playlistId);
+    deleteParkedPlaylistDraftFor(playlist.playlistId);
   }, []);
   const [draft, setDraft] = useState<Playlist>(() => (parkSeed ? clonePlaylistDraft(parkSeed.draft, playlist) : sanitizePlaylistDraft(playlist)));
   // Editor mode stash (other-mode picks + explicit-zero flag), parked with
@@ -1426,7 +1497,7 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
     const forId = nextFocusPlaylistIdRef.current;
     nextHadFocusRef.current = false;
     nextFocusPlaylistIdRef.current = null;
-    if (!active || !forId || forId !== playlist.playlistId) return;
+    if (!active || !forId || !trimmedPlaylistIdsEqual(forId, playlist.playlistId)) return;
     if (document.activeElement !== document.body) return;
     focusNameInput();
     if (document.activeElement === document.body) {
@@ -1504,7 +1575,7 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
   // assignment just adopts the latest known tick for that base.
   const advanceBaseJson = (nextJson: string, forPlaylistId: string = playlist.playlistId): void => {
     if (nextJson === baseJsonRef.current) {
-      const latest = playlistLatestBaseTickById.get(forPlaylistId);
+      const latest = latestPlaylistBaseTickIfAny(forPlaylistId);
       if (latest !== undefined) baseSeqRef.current = latest;
       return;
     }
@@ -1512,6 +1583,12 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
     const tick = nextPlaylistParkTick();
     baseSeqRef.current = tick;
     playlistLatestBaseTickById.set(forPlaylistId, tick);
+    // Trim-keyed mirror (round-48): a later instance looking this tick
+    // up by the trimmed store id must find the same latest tick.
+    try {
+      const trimmedForTick = typeof forPlaylistId === 'string' ? rustTrim(forPlaylistId) : '';
+      if (trimmedForTick !== '' && trimmedForTick !== forPlaylistId) playlistLatestBaseTickById.set(trimmedForTick, tick);
+    } catch { /* raw key above already recorded */ }
   };
   // First-recognition expiry for a save-landing park: when an incoming /
   // store JSON EQUALS a save park's base, that park is spent as own-save
@@ -1522,9 +1599,9 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
   // STILL the latest base tick for the playlist (no base advance since
   // the save that wrote it).
   const expireSaveParkOnRecognition = (forPlaylistId: string, json: string): boolean => {
-    const park = parkedPlaylistDrafts.get(forPlaylistId) ?? null;
+    const park = parkedDraftFor(forPlaylistId);
     if (!park || !park.isSavePark || park.baseJson !== json) return false;
-    parkedPlaylistDrafts.delete(forPlaylistId);
+    deleteParkedPlaylistDraftFor(forPlaylistId);
     return park.baseTick !== undefined && park.baseTick === latestPlaylistBaseTick(forPlaylistId);
   };
   // Park the live draft on unmount (selection switch unmounts this panel):
@@ -1539,11 +1616,11 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
     // into this unmount) must NOT park its draft — a later recreate
     // under the same id would reseed the deleted playlist's edits as a
     // resurrection. Fail-closed exists (unreadable list) still parks.
-    if (current && current.playlistId === playlistRef.current.playlistId && !playlistStillExistsInStore(current)) {
-      parkedPlaylistDrafts.delete(current.playlistId);
+    if (current && trimmedPlaylistIdsEqual(current.playlistId, playlistRef.current.playlistId) && !playlistStillExistsInStore(current)) {
+      deleteParkedPlaylistDraftFor(current.playlistId);
       return;
     }
-    if (current && current.playlistId === playlistRef.current.playlistId) {
+    if (current && trimmedPlaylistIdsEqual(current.playlistId, playlistRef.current.playlistId)) {
       const stash = editorStashRef.current;
       // Never downgrade a repaired (save-landing) park written during this
       // instance's life (a mid-flight save landing from a replaced instance
@@ -1557,7 +1634,7 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
       // save), the save park's base is stale and the CURRENT base wins,
       // or away/back would re-park the live draft on the stale save base
       // and the next save would falsely trip changed-elsewhere.
-      const existingPark = parkedPlaylistDrafts.get(current.playlistId) ?? null;
+      const existingPark = parkedDraftFor(current.playlistId);
       const preferSaveParkBase = !!existingPark && existingPark.isSavePark === true
         && existingPark.baseJson !== baseJsonRef.current
         && (existingPark.writeTick ?? 0) >= baseSeqRef.current;
@@ -1568,7 +1645,7 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
         baseTick: preferSaveParkBase ? existingPark.baseTick : baseSeqRef.current,
         writeTick: nextPlaylistParkTick(),
         incarnationSeq: currentPlaylistIncarnation(current.playlistId),
-        stash: stash && stash.playlistId === current.playlistId ? clonePlaylistStash(stash) : null,
+        stash: stash && trimmedPlaylistIdsEqual(stash.playlistId, current.playlistId) ? clonePlaylistStash(stash) : null,
       });
     }
   }, []);
@@ -1611,7 +1688,7 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
     // repaired park written at save landing already carries the incoming
     // copy as its base. Adopt the incoming base (keeping any edits made
     // after the remount) instead of the false changed-elsewhere warning.
-    if (prevPlaylist.playlistId === playlist.playlistId && currentDraft.playlistId === playlist.playlistId) {
+    if (trimmedPlaylistIdsEqual(prevPlaylist.playlistId, playlist.playlistId) && trimmedPlaylistIdsEqual(currentDraft.playlistId, playlist.playlistId)) {
       // Guarded trimmed-draft JSON: a non-string/throwing name (foreign
       // draft) reads as '' instead of throwing out of the effect.
       let trimmedDraftJson = '';
@@ -1648,27 +1725,27 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
     const dirtyVsPrev = parkIsDirty({ draft: currentDraft, baseJson: prevJson, stash: editorStashRef.current });
     const dirtyVsIncoming = draftJson !== json
       || stashDiffersFromDerivedJson(editorStashRef.current, json);
-    const samePlaylist = prevPlaylist.playlistId === playlist.playlistId && currentDraft.playlistId === playlist.playlistId;
+    const samePlaylist = trimmedPlaylistIdsEqual(prevPlaylist.playlistId, playlist.playlistId) && trimmedPlaylistIdsEqual(currentDraft.playlistId, playlist.playlistId);
     // Different-playlist switch on a REUSED instance (no key/remount —
     // the drawer now keys by id, but a direct prop switch reuses):
     // reseed from the INCOMING playlist's parked dirty draft+stash
     // instead of resetting to its stored copy and ignoring the park
     // (which the old draft's unmount park would then overwrite).
-    if (!samePlaylist && prevPlaylist.playlistId !== playlist.playlistId) {
-      const incomingParkRaw = parkedPlaylistDrafts.get(playlist.playlistId) ?? null;
+    if (!samePlaylist && !trimmedPlaylistIdsEqual(prevPlaylist.playlistId, playlist.playlistId)) {
+      const incomingParkRaw = parkedDraftFor(playlist.playlistId);
       // Stale-incarnation parks (deleted+recreated while away) are
       // discarded, never reseeded onto the new incarnation.
       if (incomingParkRaw && parkIncarnationStale(incomingParkRaw, playlist.playlistId)) {
-        parkedPlaylistDrafts.delete(playlist.playlistId);
+        deleteParkedPlaylistDraftFor(playlist.playlistId);
       }
       const incomingPark = incomingParkRaw && !parkIncarnationStale(incomingParkRaw, playlist.playlistId) ? incomingParkRaw : null;
-      if (incomingPark && incomingPark.draft.playlistId === playlist.playlistId
+      if (incomingPark && trimmedPlaylistIdsEqual(incomingPark.draft.playlistId, playlist.playlistId)
         && parkIsDirty(incomingPark)) {
         if (dirtyVsPrev && dirtyVsIncoming) {
           toast.error(new Error(`Your unsaved edits to “${currentDraft.name}” were discarded because a different playlist is now shown.`), 'Playlist changed');
-          parkedPlaylistDrafts.delete(currentDraft.playlistId);
+          deleteParkedPlaylistDraftFor(currentDraft.playlistId);
         }
-        parkedPlaylistDrafts.delete(playlist.playlistId);
+        deleteParkedPlaylistDraftFor(playlist.playlistId);
         pendingResetRef.current = null;
         advanceBaseJson(incomingPark.baseJson);
         setEditorStashBoth(sanitizeStashForPlaylist(incomingPark.stash ?? null, playlist.playlistId));
@@ -1684,7 +1761,7 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
       toast.error(new Error(`Your unsaved edits to “${currentDraft.name}” were discarded because a different playlist is now shown.`), 'Playlist changed');
       // The discard was warned about: never resurrect these edits from a
       // park on a later remount.
-      parkedPlaylistDrafts.delete(currentDraft.playlistId);
+      deleteParkedPlaylistDraftFor(currentDraft.playlistId);
     }
     pendingResetRef.current = null;
     advanceBaseJson(json);
@@ -1702,7 +1779,7 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
   // copy at save time, not when it passed through it and edited on.
   useEffect(() => {
     const playlistJsonStr = playlistJson(playlist);
-    if (draft.playlistId === playlist.playlistId && playlistJson(draft) === playlistJsonStr) {
+    if (trimmedPlaylistIdsEqual(draft.playlistId, playlist.playlistId) && playlistJson(draft) === playlistJsonStr) {
       // The draft reaching the store copy is also a recognition of that
       // base: spend any save park for it so it cannot replay later.
       expireSaveParkOnRecognition(playlist.playlistId, playlistJsonStr);
@@ -1769,6 +1846,16 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
     setPlaylistsBusy({ savingDraft: true });
     const savingFor = draft.playlistId;
     const submittedDraft = draft;
+    // Name snapshot at save start (round-48): the finally block's
+    // discarded-edits toast names THIS submitted draft — a live
+    // draftRef.current.name read there could throw (malformed draft)
+    // or name a different playlist the user switched to mid-flight.
+    const submittedNameSnapshot: string = ((): string => {
+      try {
+        const n: unknown = submittedDraft?.name;
+        return typeof n === 'string' && rustTrim(n) ? rustTrim(n) : 'this playlist';
+      } catch { return 'this playlist'; }
+    })();
     let succeeded = false;
     try {
       // Trimmed only at SAVE time (the draft keeps raw typed text while
@@ -1789,12 +1876,15 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
         const returnedId: unknown = (returned as { playlistId?: unknown } | null)?.playlistId;
         if (typeof returnedId === 'string' && rustTrim(returnedId)) returnedPlaylistId = returnedId;
       } catch { returnedPlaylistId = savingFor; }
-      // Malformed-result trust gate (round-47): the returned copy is
-      // consumed below for the base token, the save-park draft/base,
-      // and the untouched draft adoption — a null/partial/wrong-id
-      // result (mock or foreign savePlaylist) must not poison any of
-      // them. Trust requires the same (trimmed) playlist id, a usable
-      // name, a valid mode, a finite interval and an items array;
+      // Malformed-result trust gate (round-47, strengthened round-48):
+      // the returned copy is consumed below for the base token, the
+      // save-park draft/base, and the untouched draft adoption — a
+      // null/partial/wrong-id result (mock or foreign savePlaylist)
+      // must not poison any of them. Trust requires the same (trimmed)
+      // playlist id, a usable (capped) name, a mode-enum value, an
+      // integer interval >= 0 in u64 range, and a non-empty items list
+      // whose every entry is a valid pick (photo draw, or workshop
+      // with a usable id) with at least one mode-allowed item —
       // anything else falls back to the SUBMITTED draft snapshot (the
       // exact payload sent, cloned by value) for base/park/draft.
       const submittedSnapshot: Playlist = (() => {
@@ -1814,10 +1904,38 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
           const rinterval: unknown = rec.intervalSeconds;
           const ritems: unknown = rec.items;
           if (typeof rid !== 'string' || rustTrim(rid) === '' || rustTrim(rid) !== rustTrim(savingFor)) return null;
-          if (typeof rname !== 'string' || rustTrim(rname) === '') return null;
+          if (typeof rname !== 'string' || rustTrim(rname) === '' || [...rustTrim(rname)].length > 128) return null;
           if (rmode !== 'photos_only' && rmode !== 'workshop_only' && rmode !== 'mixed') return null;
-          if (typeof rinterval !== 'number' || !Number.isFinite(rinterval)) return null;
-          if (!Array.isArray(ritems)) return null;
+          // Integer >= 0 in backend u64 range (BigInt compare: the
+          // nearest double below 2^64 rounds to 2^64 itself).
+          if (typeof rinterval !== 'number' || !Number.isInteger(rinterval) || rinterval < 0 || BigInt(rinterval) >= (1n << 64n)) return null;
+          if (!Array.isArray(ritems) || ritems.length === 0 || ritems.length > 1000) return null;
+          let hasModeAllowedItem = false;
+          for (const entry of ritems) {
+            try {
+              if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null;
+              const item = entry as { kind?: unknown; wallpaperId?: unknown };
+              if (item.kind === 'photo_api_draw') {
+                if (rmode === 'photos_only' || rmode === 'mixed') hasModeAllowedItem = true;
+              } else if (item.kind === 'workshop') {
+                if (typeof item.wallpaperId !== 'string') return null;
+                const wid = rustTrim(item.wallpaperId);
+                if (wid === '' || [...wid].length > 512) return null;
+                if (rmode === 'workshop_only' || rmode === 'mixed') hasModeAllowedItem = true;
+              } else return null;
+            } catch { return null; }
+          }
+          if (!hasModeAllowedItem) return null;
+          // A present transition must be a well-formed object with a
+          // known (legacy spellings included) type and finite duration.
+          const rtransition: unknown = rec.transition;
+          if (rtransition !== undefined && rtransition !== null) {
+            if (!rtransition || typeof rtransition !== 'object' || Array.isArray(rtransition)) return null;
+            const tr = rtransition as { type?: unknown; durationSeconds?: unknown };
+            const typeOk = tr.type === 'crossfade' || tr.type === 'smooth_crossfade'
+              || tr.type === 'blur_dissolve' || tr.type === 'liquid_glass' || tr.type === 'liquid_glass_morph';
+            if (!typeOk || typeof tr.durationSeconds !== 'number' || !Number.isFinite(tr.durationSeconds)) return null;
+          }
           return returned as Playlist;
         } catch { return null; }
       })();
@@ -1837,11 +1955,11 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
       // lingering clean park can never replay as own-save proof.
       // Draft/stash are taken only when they still belong to the saved
       // playlist (a live instance may have switched playlists mid-flight).
-      const existingPark = parkedPlaylistDrafts.get(savingFor) ?? null;
+      const existingPark = parkedDraftFor(savingFor);
       {
-        const currentForSaving = draftRef.current && draftRef.current.playlistId === savingFor ? draftRef.current : null;
+        const currentForSaving = draftRef.current && trimmedPlaylistIdsEqual(draftRef.current.playlistId, savingFor) ? draftRef.current : null;
         const untouched = !currentForSaving || playlistJson(currentForSaving) === playlistJson(submittedDraft);
-        const stashForSaving = editorStashRef.current && editorStashRef.current.playlistId === savingFor
+        const stashForSaving = editorStashRef.current && trimmedPlaylistIdsEqual(editorStashRef.current.playlistId, savingFor)
           ? clonePlaylistStash(editorStashRef.current)
           : (existingPark?.stash ? clonePlaylistStash(existingPark.stash) : null);
         parkedPlaylistDrafts.set(savingFor, {
@@ -1891,16 +2009,16 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
       // silently discard the edits they were trying (and failing) to save.
       // The pending reset is cleared only together with applying it.
       const pendingFor = pendingResetRef.current;
-      if (pendingFor !== null && pendingFor === playlistRef.current.playlistId
-        && (succeeded || pendingFor !== savingFor)) {
+      if (pendingFor !== null && trimmedPlaylistIdsEqual(pendingFor, playlistRef.current.playlistId)
+        && (succeeded || !trimmedPlaylistIdsEqual(pendingFor, savingFor))) {
         // Failed save after a mid-flight switch: applying the reset throws
         // the failed save's edits away, so warn instead of discarding silently.
         if (!succeeded && playlistJson(draftRef.current) !== playlistJson(playlistRef.current)) {
-          toast.error(new Error(`Your unsaved edits to “${draftRef.current.name}” were discarded because a different playlist is now shown.`), 'Playlist changed');
+          toast.error(new Error(`Your unsaved edits to “${submittedNameSnapshot}” were discarded because a different playlist is now shown.`), 'Playlist changed');
         }
         pendingResetRef.current = null;
         advanceBaseJson(playlistJson(playlistRef.current), playlistRef.current.playlistId);
-        if (pendingFor !== savingFor) setEditorStashBoth(null);
+        if (!trimmedPlaylistIdsEqual(pendingFor, savingFor)) setEditorStashBoth(null);
         setDraft(sanitizePlaylistDraft(playlistRef.current));
       }
     }
@@ -1940,9 +2058,14 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
     // (selectionAtStart.playlistId === deletingFor, cf. DetailsDrawer's
     // captured-wallpaper check): a null selection after a switch AWAY
     // during the flight is not our scrub.
-    const selectionAtStart = (() => {
-      const s = useAppStore.getState();
-      return { playlistId: s.selectedPlaylistId, wallpaperId: s.selectedWallpaperId, photo: s.selectedPhotoSource };
+    const selectionAtStart = ((): { playlistId: string | null; wallpaperId: string | null; photo: boolean } => {
+      // Guarded capture (round-48): a throwing getState/selection read
+      // must not escape remove() before its try/finally registry arms —
+      // an unreadable start selection reads as null (no own-scrub).
+      try {
+        const s = useAppStore.getState();
+        return { playlistId: s.selectedPlaylistId, wallpaperId: s.selectedWallpaperId, photo: s.selectedPhotoSource };
+      } catch { return { playlistId: null, wallpaperId: null, photo: false }; }
     })();
     // Open state at delete start, latched against a close during the
     // flight: the success onClose is gated on the drawer STILL being
@@ -1955,13 +2078,7 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
     // same playlist (store rows vs selection ids), so identity here
     // is trimmed-equality — a strict === missed the still-showing /
     // own-scrub cases and stranded App's detailsOpen latch.
-    const trimmedIdsEqual = (a: unknown, b: unknown): boolean => {
-      try {
-        if (a === b) return true;
-        return typeof a === 'string' && typeof b === 'string'
-          && rustTrim(a) !== '' && rustTrim(a) === rustTrim(b);
-      } catch { return a === b; }
-    };
+    const trimmedIdsEqual = trimmedPlaylistIdsEqual;
     const shouldCloseAfterDelete = (): boolean => {
       if (!drawerOpenAtDeleteStart || !activeRef.current || deleteClosedWhileFlightRef.current) return false;
       const now = useAppStore.getState();
@@ -2039,7 +2156,7 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
     try {
       await deletePlaylist(playlist.playlistId);
       deletedOk = true;
-      parkedPlaylistDrafts.delete(deletingFor);
+      deleteParkedPlaylistDraftFor(deletingFor);
       onPlaylistDeleted?.(playlist.playlistId);
       // Close only if the panel still shows the deleted playlist: switching
       // selection mid-delete must not close the drawer on the new playlist.
@@ -2064,7 +2181,7 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
       const rowGone = !playlistStillExistsInStore(playlist);
       if (message.startsWith('Playlist deleted, but') && rowGone) {
         deletedOk = true;
-        parkedPlaylistDrafts.delete(deletingFor);
+        deleteParkedPlaylistDraftFor(deletingFor);
         onPlaylistDeleted?.(playlist.playlistId);
         if (shouldCloseAfterDelete()) onClose();
         toast.info(message, undoDelete);
@@ -2089,14 +2206,14 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
       // with a deferred publish must not resync over stash-only edits.
       const draftClean = playlistJson(draftRef.current) === baseJsonRef.current
         && !stashDiffersFromDerivedJson(editorStashRef.current, baseJsonRef.current);
-      if (pendingFor !== null && pendingFor === playlistRef.current.playlistId
-        && (deletedOk || pendingFor !== deletingFor || draftClean)) {
-        if (!deletedOk && pendingFor !== deletingFor && playlistJson(draftRef.current) !== playlistJson(deletingSnapshot)) {
-          toast.error(new Error(`Your unsaved edits to “${draftRef.current.name}” were discarded because a different playlist is now shown.`), 'Playlist changed');
+      if (pendingFor !== null && trimmedPlaylistIdsEqual(pendingFor, playlistRef.current.playlistId)
+        && (deletedOk || !trimmedPlaylistIdsEqual(pendingFor, deletingFor) || draftClean)) {
+        if (!deletedOk && !trimmedPlaylistIdsEqual(pendingFor, deletingFor) && playlistJson(draftRef.current) !== playlistJson(deletingSnapshot)) {
+          toast.error(new Error(`Your unsaved edits to “${deletingName}” were discarded because a different playlist is now shown.`), 'Playlist changed');
         }
         pendingResetRef.current = null;
         advanceBaseJson(playlistJson(playlistRef.current), playlistRef.current.playlistId);
-        if (pendingFor !== deletingFor || draftClean) setEditorStashBoth(null);
+        if (!trimmedPlaylistIdsEqual(pendingFor, deletingFor) || draftClean) setEditorStashBoth(null);
         setDraft(sanitizePlaylistDraft(playlistRef.current));
       }
     }
@@ -2234,7 +2351,7 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
         </button>
       )}
       <PlaylistEditor value={draft} onChange={setDraft} compact disabled={saving || deleting || sharedBusy}
-        stash={editorStash && editorStash.playlistId === draft.playlistId ? editorStash : null}
+        stash={editorStash && trimmedPlaylistIdsEqual(editorStash.playlistId, draft.playlistId) ? editorStash : null}
         onStashChange={handleEditorStashChange} />
       <div className="inspector-buttons">
         <button type="button" ref={saveBtnRef} className="button button-primary" disabled={!dirty || saving || deleting || sharedBusy || !playlistIsValid(draft) || !playlistsReadyGate}

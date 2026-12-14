@@ -55,9 +55,11 @@ const HOTKEY_SHIFT = /Win/.test(navigator.platform) ? 'Shift+' : '';
  *  sanitizes hotkeys/adapter names with Rust trim, so change detection and
  *  saved values must use the same set or a padded value reads as changed
  *  (or unchanged) when the backend sees the opposite. */
-export const rustTrim = (s: string): string =>
-  s.replace(/^[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+/, '')
-    .replace(/[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+$/, '');
+export const rustTrim = (s: unknown): string =>
+  typeof s === 'string'
+    ? s.replace(/^[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+/, '')
+      .replace(/[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+$/, '')
+    : '';
 
 /** Guarded error text: a throwing `message` getter or `toString` on the
  *  caught value must never escape the update-check catches. */
@@ -486,7 +488,11 @@ export const GpuPicker: React.FC<{ value: string; onChange: (next: string) => vo
   // backend: Rust-trim both sides, ASCII-fold only (no Unicode lowercase),
   // and over the OFFERABLE list only — a GPU the backend would reject as a
   // setting must not be matched (and offered) as the saved value.
-  const trimmedValue = rustTrim(value);
+  // typeof guard: a non-string saved value (malformed settings) can be
+  // neither a kind, 'auto', nor an adapter name — it lands on 'auto'
+  // instead of throwing the trim / the not-found `selected.replace`.
+  const safeValue = typeof value === 'string' ? value : 'auto';
+  const trimmedValue = rustTrim(safeValue);
   const named = trimmedValue.startsWith('adapter:')
     ? offerable.find((a) => asciiFold(rustTrim(a.name)) === asciiFold(rustTrim(trimmedValue.slice('adapter:'.length))))
     : undefined;
@@ -496,19 +502,19 @@ export const GpuPicker: React.FC<{ value: string; onChange: (next: string) => vo
   const safeKindOf = (a: GpuAdapterInfo): unknown => {
     try { return a.kind; } catch { return undefined; }
   };
-  const ofKind = value === 'integrated' || value === 'dedicated'
-    ? offerable.find((a) => safeKindOf(a) === value) ?? offerable.find((a) => safeKindOf(a) !== 'other') ?? offerable[0]
+  const ofKind = safeValue === 'integrated' || safeValue === 'dedicated'
+    ? offerable.find((a) => safeKindOf(a) === safeValue) ?? offerable.find((a) => safeKindOf(a) !== 'other') ?? offerable[0]
     : undefined;
   const landed = named ?? ofKind;
   const selected = landed ? keyOf(landed)
-    : value === 'auto' ? 'auto'
+    : safeValue === 'auto' ? 'auto'
     // Legacy integrated/dedicated are retained while the list is still
     // loading (or failed to load): collapsing them to 'auto' would claim a
     // choice the user never saved; the not-found push below labels them
     // with the loading/failure note instead.
-    : value === 'integrated' || value === 'dedicated'
-      ? (adapters === null || loadFailed ? value : 'auto')
-      : value;
+    : safeValue === 'integrated' || safeValue === 'dedicated'
+      ? (adapters === null || loadFailed ? safeValue : 'auto')
+      : safeValue;
   // A saved adapter missing from the list is only "(not found)" once a load has
   // actually succeeded: while loading show a placeholder, and on failure retain
   // the saved name with an error note instead of claiming it does not exist.
@@ -593,23 +599,32 @@ const BackupSection: React.FC<{ disabled?: boolean }> = ({ disabled = false }) =
   // never enter the shared registry, where every later render would
   // read it. Arrays are snapshotted to plain string lists; a non-object
   // summary stores nothing.
-  const setSummary = (next: BackupImportSummary | null) => {
+  const setSummary = (next: BackupImportSummary | null, snapshot?: { settings: unknown; hotkeysSkipped: unknown; autostartSkipped: unknown }) => {
     if (next === null) { setSettingsBusy({ backupSummary: null }); return; }
     try {
       if (!next || typeof next !== 'object') return;
+      // Per-field guarded reads (no spread): a throwing/changing getter on
+      // one field must not lose the whole summary, and the three snapshot
+      // fields (when the caller took a single guarded snapshot before this
+      // call) are stored from THAT snapshot — never re-read here.
+      const readField = (field: string): unknown => {
+        try { return (next as unknown as Record<string, unknown>)[field]; } catch { return undefined; }
+      };
       const safeStringList = (value: unknown): string[] =>
         Array.isArray(value)
           ? value.flatMap((entry) => { try { return [typeof entry === 'string' ? entry : String(entry ?? '')]; } catch { return []; } })
           : [];
       const sanitized = {
-        ...next,
+        settings: snapshot ? snapshot.settings : readField('settings'),
+        hotkeysSkipped: snapshot ? snapshot.hotkeysSkipped : readField('hotkeysSkipped'),
+        autostartSkipped: snapshot ? snapshot.autostartSkipped : readField('autostartSkipped'),
         // Count fields validated finite: a malformed count must never
         // enter the shared registry (every later render pluralizes it).
-        playlists: safeSummaryCount((next as { playlists?: unknown }).playlists),
-        favorites: safeSummaryCount((next as { favorites?: unknown }).favorites),
-        wallpapers: safeSummaryCount((next as { wallpapers?: unknown }).wallpapers),
-        missingWorkshopIds: safeStringList((next as { missingWorkshopIds?: unknown }).missingWorkshopIds),
-        refreshFailures: safeStringList((next as { refreshFailures?: unknown }).refreshFailures),
+        playlists: safeSummaryCount(readField('playlists')),
+        favorites: safeSummaryCount(readField('favorites')),
+        wallpapers: safeSummaryCount(readField('wallpapers')),
+        missingWorkshopIds: safeStringList(readField('missingWorkshopIds')),
+        refreshFailures: safeStringList(readField('refreshFailures')),
       } as BackupImportSummary;
       setSettingsBusy({ backupSummary: sanitized });
     } catch { /* malformed summary: store nothing for this restore */ }
@@ -783,11 +798,24 @@ const BackupSection: React.FC<{ disabled?: boolean }> = ({ disabled = false }) =
       if (!path) return;
       if (!await confirmAction('Restore from this backup?', 'Restore', 'Your current settings and playlists are replaced by the ones in the file.')) return;
       const restored = await importBackup(path);
-      setSummary(restored);
+      // Single guarded snapshot of the restored fields BEFORE setSummary
+      // (and before the catch can claim a throwing read as a failed
+      // restore): each field is read once, safely, and both the stored
+      // summary and the skipped-toast below use this snapshot — never a
+      // second, possibly throwing/changing, read of `restored`.
+      const readRestoredField = (field: string): unknown => {
+        try { return restored && typeof restored === 'object' ? (restored as unknown as Record<string, unknown>)[field] : undefined; } catch { return undefined; }
+      };
+      const restoredSnapshot = {
+        settings: readRestoredField('settings'),
+        hotkeysSkipped: readRestoredField('hotkeysSkipped'),
+        autostartSkipped: readRestoredField('autostartSkipped'),
+      };
+      setSummary(restored, restoredSnapshot);
       const skipped: string[] = [];
-      if (!restored.settings) skipped.push('settings were not restored');
-      if ((restored as BackupImportSummary & { hotkeysSkipped?: boolean }).hotkeysSkipped) skipped.push('keyboard shortcuts were skipped');
-      if ((restored as BackupImportSummary & { autostartSkipped?: boolean }).autostartSkipped) skipped.push('launch at login was skipped');
+      if (!restoredSnapshot.settings) skipped.push('settings were not restored');
+      if (restoredSnapshot.hotkeysSkipped) skipped.push('keyboard shortcuts were skipped');
+      if (restoredSnapshot.autostartSkipped) skipped.push('launch at login was skipped');
       const restoredRefreshFailures: string[] = (() => {
         try {
           const raw: unknown = restored?.refreshFailures;

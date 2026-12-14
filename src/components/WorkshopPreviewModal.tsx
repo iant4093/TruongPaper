@@ -308,7 +308,7 @@ const storeDownloadSourceFor = (workshopId: string, rawSources?: unknown): Works
   } catch { return null; }
 };
 const recordDownloadActionSource = (urlOrId: string, source: WorkshopDownloadSource | null): void => {
-  if (!source) return;
+  if (!source || typeof urlOrId !== 'string' || !urlOrId) return;
   const idParam = urlOrId.match(/[?&#]id=([^&#]*)/)?.[1];
   lastStartSourceByWorkshop.set(urlOrId, source);
   if (idParam) lastStartSourceByWorkshop.set(idParam, source);
@@ -325,6 +325,14 @@ const ensureDownloadSourceTracking = (): void => {
     const current = useAppStore.getState().downloadWorkshopItem;
     if (!current || (current as unknown as Record<symbol, unknown>)[downloadWorkshopTrackingMark]) return;
     const wrapped = async (urlOrId: string, source?: WorkshopDownloadSource): Promise<void> => {
+      // typeof guard: a non-string urlOrId has no `.match` — skip all
+      // tracking/lookup (which keys by string id) and delegate verbatim,
+      // preserving the caller's arity.
+      if (typeof urlOrId !== 'string') {
+        if (source === undefined) await current(urlOrId);
+        else await current(urlOrId, source);
+        return;
+      }
       const idParam = urlOrId.match(/[?&#]id=([^&#]*)/)?.[1];
       const lookupId = idParam ?? urlOrId;
       const resolved = source
@@ -1268,14 +1276,23 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
                         if (applying) return;
                         const hadFocus = document.activeElement === event.currentTarget;
                         const applyBtnEl = event.currentTarget;
-                        const applyingFor = installed.workshopId ?? preview.workshopId;
+                        // Install-field snapshots (each read ONCE, safely): a
+                        // sparse/foreign installed entry (throwing getter,
+                        // non-string wallpaperId/title) must not throw the
+                        // apply or feed a bogus id into select/apply below.
+                        const applyingForRaw: unknown = safeReadField(() => installed.workshopId, undefined);
+                        const applyingFor = typeof applyingForRaw === 'string' && applyingForRaw ? applyingForRaw : (guardedPreviewId ?? '');
+                        const installedWallpaperId: unknown = safeReadField(() => installed.wallpaperId, undefined);
+                        const installedType: unknown = safeReadField(() => installed.type, undefined);
+                        const installedTitleRaw: unknown = safeReadField(() => installed.title, undefined);
+                        const installedTitle = typeof installedTitleRaw === 'string' && installedTitleRaw ? installedTitleRaw : 'Wallpaper';
                         const attempt = nextAttemptToken(applyingFor, 'apply');
                         setApplyingEntry(applyingFor, true);
                         void (async () => {
-                          if (isApplicationWallpaperType(installed.type) && !await ensureApplicationTrusted(installed)) {
+                          if (isApplicationWallpaperType(installedType) && !await ensureApplicationTrusted(installed)) {
                             if (isCurrentAttempt(applyingFor, 'apply', attempt)
                               && useAppStore.getState().inspectedWorkshop?.workshopId === applyingFor) {
-                              toast.info(`“${installed.title}” was not run — it needs your trust first.`);
+                              toast.info(`“${installedTitle}” was not run — it needs your trust first.`);
                             }
                             return;
                           }
@@ -1288,15 +1305,36 @@ export const WorkshopPreviewModal: React.FC<{ onExitComplete?: () => void }> = (
                           // or selection may have changed while the prompt was up. Fall
                           // back to the current selection, then the first display.
                           const fresh = useAppStore.getState();
-                          const validMonitorId = fresh.monitors.some((m) => m.monitorId === monitorId)
-                            ? monitorId
-                            : fresh.monitors.some((m) => m.monitorId === fresh.selectedMonitorId)
-                              ? fresh.selectedMonitorId
-                              : fresh.monitors[0]?.monitorId;
+                          // Monitors revalidation guarded: a non-array fresh
+                          // list, null/foreign entries, throwing monitorId
+                          // getters, or a non-string selection read as "no
+                          // such display" per entry instead of throwing the
+                          // apply into its catch with the wrong toast.
+                          const freshMonitors: unknown = safeReadField(() => fresh.monitors, undefined);
+                          const monitorList = Array.isArray(freshMonitors) ? freshMonitors : [];
+                          const hasLiveMonitor = (id: unknown): id is string =>
+                            typeof id === 'string' && !!id
+                            && monitorList.some((m) => safeReadField(() => (m as { monitorId?: unknown } | null)?.monitorId, undefined) === id);
+                          const firstMonitorId: unknown = monitorList.length > 0
+                            ? safeReadField(() => (monitorList[0] as { monitorId?: unknown } | null)?.monitorId, undefined)
+                            : undefined;
+                          const validMonitorId = hasLiveMonitor(monitorId) ? monitorId
+                            : hasLiveMonitor(fresh.selectedMonitorId) ? fresh.selectedMonitorId
+                              : (typeof firstMonitorId === 'string' && firstMonitorId ? firstMonitorId : undefined);
                           if (!validMonitorId) { toast.error(new Error('No display is available.'), 'Could not set the wallpaper'); return; }
+                          // Install guard: a sparse installed entry with no
+                          // usable wallpaper id must not select/apply a
+                          // bogus (undefined/non-string) id.
+                          if (typeof installedWallpaperId !== 'string' || !installedWallpaperId) {
+                            if (isCurrentAttempt(applyingFor, 'apply', attempt)
+                              && useAppStore.getState().inspectedWorkshop?.workshopId === applyingFor) {
+                              toast.error(new Error('That wallpaper is no longer available.'), 'Could not set the wallpaper');
+                            }
+                            return;
+                          }
                           // Select only once trust passes, so declining leaves selection untouched.
-                          selectWallpaper(installed.wallpaperId);
-                          await applyMonitorSource(validMonitorId, { kind: 'workshop', wallpaperId: installed.wallpaperId });
+                          selectWallpaper(installedWallpaperId);
+                          await applyMonitorSource(validMonitorId, { kind: 'workshop', wallpaperId: installedWallpaperId });
                           // Close only if this attempt still owns the open preview:
                           // the same workshop reopened under a new episode must
                           // not be closed by this attempt's late settle.

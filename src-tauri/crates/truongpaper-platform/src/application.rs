@@ -142,16 +142,25 @@ pub(crate) fn window_candidate_plausible(
 /// cloaked window is not presented on this desktop — the stored
 /// shortcut must not adopt it even when tracked; the tracked slot is
 /// still preserved by `current_window` for a later uncloaked retry.
+/// Owned is likewise never waived (round-48): the fresh search
+/// requires an unowned window (`GW_OWNER` null — an owned dialog /
+/// helper surface of the job's main window is not the wallpaper
+/// window), and the stored shortcut must not keep such a window by
+/// pid+visibility alone either, however it was first stored.
 pub(crate) fn stored_window_candidate_plausible(
     rect_ok: bool,
     width: i64,
     height: i64,
     tool_window: bool,
     cloaked: bool,
+    owned: bool,
     attached_by_us: bool,
     screen_width: i64,
     screen_height: i64,
 ) -> bool {
+    if owned {
+        return false;
+    }
     let tool_window = tool_window && !attached_by_us;
     let (screen_width, screen_height) = if attached_by_us {
         (0, 0)
@@ -715,6 +724,15 @@ mod imp {
         // the attach eligibility recheck) even when tracked — at
         // most it is preserved untouched for a later retry.
         let cloaked = window_is_cloaked(hwnd);
+        // Owned check (round-48), mirroring `find_window_candidate`:
+        // the fresh search requires `GW_OWNER` null for every
+        // candidate, so an owned stored window (a dialog/helper of
+        // the job's main window — e.g. one that became owned after
+        // it was first stored) must fail the stored shortcut here
+        // too instead of being kept by pid+visibility alone. A
+        // failed `GetWindow` reads as not owned, exactly as in the
+        // enumeration path; the other checks still apply.
+        let owned = GetWindow(hwnd, GW_OWNER).is_ok_and(|o| !o.0.is_null());
         let mut r = RECT::default();
         let rect_ok = GetWindowRect(hwnd, &mut r).is_ok();
         let width = i64::from(r.right) - i64::from(r.left);
@@ -725,6 +743,7 @@ mod imp {
             height,
             tool_window,
             cloaked,
+            owned,
             attached_by_us,
             screen_width,
             screen_height,
@@ -2280,36 +2299,46 @@ mod tests {
         // monitor): both waivers apply, so it is kept and re-attached
         // instead of being forgotten (EnumWindows cannot find a WS_CHILD).
         assert!(stored_window_candidate_plausible(
-            true, 3840, 2160, true, false, true, 1920, 1080
+            true, 3840, 2160, true, false, false, true, 1920, 1080
         ));
         let span = i64::from(i32::MAX) - i64::from(i32::MIN);
         assert!(stored_window_candidate_plausible(
-            true, span, span, true, false, true, 1920, 1080
+            true, span, span, true, false, false, true, 1920, 1080
         ));
         // The same window not attached by us gets no waiver: tool bit and
         // absurd size both remain disqualifying.
         assert!(!stored_window_candidate_plausible(
-            true, 3840, 2160, true, false, false, 1920, 1080
+            true, 3840, 2160, true, false, false, false, 1920, 1080
         ));
         assert!(!stored_window_candidate_plausible(
-            true, span, span, false, false, false, 1920, 1080
+            true, span, span, false, false, false, false, 1920, 1080
         ));
         // Waivers do not rescue a failed rect or a below-minimum window,
         // even for our own attached window.
         assert!(!stored_window_candidate_plausible(
-            false, 1920, 1080, true, false, true, 1920, 1080
+            false, 1920, 1080, true, false, false, true, 1920, 1080
         ));
         assert!(!stored_window_candidate_plausible(
-            true, 50, 50, true, false, true, 1920, 1080
+            true, 50, 50, true, false, false, true, 1920, 1080
         ));
         // Cloaked is never waived (round-40): even our attached
         // window fails the stored shortcut while cloaked (the
         // tracked slot itself is preserved in `current_window`).
         assert!(!stored_window_candidate_plausible(
-            true, 1920, 1080, true, true, true, 1920, 1080
+            true, 1920, 1080, true, true, false, true, 1920, 1080
         ));
         assert!(!stored_window_candidate_plausible(
-            true, 1920, 1080, false, true, false, 1920, 1080
+            true, 1920, 1080, false, true, false, false, 1920, 1080
+        ));
+        // Owned (`GW_OWNER` non-null) is never waived (round-48):
+        // even our attached/tracked window fails the stored
+        // shortcut while owned, mirroring the fresh search's
+        // unowned requirement; unowned keeps the waivers above.
+        assert!(!stored_window_candidate_plausible(
+            true, 1920, 1080, true, false, true, true, 1920, 1080
+        ));
+        assert!(!stored_window_candidate_plausible(
+            true, 1920, 1080, false, false, true, false, 1920, 1080
         ));
     }
 

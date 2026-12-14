@@ -2192,9 +2192,8 @@ pub fn vp8l_meta_group_info(data: &[u8], implicit: Option<(u32, u32)>) -> Option
 /// already made — but the failing call's own output (up to this
 /// function's 64 KiB read buffer, discarded uncounted) can exceed it,
 /// so 64 KiB is added on the error path rather than undercharging.
-fn embedded_iccp_profile_len(chunk_data: &[u8]) -> Option<u64> {
+fn embedded_iccp_profile_len(chunk_data: &[u8], cap: u64) -> Option<u64> {
     use std::io::Read as _;
-    const CAP: u64 = 512 * 1024 * 1024;
     let nul = chunk_data[..chunk_data.len().min(81)]
         .iter()
         .position(|&b| b == 0)?;
@@ -2215,8 +2214,8 @@ fn embedded_iccp_profile_len(chunk_data: &[u8]) -> Option<u64> {
             Ok(0) => return Some(total),
             Ok(n) => {
                 total = total.saturating_add(n as u64);
-                if total > CAP {
-                    return Some(CAP);
+                if total > cap {
+                    return Some(cap);
                 }
             }
             Err(_) => return Some(total.saturating_add(64 * 1024)),
@@ -2233,20 +2232,19 @@ fn embedded_iccp_profile_len(chunk_data: &[u8]) -> Option<u64> {
 /// (`ceil(w/(8*h_max)) * hs` by `ceil(h/(8*v_max)) * vs`, ~3 B/px
 /// at 4:2:0, ~6 B/px at 4:4:4). A zero sampling nibble is malformed:
 /// fail closed at the cap.
-fn embedded_progressive_coeff_bytes(w: u32, h: u32, sampling: &[(u32, u32)]) -> u64 {
-    const CAP: u64 = 512 * 1024 * 1024;
+fn embedded_progressive_coeff_bytes(w: u32, h: u32, sampling: &[(u32, u32)], cap: u64) -> u64 {
     if sampling.is_empty() {
         return 0;
     }
     let h_max = sampling.iter().map(|c| c.0).max().unwrap_or(0);
     let v_max = sampling.iter().map(|c| c.1).max().unwrap_or(0);
     if h_max == 0 || v_max == 0 {
-        return CAP;
+        return cap;
     }
     let mut total = 0u64;
     for &(hs, vs) in sampling {
         if hs == 0 || vs == 0 {
-            return CAP;
+            return cap;
         }
         // MCU-padded blocks (mirrors photo-api): MCUs are
         // `ceil(w / (8*h_max))` by `ceil(h / (8*v_max))`, each holding
@@ -2258,8 +2256,8 @@ fn embedded_progressive_coeff_bytes(w: u32, h: u32, sampling: &[(u32, u32)]) -> 
             .saturating_mul(u64::from(hs))
             .saturating_mul(mcus_y.saturating_mul(u64::from(vs)));
         total = total.saturating_add(blocks.saturating_mul(128));
-        if total >= CAP {
-            return CAP;
+        if total >= cap {
+            return cap;
         }
     }
     total
@@ -2359,15 +2357,14 @@ impl OverwrittenCharge {
 /// component raising `h_max` does not shrink earlier strides) and
 /// `ratio` is the final-maxima factor `(h_max/hs) * (v_max/vs)`. A zero
 /// sampling nibble is malformed: fail closed at the cap.
-fn embedded_jpeg_scratch_bytes(w: u32, sampling: &[(u32, u32)]) -> u64 {
-    const CAP: u64 = 512 * 1024 * 1024;
+fn embedded_jpeg_scratch_bytes(w: u32, sampling: &[(u32, u32)], cap: u64) -> u64 {
     if sampling.is_empty() {
         return 0;
     }
     let h_max = sampling.iter().map(|c| c.0).max().unwrap_or(0);
     let v_max = sampling.iter().map(|c| c.1).max().unwrap_or(0);
     if h_max == 0 || v_max == 0 {
-        return CAP;
+        return cap;
     }
     let interleaved = h_max != 1 || v_max != 1;
     // zune's annoying-bug correction trigger: luma (first component)
@@ -2378,7 +2375,7 @@ fn embedded_jpeg_scratch_bytes(w: u32, sampling: &[(u32, u32)]) -> u64 {
     let mut prefix_h_max = 0u64;
     for (idx, &(hs, vs)) in sampling.iter().enumerate() {
         if hs == 0 || vs == 0 {
-            return CAP;
+            return cap;
         }
         prefix_h_max = prefix_h_max.max(u64::from(hs));
         let mcus_x = u64::from(w).div_ceil(8 * prefix_h_max);
@@ -2411,19 +2408,18 @@ fn embedded_jpeg_scratch_bytes(w: u32, sampling: &[(u32, u32)]) -> u64 {
                     .saturating_mul(8 * 2),
             );
         }
-        if total >= CAP {
-            return CAP;
+        if total >= cap {
+            return cap;
         }
     }
     if interleaved {
         // Shared upsampler scratch space (one buffer, widest stride).
         total = total.saturating_add(max_stride.saturating_mul(8 * 2));
     }
-    total.min(CAP)
+    total.min(cap)
 }
 
-fn embedded_jpeg_retained_bound(raw: &[u8]) -> u64 {
-    const CAP: u64 = 512 * 1024 * 1024;
+fn embedded_jpeg_retained_bound(raw: &[u8], cap: u64) -> u64 {
     const XMP_PREFIX: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
     const EXT_XMP_PREFIX: &[u8] = b"http://ns.adobe.com/xmp/extension/\0";
     const HDR_META_PREFIX: &[u8] = b"urn:iso:std:iso:ts:21496:-1\0";
@@ -2496,7 +2492,7 @@ fn embedded_jpeg_retained_bound(raw: &[u8]) -> u64 {
     // info Vecs, so APP segments after the first SOS count too. The
     // 256-segment budget applies per scan run and resets after each
     // SOS payload; entropy data is skipped under its own byte budget.
-    let mut entropy_budget: u64 = CAP;
+    let mut entropy_budget: u64 = cap;
     let mut pending_marker: Option<u8> = None;
     let mut saw_sos = false;
     let mut segments_in_run = 0usize;
@@ -2510,7 +2506,7 @@ fn embedded_jpeg_retained_bound(raw: &[u8]) -> u64 {
         segments_in_run += 1;
         total_segments += 1;
         if total_segments > (1 << 18) {
-            return CAP;
+            return cap;
         }
         let marker = match pending_marker.take() {
             Some(m) => m,
@@ -2540,6 +2536,7 @@ fn embedded_jpeg_retained_bound(raw: &[u8]) -> u64 {
                                         sof_dims.0,
                                         sof_dims.1,
                                         &sof_sampling,
+                                        cap,
                                     );
                                 }
                             }
@@ -2554,11 +2551,11 @@ fn embedded_jpeg_retained_bound(raw: &[u8]) -> u64 {
         // DAC/DNL, APP, DQT/DHT, COM, unknown — is length-skipped,
         // mirroring zune's UNKNOWN arm.
         let Some(len_bytes) = raw.get(pos..pos + 2) else {
-            return CAP;
+            return cap;
         };
         let seg_len = u64::from(u16::from_be_bytes([len_bytes[0], len_bytes[1]]));
         if seg_len < 2 {
-            return CAP;
+            return cap;
         }
         pos += 2;
         let payload_len = (seg_len - 2) as usize;
@@ -2666,11 +2663,11 @@ fn embedded_jpeg_retained_bound(raw: &[u8]) -> u64 {
             // < 4, and no second SOF. Any failure fails the bound closed
             // at the cap.
             if sof_marker.is_some() || payload_len < 6 {
-                return CAP;
+                return cap;
             }
             sof_marker = Some(marker);
             let Some(sof) = raw.get(payload_start..payload_start + 6) else {
-                return CAP;
+                return cap;
             };
             let height = u32::from(u16::from_be_bytes([sof[1], sof[2]]));
             let width = u32::from(u16::from_be_bytes([sof[3], sof[4]]));
@@ -2681,11 +2678,11 @@ fn embedded_jpeg_retained_bound(raw: &[u8]) -> u64 {
                 && (1..=4).contains(&num_components)
                 && seg_len == 8 + 3 * num_components as u64;
             if !header_valid {
-                return CAP;
+                return cap;
             }
             let want = num_components * 3;
             let Some(comps) = raw.get(payload_start + 6..payload_start + 6 + want) else {
-                return CAP;
+                return cap;
             };
             let sampling: Vec<(u32, u32)> = comps
                 .chunks_exact(3)
@@ -2697,18 +2694,18 @@ fn embedded_jpeg_retained_bound(raw: &[u8]) -> u64 {
                 matches!(hs, 1 | 2 | 4) && (1..=4).contains(&vs) && c[2] < 4
             });
             if !comps_valid {
-                return CAP;
+                return cap;
             }
             sof_dims = (width, height);
             sof_num_components = num_components;
             sof_sampling = sampling;
-            scratch_bytes = embedded_jpeg_scratch_bytes(width, &sof_sampling);
+            scratch_bytes = embedded_jpeg_scratch_bytes(width, &sof_sampling, cap);
             if marker == 0xC2 {
-                coeff_bytes = embedded_progressive_coeff_bytes(width, height, &sof_sampling);
+                coeff_bytes = embedded_progressive_coeff_bytes(width, height, &sof_sampling, cap);
             }
         }
         if payload_end > raw.len() {
-            return CAP;
+            return cap;
         }
         pos = payload_end;
         if marker == 0xDA {
@@ -2720,12 +2717,12 @@ fn embedded_jpeg_retained_bound(raw: &[u8]) -> u64 {
                     segments_in_run = 0;
                     continue;
                 }
-                None => return CAP,
+                None => return cap,
             }
         }
     }
     if !finished {
-        return CAP;
+        return cap;
     }
     // APP entry-Vec slot overhead, per kind (ICCChunk 32 B,
     // GainMapInfo 24 B, ExtendedXmpSegment 56 B + 32 B guid Vec). The
@@ -2752,7 +2749,7 @@ fn embedded_jpeg_retained_bound(raw: &[u8]) -> u64 {
         .saturating_add(overwritten_total)
         .saturating_add(coeff_bytes)
         .saturating_add(scratch_bytes)
-        .min(CAP)
+        .min(cap)
 }
 
 /// Retained bytes for an embedded GIF beyond its native + RGBA buffers,
@@ -2764,8 +2761,7 @@ fn embedded_jpeg_retained_bound(raw: &[u8]) -> u64 {
 /// an interlaced frame); plus the XMP/ICC application-extension Vecs
 /// accumulated at `read_info` and retained through the decode (each
 /// capped at the gif crate's 50,000,000-byte per-Vec limit).
-fn embedded_gif_retained_bound(raw: &[u8]) -> u64 {
-    const CAP: u64 = 512 * 1024 * 1024;
+fn embedded_gif_retained_bound(raw: &[u8], cap: u64) -> u64 {
     const GIF_VEC_CAP: u64 = 50_000_000;
     const XMP_APP_ID: &[u8] = b"XMP DataXMP";
     const ICC_APP_ID: &[u8] = b"ICCRGBG1012";
@@ -2792,18 +2788,18 @@ fn embedded_gif_retained_bound(raw: &[u8]) -> u64 {
     let mut budget = 1usize << 20;
     loop {
         if budget == 0 {
-            return CAP;
+            return cap;
         }
         budget -= 1;
         let Some(&sep) = raw.get(rel) else {
-            return extension_total(xmp_peak, icc_peak).min(CAP);
+            return extension_total(xmp_peak, icc_peak).min(cap);
         };
         rel += 1;
         match sep {
-            0x3B => return extension_total(xmp_peak, icc_peak).min(CAP),
+            0x3B => return extension_total(xmp_peak, icc_peak).min(cap),
             0x21 => {
                 let Some(&label) = raw.get(rel) else {
-                    return extension_total(xmp_peak, icc_peak).min(CAP);
+                    return extension_total(xmp_peak, icc_peak).min(cap);
                 };
                 rel += 1;
                 let is_app = label == 0xFF;
@@ -2818,11 +2814,11 @@ fn embedded_gif_retained_bound(raw: &[u8]) -> u64 {
                 let mut first_sub_block = true;
                 loop {
                     if budget == 0 {
-                        return CAP;
+                        return cap;
                     }
                     budget -= 1;
                     let Some(&sz) = raw.get(rel) else {
-                        return extension_total(xmp_peak, icc_peak).min(CAP);
+                        return extension_total(xmp_peak, icc_peak).min(cap);
                     };
                     rel += 1;
                     if sz == 0 {
@@ -2861,7 +2857,7 @@ fn embedded_gif_retained_bound(raw: &[u8]) -> u64 {
             }
             0x2C => {
                 let Some(desc) = raw.get(rel..rel + 9) else {
-                    return extension_total(xmp_peak, icc_peak).min(CAP);
+                    return extension_total(xmp_peak, icc_peak).min(cap);
                 };
                 let left = u64::from(u16::from_le_bytes([desc[0], desc[1]]));
                 let top = u64::from(u16::from_le_bytes([desc[2], desc[3]]));
@@ -2878,9 +2874,9 @@ fn embedded_gif_retained_bound(raw: &[u8]) -> u64 {
                 };
                 return subframe
                     .saturating_add(extension_total(xmp_peak, icc_peak))
-                    .min(CAP);
+                    .min(cap);
             }
-            _ => return extension_total(xmp_peak, icc_peak).min(CAP),
+            _ => return extension_total(xmp_peak, icc_peak).min(cap),
         }
     }
 }
@@ -3121,12 +3117,24 @@ fn embedded_png_keyword_growth(data: &[u8]) -> u64 {
 /// in-crate container path in `decode_tex_mipmap_to_rgba8_with_dims`
 /// already charges it before `into_decoder`).
 pub fn embedded_retained_bound(raw: &[u8]) -> u64 {
-    const CAP: u64 = 512 * 1024 * 1024;
+    embedded_retained_bound_capped(raw, 512 * 1024 * 1024)
+}
+
+/// [`embedded_retained_bound`] with the saturation ceiling taken from
+/// the caller's budget instead of a fixed 512 MiB: every fail-closed
+/// return and the final clamp saturate at `cap`, so a caller whose
+/// budget exceeds 512 MiB is charged the TRUE bound (a PNG/JPEG/GIF
+/// whose retained buffers exceed 512 MiB is not undercharged to
+/// exactly 512 MiB and waved through a larger budget), and a caller
+/// with a smaller budget saturates at that budget. `cap == 0`
+/// saturates to 0 — callers must reject a zero budget before relying
+/// on the bound ([`decode_container_image_bounded`] does).
+pub fn embedded_retained_bound_capped(raw: &[u8], cap: u64) -> u64 {
     if raw.starts_with(b"\xFF\xD8") {
-        return embedded_jpeg_retained_bound(raw);
+        return embedded_jpeg_retained_bound(raw, cap);
     }
     if raw.starts_with(b"GIF87a") || raw.starts_with(b"GIF89a") {
-        return embedded_gif_retained_bound(raw);
+        return embedded_gif_retained_bound(raw, cap);
     }
     if !raw.starts_with(b"\x89PNG\r\n\x1a\n") {
         return 0;
@@ -3210,7 +3218,7 @@ pub fn embedded_retained_bound(raw: &[u8]) -> u64 {
         // Fail closed at the cap (never the partial bound): the
         // prescan's `final_idat_end` may predate the real final IDAT,
         // so the post-final stop in the walk below must not use it.
-        return CAP;
+        return cap;
     }
     let mut seen_idat = false;
     // Reused raw chunk buffer: largest ancillary chunk length whose
@@ -3219,7 +3227,7 @@ pub fn embedded_retained_bound(raw: &[u8]) -> u64 {
     while rel.saturating_add(8) <= raw.len() {
         chunk_count += 1;
         if chunk_count > (1 << 20) {
-            return CAP;
+            return cap;
         }
         let chunk_len = u32::from_be_bytes([raw[rel], raw[rel + 1], raw[rel + 2], raw[rel + 3]]);
         let ty = &raw[rel + 4..rel + 8];
@@ -3230,7 +3238,7 @@ pub fn embedded_retained_bound(raw: &[u8]) -> u64 {
             // First post-final-IDAT chunk: its header is peeked, its
             // data is never read or retained. Charge header-only (0)
             // and stop — later chunks are never reached by the decode.
-            // (`prescan_exhausted` already returned CAP above; the flag
+            // (`prescan_exhausted` already returned cap above; the flag
             // guard keeps this stop from ever trusting a stale end.)
             break;
         }
@@ -3295,7 +3303,7 @@ pub fn embedded_retained_bound(raw: &[u8]) -> u64 {
                     seen_iccp = true;
                     raw_delta
                         .saturating_add(iccp_inflate_peak(
-                            embedded_iccp_profile_len(&raw[data_start..data_end]).unwrap_or(0),
+                            embedded_iccp_profile_len(&raw[data_start..data_end], cap).unwrap_or(0),
                         ))
                         .saturating_add(PNG_ENTRY_OVERHEAD_BYTES)
                 }
@@ -3368,8 +3376,8 @@ pub fn embedded_retained_bound(raw: &[u8]) -> u64 {
             _ => 0,
         };
         bound = bound.saturating_add(extra);
-        if bound >= CAP {
-            return CAP;
+        if bound >= cap {
+            return cap;
         }
         match data_start
             .saturating_add(chunk_len as usize)
@@ -3388,7 +3396,7 @@ pub fn embedded_retained_bound(raw: &[u8]) -> u64 {
         )
         .saturating_add(png_capacity_bound(ztxt_entries).saturating_mul(PNG_ENTRY_OVERHEAD_BYTES))
         .saturating_add(png_capacity_bound(txt_entries).saturating_mul(PNG_ENTRY_OVERHEAD_BYTES));
-    bound.min(CAP)
+    bound.min(cap)
 }
 
 /// Decodes a guessed-format container image (`PNG`/`JPEG`/`GIF`/`WebP`/…)
@@ -3410,8 +3418,9 @@ pub fn decode_container_image_bounded(bytes: &[u8], cap: u64) -> IoResult<image:
     }
     // Retained-input charge BEFORE `into_decoder`: construction alone
     // allocates charged buffers, so a bound that busts the budget
-    // rejects here, before that allocation.
-    let embedded_extra = embedded_retained_bound(bytes);
+    // rejects here, before that allocation. The bound saturates at
+    // THIS call's `cap`, not a fixed 512 MiB.
+    let embedded_extra = embedded_retained_bound_capped(bytes, cap);
     if embedded_extra >= cap {
         return Err(invalid(
             "Decoded image too large to convert to RGBA8 within the size cap",
@@ -3428,24 +3437,32 @@ pub fn decode_container_image_bounded(bytes: &[u8], cap: u64) -> IoResult<image:
         reader.limits(limits);
         Ok::<_, Error>(reader)
     };
-    let probe = make_reader()?;
-    let decoder = probe
-        .into_decoder()
-        .map_err(|e| invalid(format!("Container image decode failed: {e}")))?;
-    let (w, h) = decoder.dimensions();
-    let native_bpp = (decoder.color_type().bytes_per_pixel() as u64).max(1);
-    let px = u64::from(w).saturating_mul(u64::from(h));
-    let rgba_bytes = px.saturating_mul(4);
-    let mut peak_bytes = if decoder.color_type() == image::ColorType::Rgba8 {
-        rgba_bytes
-    } else {
-        px.saturating_mul(native_bpp).saturating_add(rgba_bytes)
+    // Probe in a scope: the probe decoder's retained buffers drop at
+    // the end of the block, BEFORE the second (real) decode below,
+    // so the two decoders' native/retained allocations never coexist
+    // (the peak charge above accounts them as one decode's peak).
+    let peak_bytes = {
+        let probe = make_reader()?;
+        let decoder = probe
+            .into_decoder()
+            .map_err(|e| invalid(format!("Container image decode failed: {e}")))?;
+        let (w, h) = decoder.dimensions();
+        let native_bpp = (decoder.color_type().bytes_per_pixel() as u64).max(1);
+        let px = u64::from(w).saturating_mul(u64::from(h));
+        let rgba_bytes = px.saturating_mul(4);
+        let mut peak_bytes = if decoder.color_type() == image::ColorType::Rgba8 {
+            rgba_bytes
+        } else {
+            px.saturating_mul(native_bpp).saturating_add(rgba_bytes)
+        };
+        let retained_extra = webp_retained_peak(bytes, w, h)
+            .ok_or_else(|| invalid("WebP VP8L meta-Huffman group count exceeds the limit"))?;
+        peak_bytes = peak_bytes
+            .saturating_add(retained_extra)
+            .saturating_add(embedded_extra);
+        peak_bytes
+        // `decoder` (and the probe reader behind it) drop here.
     };
-    let retained_extra = webp_retained_peak(bytes, w, h)
-        .ok_or_else(|| invalid("WebP VP8L meta-Huffman group count exceeds the limit"))?;
-    peak_bytes = peak_bytes
-        .saturating_add(retained_extra)
-        .saturating_add(embedded_extra);
     if peak_bytes > cap {
         return Err(invalid(
             "Decoded image too large to convert to RGBA8 within the size cap",
@@ -4832,7 +4849,8 @@ mod tests {
             out.extend_from_slice(payload);
         }
         // zune per-component scratch for the 800x800 4:2:0 frames below.
-        let scratch_800 = embedded_jpeg_scratch_bytes(800, &[(2, 2), (1, 1), (1, 1)]);
+        let scratch_800 =
+            embedded_jpeg_scratch_bytes(800, &[(2, 2), (1, 1), (1, 1)], 512 * 1024 * 1024);
         // JPEG: whole-input copy only (an unknown APP0 segment, one
         // SOS, entropy, EOI).
         let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0];
@@ -5082,6 +5100,14 @@ mod tests {
         }
         chunk(&mut png, b"IDAT", &[]);
         assert_eq!(embedded_retained_bound(&png), 512 * 1024 * 1024);
+        // Round-48: the capped bound saturates at the CALLER's cap,
+        // not a hard 512 MiB — a budget above 512 MiB is charged the
+        // fail-closed cap itself, never undercharged to 512 MiB.
+        assert_eq!(
+            embedded_retained_bound_capped(&png, 1024 * 1024 * 1024),
+            1024 * 1024 * 1024
+        );
+        assert_eq!(embedded_retained_bound_capped(&png, 12_345), 12_345);
         // Growth-peak helpers: capacity and old+new transient.
         assert_eq!(png_capacity_bound(0), 0);
         assert_eq!(png_capacity_bound(1), 1);

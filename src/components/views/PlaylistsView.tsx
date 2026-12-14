@@ -636,7 +636,12 @@ const exportingPlaylistsListeners = new Set<() => void>();
 const setExportingPlaylists = (value: boolean): void => {
   if (exportingPlaylistsSnapshot === value) return;
   exportingPlaylistsSnapshot = value;
-  exportingPlaylistsListeners.forEach((listener) => listener());
+  // Per-listener guarded notify over a snapshot (round-48): one throwing
+  // subscriber must never escape the reserve/release (stranding the
+  // module flag with no finally able to run) or starve the rest.
+  for (const listener of [...exportingPlaylistsListeners]) {
+    try { listener(); } catch { /* one bad listener must not block the rest */ }
+  }
 };
 const subscribeExportingPlaylists = (listener: () => void): (() => void) => {
   exportingPlaylistsListeners.add(listener);
@@ -1116,16 +1121,26 @@ export const PlaylistsView: React.FC<{
     // it aborts the save instead of overwriting blind.
     const storePlaylist = findStoredPlaylist(draft.playlistId) as Playlist | undefined;
     if (storePlaylist && draftOriginal) {
-      const storeJson = safeJsonStringify(storePlaylist);
-      const baseJson = safeJsonStringify(draftOriginal);
+      // Compare SANITIZED snapshots (round-48): draftOriginal is the
+      // snapshotPlaylistRow-normalized row the draft was opened from
+      // (trimmed id/name, canonical transition, valid items, interval
+      // fallback), while the raw store entry may carry padding, legacy
+      // transition spellings or dead items that sanitize away — a raw
+      // stringify read that as "changed elsewhere" and discarded the
+      // user's edits over a no-op. Normalize BOTH sides through the
+      // same sanitize (raw fallback only when a side cannot snapshot).
+      const normalizedStore = snapshotPlaylistRow(storePlaylist);
+      const normalizedBase = snapshotPlaylistRow(draftOriginal);
+      const storeJson = safeJsonStringify(normalizedStore ?? storePlaylist);
+      const baseJson = safeJsonStringify(normalizedBase ?? draftOriginal);
       if (storeJson === undefined || baseJson === undefined || storeJson !== baseJson) {
-        const refreshed = storeJson === undefined ? undefined : cloneViaJson(storePlaylist);
+        const refreshed = normalizedStore ? cloneViaJson(normalizedStore) : undefined;
         if (!refreshed || safeJsonStringify(refreshed) === undefined) {
           toast.error(new Error('It was changed elsewhere, so this draft was not saved. Your unsaved edits were kept — edit again and save to apply them.'), 'Playlist changed elsewhere');
           return;
         }
         setDraft(refreshed);
-        setDraftOriginal(cloneViaJson(storePlaylist));
+        setDraftOriginal(cloneViaJson(normalizedStore as Playlist));
         setDraftStash(null);
         toast.error(new Error('It was changed elsewhere, so this draft was refreshed to the saved version. Your unsaved edits were not saved — edit again and save to apply them.'), 'Playlist changed elsewhere');
         return;
@@ -1201,11 +1216,47 @@ export const PlaylistsView: React.FC<{
     // its edits are NOT what Undo restores (Undo re-saves the stored copy):
     // say so in the confirmation itself, not only in the playing note, so the
     // user does not delete expecting the draft to survive / come back.
-    const dirtyDraftForPlaylist = draft?.playlistId === p.playlistId && draftDirty;
+    const dirtyDraftForPlaylist = ((): boolean => {
+      try {
+        const draftId = draft ? safeTrimmedPlaylistId(draft) : null;
+        return !!draftId && draftId === safeTrimmedPlaylistId(p) && draftDirty;
+      } catch { return false; }
+    })();
     const deleteDetails = [
       users.length ? `${users.join(', ')} ${users.length === 1 ? 'is' : 'are'} playing it right now.` : null,
       dirtyDraftForPlaylist ? 'You have unsaved edits to this playlist open — deleting it will discard them, and Undo restores the saved version, not your edits.' : null,
     ].filter((part): part is string => part !== null);
+    // Incarnation fingerprint captured AT CONFIRM time (round-48): the
+    // sanitized content fingerprint of the LIVE store copy (falling
+    // back to the clicked row). The post-confirm recheck below aborts
+    // when the live copy's fingerprint changed while the confirm was
+    // up (edited elsewhere, or deleted + recreated under the same id
+    // with different content) instead of deleting the wrong
+    // incarnation by id alone; undoDelete rechecks it too.
+    const fingerprintOfPlaylist = (entry: unknown): string | undefined => {
+      try {
+        const snap = snapshotPlaylistRow(entry) ?? canonicalizePlaylist(entry);
+        return snap ? safeJsonStringify(snap) : undefined;
+      } catch { return undefined; }
+    };
+    const findLiveEntryForFingerprint = (): unknown => {
+      try {
+        const targetId = safeTrimmedPlaylistId(p);
+        if (!targetId) return undefined;
+        const list = storedPlaylistsList();
+        if (!list) return undefined;
+        for (const entry of list) {
+          try {
+            if (safeTrimmedPlaylistId(entry) === targetId) return entry;
+            const cp = canonicalizePlaylist(entry);
+            if (cp && rustTrim(cp.playlistId) === targetId) return entry;
+          } catch { /* skip the unreadable entry */ }
+        }
+        return undefined;
+      } catch { return undefined; }
+    };
+    let capturedDeleteFingerprint: string | undefined;
+    try { capturedDeleteFingerprint = fingerprintOfPlaylist(findLiveEntryForFingerprint() ?? p); } catch { capturedDeleteFingerprint = undefined; }
     const ok = await confirmAction(`Delete the playlist “${p.name}”?`, 'Delete playlist',
       deleteDetails.length > 0 ? deleteDetails.join(' ') : undefined);
     if (!ok) return;
@@ -1243,6 +1294,19 @@ export const PlaylistsView: React.FC<{
         if (playlistStillExists()) {
           throw new Error(`“${p.name}” already exists again, so undo did not overwrite it.`);
         }
+        // Incarnation recheck (round-48): a live entry the id-only
+        // check missed (e.g. seq-form, whose safeTrimmedPlaylistId
+        // reads null) whose fingerprint differs from the content
+        // captured at confirm is a different incarnation — undo must
+        // not overwrite it with the deleted copy.
+        let undoIncarnationBlocked = false;
+        try {
+          const liveEntryNow = findLiveEntryForFingerprint();
+          if (liveEntryNow !== undefined && fingerprintOfPlaylist(liveEntryNow) !== capturedDeleteFingerprint) undoIncarnationBlocked = true;
+        } catch { undoIncarnationBlocked = false; }
+        if (undoIncarnationBlocked) {
+          throw new Error(`“${p.name}” already exists again, so undo did not overwrite it.`);
+        }
         // Live load gate before the write: a refresh failing while the
         // Undo toast sat up must stop the stale resurrect from overwriting
         // backend changes the snapshot never saw (throwing keeps the
@@ -1263,13 +1327,27 @@ export const PlaylistsView: React.FC<{
       toast.error(new Error('This playlist was already deleted elsewhere, so it was not deleted again.'), 'Playlist deleted elsewhere');
       return;
     }
+    // Incarnation recheck (round-48): content changed under the same
+    // id while the confirm was up (edited elsewhere, or deleted +
+    // recreated with different content) — abort instead of deleting
+    // the new incarnation the user never confirmed against. An
+    // unprovable fingerprint (undefined capture) keeps the plain
+    // existence semantics above.
+    if (capturedDeleteFingerprint !== undefined) {
+      let liveFingerprint: string | undefined;
+      try { liveFingerprint = fingerprintOfPlaylist(findLiveEntryForFingerprint()); } catch { liveFingerprint = undefined; }
+      if (liveFingerprint !== capturedDeleteFingerprint) {
+        toast.error(new Error('This playlist was changed elsewhere, so it was not deleted.'), 'Playlist changed elsewhere');
+        return;
+      }
+    }
     setDeletingPlaylist(true);
     try {
       await deletePlaylist(p.playlistId);
       // Close only the exact draft object captured at delete start: a newer
       // draft object for the same playlist opened during the flight must
       // not be discarded by this completion.
-      if (draftAtDelete?.playlistId === p.playlistId && livePlaylistsDraftRef.current === draftAtDelete) closeDraft();
+      if (draftAtDelete && safeTrimmedPlaylistId(draftAtDelete) && safeTrimmedPlaylistId(draftAtDelete) === safeTrimmedPlaylistId(p) && livePlaylistsDraftRef.current === draftAtDelete) closeDraft();
       toast.info(`Deleted “${p.name}”`, undoDelete);
     } catch (err) {
       // Post-row backend failure ("Playlist deleted, but …" — the row is
@@ -1279,7 +1357,7 @@ export const PlaylistsView: React.FC<{
       const message = safeErrorMessageText(err);
       const rowGone = !playlistStillExists();
       if (message.startsWith('Playlist deleted, but') && rowGone) {
-        if (draftAtDelete?.playlistId === p.playlistId && livePlaylistsDraftRef.current === draftAtDelete) closeDraft();
+        if (draftAtDelete && safeTrimmedPlaylistId(draftAtDelete) && safeTrimmedPlaylistId(draftAtDelete) === safeTrimmedPlaylistId(p) && livePlaylistsDraftRef.current === draftAtDelete) closeDraft();
         toast.info(message, undoDelete);
       } else {
         toast.error(err, 'Could not delete');
@@ -1335,12 +1413,23 @@ export const PlaylistsView: React.FC<{
     if (!Array.isArray(livePlaylists)) {
       throw new Error('The playlists list itself is invalid, so no playlists file could be saved. Reload and try again.');
     }
+    // Canonicalize BEFORE anything reads ids/items (round-48): a
+    // seq-form playlist/item (`[id, name, …, items, …]` /
+    // `['workshop', wid]`) carries no `.playlistId`/`.kind` fields, so
+    // raw reads missed its referenced presets (the backup silently
+    // dropped them) and crashed the duplicate loop below. Canonical
+    // copies (null for invalid entries — validity below names them)
+    // drive the referenced-preset set, the item cap, the duplicate
+    // loop, and the written file.
+    const canonicalPlaylists: Array<Playlist | null> = livePlaylists.map((p) => {
+      try { return canonicalizePlaylist(p); } catch { return null; }
+    });
     const referenced = new Set<string>();
-    for (const p of livePlaylists) {
-      for (const i of safePlaylistItems(p)) {
+    for (const cp of canonicalPlaylists) {
+      if (!cp) continue;
+      for (const i of cp.items) {
         try {
-          const rec = i as { kind?: unknown; wallpaperId?: unknown } | null;
-          if (rec && rec.kind === 'workshop' && typeof rec.wallpaperId === 'string') referenced.add(rustTrim(rec.wallpaperId));
+          if (i.kind === 'workshop') referenced.add(rustTrim(i.wallpaperId));
         } catch { /* item unreadable: validity below names its playlist */ }
       }
     }
@@ -1446,10 +1535,19 @@ export const PlaylistsView: React.FC<{
       } catch { /* unreadable entry: fall through to its index label */ }
       return `#${index + 1}`;
     };
-    const overItemCapIndex = livePlaylists.findIndex((p) => safePlaylistItems(p).length > MAX_PLAYLIST_ITEMS);
+    // Item count from the canonical copy when readable (seq-form items
+    // have no `.items` to count raw); the raw count covers a canonical
+    // null caused BY the over-cap length itself.
+    const exportItemCount = (index: number): number => {
+      try {
+        const cp = canonicalPlaylists[index];
+        return cp ? cp.items.length : safePlaylistItems(livePlaylists[index]).length;
+      } catch { return 0; }
+    };
+    const overItemCapIndex = livePlaylists.findIndex((_p, index) => exportItemCount(index) > MAX_PLAYLIST_ITEMS);
     if (overItemCapIndex >= 0) {
       const overItemCap = livePlaylists[overItemCapIndex];
-      toast.error(new Error(`Playlist “${invalidEntryLabel(overItemCap, overItemCapIndex)}” has too many items to export (${safePlaylistItems(overItemCap).length}, limit ${MAX_PLAYLIST_ITEMS}): this file could not be loaded back. Remove some items first.`), 'Could not save the playlists');
+      toast.error(new Error(`Playlist “${invalidEntryLabel(overItemCap, overItemCapIndex)}” has too many items to export (${exportItemCount(overItemCapIndex)}, limit ${MAX_PLAYLIST_ITEMS}): this file could not be loaded back. Remove some items first.`), 'Could not save the playlists');
       return;
     }
     const overPropertyCapIndex = exportPresets.findIndex((preset) => safePresetPropertyCount(preset) > MAX_PRESET_PROPERTIES);
@@ -1527,7 +1625,11 @@ export const PlaylistsView: React.FC<{
     // are TWO duplicate occurrences — the `+N more` tail and the
     // it/them pronoun must judge occurrences, not the label list.
     let duplicatePlaylistCount = 0;
-    for (const p of livePlaylists) {
+    // Canonical copies (round-48): a seq-form playlist has no
+    // `.playlistId`/`.name` to trim raw — validity above already
+    // refused any null canonical copy, so every entry reads here.
+    for (const p of canonicalPlaylists) {
+      if (!p) continue;
       const trimmedId = rustTrim(p.playlistId);
       if (seenPlaylistIds.has(trimmedId)) {
         duplicatePlaylistCount += 1;
@@ -1577,7 +1679,11 @@ export const PlaylistsView: React.FC<{
       format: 'truongpaper-playlists',
       version: 1,
       exportedAt: Date.now(),
-      playlists: livePlaylists as Playlist[],
+      // Canonical map-form playlists (round-48): the file carries the
+      // same normalized copies the duplicate/cap checks judged, so a
+      // seq-form store entry cannot round-trip differently than the
+      // checks promised (validity above refused every null copy).
+      playlists: canonicalPlaylists.filter((p): p is Playlist => p !== null),
       presets: exportPresets,
       albumSlugs: exportAlbumSlugs,
     };
@@ -1620,10 +1726,14 @@ export const PlaylistsView: React.FC<{
     // to the drawer's save/delete and to this view's import/save/delete
     // guards, which all consult anyPlaylistsBusy() — an import started
     // while the export write is in flight would otherwise race it.
-    setExportingPlaylists(true);
-    const exportBusyClaimed = !isAnyPlaylistsBusy();
-    if (exportBusyClaimed) setPlaylistsBusy({ importingPlaylists: true });
+    // Reserve INSIDE the try (round-48): a throwing busy read/claim
+    // between the reserve and the try used to strand the module
+    // exporting flag forever (no finally could release it).
+    let exportBusyClaimed = false;
     try {
+      setExportingPlaylists(true);
+      exportBusyClaimed = !isAnyPlaylistsBusy();
+      if (exportBusyClaimed) setPlaylistsBusy({ importingPlaylists: true });
       const path = await saveDialog({
         defaultPath: 'truongpaper-playlists.json',
         filters: [{ name: 'TruongPaper playlists', extensions: ['json'] }],
@@ -1634,10 +1744,13 @@ export const PlaylistsView: React.FC<{
       toast.success('Playlists saved to a file');
     } catch (err) { toast.error(err, 'Could not save the playlists'); }
     finally {
-      // Release the local flag first: its settle effect refocuses Export
-      // before the shared-flag settle effect below can heading-fallback.
-      setExportingPlaylists(false);
-      if (exportBusyClaimed) setPlaylistsBusy({ importingPlaylists: false });
+      // Release BOTH flags in finally, each leg guarded (round-48): a
+      // throwing release of the first must never skip the second (or
+      // escape the click handler). Local flag first: its settle effect
+      // refocuses Export before the shared-flag settle effect below can
+      // heading-fallback.
+      try { setExportingPlaylists(false); } catch { /* release is best-effort */ }
+      try { if (exportBusyClaimed) setPlaylistsBusy({ importingPlaylists: false }); } catch { /* release is best-effort */ }
     }
   };
 

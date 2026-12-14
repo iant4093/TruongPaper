@@ -740,4 +740,99 @@ describe('round-42 #98 browser-preview installer reset', () => {
       expect(toAssetUrl('/mock-probe.jpg'), label).toContain(encodeURIComponent('/mock-probe.jpg'));
     }
   });
+
+  it('round-48 #98: DATA-DROPPING runCallback probe — a runCallback that DELIVERS but corrupts the payload is read as missing (fresh reinstall, delivery works)', async () => {
+    const internalsOf = () => (window as unknown as {
+      __TAURI_INTERNALS__: Record<string, unknown>;
+    }).__TAURI_INTERNALS__;
+    installBrowserPreviewMocksIfNeeded();
+    await invoke('settings_update', { settings: { fpsCap: 120 } });
+    expect((await invoke<{ fpsCap: unknown }>('settings_get')).fpsCap).toBe(120);
+    // The callback probe registers a sentinel and requires
+    // runCallback to deliver THAT EXACT value: a field that invokes
+    // the callback with wrong/no data passes a ran-only check but
+    // fails data-delivery — events would silently lose payloads.
+    const internals = internalsOf();
+    internals.runCallback = (id: unknown) => {
+      const cb = (internals.callbacks as Map<unknown, (d: unknown) => void>).get(id);
+      cb?.('wrong-data-48');
+    };
+    expect(() => installBrowserPreviewMocksIfNeeded()).not.toThrow();
+    // Dead callback pair = missing: full reinstall, fresh seed.
+    expect((await invoke<{ fpsCap: unknown }>('settings_get')).fpsCap).toBe(60);
+    let delivered: unknown = null;
+    const un = await listen('round48-data-drop', (e: { payload: unknown }) => { delivered = e.payload; });
+    try {
+      await emit('round48-data-drop', { probe: 'payload-48' });
+      expect(delivered).toEqual({ probe: 'payload-48' });
+    } finally {
+      un();
+    }
+  });
+
+  it('round-48 #98: ASYNC-REJECTING invoke probe — a thenable invoke that rejects forces reinstall on probe settle (promise resolves, dead invoke never re-probed)', async () => {
+    const internalsOf = () => (window as unknown as {
+      __TAURI_INTERNALS__: Record<string, unknown>;
+    }).__TAURI_INTERNALS__;
+    installBrowserPreviewMocksIfNeeded();
+    await invoke('settings_update', { settings: { fpsCap: 120 } });
+    expect((await invoke<{ fpsCap: unknown }>('settings_get')).fpsCap).toBe(120);
+    let deadCalls = 0;
+    const deadInvoke = async (): Promise<never> => {
+      deadCalls += 1;
+      throw new Error('async invoke dead48');
+    };
+    internalsOf().invoke = deadInvoke;
+    // The sync install trusts the thenable provisionally; the
+    // returned promise settles the probe: the rejection marks the
+    // invoke dead and reinstalls BEFORE the promise resolves (and
+    // the promise itself never rejects).
+    await expect(installBrowserPreviewMocksIfNeeded()).resolves.toBeUndefined();
+    expect((await invoke<{ fpsCap: unknown }>('settings_get')).fpsCap).toBe(60);
+    const deadCallsAfterProbe = deadCalls;
+    expect(deadCallsAfterProbe).toBeGreaterThanOrEqual(1);
+    // A later installer call must not re-probe the dead function.
+    await installBrowserPreviewMocksIfNeeded();
+    expect(deadCalls).toBe(deadCallsAfterProbe);
+    expect((await invoke<{ fpsCap: unknown }>('settings_get')).fpsCap).toBe(60);
+  });
+
+  it('round-48 #98 LAST LEG: NON-CONFIGURABLE window internals fields — wholesale replace refuses, per-field repair lands a usable install on the EXISTING holders (no throw escapes)', async () => {
+    // LAST in file: the window fields defined here stay
+    // non-configurable for the rest of this file's jsdom realm.
+    installBrowserPreviewMocksIfNeeded();
+    await invoke('settings_update', { settings: { fpsCap: 120 } });
+    expect((await invoke<{ fpsCap: unknown }>('settings_get')).fpsCap).toBe(120);
+    const internalsHolder: Record<string, unknown> = {};
+    const eventHolder: Record<string, unknown> = {};
+    Object.defineProperty(window, '__TAURI_INTERNALS__', {
+      value: internalsHolder, writable: false, configurable: false, enumerable: true,
+    });
+    Object.defineProperty(window, '__TAURI_EVENT_PLUGIN_INTERNALS__', {
+      value: eventHolder, writable: false, configurable: false, enumerable: true,
+    });
+    expect(() => installBrowserPreviewMocksIfNeeded()).not.toThrow();
+    // The holders are the SAME objects (wholesale replace refused);
+    // every field that can land was repaired directly onto them.
+    expect((window as unknown as { __TAURI_INTERNALS__: unknown }).__TAURI_INTERNALS__).toBe(internalsHolder);
+    expect((window as unknown as { __TAURI_EVENT_PLUGIN_INTERNALS__: unknown }).__TAURI_EVENT_PLUGIN_INTERNALS__).toBe(eventHolder);
+    expect(typeof internalsHolder.invoke).toBe('function');
+    expect(typeof internalsHolder.runCallback).toBe('function');
+    expect(typeof eventHolder.unregisterListener).toBe('function');
+    // Fresh backend on the repaired invoke; conversion repaired too.
+    expect((await invoke<{ fpsCap: unknown }>('settings_get')).fpsCap).toBe(60);
+    expect(toAssetUrl('/mock-probe.jpg')).toContain(encodeURIComponent('/mock-probe.jpg'));
+    expect(getCurrentWindow().label).toBe('main');
+    let delivered = 0;
+    const un = await listen('round48-nc-window', () => { delivered += 1; });
+    try {
+      await emit('round48-nc-window', {});
+      expect(delivered).toBe(1);
+      expect(() => un()).not.toThrow();
+      await emit('round48-nc-window', {});
+      expect(delivered).toBe(1);
+    } finally {
+      try { un(); } catch { /* already unlistened */ }
+    }
+  });
 });

@@ -997,12 +997,12 @@ fn fs_layer_color(in: VsOut) -> @location(0) vec4<f32> {
     switch mode {
         case 1, 5: { rgb = min(b, l); }
         case 2: { rgb = b * l; }
-        case 3: { rgb = 1.0 - min(vec3(1.0), (1.0 - b) / max(l, vec3(1e-4))); }
+        case 3: { rgb = select(1.0 - min(vec3(1.0), (1.0 - clamp(b, vec3(0.0), vec3(1.0))) / l), l, l <= vec3(0.0)); }
         case 4: { rgb = max(b + l - 1.0, vec3(0.0)); }
         case 20: { rgb = max(b - l, vec3(0.0)); }
         case 6, 10: { rgb = max(b, l); }
         case 7: { rgb = b + l - b * l; }
-        case 8: { rgb = min(vec3(1.0), b / max(1.0 - l, vec3(1e-4))); }
+        case 8: { rgb = select(min(vec3(1.0), b / max(1.0 - l, vec3(1e-4))), l, l >= vec3(1.0)); }
         case 9: { rgb = b + l; }
         case 11: { rgb = mix(2.0 * b * l, 1.0 - 2.0 * (1.0 - b) * (1.0 - l), step(vec3(0.5), b)); }
         case 12: {
@@ -4164,7 +4164,10 @@ fn layer_vertex_layout(attrs: &[wgpu::VertexAttribute]) -> wgpu::VertexBufferLay
 
 const COMPOSITE_ATTRS: [wgpu::VertexAttribute; 2] =
     wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2];
-const PARTICLE_ATTRS: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![
+/// Production `SpriteParticleVertex` layout (68-byte stride), shared
+/// with the smoke example's hand-built particle pipelines so they
+/// validate the exact attributes production draws with.
+pub const PARTICLE_ATTRS: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![
     0 => Float32x3, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32x2
 ];
 
@@ -7138,8 +7141,16 @@ impl SceneRenderer {
 
         let mut local_diag: Vec<String> = Vec::new();
         local_diag.extend(plan.diagnostics.iter().cloned());
+        // Shader-comment defaults naming `_rt_FullFrameBuffer` count
+        // too: an empty slot filled from the base shader's default
+        // binds the full-frame copy (`insert_base_default_binding`),
+        // so the flag (and with it `members_need_full_frame`, which
+        // reads this flag) must include the resolved default slots.
         let base_uses_full_frame = matches!(&layer.kind, SceneLayerKind::Image { texture_paths, .. }
-            if texture_paths.iter().flatten().any(|p| p == RT_FULL_FRAME_BUFFER));
+            if texture_paths.iter().flatten().any(|p| p == RT_FULL_FRAME_BUFFER))
+            || base_default_slots
+                .iter()
+                .any(|(_, raw)| raw.trim() == RT_FULL_FRAME_BUFFER);
         let (mut base, mut base_copy, mut base_uv) = (None, None, [1.0f32, 1.0]);
         let mut fallback_sprite_quad: Option<[LayerVertex; 4]> = None;
         if samples_scene {

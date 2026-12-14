@@ -3603,8 +3603,11 @@ describe('store → invoke() contract', () => {
     expect(first).not.toBe(second);
     const migrated = legacyAlbumsToMigrate([first, second], []);
     expect(migrated).toEqual([first, second]);
-    expect(migrated[0]).toBe(first);
-    expect(migrated[1]).toBe(second);
+    // Round-48: entries are single-read SNAPSHOT copies (prod
+    // snapshotSavedAlbumFields), not the source objects — content
+    // is pinned above; identity is explicitly NOT the contract.
+    expect(migrated[0]).not.toBe(first);
+    expect(migrated[1]).not.toBe(second);
     // With the slug known to the backend, BOTH distinct objects are skipped.
     expect(legacyAlbumsToMigrate([first, second], [{ albumSlug: 'cape-horn' } as never])).toEqual([]);
   });
@@ -3623,7 +3626,7 @@ describe('store → invoke() contract', () => {
     // must re-run add+toggle even though the backend already has the slug.
     const retried = legacyAlbumsToMigrate([disabledLocal], [backendEnabledRetry]);
     expect(retried).toEqual([disabledLocal]);
-    expect(retried[0]).toBe(disabledLocal);
+    expect(retried[0]).not.toBe(disabledLocal); // snapshot copy (round-48 prod)
     // Once the backend copy is disabled too, the retry is done: excluded.
     expect(legacyAlbumsToMigrate([disabledLocal], [backendDisabledRetry])).toEqual([]);
     // Enabled/unflagged legacy records never re-enter for a known slug,
@@ -3649,7 +3652,7 @@ describe('store → invoke() contract', () => {
     ] as never[];
     const migrated = legacyAlbumsToMigrate([valid, ...malformed], []);
     expect(migrated).toEqual([valid]);
-    expect(migrated[0]).toBe(valid);
+    expect(migrated[0]).not.toBe(valid); // snapshot copy (round-48 prod)
     // Malformed entries also cannot resurrect a backend-known slug.
     expect(legacyAlbumsToMigrate([...malformed, { albumSlug: 'known' } as never], [{ albumSlug: 'known' } as never])).toEqual([]);
   });
@@ -7760,5 +7763,508 @@ describe('round-47 #91 store/mock legs (final variants)', () => {
         unsubscribe();
       }
     }
+  });
+});
+
+describe('round-48 #91 store/mock legs', () => {
+  it('truthy-NONBOOLEAN application_is_trusted (known-local gate): "yes"/1/{…} still PARK — only ===true skips the park', async () => {
+    const verdicts: Array<{ label: string; value: unknown }> = [
+      { label: 'string yes', value: 'yes' },
+      { label: 'number 1', value: 1 },
+      { label: 'object', value: { trusted: true } },
+    ];
+    for (const { label, value } of verdicts) {
+      invokeMock.mockClear();
+      const appId = `workshop:trust48-${label.length}-${label.charCodeAt(0)}`;
+      const mon = `M-trust48-${label.length}`;
+      useAppStore.setState({
+        monitors: [{ monitorId: mon, userPaused: false, activeSource: { kind: 'photo_api' } } as never],
+        wallpapers: [{ wallpaperId: appId, title: 'Truth48 App', type: 'application', userProperties: {}, adjustments: {} } as never],
+        pendingUntrustedApplication: null,
+      });
+      invokeMock.mockImplementation(async (cmd: string) => {
+        if (cmd === 'application_is_trusted') return value;
+        if (cmd === 'application_fingerprint') return 'fp-truth48';
+        return responses[cmd] ?? null;
+      });
+      await expect(useAppStore.getState().applyMonitorSource(mon, { kind: 'workshop', wallpaperId: appId }), label)
+        .rejects.toMatchObject({ name: 'CancelledError' });
+      // Parked, not applied: a truthiness mutant would skip the park
+      // and issue monitor_apply_wallpaper for unreviewed bytes.
+      expect(useAppStore.getState().pendingUntrustedApplication, label).toMatchObject({
+        wallpaperId: appId, monitorId: mon, fingerprint: 'fp-truth48', expectedFingerprint: 'fp-truth48',
+      });
+      expect(calls().some(([cmd]) => cmd === 'monitor_apply_wallpaper'), label).toBe(false);
+      expect(calls().filter(([cmd]) => cmd === 'application_fingerprint'), label).toHaveLength(1);
+      useAppStore.getState().dismissUntrustedApplication();
+      // Control twin: real boolean true applies (no park).
+      invokeMock.mockImplementation(async (cmd: string) => {
+        if (cmd === 'application_is_trusted') return true;
+        if (cmd === 'monitors_list') return [{ monitorId: mon, userPaused: false, activeSource: { kind: 'workshop', wallpaperId: appId }, activeWallpaperId: appId }];
+        return responses[cmd] ?? null;
+      });
+      await useAppStore.getState().applyMonitorSource(mon, { kind: 'workshop', wallpaperId: appId });
+      expect(calls().some(([cmd]) => cmd === 'monitor_apply_wallpaper'), `${label} control`).toBe(true);
+      expect(useAppStore.getState().pendingUntrustedApplication, `${label} control`).toBeNull();
+    }
+  });
+
+  it('truthy-NONBOOLEAN application_is_trusted (probe gate + confirm gate): probe parks on 1; confirm records trust instead of shortcutting on "true"', async () => {
+    // Probe gate: locally-unknown app, fingerprint readable, verdict 1.
+    const probeId = 'workshop:trust48-probe';
+    useAppStore.setState({
+      monitors: [{ monitorId: 'M1', userPaused: false, activeSource: { kind: 'photo_api' } } as never],
+      wallpapers: [],
+      pendingUntrustedApplication: null,
+    });
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'library_list_wallpapers') return [];
+      if (cmd === 'application_fingerprint') return 'fp-probe48';
+      if (cmd === 'application_is_trusted') return 1;
+      return responses[cmd] ?? null;
+    });
+    await expect(useAppStore.getState().applyMonitorSource('M1', { kind: 'workshop', wallpaperId: probeId }))
+      .rejects.toMatchObject({ name: 'CancelledError' });
+    expect(useAppStore.getState().pendingUntrustedApplication).toMatchObject({
+      wallpaperId: probeId, fingerprint: 'fp-probe48', probeParked: true,
+    });
+    expect(calls().some(([cmd]) => cmd === 'monitor_apply_wallpaper')).toBe(false);
+    useAppStore.getState().dismissUntrustedApplication();
+
+    // Confirm gate: seeded park; first verdict is the STRING "true"
+    // (truthy, not ===true) — confirm must RECORD trust via
+    // set_trusted, not take the already-trusted shortcut (which
+    // would compare fingerprints and replay without recording).
+    const appId = 'workshop:trust48-confirm';
+    let recorded = false;
+    useAppStore.setState({
+      monitors: [{ monitorId: 'M1', userPaused: false, activeSource: { kind: 'photo_api' } } as never],
+      wallpapers: [{ wallpaperId: appId, title: 'Confirm48 App', type: 'application', userProperties: {}, adjustments: {} } as never],
+      pendingUntrustedApplication: {
+        wallpaperId: appId, monitorId: 'M1', source: { kind: 'workshop', wallpaperId: appId },
+        fingerprint: 'fp-confirm48', expectedFingerprint: 'fp-confirm48',
+      } as never,
+    });
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'application_is_trusted') return recorded ? true : 'true';
+      if (cmd === 'application_fingerprint') return 'fp-confirm48';
+      if (cmd === 'application_set_trusted') { recorded = true; return null; }
+      if (cmd === 'monitors_list') return [{ monitorId: 'M1', userPaused: false, activeSource: { kind: 'workshop', wallpaperId: appId }, activeWallpaperId: appId }];
+      return responses[cmd] ?? null;
+    });
+    invokeMock.mockClear();
+    await useAppStore.getState().confirmApplicationTrust(appId);
+    expect(calls().filter(([cmd]) => cmd === 'application_set_trusted')).toEqual([
+      ['application_set_trusted', { wallpaperId: appId, expectedFingerprint: 'fp-confirm48' }],
+    ]);
+    expect(calls().some(([cmd]) => cmd === 'monitor_apply_wallpaper')).toBe(true);
+    expect(useAppStore.getState().pendingUntrustedApplication).toBeNull();
+  });
+
+  it('whitespace fingerprint legs (store paths): known-park whitespace aborts before prompting; probe whitespace falls through to apply; confirm skips whitespace fields, all-whitespace refuses, shortcut whitespace falls through to set_trusted', async () => {
+    // Known-local park: Rust-whitespace-only fingerprint (space+NBSP+
+    // NEL+tab) is MISSING — abort BEFORE any park/apply.
+    const appId = 'workshop:ws48-known';
+    useAppStore.setState({
+      monitors: [{ monitorId: 'M1', userPaused: false, activeSource: { kind: 'photo_api' } } as never],
+      wallpapers: [{ wallpaperId: appId, title: 'Ws48 App', type: 'application', userProperties: {}, adjustments: {} } as never],
+      pendingUntrustedApplication: null,
+    });
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'application_is_trusted') return false;
+      if (cmd === 'application_fingerprint') return ' \u00a0\u0085\t ';
+      return responses[cmd] ?? null;
+    });
+    invokeMock.mockClear();
+    await expect(useAppStore.getState().applyMonitorSource('M1', { kind: 'workshop', wallpaperId: appId }))
+      .rejects.toThrow(/Could not read the current executable fingerprint/);
+    expect(useAppStore.getState().pendingUntrustedApplication).toBeNull();
+    expect(calls().some(([cmd]) => cmd === 'monitor_apply_wallpaper')).toBe(false);
+    expect(calls().filter(([cmd]) => cmd === 'application_is_trusted')).toHaveLength(1);
+    expect(calls().filter(([cmd]) => cmd === 'application_fingerprint')).toHaveLength(1);
+
+    // Probe path: locally unknown, list miss (not failure),
+    // whitespace fingerprint → no park, no trust check; the normal
+    // apply proceeds so the backend surfaces its own verdict.
+    const probeId = 'workshop:ws48-probe';
+    useAppStore.setState({ wallpapers: [], pendingUntrustedApplication: null });
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'library_list_wallpapers') return [];
+      if (cmd === 'application_fingerprint') return '   ';
+      if (cmd === 'monitors_list') return [{ monitorId: 'M1', userPaused: false, activeSource: { kind: 'workshop', wallpaperId: probeId }, activeWallpaperId: probeId }];
+      return responses[cmd] ?? null;
+    });
+    invokeMock.mockClear();
+    await useAppStore.getState().applyMonitorSource('M1', { kind: 'workshop', wallpaperId: probeId });
+    expect(calls().map(([cmd]) => cmd)).toEqual([
+      'library_list_wallpapers', 'application_fingerprint', 'monitor_apply_wallpaper', 'monitors_list',
+    ]);
+    expect(useAppStore.getState().pendingUntrustedApplication).toBeNull();
+
+    // Confirm: whitespace expected fields are SKIPPED in order; the
+    // first Rust-non-blank field (fingerprintSha256) binds consent.
+    const confId = 'workshop:ws48-confirm';
+    let recorded48 = false;
+    useAppStore.setState({
+      wallpapers: [{ wallpaperId: confId, title: 'Ws48 Confirm', type: 'application', userProperties: {}, adjustments: {} } as never],
+      pendingUntrustedApplication: {
+        wallpaperId: confId, monitorId: 'M1', source: { kind: 'workshop', wallpaperId: confId },
+        fingerprint: '\u0085', expectedFingerprint: '   ', fingerprintSha256: 'fp-sha48', sha256: 'fp-sha48',
+      } as never,
+    });
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'application_is_trusted') return recorded48;
+      if (cmd === 'application_set_trusted') { recorded48 = true; return null; }
+      if (cmd === 'monitors_list') return [{ monitorId: 'M1', userPaused: false, activeSource: { kind: 'workshop', wallpaperId: confId }, activeWallpaperId: confId }];
+      return responses[cmd] ?? null;
+    });
+    invokeMock.mockClear();
+    await useAppStore.getState().confirmApplicationTrust(confId);
+    expect(calls().filter(([cmd]) => cmd === 'application_set_trusted')).toEqual([
+      ['application_set_trusted', { wallpaperId: confId, expectedFingerprint: 'fp-sha48' }],
+    ]);
+    expect(useAppStore.getState().pendingUntrustedApplication).toBeNull();
+
+    // Confirm: EVERY candidate whitespace-only → require-re-park
+    // refusal (no set_trusted, slot cleared, no apply).
+    const blankId = 'workshop:ws48-blank';
+    useAppStore.setState({
+      pendingUntrustedApplication: {
+        wallpaperId: blankId, monitorId: 'M1', source: { kind: 'workshop', wallpaperId: blankId },
+        fingerprint: ' ', expectedFingerprint: '\u00a0', fingerprintSha256: '', sha256: '\t',
+      } as never,
+    });
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'application_is_trusted') return false;
+      if (cmd === 'application_set_trusted') throw new Error('set_trusted must not be reached with no captured fingerprint');
+      return responses[cmd] ?? null;
+    });
+    invokeMock.mockClear();
+    await expect(useAppStore.getState().confirmApplicationTrust(blankId))
+      .rejects.toThrow(/No executable fingerprint was captured/);
+    expect(calls().some(([cmd]) => cmd === 'application_set_trusted')).toBe(false);
+    expect(calls().some(([cmd]) => cmd === 'monitor_apply_wallpaper')).toBe(false);
+    expect(useAppStore.getState().pendingUntrustedApplication).toBeNull();
+
+    // Confirm shortcut: trusted=true but current fingerprint reads
+    // whitespace-only → reads as MISSING, so the shortcut falls
+    // through to recording trust (set_trusted) instead of applying
+    // on an unverifiable shortcut.
+    const shortId = 'workshop:ws48-shortcut';
+    useAppStore.setState({
+      wallpapers: [{ wallpaperId: shortId, title: 'Ws48 Shortcut', type: 'application', userProperties: {}, adjustments: {} } as never],
+      pendingUntrustedApplication: {
+        wallpaperId: shortId, monitorId: 'M1', source: { kind: 'workshop', wallpaperId: shortId },
+        fingerprint: 'fp-short48', expectedFingerprint: 'fp-short48',
+      } as never,
+    });
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'application_is_trusted') return true;
+      if (cmd === 'application_fingerprint') return '  \u0085 ';
+      if (cmd === 'application_set_trusted') return null;
+      if (cmd === 'monitors_list') return [{ monitorId: 'M1', userPaused: false, activeSource: { kind: 'workshop', wallpaperId: shortId }, activeWallpaperId: shortId }];
+      return responses[cmd] ?? null;
+    });
+    invokeMock.mockClear();
+    await useAppStore.getState().confirmApplicationTrust(shortId);
+    expect(calls().filter(([cmd]) => cmd === 'application_set_trusted')).toEqual([
+      ['application_set_trusted', { wallpaperId: shortId, expectedFingerprint: 'fp-short48' }],
+    ]);
+    expect(calls().some(([cmd]) => cmd === 'monitor_apply_wallpaper')).toBe(true);
+    expect(useAppStore.getState().pendingUntrustedApplication).toBeNull();
+  });
+
+  it('loadAll malformed photo/settings legs (full): null/array/string/number slices soft-fail in place (prior kept by identity, other slice lands, loaded settles)', async () => {
+    const priorPhoto = { ...status, cachedBytes: 11148 };
+    const priorSettings = { transitionType: 'crossfade', fpsCap: 30 } as never;
+    for (const garbage of [null, [], 'not-a-status', 42]) {
+      useAppStore.setState({ photoStatus: priorPhoto, settings: priorSettings, loaded: false, loadFailed: false });
+      responses.photo_get_status = garbage as never;
+      responses.settings_get = { transitionType: 'blur_dissolve', fpsCap: 61 };
+      await expect(useAppStore.getState().refreshAll()).resolves.toBeUndefined();
+      const s = useAppStore.getState();
+      expect(s.loaded).toBe(true);
+      expect(s.loadFailed).toBe(false);
+      expect(s.photoStatus).toBe(priorPhoto);
+      expect(s.settings).toMatchObject({ fpsCap: 61 });
+    }
+    for (const garbage of [null, [], 42]) {
+      const landedPhoto = { ...status, cachedBytes: 22248 };
+      useAppStore.setState({ photoStatus: null, settings: priorSettings, loaded: false, loadFailed: false });
+      responses.photo_get_status = landedPhoto;
+      responses.settings_get = garbage as never;
+      await expect(useAppStore.getState().refreshAll()).resolves.toBeUndefined();
+      const s = useAppStore.getState();
+      expect(s.loaded).toBe(true);
+      expect(s.settings).toBe(priorSettings);
+      expect(s.photoStatus).toEqual(landedPhoto);
+    }
+    // Both malformed at once: both priors stand, the load still settles.
+    useAppStore.setState({ photoStatus: priorPhoto, settings: priorSettings, loaded: false, loadFailed: false });
+    responses.photo_get_status = null;
+    responses.settings_get = 'garbage-settings' as never;
+    await expect(useAppStore.getState().refreshAll()).resolves.toBeUndefined();
+    expect(useAppStore.getState().photoStatus).toBe(priorPhoto);
+    expect(useAppStore.getState().settings).toBe(priorSettings);
+    expect(useAppStore.getState().loaded).toBe(true);
+    delete responses.photo_get_status;
+    delete responses.settings_get;
+  });
+
+  it('settings://changed malformed legs: null/array/string/number/null-event/throwing-payload never land/publish/queue; a later valid payload still lands', async () => {
+    await useAppStore.getState().initAppListeners();
+    const seed = { fpsCap: 30, transitionType: 'crossfade' } as never;
+    useAppStore.setState({ settings: seed });
+    const changed = listeners.get('settings://changed')!;
+    for (const garbage of [null, [], 'not-settings', 42, undefined]) {
+      expect(() => changed({ payload: garbage as never })).not.toThrow();
+      expect(useAppStore.getState().settings).toBe(seed);
+    }
+    expect(() => changed(null as never)).not.toThrow();
+    expect(useAppStore.getState().settings).toBe(seed);
+    const hostileEvent: Record<string, unknown> = {};
+    Object.defineProperty(hostileEvent, 'payload', {
+      configurable: true,
+      get() { throw new Error('settings payload getter exploded48'); },
+    });
+    expect(() => changed(hostileEvent as never)).not.toThrow();
+    expect(useAppStore.getState().settings).toBe(seed);
+    // No seq/published poisoning: the next VALID broadcast lands.
+    changed({ payload: { fpsCap: 55, transitionType: 'crossfade' } as never });
+    expect(useAppStore.getState().settings).toMatchObject({ fpsCap: 55 });
+
+    // Mid-write: a malformed arrival must not QUEUE (guard precedes
+    // queueing) — the write's single success read publishes, with no
+    // consumption re-read for the garbage.
+    useAppStore.setState({ settings: { fpsCap: 30 } as never });
+    let releaseWrite!: () => void;
+    const writeGate = new Promise<void>((resolve) => { releaseWrite = resolve; });
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'settings_update') { await writeGate; return null; }
+      if (cmd === 'settings_get') return { fpsCap: 99 };
+      return null;
+    });
+    invokeMock.mockClear();
+    const write = useAppStore.getState().updateSettings({ fpsCap: 99 } as never);
+    changed({ payload: null as never });
+    changed({ payload: ['garbage'] as never });
+    releaseWrite();
+    await write;
+    expect(useAppStore.getState().settings).toMatchObject({ fpsCap: 99 });
+    expect(calls().map(([cmd]) => cmd)).toEqual(['settings_update', 'settings_get']);
+  });
+
+  it('isValidWallpaperList remaining site — applyPreset re-list: numeric-title/null/non-array re-lists reject with the malformed-list error, prior wallpapers untouched', async () => {
+    const prior = [{ wallpaperId: 'workshop:1', title: 'Keep48', userProperties: { rain_speed: 0.1 }, adjustments: { volume: 1 } } as never];
+    for (const payload of [
+      [{ wallpaperId: 'workshop:1', title: 42 }],
+      [null],
+      [{ wallpaperId: 'workshop:1', title: 'Ok48' }, { wallpaperId: 42 }],
+      { not: 'an-array' },
+    ]) {
+      useAppStore.setState({ wallpapers: prior, presetsByWallpaper: { 'workshop:1': [] } });
+      invokeMock.mockImplementation(async (cmd: string) => {
+        if (cmd === 'library_list_wallpapers') return payload;
+        return responses[cmd] ?? null;
+      });
+      invokeMock.mockClear();
+      await expect(useAppStore.getState().applyPreset('workshop:1', 'unknown48'))
+        .rejects.toThrow('library_list_wallpapers returned a malformed wallpaper list');
+      expect(useAppStore.getState().wallpapers).toEqual(prior);
+      expect(calls().map(([cmd]) => cmd)).toEqual(['wallpaper_apply_preset', 'library_list_wallpapers']);
+    }
+  });
+
+  it('isValidWallpaperList remaining site — applyMonitorSource fetch: malformed list is a FAILED fetch (probe decides: valid fingerprint parks probe-style with NO upsert; unreadable fingerprint aborts; trusted applies un-upserted)', async () => {
+    const mon = 'M-fetch48';
+    const seedLocalMiss = (_appId: string) => useAppStore.setState({
+      monitors: [{ monitorId: mon, userPaused: false, activeSource: { kind: 'photo_api' } } as never],
+      wallpapers: [],
+      pendingUntrustedApplication: null,
+    });
+    // A — malformed list + readable fingerprint + untrusted → probe park.
+    {
+      const appId = 'workshop:fetch48-a';
+      seedLocalMiss(appId);
+      invokeMock.mockImplementation(async (cmd: string) => {
+        if (cmd === 'library_list_wallpapers') return [{ wallpaperId: 42, title: 'Bad48' }];
+        if (cmd === 'application_fingerprint') return 'fp-fetch48-a';
+        if (cmd === 'application_is_trusted') return false;
+        return responses[cmd] ?? null;
+      });
+      invokeMock.mockClear();
+      await expect(useAppStore.getState().applyMonitorSource(mon, { kind: 'workshop', wallpaperId: appId }))
+        .rejects.toMatchObject({ name: 'CancelledError' });
+      expect(calls().map(([cmd]) => cmd)).toEqual([
+        'library_list_wallpapers', 'application_fingerprint', 'application_is_trusted',
+      ]);
+      expect(useAppStore.getState().pendingUntrustedApplication).toMatchObject({
+        wallpaperId: appId, fingerprint: 'fp-fetch48-a', probeParked: true,
+      });
+      // NOTHING was upserted from the malformed list.
+      expect(useAppStore.getState().wallpapers).toEqual([]);
+      useAppStore.getState().dismissUntrustedApplication();
+    }
+    // B — malformed list (non-array) + unreadable fingerprint →
+    // abort like a failed fetch, never a blind apply.
+    {
+      const appId = 'workshop:fetch48-b';
+      seedLocalMiss(appId);
+      invokeMock.mockImplementation(async (cmd: string) => {
+        if (cmd === 'library_list_wallpapers') return 'not-a-list';
+        if (cmd === 'application_fingerprint') throw new Error('fp down48');
+        return responses[cmd] ?? null;
+      });
+      invokeMock.mockClear();
+      await expect(useAppStore.getState().applyMonitorSource(mon, { kind: 'workshop', wallpaperId: appId }))
+        .rejects.toThrow(/Could not read the current executable fingerprint/);
+      expect(useAppStore.getState().pendingUntrustedApplication).toBeNull();
+      expect(calls().some(([cmd]) => cmd === 'monitor_apply_wallpaper')).toBe(false);
+      expect(calls().some(([cmd]) => cmd === 'application_is_trusted')).toBe(false);
+    }
+    // C — malformed list + readable fingerprint + TRUSTED → applies,
+    // still without upserting anything from the malformed list.
+    {
+      const appId = 'workshop:fetch48-c';
+      seedLocalMiss(appId);
+      invokeMock.mockImplementation(async (cmd: string) => {
+        if (cmd === 'library_list_wallpapers') return [null];
+        if (cmd === 'application_fingerprint') return 'fp-fetch48-c';
+        if (cmd === 'application_is_trusted') return true;
+        if (cmd === 'monitors_list') return [{ monitorId: mon, userPaused: false, activeSource: { kind: 'workshop', wallpaperId: appId }, activeWallpaperId: appId }];
+        return responses[cmd] ?? null;
+      });
+      invokeMock.mockClear();
+      await useAppStore.getState().applyMonitorSource(mon, { kind: 'workshop', wallpaperId: appId });
+      expect(calls().filter(([cmd]) => cmd === 'monitor_apply_wallpaper')).toEqual([
+        ['monitor_apply_wallpaper', { monitorId: mon, source: { kind: 'workshop', wallpaperId: appId } }],
+      ]);
+      expect(useAppStore.getState().pendingUntrustedApplication).toBeNull();
+      expect(useAppStore.getState().wallpapers).toEqual([]);
+    }
+  });
+
+  it('wallpaper://changed per-half guards: throwing albumSlug keeps the wallpaper half; throwing wallpaperId keeps the photo half (monitor/source lands in both, listener never throws)', async () => {
+    await useAppStore.getState().initAppListeners();
+    const priorPhoto = { id: 'photo-prior48', albumSlug: 'prior-album-48' } as never;
+    useAppStore.setState({
+      wallpapers: [{ wallpaperId: 'workshop:keep48', title: 'Keep48', userProperties: {}, adjustments: {} } as never],
+      monitors: [{ monitorId: 'M1', userPaused: false, activeSource: { kind: 'photo_api' }, activeWallpaperId: null } as never],
+      photoStatus: { ...status, currentPhotoByMonitor: { M1: priorPhoto } },
+    });
+    const changed = listeners.get('wallpaper://changed')!;
+    // A — valid wallpaper fields, THROWING albumSlug: wallpaper half
+    // upserts; photo half degrades to null (never the prior photo).
+    {
+      const itemA: Record<string, unknown> = { wallpaperId: 'workshop:half48-a', title: 'Half48 A', type: 'video' };
+      Object.defineProperty(itemA, 'albumSlug', {
+        configurable: true, enumerable: true,
+        get() { throw new Error('albumSlug getter exploded48a'); },
+      });
+      expect(() => changed({
+        payload: {
+          monitorId: 'M1',
+          source: { kind: 'workshop', wallpaperId: 'workshop:half48-a' },
+          currentItem: itemA,
+          transitionUsed: 'crossfade',
+        } as never,
+      })).not.toThrow();
+      const s = useAppStore.getState();
+      expect(s.monitors[0].activeSource).toEqual({ kind: 'workshop', wallpaperId: 'workshop:half48-a' });
+      expect(s.wallpapers.find((w) => w.wallpaperId === 'workshop:half48-a')?.title).toBe('Half48 A');
+      expect(s.photoStatus!.currentPhotoByMonitor.M1).toBeNull();
+    }
+    // B — THROWING wallpaperId, valid albumSlug: wallpaper half is
+    // "no item" (no upsert, activeWallpaperId null); photo half
+    // lands the very currentItem; monitor/source still lands.
+    {
+      const itemB: Record<string, unknown> = { title: 'Half48 B', type: 'photo', albumSlug: 'half-album-48' };
+      Object.defineProperty(itemB, 'wallpaperId', {
+        configurable: true, enumerable: true,
+        get() { throw new Error('wallpaperId getter exploded48b'); },
+      });
+      const beforeIds = useAppStore.getState().wallpapers.map((w) => w.wallpaperId);
+      expect(() => changed({
+        payload: {
+          monitorId: 'M1',
+          source: { kind: 'workshop', wallpaperId: 'workshop:half48-b' },
+          currentItem: itemB,
+          transitionUsed: 'crossfade',
+        } as never,
+      })).not.toThrow();
+      const s = useAppStore.getState();
+      expect(s.monitors[0].activeSource).toEqual({ kind: 'workshop', wallpaperId: 'workshop:half48-b' });
+      expect(s.monitors[0].activeWallpaperId).toBeNull();
+      expect(s.wallpapers.map((w) => w.wallpaperId)).toEqual(beforeIds);
+      expect(s.photoStatus!.currentPhotoByMonitor.M1).toBe(itemB as never);
+    }
+  });
+
+  it('wallpaper://diagnostics malformed payload legs: every garbage shape drops BEFORE any arrival record (gated-load prune witness); non-string message elements land verbatim', async () => {
+    await useAppStore.getState().initAppListeners();
+    useAppStore.setState({ diagnosticsByWallpaper: { 'workshop:1': ['keep48'] } });
+    const diagnostics = listeners.get('wallpaper://diagnostics')!;
+    const throwingMessages: Record<string, unknown> = { wallpaperId: 'workshop:1' };
+    Object.defineProperty(throwingMessages, 'messages', {
+      configurable: true, enumerable: true,
+      get() { throw new Error('messages getter exploded48'); },
+    });
+    const throwingWid: Record<string, unknown> = { messages: ['x'] };
+    Object.defineProperty(throwingWid, 'wallpaperId', {
+      configurable: true, enumerable: true,
+      get() { throw new Error('diagnostics wid getter exploded48'); },
+    });
+    const garbageEvents: unknown[] = [
+      null,
+      { payload: null },
+      { payload: [] },
+      { payload: { wallpaperId: 42, messages: ['x'] } },
+      { payload: { wallpaperId: '', messages: ['x'] } },
+      { payload: { wallpaperId: 'workshop:1' } },
+      { payload: { wallpaperId: 'workshop:1', messages: 'not-array' } },
+      { payload: throwingMessages },
+      { payload: throwingWid },
+    ];
+    for (const evt of garbageEvents) {
+      expect(() => diagnostics(evt as never)).not.toThrow();
+      expect(useAppStore.getState().diagnosticsByWallpaper).toEqual({ 'workshop:1': ['keep48'] });
+    }
+    // Element types are NOT validated: the list is copied verbatim.
+    diagnostics({ payload: { wallpaperId: 'workshop:1', messages: [42, null] } as never });
+    expect(useAppStore.getState().diagnosticsByWallpaper['workshop:1']).toEqual([42, null]);
+
+    // Arrival witness: a malformed event DURING a gated load must not
+    // record an arrival for its id — the landing still prunes it.
+    // The valid twin DOES record and survives the same prune.
+    const runGatedPhase = async (fire: () => void, kept: boolean) => {
+      useAppStore.setState({
+        diagnosticsByWallpaper: { 'workshop:gone48': ['stale48'] },
+        wallpapers: [{ wallpaperId: 'workshop:keep48', title: 'Keep48', userProperties: {}, adjustments: {} } as never],
+      });
+      let releasePhoto!: (value: unknown) => void;
+      const photoGate = new Promise<unknown>((resolve) => { releasePhoto = resolve; });
+      invokeMock.mockImplementation(async (cmd: string) => {
+        if (cmd === 'photo_get_status') return photoGate;
+        if (cmd === 'library_list_wallpapers') return [];
+        return responses[cmd] ?? null;
+      });
+      invokeMock.mockClear();
+      const loading = useAppStore.getState().refreshAll({ light: true });
+      await vi.waitFor(() => expect(calls().some(([cmd]) => cmd === 'photo_get_status')).toBe(true));
+      fire();
+      releasePhoto({ ...status });
+      await loading;
+      if (kept) {
+        expect(useAppStore.getState().diagnosticsByWallpaper['workshop:gone48']).toEqual(['arrived48']);
+      } else {
+        expect(useAppStore.getState().diagnosticsByWallpaper).toEqual({});
+      }
+    };
+    await runGatedPhase(() => {
+      diagnostics({ payload: { wallpaperId: 'workshop:gone48', messages: 'not-array' } as never });
+    }, false);
+    await runGatedPhase(() => {
+      diagnostics({ payload: { wallpaperId: 'workshop:gone48', messages: ['arrived48'] } });
+    }, true);
   });
 });

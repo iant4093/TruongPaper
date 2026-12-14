@@ -98,16 +98,26 @@ const flatElementsList = (root: Element): Element[] => {
     seen.add(node);
     out.push(node);
     const el = node as HTMLElement;
-    if (el.tagName === 'SLOT') {
+    // Per-element guarded (round-48 parity with collectFocusable): a
+    // throwing tagName/assignedNodes/nodeType read skips only this
+    // position instead of aborting the whole flat walk.
+    let tagName = '';
+    try { tagName = el.tagName; } catch { tagName = ''; }
+    if (tagName === 'SLOT') {
       let assigned: Node[] = [];
       try {
         const slot = el as unknown as HTMLSlotElement;
         if (typeof slot.assignedNodes === 'function') assigned = slot.assignedNodes({ flatten: true });
       } catch { assigned = []; }
+      if (!Array.isArray(assigned)) assigned = [];
       if (assigned.length > 0) {
         for (const child of assigned) {
           if (out.length >= MAX_FLAT_NODES) return;
-          if (child.nodeType === 1) visit(child as Element, depth + 1);
+          let isElementChild = false;
+          try { isElementChild = child.nodeType === 1; } catch { isElementChild = false; }
+          if (isElementChild) {
+            try { visit(child as Element, depth + 1); } catch { /* skip the unreadable assigned node */ }
+          }
         }
         return;
       }
@@ -119,15 +129,16 @@ const flatElementsList = (root: Element): Element[] => {
       try { shadowKids = [...shadow.children]; } catch { shadowKids = []; }
       for (const child of shadowKids) {
         if (out.length >= MAX_FLAT_NODES) return;
-        visit(child, depth + 1);
+        try { visit(child, depth + 1); } catch { /* skip the unreadable shadow child */ }
       }
       return;
     }
     let kids: Element[] = [];
     try { kids = [...el.children]; } catch { kids = []; }
+    if (!Array.isArray(kids)) kids = [];
     for (const child of kids) {
       if (out.length >= MAX_FLAT_NODES) return;
-      visit(child, depth + 1);
+      try { visit(child, depth + 1); } catch { /* skip the unreadable child */ }
     }
   };
   visit(root, 0);

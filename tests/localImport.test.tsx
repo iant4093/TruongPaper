@@ -280,6 +280,71 @@ it('round-44 #95: hostile reportError legs — a THROWING onError (or onStatus) 
   await vi.waitFor(() => expect(trigger().disabled).toBe(false));
 });
 
+it('round-48 #95: SUCCESS-path throwing callbacks — throwing onImported / onStatus(Copying) / onStatus(success) are each swallowed in isolation: import lands+selects, the other success callback still fires, no failure reported, busy releases, retry works', async () => {
+  const trigger = () => screen.getByRole('button', { name: /Import from computer/ }) as HTMLButtonElement;
+  const pickVideo = async () => {
+    fireEvent.click(trigger());
+    await act(async () => { fireEvent.click(screen.getByRole('menuitem', { name: 'Video file' })); });
+  };
+  // Phase A — onImported THROWS: success status still reported, item
+  // landed+selected, no error channel fired, trigger live again.
+  {
+    const status = vi.fn();
+    const onError = vi.fn();
+    const throwingOnImported = vi.fn(() => { throw new Error('onImported exploded48'); });
+    openMock.mockResolvedValue('/Users/me/clip.mp4');
+    invokeMock.mockResolvedValue(item);
+    render(<LocalImport onStatus={status} onError={onError} onImported={throwingOnImported} />);
+    await pickVideo();
+    expect(throwingOnImported).toHaveBeenCalledWith(item);
+    expect(status).toHaveBeenLastCalledWith('Imported “clip”.');
+    expect(onError).not.toHaveBeenCalled();
+    expect(useAppStore.getState().selectedWallpaperId).toBe('local:clip-1234abcd');
+    await vi.waitFor(() => expect(trigger().disabled).toBe(false));
+    cleanup();
+  }
+  // Phase B — onStatus THROWS (both Copying and success messages):
+  // the import still runs (invoke issued), onImported still fires
+  // with the item, selection lands, busy releases.
+  {
+    const throwingOnStatus = vi.fn(() => { throw new Error('onStatus exploded48'); });
+    const onImported = vi.fn();
+    openMock.mockResolvedValue('/Users/me/clip.mp4');
+    invokeMock.mockResolvedValue(item);
+    render(<LocalImport onStatus={throwingOnStatus} onImported={onImported} />);
+    await pickVideo();
+    expect(invokeMock).toHaveBeenCalledWith('library_import_local', { path: '/Users/me/clip.mp4' });
+    expect(throwingOnStatus.mock.calls.map((c: unknown[]) => c[0])).toEqual([
+      'Copying into your library…',
+      'Imported “clip”.',
+    ]);
+    expect(onImported).toHaveBeenCalledTimes(1);
+    expect(onImported).toHaveBeenCalledWith(item);
+    expect(useAppStore.getState().selectedWallpaperId).toBe('local:clip-1234abcd');
+    await vi.waitFor(() => expect(trigger().disabled).toBe(false));
+    cleanup();
+  }
+  // Phase C — onStatus throws ONLY on the Copying message, then
+  // recovers: the success message is delivered normally.
+  {
+    const status = vi.fn((msg: string | null) => {
+      if (msg?.startsWith('Copying')) throw new Error('copying status exploded48');
+    });
+    openMock.mockResolvedValue('/Users/me/clip.mp4');
+    invokeMock.mockResolvedValue(item);
+    render(<LocalImport onStatus={status} />);
+    await pickVideo();
+    expect(status).toHaveBeenLastCalledWith('Imported “clip”.');
+    expect(useAppStore.getState().selectedWallpaperId).toBe('local:clip-1234abcd');
+    await vi.waitFor(() => expect(trigger().disabled).toBe(false));
+    // And a second full import cycle still works (no wedged flight).
+    openMock.mockResolvedValue('/Users/me/clip.mp4');
+    invokeMock.mockResolvedValue(item);
+    await pickVideo();
+    expect(status).toHaveBeenLastCalledWith('Imported “clip”.');
+  }
+});
+
 it('disables every instance while an import is pending, then re-enables them', async () => {
   openMock.mockResolvedValue('/Users/me/clip.mp4');
   let releaseImport!: (v: typeof item) => void;

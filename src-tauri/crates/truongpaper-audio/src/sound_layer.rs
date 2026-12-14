@@ -1828,11 +1828,20 @@ fn ogg_metadata_lengths_dangerous(slice: &[u8]) -> bool {
     // of the packet's own serial may chain into it.
     let mut partials: std::collections::HashMap<u32, Vec<u8>> = std::collections::HashMap::new();
     let mut starts: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
-    // OggFLAC identification state (per serial; reset at BOS pages):
-    // the first completed packet of a serial decides it.
+    // OggFLAC identification state (per serial): the first completed
+    // packet of a serial decides it, and a BOS page re-arms that
+    // decision for a chained stream — but the recorded verdict is
+    // only REPLACED on a successful OggFLAC detect (a `fLaC` /
+    // `\x7FFLAC` identification packet): a BOS whose first packet is
+    // not an identification packet retains the previous stream's
+    // verdict instead of clearing it, so a bare metadata block after
+    // a spurious/compromised BOS is still judged as OggFLAC content.
     let mut flac_by_serial: std::collections::HashMap<u32, bool> = std::collections::HashMap::new();
     let mut first_by_serial: std::collections::HashMap<u32, bool> =
         std::collections::HashMap::new();
+    // Serials whose first packet after a BOS page has not completed
+    // yet (the BOS re-arm above): consumed by that first completion.
+    let mut bos_first_pending: std::collections::HashSet<u32> = std::collections::HashSet::new();
     let mut serials_seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
     while let Some(page) = ogg_next_valid_page_budgeted(slice, &mut pos, &mut scan_budget) {
         let serial = page.serial;
@@ -1843,9 +1852,12 @@ fn ogg_metadata_lengths_dangerous(slice: &[u8]) -> bool {
             serials_seen.insert(serial);
         }
         if page.flags & 0x02 != 0 {
-            // BOS: a new (chained) stream starts here.
-            flac_by_serial.insert(serial, false);
-            first_by_serial.insert(serial, true);
+            // BOS: a new (chained) stream starts here. Re-arm the
+            // first-packet detect for this serial, but do NOT reset
+            // the recorded OggFLAC verdict here: it is replaced only
+            // when the new stream's first packet successfully
+            // detects as OggFLAC (see the packet-completion arm).
+            bos_first_pending.insert(serial);
             partials.remove(&serial);
             starts.remove(&serial);
         }
@@ -1866,12 +1878,20 @@ fn ogg_metadata_lengths_dangerous(slice: &[u8]) -> bool {
                 if ogg_packet_metadata_dangerous(&packet, remaining, ogg_flac_stream) {
                     return true;
                 }
+                // First-packet detect: the serial's first-ever packet,
+                // or the first packet after a BOS page, may replace
+                // the recorded verdict — and only on a successful
+                // OggFLAC identification. A non-identification first
+                // packet consumes the re-arm but retains the previous
+                // verdict.
+                let awaiting_bos_first = bos_first_pending.remove(&serial);
                 let first_packet = first_by_serial.entry(serial).or_insert(true);
-                if *first_packet {
-                    *first_packet = false;
-                    if packet.starts_with(b"fLaC") || packet.starts_with(b"\x7FFLAC") {
-                        flac_by_serial.insert(serial, true);
-                    }
+                let first_ever = *first_packet;
+                *first_packet = false;
+                if (awaiting_bos_first || first_ever)
+                    && (packet.starts_with(b"fLaC") || packet.starts_with(b"\x7FFLAC"))
+                {
+                    flac_by_serial.insert(serial, true);
                 }
                 packet.clear();
                 packet_start = page.pos;
@@ -2587,7 +2607,21 @@ fn ogg_any_setup_packet_dangerous(bytes: &[u8], max_alloc: u64) -> bool {
                 // walk in the setup tail knows); anything else leaves the
                 // setup checks that need it skipped (symphonia rejects
                 // such an ident gracefully before ever reading setup).
+                // Successful-detect gate for the BOS reset below: only
+                // a symphonia-VALID ident (same validity the recording
+                // arm applies) may replace the previous stream's
+                // tracker. A BOS ident that fails detection (truncated
+                // or invalid channels/blocksize exponents) retains the
+                // first mapper's verdict and seen latch, so its setup
+                // packet is still judged against the retained ident
+                // instead of an erased/`None` one.
+                let bos_ident_valid = packet.len() >= 29
+                    && (1..=32).contains(&u32::from(packet[11]))
+                    && (6..=13).contains(&(packet[28] & 0x0F))
+                    && (6..=13).contains(&((packet[28] >> 4) & 0x0F))
+                    && (packet[28] & 0x0F) <= ((packet[28] >> 4) & 0x0F);
                 if packet.starts_with(b"\x01vorbis")
+                    && bos_ident_valid
                     && packet_on_bos_by_serial
                         .get(&serial)
                         .copied()
@@ -2825,6 +2859,15 @@ fn vorbis_setup_packet_codebooks_dangerous(
         // The full length list was read: a simulated panic path
         // (`i == 0` underflow / table-overflow) is dangerous now.
         if codeword_sim.panicked {
+            return true;
+        }
+        // All-zero lengths: every entry was packed with length 0, so
+        // no codeword is present at all (sparse flag set, every
+        // present bit clear). A codebook with entries but zero
+        // present codewords has no valid Huffman tree for symphonia
+        // to build — reject it as dangerous rather than charging it
+        // a zero-size LUT below.
+        if present_count == 0 && entries > 0 {
             return true;
         }
         // Every codebook retains per-entry vecs (codeword lengths +
@@ -6617,6 +6660,115 @@ mod tests {
     }
 
     #[test]
+    fn round48_zero_length_codebook_and_oggflac_bos_retain_cases() {
+        struct BitWriter {
+            bytes: Vec<u8>,
+            pos: usize,
+        }
+        impl BitWriter {
+            fn write(&mut self, value: u32, n: u32) {
+                for i in 0..n {
+                    let bit = ((value >> i) & 1) as u8;
+                    let idx = self.pos / 8;
+                    if idx == self.bytes.len() {
+                        self.bytes.push(0);
+                    }
+                    self.bytes[idx] |= bit << (self.pos % 8);
+                    self.pos += 1;
+                }
+            }
+        }
+        fn ogg_page_flags(payload: &[u8], flags: u8) -> Vec<u8> {
+            let mut p = b"OggS".to_vec();
+            p.push(0);
+            p.push(flags);
+            p.extend_from_slice(&0i64.to_le_bytes());
+            p.extend_from_slice(&1234u32.to_le_bytes());
+            p.extend_from_slice(&0u32.to_le_bytes());
+            p.extend_from_slice(&0u32.to_le_bytes());
+            let mut segs = Vec::new();
+            let mut rem = payload.len();
+            while rem >= 255 {
+                segs.push(255u8);
+                rem -= 255;
+            }
+            segs.push(rem as u8);
+            p.push(segs.len() as u8);
+            p.extend_from_slice(&segs);
+            p.extend_from_slice(payload);
+            let crc = ogg_page_crc(&p, 0, p.len());
+            p[22..26].copy_from_slice(&crc.to_le_bytes());
+            p
+        }
+        // Zero-length codebook: sparse lengths with every present bit
+        // clear (entries > 0, present_count == 0) is dangerous.
+        {
+            let mut bw = BitWriter {
+                bytes: Vec::new(),
+                pos: 0,
+            };
+            bw.write(0, 8); // one codebook
+            bw.write(0x564342, 24);
+            bw.write(2, 16); // dimensions
+            bw.write(4, 24); // entries
+            bw.write(0, 1); // unordered
+            bw.write(1, 1); // sparse
+            for _ in 0..4 {
+                bw.write(0, 1); // present = 0 for every entry
+            }
+            let mut pkt = b"\x05vorbis".to_vec();
+            pkt.extend_from_slice(&bw.bytes);
+            assert!(
+                vorbis_setup_packet_codebooks_dangerous(&pkt, MAX_DECODED_SOUND_BYTES, None),
+                "all-zero codeword lengths are dangerous"
+            );
+            // Control: present codewords (ordered lengths [1, 1],
+            // lookup 0) are not flagged by the zero-length rule.
+            let mut bw = BitWriter {
+                bytes: Vec::new(),
+                pos: 0,
+            };
+            bw.write(0, 8);
+            bw.write(0x564342, 24);
+            bw.write(2, 16);
+            bw.write(2, 24); // entries
+            bw.write(1, 1); // ordered
+            bw.write(0, 5); // first length 1
+            bw.write(2, 2); // ilog(2) bits: 2 entries at length 1
+            bw.write(0, 4); // lookup type 0
+            let mut pkt = b"\x05vorbis".to_vec();
+            pkt.extend_from_slice(&bw.bytes);
+            assert!(
+                !vorbis_setup_packet_codebooks_dangerous(&pkt, MAX_DECODED_SOUND_BYTES, None),
+                "present codewords pass the zero-length rule"
+            );
+        }
+        // OggFLAC verdict retention across a BOS whose first packet
+        // is NOT an identification packet: the bare type-4 block
+        // after the BOS is still judged as OggFLAC content.
+        {
+            // Bare OggFLAC metadata block: type 4 (VorbisComment)
+            // with a vendor length past the end of the file.
+            let mut bare = vec![0x84u8];
+            bare.extend_from_slice(&4u32.to_le_bytes()[..3]); // block length 4
+            bare.extend_from_slice(&u32::MAX.to_le_bytes()); // vendor length
+            let mut stream = ogg_page_flags(b"fLaC", 2);
+            stream.extend_from_slice(&ogg_page_flags(&bare, 2));
+            assert!(
+                ogg_metadata_lengths_dangerous(&stream),
+                "bare block after failed-detect BOS retained OggFLAC verdict"
+            );
+            // Control: without a preceding fLaC identification the
+            // same bare packet is not read as a metadata block.
+            let control = ogg_page_flags(&bare, 2);
+            assert!(
+                !ogg_metadata_lengths_dangerous(&control),
+                "bare block without OggFLAC identification is not metadata"
+            );
+        }
+    }
+
+    #[test]
     fn vorbis_codeword_simulation_flags_only_panic_paths() {
         let simulated = |lens: &[u32]| {
             let mut sim = VorbisCodewordSim::default();
@@ -6927,6 +7079,21 @@ mod tests {
                 vorbis_setup_codebooks_dangerous(&chained, MAX_DECODED_SOUND_BYTES),
                 "chained setup judged against reset ident (bs0=6)"
             );
+            // Round-48: a FAILED BOS ident (bs0=4 is symphonia-invalid)
+            // must NOT replace the tracker: the retained first mapper
+            // (bs0=6) still judges the next setup, so the rangebits=6
+            // setup stays dangerous. (Erasing the tracker would leave
+            // ident=None and skip the rangebits bound entirely.)
+            {
+                let mut failed_bos = ident_bs0(6, 8);
+                failed_bos.extend_from_slice(&setup_page(5, &[5]));
+                failed_bos.extend_from_slice(&ident_bs0(4, 8));
+                failed_bos.extend_from_slice(&setup_page(6, &[5]));
+                assert!(
+                    vorbis_setup_codebooks_dangerous(&failed_bos, MAX_DECODED_SOUND_BYTES),
+                    "failed BOS ident retains first mapper (bs0=6)"
+                );
+            }
             // Two ident packets on ONE BOS page: only the FIRST sets
             // the ident (symphonia consumes one ident per stream), so
             // the bs0=8 first ident wins and the rangebits=6 setup

@@ -3434,9 +3434,11 @@ describe('createMockBackend (browser preview)', () => {
     // set_trusted accepts it. (The pre-round-44 RAW-lookup premise of
     // this leg is superseded; the blank-check still rejects
     // whitespace-only ids, pinned elsewhere.) Same-spelling trust
-    // cells only: the cross-spelling trust-key cell (bare read after
-    // a padded write) differs between Rust's raw trust key and the
-    // mock's canonical store and is deliberately not pinned here.
+    // cells only here: the cross-spelling trust-key cells (bare read
+    // after a padded write and vice versa) are pinned in the
+    // round-48 #91 leg at the end of this file — the mock now keys
+    // trust VERBATIM by caller spelling, mirroring the backend's
+    // `application_trust_key`, so cross-spelling reads miss.
     const backend = createMockBackend();
     const id = 'workshop:1100550912';
     const hex = backend.handle('application_fingerprint', { wallpaperId: id }) as string;
@@ -5173,5 +5175,131 @@ describe('round-47 #91 changed-emit clone — fallback/empty/forced-next/delete 
     backend.handle('playlist_delete', { playlistId: 'demo-playlist-1' });
     expect(backend.handle('tray_is_reopenable')).toBe(true);
     expect(backend.handle('tray_is_reopenable', {})).toBe(true);
+  });
+});
+
+describe('round-48 #91 mockTauri legs (shell|open + verbatim trust)', () => {
+  it('plugin:shell|open scope legs: http(s)/www/mailto/steam-CommunityFilePage shapes land (null); every off-scope shape rejects with the scoped-validation error', () => {
+    const backend = createMockBackend(() => {}, () => {});
+    const accepted = [
+      'https://example.com/page?a=1',
+      'http://example.com',
+      'HTTPS://EXAMPLE.COM/X',
+      'www.example.com/page',
+      'Www.Example.Com',
+      'mailto:someone@example.com',
+      'MAILTO:someone@example.com',
+      'steam://url/CommunityFilePage/2841928371',
+      'STEAM://URL/COMMUNITYFILEPAGE/123456',
+      'steam://url/communityfilepage/0002841928371',
+    ];
+    for (const path of accepted) {
+      expect(backend.handle('plugin:shell|open', { path }), path).toBeNull();
+    }
+    const rejected = [
+      'file:///etc/passwd',
+      'javascript:alert(1)',
+      'https://exa mple.com',
+      'https://',
+      'ftp://example.com/file',
+      'steam://open/games',
+      'steam://url/CommunityFilePage/abc',
+      'steam://url/CommunityFilePage/123/extra',
+      'steam://url/CommunityFilePage/',
+      'mailto:not-an-email',
+      'mailto:@example.com',
+      '',
+      '   ',
+    ];
+    for (const path of rejected) {
+      expect(() => backend.handle('plugin:shell|open', { path }), JSON.stringify(path))
+        .toThrow(/failed regex validation/);
+    }
+  });
+
+  it('plugin:shell|open path/with validation legs: non-string/missing path rejects as must-be-string; known programs (any case) and null/absent land; unknown/non-string programs reject by name; `with` beats the openWith alias; inherited props are dropped by the own-only snapshot', () => {
+    const backend = createMockBackend(() => {}, () => {});
+    const ok = 'https://example.com/page';
+    for (const args of [
+      { path: 42 },
+      { path: null },
+      { path: ['https://example.com'] },
+      { path: { toString: () => ok } },
+      {},
+    ]) {
+      expect(() => backend.handle('plugin:shell|open', args), JSON.stringify(args))
+        .toThrow(/path must be a string/);
+    }
+    // Known programs: exact, case-folded, the full fixed list shapes.
+    for (const args of [
+      { path: ok },
+      { path: ok, with: undefined },
+      { path: ok, with: null },
+      { path: ok, with: 'firefox' },
+      { path: ok, with: 'Firefox' },
+      { path: ok, with: 'xdg-open' },
+      { path: ok, with: 'google chrome' },
+      { path: ok, openWith: 'chrome' },
+      // `with` wins over the alias when both are present.
+      { path: ok, with: 'firefox', openWith: 'bogus-program' },
+    ]) {
+      expect(backend.handle('plugin:shell|open', args), JSON.stringify(args)).toBeNull();
+    }
+    // Unknown / wrong-typed programs reject (serde fixed-list parity).
+    expect(() => backend.handle('plugin:shell|open', { path: ok, with: 'evil-program' }))
+      .toThrow(/unknown program evil-program/);
+    expect(() => backend.handle('plugin:shell|open', { path: ok, with: 42 }))
+      .toThrow(/unknown program \(number\)/);
+    expect(() => backend.handle('plugin:shell|open', { path: ok, with: '' }))
+      .toThrow(/unknown program/);
+    expect(() => backend.handle('plugin:shell|open', { path: ok, openWith: 'bogus-program' }))
+      .toThrow(/unknown program bogus-program/);
+    // Prototype-inherited `with` never reaches the handler (own-only
+    // snapshot in handle()): an inherited bogus program is ignored.
+    const inherited: Record<string, unknown> = Object.create({ with: 'bogus-program' });
+    inherited.path = ok;
+    expect(backend.handle('plugin:shell|open', inherited)).toBeNull();
+    // Scope is checked even with a valid program (validation order:
+    // program list first, then the path scope regex).
+    expect(() => backend.handle('plugin:shell|open', { path: 'file:///etc/passwd', with: 'firefox' }))
+      .toThrow(/failed regex validation/);
+  });
+
+  it('verbatim trust cross-spelling legs: padded set reads trusted ONLY under the identical padded spelling (bare/other-padded miss); bare set reads trusted only bare; fingerprint lookup still trim-resolves', () => {
+    const id = 'workshop:1100550912';
+    // Padded write → verbatim reads.
+    {
+      const backend = createMockBackend(() => {}, () => {});
+      const fp = backend.handle('application_fingerprint', { wallpaperId: id }) as string;
+      const padded = `  ${id}  `;
+      expect(backend.handle('application_set_trusted', { wallpaperId: padded, expectedFingerprint: fp })).toBeNull();
+      expect(backend.handle('application_is_trusted', { wallpaperId: padded })).toBe(true);
+      expect(backend.handle('application_is_trusted', { wallpaperId: id }), 'bare read after padded write misses').toBe(false);
+      expect(backend.handle('application_is_trusted', { wallpaperId: `\t${id}` }), 'other padding misses').toBe(false);
+      expect(backend.handle('application_is_trusted', { wallpaperId: `${id}\n` })).toBe(false);
+      expect(backend.handle('application_is_trusted', { wallpaperId: ` ${id}` })).toBe(false);
+      // The fingerprint LOOKUP still trim-resolves to the stored row.
+      expect(backend.handle('application_fingerprint', { wallpaperId: id })).toBe(fp);
+      expect(backend.handle('application_fingerprint', { wallpaperId: padded })).toBe(fp);
+    }
+    // Bare write → padded reads miss.
+    {
+      const backend = createMockBackend(() => {}, () => {});
+      const fp = backend.handle('application_fingerprint', { wallpaperId: id }) as string;
+      expect(backend.handle('application_set_trusted', { wallpaperId: id, expectedFingerprint: fp })).toBeNull();
+      expect(backend.handle('application_is_trusted', { wallpaperId: id })).toBe(true);
+      expect(backend.handle('application_is_trusted', { wallpaperId: `  ${id}  ` }), 'padded read after bare write misses').toBe(false);
+      expect(backend.handle('application_is_trusted', { wallpaperId: `\u0085${id}\u0085` })).toBe(false);
+    }
+    // NEL-padded write → only the identical NEL spelling reads true.
+    {
+      const backend = createMockBackend(() => {}, () => {});
+      const fp = backend.handle('application_fingerprint', { wallpaperId: id }) as string;
+      const nel = `\u0085${id}\u0085`;
+      expect(backend.handle('application_set_trusted', { wallpaperId: nel, expectedFingerprint: fp })).toBeNull();
+      expect(backend.handle('application_is_trusted', { wallpaperId: nel })).toBe(true);
+      expect(backend.handle('application_is_trusted', { wallpaperId: id })).toBe(false);
+      expect(backend.handle('application_is_trusted', { wallpaperId: ` ${id} ` })).toBe(false);
+    }
   });
 });

@@ -1025,4 +1025,106 @@ describe('round-47 #95 real-host reset focus + cache-limit eviction gating', () 
       await act(async () => { useAppStore.setState({ setCacheLimit: realSetCacheLimit }); });
     }
   });
+
+  it('round-48 #95: cache-limit REJECT leg — a rejecting eviction write toasts the storage-limit error, releases the pending counter (slider+Next live again), and snaps the draft back to the current limit', async () => {
+    const MB = 1024 * 1024;
+    seedHost47({ maxPhotoCacheBytes: 500 * MB });
+    const realSetCacheLimit = useAppStore.getState().setCacheLimit;
+    const calls: number[] = [];
+    const rejectingSetCacheLimit = vi.fn(async (value: number) => {
+      calls.push(value);
+      throw new Error('eviction exploded48');
+    });
+    useAppStore.setState({ setCacheLimit: rejectingSetCacheLimit as never });
+    try {
+      render(<PhotosApiView />);
+      const slider = () => screen.getByRole('slider', { name: 'Storage limit' }) as HTMLInputElement;
+      const nextBtn = () => screen.getByRole('button', { name: 'Next photo' }) as HTMLButtonElement;
+      await waitFor(() => expect(slider().disabled).toBe(false));
+      await act(async () => { fireEvent.change(slider(), { target: { value: String(600 * MB) } }); });
+      await waitFor(() => expect(calls).toEqual([600 * MB]));
+      // The rejection surfaces on the storage-limit channel…
+      await waitFor(() => expect(useFeedback.getState().toasts.some((t) =>
+        t.tone === 'error' && t.message.includes('Could not change the storage limit') && t.message.includes('eviction exploded48'))).toBe(true));
+      // …the pending counter releases (finally decrement)…
+      await waitFor(() => expect(slider().disabled).toBe(false));
+      expect(nextBtn().disabled).toBe(false);
+      // …and the draft this write sent clears, snapping the slider
+      // back to the still-current 500 MB limit.
+      await waitFor(() => expect(slider().value).toBe(String(500 * MB)));
+      expect(calls).toEqual([600 * MB]); // exactly one attempt, no retry loop
+    } finally {
+      await act(async () => { useAppStore.setState({ setCacheLimit: realSetCacheLimit }); });
+    }
+  });
+
+  it('round-48 #95: cache-limit DEBOUNCE-RESET leg — a second drag inside the 400ms window re-arms the timer: nothing writes at the first drag deadline, exactly one write (latest value) lands at the reset deadline', async () => {
+    const MB = 1024 * 1024;
+    seedHost47({ maxPhotoCacheBytes: 500 * MB });
+    const realSetCacheLimit = useAppStore.getState().setCacheLimit;
+    const calls: number[] = [];
+    useAppStore.setState({ setCacheLimit: vi.fn(async (value: number) => { calls.push(value); }) as never });
+    vi.useFakeTimers();
+    try {
+      render(<PhotosApiView />);
+      const slider = () => screen.getByRole('slider', { name: 'Storage limit' }) as HTMLInputElement;
+      await act(async () => { fireEvent.change(slider(), { target: { value: String(600 * MB) } }); });
+      // 399ms after the first drag: still inside the debounce window.
+      await act(async () => { await vi.advanceTimersByTimeAsync(399); });
+      expect(calls).toEqual([]);
+      // Second drag RESETS the timer (effect cleanup clears the
+      // first); a non-reset mutant fires the 600 MB write 1ms later.
+      await act(async () => { fireEvent.change(slider(), { target: { value: String(700 * MB) } }); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(399); });
+      expect(calls).toEqual([]); // total 798ms from drag 1: still nothing
+      await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+      expect(calls).toEqual([700 * MB]); // exactly one write, latest value
+      await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+      expect(calls).toEqual([700 * MB]); // and no second fire
+    } finally {
+      vi.useRealTimers();
+      await act(async () => { useAppStore.setState({ setCacheLimit: realSetCacheLimit }); });
+    }
+  });
+
+  it('round-48 #95: cache-limit UNMOUNT legs — a drag still inside its debounce window flushes on unmount (no toast); unmount while refilling discards it WITH the info toast and no write', async () => {
+    const MB = 1024 * 1024;
+    const realSetCacheLimit = useAppStore.getState().setCacheLimit;
+    // Phase A — unmount flush: the pending drag lands immediately,
+    // without waiting out the 400ms debounce.
+    {
+      seedHost47({ maxPhotoCacheBytes: 500 * MB });
+      const calls: number[] = [];
+      useAppStore.setState({ setCacheLimit: vi.fn(async (value: number) => { calls.push(value); }) as never });
+      const view = render(<PhotosApiView />);
+      const slider = () => screen.getByRole('slider', { name: 'Storage limit' }) as HTMLInputElement;
+      await waitFor(() => expect(slider().disabled).toBe(false));
+      await act(async () => { fireEvent.change(slider(), { target: { value: String(600 * MB) } }); });
+      expect(calls).toEqual([]); // still inside the debounce window
+      await act(async () => { view.unmount(); });
+      expect(calls).toEqual([600 * MB]); // flushed by the unmount effect
+      expect(useFeedback.getState().toasts.some((t) => t.message.includes('Could not change the storage limit'))).toBe(false);
+      await act(async () => { useAppStore.setState({ setCacheLimit: realSetCacheLimit }); });
+    }
+    // Phase B — unmount DISCARD while refilling: no write lands and
+    // the drag is explained instead of silently lost.
+    {
+      seedHost47({ maxPhotoCacheBytes: 500 * MB });
+      const calls: number[] = [];
+      useAppStore.setState({ setCacheLimit: vi.fn(async (value: number) => { calls.push(value); }) as never });
+      const view = render(<PhotosApiView />);
+      const slider = () => screen.getByRole('slider', { name: 'Storage limit' }) as HTMLInputElement;
+      await waitFor(() => expect(slider().disabled).toBe(false));
+      await act(async () => { fireEvent.change(slider(), { target: { value: String(600 * MB) } }); });
+      // A refill starts during the debounce window, then unmount.
+      await act(async () => {
+        useAppStore.setState((s) => ({ photoStatus: s.photoStatus ? { ...s.photoStatus, isRefilling: true } : s.photoStatus }));
+      });
+      await act(async () => { view.unmount(); });
+      expect(calls).toEqual([]); // discarded: the refill already captured its budget
+      expect(useFeedback.getState().toasts.some((t) =>
+        t.tone === 'info' && t.message.includes('Photos are downloading right now'))).toBe(true);
+      await act(async () => { useAppStore.setState({ setCacheLimit: realSetCacheLimit }); });
+    }
+  });
 });

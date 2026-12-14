@@ -1888,9 +1888,14 @@ describe('Application trust declines (round-27 #18)', () => {
       expect(await screen.findByRole('option', { name: 'Desktop Aquarium (EXE)' })).toBeTruthy();
       expect(screen.queryByRole('option', { name: /\(Application — not trusted\)/ })).toBeNull();
     } finally {
-      invokeSpy.mockRestore();
-      await act(async () => { useAppStore.setState({ applyMonitorSource: realApply }); });
-      await act(async () => { await realApply('DISPLAY-1', before[0]); });
+      // Round-48 #92: own-try restores + backend verify — a throwing
+      // restore must neither skip the re-apply nor mask the original
+      // failure, and the re-apply must LAND on the shared backend.
+      try { invokeSpy.mockRestore(); } catch { /* keep cleaning up */ }
+      try { await act(async () => { useAppStore.setState({ applyMonitorSource: realApply }); }); } catch { /* keep cleaning up */ }
+      try { await act(async () => { await realApply('DISPLAY-1', before[0]); }); } catch { /* keep cleaning up */ }
+      const listed = await invoke<Array<{ monitorId: string; activeSource: unknown }>>('monitors_list');
+      expect(listed.find((m) => m.monitorId === 'DISPLAY-1')?.activeSource).toEqual(before[0]);
     }
   });
 
@@ -1942,9 +1947,12 @@ describe('Application trust declines (round-27 #18)', () => {
       await confirmGrantPrompt(intercept);
       await expectGranted(intercept);
     } finally {
-      intercept.invokeSpy.mockRestore();
-      await act(async () => { useAppStore.setState({ applyMonitorSource: intercept.realApply }); });
-      await act(async () => { await intercept.realApply('DISPLAY-1', before[0]); });
+      // Round-48 #92: own-try restores + backend verify (grant twin above).
+      try { intercept.invokeSpy.mockRestore(); } catch { /* keep cleaning up */ }
+      try { await act(async () => { useAppStore.setState({ applyMonitorSource: intercept.realApply }); }); } catch { /* keep cleaning up */ }
+      try { await act(async () => { await intercept.realApply('DISPLAY-1', before[0]); }); } catch { /* keep cleaning up */ }
+      const listed = await invoke<Array<{ monitorId: string; activeSource: unknown }>>('monitors_list');
+      expect(listed.find((m) => m.monitorId === 'DISPLAY-1')?.activeSource).toEqual(before[0]);
     }
   });
 
@@ -1960,9 +1968,12 @@ describe('Application trust declines (round-27 #18)', () => {
       await confirmGrantPrompt(intercept);
       await expectGranted(intercept);
     } finally {
-      intercept.invokeSpy.mockRestore();
-      await act(async () => { useAppStore.setState({ applyMonitorSource: intercept.realApply }); });
-      await act(async () => { await intercept.realApply('DISPLAY-1', before[0]); });
+      // Round-48 #92: own-try restores + backend verify (grant twin above).
+      try { intercept.invokeSpy.mockRestore(); } catch { /* keep cleaning up */ }
+      try { await act(async () => { useAppStore.setState({ applyMonitorSource: intercept.realApply }); }); } catch { /* keep cleaning up */ }
+      try { await act(async () => { await intercept.realApply('DISPLAY-1', before[0]); }); } catch { /* keep cleaning up */ }
+      const listed = await invoke<Array<{ monitorId: string; activeSource: unknown }>>('monitors_list');
+      expect(listed.find((m) => m.monitorId === 'DISPLAY-1')?.activeSource).toEqual(before[0]);
     }
   });
 
@@ -1979,9 +1990,12 @@ describe('Application trust declines (round-27 #18)', () => {
       await confirmGrantPrompt(intercept);
       await expectGranted(intercept);
     } finally {
-      intercept.invokeSpy.mockRestore();
-      await act(async () => { useAppStore.setState({ applyMonitorSource: intercept.realApply }); });
-      await act(async () => { await intercept.realApply('DISPLAY-1', before[0]); });
+      // Round-48 #92: own-try restores + backend verify (grant twin above).
+      try { intercept.invokeSpy.mockRestore(); } catch { /* keep cleaning up */ }
+      try { await act(async () => { useAppStore.setState({ applyMonitorSource: intercept.realApply }); }); } catch { /* keep cleaning up */ }
+      try { await act(async () => { await intercept.realApply('DISPLAY-1', before[0]); }); } catch { /* keep cleaning up */ }
+      const listed = await invoke<Array<{ monitorId: string; activeSource: unknown }>>('monitors_list');
+      expect(listed.find((m) => m.monitorId === 'DISPLAY-1')?.activeSource).toEqual(before[0]);
     }
   });
 });
@@ -2020,7 +2034,10 @@ describe('Displays: clone to all displays and lock screen', () => {
         expect(await screen.findByText((content) => content.includes('Could not show it on every display') && content.includes('boom-display-2'))).toBeTruthy();
         expect(useAppStore.getState().monitors.find((m) => m.monitorId === 'DISPLAY-2')!.activeSource).toEqual({ kind: 'workshop', wallpaperId: NEON });
       } finally {
-        await act(async () => { useAppStore.setState({ applyMonitorSource: realApply }); });
+        // Round-48 #92: stub restore in its OWN try — a throwing
+        // setState here would mask the leg's failure and strand the
+        // stub for the phases below (outer finally verifies landed).
+        try { await act(async () => { useAppStore.setState({ applyMonitorSource: realApply }); }); } catch { /* keep cleaning up */ }
       }
 
       // --- Landed verification, resolve-without-landing: the DISPLAY-2
@@ -2039,7 +2056,10 @@ describe('Displays: clone to all displays and lock screen', () => {
         expect(useFeedback.getState().toasts.map((t) => t.message)).not.toContain(`Showing Lo-fi Train Window on all displays`);
         expect(useAppStore.getState().monitors.find((m) => m.monitorId === 'DISPLAY-2')!.activeSource).toEqual({ kind: 'workshop', wallpaperId: NEON });
       } finally {
-        await act(async () => { useAppStore.setState({ applyMonitorSource: realApply }); });
+        // Round-48 #92: stub restore in its OWN try — a throwing
+        // setState here would mask the leg's failure and strand the
+        // stub for the phases below (outer finally verifies landed).
+        try { await act(async () => { useAppStore.setState({ applyMonitorSource: realApply }); }); } catch { /* keep cleaning up */ }
       }
 
       // --- Landed verification, superseded-after-landing: DISPLAY-2's
@@ -2088,10 +2108,15 @@ describe('Displays: clone to all displays and lock screen', () => {
         expect(useAppStore.getState().monitors.find((m) => m.monitorId === 'DISPLAY-2')!.activeSource).toEqual({ kind: 'workshop', wallpaperId: NEON });
         expect(useAppStore.getState().monitors.find((m) => m.monitorId === 'DISPLAY-3')!.activeSource).toEqual({ kind: 'workshop', wallpaperId: LOFI });
       } finally {
-        await act(async () => { useAppStore.setState({ applyMonitorSource: realApply }); });
-        await act(async () => {
-          useAppStore.setState((state) => ({ monitors: state.monitors.filter((m) => m.monitorId !== 'DISPLAY-3') }));
-        });
+        // Round-48 #92: each restore in its OWN try (stub restore,
+        // then the DISPLAY-3 removal) — neither may mask the failure
+        // nor skip the other.
+        try { await act(async () => { useAppStore.setState({ applyMonitorSource: realApply }); }); } catch { /* keep cleaning up */ }
+        try {
+          await act(async () => {
+            useAppStore.setState((state) => ({ monitors: state.monitors.filter((m) => m.monitorId !== 'DISPLAY-3') }));
+          });
+        } catch { /* keep cleaning up */ }
       }
 
       // --- Trust prompt: origin on an untrusted Application (local source
@@ -2206,9 +2231,13 @@ describe('Displays: clone to all displays and lock screen', () => {
       });
       await waitFor(() => expect((screen.getByRole('button', { name: /Lock Screen Still/ }) as HTMLButtonElement).disabled).toBe(true));
     } finally {
-      invokeSpy.mockRestore();
-      await act(async () => { await useAppStore.getState().applyMonitorSource('DISPLAY-1', before1); });
-      await act(async () => { await useAppStore.getState().applyMonitorSource('DISPLAY-2', before2); });
+      // Round-48 #92: own-try restores + backend verify for BOTH displays.
+      try { invokeSpy.mockRestore(); } catch { /* keep cleaning up */ }
+      try { await act(async () => { await useAppStore.getState().applyMonitorSource('DISPLAY-1', before1); }); } catch { /* keep cleaning up */ }
+      try { await act(async () => { await useAppStore.getState().applyMonitorSource('DISPLAY-2', before2); }); } catch { /* keep cleaning up */ }
+      const listed = await invoke<Array<{ monitorId: string; activeSource: unknown }>>('monitors_list');
+      expect(listed.find((m) => m.monitorId === 'DISPLAY-1')?.activeSource).toEqual(before1);
+      expect(listed.find((m) => m.monitorId === 'DISPLAY-2')?.activeSource).toEqual(before2);
     }
   });
 });
@@ -2658,9 +2687,16 @@ describe('Settings: backup & restore', () => {
       // Only the DOWNLOADED id left the missing list; the failed one stays offered.
       expect(await screen.findByRole('button', { name: 'Download missing (1)' })).toBeTruthy();
     } finally {
-      await act(async () => {
-        useAppStore.setState({ importBackup: realImportBackup, downloadWorkshopItem: realDownload });
-      });
+      // Round-48 #92: stub restore act-wrapped in its OWN try, then
+      // identity-verified — a swallowed restore failure would strand
+      // the stubs into every later Settings leg.
+      try {
+        await act(async () => {
+          useAppStore.setState({ importBackup: realImportBackup, downloadWorkshopItem: realDownload });
+        });
+      } catch { /* keep cleaning up */ }
+      expect(useAppStore.getState().importBackup).toBe(realImportBackup);
+      expect(useAppStore.getState().downloadWorkshopItem).toBe(realDownload);
     }
   });
 
@@ -2682,9 +2718,15 @@ describe('Settings: backup & restore', () => {
       });
     });
     const restoreReal = async () => {
-      await act(async () => {
-        useAppStore.setState({ importBackup: realImportBackup, downloadWorkshopItem: realDownload });
-      });
+      // Round-48 #92: act-wrapped in its OWN try (a throwing restore
+      // must not mask the leg failure), then identity-verified.
+      try {
+        await act(async () => {
+          useAppStore.setState({ importBackup: realImportBackup, downloadWorkshopItem: realDownload });
+        });
+      } catch { /* keep cleaning up */ }
+      expect(useAppStore.getState().importBackup).toBe(realImportBackup);
+      expect(useAppStore.getState().downloadWorkshopItem).toBe(realDownload);
     };
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Restore from backup/ })); });
     await act(async () => { fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Restore' })); });
@@ -2811,9 +2853,15 @@ describe('Settings: backup & restore', () => {
       });
     });
     const restoreReal = async () => {
-      await act(async () => {
-        useAppStore.setState({ importBackup: realImportBackup, downloadWorkshopItem: realDownload });
-      });
+      // Round-48 #92: act-wrapped in its OWN try (a throwing restore
+      // must not mask the leg failure), then identity-verified.
+      try {
+        await act(async () => {
+          useAppStore.setState({ importBackup: realImportBackup, downloadWorkshopItem: realDownload });
+        });
+      } catch { /* keep cleaning up */ }
+      expect(useAppStore.getState().importBackup).toBe(realImportBackup);
+      expect(useAppStore.getState().downloadWorkshopItem).toBe(realDownload);
     };
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Restore from backup/ })); });
     const confirmDialog = await screen.findByRole('alertdialog', {}, { timeout: 10000 });
@@ -2868,9 +2916,15 @@ describe('Settings: backup & restore', () => {
       });
     });
     const restoreReal = async () => {
-      await act(async () => {
-        useAppStore.setState({ importBackup: realImportBackup, downloadWorkshopItem: realDownload });
-      });
+      // Round-48 #92: act-wrapped in its OWN try (a throwing restore
+      // must not mask the leg failure), then identity-verified.
+      try {
+        await act(async () => {
+          useAppStore.setState({ importBackup: realImportBackup, downloadWorkshopItem: realDownload });
+        });
+      } catch { /* keep cleaning up */ }
+      expect(useAppStore.getState().importBackup).toBe(realImportBackup);
+      expect(useAppStore.getState().downloadWorkshopItem).toBe(realDownload);
     };
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Restore from backup/ })); });
     const confirmDialog = await screen.findByRole('alertdialog', {}, { timeout: 10000 });
@@ -3430,7 +3484,12 @@ describe('Photography page', () => {
       await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Use photos here' })); });
       await waitFor(() => expect(useAppStore.getState().monitors[0].activeSource.kind).toBe('photo_api'));
     } finally {
-      await act(async () => { await useAppStore.getState().applyMonitorSource('DISPLAY-1', before); });
+      // Round-48 #92: single-op apply finally VERIFIED against the
+      // backend (a resolve-without-landing restore would strand
+      // DISPLAY-1 on the workshop item for later tests).
+      try { await act(async () => { await useAppStore.getState().applyMonitorSource('DISPLAY-1', before); }); } catch { /* keep cleaning up */ }
+      const listed = await invoke<Array<{ monitorId: string; activeSource: unknown }>>('monitors_list');
+      expect(listed.find((m) => m.monitorId === 'DISPLAY-1')?.activeSource).toEqual(before);
     }
   });
 
@@ -3520,8 +3579,11 @@ describe('Photography page', () => {
       await waitFor(() => expect(btn().disabled).toBe(false));
       expect(resetSpy).toHaveBeenCalledTimes(1);
     } finally {
-      releaseReset();
-      await act(async () => { useAppStore.setState({ resetPhotoHistory: originalReset }); });
+      // Round-48 #92: gate release + stub restore in OWN tries, then
+      // identity-verify the restored action.
+      try { releaseReset(); } catch { /* keep cleaning up */ }
+      try { await act(async () => { useAppStore.setState({ resetPhotoHistory: originalReset }); }); } catch { /* keep cleaning up */ }
+      expect(useAppStore.getState().resetPhotoHistory).toBe(originalReset);
     }
   });
 
@@ -3557,12 +3619,20 @@ describe('Photography page', () => {
       expect(toggleSpy).toHaveBeenCalledWith('bald-mountain-11-1', false);
       expect(useAppStore.getState().savedAlbums.find((a) => a.albumSlug === 'bald-mountain-11-1')?.isEnabled).toBe(false);
     } finally {
-      await act(async () => {
-        useAppStore.setState({
-          toggleAlbum: originalToggle,
-          savedAlbums: useAppStore.getState().savedAlbums.map((a) => (a.albumSlug === 'bald-mountain-11-1' ? { ...a, isEnabled: true } : a)),
+      // Round-48 #92: stub restore in its OWN try, then VERIFY the
+      // backend album state — the toggle spy never reached the
+      // backend, so bald-mountain must still read enabled there.
+      try {
+        await act(async () => {
+          useAppStore.setState({
+            toggleAlbum: originalToggle,
+            savedAlbums: useAppStore.getState().savedAlbums.map((a) => (a.albumSlug === 'bald-mountain-11-1' ? { ...a, isEnabled: true } : a)),
+          });
         });
-      });
+      } catch { /* keep cleaning up */ }
+      expect(useAppStore.getState().toggleAlbum).toBe(originalToggle);
+      const listedAlbums = await invoke<Array<{ albumSlug: string; isEnabled?: boolean }>>('photo_list_albums');
+      expect(listedAlbums.find((a) => a.albumSlug === 'bald-mountain-11-1')?.isEnabled).not.toBe(false);
     }
   });
 
@@ -3586,11 +3656,18 @@ describe('Photography page', () => {
       await waitFor(() => expect(useAppStore.getState().savedAlbums).toEqual([]));
       expect(await screen.findByText('Removed Cape Horn')).toBeTruthy();
     } finally {
-      // Remove the registered album if the flow above failed before the UI
-      // removal ran, so it cannot leak into later tests.
-      if (useAppStore.getState().savedAlbums.some((a) => a.albumSlug === 'cape-horn-11-7')) {
-        await act(async () => { await useAppStore.getState().removeAlbum('cape-horn-11-7'); });
-      }
+      // Round-48 #92: BACKEND-keyed cleanup — the leftover is found
+      // in the BACKEND album list (a stale store mirror must not
+      // skip the removal), removed, and the removal VERIFIED
+      // backend-side so a failed flow cannot leak it into later tests.
+      try {
+        const listedAlbums = await invoke<Array<{ albumSlug: string }>>('photo_list_albums');
+        if (listedAlbums.some((a) => a.albumSlug === 'cape-horn-11-7')) {
+          await act(async () => { await useAppStore.getState().removeAlbum('cape-horn-11-7'); });
+          const relisted = await invoke<Array<{ albumSlug: string }>>('photo_list_albums');
+          expect(relisted.some((a) => a.albumSlug === 'cape-horn-11-7')).toBe(false);
+        }
+      } catch { /* keep cleaning up */ }
     }
   });
 });
@@ -3669,7 +3746,9 @@ describe('Workshop page', () => {
       await waitFor(() => expect(syncSpy).toHaveBeenCalledTimes(1));
       expect(await screen.findByText('Library refreshed from the Steam app')).toBeTruthy();
     } finally {
-      await act(async () => { useAppStore.setState({ syncLocalSteamFolders: originalSync }); });
+      // Round-48 #92: stub restore in its OWN try, then identity-verified.
+      try { await act(async () => { useAppStore.setState({ syncLocalSteamFolders: originalSync }); }); } catch { /* keep cleaning up */ }
+      expect(useAppStore.getState().syncLocalSteamFolders).toBe(originalSync);
     }
     } finally {
       // Round-42 #92 (round-31 #12 intent, finally form): this leg signed
@@ -3722,7 +3801,9 @@ describe('Workshop page', () => {
       expect(await screen.findByText('Library refreshed from the Steam app')).toBeTruthy();
       await waitFor(() => expect((refreshBtn() as HTMLButtonElement).disabled).toBe(false));
     } finally {
-      await act(async () => { useAppStore.setState({ syncLocalSteamFolders: originalSync }); });
+      // Round-48 #92: stub restore in its OWN try, then identity-verified.
+      try { await act(async () => { useAppStore.setState({ syncLocalSteamFolders: originalSync }); }); } catch { /* keep cleaning up */ }
+      expect(useAppStore.getState().syncLocalSteamFolders).toBe(originalSync);
     }
   });
 
@@ -5001,8 +5082,14 @@ describe('round-42 dialog-cancel + double-click legs (slice 92)', () => {
       // Round-47 #92: RELEASE the dialog gate first — a failed assert
       // above must not strand the gated dialog (busy held) into later
       // tests; resolving an already-released gate is a no-op.
+      // Round-48 #92: await the busy RELEASE settle in the finally too
+      // (the gated flow must finish clearing before teardown), and
+      // restore the spy in its own try.
       try { await act(async () => { releaseDialog(null); }); } catch { /* keep cleaning up */ }
-      invokeSpy.mockRestore();
+      try {
+        await vi.waitFor(() => expect((screen.queryByRole('button', { name: /Save backup/ }) as HTMLButtonElement | null)?.disabled).toBe(false));
+      } catch { /* settle best-effort: the release above already fired */ }
+      try { invokeSpy.mockRestore(); } catch { /* keep cleaning up */ }
     }
   });
 
@@ -5034,8 +5121,12 @@ describe('round-42 dialog-cancel + double-click legs (slice 92)', () => {
       expect(useFeedback.getState().toasts).toEqual([]);
     } finally {
       // Round-47 #92: RELEASE the dialog gate first (export twin above).
+      // Round-48 #92: await the busy-release settle + own-try spy restore.
       try { await act(async () => { releaseDialog(null); }); } catch { /* keep cleaning up */ }
-      invokeSpy.mockRestore();
+      try {
+        await vi.waitFor(() => expect((screen.queryByRole('button', { name: /Restore from backup/ }) as HTMLButtonElement | null)?.disabled).toBe(false));
+      } catch { /* settle best-effort: the release above already fired */ }
+      try { invokeSpy.mockRestore(); } catch { /* keep cleaning up */ }
     }
   });
 

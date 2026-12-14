@@ -43,7 +43,20 @@ fn split_directives(raw: &str) -> Vec<&str> {
     let mut escaped = false;
     let mut prev_significant: Option<char> = None;
     let mut start = 0;
+    // Verbose (`(?x)`) state per `(` frame (+ base state), so `#`
+    // comment content inside a field regex does not pop frames or
+    // expose its commas to the splitter (mirrors the field scanners
+    // below).
+    let mut verbose_frames: Vec<(bool, bool)> = Vec::new();
+    let mut base_verbose = false;
+    let mut in_comment = false;
     for (i, ch) in raw.char_indices() {
+        if in_comment {
+            if ch == '\n' {
+                in_comment = false;
+            }
+            continue;
+        }
         if in_quote {
             if escaped {
                 escaped = false;
@@ -106,6 +119,16 @@ fn split_directives(raw: &str) -> Vec<&str> {
                 }
             }
         }
+        if ch == '#' && !in_class {
+            let current_verbose = verbose_frames
+                .last()
+                .map(|frame| frame.0)
+                .unwrap_or(base_verbose);
+            if current_verbose {
+                in_comment = true;
+                continue;
+            }
+        }
         match ch {
             '"' if quote_starts_field_value(prev_significant, stack.last() == Some(&'{')) => {
                 in_quote = true;
@@ -121,6 +144,11 @@ fn split_directives(raw: &str) -> Vec<&str> {
                 prev_significant = Some(ch);
             }
             '(' if !in_class => {
+                let enclosing = verbose_frames
+                    .last()
+                    .map(|frame| frame.0)
+                    .unwrap_or(base_verbose);
+                verbose_frames.push(group_header_verbose_str(&raw[i + 1..], enclosing));
                 stack.push(ch);
                 class_stage.push(2);
                 prev_significant = Some(ch);
@@ -139,6 +167,14 @@ fn split_directives(raw: &str) -> Vec<&str> {
             ')' if stack.last() == Some(&'(') => {
                 stack.pop();
                 class_stage.pop();
+                if let Some((frame_verbose, flag_directive)) = verbose_frames.pop() {
+                    if flag_directive {
+                        match verbose_frames.last_mut() {
+                            Some(parent) => parent.0 = frame_verbose,
+                            None => base_verbose = frame_verbose,
+                        }
+                    }
+                }
                 prev_significant = Some(ch);
             }
             '}' if stack.last() == Some(&'{') => {
@@ -495,7 +531,19 @@ fn level_separator_index(directive: &str) -> Option<usize> {
     let mut in_quote = false;
     let mut escaped = false;
     let mut prev_significant: Option<char> = None;
+    // Verbose (`(?x)`) state per `(` frame (+ base state), so a `}`/
+    // `]` inside an x-mode comment cannot pop the span/fields frames
+    // and expose the field's `=` as the level separator.
+    let mut verbose_frames: Vec<(bool, bool)> = Vec::new();
+    let mut base_verbose = false;
+    let mut in_comment = false;
     for (i, ch) in directive.char_indices() {
+        if in_comment {
+            if ch == '\n' {
+                in_comment = false;
+            }
+            continue;
+        }
         if in_quote {
             if escaped {
                 escaped = false;
@@ -534,6 +582,16 @@ fn level_separator_index(directive: &str) -> Option<usize> {
                 }
             }
         }
+        if ch == '#' && !in_class {
+            let current_verbose = verbose_frames
+                .last()
+                .map(|frame| frame.0)
+                .unwrap_or(base_verbose);
+            if current_verbose {
+                in_comment = true;
+                continue;
+            }
+        }
         match ch {
             '"' if quote_starts_field_value(prev_significant, stack.last() == Some(&'{')) => {
                 in_quote = true;
@@ -549,6 +607,11 @@ fn level_separator_index(directive: &str) -> Option<usize> {
                 prev_significant = Some(ch);
             }
             '(' if !in_class => {
+                let enclosing = verbose_frames
+                    .last()
+                    .map(|frame| frame.0)
+                    .unwrap_or(base_verbose);
+                verbose_frames.push(group_header_verbose_str(&directive[i + 1..], enclosing));
                 stack.push(ch);
                 class_stage.push(2);
                 prev_significant = Some(ch);
@@ -567,6 +630,14 @@ fn level_separator_index(directive: &str) -> Option<usize> {
             ')' if stack.last() == Some(&'(') => {
                 stack.pop();
                 class_stage.pop();
+                if let Some((frame_verbose, flag_directive)) = verbose_frames.pop() {
+                    if flag_directive {
+                        match verbose_frames.last_mut() {
+                            Some(parent) => parent.0 = frame_verbose,
+                            None => base_verbose = frame_verbose,
+                        }
+                    }
+                }
                 prev_significant = Some(ch);
             }
             '}' if stack.last() == Some(&'{') => {
@@ -1109,9 +1180,22 @@ fn find_span_close(s: &str, open: usize) -> Option<usize> {
     let mut in_quote = false;
     let mut escaped = false;
     let mut prev_significant: Option<char> = None;
+    // Verbose (`(?x)`) state per `(` frame (plus the base state bare
+    // directives at zero paren depth propagate to), so `#` comment
+    // content is skipped for frame purposes: a `(`, `)` or `]` inside
+    // an x-mode comment is not span structure.
+    let mut verbose_frames: Vec<(bool, bool)> = Vec::new();
+    let mut base_verbose = false;
+    let mut in_comment = false;
     for (offset, ch) in s[open..].char_indices() {
         let i = open + offset;
         if offset == 0 {
+            continue;
+        }
+        if in_comment {
+            if ch == '\n' {
+                in_comment = false;
+            }
             continue;
         }
         if in_quote {
@@ -1150,6 +1234,16 @@ fn find_span_close(s: &str, open: usize) -> Option<usize> {
                 }
             }
         }
+        if ch == '#' && !in_class {
+            let current_verbose = verbose_frames
+                .last()
+                .map(|frame| frame.0)
+                .unwrap_or(base_verbose);
+            if current_verbose {
+                in_comment = true;
+                continue;
+            }
+        }
         match ch {
             '"' if quote_starts_field_value(prev_significant, stack.last() == Some(&'{')) => {
                 in_quote = true;
@@ -1165,6 +1259,11 @@ fn find_span_close(s: &str, open: usize) -> Option<usize> {
                 prev_significant = Some(ch);
             }
             '(' if !in_class => {
+                let enclosing = verbose_frames
+                    .last()
+                    .map(|frame| frame.0)
+                    .unwrap_or(base_verbose);
+                verbose_frames.push(group_header_verbose_str(&s[i + 1..], enclosing));
                 stack.push(ch);
                 class_stage.push(2);
                 prev_significant = Some(ch);
@@ -1186,6 +1285,14 @@ fn find_span_close(s: &str, open: usize) -> Option<usize> {
             ')' if stack.last() == Some(&'(') => {
                 stack.pop();
                 class_stage.pop();
+                if let Some((frame_verbose, flag_directive)) = verbose_frames.pop() {
+                    if flag_directive {
+                        match verbose_frames.last_mut() {
+                            Some(parent) => parent.0 = frame_verbose,
+                            None => base_verbose = frame_verbose,
+                        }
+                    }
+                }
                 prev_significant = Some(ch);
             }
             '}' if stack.last() == Some(&'{') => {
@@ -1216,7 +1323,20 @@ fn split_field_pieces(body: &str) -> Vec<&str> {
     let mut escaped = false;
     let mut prev_significant: Option<char> = None;
     let mut start = 0;
+    // Verbose (`(?x)`) state per `(` frame (+ base state for bare
+    // directives), so `#` comment content is skipped for frame/
+    // splitting purposes: a comma or paren inside an x-mode comment
+    // does not split the field or open a group.
+    let mut verbose_frames: Vec<(bool, bool)> = Vec::new();
+    let mut base_verbose = false;
+    let mut in_comment = false;
     for (i, ch) in body.char_indices() {
+        if in_comment {
+            if ch == '\n' {
+                in_comment = false;
+            }
+            continue;
+        }
         if in_quote {
             if escaped {
                 escaped = false;
@@ -1250,6 +1370,16 @@ fn split_field_pieces(body: &str) -> Vec<&str> {
                 }
             }
         }
+        if ch == '#' && stack.last() != Some(&'[') {
+            let current_verbose = verbose_frames
+                .last()
+                .map(|frame| frame.0)
+                .unwrap_or(base_verbose);
+            if current_verbose {
+                in_comment = true;
+                continue;
+            }
+        }
         match ch {
             '\\' => escaped = true,
             '"' if quote_starts_field_value(prev_significant, stack.is_empty()) => {
@@ -1266,6 +1396,11 @@ fn split_field_pieces(body: &str) -> Vec<&str> {
                 prev_significant = Some(ch);
             }
             '(' if stack.last() != Some(&'[') => {
+                let enclosing = verbose_frames
+                    .last()
+                    .map(|frame| frame.0)
+                    .unwrap_or(base_verbose);
+                verbose_frames.push(group_header_verbose_str(&body[i + 1..], enclosing));
                 stack.push(ch);
                 class_stage.push(2);
                 prev_significant = Some(ch);
@@ -1283,6 +1418,14 @@ fn split_field_pieces(body: &str) -> Vec<&str> {
             ')' if stack.last() == Some(&'(') => {
                 stack.pop();
                 class_stage.pop();
+                if let Some((frame_verbose, flag_directive)) = verbose_frames.pop() {
+                    if flag_directive {
+                        match verbose_frames.last_mut() {
+                            Some(parent) => parent.0 = frame_verbose,
+                            None => base_verbose = frame_verbose,
+                        }
+                    }
+                }
                 prev_significant = Some(ch);
             }
             '}' if stack.last() == Some(&'{') => {
@@ -1316,6 +1459,29 @@ fn push_codepoint_body(out: &mut String, cp: u32) {
     }
 }
 
+/// Advances `i` past x-mode whitespace and `#` comments (no-op when
+/// not verbose): in verbose mode the engine ignores such runs even
+/// between an escape letter and its body (`\x 41`, `\p {L}`), so the
+/// rewrite consumes the escape whole-atom across them and emits the
+/// body contiguously (the skipped run is dropped from `out`, which is
+/// match-equivalent — the engine ignored it).
+fn skip_escape_pad(chars: &[char], i: &mut usize, verbose: bool) {
+    if !verbose {
+        return;
+    }
+    loop {
+        match chars.get(*i) {
+            Some(c) if c.is_whitespace() => *i += 1,
+            Some('#') => {
+                while *i < chars.len() && chars[*i] != '\n' {
+                    *i += 1;
+                }
+            }
+            _ => return,
+        }
+    }
+}
+
 /// Consumes one escape body in [`rewrite_field_value`]: `chars[*i]` is
 /// the char after the backslash (already pushed to `out`), advanced past
 /// the whole escape. Codepoint escapes are consumed as ONE atom
@@ -1327,18 +1493,29 @@ fn push_codepoint_body(out: &mut String, cp: u32) {
 /// Braced `\p{..}`/`\P{..}` likewise consume whole-atom with their
 /// braces hex-escaped (`\x7b`/`\x7d`, separators inside likewise) in the
 /// rebuilt pattern. Escaped field separators (`\,`/`\}`/`\{`/`\=`)
-/// become hex escapes. `None` on a malformed escape.
-fn consume_escape_body(chars: &[char], i: &mut usize, out: &mut String) -> Option<()> {
+/// become hex escapes. `None` on a malformed escape. `verbose` is
+/// the x-mode state in force at the escape (false inside a character
+/// class, where whitespace is literal): it gates the pad skipping
+/// after the `\x`/`\u`/`\U`/`\p`/`\P` letter (see
+/// [`skip_escape_pad`]).
+fn consume_escape_body(
+    chars: &[char],
+    i: &mut usize,
+    out: &mut String,
+    verbose: bool,
+) -> Option<()> {
     let c = chars[*i];
-    if matches!(c, 'x' | 'u' | 'U') && chars.get(*i + 1) == Some(&'{') {
-        let mut j = *i + 2;
+    let mut probe = *i + 1;
+    skip_escape_pad(chars, &mut probe, verbose);
+    if matches!(c, 'x' | 'u' | 'U') && chars.get(probe) == Some(&'{') {
+        let mut j = probe + 1;
         while j < chars.len() && chars[j] != '}' {
             j += 1;
         }
         if j >= chars.len() {
             return None;
         }
-        let content = &chars[*i + 2..j];
+        let content = &chars[probe + 1..j];
         if content.is_empty() || content.iter().any(|ch| !ch.is_ascii_hexdigit()) {
             return None;
         }
@@ -1353,6 +1530,7 @@ fn consume_escape_body(chars: &[char], i: &mut usize, out: &mut String) -> Optio
         'x' => {
             out.push('x');
             *i += 1;
+            skip_escape_pad(chars, i, verbose);
             for _ in 0..2 {
                 if *i < chars.len() && chars[*i].is_ascii_hexdigit() {
                     out.push(chars[*i]);
@@ -1366,6 +1544,7 @@ fn consume_escape_body(chars: &[char], i: &mut usize, out: &mut String) -> Optio
             let digits = if c == 'u' { 4 } else { 8 };
             out.push(c);
             *i += 1;
+            skip_escape_pad(chars, i, verbose);
             for _ in 0..digits {
                 if *i < chars.len() && chars[*i].is_ascii_hexdigit() {
                     out.push(chars[*i]);
@@ -1378,6 +1557,7 @@ fn consume_escape_body(chars: &[char], i: &mut usize, out: &mut String) -> Optio
         'p' | 'P' => {
             out.push(c);
             *i += 1;
+            skip_escape_pad(chars, i, verbose);
             if *i < chars.len() && chars[*i] == '{' {
                 let mut j = *i + 1;
                 while j < chars.len() && chars[j] != '}' {
@@ -1429,6 +1609,93 @@ fn consume_escape_body(chars: &[char], i: &mut usize, out: &mut String) -> Optio
     Some(())
 }
 
+/// The char at byte offset `pos` in `s`, without allocating a suffix
+/// copy (the scanners below probe group headers on the live string).
+fn str_char_at(s: &str, pos: usize) -> Option<char> {
+    s.get(pos..)?.chars().next()
+}
+
+/// Advances `pos` past a run of x-mode whitespace and `#` line
+/// comments (to the terminating newline, which is itself whitespace
+/// and consumed by the same loop) — a no-op when `verbose` is false,
+/// since the engine only ignores such runs in verbose mode.
+fn skip_ws_comments_str(s: &str, pos: &mut usize, verbose: bool) {
+    if !verbose {
+        return;
+    }
+    loop {
+        match str_char_at(s, *pos) {
+            Some(c) if c.is_whitespace() => *pos += c.len_utf8(),
+            Some('#') => {
+                while *pos < s.len() {
+                    match str_char_at(s, *pos) {
+                        Some('\n') | None => break,
+                        Some(c) => *pos += c.len_utf8(),
+                    }
+                }
+            }
+            _ => return,
+        }
+    }
+}
+
+/// The verbose state a group whose `(` is immediately before `rest`
+/// carries, plus whether it is a bare flag directive (`(?x)`) whose
+/// flags propagate to the enclosing group on close — the `&str`
+/// twin of [`group_verbose_state`] for the directive scanners
+/// ([`find_span_close`], [`split_field_pieces`], the fields-brace
+/// scan in [`rewrite_problematic_directive`]), which track verbose
+/// state per `(` frame so `#` comment content is skipped there too.
+/// Single-pass over the header only: whitespace/comments are skipped
+/// exactly where the `chars` version skips them (while the state in
+/// force — enclosing or a flag already seen — is verbose).
+fn group_header_verbose_str(rest: &str, enclosing: bool) -> (bool, bool) {
+    let mut pos = 0usize;
+    skip_ws_comments_str(rest, &mut pos, enclosing);
+    if str_char_at(rest, pos) != Some('?') {
+        return (enclosing, false);
+    }
+    pos += 1;
+    skip_ws_comments_str(rest, &mut pos, enclosing);
+    // Named groups `(?P<name>` / `(?<name>` (lookbehinds included)
+    // carry no flags.
+    if str_char_at(rest, pos) == Some('P') {
+        let mut k = pos + 1;
+        skip_ws_comments_str(rest, &mut k, enclosing);
+        if str_char_at(rest, k) == Some('<') {
+            return (enclosing, false);
+        }
+    }
+    if str_char_at(rest, pos) == Some('<') {
+        return (enclosing, false);
+    }
+    let mut verbose = enclosing;
+    let mut negated = false;
+    let mut saw_flag = false;
+    loop {
+        skip_ws_comments_str(rest, &mut pos, verbose);
+        let Some(c) = str_char_at(rest, pos) else {
+            return (enclosing, false);
+        };
+        match c {
+            '-' if !negated => {
+                negated = true;
+                saw_flag = true;
+            }
+            ':' => return (verbose, false),
+            ')' => return (verbose, saw_flag),
+            c if c.is_ascii_alphabetic() => {
+                if c == 'x' {
+                    verbose = !negated;
+                }
+                saw_flag = true;
+            }
+            _ => return (enclosing, false),
+        }
+        pos += c.len_utf8();
+    }
+}
+
 /// Byte index just past the `>` of a named-group opening at
 /// `atom[open]` (`(`), or `None` when the `(` at `open` does not open
 /// a named group. Handles the x-mode spaced forms (`(? P <name>`,
@@ -1438,48 +1705,41 @@ fn consume_escape_body(chars: &[char], i: &mut usize, out: &mut String) -> Optio
 /// (`(?<=…)` / `(?<!…)`, spaced or not) and backreferences
 /// (`(?P=name)`) are not named openings.
 fn spaced_named_group_end(atom: &str, open: usize) -> Option<usize> {
-    let chars: Vec<(usize, char)> = atom[open..].char_indices().collect();
-    let mut idx = 0usize;
-    let skip_ws_comments = |chars: &[(usize, char)], idx: &mut usize| loop {
-        match chars.get(*idx) {
-            Some((_, c)) if c.is_whitespace() => *idx += 1,
-            Some((_, '#')) => {
-                while *idx < chars.len() && chars[*idx].1 != '\n' {
-                    *idx += 1;
-                }
-            }
-            _ => return,
-        }
-    };
-    let peek = |chars: &Vec<(usize, char)>, idx: usize| chars.get(idx).map(|(_, c)| *c);
-    skip_ws_comments(&chars, &mut idx);
-    if peek(&chars, idx) != Some('(') {
+    // Single-pass index scan over `atom[open..]` (no suffix Vec per
+    // `(`: `noncapturing_named_copy` probes every `(` in an atom, so
+    // collecting the remaining suffix per probe was O(n^2) on a
+    // paren-dense atom). Spaced forms keep their unconditional
+    // whitespace/comment skipping (verbose is passed as true).
+    let rest = atom.get(open..)?;
+    let mut pos = 0usize;
+    skip_ws_comments_str(rest, &mut pos, true);
+    if str_char_at(rest, pos) != Some('(') {
         return None;
     }
-    idx += 1;
-    skip_ws_comments(&chars, &mut idx);
-    if peek(&chars, idx) != Some('?') {
+    pos += 1;
+    skip_ws_comments_str(rest, &mut pos, true);
+    if str_char_at(rest, pos) != Some('?') {
         return None;
     }
-    idx += 1;
-    skip_ws_comments(&chars, &mut idx);
-    if peek(&chars, idx) == Some('P') {
-        idx += 1;
-        skip_ws_comments(&chars, &mut idx);
+    pos += 1;
+    skip_ws_comments_str(rest, &mut pos, true);
+    if str_char_at(rest, pos) == Some('P') {
+        pos += 1;
+        skip_ws_comments_str(rest, &mut pos, true);
     }
-    if peek(&chars, idx) != Some('<') {
+    if str_char_at(rest, pos) != Some('<') {
         return None;
     }
-    idx += 1;
-    skip_ws_comments(&chars, &mut idx);
-    if matches!(peek(&chars, idx), Some('=') | Some('!')) {
+    pos += 1;
+    skip_ws_comments_str(rest, &mut pos, true);
+    if matches!(str_char_at(rest, pos), Some('=') | Some('!')) {
         return None; // lookbehind, not a named group
     }
-    while idx < chars.len() {
-        let (pos, c) = chars[idx];
-        idx += 1;
+    while pos < rest.len() {
+        let c = str_char_at(rest, pos)?;
+        pos += c.len_utf8();
         if c == '>' {
-            return Some(open + pos + c.len_utf8());
+            return Some(open + pos);
         }
     }
     None
@@ -1561,9 +1821,6 @@ fn noncapturing_named_copy(atom: &str) -> String {
 /// close; a directive's apply to the rest of the enclosing group.
 /// Named groups and non-flag groups inherit the enclosing state.
 fn group_verbose_state(chars: &[char], paren_next: usize, enclosing: bool) -> (bool, bool) {
-    if chars.get(paren_next) != Some(&'?') {
-        return (enclosing, false);
-    }
     // In verbose mode the regex engine ignores whitespace (and `#`
     // comments) everywhere outside a class — including inside a group
     // header, so `(? x : …)`, `(?x # c\n : …)` and the spaced named
@@ -1587,7 +1844,18 @@ fn group_verbose_state(chars: &[char], paren_next: usize, enclosing: bool) -> (b
             }
         }
     }
-    let mut j = paren_next + 1;
+    // Skip whitespace/comments right after the `(` too (enclosing
+    // verbose only): `( ?-x:…)`, `( ?x)` and `( #c\n ?-x:…)` under an
+    // enclosing `(?x)` are flag groups/directives in the engine, not
+    // plain groups — checking `?` at `paren_next` verbatim read them
+    // as inheriting the enclosing state, so a spaced `(?x)( ?-x:…)`
+    // scope never actually turned verbose off inside.
+    let mut j = paren_next;
+    skip_ws_comments(chars, &mut j, enclosing);
+    if chars.get(j) != Some(&'?') {
+        return (enclosing, false);
+    }
+    j += 1;
     skip_ws_comments(chars, &mut j, enclosing);
     // Named groups: `(?P<name>` / `(?<name>` (and their x-mode spaced
     // forms `(? P <name>` / `(? <name>`) carry no flags.
@@ -1667,8 +1935,10 @@ fn rewrite_field_value(value: &str) -> Option<String> {
                 }
                 // Whole-atom escape consumption (codepoint forms,
                 // `\p{..}`, escaped separators): see
-                // `consume_escape_body`.
-                consume_escape_body(&chars, &mut i, &mut out)?;
+                // `consume_escape_body`. Verbose state is the current
+                // frame's (x-mode pad after the escape letter).
+                let verbose = frames.last().is_some_and(|f| f.verbose);
+                consume_escape_body(&chars, &mut i, &mut out, verbose)?;
                 frames.last_mut()?.atoms.push(start);
             }
             '[' => {
@@ -1697,7 +1967,9 @@ fn rewrite_field_value(value: &str) -> Option<String> {
                         // Class loop, same whole-atom escape consumption
                         // as outside classes (`consume_escape_body`):
                         // codepoint forms, `\p{..}`, escaped separators.
-                        consume_escape_body(&chars, &mut i, &mut out)?;
+                        // Not verbose in here: whitespace inside a
+                        // class is literal, never x-mode pad.
+                        consume_escape_body(&chars, &mut i, &mut out, false)?;
                         if let Some(top) = stages.last_mut() {
                             *top = 2;
                         }
@@ -1846,33 +2118,41 @@ fn rewrite_field_value(value: &str) -> Option<String> {
                 // directive normalization preserves value-internal padding
                 // inside a nested quantifier brace, so a spaceless-only
                 // parse literalized those braces instead of expanding.
+                // In x-mode the padding may also carry `#` comments
+                // before the digits, around the comma, and (below)
+                // before the lazy `?`: the engine ignores them there,
+                // so skip comments too while the frame is verbose.
+                let quant_verbose = frames.last().is_some_and(|f| f.verbose);
+                let skip_quant_pad = |j: &mut usize| loop {
+                    match chars.get(*j) {
+                        Some(c) if c.is_whitespace() => *j += 1,
+                        Some('#') if quant_verbose => {
+                            while *j < chars.len() && chars[*j] != '\n' {
+                                *j += 1;
+                            }
+                        }
+                        _ => break,
+                    }
+                };
                 let mut j = i + 1;
-                while j < chars.len() && chars[j].is_whitespace() {
-                    j += 1;
-                }
+                skip_quant_pad(&mut j);
                 let mut min_s = String::new();
                 while j < chars.len() && chars[j].is_ascii_digit() {
                     min_s.push(chars[j]);
                     j += 1;
                 }
-                while j < chars.len() && chars[j].is_whitespace() {
-                    j += 1;
-                }
+                skip_quant_pad(&mut j);
                 let mut is_range = false;
                 let mut max_s = String::new();
                 if j < chars.len() && chars[j] == ',' {
                     is_range = true;
                     j += 1;
-                    while j < chars.len() && chars[j].is_whitespace() {
-                        j += 1;
-                    }
+                    skip_quant_pad(&mut j);
                     while j < chars.len() && chars[j].is_ascii_digit() {
                         max_s.push(chars[j]);
                         j += 1;
                     }
-                    while j < chars.len() && chars[j].is_whitespace() {
-                        j += 1;
-                    }
+                    skip_quant_pad(&mut j);
                 }
                 let quantifier = if !min_s.is_empty() && j < chars.len() && chars[j] == '}' {
                     let min: u32 = min_s.parse().ok()?;
@@ -1896,6 +2176,15 @@ fn rewrite_field_value(value: &str) -> Option<String> {
                             return None;
                         }
                         let mut k = close + 1;
+                        // X-mode padding/comments between the closing
+                        // brace and the lazy `?` are ignored by the
+                        // engine (`a{2} #c\n ?` is the lazy form), so
+                        // skip them before the lazy check in verbose
+                        // mode only — in non-verbose mode that space
+                        // is a literal atom the `?` quantifies.
+                        if quant_verbose {
+                            skip_quant_pad(&mut k);
+                        }
                         if k < chars.len() && chars[k] == '?' {
                             // Lazy suffix on this quantifier: dropping
                             // it cannot change match existence (only
@@ -2051,16 +2340,22 @@ fn rewrite_field_value(value: &str) -> Option<String> {
             }
             '#' if frames.last().is_some_and(|f| f.verbose) => {
                 // Verbose-mode comment: `#` runs to end-of-line and the
-                // engine ignores the whole span. Copy it verbatim (the
-                // terminating newline is handled by the whitespace arm
-                // below, and a comment may also run to EOF) but
-                // register no atom and open no frames for its content:
+                // engine ignores the whole span. STRIP it from `out`
+                // (the terminating newline is handled by the
+                // whitespace arm below, and a comment may also run to
+                // EOF): copying it verbatim into the rebuilt directive
+                // let comment content act as directive structure for
+                // upstream's tokenizer — a `,`/`}`/`=`/`[` inside the
+                // comment split or ended the rebuilt field even though
+                // the regex engine ignores it. Dropping the span is
+                // match-equivalent (the engine ignored it) and keeps
+                // no separators for the tokenizer to misread. Register
+                // no atom and open no frames for its content either:
                 // `(`, `{`, `,` etc. inside a comment are not pattern
                 // structure — letting them register shifted every
                 // following quantifier expansion and group depth.
                 // Class and escaped `\#` never reach this arm.
                 while i < chars.len() && chars[i] != '\n' {
-                    out.push(chars[i]);
                     i += 1;
                 }
             }
@@ -2155,7 +2450,18 @@ fn rewrite_problematic_directive(candidate: &str) -> Option<String> {
         // that inner `}` and rejected (or mis-split) the directive.
         let mut in_quote = false;
         let mut prev_significant: Option<char> = None;
+        // Verbose (`(?x)`) state per `(` frame (+ base state), so a
+        // `}` inside an x-mode comment does not end the field list.
+        let mut verbose_frames: Vec<(bool, bool)> = Vec::new();
+        let mut base_verbose = false;
+        let mut in_comment = false;
         for (off, ch) in fields_body_with_brace.char_indices() {
+            if in_comment {
+                if ch == '\n' {
+                    in_comment = false;
+                }
+                continue;
+            }
             if in_quote {
                 if escaped {
                     escaped = false;
@@ -2189,6 +2495,16 @@ fn rewrite_problematic_directive(candidate: &str) -> Option<String> {
                     }
                 }
             }
+            if ch == '#' && stack.last() != Some(&'[') {
+                let current_verbose = verbose_frames
+                    .last()
+                    .map(|frame| frame.0)
+                    .unwrap_or(base_verbose);
+                if current_verbose {
+                    in_comment = true;
+                    continue;
+                }
+            }
             match ch {
                 '\\' => escaped = true,
                 // Field depth in this brace-stripped scan is exactly the
@@ -2213,6 +2529,14 @@ fn rewrite_problematic_directive(candidate: &str) -> Option<String> {
                     prev_significant = Some(ch);
                 }
                 '(' if stack.last() != Some(&'[') => {
+                    let enclosing = verbose_frames
+                        .last()
+                        .map(|frame| frame.0)
+                        .unwrap_or(base_verbose);
+                    verbose_frames.push(group_header_verbose_str(
+                        &fields_body_with_brace[off + 1..],
+                        enclosing,
+                    ));
                     stack.push(ch);
                     class_stage.push(2);
                     prev_significant = Some(ch);
@@ -2230,6 +2554,14 @@ fn rewrite_problematic_directive(candidate: &str) -> Option<String> {
                 ')' if stack.last() == Some(&'(') => {
                     stack.pop();
                     class_stage.pop();
+                    if let Some((frame_verbose, flag_directive)) = verbose_frames.pop() {
+                        if flag_directive {
+                            match verbose_frames.last_mut() {
+                                Some(parent) => parent.0 = frame_verbose,
+                                None => base_verbose = frame_verbose,
+                            }
+                        }
+                    }
                     prev_significant = Some(ch);
                 }
                 '}' => {
@@ -2924,6 +3256,20 @@ mod tests {
         let text = filter.to_string();
         assert!(text.contains("]=info"), "{text}");
         assert!(!text.contains("dflt"), "{text}");
+        // Verbose `#` comments are skipped in all three field
+        // scanners: separators/frames inside the comment (`)`, `}`,
+        // `]`, `,`) neither split the field, close the fields brace,
+        // nor end the span.
+        assert_eq!(
+            split_field_pieces("msg=(?x)a # , ) } \n b,x=1"),
+            vec!["msg=(?x)a # , ) } \n b", "x=1"]
+        );
+        let span = "t[{msg=(?x)a # ]}\n b}]";
+        assert_eq!(find_span_close(span, 1), Some(span.len() - 1));
+        assert_eq!(
+            rewrite_problematic_directive("t[{msg=(?x)a # },]\n b{2},x=1}]=info").as_deref(),
+            Some("t[{msg=(?x)a \n (?:bb),x=1}]=info")
+        );
     }
 
     #[test]
@@ -3123,13 +3469,36 @@ mod tests {
         // Verbose-mode `#` comments run to end-of-line: their content
         // opens no frames and registers no atoms (the `( {2}` inside
         // the comment is inert), while a quantifier after the comment
-        // still expands over its real preceding atom.
-        assert_eq!(rw("(?x)a # ( {2}\n b{2}"), "(?x)a # ( {2}\n (?:bb)");
+        // still expands over its real preceding atom. The comment span
+        // is stripped from the rebuilt value (only the preceding space
+        // and the terminating newline remain), so separators inside a
+        // comment can never act as directive structure upstream.
+        assert_eq!(rw("(?x)a # ( {2}\n b{2}"), "(?x)a \n (?:bb)");
+        assert_eq!(rw("(?x)a # ,}=[]\n b{2}"), "(?x)a \n (?:bb)");
         // X-mode spaced group headers: whitespace/comments after `(?`
         // still parse the flags (`(? x : …)` is verbose inside), and a
         // spaced named group de-captures on repeat copies.
         assert_eq!(rw(r"(?x:(? x : a {2}))"), r"(?x:(? x : (?:a a )))");
         assert_eq!(rw(r"(?x)(? P <x> a){2}"), r"(?x)(?:(? P <x> a)(?: a))");
+        // Whitespace/comments right after `(` (enclosing verbose) are
+        // header spacing too: a spaced `(?x)( ?-x:…)` scope turns
+        // verbose OFF inside (the space quantifies), and a spaced
+        // bare directive propagates that off to the enclosing group.
+        assert_eq!(rw(r"(?x)( ?-x: a {2})"), r"(?x)( ?-x: a(?:  ))");
+        assert_eq!(rw(r"(?x)( ?-x) a {2}"), r"(?x)( ?-x) a(?:  )");
+        // X-mode comments/spaces inside a counted quantifier (before
+        // the digits, around the comma) and between `}` and the lazy
+        // `?` are padding the engine ignores.
+        assert_eq!(rw("(?x)a{ #c\n 2 }"), "(?x)(?:aa)");
+        assert_eq!(rw("(?x)a{#\n2,3}"), "(?x)(?:aa(?:a)?)");
+        assert_eq!(rw("(?x)a{2} #c\n ?b"), "(?x)(?:aa)b");
+        // X-mode pad after an escape letter: `\x 41` / `\p {L}` are
+        // whole atoms (quantifiers expand over them, pad dropped).
+        assert_eq!(rw(r"(?x)\x 41{2}"), r"(?x)(?:\x41\x41)");
+        assert_eq!(rw(r"(?x)\p {L}{2}"), r"(?x)(?:\p\x7bL\x7d\p\x7bL\x7d)");
+        assert_eq!(rw(r"(?x)\u 0061{2}"), r"(?x)(?:\u0061\u0061)");
+        // Outside x-mode the pad is literal: `\x 41` stays malformed.
+        assert_eq!(rewrite_field_value(r"\x 41"), None);
     }
 
     #[test]

@@ -5,7 +5,7 @@ type PlaylistItem = Playlist['items'][number];
 import { Check } from 'lucide-react';
 import { ROTATION_INTERVALS, TRANSITION_LABEL, WALLPAPER_TYPE_LABEL, capTrimmedLength, plural, rustTrim, wallpaperPreviewSrc } from '../lib/format';
 import { useAppStore } from '../store/useAppStore';
-import type { Playlist, TransitionType } from '../types/ipc';
+import type { Playlist, TransitionType, WallpaperItem } from '../types/ipc';
 import { Dropdown } from './Dropdown';
 import { SegmentedControl, Thumb } from './ui';
 
@@ -37,6 +37,73 @@ const canonicalWallpaperTypeLabel = (type: unknown): string => {
   return typeof type === 'string' && type ? type : key;
 };
 
+/** Draft/stash item-list sanitize (round-48): a non-array list reads
+ *  as empty and null/non-object entries are dropped — a foreign-seeded
+ *  draft (`items: null`, `[null, …]`) must seed/render as its valid
+ *  picks instead of throwing on `.filter`/`.kind` reads. */
+const sanitizePlaylistItemsList = (raw: unknown): PlaylistItem[] => {
+  try {
+    if (!Array.isArray(raw)) return [];
+    const out: PlaylistItem[] = [];
+    for (const item of raw) {
+      try {
+        if (!item || typeof item !== 'object') continue;
+        // Probe the kind read the render derivations all perform: an
+        // entry whose `kind` getter throws is dropped here instead of
+        // throwing every later `.kind` filter in the component.
+        try { void (item as { kind?: unknown }).kind; } catch { continue; }
+        out.push(item as PlaylistItem);
+      } catch { /* drop the unreadable entry */ }
+    }
+    return out;
+  } catch { return []; }
+};
+
+/** Normalizes a (possibly foreign) mode stash for render/use: non-array
+ *  workshop/photos lists read as empty, null entries drop, and a
+ *  non-boolean photosExplicit reads as undefined. */
+const normalizePlaylistStashFor = (raw: unknown, playlistId: string): PlaylistModeStash => {
+  try {
+    if (!raw || typeof raw !== 'object') return { playlistId, workshop: [], photos: [] };
+    const rec = raw as { workshop?: unknown; photos?: unknown; photosExplicit?: unknown };
+    let workshopRaw: unknown; let photosRaw: unknown; let explicitRaw: unknown;
+    try { workshopRaw = rec.workshop; } catch { workshopRaw = undefined; }
+    try { photosRaw = rec.photos; } catch { photosRaw = undefined; }
+    try { explicitRaw = rec.photosExplicit; } catch { explicitRaw = undefined; }
+    return {
+      playlistId,
+      workshop: sanitizePlaylistItemsList(workshopRaw),
+      photos: sanitizePlaylistItemsList(photosRaw),
+      photosExplicit: typeof explicitRaw === 'boolean' ? explicitRaw : undefined,
+    };
+  } catch { return { playlistId, workshop: [], photos: [] }; }
+};
+
+/** Guarded wallpaper id read: a non-object entry or a non-string/
+ *  throwing `wallpaperId` reads as '' (unusable as a pick key). */
+const wallpaperIdOf = (w: unknown): string => {
+  try {
+    const id: unknown = (w as { wallpaperId?: unknown } | null)?.wallpaperId;
+    return typeof id === 'string' ? id : '';
+  } catch { return ''; }
+};
+
+/** Sparse-title fallback for a pick tile (round-48): a trimmed
+ *  non-empty string title wins; a blank/non-string/throwing title
+ *  falls back to the wallpaper id, then a generic label — never an
+ *  empty tile or a throwing render. */
+const wallpaperTitleOf = (w: unknown): string => {
+  try {
+    const title: unknown = (w as { title?: unknown } | null)?.title;
+    if (typeof title === 'string' && rustTrim(title)) return title;
+  } catch { /* fall through to the id fallback */ }
+  try {
+    const id = wallpaperIdOf(w);
+    if (rustTrim(id)) return rustTrim(id);
+  } catch { /* fall through to the generic label */ }
+  return 'Wallpaper';
+};
+
 /** Picks of each kind, kept across mode switches so toggling mode is not destructive. */
 export interface PlaylistModeStash {
   playlistId: string;
@@ -60,17 +127,61 @@ export const PlaylistEditor: React.FC<{
 }> = ({ value: draft, onChange, compact, disabled = false, stash: stashProp, onStashChange }) => {
   const wallpapers = useAppStore((s) => s.wallpapers);
   const photoSeconds = useAppStore((s) => s.settings?.transitionDurationSeconds ?? 1.2);
-  const workshopItems = wallpapers.filter((w) => canonicalWallpaperType(w.type) !== 'photo');
+  // Guarded library list (round-48): a non-array/falsey wallpapers slice
+  // or a null/non-object entry must not throw the editor render — such
+  // entries are skipped, and a throwing `type` read skips only that
+  // entry's workshop classification.
+  const safeWallpapers = useMemo<WallpaperItem[]>(() => {
+    try {
+      const raw: unknown = wallpapers;
+      if (!Array.isArray(raw)) return [];
+      const out: WallpaperItem[] = [];
+      for (const entry of raw) {
+        try { if (!!entry && typeof entry === 'object') out.push(entry as WallpaperItem); } catch { /* skip the unreadable entry */ }
+      }
+      return out;
+    } catch { return []; }
+  }, [wallpapers]);
+  const isWorkshopWallpaper = (w: WallpaperItem): boolean => {
+    try { return canonicalWallpaperType(w.type) !== 'photo'; } catch { return false; }
+  };
+  const workshopItems = safeWallpapers.filter((w) => isWorkshopWallpaper(w) && wallpaperIdOf(w) !== '');
   // Library id set for the missing-filter below: precomputed once per
   // library change instead of an O(chosen × library) `.some` scan per
   // render/keystroke.
   const workshopIds = useMemo(
-    () => new Set(wallpapers.filter((w) => canonicalWallpaperType(w.type) !== 'photo').map((w) => w.wallpaperId)),
-    [wallpapers],
+    () => new Set(safeWallpapers.filter((w) => isWorkshopWallpaper(w)).map((w) => wallpaperIdOf(w)).filter((id) => id !== '')),
+    [safeWallpapers],
   );
+  // Full-library lookup by id (any type): a chosen pick whose library
+  // entry is now a PHOTO still tiles with its real title/kind below
+  // instead of posing as a missing id (round-48).
+  const wallpaperById = useMemo(() => {
+    const byId = new Map<string, WallpaperItem>();
+    for (const w of safeWallpapers) {
+      try {
+        const id = wallpaperIdOf(w);
+        if (id === '') continue;
+        if (!byId.has(id)) byId.set(id, w);
+        try {
+          const trimmedId = rustTrim(id);
+          if (trimmedId !== '' && !byId.has(trimmedId)) byId.set(trimmedId, w);
+        } catch { /* raw key already recorded */ }
+      } catch { /* skip the unreadable entry */ }
+    }
+    return byId;
+  }, [safeWallpapers]);
+  // Sanitized draft items (round-48): non-array reads as [], null
+  // entries drop — every seed/render/toggle read below uses this list.
+  const draftItems: PlaylistItem[] = ((): PlaylistItem[] => {
+    try {
+      const raw: unknown = (draft as unknown as { items?: unknown } | null)?.items;
+      return sanitizePlaylistItemsList(raw);
+    } catch { return []; }
+  })();
   // `chosen` is derived stash-aware below (union of the draft view and the
   // full stash list), so picks past the 1000 cap still read as chosen.
-  const photoDraws = draft.items.filter((i) => i.kind === 'photo_api_draw').length;
+  const photoDraws = draftItems.filter((i) => i.kind === 'photo_api_draw').length;
   const transition: TransitionChoice = draft.transition?.type ?? 'photos';
   // Picks of the other kind survive mode toggles: stash them (per playlist) instead of
   // destructively rewriting items when the mode changes. The stash is kept current on
@@ -110,12 +221,12 @@ export const PlaylistEditor: React.FC<{
   if (stashRef.current === null || stashRef.current.playlistId !== draft.playlistId) {
     stashRef.current = {
       playlistId: draft.playlistId,
-      workshop: draft.items.filter((i) => i.kind === 'workshop'),
-      photos: draft.items.filter((i) => i.kind === 'photo_api_draw'),
-      photosExplicit: draft.items.some((i) => i.kind === 'photo_api_draw') || draft.mode === 'mixed',
+      workshop: draftItems.filter((i) => i.kind === 'workshop'),
+      photos: draftItems.filter((i) => i.kind === 'photo_api_draw'),
+      photosExplicit: draftItems.some((i) => i.kind === 'photo_api_draw') || draft.mode === 'mixed',
     };
     pendingInternalItemsSigRef.current = null;
-    prevItemsSigRef.current = draftSignature(draft.items, draft.mode);
+    prevItemsSigRef.current = draftSignature(draftItems, draft.mode);
   } else {
     // Items replaced externally (same playlist + mode, e.g. the drawer host
     // re-seeding the draft from the store after a resize/refresh): the stash
@@ -124,7 +235,7 @@ export const PlaylistEditor: React.FC<{
     // so the host-null reset above never fires there — detect the base-items
     // signature change here and reseed from the new items. Internal edits are
     // exempt (they committed the stash themselves via noteInternalItems).
-    const sig = draftSignature(draft.items, draft.mode);
+    const sig = draftSignature(draftItems, draft.mode);
     if (prevItemsSigRef.current !== null && sig !== prevItemsSigRef.current) {
       if (pendingInternalItemsSigRef.current === sig) {
         pendingInternalItemsSigRef.current = null;
@@ -136,20 +247,28 @@ export const PlaylistEditor: React.FC<{
         if (!(stashProp && stashProp.playlistId === draft.playlistId)) {
           stashRef.current = {
             playlistId: draft.playlistId,
-            workshop: draft.items.filter((i) => i.kind === 'workshop'),
-            photos: draft.items.filter((i) => i.kind === 'photo_api_draw'),
-            photosExplicit: draft.items.some((i) => i.kind === 'photo_api_draw') || draft.mode === 'mixed',
+            workshop: draftItems.filter((i) => i.kind === 'workshop'),
+            photos: draftItems.filter((i) => i.kind === 'photo_api_draw'),
+            photosExplicit: draftItems.some((i) => i.kind === 'photo_api_draw') || draft.mode === 'mixed',
           };
         }
       }
       prevItemsSigRef.current = sig;
     }
   }
-  const stash: PlaylistModeStash = stashProp && stashProp.playlistId === draft.playlistId
-    ? stashProp
-    : stashRef.current;
+  // Sanitized stash (round-48): a foreign stashProp/ref with a
+  // non-array workshop/photos list or null entries reads as its valid
+  // picks instead of throwing the chosen/render derivations below.
+  const stash: PlaylistModeStash = ((): PlaylistModeStash => {
+    try {
+      const rawStash = stashProp && stashProp.playlistId === draft.playlistId ? stashProp : stashRef.current;
+      return normalizePlaylistStashFor(rawStash, draft.playlistId);
+    } catch {
+      try { return normalizePlaylistStashFor(stashRef.current, draft.playlistId); } catch { return { playlistId: draft.playlistId, workshop: [], photos: [] }; }
+    }
+  })();
   const chosen = new Set([
-    ...draft.items.flatMap((i) => (i.kind === 'workshop' ? [i.wallpaperId] : [])),
+    ...draftItems.flatMap((i) => (i.kind === 'workshop' ? [i.wallpaperId] : [])),
     ...stash.workshop.flatMap((i) => (i.kind === 'workshop' ? [i.wallpaperId] : [])),
   ]);
   // The draft's single photos_only draw is the synthetic one switchMode
@@ -162,7 +281,7 @@ export const PlaylistEditor: React.FC<{
   // from the stash rather than an editor-local ref, so it survives the host
   // view unmounting (tab switch) and remounting with only draft+stash lifted.
   const isSyntheticForcedDraw = draft.mode === 'photos_only'
-    && draft.items.length === 1 && draft.items[0].kind === 'photo_api_draw'
+    && draftItems.length === 1 && draftItems[0].kind === 'photo_api_draw'
     && stash.photos.length === 0;
   // The 1000 cap applies to the draft VIEW only: the stash keeps the full
   // lists. When the draft on screen is a capped prefix of a stash list, the
@@ -201,14 +320,23 @@ export const PlaylistEditor: React.FC<{
   const [limitHitState, setLimitHitState] = useState<{ playlistId: string; hit: boolean }>({ playlistId: draft.playlistId, hit: false });
   const setLimitHit = (hit: boolean) => setLimitHitState({ playlistId: draft.playlistId, hit });
   const limitHitAttempt = limitHitState.playlistId === draft.playlistId && limitHitState.hit;
+  // A photos-per-round commit REFUSED at the cap (below) arms a pending
+  // refusal for this playlist: toggle/switchMode blur-commit that held
+  // text first, and their own hint writes must not clear the refusal
+  // hint it just set — it persists through them until a photos commit
+  // actually succeeds (round-48).
+  const photosCapRefusalRef = useRef<{ playlistId: string; hit: boolean }>({ playlistId: draft.playlistId, hit: false });
+  const photosCapRefusalPending = (): boolean => {
+    try { return photosCapRefusalRef.current.playlistId === draft.playlistId && photosCapRefusalRef.current.hit; } catch { return false; }
+  };
   // Full stash total, computed exactly as toggle's guard computes it
   // (full workshop list + effective photos list): the toggle-on guard
   // refuses at this total even when the draft VIEW sits under the cap
   // (past-cap items live only in the stash), so the hint condition must
   // align with the guard — draft length alone never reaches the cap in
   // that case and the refusal stayed silent.
-  const renderDraftWorkshop = draft.items.filter((i) => i.kind === 'workshop');
-  const renderDraftPhotos = draft.items.filter((i) => i.kind === 'photo_api_draw');
+  const renderDraftWorkshop = draftItems.filter((i) => i.kind === 'workshop');
+  const renderDraftPhotos = draftItems.filter((i) => i.kind === 'photo_api_draw');
   const effectiveWorkshopPicks = fullList(renderDraftWorkshop, stash.workshop);
   // Synthetic fallback draws are NOT picks: the photos_only forced draw
   // (isSyntheticForcedDraw above) and the mixed-mode fallback draw
@@ -249,12 +377,15 @@ export const PlaylistEditor: React.FC<{
     ...(sameModePastCapPicks > 0 ? [`${plural(sameModePastCapPicks, 'pick')} past the limit in this mode`] : []),
     ...(otherModeHiddenPicks > 0 ? [`${plural(otherModeHiddenPicks, 'pick')} hidden in the other mode`] : []),
   ].join(', ');
-  const limitHit = draft.items.length > MAX_PLAYLIST_ITEMS
-    || (limitHitAttempt && (draft.items.length >= MAX_PLAYLIST_ITEMS || stashTotalItems >= MAX_PLAYLIST_ITEMS));
-  const capItems = (items: PlaylistItem[]): PlaylistItem[] => {
-    const capped = items.length > MAX_PLAYLIST_ITEMS;
-    setLimitHit(capped);
-    return capped ? items.slice(0, MAX_PLAYLIST_ITEMS) : items;
+  const limitHit = draftItems.length > MAX_PLAYLIST_ITEMS
+    || (limitHitAttempt && (draftItems.length >= MAX_PLAYLIST_ITEMS || stashTotalItems >= MAX_PLAYLIST_ITEMS));
+  // Pure cap (no hint write): callers apply the hint only AFTER their
+  // onChange commit lands (round-48) — writing it before the commit
+  // cleared a persisting refusal hint when the commit then threw.
+  const cappedItemsOf = (items: PlaylistItem[]): PlaylistItem[] =>
+    items.length > MAX_PLAYLIST_ITEMS ? items.slice(0, MAX_PLAYLIST_ITEMS) : items;
+  const applyLimitHintAfterCommit = (capped: boolean): void => {
+    setLimitHit(photosCapRefusalPending() ? true : capped);
   };
   const toggle = (wallpaperId: string) => {
     // WKWebView button clicks do not blur the photos-per-round input
@@ -267,8 +398,8 @@ export const PlaylistEditor: React.FC<{
     const captureStash = photosCommitted && stashRef.current && stashRef.current.playlistId === draft.playlistId
       ? stashRef.current
       : stash;
-    const draftWorkshop = draft.items.filter((i) => i.kind === 'workshop');
-    const draftPhotos = draft.items.filter((i) => i.kind === 'photo_api_draw');
+    const draftWorkshop = draftItems.filter((i) => i.kind === 'workshop');
+    const draftPhotos = draftItems.filter((i) => i.kind === 'photo_api_draw');
     const fullWorkshop = fullList(draftWorkshop, captureStash.workshop);
     // A synthetic fallback draw on screen (mixed fallback / photos_only
     // forced draw, see isHintSyntheticDraw) is NOT a pick: capture the
@@ -283,7 +414,10 @@ export const PlaylistEditor: React.FC<{
     // (past-cap items the view would admit on the next rebuild), and adding
     // past that must still refuse with the hint.
     if (!chosen.has(wallpaperId) && fullWorkshop.length + effectivePhotos.length >= MAX_PLAYLIST_ITEMS) { setLimitHit(true); return; }
-    setLimitHit(false);
+    // No hint clear here (round-48): the previous refusal hint persists
+    // through this toggle until its onChange commit below succeeds —
+    // clearing it pre-commit (or over a photos-commit refusal fired by
+    // commitPhotosDraft above) lost the hint on a throwing commit.
     // Commit from STASH-AWARE full lists (never the capped draft prefix):
     // toggle on the full workshop list so items past the cap survive.
     const nextWorkshop = chosen.has(wallpaperId)
@@ -310,13 +444,16 @@ export const PlaylistEditor: React.FC<{
         ? [{ kind: 'photo_api_draw' as const }]
         : effectivePhotos;
     const viewItems: PlaylistItem[] = draft.mode === 'photos_only'
-      ? draft.items
+      ? draftItems
       : draft.mode === 'workshop_only'
         ? nextWorkshop
         : [...mixedViewPhotos, ...nextWorkshop];
-    const items = capItems(viewItems);
+    const items = cappedItemsOf(viewItems);
     noteInternalItems(items);
     onChange({ ...draft, items });
+    // Commit landed: only now may the hint move (and a pending
+    // photos-commit refusal still holds it — see applyLimitHintAfterCommit).
+    applyLimitHintAfterCommit(viewItems.length > MAX_PLAYLIST_ITEMS);
   };
   const switchMode = (mode: Playlist['mode']) => {
     // Blur-commit a held photos-per-round count BEFORE capturing the
@@ -330,7 +467,7 @@ export const PlaylistEditor: React.FC<{
     const captureStash = photosCommitted && stashRef.current && stashRef.current.playlistId === draft.playlistId
       ? stashRef.current
       : stash;
-    const currentWorkshop = draft.items.filter((i) => i.kind === 'workshop');
+    const currentWorkshop = draftItems.filter((i) => i.kind === 'workshop');
     // A synthetic draw is not a real pick (see isSyntheticForcedDraw /
     // isMixedFallbackDraw above): the photos_only forced draw AND the
     // mixed-mode fallback draw. On the way out neither becomes an
@@ -341,7 +478,7 @@ export const PlaylistEditor: React.FC<{
     const leavingSyntheticDraw = !photosCommitted && isHintSyntheticDraw;
     const currentPhotos = leavingSyntheticDraw
       ? []
-      : draft.items.filter((i) => i.kind === 'photo_api_draw');
+      : draftItems.filter((i) => i.kind === 'photo_api_draw');
     const workshop = fullList(currentWorkshop, captureStash.workshop);
     const photos = photosCommitted ? captureStash.photos : fullList(currentPhotos, captureStash.photos);
     // An explicit stash (incl. an explicit 0 photos-per-round) wins over the
@@ -362,9 +499,12 @@ export const PlaylistEditor: React.FC<{
     // remount. The mixed-mode fallback draw above is likewise only inserted
     // when photos were neither picked nor explicitly zero, so it never
     // outlives the switch.
-    const cappedItems = capItems(items);
+    const cappedItems = cappedItemsOf(items);
     noteInternalItems(cappedItems, mode);
     onChange({ ...draft, mode, items: cappedItems });
+    // Hint moves only after the switch commit lands (round-48), and a
+    // photos-commit refusal fired above still holds it.
+    applyLimitHintAfterCommit(items.length > MAX_PLAYLIST_ITEMS);
   };
 
   // Commit the held photos-per-round text (blur/Enter only — see the
@@ -386,7 +526,7 @@ export const PlaylistEditor: React.FC<{
     // view prefix): committing from the view alone would destroy
     // past-cap items, and the combined cap must be measured
     // against the full list the rebuild starts from.
-    const workshop = fullList(draft.items.filter((i) => i.kind === 'workshop'), stash.workshop);
+    const workshop = fullList(draftItems.filter((i) => i.kind === 'workshop'), stash.workshop);
     // At/past the cap on the full workshop list there is no
     // room for any positive photo count: rebuilding to
     // n=0 would silently destroy the existing photo picks
@@ -396,18 +536,23 @@ export const PlaylistEditor: React.FC<{
     // (isMixedFallbackDraw): synthetic-only means the stash holds no
     // real photo pick to destroy, so committing 0 (explicit-zero) is
     // safe and must not be blocked by a >=1000 workshop stash.
-    if (workshop.length >= MAX_PLAYLIST_ITEMS && !(wanted === 0 && isMixedFallbackDraw)) { setLimitHit(true); setPhotoDrawsText(null); return false; }
+    if (workshop.length >= MAX_PLAYLIST_ITEMS && !(wanted === 0 && isMixedFallbackDraw)) { photosCapRefusalRef.current = { playlistId: draft.playlistId, hit: true }; setLimitHit(true); setPhotoDrawsText(null); return false; }
     // Cap the combined total at the backend limit, with the hint.
     const n = Math.min(wanted, Math.max(0, MAX_PLAYLIST_ITEMS - workshop.length));
     const photos = Array.from({ length: n }, () => ({ kind: 'photo_api_draw' as const }));
     // Keep the stash current: a later mode switch must restore these picks.
     // Even 0 is explicit: mark it so a later mixed switch keeps 0 draws.
     commitStash(workshop, photos, true);
-    const items = capItems([...photos, ...workshop]);
-    if (n < wanted) setLimitHit(true);
+    const combinedItems = [...photos, ...workshop];
+    const items = cappedItemsOf(combinedItems);
     noteInternalItems(items);
     setPhotoDrawsText(null);
     onChange({ ...draft, items });
+    // The photos commit landed: a pending cap refusal is spent, and the
+    // hint now reflects only this commit's truncation/overage
+    // (round-48 — a throwing onChange above leaves both untouched).
+    photosCapRefusalRef.current = { playlistId: draft.playlistId, hit: false };
+    setLimitHit(n < wanted || combinedItems.length > MAX_PLAYLIST_ITEMS);
     return true;
   };
 
@@ -487,7 +632,7 @@ export const PlaylistEditor: React.FC<{
         )}
       </div>
       {limitHit && (
-        <div role="status" className="view-subtitle">Playlist limit of {MAX_PLAYLIST_ITEMS} items reached{capHintBreakdown ? ` (${plural(stashTotalItems, 'pick')} including ${capHintBreakdown})` : stashTotalItems > draft.items.length ? ` (${plural(stashTotalItems, 'pick')} including picks hidden in the other mode)` : ''} — remove an item before adding more.</div>
+        <div role="status" className="view-subtitle">Playlist limit of {MAX_PLAYLIST_ITEMS} items reached{capHintBreakdown ? ` (${plural(stashTotalItems, 'pick')} including ${capHintBreakdown})` : stashTotalItems > draftItems.length ? ` (${plural(stashTotalItems, 'pick')} including picks hidden in the other mode)` : ''} — remove an item before adding more.</div>
       )}
 
       <div className="playlist-editor-row">
@@ -519,30 +664,50 @@ export const PlaylistEditor: React.FC<{
             <div className="view-subtitle">No wallpapers in the library yet.</div>
           ) : (
             <div className="playlist-picks" role="group" aria-label="Wallpapers in this playlist">
-              {[...chosen].filter((id) => !workshopIds.has(id)).map((missingId) => (
-                <button key={`missing:${missingId}`} type="button" className="playlist-pick is-on"
-                  aria-pressed={true} aria-label={`Remove ${missingId} (not in library)`} title={missingId}
-                  disabled={disabled} onClick={() => toggle(missingId)}>
-                  <span className="playlist-pick-thumb">
-                    <Thumb src={undefined} alt="" height="auto" lazy />
-                    <span className="playlist-pick-check" aria-hidden="true"><Check size={12} strokeWidth={3} /></span>
-                  </span>
-                  <span className="playlist-pick-title">{missingId}</span>
-                  <span className="playlist-pick-kind">Not in library</span>
-                </button>
-              ))}
-              {workshopItems.map((w) => {
-                const on = chosen.has(w.wallpaperId);
+              {[...chosen].filter((id) => !workshopIds.has(id)).map((missingId) => {
+                // Full-library lookup by id (round-48): a pick whose
+                // library entry is now a photo (excluded from
+                // workshopIds) tiles with its real title and Photo
+                // kind instead of posing as a missing id; only a pick
+                // with no library entry at all reads "Not in library".
+                const found = ((): WallpaperItem | undefined => {
+                  try { return wallpaperById.get(missingId) ?? wallpaperById.get(rustTrim(missingId)); } catch { return undefined; }
+                })();
+                const foundTitle = found ? wallpaperTitleOf(found) : missingId;
+                const foundKind = !found ? 'Not in library' : ((): string => {
+                  try { return canonicalWallpaperTypeLabel(found.type); } catch { return 'Photo'; }
+                })();
                 return (
-                  <button key={w.wallpaperId} type="button" className={`playlist-pick${on ? ' is-on' : ''}`}
-                    aria-pressed={on} aria-label={`${on ? 'Remove' : 'Add'} ${w.title}`} title={w.title}
-                    disabled={disabled} onClick={() => toggle(w.wallpaperId)}>
+                  <button key={`missing:${missingId}`} type="button" className="playlist-pick is-on"
+                    aria-pressed={true} aria-label={`Remove ${foundTitle}${found ? '' : ' (not in library)'}`} title={foundTitle}
+                    disabled={disabled} onClick={() => toggle(missingId)}>
                     <span className="playlist-pick-thumb">
-                      <Thumb src={wallpaperPreviewSrc(w)} alt="" height="auto" lazy />
+                      <Thumb src={undefined} alt="" height="auto" lazy />
+                      <span className="playlist-pick-check" aria-hidden="true"><Check size={12} strokeWidth={3} /></span>
+                    </span>
+                    <span className="playlist-pick-title">{foundTitle}</span>
+                    <span className="playlist-pick-kind">{foundKind}</span>
+                  </button>
+                );
+              })}
+              {workshopItems.map((w) => {
+                const wallpaperId = wallpaperIdOf(w);
+                const on = chosen.has(wallpaperId);
+                // Sparse-title fallback (round-48): a blank/non-string
+                // title tiles by wallpaper id instead of an empty label.
+                const tileTitle = wallpaperTitleOf(w);
+                const tilePreview = ((): string | undefined => { try { return wallpaperPreviewSrc(w); } catch { return undefined; } })();
+                const tileKind = ((): string => { try { return canonicalWallpaperTypeLabel(w.type); } catch { return ''; } })();
+                return (
+                  <button key={wallpaperId} type="button" className={`playlist-pick${on ? ' is-on' : ''}`}
+                    aria-pressed={on} aria-label={`${on ? 'Remove' : 'Add'} ${tileTitle}`} title={tileTitle}
+                    disabled={disabled} onClick={() => toggle(wallpaperId)}>
+                    <span className="playlist-pick-thumb">
+                      <Thumb src={tilePreview} alt="" height="auto" lazy />
                       <span className="playlist-pick-check" aria-hidden="true">{on && <Check size={12} strokeWidth={3} />}</span>
                     </span>
-                    <span className="playlist-pick-title">{w.title}</span>
-                    <span className="playlist-pick-kind">{canonicalWallpaperTypeLabel(w.type)}</span>
+                    <span className="playlist-pick-title">{tileTitle}</span>
+                    <span className="playlist-pick-kind">{tileKind}</span>
                   </button>
                 );
               })}

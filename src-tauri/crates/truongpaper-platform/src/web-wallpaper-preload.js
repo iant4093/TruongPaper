@@ -704,26 +704,32 @@
   // point stays never-called and is excluded by every matcher.
   // Best-effort like the recorders; finds the entry `recordDelivery`
   // stored under `fn` (wrapper-unwrapped via `deliveredEntries`).
-  const markDeliveryCalled = (listener, name, fn, payload) => {
+  // `called` defaults to the round-45 flip-to-called; passing `false`
+  // unmarks (round-48): a listener switch detected after marking (the
+  // fn was never actually invoked for the superseded listener) must
+  // roll the records back to never-called, or a later return of that
+  // listener would read them as delivered and suppress the payload
+  // it never received.
+  const markDeliveryCalled = (listener, name, fn, payload, called = true) => {
     try {
       const entries = deliveredEntries(listener, name, fn);
       if (!entries) return;
       for (let i = entries.length - 1; i >= 0; i--) {
         if (entries[i] && entries[i].payload === payload) {
-          entries[i].called = true;
+          entries[i].called = !!called;
           return;
         }
       }
     } catch (err) { /* best-effort */ }
   };
-  const markWatcherReplayCalled = (listener, name, payload) => {
+  const markWatcherReplayCalled = (listener, name, payload, called = true) => {
     try {
       const rec = watcherReplayed.get(listener);
       const recorded = rec && rec[name];
       if (!Array.isArray(recorded)) return;
       for (let i = recorded.length - 1; i >= 0; i--) {
         if (recorded[i] && recorded[i].payload === payload) {
-          recorded[i].called = true;
+          recorded[i].called = !!called;
           return;
         }
       }
@@ -873,9 +879,13 @@
   const deliverProperties = (propsPayload, generalSettings, consultDelivered) => {
     // Sync a page-redefined `wallpaperPropertyListener` first (see
     // `syncPropertyListenerFromWindow`), then capture the listener once
-    // at dispatch start: both methods go to the same snapshot even if
-    // the first callback reassigns `wallpaperPropertyListener`
-    // mid-dispatch (that reassignment is picked up at the next dispatch).
+    // at dispatch start: both methods resolve against the same
+    // snapshot even if the first callback reassigns
+    // `wallpaperPropertyListener` mid-dispatch (that reassignment is
+    // picked up at the next dispatch). Round-48 exception: a switch
+    // detected after marking (see the identity rechecks below) skips
+    // that invocation instead of calling the superseded listener —
+    // its setter replay already delivered to the new listener.
     const switchedListener = syncPropertyListenerFromWindow();
     const listener = propertyListener;
     if (!listener) return;
@@ -897,10 +907,22 @@
       consultDelivered = true;
     }
     const dispatchStartSeq = deliverySeq;
-    for (const [name, payload] of [
+    // Buffer generations at dispatch start (round-48): captured once
+    // before the loop so each iteration can tell whether ITS payload
+    // went stale during an earlier iteration (a callback/getter in
+    // the applyUserProperties leg dispatching a newer general
+    // generation, say). The per-iteration capture further below took
+    // the generation AFTER any such move, so its recheck compared
+    // equal and invoked the stale loop payload anyway.
+    const generationAtDispatchStart = {
+      applyUserProperties: payloadGeneration('applyUserProperties'),
+      applyGeneralProperties: payloadGeneration('applyGeneralProperties'),
+    };
+    for (const [name, initialPayload] of [
       ['applyUserProperties', propsPayload],
       ['applyGeneralProperties', generalSettings],
     ]) {
+      let payload = initialPayload;
       if (!payload) continue;
       // Two payload identities are in play. Both delivery records (per-fn
       // and the fn-agnostic watcher marker) must name only what was
@@ -918,6 +940,24 @@
       // two coincide there.)
       let deliveredPayload =
         name === 'applyUserProperties' ? (cachedProps || payload) : (cachedGeneral || payload);
+      // Generation recapture at iteration start (round-48): if this
+      // payload's buffer generation moved since dispatch start (an
+      // earlier leg of THIS dispatch dispatched a newer generation
+      // through a callback/getter), the loop's `initialPayload` is
+      // stale — recapture the fresh buffered payload before any
+      // consult check or invocation below keys off it. The settled
+      // checks further down (delivered-matches-since and friends)
+      // then suppress it when the nested dispatch already delivered
+      // the fresh payload to this fn, exactly as at the round-43
+      // recheck.
+      if (payloadGeneration(name) !== generationAtDispatchStart[name]) {
+        const freshPayload =
+          name === 'applyUserProperties' ? cachedProps : cachedGeneral;
+        if (freshPayload) {
+          payload = freshPayload;
+          deliveredPayload = freshPayload;
+        }
+      }
       // Buffer generation the payload above belongs to (round-43): the
       // re-resolves below (method read, `effectiveListenerFn`, the
       // fresh-per-access re-reads) can dispatch a newer generation
@@ -1040,6 +1080,23 @@
             deliveryCalled = true;
             markDeliveryCalled(listener, name, effectiveFn, invocationPayload);
             markWatcherReplayCalled(listener, name, invocationPayload);
+            // Listener-identity recheck after marking (round-48, as
+            // in the watcher/accessor replays): marking can run a
+            // page getter that reassigns the current listener (its
+            // setter replay already delivered to the new listener)
+            // without bumping this payload's generation — the
+            // generation recheck alone would pass and invoke the
+            // superseded listener's fn. Skip this delivery and
+            // unmark the records (round-48): the fn was never
+            // invoked, so a later return of this listener must not
+            // read them as delivered.
+            if (propertyListener !== listener) {
+              deliveryCalled = false;
+              markDeliveryCalled(listener, name, effectiveFn, invocationPayload, false);
+              markWatcherReplayCalled(listener, name, invocationPayload, false);
+              skipDelivery = true;
+              break;
+            }
             if (payloadGeneration(name) === generationAtRecord) break;
             deliveryCalled = false;
           }
@@ -1056,6 +1113,19 @@
           if (attempt === 7) skipDelivery = true;
         }
         if (skipDelivery) continue;
+        // Listener-identity recheck before invoking (round-48): the
+        // last page-code-running step was marking inside the loop
+        // above (rechecked there too); anything that switched the
+        // current listener away from this dispatch's snapshot must
+        // not be invoked now. Unmark as in the loop: never called.
+        if (propertyListener !== listener) {
+          if (deliveryCalled) {
+            markDeliveryCalled(listener, name, effectiveFn, invocationPayload, false);
+            markWatcherReplayCalled(listener, name, invocationPayload, false);
+          }
+          deliveryCalled = false;
+          continue;
+        }
         // Actual call: the in-flight attempt was already flipped to
         // called inside the loop above, after the last generation
         // recheck (round-46), so reentrant replay during the callback
@@ -1424,6 +1494,20 @@
       }
       try { recordDelivery(listener, 'setPaused', effectiveFn, value); } catch (err) { /* best-effort */ }
       try { recordWatcherReplay(listener, 'setPaused', value); } catch (err) { /* best-effort */ }
+      // Listener-identity recheck after recording (round-48): the
+      // records above can run page getters that reassign the current
+      // listener (its sync/setter initial delivery already delivered
+      // this pause state to the new listener) without bumping the
+      // pause generation — invoking `listener` now would resurrect
+      // the state on the superseded listener. Skip this delivery
+      // and unmark the records just written (called by default
+      // above): the fn was never invoked, so a later return of this
+      // listener must not read them as delivered for this generation.
+      if (propertyListener !== listener) {
+        markDeliveryCalled(listener, 'setPaused', effectiveFn, value, false);
+        markWatcherReplayCalled(listener, 'setPaused', value, false);
+        return false;
+      }
       // Recheck after recording (round-46): the records above can run
       // page getters (fallback-wrapper identity reads, exotic
       // listener/fn traps) that dispatch a newer pause generation —
@@ -2218,9 +2302,15 @@
                 // generation — the generation recheck alone would pass
                 // and invoke the superseded listener's fn. Skip this
                 // tick instead (fn not yet invoked, like a generation
-                // move).
+                // move). Unmark on switch (round-48): the records
+                // above were just flipped to called, but this fn was
+                // never invoked — leaving them called would let a
+                // later return of this listener read the buffered
+                // payload as already delivered and suppress it.
                 if (propertyListener !== listener) {
                   deliveryCalled = false;
+                  markDeliveryCalled(listener, name, current, payload, false);
+                  markWatcherReplayCalled(listener, name, payload, false);
                   skipDelivery = true;
                   break;
                 }
@@ -2254,7 +2344,15 @@
             // belt-and-braces with the in-loop check above): marking
             // was the last page-code-running step, and anything it
             // switched away from `listener` must not be invoked now.
-            if (propertyListener !== listener) return;
+            // Unmark on switch (round-48), as in the loop: never
+            // invoked, so never read back as delivered.
+            if (propertyListener !== listener) {
+              if (deliveryCalled) {
+                markDeliveryCalled(listener, name, current, payload, false);
+                markWatcherReplayCalled(listener, name, payload, false);
+              }
+              return;
+            }
             // The attempt was already flipped to called inside the
             // loop, after the last generation recheck (round-46).
             current.call(listener, deliveryCopy);
@@ -2620,8 +2718,14 @@
               // this payload's generation — skip this replay instead
               // of invoking the superseded listener's fn (the new
               // listener's setter replay already delivered).
+              // Unmark on switch (round-48): the records were just
+              // flipped to called, but this fn was never invoked —
+              // leaving them called would suppress this payload if
+              // this listener later becomes current again.
               if (propertyListener !== listener) {
                 deliveryCalled = false;
+                markDeliveryCalled(listener, name, effectiveFn, payload, false);
+                markWatcherReplayCalled(listener, name, payload, false);
                 skipDelivery = true;
                 break;
               }
@@ -2642,8 +2746,16 @@
           }
           if (skipDelivery) return;
           // Listener-identity recheck after the mark loop (round-47,
-          // belt-and-braces with the in-loop check above).
-          if (propertyListener !== listener) return;
+          // belt-and-braces with the in-loop check above). Unmark on
+          // switch (round-48), as in the loop: never invoked, so
+          // never read back as delivered.
+          if (propertyListener !== listener) {
+            if (deliveryCalled) {
+              markDeliveryCalled(listener, name, effectiveFn, payload, false);
+              markWatcherReplayCalled(listener, name, payload, false);
+            }
+            return;
+          }
           // The attempt was already flipped to called inside the
           // loop, after the last generation recheck (round-46).
           targetFn.call(listener, deliveryCopy);
@@ -3055,7 +3167,18 @@
       // Fisher-Yates shuffle of a fresh copy; draws pop from the end.
       const bag = state.items.slice();
       for (let i = bag.length - 1; i > 0; i--) {
-        const j = Math.floor(Math.random() * (i + 1));
+        // Validated random draw (round-48): `Math.random` is
+        // page-replaceable, and a tampered/non-conforming result
+        // (NaN, negative, >= 1, non-finite, non-number, or a throw)
+        // would floor to an out-of-range/NaN index and corrupt the
+        // bag (undefined holes, phantom properties). Only a finite
+        // number in [0, 1) is used; anything else falls back to
+        // index 0, keeping the bag a permutation of the items.
+        let r;
+        try { r = Math.random(); } catch (err) { r = undefined; }
+        const j = (typeof r === 'number' && r >= 0 && r < 1)
+          ? Math.max(0, Math.min(i, Math.floor(r * (i + 1))))
+          : 0;
         [bag[i], bag[j]] = [bag[j], bag[i]];
       }
       // Avoid an immediate repeat across the reshuffle boundary: if the

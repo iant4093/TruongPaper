@@ -315,6 +315,21 @@ fn vdf_within_depth_limit(vdf_text: &str) -> bool {
     true
 }
 
+/// Whether a `libraryfolders.vdf` path string is absolute in either
+/// host spelling: POSIX (`/…`), Windows drive-rooted (`C:\…`, `C:/…`),
+/// or UNC/rooted (`\\server\share`, `\…`). Drive-relative spellings
+/// (`C:library`) and plain relative paths are not.
+fn vdf_library_path_is_absolute(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    if bytes.first().is_some_and(|&b| b == b'/' || b == b'\\') {
+        return true;
+    }
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+}
+
 pub fn parse_library_folders_vdf(vdf_text: &str) -> Vec<PathBuf> {
     // A UTF-8 BOM (Steam/Windows tools may write one; `read_to_string`
     // retains it) makes the keyvalues parser return nothing, silently
@@ -367,7 +382,13 @@ pub fn parse_library_folders_vdf(vdf_text: &str) -> Vec<PathBuf> {
             } else {
                 val.get_str()
             };
-            if let Some(path) = path.filter(|p| !p.is_empty()) {
+            // Absolute paths only: a relative (or drive-relative
+            // `C:library`) entry would resolve against the process
+            // CWD, silently adopting an unrelated directory as a
+            // Steam library. Windows drive/UNC forms count as
+            // absolute even when this parse runs on a non-Windows
+            // host (the pure-logic tests do).
+            if let Some(path) = path.filter(|p| !p.is_empty() && vdf_library_path_is_absolute(p)) {
                 slots.push((index, PathBuf::from(path)));
             }
         }
@@ -643,11 +664,90 @@ pub fn we_core_assets_in_library(library: &Path) -> Option<PathBuf> {
         .then_some(candidate)
 }
 
+/// One memoized [`find_local_we_core_assets_dir`] result: the result,
+/// the library list it was computed from, an mtime signature over
+/// each candidate install dir (the `wallpaper_engine` dir, its
+/// `assets/` subdirs, and the bootstrap completion marker), and the
+/// TTL expiry. The completeness predicate walks every asset file, so
+/// re-running it on every wallpaper apply is wasteful; the signature
+/// (cheap `stat`s only) invalidates the memo as soon as the top-level
+/// install layout changes, and the TTL bounds how long deep-content
+/// changes that leave those mtimes untouched can go unnoticed.
+struct CoreAssetsDirCacheEntry {
+    result: Option<PathBuf>,
+    libraries: Vec<PathBuf>,
+    signature: Vec<(PathBuf, Option<std::time::SystemTime>)>,
+    expires: Instant,
+}
+
+/// How long a memoized [`find_local_we_core_assets_dir`] result may be
+/// served without re-running the completeness walk (the mtime
+/// signature can still invalidate it sooner — see
+/// [`CoreAssetsDirCacheEntry`]).
+const CORE_ASSETS_DIR_CACHE_TTL: Duration = Duration::from_secs(30);
+
+static CORE_ASSETS_DIR_CACHE: std::sync::Mutex<Option<CoreAssetsDirCacheEntry>> =
+    std::sync::Mutex::new(None);
+
+/// Cheap mtime signature over every library's candidate install
+/// layout (see [`CoreAssetsDirCacheEntry`]).
+fn core_assets_signature(libraries: &[PathBuf]) -> Vec<(PathBuf, Option<std::time::SystemTime>)> {
+    let mut signature = Vec::new();
+    for library in libraries {
+        let we_dir = library
+            .join("steamapps")
+            .join("common")
+            .join("wallpaper_engine");
+        let assets = we_dir.join("assets");
+        let mut paths = vec![
+            we_dir.clone(),
+            assets.clone(),
+            we_dir.join(crate::commands::CORE_ASSETS_COMPLETE_MARKER),
+        ];
+        for sub in crate::commands::CORE_ASSETS_SUBDIRS {
+            paths.push(assets.join(sub));
+        }
+        signature.extend(paths.into_iter().map(|path| {
+            let modified = path.metadata().ok().and_then(|meta| meta.modified().ok());
+            (path, modified)
+        }));
+    }
+    signature
+}
+
 /// Checks if a local Wallpaper Engine installation exists and returns its `<we_dir>/assets` path.
+///
+/// Memoized per process (see [`CoreAssetsDirCacheEntry`]): repeat
+/// calls within the TTL whose mtime signature is unchanged return
+/// the cached result instead of re-walking every candidate install.
 pub fn find_local_we_core_assets_dir() -> Option<PathBuf> {
-    discover_all_steam_libraries()
+    {
+        let cache = CORE_ASSETS_DIR_CACHE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = cache.as_ref() {
+            if Instant::now() < entry.expires
+                && entry.signature == core_assets_signature(&entry.libraries)
+            {
+                return entry.result.clone();
+            }
+        }
+    }
+    let libraries = discover_all_steam_libraries();
+    let result = libraries
         .iter()
-        .find_map(|lib| we_core_assets_in_library(lib))
+        .find_map(|lib| we_core_assets_in_library(lib));
+    let entry = CoreAssetsDirCacheEntry {
+        signature: core_assets_signature(&libraries),
+        result: result.clone(),
+        libraries,
+        expires: Instant::now() + CORE_ASSETS_DIR_CACHE_TTL,
+    };
+    let mut cache = CORE_ASSETS_DIR_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *cache = Some(entry);
+    result
 }
 
 /// Existing `431960` content directories across all Steam libraries.
@@ -1377,6 +1477,29 @@ mod tests {
                 PathBuf::from("/a"),
                 PathBuf::from("/b"),
                 PathBuf::from("/c")
+            ]
+        );
+    }
+
+    #[test]
+    fn relative_library_paths_are_rejected() {
+        // Round-48: only absolute library paths count — relative and
+        // drive-relative entries would resolve against the process
+        // CWD. POSIX-absolute and Windows drive/UNC forms pass.
+        let vdf = r#""libraryfolders" {
+            "0" { "path" "relative/lib" }
+            "1" { "path" "../escape" }
+            "2" { "path" "C:drive-relative" }
+            "3" { "path" "/abs/lib" }
+            "4" { "path" "D:\\SteamLibrary" }
+            "5" { "path" "\\\\server\\share\\Steam" }
+        }"#;
+        assert_eq!(
+            parse_library_folders_vdf(vdf),
+            vec![
+                PathBuf::from("/abs/lib"),
+                PathBuf::from(r"D:\SteamLibrary"),
+                PathBuf::from(r"\\server\share\Steam"),
             ]
         );
     }

@@ -484,3 +484,72 @@ describe('store', () => {
     ]);
   });
 });
+
+describe('round-48 #94 landed-write malformed VERIFY-read legs', () => {
+  it('first verify read RESOLVES malformed (landed write): rollback re-read decides — intended value resolves+publishes it, different value publishes it and throws the malformed-verify error, both-malformed synthesizes the intended value and resolves', async () => {
+    // Phase A — first read malformed (null), rollback re-read valid
+    // INTENDED: the write resolves and publishes the re-read value.
+    {
+      useAppStore.setState({ settings: { fpsCap: 30 } as never });
+      let gets = 0;
+      invokeMock.mockImplementation(async (cmd: string) => {
+        if (cmd === 'settings_update') return null; // LANDED
+        if (cmd === 'settings_get') {
+          gets += 1;
+          return gets === 1 ? null : { fpsCap: 60, transitionType: 'crossfade' };
+        }
+        return null;
+      });
+      await expect(useAppStore.getState().updateSettings({ fpsCap: 60 } as never)).resolves.toBeUndefined();
+      expect(useAppStore.getState().settings).toMatchObject({ fpsCap: 60 });
+      expect(invokeMock.mock.calls).toEqual([
+        ['settings_update', { settings: { fpsCap: 60 } }],
+        ['settings_get', undefined],
+        ['settings_get', undefined],
+      ]);
+    }
+    // Phase B — first read malformed (array), rollback re-read valid
+    // DIFFERENT value: publishes the re-read (backend truth) and
+    // throws the malformed-verify error.
+    {
+      invokeMock.mockReset();
+      useAppStore.setState({ settings: { fpsCap: 30 } as never });
+      let gets = 0;
+      invokeMock.mockImplementation(async (cmd: string) => {
+        if (cmd === 'settings_update') return null; // LANDED
+        if (cmd === 'settings_get') {
+          gets += 1;
+          return gets === 1 ? ['not-settings'] : { fpsCap: 77, transitionType: 'crossfade' };
+        }
+        return null;
+      });
+      await expect(useAppStore.getState().updateSettings({ fpsCap: 60 } as never))
+        .rejects.toThrow('settings_get returned a malformed settings value');
+      expect(useAppStore.getState().settings).toMatchObject({ fpsCap: 77 });
+      expect(invokeMock.mock.calls).toEqual([
+        ['settings_update', { settings: { fpsCap: 60 } }],
+        ['settings_get', undefined],
+        ['settings_get', undefined],
+      ]);
+    }
+    // Phase C — BOTH reads malformed on a landed write: synthesis
+    // publishes the canonical intended value and RESOLVES (the
+    // malformed read is a read failure, never a false write failure).
+    {
+      invokeMock.mockReset();
+      useAppStore.setState({ settings: { fpsCap: 30 } as never });
+      let gets = 0;
+      invokeMock.mockImplementation(async (cmd: string) => {
+        if (cmd === 'settings_update') return null; // LANDED
+        if (cmd === 'settings_get') {
+          gets += 1;
+          return gets === 1 ? 'not-settings-48' : 42;
+        }
+        return null;
+      });
+      await expect(useAppStore.getState().updateSettings({ fpsCap: 60 } as never)).resolves.toBeUndefined();
+      expect(useAppStore.getState().settings).toMatchObject({ fpsCap: 60 });
+      expect(gets).toBe(2);
+    }
+  });
+});

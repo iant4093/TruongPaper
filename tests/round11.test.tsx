@@ -2849,3 +2849,280 @@ describe('Playlist export', () => {
     expect(getPlaylistsBusyState()).toEqual({ savingDraft: false, importingPlaylists: false, deletingPlaylist: false });
   });
 });
+
+describe('round-48 #94 round11 legs', () => {
+  const presetP1 = { presetId: 'p1', wallpaperId: 'workshop:1', name: 'Night', properties: {}, adjustments: {} } as never;
+
+  it('settle-away KEYBOARD legs (ArrowLeft/ArrowRight/Spacebar): outside listed keys during the disabled window cancel the reclaim; an unlisted outside key does not', async () => {
+    useAppStore.setState({ presetsByWallpaper: { 'workshop:1': [presetP1] } });
+    invokeMock.mockImplementation(async () => null);
+    render(<PresetBar wallpaperId="workshop:1" />);
+    const nameInput = () => screen.getByLabelText('Preset name') as HTMLInputElement;
+    const strandFocusToBodyInsideBar = () => {
+      const bar = document.querySelector('.preset-bar')!;
+      const temp = document.createElement('button');
+      temp.type = 'button';
+      temp.textContent = 'tmp48';
+      bar.appendChild(temp);
+      temp.focus();
+      temp.blur();
+      temp.remove();
+    };
+    const runCycle = async (label: string, fire: () => void, shouldReclaim: boolean) => {
+      await act(async () => { nameInput().focus(); });
+      expect(document.activeElement, label).toBe(nameInput());
+      await act(async () => { setPlaylistsBusy({ savingDraft: true }); });
+      expect(nameInput().disabled, label).toBe(true);
+      await act(async () => { fire(); });
+      strandFocusToBodyInsideBar();
+      expect(document.activeElement, label).toBe(document.body);
+      await act(async () => { setPlaylistsBusy({ savingDraft: false }); });
+      await act(async () => {});
+      if (shouldReclaim) {
+        await waitFor(() => expect(document.activeElement).toBe(nameInput()), undefined);
+        expect(document.activeElement, `${label}: reclaimed`).toBe(nameInput());
+      } else {
+        expect(document.activeElement, `${label}: no reclaim`).toBe(document.body);
+        expect(document.activeElement, `${label}: not name`).not.toBe(nameInput());
+      }
+    };
+    try {
+      // The keys the round-46 leg did not enumerate: horizontal
+      // arrows and the legacy Spacebar key name are in the prod
+      // away-key list exactly like ArrowUp/Down/Page/Home/End/' '.
+      for (const key of ['ArrowLeft', 'ArrowRight', 'Spacebar']) {
+        await runCycle(key, () => { fireEvent.keyDown(document.body, { key }); }, false);
+      }
+      // Negative control: an unlisted outside key does not cancel.
+      await runCycle('unlisted-x48', () => { fireEvent.keyDown(document.body, { key: 'x' }); }, true);
+    } finally {
+      await act(async () => { setPlaylistsBusy({ savingDraft: false, importingPlaylists: false, deletingPlaylist: false }); });
+    }
+  });
+
+  it('settle preset-PRIMARY leg — focus held by the preset TRIGGER is handed back to the trigger on settle (not the name fallback)', async () => {
+    useAppStore.setState({ presetsByWallpaper: { 'workshop:1': [presetP1] } });
+    invokeMock.mockImplementation(async () => null);
+    render(<PresetBar wallpaperId="workshop:1" />);
+    const combo = () => screen.getByRole('combobox', { name: 'Preset' }) as HTMLButtonElement;
+    const nameInput = () => screen.getByLabelText('Preset name') as HTMLInputElement;
+    try {
+      await act(async () => { combo().focus(); });
+      expect(document.activeElement).toBe(combo());
+      await act(async () => { setPlaylistsBusy({ savingDraft: true }); });
+      expect(combo().disabled).toBe(true);
+      // Replay the real-browser focus drop (jsdom keeps focus on
+      // the now-disabled trigger, and blur() on a disabled element
+      // is a no-op there — temporarily un-disable to blur, exactly
+      // like the gpuPicker settle leg): blur to <body> with no away
+      // gesture, so only the settle reclaim can restore it.
+      await act(async () => {
+        combo().removeAttribute('disabled');
+        combo().blur();
+        combo().setAttribute('disabled', '');
+      });
+      expect(document.activeElement).toBe(document.body);
+      await act(async () => { setPlaylistsBusy({ savingDraft: false }); });
+      await waitFor(() => expect(document.activeElement).toBe(combo()));
+      expect(document.activeElement).not.toBe(nameInput());
+    } finally {
+      await act(async () => { setPlaylistsBusy({ savingDraft: false, importingPlaylists: false, deletingPlaylist: false }); });
+    }
+  });
+
+  it('PresetBar onSave live-list isolating leg — a saved preset DELETED from the live list during its gated save is neither selected nor recorded as the rollback target (success msg still shown); the still-live twin selects + records', async () => {
+    const savedPreset = { presetId: 'p-saved48', wallpaperId: 'workshop:1', name: 'Saved48', properties: {}, adjustments: {} } as never;
+    const appliedIds: string[] = [];
+    let releaseSave!: () => void;
+    const saveGate = new Promise<void>((resolve) => { releaseSave = resolve; });
+    const gatedSave = vi.fn(async () => { await saveGate; return savedPreset; });
+    useAppStore.setState({
+      presetsByWallpaper: { 'workshop:1': [presetP1] },
+      savePreset: gatedSave as never,
+    });
+    invokeMock.mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === 'wallpaper_apply_preset') {
+        const presetId = (args as { presetId: string }).presetId;
+        appliedIds.push(presetId);
+        if (presetId === 'p1') throw new Error('night gone onSave48');
+        return null;
+      }
+      return null;
+    });
+    const view = render(<PresetBar wallpaperId="workshop:1" />);
+    const combo = () => screen.getByRole('combobox', { name: 'Preset' });
+    const nameInput = () => screen.getByLabelText('Preset name') as HTMLInputElement;
+    try {
+      fireEvent.change(nameInput(), { target: { value: 'Saved48' } });
+      await act(async () => { fireEvent.submit(nameInput().closest('form')!); });
+      await waitFor(() => expect(gatedSave).toHaveBeenCalledTimes(1));
+      // Wholesale replacement during the flight: the saved preset
+      // is NOT in the live list when the save resolves.
+      await act(async () => {
+        useAppStore.setState({ presetsByWallpaper: { 'workshop:1': [presetP1] } });
+      });
+      await act(async () => { releaseSave(); });
+      await act(async () => {});
+      // Success is still reported…
+      await waitFor(() => expect(screen.getByText('Saved "Saved48"')).toBeTruthy());
+      // …but the selection was NOT set to the deleted preset…
+      expect(combo().textContent).toContain('Choose a preset');
+      expect(combo().textContent).not.toContain('Preset: Saved48');
+      // …and it was not recorded as the applied rollback target:
+      // the next failure (Night) rolls back to the placeholder,
+      // not to the phantom saved id.
+      fireEvent.click(combo());
+      await act(async () => { fireEvent.click(await screen.findByRole('option', { name: /Night/ })); });
+      await waitFor(() => expect(useFeedback.getState().toasts.some((t) =>
+        t.tone === 'error' && t.message.includes('night gone onSave48'))).toBe(true));
+      await waitFor(() => expect(combo().textContent).toContain('Choose a preset'));
+      expect(combo().textContent).not.toContain('Preset: Saved48');
+      expect(appliedIds).toEqual(['p1']);
+    } finally {
+      releaseSave();
+      view.unmount();
+    }
+    // Still-live twin: the saved preset IS in the live list at
+    // success and the selection was untouched — it gets selected
+    // (and recorded: a later Night failure rolls back TO it).
+    {
+      let releaseSave2!: () => void;
+      const saveGate2 = new Promise<void>((resolve) => { releaseSave2 = resolve; });
+      const saved2 = { presetId: 'p-saved48b', wallpaperId: 'workshop:1', name: 'Saved48B', properties: {}, adjustments: {} } as never;
+      const gatedSave2 = vi.fn(async () => { await saveGate2; return saved2; });
+      appliedIds.length = 0;
+      useAppStore.setState({
+        presetsByWallpaper: { 'workshop:1': [presetP1] },
+        savePreset: gatedSave2 as never,
+      });
+      const view2 = render(<PresetBar wallpaperId="workshop:1" />);
+      try {
+        fireEvent.change(nameInput(), { target: { value: 'Saved48B' } });
+        await act(async () => { fireEvent.submit(nameInput().closest('form')!); });
+        await waitFor(() => expect(gatedSave2).toHaveBeenCalledTimes(1));
+        await act(async () => {
+          useAppStore.setState({ presetsByWallpaper: { 'workshop:1': [presetP1, saved2] } });
+        });
+        await act(async () => { releaseSave2(); });
+        await waitFor(() => expect(combo().textContent).toContain('Preset: Saved48B'));
+        // Recorded as applied target: a failing Night pick rolls
+        // back TO Saved48B, not to the placeholder.
+        fireEvent.click(combo());
+        await act(async () => { fireEvent.click(await screen.findByRole('option', { name: /Night/ })); });
+        await waitFor(() => expect(useFeedback.getState().toasts.some((t) =>
+          t.tone === 'error' && t.message.includes('night gone onSave48'))).toBe(true));
+        await waitFor(() => expect(combo().textContent).toContain('Preset: Saved48B'));
+        expect(appliedIds).toEqual(['p1']);
+      } finally {
+        releaseSave2();
+        view2.unmount();
+      }
+    }
+  });
+
+  it('PresetBar malformed seeds leg — null/primitive/wrong-typed/empty-id/throwing entries are skipped (only the valid preset is offered and applies); a null/non-object map and a non-array list degrade to the placeholder', async () => {
+    const throwingEntry: Record<string, unknown> = { name: 'Throwing48' };
+    Object.defineProperty(throwingEntry, 'presetId', {
+      configurable: true, enumerable: true,
+      get() { throw new Error('presetId getter exploded48'); },
+    });
+    const good = { presetId: 'good48', wallpaperId: 'workshop:1', name: 'Good48', properties: {}, adjustments: {} } as never;
+    useAppStore.setState({
+      presetsByWallpaper: {
+        'workshop:1': [
+          null, 42, 'string-entry',
+          { presetId: 42, name: 'Numeric Id48' },
+          { presetId: '', name: 'Empty Id48' },
+          { presetId: 'noname48' },
+          { presetId: 'badname48', name: 42 },
+          throwingEntry,
+          good,
+        ] as never,
+      },
+    });
+    invokeMock.mockImplementation(async () => null);
+    const view = render(<PresetBar wallpaperId="workshop:1" />);
+    const combo = () => screen.getByRole('combobox', { name: 'Preset' });
+    try {
+      fireEvent.click(combo());
+      const options = screen.getAllByRole('option').map((o) => o.textContent);
+      expect(options).toEqual(['Choose a preset', 'Preset: Good48']);
+      await act(async () => { fireEvent.click(screen.getByRole('option', { name: 'Preset: Good48' })); });
+      await waitFor(() => expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'wallpaper_apply_preset')).toBe(true));
+      expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'wallpaper_apply_preset')).toEqual([
+        ['wallpaper_apply_preset', { wallpaperId: 'workshop:1', presetId: 'good48' }],
+      ]);
+    } finally {
+      view.unmount();
+    }
+    // Whole-map / whole-list malformed seeds degrade to placeholder.
+    for (const seed of [null, 'not-a-map', [presetP1]] as const) {
+      useAppStore.setState({ presetsByWallpaper: seed as never });
+      const v = render(<PresetBar wallpaperId="workshop:1" />);
+      try {
+        fireEvent.click(screen.getByRole('combobox', { name: 'Preset' }));
+        expect(screen.getAllByRole('option').map((o) => o.textContent)).toEqual(['Choose a preset']);
+      } finally {
+        v.unmount();
+      }
+    }
+    useAppStore.setState({ presetsByWallpaper: { 'workshop:1': { 0: good } as never } });
+    const v2 = render(<PresetBar wallpaperId="workshop:1" />);
+    try {
+      fireEvent.click(screen.getByRole('combobox', { name: 'Preset' }));
+      expect(screen.getAllByRole('option').map((o) => o.textContent)).toEqual(['Choose a preset']);
+    } finally {
+      v2.unmount();
+    }
+  });
+
+  it('export shape-guard legs — non-array playlists / non-object presets map / non-array albums each refuse BEFORE dialog+write with the section-named error', async () => {
+    const playlist = { playlistId: 'pl1', name: 'Mix', mode: 'mixed', intervalSeconds: 60, items: [{ kind: 'photo_api_draw' }] };
+    const variants: Array<{ label: string; seed: Record<string, unknown>; needle: string }> = [
+      {
+        label: 'playlists non-array',
+        seed: { playlists: { bogus: 'shape48' } },
+        needle: 'The playlists list itself is invalid',
+      },
+      {
+        label: 'presets map is an array',
+        seed: { presetsByWallpaper: [] },
+        needle: 'The presets list is invalid',
+      },
+      {
+        label: 'presets map is null',
+        seed: { presetsByWallpaper: null },
+        needle: 'The presets list is invalid',
+      },
+      {
+        label: 'albums non-array',
+        seed: { savedAlbums: { bogus: 'shape48' } },
+        needle: 'The albums list is invalid',
+      },
+    ];
+    for (const { label, seed, needle } of variants) {
+      cleanup();
+      saveMock.mockClear();
+      invokeMock.mockClear();
+      useAppStore.setState({
+        playlistsLoaded: true, loaded: true, savedAlbumsLoaded: true, presetsLoaded: true,
+        playlists: [playlist as never],
+        presetsByWallpaper: {},
+        savedAlbums: [],
+        ...seed,
+      } as never);
+      useFeedback.setState({ toasts: [], confirm: null, confirmQueue: [] });
+      render(<PlaylistsView />);
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Save playlists to a file/ })); });
+      await waitFor(() => expect(useFeedback.getState().toasts.some((t) => t.tone === 'error')).toBe(true));
+      const messages = useFeedback.getState().toasts.filter((t) => t.tone === 'error').map((t) => t.message);
+      expect(messages, label).toHaveLength(1);
+      expect(messages[0], label).toContain('Could not save the playlists');
+      expect(messages[0], label).toContain(needle);
+      // Refused BEFORE the dialog and any backend write; button live.
+      expect(saveMock, label).not.toHaveBeenCalled();
+      expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'playlist_export'), label).toBe(false);
+      expect((screen.getByRole('button', { name: /Save playlists to a file/ }) as HTMLButtonElement).disabled, label).toBe(false);
+    }
+  });
+});

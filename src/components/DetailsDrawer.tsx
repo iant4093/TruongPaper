@@ -57,6 +57,14 @@ const trimmedIdEquals = (a: unknown, b: unknown): boolean => {
   } catch { return false; }
 };
 
+/** Captured-id match for settle/delete-close checks (round-48): exact
+ *  equality first (preserving the empty-id captured-context semantics),
+ *  else trim-match — a captured padded id and a live trimmed id are
+ *  the same wallpaper/playlist. */
+const idsMatchTrimmed = (a: unknown, b: unknown): boolean => {
+  try { return a === b || trimmedIdEquals(a, b); } catch { return a === b; }
+};
+
 /** Shared apply-in-flight registry for THIS drawer, keyed by wallpaper
  *  id (the WallpaperCard favorite/removing registry pattern): a drawer
  *  apply started by an instance that has since unmounted (selection
@@ -269,6 +277,15 @@ export const DetailsDrawer: React.FC<{
       return list.find((p) => { try { return !!p && trimmedIdEquals((p as { playlistId?: unknown }).playlistId, id); } catch { return false; } }) as typeof s.playlists[number] | undefined;
     } catch { return undefined; }
   });
+  // Guarded wallpaper-id local (round-48, moved above the effects/deps
+  // that key on it): a throwing `wallpaperId` getter degrades to ''
+  // instead of escaping selectionKey/the settle effects' dep arrays.
+  const selectedWallpaperId = ((): string => {
+    try {
+      const v: unknown = selected?.wallpaperId;
+      return typeof v === 'string' ? v : '';
+    } catch { return ''; }
+  })();
   const monitor = useAppStore(useShallow((s) => {
     try {
       const list = Array.isArray(s.monitors) ? s.monitors : [];
@@ -353,7 +370,7 @@ export const DetailsDrawer: React.FC<{
   // Settle is keyed to the wallpaper/source/monitor captured at apply
   // start: if the selection changed mid-flight, the settle must not drop
   // focus on the NEW selection's button.
-  const selectionKey = photoSource ? '__photo__' : playlist ? `playlist:${playlist.playlistId}` : selected?.wallpaperId ?? '';
+  const selectionKey = photoSource ? '__photo__' : playlist ? `playlist:${playlist.playlistId}` : selectedWallpaperId;
   // Whether this selection is CURRENT on the selected display. Computed here
   // (before the apply-settle effect below) so the effect can depend on it: an
   // EXTERNAL apply (another surface) flips this while Apply is focused,
@@ -362,7 +379,7 @@ export const DetailsDrawer: React.FC<{
     try {
       if (photoSource) return monitor.sourceKind === 'photo_api';
       if (playlist) return trimmedIdEquals(monitor.sourcePlaylistId, playlist.playlistId);
-      return monitor.sourceKind === 'workshop' && trimmedIdEquals(monitor.sourceWallpaperId, selected?.wallpaperId);
+      return monitor.sourceKind === 'workshop' && trimmedIdEquals(monitor.sourceWallpaperId, selectedWallpaperId);
     } catch { return false; }
   })();
   const prevCurrentRef = useRef<{ key: string; monitorId: string | undefined; current: boolean }>({ key: selectionKey, monitorId: monitor.id, current });
@@ -439,7 +456,7 @@ export const DetailsDrawer: React.FC<{
       // Keyed settle (mirrors the Apply branch below): a selection/monitor
       // change mid-flight must not pair this settle with the new Remove.
       // The focus record itself is wallpaper-keyed too.
-      if (removeHadFocusRef.current !== (selected?.wallpaperId ?? '')) {
+      if (removeHadFocusRef.current !== selectedWallpaperId) {
         removeHadFocusRef.current = null;
         return;
       }
@@ -515,7 +532,7 @@ export const DetailsDrawer: React.FC<{
   }, [selectionKey, monitor.id]);
   // Favorite toggle: guarded by the shared pending registry (a card star
   // write in flight disables this toggle and vice versa).
-  const favPending = useWallpaperFavoritePending(selected?.wallpaperId ?? '');
+  const favPending = useWallpaperFavoritePending(selectedWallpaperId);
   const favPendingRenderRef = useRef(false);
   favPendingRenderRef.current = favPending;
   const favHadFocusRef = useRef(false);
@@ -597,7 +614,7 @@ export const DetailsDrawer: React.FC<{
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   useEffect(() => {
-    const currentId = selected?.wallpaperId ?? '';
+    const currentId = selectedWallpaperId;
     const prev = prevFavPendingRef.current;
     const sameId = prev.id === currentId;
     const cycleStart = sameId && !prev.pending && favPending;
@@ -654,7 +671,7 @@ export const DetailsDrawer: React.FC<{
     if (activeEl !== document.body) return;
     const btn = favoriteBtnRef.current;
     if (btn && !btn.disabled) btn.focus();
-  }, [favPending, modalOpenPresent, selected?.wallpaperId]);
+  }, [favPending, modalOpenPresent, selectedWallpaperId]);
   // Remove settle refocus: cancel/failure → the Remove button; success →
   // the drawer close button (or view heading when the drawer is gone).
   const removeBtnRef = useRef<HTMLButtonElement>(null);
@@ -707,7 +724,7 @@ export const DetailsDrawer: React.FC<{
       const successCtx = removeContextRef.current;
       if (successCtx) {
         const now = useAppStore.getState();
-        const stillCaptured = now.selectedWallpaperId === successCtx.wallpaperId && !now.selectedPlaylistId && !now.selectedPhotoSource;
+        const stillCaptured = idsMatchTrimmed(now.selectedWallpaperId, successCtx.wallpaperId) && !now.selectedPlaylistId && !now.selectedPhotoSource;
         const ownScrub = !now.selectedWallpaperId && !now.selectedPlaylistId && !now.selectedPhotoSource;
         if (!stillCaptured && !ownScrub) return;
       }
@@ -724,7 +741,7 @@ export const DetailsDrawer: React.FC<{
       removePreFocusRef.current = null;
       if (!restoreEl) return;
       const ctx = removeContextRef.current;
-      if (ctx && ctx.wallpaperId !== (selected?.wallpaperId ?? '')) return;
+      if (ctx && !idsMatchTrimmed(ctx.wallpaperId, selectedWallpaperId)) return;
       if (restoreEl.isConnected && !(restoreEl as HTMLButtonElement).disabled) { restoreEl.focus(); return; }
       (closeRef.current ?? document.querySelector<HTMLElement>('.view-content h2[tabindex="-1"]'))?.focus();
       return;
@@ -734,11 +751,11 @@ export const DetailsDrawer: React.FC<{
     // Keyed settle: selection changed mid-flight — drop instead of focusing
     // the new wallpaper's Remove button.
     const ctx = removeContextRef.current;
-    if (ctx && ctx.wallpaperId !== (selected?.wallpaperId ?? '')) return;
+    if (ctx && !idsMatchTrimmed(ctx.wallpaperId, selectedWallpaperId)) return;
     const btn = removeBtnRef.current;
     if (btn && !btn.disabled) btn.focus();
     else (closeRef.current ?? document.querySelector<HTMLElement>('.view-content h2[tabindex="-1"]'))?.focus();
-  }, [removing, closeRef, selected?.wallpaperId, modalOpenPresent]);
+  }, [removing, closeRef, selectedWallpaperId, modalOpenPresent]);
 
   if (!photoSource && !selected && !playlist) return null;
   // Guarded item count: a foreign playlist entry with missing/non-array
@@ -767,6 +784,12 @@ export const DetailsDrawer: React.FC<{
   const factsTypeLabel = ((): string => {
     try { return canonicalWallpaperTypeLabel(selected?.type); } catch { return ''; }
   })();
+  // Guarded raw type for the apply entry's trust classification
+  // (round-48): a throwing `type` read at apply entry must not escape
+  // apply() before its try/finally registry arms.
+  const selectedType: unknown = ((): unknown => {
+    try { return selected?.type; } catch { return undefined; }
+  })();
   const factsBytesLabel = ((): string => {
     try { return formatBytes(selected?.bytes as number); } catch { return '0 MB'; }
   })();
@@ -777,12 +800,8 @@ export const DetailsDrawer: React.FC<{
   // isFavorite/previewPath/projectJson/installDir/userProperties/
   // adjustments/wallpaperId must degrade to neutral fallbacks instead
   // of throwing out of render (the JSX below reads only these locals).
-  const selectedWallpaperId = ((): string => {
-    try {
-      const v: unknown = selected?.wallpaperId;
-      return typeof v === 'string' ? v : '';
-    } catch { return ''; }
-  })();
+  // selectedWallpaperId is the guarded local defined above (with the
+  // selectors) so the settle effects/deps could key on it.
   const selectedIsFavorite = ((): boolean => {
     try { return !!selected?.isFavorite; } catch { return false; }
   })();
@@ -824,19 +843,19 @@ export const DetailsDrawer: React.FC<{
     } catch { return undefined; }
   })();
   const source: WallpaperSource = photoSource ? { kind: 'photo_api' }
-    : playlist ? { kind: 'playlist', playlistId: playlist.playlistId } : { kind: 'workshop', wallpaperId: selected!.wallpaperId };
+    : playlist ? { kind: 'playlist', playlistId: playlist.playlistId } : { kind: 'workshop', wallpaperId: selectedWallpaperId };
   const apply = async () => {
     // Shared removing registry (WallpaperCard parity): a removal in
     // flight from ANY surface (card, another drawer instance) refuses
     // this apply at entry, not only this instance's local removing flag.
-    const entryWallpaperId = selected?.wallpaperId;
+    const entryWallpaperId = selected ? selectedWallpaperId : undefined;
     if (!monitor.id || current || applying || removingRef.current
       || (entryWallpaperId !== undefined && isWallpaperRemoving(entryWallpaperId))) return;
     applyContextRef.current = { key: selectionKey, monitorId: monitor.id };
     // Shared registry (see isApplyInFlightForWallpaper): a Remove started
     // from a remounted drawer instance must see this flight even after
     // this instance's local `applying` state is gone.
-    const applyingWallpaperId = selected?.wallpaperId;
+    const applyingWallpaperId = selected ? selectedWallpaperId : undefined;
     // Entry guard on the shared registry: an apply already in flight
     // for this wallpaper (another drawer instance) refuses this start
     // instead of double-applying over it (local `applying` above only
@@ -848,7 +867,7 @@ export const DetailsDrawer: React.FC<{
     }
     setApplying(true);
     try {
-      if (selected && isApplicationWallpaperType(selected.type) && !await ensureApplicationTrusted(selected)) {
+      if (selected && isApplicationWallpaperType(selectedType) && !await ensureApplicationTrusted(selected)) {
         // Guarded title (the render-time `title` above): a throwing
         // `title` getter must not turn this info toast into the
         // catch's error toast.
@@ -875,15 +894,25 @@ export const DetailsDrawer: React.FC<{
     if (!selected || removingRef.current || favPendingRenderRef.current || applyingRenderRef.current
       || isApplyInFlightForWallpaper(selectedWallpaperId, selectedWorkshopId)) return;
     const capturedWallpaperId = selectedWallpaperId;
+    // Title snapshot at remove entry (round-48): the confirm and the
+    // success toast name the guarded render-time title — a live
+    // `selected.title` re-read could throw (malformed entry) or name
+    // a different wallpaper after a mid-flight selection switch.
+    const removeTitleSnapshot = title;
     // Selection at remove start: the delete's own scrub clears
     // selectedWallpaperId BEFORE the success check below, so the close
     // decision must recognise "selection null because OUR delete scrubbed
     // it" (captured selection, now empty) as still-showing-captured —
     // otherwise onClose never fires, App's detailsOpen latch stays set,
     // and a later selection resurrects the drawer (focus to Close).
-    const selectionAtStart = (() => {
-      const s = useAppStore.getState();
-      return { wallpaperId: s.selectedWallpaperId, playlistId: s.selectedPlaylistId, photo: s.selectedPhotoSource };
+    const selectionAtStart = ((): { wallpaperId: string | null; playlistId: string | null; photo: boolean } => {
+      // Guarded capture (round-48): a throwing getState/selection read
+      // must not escape remove() before its registry arms — an
+      // unreadable start selection reads as null (no own-scrub).
+      try {
+        const s = useAppStore.getState();
+        return { wallpaperId: s.selectedWallpaperId, playlistId: s.selectedPlaylistId, photo: s.selectedPhotoSource };
+      } catch { return { wallpaperId: null, playlistId: null, photo: false }; }
     })();
     // Drawer-open gate for the success onClose: captured at remove
     // start and rechecked at settle (still open + never closed during
@@ -911,7 +940,7 @@ export const DetailsDrawer: React.FC<{
     setRemoving(true);
     removeOutcomeRef.current = 'cancel';
     try {
-      const ok = await confirmAction(`Remove “${selected.title}” from your library?`, 'Remove', 'This deletes its files from this computer.');
+      const ok = await confirmAction(`Remove “${removeTitleSnapshot}” from your library?`, 'Remove', 'This deletes its files from this computer.');
       if (!ok) return;
       // A favorite write may have started (card star) while the confirm was open.
       if (favPendingRenderRef.current) { removeOutcomeRef.current = 'cancel'; return; }
@@ -924,7 +953,7 @@ export const DetailsDrawer: React.FC<{
       removeOutcomeRef.current = 'failure';
       await deleteWallpaper(capturedWallpaperId);
       removeOutcomeRef.current = 'success';
-      toast.success(`Removed ${selected.title}`);
+      toast.success(`Removed ${removeTitleSnapshot}`);
       // Close if the drawer still shows the captured wallpaper — OR the
       // selection is now null because OUR delete scrubbed it (the scrub
       // lands before this check, so ===captured alone never fires). A
@@ -948,8 +977,11 @@ export const DetailsDrawer: React.FC<{
       // scrubs only on a confirmed post-row deletion).
       const message = safeErrorText(err);
       let rowGone = false;
-      try { rowGone = !useAppStore.getState().wallpapers.some((w) => { try { return !!w && trimmedIdEquals(w.wallpaperId, capturedWallpaperId); } catch { return false; } }); }
-      catch { rowGone = false; }
+      try {
+        const liveWallpapers: unknown = useAppStore.getState().wallpapers;
+        rowGone = Array.isArray(liveWallpapers)
+          && !liveWallpapers.some((w) => { try { return !!w && trimmedIdEquals((w as { wallpaperId?: unknown }).wallpaperId, capturedWallpaperId); } catch { return false; } });
+      } catch { rowGone = false; }
       if (message.startsWith('Removed from library but') || rowGone) {
         removeOutcomeRef.current = 'success';
         toast.info(message);
@@ -1045,7 +1077,7 @@ export const DetailsDrawer: React.FC<{
             onAdjustmentChange={(next) => setLocalWallpaperAdjustments(selectedWallpaperId, next)} />
           <div className="inspector-danger">
             <button type="button" ref={removeBtnRef} className="button button-danger-quiet" disabled={removing || favPending || applying} aria-busy={removing}
-              onFocus={() => { removeHadFocusRef.current = selected?.wallpaperId ?? null; applyHadFocusRef.current = false; favHadFocusRef.current = false; }}
+              onFocus={() => { removeHadFocusRef.current = selectedWallpaperId; applyHadFocusRef.current = false; favHadFocusRef.current = false; }}
               onBlur={(event) => {
                 // Disable-blurs from ANY flight that disables Remove
                 // (removing, applying, favPending — e.g. a WKWebView mouse

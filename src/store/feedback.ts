@@ -1494,12 +1494,23 @@ export const useFeedback = create<FeedbackState>((set, get) => {
           } as FeedbackState;
         }, true));
         // The replace installed: settle every ask it dropped `false`
-        // explicitly (see the capture above). Pinned tokens belong to a
-        // publish still in flight on an ancestor stack frame — its own
-        // publish path settles it — so they are skipped here.
+        // explicitly (see the capture above) — but ONLY if still absent on
+        // a FRESH presence recheck: the captured dropped set was computed
+        // inside the replace updater, and a reentrant publish during that
+        // replace's notification may have re-seeded one of those asks
+        // (same token object present again), which must never be settled
+        // `false` by this older fallback. Unknown presence (a throwing
+        // `getState()` / a version that kept moving through the recheck)
+        // is not absence, so nothing settles for that token here. Pinned
+        // tokens belong to a publish still in flight on an ancestor
+        // stack frame — its own publish path settles it — so they are
+        // skipped here.
         for (const token of droppedFallbackTokens) {
           try {
             if (pinnedConfirmTokens.has(token)) continue;
+            const freshInfo = freshPresentConfirmInfoOfCurrentState();
+            if (!freshInfo) continue;
+            if (freshInfo.tokens.has(token)) continue;
             if (!settleConfirmByToken(token, false)) knownUnsettledConfirmTokens.delete(token);
           } catch { /* per-token isolation: keep settling the rest */ }
         }

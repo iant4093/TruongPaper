@@ -135,38 +135,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         const TARGET: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
-        // SpriteParticleVertex layout consumed by particle_refract's vs_main.
-        const PARTICLE_ATTRS: &[wgpu::VertexAttribute] = &[
-            wgpu::VertexAttribute {
-                offset: 0,
-                shader_location: 0,
-                format: wgpu::VertexFormat::Float32x3,
-            },
-            wgpu::VertexAttribute {
-                offset: 12,
-                shader_location: 1,
-                format: wgpu::VertexFormat::Float32x4,
-            },
-            wgpu::VertexAttribute {
-                offset: 28,
-                shader_location: 2,
-                format: wgpu::VertexFormat::Float32x4,
-            },
-            wgpu::VertexAttribute {
-                offset: 44,
-                shader_location: 3,
-                format: wgpu::VertexFormat::Float32x4,
-            },
-            wgpu::VertexAttribute {
-                offset: 60,
-                shader_location: 4,
-                format: wgpu::VertexFormat::Float32x2,
-            },
-        ];
+        // SpriteParticleVertex layout consumed by particle_refract's vs_main:
+        // the PRODUCTION attribute array from the renderer (not a local
+        // hand copy), so a layout change in production is validated here.
         let particle_layout = wgpu::VertexBufferLayout {
             array_stride: 68,
             step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: PARTICLE_ATTRS,
+            attributes: &truongpaper_renderer::scene_renderer::PARTICLE_ATTRS,
         };
         // LayerVertex layout consumed by scene_composite's vs_main
         // (@location(0) vec3 position, @location(1) vec2 uv).
@@ -879,6 +854,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             write(
                 "scene.json",
                 r#"{ "general": { "orthogonalprojection": { "width": 64, "height": 64 },
+                       "bloom": true, "bloomstrength": 2.0, "bloomthreshold": 0.05,
                        "clearcolor": "0 0 0" },
                 "objects": [
                   { "id": 1, "name": "Group", "image": "models/util/composelayer.json",
@@ -915,13 +891,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 )
                 .into());
             }
+            // Bloom must be planned (threshold/blur/combine passes)
+            // for this scene, not silently disabled by the general
+            // block spelling above.
+            let bloom_plan = truongpaper_renderer::effect_chain::BloomPlan::from_general(
+                &graph.scene.general,
+                &graph.user_props,
+                graph.scene_size,
+            );
+            if !bloom_plan.enabled || bloom_plan.passes.is_empty() {
+                return Err(format!(
+                    "production WE bloom plan not enabled: enabled={} passes={}",
+                    bloom_plan.enabled,
+                    bloom_plan.passes.len()
+                )
+                .into());
+            }
             let mut renderer = truongpaper_renderer::SceneRenderer::new(
                 &device,
                 &queue,
                 truongpaper_renderer::scene_renderer::HDR_FORMAT,
                 graph.scene_size,
             );
-            let warnings = renderer.load(&device, &queue, &vfs, &graph);
+            // Production load path: predecode textures off the render
+            // thread, then load_with_decoded (like desktop_host), not
+            // the synchronous decode-in-load path.
+            let predecoded = truongpaper_renderer::predecode_textures(&vfs, &graph, &|| true);
+            let warnings = renderer.load_with_decoded(&device, &queue, &vfs, &graph, predecoded);
             if !warnings.is_empty() {
                 return Err(format!("production WE pass load warnings: {warnings:?}").into());
             }
@@ -1008,11 +1004,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     _ => sign * (1.0 + frac / 1024.0) * 2f32.powi(exp - 15),
                 }
             };
-            let (tinted_red, max_red) = {
+            let (tinted_red, bloom_halo, max_red, halo_max) = {
                 let data = slice.get_mapped_range();
                 let mut tinted_red = false;
+                let mut bloom_halo = false;
                 let mut max_red = 0.0f32;
-                for px in data.chunks_exact(8) {
+                let mut halo_max = 0.0f32;
+                for (idx, px) in data.chunks_exact(8).enumerate() {
                     let r = f16_to_f32(u16::from_le_bytes([px[0], px[1]]));
                     let g = f16_to_f32(u16::from_le_bytes([px[2], px[3]]));
                     let b = f16_to_f32(u16::from_le_bytes([px[4], px[5]]));
@@ -1022,12 +1020,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if r > 0.5 && g < 0.25 && b < 0.25 {
                         tinted_red = true;
                     }
+                    // Bloom halo: red bleed OUTSIDE the child's rect
+                    // (child is 8x8 centred near (48, 32): cols
+                    // ~44..52, rows ~28..36). A red-dominant pixel a
+                    // few px past the edge can only come from the
+                    // bloom blur/combine, not the tint pass itself.
+                    let (x, y) = ((idx % 64) as i32, (idx / 64) as i32);
+                    let outside_child = !(44..=51).contains(&x) && (26..=37).contains(&y);
+                    if outside_child && r > halo_max {
+                        halo_max = r;
+                    }
+                    if outside_child && r > 0.02 && r > g * 2.0 && r > b * 2.0 {
+                        bloom_halo = true;
+                    }
                 }
-                (tinted_red, max_red)
+                (tinted_red, bloom_halo, max_red, halo_max)
             };
             if !tinted_red {
                 return Err(format!(
                     "production WE tint pixel not found in readback (max_red={max_red})"
+                )
+                .into());
+            }
+            if !bloom_halo {
+                return Err(format!(
+                    "production WE bloom halo not found in readback (max_red={max_red}, halo_max={halo_max})"
                 )
                 .into());
             }

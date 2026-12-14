@@ -133,17 +133,35 @@
   // by this flag instead of recursing (double fade, double dispatch).
   let revealInProgress = false;
   window.__truongpaper_reveal = () => {
-    const root = document.documentElement;
-    if (revealedFor && revealedFor.document === document && revealedFor.root === root) return;
     if (revealInProgress) return;
+    // Arm the re-entrancy guard BEFORE reading `documentElement`
+    // (round-48): that read can run an exotic accessor that calls
+    // reveal again, and an unarmed guard let the inner call run a
+    // whole second reveal (double fade/dispatch) before the outer
+    // one resumed. Every early return/throw below disarms it again,
+    // so a failed reveal stays retryable exactly as before.
+    revealInProgress = true;
+    let root;
+    try {
+      root = document.documentElement;
+    } catch (err) {
+      revealInProgress = false;
+      throw err;
+    }
+    if (revealedFor && revealedFor.document === document && revealedFor.root === root) {
+      revealInProgress = false;
+      return;
+    }
     // A null root must never latch or dispatch (round-26): under
     // prefers-reduced-motion the fade is skipped, so the old null-root
     // throw never fired and `{ root: null }` latched + dispatched —
     // the conceal observer then appended the cover to the arriving
     // root, leaving it at opacity 0 forever. Treat it like every other
     // retryable throw instead, regardless of motion preference.
-    if (!root) throw new TypeError('Cannot reveal wallpaper: documentElement is null');
-    revealInProgress = true;
+    if (!root) {
+      revealInProgress = false;
+      throw new TypeError('Cannot reveal wallpaper: documentElement is null');
+    }
     // Latch only AFTER the fallible sequence below succeeds: setting it
     // first meant a throw (a null root's `animate`, a throwing
     // `matchMedia`/`cover.remove`) skipped the `revealed` dispatch yet

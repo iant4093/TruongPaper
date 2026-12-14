@@ -1088,6 +1088,20 @@ fn is_jpeg(bytes: &[u8]) -> bool {
                         if symbols == 0 || symbols > 256 || off + 17 + symbols > end {
                             return false;
                         }
+                        // Kraft oversubscription: a prefix code's code
+                        // lengths must satisfy sum(2^-len) <= 1 (scaled
+                        // by 2^16: sum(count[len] << (16 - len)) <= 2^16).
+                        // Three length-1 codes (sum 3/2) fit the symbol
+                        // count bound above yet no prefix code realizes
+                        // them — the table is not one an encoder wrote.
+                        let kraft_scaled: u32 = bytes[off + 1..off + 17]
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, &count)| (count as u32) << (15 - idx))
+                            .sum();
+                        if kraft_scaled > (1 << 16) {
+                            return false;
+                        }
                         if class == 0 {
                             dht_dc_defined[id] = true;
                         } else {
@@ -1749,6 +1763,30 @@ mod tests {
                 !is_jpeg(&mutated),
                 "empty table marker {table_marker:#x} must not satisfy the SOS gate"
             );
+        }
+        // A Kraft-oversubscribed DHT table (three length-1 codes:
+        // sum(2^-len) = 3/2 > 1) rejects even though its symbol count
+        // and segment bounds are well-formed.
+        {
+            let mut mutated = bytes.clone();
+            while let Some((start, end)) = segment_range(&mutated, 0xC4) {
+                mutated.drain(start..end);
+            }
+            let mut dht_payload: Vec<u8> = Vec::new();
+            // DC table 0: Tc=0, Th=0, counts[0]=3, symbols 0,1,2.
+            dht_payload.push(0x00);
+            dht_payload.extend_from_slice(&[3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            dht_payload.extend_from_slice(&[0, 1, 2]);
+            // AC table 0: Tc=1, Th=0, counts[0]=2, symbols 0,1.
+            dht_payload.push(0x10);
+            dht_payload.extend_from_slice(&[2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            dht_payload.extend_from_slice(&[0, 1]);
+            let seg_len = (dht_payload.len() + 2) as u16;
+            let mut segment = vec![0xFF, 0xC4];
+            segment.extend_from_slice(&seg_len.to_be_bytes());
+            segment.extend_from_slice(&dht_payload);
+            mutated.splice(2..2, segment);
+            assert!(!is_jpeg(&mutated), "Kraft-oversubscribed DHT must reject");
         }
         // A second SOF segment spliced after the first rejects.
         let (start, end) = segment_range(&bytes, 0xC0).unwrap();

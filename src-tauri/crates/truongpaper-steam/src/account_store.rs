@@ -29,10 +29,19 @@ const MAX_STORE_FIELDS: usize = 100_000;
 
 fn read_varint(b: &[u8], at: &mut usize) -> Option<u64> {
     let mut value = 0u64;
-    for shift in (0..64).step_by(7) {
+    for idx in 0u32..10 {
         let byte = *b.get(*at)?;
         *at += 1;
-        value |= u64::from(byte & 0x7f) << shift;
+        let payload = u64::from(byte & 0x7f);
+        // The 10th byte may only contribute bit 63: a payload above 1
+        // sets bits at or past 2^64, which the shifted-or below would
+        // silently truncate into a DIFFERENT value. Reject overflow
+        // varints outright (and a continuation on the 10th byte, which
+        // would need an 11th byte past the u64 range).
+        if idx == 9 && (payload > 1 || byte & 0x80 != 0) {
+            return None;
+        }
+        value |= payload << (idx * 7);
         if byte & 0x80 == 0 {
             return Some(value);
         }
@@ -1277,6 +1286,37 @@ mod tests {
             v >>= 7;
         }
         out.push(v as u8);
+    }
+
+    #[test]
+    fn read_varint_rejects_u64_overflow() {
+        // Canonical u64::MAX: nine 0xFF bytes then 0x01 (bit 63).
+        let with_tenth = |tenth: u8| {
+            let mut v = vec![0xFFu8; 9];
+            v.push(tenth);
+            v
+        };
+        let mut at = 0;
+        assert_eq!(read_varint(&with_tenth(0x01), &mut at), Some(u64::MAX));
+        assert_eq!(at, 10);
+        // 10th byte payload > 1 sets bits at/past 2^64: overflow, None
+        // (never a silently truncated value).
+        for tenth in [0x02u8, 0x7F] {
+            let mut at = 0;
+            assert_eq!(
+                read_varint(&with_tenth(tenth), &mut at),
+                None,
+                "10th byte {tenth:#x}"
+            );
+        }
+        // Continuation on the 10th byte would need an 11th: overflow.
+        let mut cont = vec![0xFFu8; 10];
+        cont.push(0x01);
+        let mut at = 0;
+        assert_eq!(read_varint(&cont, &mut at), None);
+        // Ordinary values unaffected.
+        let mut at = 0;
+        assert_eq!(read_varint(&[0xAC, 0x02], &mut at), Some(300));
     }
 
     fn bytes_field(number: u64, body: &[u8], out: &mut Vec<u8>) {

@@ -1992,4 +1992,51 @@ describe('<SteamAuthModal />', () => {
       await act(async () => { useAppStore.setState({ submitSteamCredentials: realSubmit }); });
     }
   });
+
+  it('round-48 #95: QR dimension cap legs — 513 rows / 513 cols / one 513-wide row among 512s all render the retry state (no canvas); exactly-512 rows and cols still paint', async () => {
+    const sparseRow = (cols: number) => [true, ...Array.from({ length: cols - 1 }, () => false)];
+    const rejectShapes: Array<{ label: string; matrix: unknown }> = [
+      { label: '513 rows', matrix: Array.from({ length: 513 }, () => [true]) },
+      { label: '513 cols (one row)', matrix: [sparseRow(513)] },
+      { label: '512 rows with a 513-wide last row', matrix: [...Array.from({ length: 511 }, () => [true]), sparseRow(513)] },
+      { label: 'one 513-wide row among 512 rows', matrix: [...Array.from({ length: 256 }, () => sparseRow(512)), sparseRow(513)] },
+    ];
+    for (const { label, matrix } of rejectShapes) {
+      await act(async () => {
+        useAppStore.setState({ authModalOpen: true, qrMatrix: matrix as never });
+        render(<SteamAuthModal />);
+      });
+      expect(document.querySelector('canvas'), label).toBeNull();
+      expect(screen.queryByText('QR code ready'), label).toBeNull();
+      expect(screen.getByRole('button', { name: /QR code/ }), label).toBeTruthy();
+      cleanup();
+    }
+    expect(ctx.rects).toEqual([]);
+    // Exactly 512 rows: paints (canvas height (512 + 8) * 5).
+    {
+      const matrix = Array.from({ length: 512 }, () => [true]);
+      await act(async () => {
+        useAppStore.setState({ authModalOpen: true, qrMatrix: matrix });
+        render(<SteamAuthModal />);
+      });
+      const canvas = document.querySelector('canvas')!;
+      expect(canvas, '512 rows paints').not.toBeNull();
+      expect(canvas.height).toBe((512 + 8) * 5);
+      expect(ctx.rects.length).toBe(512 + 1); // background + one dark cell per row
+      cleanup();
+      ctx.rects.length = 0;
+    }
+    // Exactly 512 cols: paints (canvas width (512 + 8) * 5).
+    {
+      const matrix = [sparseRow(512)];
+      await act(async () => {
+        useAppStore.setState({ authModalOpen: true, qrMatrix: matrix });
+        render(<SteamAuthModal />);
+      });
+      const canvas = document.querySelector('canvas')!;
+      expect(canvas, '512 cols paints').not.toBeNull();
+      expect(canvas.width).toBe((512 + 8) * 5);
+      expect(ctx.rects.length).toBe(2); // background + the single dark cell
+    }
+  });
 });

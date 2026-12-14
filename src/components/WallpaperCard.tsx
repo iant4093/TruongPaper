@@ -257,8 +257,13 @@ const subscribeAnyModalOpen = (listener: () => void): (() => void) => {
   return () => {
     anyModalListeners.delete(listener);
     if (anyModalListeners.size === 0 && anyModalObserver) {
-      anyModalObserver.disconnect();
-      anyModalObserver = null;
+      const observer = anyModalObserver;
+      // Guarded teardown: a throwing disconnect must not escape the
+      // unsubscribe, and the latch clears in `finally` either way so the
+      // next subscribe retries from the empty slot instead of pinning a
+      // dead observer.
+      try { observer.disconnect(); } catch { /* guarded */ }
+      finally { if (anyModalObserver === observer) anyModalObserver = null; }
     }
   };
 };

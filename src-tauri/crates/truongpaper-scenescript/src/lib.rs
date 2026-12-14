@@ -4187,6 +4187,13 @@ globalThis.__WEColor = {
         let __closedParenMethod46 = false;
         let __restricted46 = '';
         let __restrictedLT46 = false;
+        // Round-48 #1: a LineTerminator seen since the last significant
+        // token (whitespace or inside/ending a comment). Captured as
+        // ltBeforeThis48 at each token below; a newline between a
+        // value token and a following `extends` means ASI may have
+        // put `extends` at statement start, where it is a bare
+        // identifier, not the class-heritage keyword.
+        let __sawLTsinceToken48 = false;
         // Round-43: JS Unicode separators beyond ASCII space: the Zs
         // category (NBSP, OGHAM, EN/EM spaces, NNBSP, MMSP, IDEOGRAPHIC)
         // plus ZWNBSP/BOM and the two non-ASCII LineTerminators. These
@@ -4197,6 +4204,51 @@ globalThis.__WEColor = {
         const isLineTerm43 = (ch) => ch === '\n' || ch === '\r' || ch === '\u2028' || ch === '\u2029';
         const isIdStart = (cc) => cc > 127 ? !isUnicodeSep43(cc) : ((cc >= 65 && cc <= 90) || (cc >= 97 && cc <= 122) || cc === 95 || cc === 36);
         const isIdChar = (cc) => cc > 127 ? !isUnicodeSep43(cc) : ((cc >= 65 && cc <= 90) || (cc >= 97 && cc <= 122) || (cc >= 48 && cc <= 57) || cc === 95 || cc === 36);
+        // Round-48 #3: \uXXXX and \u{...} escapes are identifier
+        // characters anywhere in an IdentifierName (`\u0066oo`,
+        // `a\u0062c`, `\u{61}bc`). Without this the backslash fell
+        // into the operator fallthrough, which cleared the pending
+        // declaration-name flag (escaped function/class names went
+        // uncounted) and never pushed a class head for an escaped
+        // class name. Returns [codePoint, endPos] or null.
+        const __unicodeEscape48 = (pos48) => {
+            if (src[pos48] !== '\\' || src[pos48 + 1] !== 'u') return null;
+            const __hexVal48 = (h48) => {
+                if (h48 >= 48 && h48 <= 57) return h48 - 48;
+                if (h48 >= 65 && h48 <= 70) return h48 - 55;
+                if (h48 >= 97 && h48 <= 102) return h48 - 87;
+                return -1;
+            };
+            if (src[pos48 + 2] === '{') {
+                let k48 = pos48 + 3;
+                let v48 = 0;
+                let dig48 = 0;
+                while (k48 < n && src[k48] !== '}') {
+                    const d48 = __hexVal48(src.charCodeAt(k48));
+                    if (d48 < 0) return null;
+                    v48 = v48 * 16 + d48;
+                    dig48++;
+                    k48++;
+                    if (v48 > 0x10ffff) return null;
+                }
+                if (k48 >= n || dig48 === 0) return null;
+                return [v48, k48 + 1];
+            }
+            if (pos48 + 6 > n) return null;
+            let v48 = 0;
+            for (let k48 = pos48 + 2; k48 < pos48 + 6; k48++) {
+                const d48 = __hexVal48(src.charCodeAt(k48));
+                if (d48 < 0) return null;
+                v48 = v48 * 16 + d48;
+            }
+            return [v48, pos48 + 6];
+        };
+        const __isEscIdStart48 = (pos48) => {
+            const e48 = __unicodeEscape48(pos48);
+            return !!e48 && isIdStart(e48[0]);
+        };
+        // prevSig of an escaped identifier starts with '\'.
+        const __sigIsIdStart48 = (sig48) => !!sig48 && (isIdStart(sig48.charCodeAt(0)) || sig48.charCodeAt(0) === 92);
         // Round-35 #5: count declarators, not declaration keywords:
         // `let a0,a1,...` is one keyword but thousands of bindings
         // for the native compiler (which no JS hook can interrupt).
@@ -4347,6 +4399,17 @@ globalThis.__WEColor = {
         // starter); `extends` introduces a heritage expression.
         const __isStmtPos45 = (sig45, val45, brace45, colon45) => {
             if (sig45 === 'extends') return false;
+            // Round-48 #2: this test only runs at a function/class
+            // keyword, so an await/yield prevSig means the keyword
+            // directly follows await/yield: those were unary
+            // operators with the function/class as their operand
+            // expression (`await function(){}/2`, `yield function`),
+            // never a declaration statement — even though Round-47
+            // made await/yield value context (`val45`) as bare
+            // identifiers for a following `/`. (The yield-with-
+            // LineTerminator case stays a declaration via the
+            // restrictedLT clause at the call site.)
+            if (sig45 === 'await' || sig45 === 'yield') return false;
             if (sig45 === '' || sig45 === ';' || sig45 === '}' || sig45 === ')' || sig45 === 'else' || sig45 === 'do' || sig45 === 'export' || sig45 === 'default') return true;
             if (sig45 === '{') return brace45 !== 'object';
             if (sig45 === ':') return !!colon45;
@@ -4475,7 +4538,7 @@ globalThis.__WEColor = {
                     const control44 = ps44 === 'if' || ps44 === 'for' || ps44 === 'while' || ps44 === 'switch' || ps44 === 'catch' || ps44 === 'with';
                     if (!control44 && ps44) {
                         if (ps44 === ']' || ps44 === '\'' || ps44 === '"' || ps44 === '`' || ps44 === '0') countIt44 = true;
-                        else if (isIdStart(ps44.charCodeAt(0)) && !fr.memberCall44) countIt44 = true;
+                        else if (__sigIsIdStart48(ps44) && !fr.memberCall44) countIt44 = true;
                     }
                 }
             }
@@ -4551,8 +4614,8 @@ globalThis.__WEColor = {
             // (\r, U+2028, U+2029 as well as \n), not just \n —
             // otherwise code after a CR/LS/PS-terminated comment was
             // scanned as comment text and its declarators escaped.
-            if (mode === 'lineComment') { if (isLineTerm43(ch)) { mode = 'code'; if (__restricted46) __restrictedLT46 = true; } i++; continue; }
-            if (mode === 'blockComment') { if (isLineTerm43(ch) && __restricted46) __restrictedLT46 = true; if (ch === '*' && src[i + 1] === '/') { mode = 'code'; i += 2; continue; } i++; continue; }
+            if (mode === 'lineComment') { if (isLineTerm43(ch)) { mode = 'code'; __sawLTsinceToken48 = true; if (__restricted46) __restrictedLT46 = true; } i++; continue; }
+            if (mode === 'blockComment') { if (isLineTerm43(ch)) { __sawLTsinceToken48 = true; if (__restricted46) __restrictedLT46 = true; } if (ch === '*' && src[i + 1] === '/') { mode = 'code'; i += 2; continue; } i++; continue; }
             if (mode === 'regex') {
                 if (ch === '\\') { i += 2; continue; }
                 if (ch === '[') { regexClass = true; i++; continue; }
@@ -4561,6 +4624,13 @@ globalThis.__WEColor = {
                 if (ch === '/' && !regexClass) { mode = 'code'; __pendingDeclName45 = ''; __arrowBody45 = false; regexAllowed = false; prevSig = '/'; prevIsValue43 = true; i++; while (i < n && isIdChar(src.charCodeAt(i))) i++; continue; }
                 i++; continue;
             }
+            // Round-48 #1: capture (and, for a non-whitespace token,
+            // clear) the LineTerminator-since-last-token flag. The
+            // identifier branch reads ltBeforeThis48 for `extends`;
+            // whitespace/comment iterations re-arm it in their own
+            // branches before the next token is reached.
+            const ltBeforeThis48 = __sawLTsinceToken48;
+            if (!(ch === ' ' || ch === '\n' || ch === '\r' || ch === '\t' || ch === '\v' || ch === '\f' || isUnicodeSep43(cc))) __sawLTsinceToken48 = false;
             if (ch === '/' && src[i + 1] === '/') { mode = 'lineComment'; i += 2; continue; }
             if (ch === '/' && src[i + 1] === '*') { mode = 'blockComment'; i += 2; continue; }
             if (ch === '/') {
@@ -4589,9 +4659,23 @@ globalThis.__WEColor = {
                 __pendingDeclName45 = ''; __arrowBody45 = false;
                 prevSig = '}'; regexAllowed = braceKind45 === 'block' || braceKind45 === 'classBlock'; prevIsValue43 = !(braceKind45 === 'block' || braceKind45 === 'classBlock'); i++; continue;
             }
-            if (isIdStart(cc)) {
-                let j = i + 1;
-                while (j < n && isIdChar(src.charCodeAt(j))) j++;
+            if (isIdStart(cc) || (ch === '\\' && __isEscIdStart48(i))) {
+                // Round-48 #3: consume plain identifier chars and
+                // \uXXXX/\u{...} escapes (decoding to identifier
+                // chars) as one word token, so an escaped name hits
+                // the binding/pending-declaration-name handling
+                // below instead of clearing it in the fallthrough.
+                let j = i;
+                while (j < n) {
+                    if (src[j] === '\\') {
+                        const esc48 = __unicodeEscape48(j);
+                        if (!esc48 || !isIdChar(esc48[0])) break;
+                        j = esc48[1];
+                        continue;
+                    }
+                    if (!isIdChar(src.charCodeAt(j))) break;
+                    j++;
+                }
                 const word = src.slice(i, j);
                 const prevSigBefore44 = prevSig;
                 const prevIsValueBefore45 = prevIsValue43;
@@ -4681,7 +4765,7 @@ globalThis.__WEColor = {
                         // `extends`, or the body `{`.
                         const afterClass46 = __paramLookaheadAfter44(j);
                         const afterCh46 = afterClass46 < n ? src[afterClass46] : '';
-                        if (afterCh46 === '{' || (afterCh46 && isIdStart(afterCh46.charCodeAt(0)))) {
+                        if (afterCh46 === '{' || (afterCh46 && isIdStart(afterCh46.charCodeAt(0))) || (afterCh46 === '\\' && __isEscIdStart48(afterClass46))) {
                             __classHead46.push({ kind: stmtPos45 ? 'classBlock' : 'classExprBlock', stage: 'head', braceDepth: __braceDepth46, bracketDepth: __bracketDepth45, tplDepth: tplBrace.length });
                         }
                     }
@@ -4749,7 +4833,18 @@ globalThis.__WEColor = {
                     else if (word === 'extends') {
                         const head46 = __classHeadTop46();
                         const headAt46 = head46 && head46.braceDepth === __braceDepth46 && head46.bracketDepth === __bracketDepth45 && head46.tplDepth === tplBrace.length ? head46 : null;
-                        if ((headAt46 && headAt46.stage === 'head' && (prevSigBefore44 === 'class' || (prevSigBefore44 && isIdStart(prevSigBefore44.charCodeAt(0))))) || (prevIsValueBefore45 && prevSigBefore44 !== 'extends')) {
+                        // Round-48 #1: outside a class head, a
+                        // LineTerminator before `extends` puts it at
+                        // statement start (ASI after the previous
+                        // value token, e.g. a var initializer value),
+                        // where it is a bare identifier: reset the
+                        // value context carried over the newline so
+                        // a following `/` is division, not a regex
+                        // hiding the declarators behind it. Inside a
+                        // head stage (same or later line) `extends`
+                        // stays the heritage keyword.
+                        const prevValExtends48 = ltBeforeThis48 ? false : prevIsValueBefore45;
+                        if ((headAt46 && headAt46.stage === 'head' && (prevSigBefore44 === 'class' || __sigIsIdStart48(prevSigBefore44))) || (prevValExtends48 && prevSigBefore44 !== 'extends')) {
                             exprExpecting46 = true;
                             if (headAt46 && headAt46.stage === 'head') headAt46.stage = 'heritageStart';
                         } else if (headAt46 && headAt46.stage === 'heritageStart' && prevSigBefore44 === 'extends') {
@@ -4781,26 +4876,56 @@ globalThis.__WEColor = {
                 // Round-46 #4: record a LineTerminator seen since a
                 // pending return/yield (the comment branches above do
                 // the same for terminators inside/ending comments).
-                if (isLineTerm43(ch) && __restricted46) __restrictedLT46 = true;
+                if (isLineTerm43(ch)) { __sawLTsinceToken48 = true; if (__restricted46) __restrictedLT46 = true; }
                 // Round-43: U+2028/U+2029 are LineTerminators, so the
                 // newline-ASI frame pop fires for them exactly as \n.
                 if ((ch === '\n' || ch === '\u2028' || ch === '\u2029') && __declStack35.length) {
                     const ctxN = __declStack35[__declStack35.length - 1];
                     if (!ctxN.brackets.length && (ctxN.mode === 'afterBinding' || ctxN.mode === 'initializer')) {
                         const lastCh = prevSig ? prevSig[prevSig.length - 1] : '';
-                        const complete35 = !!lastCh && (isIdChar(lastCh.charCodeAt(0)) || lastCh === ')' || lastCh === ']' || lastCh === '}' || lastCh === '\'' || lastCh === '"' || lastCh === '`' || prevSig === '++' || prevSig === '--');
+                        // Round-48 #4: an ASI pop needs an
+                        // expression-COMPLETE previous token, not
+                        // merely an identifier-shaped last char:
+                        // keywords that expect an operand (`typeof`,
+                        // `extends`, `new`, ...) and prefix ++/--
+                        // end in identifier chars / fail prevIsValue.
+                        // A `{` or identifier after a pending head
+                        // (function awaiting its name/`(`/body, a
+                        // class head awaiting name/`extends`/heritage/
+                        // body, a typeof operand) is a continuation
+                        // of the initializer, not a new statement, so
+                        // those heads keep the frame across the
+                        // newline and later declarator commas count.
+                        const complete35 = prevIsValue43 && !!lastCh && (isIdChar(lastCh.charCodeAt(0)) || lastCh === ')' || lastCh === ']' || lastCh === '}' || lastCh === '\'' || lastCh === '"' || lastCh === '`' || prevSig === '++' || prevSig === '--');
                         if (complete35) {
                             let j2 = i + 1;
                             while (j2 < n && (src[j2] === ' ' || src[j2] === '\t' || src[j2] === '\r' || src[j2] === '\n' || src[j2] === '\v' || src[j2] === '\f' || isUnicodeSep43(src.charCodeAt(j2)))) j2++;
                             if (j2 < n) {
                                 const nc = src[j2];
                                 let nextWord35 = '';
-                                if (isIdStart(src.charCodeAt(j2))) {
-                                    let k2 = j2 + 1;
-                                    while (k2 < n && isIdChar(src.charCodeAt(k2))) k2++;
+                                let nextIsId35 = false;
+                                if (isIdStart(src.charCodeAt(j2)) || (nc === '\\' && __isEscIdStart48(j2))) {
+                                    nextIsId35 = true;
+                                    let k2 = j2;
+                                    while (k2 < n) {
+                                        if (src[k2] === '\\') {
+                                            const e35 = __unicodeEscape48(k2);
+                                            if (!e35 || !isIdChar(e35[0])) break;
+                                            k2 = e35[1];
+                                            continue;
+                                        }
+                                        if (!isIdChar(src.charCodeAt(k2))) break;
+                                        k2++;
+                                    }
                                     nextWord35 = src.slice(j2, k2);
                                 }
-                                const cont35 = nc === '.' || nc === ',' || nc === '=' || nc === '?' || nc === ':' || nc === '+' || nc === '-' || nc === '*' || nc === '/' || nc === '%' || nc === '<' || nc === '>' || nc === '&' || nc === '|' || nc === '^' || nc === '!' || nc === '~' || nc === '(' || nc === '[' || nc === '`';
+                                const fnBodyPending48 = prevSig === ')' && (!!__closedParenBodyKind46 || __closedParenMethod46);
+                                const fnHeadPending48 = __paramPendingFn44;
+                                const classHead48 = __classHeadTop46();
+                                const classHeadPending48 = !!classHead48 && classHead48.braceDepth === __braceDepth46 && classHead48.bracketDepth === __bracketDepth45 && classHead48.tplDepth === tplBrace.length;
+                                const cont35 = nc === '.' || nc === ',' || nc === '=' || nc === '?' || nc === ':' || nc === '+' || nc === '-' || nc === '*' || nc === '/' || nc === '%' || nc === '<' || nc === '>' || nc === '&' || nc === '|' || nc === '^' || nc === '!' || nc === '~' || nc === '(' || nc === '[' || nc === '`'
+                                    || (nc === '{' && (fnBodyPending48 || classHeadPending48 || prevSig === 'typeof'))
+                                    || (nextIsId35 && (fnHeadPending48 || classHeadPending48 || prevSig === 'typeof' || prevSig === 'extends'));
                                 if (!cont35 && nextWord35 !== 'in' && nextWord35 !== 'instanceof') __declStack35.pop();
                             }
                         }
@@ -4829,7 +4954,7 @@ globalThis.__WEColor = {
                     // `async x =>`): the `)` case was already charged
                     // by __paramClose44's lookahead, so only an
                     // identifier prevSig charges here.
-                    if (prevSig && isIdStart(prevSig.charCodeAt(0))) __bumpParams44(1);
+                    if (__sigIsIdStart48(prevSig)) __bumpParams44(1);
                     __paramPendingFn44 = false;
                 } else {
                     if (src[i + 1] !== '=') __declEquals35();
@@ -20498,6 +20623,128 @@ export function update(v) { return v; }",
         assert_eq!(
             out,
             "XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XTypeError|XTypeError|XTypeError|XTypeError|4|4|4|4|XTypeError"
+        );
+    }
+
+    #[test]
+    fn round48_eval_scanner_extends_await_escaped_ids_and_asi_frames() {
+        // Round-48 scanner regex/division bypasses:
+        // #1 bare `extends` at statement start after ASI is an ordinary
+        // identifier (division follows), not the class-heritage keyword;
+        // #2 function/class after await/yield is an expression operand
+        // (its body close is a value, division follows), not a declaration;
+        // #3 \uXXXX/\u{...} escapes are identifier chars (escaped
+        // function/class names count and a real class head is pushed);
+        // #4 a newline after an incomplete head (function()/class
+        // extends D/typeof) is a continuation, not ASI, so the
+        // declaration frame survives to charge later declarators.
+        let e = engine();
+        e.set_frame_budget(Duration::from_secs(30));
+        let out1 = run(
+            &e,
+            "r",
+            "L",
+            r#"export function update(v) {
+                 const parts = [];
+                 const att = (f) => { try { return f(); } catch (err) { return 'X' + err.name; } };
+                 const names = (n) => Array.from({ length: n }, (_, i) => 'a' + i).join(',');
+                 parts.push(att(() => String(eval('var extends=8\n extends/2; let ' + names(2000) + '; 1'))));
+                 parts.push(att(() => String(eval('var extends=8; var dummy48=extends; dummy48\n extends/2; let ' + names(2000) + '; 1'))));
+                 parts.push(att(() => String(eval('var extends=8; var q48=extends\n extends/2; let ' + names(2000) + '; 1'))));
+                 parts.push(String(eval('let o48={extends:8}\no48.extends/2')));
+                 parts.push(att(() => String(eval('let C48=class extends /let ' + names(1200) + '/ {}; typeof C48'))));
+                 parts.push(String(eval('let C48=class C48\n extends Object{}; typeof C48')));
+                 parts.push(att(() => String(eval('let C48=class extends {a48:{b:8}/2} {}; let ' + names(2000) + '; 1'))));
+                 parts.push(att(() => String(eval('let o48={extends:8}; o48.extends/2; let ' + names(2000) + '; 1'))));
+                 return parts.join('|');
+               }"#,
+        );
+        let out2 = run(
+            &e,
+            "r",
+            "L2",
+            r#"export function update(v) {
+                 const parts = [];
+                 const att = (f) => { try { return f(); } catch (err) { return 'X' + err.name; } };
+                 const names = (n) => Array.from({ length: n }, (_, i) => 'a' + i).join(',');
+                 parts.push(att(() => String(eval('async function f48(){ await function(){} /2; let ' + names(2000) + '; return 1 } typeof f48'))));
+                 parts.push(att(() => String(eval('function* g48(){ yield function(){} /2; let ' + names(2000) + '; return 1 } typeof g48'))));
+                 parts.push(att(() => String(eval('async function f48(){ await class{} /2; let ' + names(2000) + '; return 1 } typeof f48'))));
+                 parts.push(att(() => String(eval('function* g48(){ yield class{} /2; let ' + names(2000) + '; return 1 } typeof g48'))));
+                 parts.push(att(() => String(eval('async function f48(){ await async function(){} /2; let ' + names(2000) + '; return 1 } typeof f48'))));
+                 parts.push(String(eval('async function f48(){ await function(){return 8}; return 0 } typeof f48')));
+                 parts.push(String(eval('function* g48(){ yield function(){return 8}; return 0 } typeof g48')));
+                 parts.push(String(eval('function* g48(){ yield\nfunction inner48(){return 7} return inner48() } [...g48()][0]')));
+                 parts.push(String(eval('async function f48(){ await class{}; return 0 } typeof f48')));
+                 return parts.join('|');
+               }"#,
+        );
+        let out3 = run(
+            &e,
+            "r",
+            "L3",
+            r#"export function update(v) {
+                 const parts = [];
+                 const att = (f) => { try { return f(); } catch (err) { return 'X' + err.name; } };
+                 const names = (n) => Array.from({ length: n }, (_, i) => 'a' + i).join(',');
+                 parts.push(att(() => String(eval(Array.from({ length: 2000 }, (_, i) => 'function \\u0066oo' + i + '(){}').join(' ')))));
+                 parts.push(att(() => String(eval(Array.from({ length: 2000 }, (_, i) => 'class \\u{43}' + i + '{}').join(' ')))));
+                 parts.push(att(() => String(eval('let C48=class \\u0043{} /2; let ' + names(2000) + '; 1'))));
+                 parts.push(att(() => String(eval('let ' + Array.from({ length: 2000 }, (_, i) => '\\u0061' + i).join(',') + '; 1'))));
+                 parts.push(att(() => String(eval('function f48(' + Array.from({ length: 2000 }, (_, i) => '\\u0061' + i).join(',') + '){return a0} f48'))));
+                 parts.push(String(eval('let \\u0061=1,\\u0062=2; a+b')));
+                 parts.push(String(eval('function \\u0066oo(){return 7} foo()')));
+                 parts.push(String(eval('let \\u{61}bc=3; abc')));
+                 parts.push(String(eval('class \\u0043{}; typeof C')));
+                 parts.push(String(eval('let C48=class \\u0043 extends Object{}; typeof C48')));
+                 parts.push(att(() => String(eval('let C48=class \\u0043 extends /let ' + names(1200) + '/ {}; typeof C48'))));
+                 parts.push(String(eval('function f48(\\u0061,\\u0062){return a+b} f48(1,2)')));
+                 parts.push(String(eval('let o48={a:5}; o48.\\u0061')));
+                 return parts.join('|');
+               }"#,
+        );
+        let out4 = run(
+            &e,
+            "r",
+            "L4",
+            r#"export function update(v) {
+                 const parts = [];
+                 const att = (f) => { try { return f(); } catch (err) { return 'X' + err.name; } };
+                 const names = (n) => Array.from({ length: n }, (_, i) => 'a' + i).join(',');
+                 parts.push(att(() => String(eval('let f48=function()\n{}, ' + names(2000) + '; 1'))));
+                 parts.push(att(() => String(eval('let C48=class extends Object\n{}, ' + names(2000) + '; 1'))));
+                 parts.push(att(() => String(eval('let C48=class extends\nObject{}, ' + names(2000) + '; 1'))));
+                 parts.push(att(() => String(eval('let a48=typeof\nObject, ' + names(2000) + '; 1'))));
+                 parts.push(att(() => String(eval('let a48=typeof\n{}, ' + names(2000) + '; 1'))));
+                 parts.push(att(() => String(eval('let f48=function\nfoo48(){}, ' + names(2000) + '; 1'))));
+                 parts.push(att(() => String(eval('let C48=class\nC48{}, ' + names(2000) + '; 1'))));
+                 parts.push(att(() => String(eval('let a48=new\nObject(), ' + names(2000) + '; 1'))));
+                 parts.push(String(eval('let a48=1\nlet b48=2\na48+b48')));
+                 parts.push(String(eval('let f48=function(){return 7}\nf48()')));
+                 parts.push(String(eval('let a48=1\n+2; a48')));
+                 return parts.join('|');
+               }"#,
+        );
+        let out5 = run(
+            &e,
+            "r",
+            "L5",
+            r#"export function update(v) {
+                 const parts = [];
+                 const att = (f) => { try { return f(); } catch (err) { return 'X' + err.name; } };
+                 const names = (n) => Array.from({ length: n }, (_, i) => 'a' + i).join(',');
+                 parts.push(att(() => String(eval('var q48=8 /*x\ny*/ extends/2; let ' + names(2000) + '; 1'))));
+                 parts.push(att(() => String(eval('let C48=class C48\n extends /let ' + names(1200) + '/ {}; typeof C48'))));
+                 parts.push(att(() => String(eval('function* g48(){ yield async function(){} /2; let ' + names(2000) + '; return 1 } typeof g48'))));
+                 parts.push(att(() => String(eval('let f48=async function\nfoo48(){}, ' + names(2000) + '; 1'))));
+                 parts.push(att(() => String(eval('let a48=typeof typeof\n{}, ' + names(2000) + '; 1'))));
+                 parts.push(String(eval('let C48=class \\u0043\n extends Object{}; typeof C48')));
+                 return parts.join('|');
+               }"#,
+        );
+        assert_eq!(
+            format!("{out1}|{out2}|{out3}|{out4}|{out5}"),
+            "XRangeError|XRangeError|XRangeError|4|XTypeError|function|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|function|function|undefined|function|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|3|7|3|function|function|XTypeError|3|5|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|XRangeError|3|7|3|XRangeError|XTypeError|XRangeError|XRangeError|XRangeError|function"
         );
     }
 

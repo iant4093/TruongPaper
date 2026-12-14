@@ -828,33 +828,38 @@ where
             .await;
         }
         if !password_sent {
+            // Progress exemption (same shapes `PromptScanFilter` and
+            // the failure scan exempt): a per-file progress tail whose
+            // untrusted path merely CONTAINS the prompt phrase must not
+            // be scanned as a prompt in EITHER branch below — with no
+            // password configured it must not fire the shutdown/failure
+            // latch, and with one configured it must not consume the
+            // real password as an answer to a prompt that was never
+            // asked. An inconclusive partial (a progress shape cut
+            // mid-token) is left buffered for the next chunk to decide,
+            // never scanned as a prompt.
+            let tail_progress_exempt = {
+                let tail = String::from_utf8_lossy(&pending);
+                stdout_line_is_file_progress(&tail)
+                    || partial_line_progress(&pending) != PartialProgress::NotProgress
+            };
             if let (Some(pw), Some(end)) = (password, find_password_prompt_end(&pending)) {
-                let mut line = Vec::with_capacity(pw.len() + 1);
-                line.extend_from_slice(pw.as_bytes());
-                line.push(b'\n');
-                {
-                    let mut guard = stdin.lock().await;
-                    if let Some(w) = guard.as_mut() {
-                        let _ = w.write_all(&line).await;
-                        let _ = w.flush().await;
+                if !tail_progress_exempt {
+                    let mut line = Vec::with_capacity(pw.len() + 1);
+                    line.extend_from_slice(pw.as_bytes());
+                    line.push(b'\n');
+                    {
+                        let mut guard = stdin.lock().await;
+                        if let Some(w) = guard.as_mut() {
+                            let _ = w.write_all(&line).await;
+                            let _ = w.flush().await;
+                        }
                     }
+                    line.fill(0);
+                    password_sent = true;
+                    pending.drain(..end);
                 }
-                line.fill(0);
-                password_sent = true;
-                pending.drain(..end);
             } else if password.is_none() {
-                // Progress exemption (same shapes `PromptScanFilter` and
-                // the failure scan exempt): a per-file progress tail
-                // whose untrusted path merely CONTAINS the prompt phrase
-                // must not fire the no-password shutdown/failure latch.
-                // An inconclusive partial (a progress shape cut
-                // mid-token) is left buffered for the next chunk to
-                // decide, never scanned as a prompt.
-                let tail_progress_exempt = {
-                    let tail = String::from_utf8_lossy(&pending);
-                    stdout_line_is_file_progress(&tail)
-                        || partial_line_progress(&pending) != PartialProgress::NotProgress
-                };
                 if !tail_progress_exempt {
                     if let Some(end) = find_password_prompt_end(&pending) {
                         // No password configured but the child is prompting
@@ -1410,24 +1415,29 @@ fn run_bounded_command(
     #[cfg(windows)]
     command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     let mut child = command.spawn()?;
+    // Bounded reap shared by both kill paths: a killed child exits
+    // promptly; never let the reap itself hang past a short grace.
+    // A `try_wait` error during the reap also breaks the loop (the
+    // child handle is unrecoverable either way).
+    let reap_bounded = |child: &mut std::process::Child| {
+        let reap_deadline = Instant::now() + Duration::from_millis(500);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if Instant::now() < reap_deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                _ => break,
+            }
+        }
+    };
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return Ok(status),
             Ok(None) => {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
-                    // Bounded reap: a killed child exits promptly; never
-                    // let the reap itself hang past a short grace.
-                    let reap_deadline = Instant::now() + Duration::from_millis(500);
-                    loop {
-                        match child.try_wait() {
-                            Ok(Some(_)) => break,
-                            Ok(None) if Instant::now() < reap_deadline => {
-                                std::thread::sleep(Duration::from_millis(10));
-                            }
-                            _ => break,
-                        }
-                    }
+                    reap_bounded(&mut child);
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::TimedOut,
                         "command exceeded kill budget deadline; child killed",
@@ -1435,7 +1445,14 @@ fn run_bounded_command(
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
-            Err(err) => return Err(err),
+            Err(err) => {
+                // A failed `try_wait` must not abandon a possibly-live
+                // child: kill it, reap boundedly, then surface the
+                // original wait error.
+                let _ = child.kill();
+                reap_bounded(&mut child);
+                return Err(err);
+            }
         }
     }
 }

@@ -574,22 +574,29 @@ describe('applicationTrust (round-27 #20)', () => {
     expect(confirmMock).not.toHaveBeenCalled();
   });
 
-  it('round-47 #95: TRUTHY-NONBOOLEAN verdicts — is_trusted resolving "yes"/1/{…} short-circuits true with NO prompt, NO fingerprint read, NO write; falsy non-booleans (0/"") proceed to the prompt path', async () => {
-    // Truthy non-boolean at the INITIAL gate: treated as trusted (the
-    // gate is a truthiness read, exactly like the real boolean path).
+  it('round-48 #91 (supersedes round-47 #95): TRUTHY-NONBOOLEAN verdicts — is_trusted resolving "yes"/1/{…} is NOT trusted (===true doctrine): prompt path runs and records trust; falsy non-booleans (0/"") likewise proceed to the prompt path', async () => {
+    // Boolean-exact gate (round-48 prod alignment with the store):
+    // a truthy non-boolean at the INITIAL gate does NOT
+    // short-circuit — fingerprint captured, prompt shown, trust
+    // recorded, final strict-true verdict resolves true.
     for (const verdict of ['yes', 1, { trusted: 'hostile47' }] as const) {
       invokeMock.mockReset();
       confirmMock.mockReset();
-      const calls = scriptBackend({ trusted: [verdict], fingerprints: ['fp-unused47'] });
+      const calls = scriptBackend({ trusted: [verdict, verdict, true], fingerprints: ['fp-truthy48'] });
       confirmMock.mockResolvedValue(true);
       const id = `workshop:app-truthy47-${typeof verdict}`;
       await expect(ensureApplicationTrusted(app(id))).resolves.toBe(true);
-      expect(countCmd(calls, 'application_is_trusted'), String(verdict)).toBe(1);
-      expect(countCmd(calls, 'application_fingerprint'), String(verdict)).toBe(0);
-      expect(countCmd(calls, 'application_set_trusted'), String(verdict)).toBe(0);
-      expect(confirmMock, String(verdict)).not.toHaveBeenCalled();
-      // The raw wrapper passes the verdict through verbatim (no ===true coercion).
-      await expect(isApplicationTrusted(id)).resolves.toBe(verdict);
+      expect(countCmd(calls, 'application_is_trusted'), String(verdict)).toBe(3); // initial + recheck + final
+      expect(countCmd(calls, 'application_fingerprint'), String(verdict)).toBeGreaterThanOrEqual(1);
+      expect(countCmd(calls, 'application_set_trusted'), String(verdict)).toBe(1);
+      expect(confirmMock, String(verdict)).toHaveBeenCalledTimes(1);
+      // The raw wrapper is boolean-exact: truthy non-booleans read
+      // false, only the literal backend `true` reads true.
+      const rawId = `workshop:app-truthy47-raw-${typeof verdict}`;
+      scriptBackend({ trusted: [verdict], fingerprints: ['fp-unused48'] });
+      await expect(isApplicationTrusted(rawId)).resolves.toBe(false);
+      scriptBackend({ trusted: [true], fingerprints: ['fp-unused48'] });
+      await expect(isApplicationTrusted(rawId)).resolves.toBe(true);
     }
     // Falsy non-boolean at the gate does NOT short-circuit: prompt path runs.
     for (const verdict of [0, ''] as const) {
@@ -611,10 +618,10 @@ describe('applicationTrust (round-27 #20)', () => {
       { label: 'blank empty string', fingerprints: [''] },
       { label: 'non-string number', fingerprints: [42] },
       { label: 'non-string object', fingerprints: [{ sha256: 'fp47' }] },
-      // Whitespace-only LAST: `currentFingerprint` checks truthiness but
-      // not rustTrim-emptiness, so this case currently PROMPTS (and
-      // resolves false) instead of aborting — the prod-owned divergence
-      // this leg pins against (see the round-47 report).
+      // Whitespace-only: `currentFingerprint` rust-trims and reads a
+      // blank result as missing (round-47 integration fix), so this
+      // case aborts BEFORE prompting exactly like the unreadable and
+      // blank cases above — it no longer prompts.
       { label: 'blank whitespace-only', fingerprints: ['   '] },
     ];
     for (const { label, fingerprints } of cases) {

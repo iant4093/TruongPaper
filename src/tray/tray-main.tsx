@@ -106,10 +106,17 @@ function showBootError(error: unknown): void {
     if (root) { root.append(box); appended = true; }
   } catch { appended = false; }
   if (!appended) {
-    try {
-      document.body?.append(box);
-      appended = true;
-    } catch { appended = false; }
+    // Only mark appended when the append ACTUALLY happened: a null body
+    // (no document body yet) must fall through to the `<html>` fallback
+    // below instead of claiming success with nothing painted.
+    let bodyEl: Element | null = null;
+    try { bodyEl = document.body; } catch { bodyEl = null; }
+    if (bodyEl) {
+      try {
+        bodyEl.append(box);
+        appended = true;
+      } catch { appended = false; }
+    }
   }
   if (!appended) {
     try { document.documentElement?.append(box); } catch { /* nothing left to paint on */ }
@@ -225,7 +232,10 @@ export class TrayErrorBoundary extends React.Component<{ children: React.ReactNo
   }
 
   private reload = (): void => {
-    window.location.reload();
+    // Guarded reload: a throwing `window.location` read/accessor (hostile
+    // test double, revoked proxy) must never escape the click into the
+    // popover root — the fallback stays usable without the reload.
+    try { window.location.reload(); } catch { /* reload is best-effort */ }
   };
 
   render(): React.ReactNode {
@@ -487,7 +497,7 @@ async function boot() {
   // against it either way.
   if (import.meta.env.DEV) {
     try {
-      (await import('../dev/mockTauri')).installBrowserPreviewMocksIfNeeded('tray-popover');
+      await (await import('../dev/mockTauri')).installBrowserPreviewMocksIfNeeded('tray-popover');
     } catch { /* preview unavailable: boot continues on the real IPC */ }
   }
   const root = document.getElementById('tray-root');

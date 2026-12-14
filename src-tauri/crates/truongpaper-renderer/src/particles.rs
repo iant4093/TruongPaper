@@ -774,6 +774,16 @@ pub struct ParticleSystemInstance {
     /// `particle_budget` (sole record of the slots this instance holds;
     /// every refund decrements it, `Drop` refunds the remainder).
     pub(crate) charged_particles: usize,
+    /// Ids of the charged particles above, by identity (not position):
+    /// external edits to the public `particles` list (reorder, remove,
+    /// push) used to make the first-`charged_particles` positional
+    /// guess refund the wrong particle's death (and leak the real
+    /// charged slot). Spawns insert their fresh id, the step retain
+    /// removes dead charged ids, and `reconcile_particle_charge`
+    /// prunes/backfills the set against the live list. Duplicate ids
+    /// (an externally cloned particle) share one entry — membership
+    /// is per-particle, the count above stays the slot record.
+    pub(crate) charged_ids: std::collections::HashSet<u64>,
     /// Remaining prewarm particle-steps shared by the whole tree: each instance
     /// used to budget its own 50k independently, so a deep tree prewarmed
     /// 50k-steps *per child* (and re-entered through every parent's step).
@@ -928,6 +938,30 @@ impl ParticleSystemInstance {
     /// (`particles` is a public field): particles removed behind our back
     /// refund their slots instead of leaking budget for the tree's life.
     fn reconcile_particle_charge(&mut self) {
+        // Identity sync first: prune charged ids no longer present
+        // (external removal), then backfill the set to the charged
+        // count from still-present uncharged particles (an external
+        // swap that kept the length — remove charged A, push
+        // uncharged B — transfers the slot to B instead of leaving
+        // the count pointing at a phantom identity).
+        {
+            let present: std::collections::HashSet<u64> =
+                self.particles.iter().map(|p| p.id).collect();
+            self.charged_ids.retain(|id| present.contains(id));
+            let mut need = self
+                .charged_particles
+                .saturating_sub(self.charged_ids.len());
+            if need > 0 {
+                for p in &self.particles {
+                    if need == 0 {
+                        break;
+                    }
+                    if self.charged_ids.insert(p.id) {
+                        need -= 1;
+                    }
+                }
+            }
+        }
         if self.particles.len() < self.charged_particles {
             let excess = self.charged_particles - self.particles.len();
             self.refund_particles(excess);
@@ -947,6 +981,19 @@ impl ParticleSystemInstance {
                 Ok(prev) => prev.min(external),
                 Err(prev) => prev.min(external),
             };
+            // Record the granted identities (in list order): the
+            // ungranted remainder stays uncharged by identity, so
+            // its later death cannot refund a granted slot.
+            let mut left = granted;
+            for p in &self.particles {
+                if left == 0 {
+                    break;
+                }
+                if !self.charged_ids.contains(&p.id) {
+                    self.charged_ids.insert(p.id);
+                    left -= 1;
+                }
+            }
             self.charged_particles = self.charged_particles.saturating_add(granted);
         }
     }
@@ -997,6 +1044,7 @@ impl ParticleSystemInstance {
                 MAX_TREE_PARTICLES,
             )),
             charged_particles: 0,
+            charged_ids: std::collections::HashSet::new(),
             prewarm_budget: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(50_000)),
             prewarming: false,
             prewarm_driven: false,
@@ -1685,6 +1733,9 @@ impl ParticleSystemInstance {
                 }
                 self.next_id += 1;
                 p.id = self.next_id;
+                // Charged at admission above (`try_charge_particle`):
+                // record the identity now that the id exists.
+                self.charged_ids.insert(p.id);
                 self.spawn_events.push(if self.worldspace {
                     p.position
                 } else {
@@ -1771,17 +1822,17 @@ impl ParticleSystemInstance {
         // `apply_with_center_offset`).
         let center_offset = if worldspace { anchor } else { Vec3::ZERO };
         let mut deaths = Vec::new();
-        // Charged particles are the first `charged_before` entries (spawns
-        // and reconciled external pushes append in charge order): only
-        // THEIR removals refund a slot. An uncharged external particle
+        // Charged identity is by particle id (`charged_ids`), not by
+        // position: external edits to the public list (reorder /
+        // insert / remove) made the first-`charged_particles`
+        // positional guess refund an uncharged particle's death
+        // (and leak the real charged slot). Only a charged id's
+        // removal refunds a slot; an uncharged external particle
         // dying here must not refund somebody else's budget.
-        let charged_before = self.charged_particles.min(self.particles.len());
-        let mut retain_index = 0usize;
         let mut charged_removed = 0usize;
+        let mut charged_removed_ids: Vec<u64> = Vec::new();
         self.particles.retain_mut(|p| {
-            let idx = retain_index;
-            retain_index += 1;
-            let charged = idx < charged_before;
+            let charged = self.charged_ids.contains(&p.id);
             p.age += dt as f64;
             let death_pos = if worldspace {
                 p.position
@@ -1802,6 +1853,7 @@ impl ParticleSystemInstance {
                 deaths.push(death_pos);
                 if charged {
                     charged_removed += 1;
+                    charged_removed_ids.push(p.id);
                 }
                 return false;
             }
@@ -1844,11 +1896,17 @@ impl ParticleSystemInstance {
                 ));
                 if charged {
                     charged_removed += 1;
+                    charged_removed_ids.push(p.id);
                 }
                 return false;
             }
             true
         });
+        // Drop the dead charged identities (a stale id must not
+        // re-charge a later externally cloned particle on reconcile).
+        for id in charged_removed_ids {
+            self.charged_ids.remove(&id);
+        }
         // Refund the tree budget only for charged removals, clamped to
         // this instance's remaining charge.
         if charged_removed > 0 {
@@ -3620,6 +3678,10 @@ pub fn parse_vec3_str(s: &str, default: Vec3) -> Vec3 {
 }
 
 fn parse_vec3_json(val: Option<&Value>, default: Vec3) -> Vec3 {
+    // Top-level wrapped spelling (`{"value": "1 2 3"}` /
+    // `{"value": [1, 2, 3]}`): unwrap before matching, like the
+    // array-element path below.
+    let val = val.map(crate::scene_assets::unwrap_value);
     match val {
         Some(Value::String(s)) => parse_vec3_str(s, default),
         Some(Value::Array(items)) => parse_vec3_json_array(items, default),
@@ -3638,8 +3700,11 @@ fn parse_vec3_json(val: Option<&Value>, default: Vec3) -> Vec3 {
 /// through [`parse_vec3_str`], so component handling (saturating
 /// overflow, dropped non-numeric tokens shifting later components,
 /// 1-token splat, 2-token zero-fill) matches the string spelling
-/// exactly. BigNumber lexemes pass through verbatim so overflow
-/// tokens saturate instead of formatting through f64 infinity text.
+/// exactly. BigNumber values exponent-render like `Number` (their
+/// lexemes can be hundreds of digits — past the string parser's
+/// token-length cap, they were skipped unparsed and shifted every
+/// later component); the f64 value is always finite (the JSON
+/// parser rejects overflow), so the token saturates identically.
 fn parse_vec3_json_array(items: &[Value], default: Vec3) -> Vec3 {
     fn collect(v: &Value, depth: usize, out: &mut Vec<String>) {
         if depth > 4 {
@@ -3653,7 +3718,7 @@ fn parse_vec3_json_array(items: &[Value], default: Vec3) -> Vec3 {
             // the token short (and saturates exactly like the string
             // spelling) at every magnitude.
             Value::Number(n) => out.push(format!("{n:e}")),
-            Value::BigNumber(_, lex) => out.push(lex.clone()),
+            Value::BigNumber(n, _) => out.push(format!("{n:e}")),
             Value::String(s) => out.extend(s.split_whitespace().map(str::to_string)),
             Value::Array(inner) => {
                 for item in inner {
@@ -3675,6 +3740,8 @@ fn parse_vec3_json_array(items: &[Value], default: Vec3) -> Vec3 {
 /// values to the default — the boxrandom counterpart of the sphere path's
 /// `as_f64` distances.
 fn parse_vec3_json_saturating(val: Option<&Value>, default: Vec3) -> Vec3 {
+    // Top-level wrapped spelling, like `parse_vec3_json`.
+    let val = val.map(crate::scene_assets::unwrap_value);
     match val {
         // Delegate to the string parser so literal `inf`/`nan` tokens
         // drop (shifting later components) exactly as there, while
@@ -4227,6 +4294,35 @@ mod round13_tests {
             ),
             "non-mirror behavior stays non-mirror"
         );
+        // Round-48: a BigNumber lexeme (200-digit integer) exponent-
+        // renders like Number instead of exceeding the token cap.
+        let big = format!("[{}, 2, 3]", "1".to_string() + &"0".repeat(200));
+        assert_eq!(
+            parse_vec3_json(Some(&Value::parse(&big).unwrap()), Vec3::ZERO),
+            Vec3::new(f32::MAX, 2.0, 3.0)
+        );
+        // Round-48: top-level wrapped vec3 unwraps its `value`.
+        assert_eq!(
+            parse_vec3_json(
+                Some(&Value::parse(r#"{"value": "1 2 3"}"#).unwrap()),
+                Vec3::ZERO
+            ),
+            Vec3::new(1.0, 2.0, 3.0)
+        );
+        assert_eq!(
+            parse_vec3_json(
+                Some(&Value::parse(r#"{"value": [4, 5, 6]}"#).unwrap()),
+                Vec3::ZERO
+            ),
+            Vec3::new(4.0, 5.0, 6.0)
+        );
+        assert_eq!(
+            parse_vec3_json_saturating(
+                Some(&Value::parse(r#"{"value": "7 8 9"}"#).unwrap()),
+                Vec3::ZERO
+            ),
+            Vec3::new(7.0, 8.0, 9.0)
+        );
     }
 
     #[test]
@@ -4667,6 +4763,41 @@ mod round13_tests {
         sys.particles.pop();
         sys.reconcile_particle_charge();
         assert_eq!(sys.charged_particles, 2, "external removal refunds");
+    }
+
+    #[test]
+    fn round48_charged_identity_by_id_not_position() {
+        let mut sys = system(
+            r#"{"maxcount":10,"emitter":[{"name":"boxrandom","rate":0,"instantaneous":2}],
+                "initializer":[{"name":"lifetimerandom","min":10,"max":10}]}"#,
+        );
+        sys.step(0.01, Vec3::ZERO);
+        assert_eq!(sys.charged_particles, 2);
+        assert_eq!(sys.charged_ids.len(), 2);
+        // An uncharged external particle inserted at the FRONT (the
+        // budget is drained so reconcile cannot charge it): the old
+        // positional guess read it as charged (index 0 < 2) and
+        // refunded its death. By id it must not refund.
+        sys.particle_budget
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        let mut extra = sys.particles[0].clone();
+        extra.id = 999;
+        extra.alive = false;
+        sys.particles.insert(0, extra);
+        sys.step(0.01, Vec3::ZERO);
+        assert_eq!(sys.particles.len(), 2, "uncharged front particle dies");
+        assert_eq!(
+            sys.charged_particles, 2,
+            "uncharged death must not refund a charged slot"
+        );
+        assert!(!sys.charged_ids.contains(&999));
+        // A charged particle dying refunds by id regardless of order.
+        sys.particles.reverse();
+        let dead_id = sys.particles[0].id;
+        sys.particles[0].alive = false;
+        sys.step(0.01, Vec3::ZERO);
+        assert_eq!(sys.charged_particles, 1, "charged death refunds");
+        assert!(!sys.charged_ids.contains(&dead_id));
     }
 
     #[test]

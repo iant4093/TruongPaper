@@ -33,6 +33,19 @@ const subscribeBusy = (listener: () => void) => {
 };
 const useSharedBusy = () => useSyncExternalStore(subscribeBusy, () => sharedBusy, () => sharedBusy);
 
+/** Per-leg guarded listener registration (round-48): returns a guarded
+ *  remover when this leg lands, null when its add throws — one hostile
+ *  addEventListener stub must not abort the remaining registrations
+ *  (losing their legs) or the cleanup for the legs that did land. The
+ *  remover is itself per-leg guarded so cleanup continues past a
+ *  throwing removeEventListener. */
+const safeAddListener = (target: EventTarget, type: string, listener: EventListener, options?: boolean | AddEventListenerOptions): (() => void) | null => {
+  try {
+    target.addEventListener(type, listener, options);
+    return () => { try { target.removeEventListener(type, listener, options); } catch { /* per-leg guarded cleanup */ } };
+  } catch { return null; }
+};
+
 export const LocalImport: React.FC<{
   onStatus?: (message: string | null) => void;
   /** Error channel: when given, failures go here instead of through onStatus. */
@@ -295,30 +308,38 @@ export const LocalImport: React.FC<{
     // even when neither fires.
     const onWindowBlur = () => clearSuppressEscapeGuard();
     const onVisibility = () => { if (documentIsHidden()) clearSuppressEscapeGuard(); };
-    document.addEventListener('pointerdown', onAway, true);
-    document.addEventListener('wheel', onAway, true);
-    document.addEventListener('touchmove', onAway, true);
-    document.addEventListener('scroll', onAway, true);
-    document.addEventListener('focusin', onAway, true);
-    document.addEventListener('keydown', onScrollKey, true);
-    document.addEventListener('keydown', onEscapeDown, true);
-    document.addEventListener('keyup', onEscapeUp, true);
-    window.addEventListener('keyup', onEscapeUp, true);
-    window.addEventListener('blur', onWindowBlur);
-    document.addEventListener('visibilitychange', onVisibility);
+    // Per-leg guarded registrations (round-48): each add/remove is its
+    // own guarded leg, and the cleanup is returned for every leg that
+    // landed — a throwing add/remove on one type/target must not abort
+    // the rest or skip the trailing Escape-guard clear.
+    const disposers: Array<() => void> = [];
+    const add = (target: EventTarget, type: string, listener: unknown, options?: boolean): void => {
+      try {
+        const dispose = safeAddListener(target, type, listener as EventListener, options);
+        if (dispose) disposers.push(dispose);
+      } catch { /* per-leg guarded (safeAddListener already guards) */ }
+    };
+    try {
+      add(document, 'pointerdown', onAway, true);
+      add(document, 'wheel', onAway, true);
+      add(document, 'touchmove', onAway, true);
+      add(document, 'scroll', onAway, true);
+      add(document, 'focusin', onAway, true);
+      add(document, 'keydown', onScrollKey, true);
+      add(document, 'keydown', onEscapeDown, true);
+      add(document, 'keyup', onEscapeUp, true);
+      add(window, 'keyup', onEscapeUp, true);
+      add(window, 'blur', onWindowBlur);
+      add(document, 'visibilitychange', onVisibility);
+    } catch { /* registration best-effort: the cleanup below is still returned */ }
     return () => {
-      document.removeEventListener('pointerdown', onAway, true);
-      document.removeEventListener('wheel', onAway, true);
-      document.removeEventListener('touchmove', onAway, true);
-      document.removeEventListener('scroll', onAway, true);
-      document.removeEventListener('focusin', onAway, true);
-      document.removeEventListener('keydown', onScrollKey, true);
-      document.removeEventListener('keydown', onEscapeDown, true);
-      document.removeEventListener('keyup', onEscapeUp, true);
-      window.removeEventListener('keyup', onEscapeUp, true);
-      window.removeEventListener('blur', onWindowBlur);
-      document.removeEventListener('visibilitychange', onVisibility);
-      clearSuppressEscapeGuard();
+      try {
+        for (const dispose of disposers) {
+          try { dispose(); } catch { /* per-leg guarded cleanup */ }
+        }
+      } finally {
+        try { clearSuppressEscapeGuard(); } catch { /* trailing clear is best-effort */ }
+      }
     };
   }, []);
   // Focus only once the trigger is enabled again (the busy render disables it),
@@ -629,28 +650,37 @@ export const LocalImport: React.FC<{
         setChoosing(false);
       }
     };
-    document.addEventListener('pointerdown', away);
-    document.addEventListener('pointerdown', pointerDown, true);
-    document.addEventListener('pointerup', pointerUp, true);
-    document.addEventListener('pointercancel', pointerCancel, true);
-    document.addEventListener('mousedown', paddingMouseDown, true);
-    document.addEventListener('keydown', key, true);
-    document.addEventListener('focusout', focusOut);
-    document.addEventListener('focusin', focusIn);
-    window.addEventListener('blur', windowBlur);
-    document.addEventListener('visibilitychange', visibility);
+    // Per-leg guarded registrations (round-48, menu-effect twin): each
+    // add/remove is its own guarded leg and the cleanup is returned
+    // for every leg that landed — a throwing add/remove must not
+    // abort the rest or skip the trailing press-state clear.
+    const disposers: Array<() => void> = [];
+    const add = (target: EventTarget, type: string, listener: unknown, options?: boolean): void => {
+      try {
+        const dispose = safeAddListener(target, type, listener as EventListener, options);
+        if (dispose) disposers.push(dispose);
+      } catch { /* per-leg guarded (safeAddListener already guards) */ }
+    };
+    try {
+      add(document, 'pointerdown', away);
+      add(document, 'pointerdown', pointerDown, true);
+      add(document, 'pointerup', pointerUp, true);
+      add(document, 'pointercancel', pointerCancel, true);
+      add(document, 'mousedown', paddingMouseDown, true);
+      add(document, 'keydown', key, true);
+      add(document, 'focusout', focusOut);
+      add(document, 'focusin', focusIn);
+      add(window, 'blur', windowBlur);
+      add(document, 'visibilitychange', visibility);
+    } catch { /* registration best-effort: the cleanup below is still returned */ }
     return () => {
-      document.removeEventListener('pointerdown', away);
-      document.removeEventListener('pointerdown', pointerDown, true);
-      document.removeEventListener('pointerup', pointerUp, true);
-      document.removeEventListener('pointercancel', pointerCancel, true);
-      document.removeEventListener('mousedown', paddingMouseDown, true);
-      document.removeEventListener('keydown', key, true);
-      document.removeEventListener('focusout', focusOut);
-      document.removeEventListener('focusin', focusIn);
-      window.removeEventListener('blur', windowBlur);
-      document.removeEventListener('visibilitychange', visibility);
-      clearItemPress();
+      try {
+        for (const dispose of disposers) {
+          try { dispose(); } catch { /* per-leg guarded cleanup */ }
+        }
+      } finally {
+        try { clearItemPress(); } catch { /* trailing clear is best-effort */ }
+      }
     };
   }, [choosing]);
 
@@ -710,7 +740,11 @@ export const LocalImport: React.FC<{
       // of escaping pick() as an unhandled rejection.
       let path: string | null;
       try {
-        path = Array.isArray(selected) ? selected[0] : selected;
+        // typeof-string check (round-48): a foreign dialog result
+        // (number/object/array-of-non-strings) is no path at all —
+        // never passed to the import as if it were a string path.
+        const rawPath: unknown = Array.isArray(selected) ? selected[0] : selected;
+        path = typeof rawPath === 'string' && rawPath !== '' ? rawPath : null;
       } catch (err) {
         if (!isCancelled(err)) reportError(safeErrorText(err));
         hadTriggerFocusAtStart = true;

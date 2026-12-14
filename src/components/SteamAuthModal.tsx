@@ -103,9 +103,12 @@ export const SteamAuthModal: React.FC = () => {
     // active tab must not clear (this tab's own) error.
     if (next === tab) return;
     setTab(next);
-    // Drop the stamp with the switch: even if the store clear below does
-    // not take, the next error sighting stamps fresh on the new tab.
-    seenErrorRef.current = null;
+    // RETAIN the stamp with the switch: even if the store clear below does
+    // not take, the stale error keeps its old-tab stamp (and attempt), so
+    // it stays hidden on the new tab — dropping the stamp would re-stamp
+    // the sighting onto the new tab and misattribute it. A NEW failure on
+    // the new tab re-stamps via the attempt bump in runSignInAttempt (the
+    // render sighting below restamps only on new error identity/attempt).
     try { useAppStore.setState({ steamAuthError: null }); } catch { /* guarded */ }
   };
   if (steamAuthError) {
@@ -363,6 +366,12 @@ export const SteamAuthModal: React.FC = () => {
   // reads only snapshot booleans — the live matrix (rows/cells/getters) is
   // never re-read after this memo.
   const qrSnapshot = useMemo(() => snapshotQrMatrix(qrMatrix), [qrMatrix]);
+  // Draw-failure retry state: a null 2d context or a throwing draw flips
+  // this so the render falls back to the retry button instead of a blank
+  // canvas posing as a ready QR. A new matrix snapshot resets it (below),
+  // and the draw effect also depends on it so the remounted canvas redraws.
+  const [qrDrawFailed, setQrDrawFailed] = useState(false);
+  useEffect(() => { setQrDrawFailed(false); }, [qrSnapshot]);
   useEffect(() => {
     // Whole-body guarded: any throw from the canvas/2d context aborts the
     // draw instead of escaping the effect mid-QR.
@@ -370,7 +379,7 @@ export const SteamAuthModal: React.FC = () => {
       const canvas = qrCanvasRef.current;
       if (!canvas || !qrSnapshot || !usableQrMatrix(qrSnapshot)) return;
       const ctx = canvas.getContext('2d');
-      if (!ctx) return;
+      if (!ctx) { setQrDrawFailed(true); return; }
 
       const rows = qrSnapshot.length;
       const cols = qrSnapshot.reduce((max, row) => Math.max(max, row.length), 0);
@@ -399,8 +408,9 @@ export const SteamAuthModal: React.FC = () => {
           }
         }
       }
-    } catch { /* guarded whole-body: a failed draw leaves the retry state */ }
-  }, [qrSnapshot, tab, authModalOpen]);
+      setQrDrawFailed(false);
+    } catch { setQrDrawFailed(true); /* guarded whole-body: a failed draw leaves the retry state */ }
+  }, [qrSnapshot, tab, authModalOpen, need2Fa, qrDrawFailed]);
 
   if (!authModalOpen) return null;
 
@@ -455,7 +465,7 @@ export const SteamAuthModal: React.FC = () => {
             <p style={{ fontSize: 13, color: 'var(--text-secondary)', marginBottom: 14 }}>
               Sign in with the Steam mobile app. Steam remembers you on this computer, so you only need to sign in once.
             </p>
-            {qrSnapshot && usableQrMatrix(qrSnapshot) ? (
+            {qrSnapshot && usableQrMatrix(qrSnapshot) && !qrDrawFailed ? (
               <>
                 <div role="status" aria-live="polite" style={{ position: 'absolute', width: 1, height: 1, overflow: 'hidden', clip: 'rect(0 0 0 0)', clipPath: 'inset(50%)', whiteSpace: 'nowrap' }}>
                   QR code ready

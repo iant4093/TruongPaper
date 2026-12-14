@@ -1043,15 +1043,24 @@ async fn apply_still(app: AppHandle, output: PathBuf) -> Result<(), String> {
 
 #[cfg(target_os = "windows")]
 async fn apply_still(_: AppHandle, output: PathBuf) -> Result<(), String> {
-    tokio::task::spawn_blocking(move || -> windows::core::Result<()> {
+    // Run the WinRT calls on a FRESH thread per attempt (joined from the
+    // blocking pool, so the pool thread itself is never initialized):
+    // a reused pool thread may already sit in a single-threaded
+    // apartment, where `RoInitialize(RO_INIT_MULTITHREADED)` fails with
+    // RPC_E_CHANGED_MODE and the WinRT calls cannot run as an MTA
+    // client. A fresh thread has no apartment yet, so the MTA init
+    // succeeds and is balanced before the thread exits; should a
+    // changed-mode error still surface, that thread is discarded and
+    // the attempt retries on another fresh thread.
+    fn run_once(output: std::path::PathBuf) -> windows::core::Result<()> {
         use windows::core::HSTRING;
         use windows::Storage::StorageFile;
         use windows::System::UserProfile::LockScreen;
         use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
 
-        // SAFETY: both operations run on this blocking thread, with a balanced WinRT apartment.
-        // A reused pool thread may already be in another apartment (RPC_E_CHANGED_MODE): it is
-        // usable as is, and the apartment is not ours to uninitialize.
+        // SAFETY: this runs on a dedicated thread that has made no prior
+        // COM/WinRT initialization, with a balanced apartment: init here,
+        // uninitialize only on the success path that owns the apartment.
         let owns_apartment = match unsafe { RoInitialize(RO_INIT_MULTITHREADED) } {
             Ok(()) => true,
             Err(err) if err.code() == windows::Win32::Foundation::RPC_E_CHANGED_MODE => false,
@@ -1070,7 +1079,7 @@ async fn apply_still(_: AppHandle, output: PathBuf) -> Result<(), String> {
             } else {
                 plain
             };
-            PathBuf::from(stripped)
+            std::path::PathBuf::from(stripped)
         };
         let result = (|| {
             let image =
@@ -1081,6 +1090,28 @@ async fn apply_still(_: AppHandle, output: PathBuf) -> Result<(), String> {
             unsafe { RoUninitialize() };
         }
         result
+    }
+
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        const MAX_ATTEMPTS: usize = 2;
+        for attempt in 0..MAX_ATTEMPTS {
+            let thread_output = output.clone();
+            let handle = std::thread::spawn(move || run_once(thread_output));
+            match handle.join() {
+                Ok(Ok(())) => return Ok(()),
+                Ok(Err(err))
+                    if err.code() == windows::Win32::Foundation::RPC_E_CHANGED_MODE
+                        && attempt + 1 < MAX_ATTEMPTS =>
+                {
+                    // Discard this thread (it exits now) and retry the
+                    // WinRT init on a brand-new thread.
+                    continue;
+                }
+                Ok(Err(err)) => return Err(err.to_string()),
+                Err(_) => return Err("the lock-screen WinRT thread panicked".to_string()),
+            }
+        }
+        Err("Windows could not initialize WinRT (RPC_E_CHANGED_MODE)".to_string())
     })
     .await
     .map_err(|err| err.to_string())?

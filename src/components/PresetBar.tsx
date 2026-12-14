@@ -295,6 +295,28 @@ export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) =>
       // started while this save queued in the chain.
       if (busyByOthers()) { setMsg('Saving, importing or deleting is in progress — try again in a moment.'); setMsgError(true); return; }
       const preset = await savePreset(wallpaperId, submittedName);
+      // Malformed-result guard (round-48): snapshot the typed name
+      // BEFORE any clearing, and validate the returned preset before
+      // trusting its id/name below — a null/partial/wrong-typed result
+      // (mock or foreign savePreset) must keep the user's typed name
+      // for a retry and surface an error here instead of clearing the
+      // name and then throwing into the catch as a failed save.
+      const nameSnapshotBeforeClear = nameRef.current;
+      let malformedPreset = false;
+      try {
+        const rec = preset as unknown as { presetId?: unknown; name?: unknown } | null;
+        malformedPreset = !rec || typeof rec !== 'object' || Array.isArray(rec)
+          || typeof rec.presetId !== 'string' || rustTrim(rec.presetId) === ''
+          || typeof rec.name !== 'string' || rustTrim(rec.name) === '';
+      } catch { malformedPreset = true; }
+      if (malformedPreset) {
+        // Keep the typed name exactly as-is (the snapshot above is the
+        // live ref value; nothing was cleared yet) and say so.
+        void nameSnapshotBeforeClear;
+        setMsg('The returned preset was invalid, so the save was not trusted. Your preset name was kept — try again.');
+        setMsgError(true);
+        return;
+      }
       // Apply the completion only to fields the user has not touched during the flight.
       if (rustTrim(nameRef.current) === submittedName) setName('');
       // Applied-id live-list check (apply-path parity): record the saved

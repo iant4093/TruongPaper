@@ -217,19 +217,22 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
         const pageNumber: unknown = safeReadValue(() => page?.page, undefined);
         const pageTotalPages: unknown = safeReadValue(() => page?.totalPages, undefined);
         const pageTagGroups: unknown = safeReadValue(() => page?.tagGroups, undefined);
-        const isFiniteNumber = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
+        // page/totalItems integer guards: finite INTEGERS >= 0, like
+        // totalPages — a fractional/negative count is a failed browse,
+        // never a page the results line/pager math renders fractional.
+        const isValidNonNegativeInteger = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v) && v >= 0;
         // totalPages shape guard: a finite INTEGER >= 0 (0 only for an
         // empty result set). It is deliberately NOT required to be
         // >= page: a beyond-last success legitimately reports
         // totalPages < page (see the retained-pager handling below).
         const isValidTotalPages = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v) && v >= 0;
-        if (!page || !Array.isArray(pageItems) || !isFiniteNumber(pageTotalItems) || !isFiniteNumber(pageNumber) || !isValidTotalPages(pageTotalPages) || !Array.isArray(pageTagGroups)) {
+        if (!page || !Array.isArray(pageItems) || !isValidNonNegativeInteger(pageTotalItems) || !isValidNonNegativeInteger(pageNumber) || !isValidTotalPages(pageTotalPages) || !Array.isArray(pageTagGroups)) {
           setData(null); setError('Unexpected response from Steam Workshop.'); setLoading(false); return;
         }
         // Store the validated SNAPSHOT fields, not the raw page object:
         // every later read (pager math, results line) then sees the exact
         // values that passed the guard, never a second getter read.
-        setData({ ...page, items: pageItems, totalItems: pageTotalItems, page: pageNumber, totalPages: pageTotalPages, tagGroups: pageTagGroups }); setLoading(false);
+        setData({ items: pageItems, totalItems: pageTotalItems, page: pageNumber, totalPages: pageTotalPages, tagGroups: pageTagGroups } as WorkshopBrowsePage); setLoading(false);
         setLastGoodTagGroups(pageTagGroups);
         // Remember the last good pagination (retained across a later
         // error, and across a beyond-last success that reports no pages:

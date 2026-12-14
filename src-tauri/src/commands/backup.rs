@@ -537,19 +537,41 @@ fn merge_pending_loser_into_winner(
     }
 }
 
-/// The existing pending key canonically equal to `id`, if any: a
-/// staging merge for `id` must land on that key (the winner), not
-/// create a second twin record beside it.
-fn pending_canonical_wallpaper_key(
+/// Canonical-key cache for the pending wallpaper keys: canonical key
+/// -> existing pending key, built ONCE per staging operation. The
+/// staging merge looks every deferred id up here instead of scanning
+/// (and re-canonicalizing) every pending key per entry — that scan
+/// was O(deferred × pending) canonicalizations for one import. New
+/// keys inserted by the merge are registered in the cache as they
+/// land, so a later deferred twin of a just-inserted id still finds
+/// the winner key.
+fn pending_key_by_canonical(
     pending: &PendingWallpaperCustomizations,
+) -> std::collections::HashMap<String, String> {
+    let mut cache: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for key in pending.wallpapers.keys() {
+        cache
+            .entry(db::wallpaper_id_canonical_key(key))
+            .or_insert_with(|| key.clone());
+    }
+    cache
+}
+
+/// The existing pending key canonically equal to `id`, if any (via
+/// [`pending_key_by_canonical`]), plus `id`'s canonical key: a staging
+/// merge for `id` must land on that key (the winner), not create a
+/// second twin record beside it. Only `id` itself is canonicalized —
+/// the pending keys were canonicalized once when the cache was built.
+fn pending_canonical_wallpaper_key_cached(
+    cache: &std::collections::HashMap<String, String>,
     id: &str,
-) -> Option<String> {
+) -> (String, String) {
     let canonical = db::wallpaper_id_canonical_key(id);
-    pending
-        .wallpapers
-        .keys()
-        .find(|key| db::wallpaper_id_canonical_key(key) == canonical)
+    let target = cache
+        .get(&canonical)
         .cloned()
+        .unwrap_or_else(|| id.to_string());
+    (target, canonical)
 }
 
 fn monitor_sources_canonically_equal(a: &WallpaperSource, b: &WallpaperSource) -> bool {
@@ -1391,10 +1413,18 @@ pub fn build_backup(conn: &Connection, settings: Value) -> Result<Backup, String
             }
             if let Some(props) = &entry.properties {
                 if !props.is_empty() {
-                    backup
+                    // Union by property key (existing/live value wins a
+                    // conflict): two pending canonical twins resolving
+                    // to one exported id each contribute their keys —
+                    // `or_insert` kept the first twin's whole map and
+                    // dropped every key only the second twin carried.
+                    let exported = backup
                         .wallpaper_properties
                         .entry(resolved_id.clone())
-                        .or_insert_with(|| props.clone());
+                        .or_default();
+                    for (key, value) in props {
+                        exported.entry(key.clone()).or_insert_with(|| value.clone());
+                    }
                 }
             }
             if let Some(adj) = &entry.adjustments {
@@ -3101,42 +3131,57 @@ pub fn apply_backup(
         // canonical twin already sits in the record merges into that
         // twin's key instead of creating a second pending entry.
         let mut merge_truncated = false;
+        // Canonical-key cache built once for this merge (see
+        // `pending_key_by_canonical`): each deferred entry below is one
+        // hash probe instead of a full pending-keys scan re-canonicalizing
+        // every key, and keys inserted by an earlier loop are registered
+        // here as they land so a later twin still resolves to them.
+        let mut pending_keys_by_canonical = pending_key_by_canonical(&pending);
         for id in &deferred_favorites {
-            let target =
-                pending_canonical_wallpaper_key(&pending, id).unwrap_or_else(|| id.clone());
+            let (target, canonical) =
+                pending_canonical_wallpaper_key_cached(&pending_keys_by_canonical, id);
             if pending.wallpapers.contains_key(&target)
                 || pending.wallpapers.len() < MAX_PENDING_WALLPAPER_CUSTOMIZATIONS
             {
+                pending_keys_by_canonical
+                    .entry(canonical)
+                    .or_insert_with(|| target.clone());
                 pending.wallpapers.entry(target).or_default().favorite = true;
             } else {
                 merge_truncated = true;
             }
         }
         for (id, props) in &deferred_properties {
-            let target =
-                pending_canonical_wallpaper_key(&pending, id).unwrap_or_else(|| id.clone());
+            let (target, canonical) =
+                pending_canonical_wallpaper_key_cached(&pending_keys_by_canonical, id);
             if pending.wallpapers.contains_key(&target)
                 || pending.wallpapers.len() < MAX_PENDING_WALLPAPER_CUSTOMIZATIONS
             {
+                pending_keys_by_canonical
+                    .entry(canonical)
+                    .or_insert_with(|| target.clone());
                 pending.wallpapers.entry(target).or_default().properties = Some(props.clone());
             } else {
                 merge_truncated = true;
             }
         }
         for (id, adj) in &deferred_adjustments {
-            let target =
-                pending_canonical_wallpaper_key(&pending, id).unwrap_or_else(|| id.clone());
+            let (target, canonical) =
+                pending_canonical_wallpaper_key_cached(&pending_keys_by_canonical, id);
             if pending.wallpapers.contains_key(&target)
                 || pending.wallpapers.len() < MAX_PENDING_WALLPAPER_CUSTOMIZATIONS
             {
+                pending_keys_by_canonical
+                    .entry(canonical)
+                    .or_insert_with(|| target.clone());
                 pending.wallpapers.entry(target).or_default().adjustments = Some(adj.clone());
             } else {
                 merge_truncated = true;
             }
         }
         for (id, presets) in &deferred_presets {
-            let target =
-                pending_canonical_wallpaper_key(&pending, id).unwrap_or_else(|| id.clone());
+            let (target, canonical) =
+                pending_canonical_wallpaper_key_cached(&pending_keys_by_canonical, id);
             // An empty deferred list never overwrites a stored one:
             // (older records could carry `[]` entries) merging it would
             // erase the existing presets with this import's empty list.
@@ -3144,6 +3189,9 @@ pub fn apply_backup(
                 && (pending.wallpapers.contains_key(&target)
                     || pending.wallpapers.len() < MAX_PENDING_WALLPAPER_CUSTOMIZATIONS)
             {
+                pending_keys_by_canonical
+                    .entry(canonical)
+                    .or_insert_with(|| target.clone());
                 pending.wallpapers.entry(target).or_default().presets = presets.clone();
             } else if !presets.is_empty() {
                 merge_truncated = true;

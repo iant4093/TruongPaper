@@ -9,9 +9,12 @@ import { confirmAction } from '../store/feedback';
 import { rustTrim } from '../lib/format';
 import type { WallpaperItem } from '../types/ipc';
 
-/** Whether this Application wallpaper's current executable is already trusted. */
+/** Whether this Application wallpaper's current executable is already trusted.
+ *  Boolean-exact (`=== true`): a truthy non-boolean resolution ("yes", 1, an
+ *  object) is NOT trust — only the backend's literal `true` verdict may
+ *  short-circuit the prompt, aligning with the store's trust doctrine. */
 export async function isApplicationTrusted(wallpaperId: string): Promise<boolean> {
-  return invoke<boolean>('application_is_trusted', { wallpaperId });
+  return (await invoke<unknown>('application_is_trusted', { wallpaperId })) === true;
 }
 
 /** Current executable fingerprint (sha256 hex), or null when it cannot be read. */
